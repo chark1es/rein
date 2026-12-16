@@ -9926,18 +9926,6 @@ html.q-scanning #root {
   width: 100%;
   justify-content: center;
 }
-.q-harness-or {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 11px;
-  color: var(--fg-3);
-}
-.q-harness-rule {
-  flex: 1;
-  height: 1px;
-  background: var(--line);
-}
 .q-harness-cmd {
   display: flex;
   align-items: center;

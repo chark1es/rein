@@ -260,6 +260,9 @@ pub struct HarnessSetupService {
     events: broadcast::Sender<SetupBroadcast>,
     running: std::sync::Mutex<HashMap<HarnessKind, Running>>,
     next_id: AtomicU64,
+    /// The machine's install slot and restart count, shared with harness
+    /// updates (ADR-161).
+    installs: Arc<crate::harness_versions::MachineInstalls>,
 }
 
 /// What detection found.
@@ -284,7 +287,20 @@ impl HarnessSetupService {
             events,
             running: std::sync::Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
+            installs: crate::harness_versions::MachineInstalls::new(),
         }
+    }
+
+    /// The same service sharing `installs` with harness updates, so an
+    /// installer and an update never run at once and both count when rein
+    /// restarts (ADR-161).
+    #[must_use]
+    pub fn with_machine_installs(
+        mut self,
+        installs: Arc<crate::harness_versions::MachineInstalls>,
+    ) -> Self {
+        self.installs = installs;
+        self
     }
 
     /// Subscribes to setup progress. Each receiver must check
@@ -566,6 +582,14 @@ impl HarnessSetupService {
                 "Sign in to it, or update it in Settings → Harnesses.",
             ));
         }
+        // Counted from here until the task ends (or a cancel drops it).
+        let ticket = match self.installs.admit() {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                self.release(kind, id);
+                return Err(error);
+            }
+        };
         let started = HarnessSetupEvent::Started {
             harness: kind,
             step: HarnessSetupStep::Install,
@@ -574,6 +598,25 @@ impl HarnessSetupService {
         let service = Arc::clone(self);
         let task = async move {
             let sender = service.events.clone();
+            // One install or update at a time on this machine.
+            let _slot = match ticket.try_slot() {
+                Some(slot) => slot,
+                None => {
+                    let _ = sender.send(SetupBroadcast {
+                        event: HarnessSetupEvent::Output {
+                            harness: kind,
+                            step: HarnessSetupStep::Install,
+                            stream: HarnessOutputStream::Stdout,
+                            line: format!(
+                                "Waiting for another install or update on this machine to finish before {} starts.",
+                                display_name(kind)
+                            ),
+                        },
+                        audience: SetupAudience::Everyone,
+                    });
+                    ticket.slot().await
+                }
+            };
             let result = service
                 .runner
                 .install(&command, &move |line: UpdateLine| {
@@ -622,6 +665,7 @@ impl HarnessSetupService {
                 message,
                 Some(info),
             );
+            drop(ticket);
         };
         // A cancel while detection ran already ended the step.
         self.launch(kind, id, started, None, task);
@@ -1061,6 +1105,44 @@ pub(crate) mod tests {
         broadcast::Receiver<SetupBroadcast>,
     ) {
         setup_with(installed, exit, hang, gate, Arc::new(NoSetupChanged))
+    }
+
+    /// A missing Claude Code whose installs share `installs` with harness
+    /// updates (ADR-161).
+    pub(crate) fn setup_sharing(
+        installs: Arc<crate::harness_versions::MachineInstalls>,
+        hang: bool,
+    ) -> (
+        Arc<HarnessSetupService>,
+        Arc<FakeRunner>,
+        broadcast::Receiver<SetupBroadcast>,
+    ) {
+        let flag = Arc::new(AtomicBool::new(false));
+        let catalog = StaticHarnessCatalog::new().and(Arc::new(Switchable {
+            kind: HarnessKind::ClaudeCode,
+            installed: Arc::clone(&flag),
+            gate: None,
+        }));
+        let runner = Arc::new(FakeRunner {
+            installed: flag,
+            exit: 0,
+            hang,
+            signed_in: Arc::new(AtomicBool::new(false)),
+            commands: StdMutex::new(Vec::new()),
+        });
+        let service = Arc::new(
+            HarnessSetupService::new(Arc::new(catalog), runner.clone(), Arc::new(NoSetupChanged))
+                .with_machine_installs(installs),
+        );
+        let events = service.subscribe();
+        (service, runner, events)
+    }
+
+    impl FakeRunner {
+        /// The installers it ran.
+        pub(crate) fn commands(&self) -> Vec<String> {
+            self.commands.lock().expect("commands").clone()
+        }
     }
 
     fn setup_with(

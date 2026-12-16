@@ -174,6 +174,13 @@
     "confirmBody_many": "{{count, number}} hilos están en ejecución. Al reiniciar se detienen sus turnos y rein vuelve con la versión {{version}}.",
     "confirmBody_other": "{{count, number}} hilos están en ejecución. Al reiniciar se detienen sus turnos y rein vuelve con la versión {{version}}.",
     "confirmBodyUnknown": "Los agentes en ejecución en este equipo se detendrán y rein volverá con la versión {{version}}.",
+    "confirmBodyInstalls_one": "Hay {{count, number}} instalación de agente en curso en este equipo. Al reiniciar se detiene a medias y rein vuelve con la versión {{version}}.",
+    "confirmBodyInstalls_many": "Hay {{count, number}} instalaciones de agentes en curso en este equipo. Al reiniciar se detienen a medias y rein vuelve con la versión {{version}}.",
+    "confirmBodyInstalls_other": "Hay {{count, number}} instalaciones de agentes en curso en este equipo. Al reiniciar se detienen a medias y rein vuelve con la versión {{version}}.",
+    "confirmAlsoInstalls_one": "También hay {{count, number}} instalación de agente en curso aquí. Al reiniciar se detiene a medias y no se reanuda sola.",
+    "confirmAlsoInstalls_many": "También hay {{count, number}} instalaciones de agentes en curso aquí. Al reiniciar se detienen a medias y no se reanudan solas.",
+    "confirmAlsoInstalls_other": "También hay {{count, number}} instalaciones de agentes en curso aquí. Al reiniciar se detienen a medias y no se reanudan solas.",
+    "confirmMaybeInstalls": "Cualquier instalación o actualización de agente en curso aquí también se detiene a medias y no se reanuda sola.",
     "confirmAction": "Reiniciar",
     "confirmBodyContinue_one": "{{count, number}} hilo está en ejecución. Se pausa mientras rein se reinicia. Con la versión {{version}} continúa solo o, si no puede, espera a que pulses Continuar.",
     "confirmBodyContinue_many": "{{count, number}} hilos están en ejecución. Se pausan mientras rein se reinicia. Con la versión {{version}}, la mayoría continúa sola; el resto espera a que pulses Continuar.",
@@ -754,5 +761,18 @@
     "missedStart": "rein no estaba listo cuando empezó la captura, así que no sabe a qué borrador pertenece.",
     "draftNotReady": "El borrador aún se estaba abriendo. Inténtalo de nuevo.",
     "textTurnedOff": "El texto de la app se desactivó, así que solo se adjuntó la imagen."
+  },
+  "harnessPill": {
+    "updating": "Actualizando {{harness}}…",
+    "installing": "Instalando {{harness}}…",
+    "several": "Actualizando agentes…",
+    "updated": "{{harness}} actualizado",
+    "upToDate": "{{harness}} está al día",
+    "installed": "{{harness}} instalado",
+    "updateFailed": "La actualización de {{harness}} falló",
+    "installFailed": "La instalación de {{harness}} falló",
+    "open": "Abrir Ajustes → Harnesses",
+    "stillOutdated": "{{harness}} todavía necesita una actualización",
+    "lost": "Se perdió el seguimiento de {{harness}}"
   }
 }

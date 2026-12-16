@@ -63,6 +63,7 @@ import {
   everywherePlan,
   frontKey,
   frontMachineId,
+  installMachineHarness,
   loadMachine,
   providersSignature,
   providersSkip,
@@ -81,9 +82,12 @@ import {
   frontHarnessStore,
   type HarnessResult,
   type HarnessStore,
+  harnessInstallOffer,
+  harnessRunnable,
   harnessStoreOf,
   harnessUpdatable,
 } from "./harnessStore";
+import { harnessResultBad, harnessResultDetail, harnessResultText } from "./harnessText";
 
 /** One sentence naming where the row stands; the version numbers sit beside it. */
 export function statusText(row: HarnessVersionInfo): string {
@@ -100,8 +104,16 @@ export function statusText(row: HarnessVersionInfo): string {
   return i18n.t("settings:harnesses.status.upToDate");
 }
 
-/** The command a person would type to update, when there is one. */
-function updateCommand(row: HarnessVersionInfo): string | null {
+/** Why rein cannot run this row's update itself, in plain words. */
+function manualReason(row: HarnessVersionInfo): string {
+  if (row.method.kind === "manual" && row.method.reason) {
+    return i18n.t(`settings:harnesses.manualReason.${row.method.reason}`);
+  }
+  return i18n.t("settings:harnesses.manualReason.unknown");
+}
+
+/** The command a person would run instead, for an update rein cannot run. */
+function manualCommand(row: HarnessVersionInfo): string | null {
   return row.method.kind === "unavailable" ? null : row.method.command;
 }
 
@@ -122,6 +134,12 @@ export type RowSource = {
   /** The machine answers now; Update now waits for it otherwise. */
   online: boolean;
   update: () => void;
+  /** An install of this missing harness runs there (ADR-161). */
+  installing?: boolean | undefined;
+  /** Whether `output` and `result` describe an install or an update. */
+  lastRun?: "update" | "install" | undefined;
+  /** Install, for a missing harness (ADR-161). */
+  install?: (() => void) | undefined;
 };
 
 /**
@@ -132,8 +150,10 @@ function UpdateAdvisory({ row, source }: { row: HarnessVersionInfo; source: RowS
   const { t } = useTranslation(["settings", "common"]);
   const name = HARNESS_LABELS[row.harness];
   const { updating } = source;
+  // Something rein runs itself; only the admin scope may still hold it back.
+  const managed = harnessRunnable(row);
   const runnable = harnessUpdatable(row) && source.allowed;
-  const command = updateCommand(row);
+  const command = managed ? null : manualCommand(row);
   const title = t("harnesses.status.updateAvailable");
 
   return (
@@ -156,11 +176,11 @@ function UpdateAdvisory({ row, source }: { row: HarnessVersionInfo; source: RowS
         <div className="grid gap-0.5">
           <PopoverTitle>{title}</PopoverTitle>
           <PopoverDescription>
-            {runnable
+            {managed
               ? row.latest
                 ? t("harnesses.install", { harness: name, version: row.latest })
                 : t("harnesses.installLatest", { harness: name })
-              : t("harnesses.manual")}
+              : manualReason(row)}
           </PopoverDescription>
         </div>
         {runnable ? (
@@ -178,14 +198,15 @@ function UpdateAdvisory({ row, source }: { row: HarnessVersionInfo; source: RowS
             {updating ? t("harnesses.updating") : t("harnesses.updateNow")}
           </button>
         ) : null}
-        {runnable && command ? (
-          <div className="q-harness-or">
-            <span className="q-harness-rule" aria-hidden />
-            {t("harnesses.orManually")}
-            <span className="q-harness-rule" aria-hidden />
+        {command ? (
+          // What rein cannot run stays a detail: the reason above leads.
+          <div className="grid gap-1">
+            <span className="q-muted" style={{ fontSize: 12 }}>
+              {t("harnesses.manualCommand")}
+            </span>
+            <CopyCommand command={command} />
           </div>
         ) : null}
-        {command ? <CopyCommand command={command} /> : null}
       </PopoverContent>
     </Popover>
   );
@@ -204,7 +225,10 @@ function UpdateLogDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const { t } = useTranslation(["settings", "common"]);
-  const { output, updating, result } = source;
+  const { output, result } = source;
+  const installing = source.installing === true;
+  const updating = source.updating || installing;
+  const install = installing || source.lastRun === "install";
   const scroller = useRef<HTMLElement | null>(null);
   const [copied, setCopied] = useState(false);
   const copyTimer = useRef<number | null>(null);
@@ -238,25 +262,40 @@ function UpdateLogDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent size="lg">
         <DialogHeader>
-          <DialogTitle>{t("harnesses.logTitle", { harness: name })}</DialogTitle>
+          <DialogTitle>
+            {install
+              ? t("harnesses.installLogTitle", { harness: name })
+              : t("harnesses.logTitle", { harness: name })}
+          </DialogTitle>
           <DialogDescription
-            className={cn(result && !result.ok && !result.interrupted && "text-destructive")}
+            className={cn(result && harnessResultBad(result) && "text-destructive")}
           >
             {updating
-              ? t("harnesses.updating")
+              ? installing
+                ? t("harnesses.installing")
+                : t("harnesses.updating")
               : result
-                ? result.ok || result.interrupted
-                  ? result.message
-                  : `${t("harnesses.failed")} · ${result.message}`
-                : t("harnesses.logLead")}
+                ? harnessResultText(result)
+                : install
+                  ? t("harnesses.installLogLead")
+                  : t("harnesses.logLead")}
           </DialogDescription>
+          {!updating && result && harnessResultDetail(result) ? (
+            <p className="q-muted" style={{ fontSize: 12 }}>
+              {harnessResultDetail(result)}
+            </p>
+          ) : null}
         </DialogHeader>
         <DialogBody>
           <section
             ref={scroller}
             // biome-ignore lint/a11y/noNoninteractiveTabindex: A scrollable log needs keyboard focus.
             tabIndex={0}
-            aria-label={t("harnesses.logTitle", { harness: name })}
+            aria-label={
+              install
+                ? t("harnesses.installLogTitle", { harness: name })
+                : t("harnesses.logTitle", { harness: name })
+            }
             className="q-harness-logbox"
           >
             <pre className="q-mono">{lines > 0 ? output?.join("\n") : t("harnesses.logEmpty")}</pre>
@@ -286,6 +325,13 @@ function RowStatus({ row, source }: { row: HarnessVersionInfo; source: RowSource
   const { updating, result } = source;
   const last = source.output?.at(-1);
 
+  if (source.installing) {
+    return (
+      <div className="s" role="status">
+        {last ? t("harnesses.installingLine", { line: last }) : t("harnesses.installing")}
+      </div>
+    );
+  }
   if (updating) {
     return (
       <div className="s" role="status">
@@ -309,7 +355,16 @@ function RowStatus({ row, source }: { row: HarnessVersionInfo; source: RowSource
     return (
       <div className={result.ok ? "s" : "s bad"} role="status">
         {result.ok ? null : <span className="q-harness-dot" aria-hidden />}
-        {result.ok ? result.message : `${t("harnesses.failed")} · ${result.message}`}
+        {harnessResultText(result)}
+      </div>
+    );
+  }
+  const offer = harnessInstallOffer(row);
+  if (offer === "unknown") return <div className="s">{t("harnesses.installUnknown")}</div>;
+  if (offer === "older") {
+    return (
+      <div className="s">
+        {statusText(row)} · {t("harnesses.installNeedsNewer")}
       </div>
     );
   }
@@ -327,6 +382,16 @@ export function HarnessRow({ row, source }: { row: HarnessVersionInfo; source: R
   const name = HARNESS_LABELS[kind];
   const hasLog = Boolean(source.output?.length);
   const [logOpen, setLogOpen] = useState(false);
+  const installing = source.installing === true;
+  const offer = harnessInstallOffer(row);
+  const installLog = installing || source.lastRun === "install";
+  // A missing harness gets one Install button. Older daemons cannot be
+  // asked; their status line says to update rein there first.
+  const canInstall = offer === "available" && source.install !== undefined;
+  // One labelled Update, as T3 Code's provider rows have; the arrow and its
+  // details stay for an update rein cannot run here.
+  const canUpdate = row.update_available && harnessUpdatable(row) && source.allowed;
+  const updating = source.updating;
 
   return (
     <div className="q-harness-row">
@@ -335,21 +400,66 @@ export function HarnessRow({ row, source }: { row: HarnessVersionInfo; source: R
           <div className="t q-harness-name">
             <span>{name}</span>
             {row.installed ? <code className="q-mono q-muted">{row.installed}</code> : null}
-            {row.update_available ? <UpdateAdvisory row={row} source={source} /> : null}
+            {row.update_available && !canUpdate ? (
+              <UpdateAdvisory row={row} source={source} />
+            ) : null}
           </div>
           <RowStatus row={row} source={source} />
         </div>
-        {hasLog || source.updating ? (
+        {hasLog || updating || installing || canInstall || canUpdate ? (
           <div className="ctl q-harness-ctl">
-            <button
-              type="button"
-              className="q-btn ghost"
-              aria-label={t("harnesses.viewLogLabel", { harness: name })}
-              onClick={() => setLogOpen(true)}
-            >
-              <ScrollTextIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-              {t("harnesses.viewLog")}
-            </button>
+            {hasLog || source.updating || installing ? (
+              <button
+                type="button"
+                className="q-btn ghost"
+                aria-label={
+                  installLog
+                    ? t("harnesses.viewInstallLogLabel", { harness: name })
+                    : t("harnesses.viewLogLabel", { harness: name })
+                }
+                onClick={() => setLogOpen(true)}
+              >
+                <ScrollTextIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                {t("harnesses.viewLog")}
+              </button>
+            ) : null}
+            {canUpdate ? (
+              <button
+                type="button"
+                className="q-btn secondary"
+                aria-label={
+                  row.latest
+                    ? t("harnesses.updateToLabel", { harness: name, version: row.latest })
+                    : t("harnesses.updateLabel", { harness: name })
+                }
+                disabled={updating || !source.online}
+                onClick={source.update}
+              >
+                {updating ? (
+                  <LoaderCircleIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
+                ) : (
+                  <DownloadIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                )}
+                {updating ? t("harnesses.updating") : t("harnesses.update")}
+              </button>
+            ) : null}
+            {canInstall ? (
+              <button
+                type="button"
+                className="q-btn secondary"
+                aria-label={t("harnesses.installLabel", { harness: name })}
+                title={source.allowed ? undefined : t("harnesses.installNeedsAdmin")}
+                disabled={installing || !source.online || !source.allowed}
+                onClick={source.install}
+              >
+                {installing ? (
+                  <LoaderCircleIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
+                ) : (
+                  <DownloadIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                )}
+                {installing ? t("harnesses.installing") : t("harnesses.installButton")}
+              </button>
+            ) : null}
           </div>
         ) : null}
       </div>
@@ -826,6 +936,10 @@ function MachineHarnessRow({
   const result = useFleetProviders((state) => state.machines[machineKey]?.results[kind]);
   const allowed = useFleetProviders((state) => state.machines[machineKey]?.canUpdate !== false);
   const online = useFleetProviders((state) => state.machines[machineKey]?.online === true);
+  const installing = useFleetProviders(
+    (state) => state.machines[machineKey]?.installing?.[kind] === true,
+  );
+  const lastRun = useFleetProviders((state) => state.machines[machineKey]?.lastRun?.[kind]);
   return (
     <HarnessRow
       row={row}
@@ -837,6 +951,9 @@ function MachineHarnessRow({
         allowed: allowed && takesWork,
         online,
         update: () => void updateMachineHarness(machineKey, kind),
+        installing,
+        lastRun,
+        install: () => void installMachineHarness(machineKey, kind),
       }}
     />
   );

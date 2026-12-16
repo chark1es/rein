@@ -168,6 +168,9 @@
     "confirmTitle": "重启以更新？",
     "confirmBody_other": "有 {{count, number}} 个线程正在运行。重启会停止它们的轮次，rein 将以 {{version}} 重新启动。",
     "confirmBodyUnknown": "这台电脑上正在运行的智能体将会停止，rein 将以 {{version}} 重新启动。",
+    "confirmBodyInstalls_other": "这台电脑上有 {{count, number}} 个智能体安装正在运行。重启会使其中途停止，rein 将以 {{version}} 重新启动。",
+    "confirmAlsoInstalls_other": "这台电脑上还有 {{count, number}} 个智能体安装正在运行。重启会使其中途停止，且不会自动恢复。",
+    "confirmMaybeInstalls": "正在运行的智能体安装或更新也会中途停止，且不会自动恢复。",
     "confirmAction": "重启",
     "confirmBodyContinue_other": "有 {{count, number}} 个线程正在运行。rein 重启期间它们会暂停。在 {{version}} 上，大多数会自动继续，其余的会等你点按“继续”。"
   },
@@ -716,5 +719,18 @@
     "missedStart": "截取开始时 rein 尚未就绪，无法确定它属于哪个草稿。",
     "draftNotReady": "草稿仍在打开中，请重试。",
     "textTurnedOff": "应用文本已关闭，因此只附加了图片。"
+  },
+  "harnessPill": {
+    "updating": "正在更新 {{harness}}…",
+    "installing": "正在安装 {{harness}}…",
+    "several": "正在更新智能体…",
+    "updated": "{{harness}} 已更新",
+    "upToDate": "{{harness}} 已是最新",
+    "installed": "{{harness}} 已安装",
+    "updateFailed": "{{harness}} 更新失败",
+    "installFailed": "{{harness}} 安装失败",
+    "open": "打开 设置 → Harness",
+    "stillOutdated": "{{harness}} 仍需要更新",
+    "lost": "已无法跟踪 {{harness}}"
   }
 }

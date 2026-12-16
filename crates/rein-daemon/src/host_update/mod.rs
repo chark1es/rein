@@ -8,10 +8,11 @@
 //!
 //! Two backends do the work:
 //!
-//! - [`standalone::StandaloneBackend`]: a `reind` its service started
-//!   downloads and verifies the signed release like `reind update`, then
-//!   replaces its binary and exits with
-//!   [`crate::service::RESTART_EXIT_CODE`] so the service starts the new one;
+//! - [`standalone::StandaloneBackend`]: a standalone `reind` downloads and
+//!   verifies the signed release like `reind update`, then replaces its
+//!   binary and exits with [`crate::service::RESTART_EXIT_CODE`] so its
+//!   service starts the new one, or, when nothing would start it again,
+//!   restarts itself in place ([`in_place`], ADR-161);
 //! - [`desktop::DesktopChannel`]: the bundled daemon of a desktop app forwards
 //!   the request over its stdin/stdout to the app that started it, which runs
 //!   its own updater (ADR-043) and stops this daemon to install.
@@ -21,6 +22,7 @@
 
 pub mod availability;
 pub mod desktop;
+pub mod in_place;
 pub mod standalone;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -124,22 +126,32 @@ pub trait ActiveTurns: Send + Sync {
         false
     }
 
-    /// Harness installs running or waiting on this machine (ADR-138). A
-    /// restart kills an install's whole process tree mid-write, which can
-    /// leave a global package half-written, so they always count, even where
-    /// turns continue after a restart.
+    /// Harness installs and updates running or waiting on this machine
+    /// (ADR-138). A restart kills an install's whole process tree mid-write,
+    /// which can leave a global package half-written, so they always count,
+    /// even where turns continue after a restart.
     async fn running_installs(&self) -> usize {
         0
     }
+
+    /// Closes this machine to new installs and updates for a restart, in
+    /// the same step as their count (ADR-161): `Err` with the count when
+    /// some run or wait and `force` (the person agreed) is false.
+    fn close_installs(&self, _force: bool) -> Result<(), usize> {
+        Ok(())
+    }
+
+    /// Opens it again after a restart that did not happen.
+    fn reopen_installs(&self) {}
 }
 
 /// The work a restart of this machine would stop: the turns, and the harness
-/// installs (ADR-138).
+/// installs and updates (ADR-138, ADR-161).
 pub struct RestartWork {
     /// The running turns, and whether they continue after a restart.
     pub turns: Arc<dyn ActiveTurns>,
-    /// The harness installs running or waiting.
-    pub installs: Arc<crate::harness_versions::HarnessVersionService>,
+    /// The harness installs and updates running or waiting.
+    pub installs: Arc<crate::harness_versions::MachineInstalls>,
 }
 
 #[async_trait]
@@ -153,7 +165,15 @@ impl ActiveTurns for RestartWork {
     }
 
     async fn running_installs(&self) -> usize {
-        self.installs.installs_in_flight().await
+        self.installs.in_flight()
+    }
+
+    fn close_installs(&self, force: bool) -> Result<(), usize> {
+        self.installs.close_for_restart(force)
+    }
+
+    fn reopen_installs(&self) {
+        self.installs.reopen();
     }
 }
 
@@ -170,19 +190,97 @@ impl ActiveTurns for crate::threads::ThreadManager {
     }
 }
 
-/// Asks `serve` to stop and exit with the restart code.
+/// Asks `serve` to stop and exit with the restart code, or to restart in
+/// place on the binary it names (ADR-161).
+///
+/// It also keeps whether this process was told to stop, for good: a stop
+/// wins over a restart in place whenever it arrives. The stop, publishing a
+/// restart in place and the handover note are taken under one lock, so a
+/// commit that finishes after a stop never hands over, and a stop after the
+/// handover is published always leaves the watcher a stop note.
 #[derive(Default)]
 pub struct RestartSignal {
     requested: AtomicBool,
+    stopping: AtomicBool,
+    in_place: Mutex<Option<in_place::Handoff>>,
     notify: Notify,
 }
 
+/// Whether [`RestartSignal::hand_over`] wrote the handover note.
+#[derive(Debug)]
+pub enum HandedOver {
+    /// The `exec` note is written: `exec` now.
+    Written,
+    /// A stop came first: the stop note stands, exit.
+    Stopped,
+    /// The note could not be written.
+    Failed(std::io::Error),
+}
+
 impl RestartSignal {
+    fn handoff_slot(&self) -> MutexGuard<'_, Option<in_place::Handoff>> {
+        self.in_place
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Asks for the restart. The permit is kept, so a `wait` that starts
     /// later still returns.
     pub fn request(&self) {
         self.requested.store(true, Ordering::SeqCst);
         self.notify.notify_one();
+    }
+
+    /// Asks for a restart in place on the binary `handoff` names
+    /// ([`in_place::restart`]). `Err` gives it back when this process was
+    /// already told to stop: nothing is asked, and the caller undoes the
+    /// install.
+    pub fn request_in_place(
+        &self,
+        handoff: in_place::Handoff,
+    ) -> Result<(), Box<in_place::Handoff>> {
+        let mut slot = self.handoff_slot();
+        if self.stopping() {
+            return Err(Box::new(handoff));
+        }
+        *slot = Some(handoff);
+        drop(slot);
+        self.request();
+        Ok(())
+    }
+
+    /// The restart in place asked for, if one was.
+    pub fn in_place(&self) -> Option<in_place::Handoff> {
+        self.handoff_slot().clone()
+    }
+
+    /// This process was told to stop (a stop signal): it stays stopping. A
+    /// restart in place already asked for leaves its watcher the stop note
+    /// ([`in_place::stand_down`]), even after the `exec` note.
+    pub fn stop(&self) {
+        let slot = self.handoff_slot();
+        self.stopping.store(true, Ordering::SeqCst);
+        if let Some(handoff) = slot.as_ref() {
+            in_place::stand_down(handoff);
+        }
+    }
+
+    /// Whether this process was told to stop.
+    pub fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
+    /// Writes the `exec` handover note with `write`, unless a stop came
+    /// first; a stop after it overwrites it ([`Self::stop`]).
+    pub fn hand_over(&self, write: impl FnOnce() -> std::io::Result<()>) -> HandedOver {
+        let _slot = self.handoff_slot();
+        if self.stopping() {
+            return HandedOver::Stopped;
+        }
+        match write() {
+            Ok(()) => HandedOver::Written,
+            Err(error) => HandedOver::Failed(error),
+        }
     }
 
     /// Whether a restart was asked for.
@@ -430,35 +528,51 @@ impl HostUpdateService {
         // continues threads after restarts (ADR-117): nothing to agree to. A
         // harness install never continues, so it is asked about like a turn
         // that would stop (ADR-138).
+        let refuse = |count: usize| {
+            Some(HostUpdateFailure::ActiveTurns {
+                count: u32::try_from(count).unwrap_or(u32::MAX),
+            })
+        };
         if !stop_running_turns {
             let turns = if self.turns.continue_after_restart().await {
                 0
             } else {
                 self.turns.active_turns().await
             };
-            let count = turns + self.turns.running_installs().await;
-            if count > 0 {
-                return Some(HostUpdateFailure::ActiveTurns {
-                    count: u32::try_from(count).unwrap_or(u32::MAX),
-                });
+            if turns > 0 {
+                return refuse(turns + self.turns.running_installs().await);
             }
         }
         {
             let mut inner = self.lock();
             // Claimed under the lock: a cancel or a second commit meanwhile
-            // wins or loses here, never both.
-            match &inner.flight {
+            // wins or loses here, never both. The flight is checked again
+            // before admission closes, so a commit that loses never touches
+            // the admission the winner closed (ADR-161).
+            let refusal = match &inner.flight {
                 Flight::Prepared {
                     request_id: prepared,
                     target_version,
                     expires,
                 } if *prepared == request_id
                     && *target_version == target
-                    && *expires > Instant::now() => {}
-                Flight::Committing { .. } | Flight::Preparing { .. } => {
-                    return Some(HostUpdateFailure::Busy);
+                    && *expires > Instant::now() =>
+                {
+                    None
                 }
-                _ => return Some(HostUpdateFailure::NotPrepared),
+                Flight::Committing { .. } | Flight::Preparing { .. } => {
+                    Some(HostUpdateFailure::Busy)
+                }
+                _ => Some(HostUpdateFailure::NotPrepared),
+            };
+            if let Some(refusal) = refusal {
+                return Some(refusal);
+            }
+            // From here no new install or update starts on this machine: the
+            // count and the closing are one step, taken by the commit that
+            // owns the flight. Only that commit reopens it.
+            if let Err(installs) = self.turns.close_installs(stop_running_turns) {
+                return refuse(installs);
             }
             inner.flight = Flight::Committing {
                 request_id: request_id.clone(),
@@ -483,6 +597,8 @@ impl HostUpdateService {
                 // by reconnecting.
                 Ok(_) => {}
                 Err((failure, detail)) => {
+                    // Nothing restarts: installs and updates may start again.
+                    service.turns.reopen_installs();
                     {
                         let mut inner = service.lock();
                         if matches!(
@@ -559,6 +675,12 @@ pub struct LaunchEnv {
     pub windows_launcher: Option<String>,
     /// `XPC_SERVICE_NAME`: the launchd job that started this process.
     pub launchd_job: Option<String>,
+    /// Started to take over from a daemon that is exiting
+    /// ([`in_place::HANDOFF_ENV`]): the data-folder lock waits for it.
+    pub handoff: bool,
+    /// Started by a restart in place: the file to say it serves in
+    /// ([`in_place::READY_ENV`]).
+    pub ready_file: Option<std::path::PathBuf>,
 }
 
 /// The variable the desktop app sets when it holds the daemon's stdin and
@@ -570,7 +692,7 @@ pub const DESKTOP_CONTROL_STDIO: &str = "stdio";
 
 static LAUNCH: OnceLock<LaunchEnv> = OnceLock::new();
 
-/// Reads the launch variables once and removes the two rein sets, so the
+/// Reads the launch variables once and removes the ones rein sets, so the
 /// harnesses this daemon starts do not inherit them. With the desktop app's
 /// control channel, it also takes stdin away from every future child.
 ///
@@ -583,11 +705,15 @@ pub unsafe fn capture_launch_env() {
         desktop_control: read(DESKTOP_CONTROL_ENV).as_deref() == Some(DESKTOP_CONTROL_STDIO),
         windows_launcher: read(crate::service::WINDOWS_LAUNCHER_ENV),
         launchd_job: read("XPC_SERVICE_NAME"),
+        handoff: read(in_place::HANDOFF_ENV).is_some(),
+        ready_file: read(in_place::READY_ENV).map(std::path::PathBuf::from),
     };
     // SAFETY: the caller guarantees no other thread reads the environment.
     unsafe {
         std::env::remove_var(DESKTOP_CONTROL_ENV);
         std::env::remove_var(crate::service::WINDOWS_LAUNCHER_ENV);
+        std::env::remove_var(in_place::HANDOFF_ENV);
+        std::env::remove_var(in_place::READY_ENV);
     }
     if env.desktop_control {
         // The channel's stdin moves to a handle only its reader holds, and
@@ -928,6 +1054,14 @@ mod tests {
         async fn running_installs(&self) -> usize {
             self.installs
         }
+
+        fn close_installs(&self, force: bool) -> Result<(), usize> {
+            if self.installs > 0 && !force {
+                Err(self.installs)
+            } else {
+                Ok(())
+            }
+        }
     }
 
     /// A harness install holding the machine's install slot is asked about
@@ -954,6 +1088,82 @@ mod tests {
             // The refusal kept the preparation; a yes goes ahead.
             assert_eq!(service.commit("r1".into(), true).await, None);
         }
+    }
+
+    /// Turns that both commits count at the same moment, so neither has
+    /// claimed the flight when the other checks it.
+    struct MeetingTurns(tokio::sync::Barrier);
+
+    #[async_trait]
+    impl ActiveTurns for MeetingTurns {
+        async fn active_turns(&self) -> usize {
+            self.0.wait().await;
+            0
+        }
+    }
+
+    /// A commit that loses to another for the same preparation leaves the
+    /// winner's closed admission alone: no install starts while the winner
+    /// replaces the binary and restarts (ADR-161).
+    #[tokio::test]
+    async fn a_losing_commit_never_reopens_the_winners_install_gate() {
+        let fake = Fake::new(SelfUpdateMethod::Daemon);
+        // The winner stays mid-install for the whole test.
+        *fake.commit_gate.lock().unwrap() = true;
+        let installs = crate::harness_versions::MachineInstalls::new();
+        let service = HostUpdateService::new(
+            Arc::clone(&fake) as Arc<dyn Backend>,
+            Arc::new(RestartWork {
+                turns: Arc::new(MeetingTurns(tokio::sync::Barrier::new(2))),
+                installs: Arc::clone(&installs),
+            }),
+            Arc::new(RestartSignal::default()),
+        );
+        prepared(&service, "r1").await;
+        let (first, second) = tokio::join!(
+            service.commit("r1".into(), false),
+            service.commit("r1".into(), false)
+        );
+        let mut results = [first, second];
+        results.sort_by_key(Option::is_some);
+        assert_eq!(results, [None, Some(HostUpdateFailure::Busy)]);
+        assert!(
+            installs.admit().is_err(),
+            "admission stays closed for the commit that won"
+        );
+        fake.commit_release.notify_one();
+    }
+
+    /// A backend commit that fails opens the machine to installs again,
+    /// through the service itself.
+    #[tokio::test]
+    async fn a_failed_commit_reopens_the_machine_to_installs() {
+        let fake = Fake::new(SelfUpdateMethod::Daemon);
+        *fake.commit.lock().unwrap() = Some(Err((HostUpdateFailure::InstallFailed, None)));
+        *fake.commit_gate.lock().unwrap() = true;
+        let installs = crate::harness_versions::MachineInstalls::new();
+        let service = HostUpdateService::new(
+            Arc::clone(&fake) as Arc<dyn Backend>,
+            Arc::new(RestartWork {
+                turns: Arc::new(Turns(0)),
+                installs: Arc::clone(&installs),
+            }),
+            Arc::new(RestartSignal::default()),
+        );
+        prepared(&service, "r1").await;
+        let mut events = service.subscribe();
+        assert_eq!(service.commit("r1".into(), false).await, None);
+        assert!(installs.admit().is_err(), "closed while it installs");
+        fake.commit_release.notify_one();
+        loop {
+            if matches!(
+                next(&mut events).await.state,
+                HostUpdateStage::Failed { .. }
+            ) {
+                break;
+            }
+        }
+        assert!(installs.admit().is_ok(), "open again after the failure");
     }
 
     #[tokio::test]
@@ -1049,5 +1259,67 @@ mod tests {
             .await
             .expect("returns at once");
         assert!(signal.requested());
+    }
+
+    /// GPT r3 P2-1: a stop stays. A restart in place asked for after it is
+    /// refused (the commit undoes its install), and a handover after it is
+    /// never written.
+    #[test]
+    fn a_stop_wins_over_a_later_restart_in_place_and_handover() {
+        let dir = tempfile::tempdir().unwrap();
+        let handoff = in_place::Handoff::new(
+            dir.path().join("reind"),
+            "2.0.0".into(),
+            "1.0.0".into(),
+            "ab".into(),
+            dir.path().join(standalone::RECORD_FILE),
+        );
+        let signal = RestartSignal::default();
+        signal.stop();
+        assert!(signal.stopping());
+        assert!(signal.request_in_place(handoff.clone()).is_err());
+        assert!(!signal.requested());
+        assert_eq!(signal.in_place(), None);
+        assert!(matches!(
+            signal.hand_over(|| panic!("never written after a stop")),
+            HandedOver::Stopped
+        ));
+    }
+
+    /// A stop after the restart in place was asked for, even after the
+    /// `exec` note, leaves the watcher the stop note.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_after_the_handover_leaves_the_stop_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let handoff = in_place::Handoff::new(
+            dir.path().join("reind"),
+            "2.0.0".into(),
+            "1.0.0".into(),
+            "ab".into(),
+            dir.path().join(standalone::RECORD_FILE),
+        );
+        let signal = RestartSignal::default();
+        signal.request_in_place(handoff.clone()).unwrap();
+        let note = || {
+            serde_json::from_slice::<in_place::HandoverNote>(
+                &std::fs::read(&handoff.handover).unwrap(),
+            )
+            .unwrap()
+        };
+        assert!(matches!(
+            signal.hand_over(|| in_place::write_note(
+                &handoff.handover,
+                &in_place::HandoverNote {
+                    pid: std::process::id(),
+                    kind: in_place::HandoverKind::Exec,
+                }
+            )),
+            HandedOver::Written
+        ));
+        assert_eq!(note().kind, in_place::HandoverKind::Exec);
+        signal.stop();
+        assert_eq!(note().kind, in_place::HandoverKind::Stop);
+        assert_eq!(note().pid, std::process::id());
     }
 }

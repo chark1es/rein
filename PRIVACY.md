@@ -142,7 +142,10 @@ it and keeps it only in memory; nothing about it reaches the rein server.
   model, app version and error codes.
 - **GitHub.** The desktop app and daemon download updates and release
   information from GitHub. The daemon also asks the public npm registry which
-  versions of agent tools are available.
+  versions of agent tools are available. When you install or update an agent
+  tool from rein, that machine's own package manager (npm, bun, pnpm, Yarn or
+  Homebrew), the tool's own updater or its vendor's installer downloads it from
+  its usual source, as it would from a terminal.
 
 We don't sell your data, and we don't share it with anyone else, except where
 the law requires it.

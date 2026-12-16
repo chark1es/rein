@@ -9,8 +9,24 @@ import { store } from "@/lib/store/appStore";
 
 vi.mock("@/lib/toast", () => ({ pushToast: vi.fn() }));
 
-/** The local daemon's answer to the restart check: nothing running. */
-const listThreads = vi.hoisted(() => vi.fn(async () => ({ type: "threads", threads: [] })));
+/**
+ * The local daemon's answers to the restart check: nothing running, and the
+ * install hold taken (ADR-161) unless `installs` run.
+ */
+const daemon = vi.hoisted(() => ({ installs: 0 }));
+const listThreads = vi.hoisted(() =>
+  vi.fn(async (body: { type: string }): Promise<unknown> => {
+    if (body.type === "hold_installs_for_restart") {
+      return {
+        type: "install_hold",
+        held: daemon.installs === 0,
+        installs_running: daemon.installs,
+      };
+    }
+    if (body.type === "release_install_hold") return { type: "ack" };
+    return { type: "threads", threads: [] };
+  }),
+);
 vi.mock("@/lib/store/appStore", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/store/appStore")>()),
   getClient: () => ({ request: listThreads }),
@@ -71,6 +87,7 @@ function pill(): string {
 
 beforeEach(() => {
   resetAppUpdateStoreForTests();
+  daemon.installs = 0;
   // The local daemon is connected and idle unless a test says otherwise.
   const current = store.getState();
   store.setState({
@@ -186,8 +203,61 @@ describe("SidebarUpdatePill", () => {
     store.setState({ ...current, connection: { ...current.connection, status: "offline" } });
     render(<AppUpdateRestartDialog />);
     await act(() => requestAppRestart());
+    // Nothing could be counted: the question names installs too (GPT r4 P2).
     expect(
-      screen.getByText("Running agents on this computer will stop, and rein comes back on 1.1.0."),
+      screen.getByText(
+        "Running agents on this computer will stop, and rein comes back on 1.1.0. Any agent install or update running here stops halfway too, and won't resume on its own.",
+      ),
+    ).toBeTruthy();
+    expect(active.install).not.toHaveBeenCalled();
+  });
+
+  /**
+   * GPT r4 P2: a Codex turn runs while another device installs OpenCode
+   * here. The turn pauses and continues; the install does not, and the
+   * question says so before the person agrees.
+   */
+  it("names a running install next to a turn that continues", async () => {
+    const active = bridge();
+    connectAppUpdateBridgeForTests(active);
+    applyUpdateState(ready);
+    daemon.installs = 1;
+    listThreads.mockResolvedValueOnce({
+      type: "threads",
+      threads: [{ active_turn_id: "turn_a" }],
+    } as never);
+    store.setState({ ...store.getState(), continueAfterRestart: true });
+    render(<AppUpdateRestartDialog />);
+    await act(() => requestAppRestart());
+    expect(
+      screen.getByText(
+        "1 thread is running. It pauses while rein restarts. On 1.1.0 it continues on its own, or waits for you to press Continue if it can’t. 1 agent install is running here too. Restarting stops it halfway, and it won't resume on its own.",
+      ),
+    ).toBeTruthy();
+    expect(active.install).not.toHaveBeenCalled();
+    // The count came from the hold request; the daemon refused it, so
+    // nothing is left to give back.
+    const types = listThreads.mock.calls.map(([body]) => body.type);
+    expect(types).toContain("hold_installs_for_restart");
+    await act(() => setLocalePreference("ja"));
+    expect(
+      screen.getByText(
+        "1 件のスレッドが実行中です。rein の再起動中は一時停止します。1.1.0 では、ほとんどは自動で続行し、残りは「続行」を押すまで待機します。このコンピューターでは 1 件のエージェントのインストールも実行中です。再起動すると途中で停止し、自動では再開しません。",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("says the restart stops an agent install running on this computer", async () => {
+    const active = bridge();
+    connectAppUpdateBridgeForTests(active);
+    applyUpdateState(ready);
+    daemon.installs = 1;
+    render(<AppUpdateRestartDialog />);
+    await act(() => requestAppRestart());
+    expect(
+      screen.getByText(
+        "1 agent install is running on this computer. Restarting stops it halfway, and rein comes back on 1.1.0.",
+      ),
     ).toBeTruthy();
     expect(active.install).not.toHaveBeenCalled();
   });

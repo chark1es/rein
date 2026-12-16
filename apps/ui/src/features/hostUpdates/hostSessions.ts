@@ -18,6 +18,7 @@ import { mintRelayUrlFor } from "@/features/remote/session";
 import { machineAdmitted } from "@/features/remote/switchGate";
 import type {
   ClientRequest,
+  HarnessSetupEvent,
   HarnessUpdateEvent,
   HostUpdateEvent,
   MachineSummary,
@@ -47,6 +48,8 @@ export interface HostSession {
   onHostUpdate(listener: (event: HostUpdateEvent) => void): () => void;
   /** Harness update output on that machine (ADR-138). */
   onHarnessEvent(listener: (event: HarnessUpdateEvent) => void): () => void;
+  /** Harness install progress on that machine (ADR-161). */
+  onHarnessSetupEvent(listener: (event: HarnessSetupEvent) => void): () => void;
   /** Every later handshake, after the daemon restarted. */
   onReady(listener: (info: ReadyInfo) => void): () => void;
   onStatus(listener: (snapshot: ConnectionSnapshot) => void): () => void;
@@ -85,6 +88,7 @@ export function clientSession(client: ReinClient): HostSession {
     request: (body, options) => client.request(body, options),
     onHostUpdate: (listener) => client.onHostUpdateEvent(listener),
     onHarnessEvent: (listener) => client.onHarnessEvent(listener),
+    onHarnessSetupEvent: (listener) => client.onHarnessSetupEvent(listener),
     onReady: (listener) => client.onReady(listener),
     onStatus: (listener) => client.onStatus(listener),
     close() {
@@ -130,6 +134,7 @@ export function borrowedSession(client: ReinClient): HostSession {
     request: (body, options) => client.request(body, options),
     onHostUpdate: (listener) => keep(client.onHostUpdateEvent(listener)),
     onHarnessEvent: (listener) => keep(client.onHarnessEvent(listener)),
+    onHarnessSetupEvent: (listener) => keep(client.onHarnessSetupEvent(listener)),
     onReady: (listener) => keep(client.onReady(listener)),
     onStatus: (listener) => keep(client.onStatus(listener)),
     close() {

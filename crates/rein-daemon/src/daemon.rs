@@ -63,6 +63,34 @@ impl Drop for DataDirLock {
 
 impl DataDirLock {
     pub(crate) fn acquire(data_dir: &std::path::Path) -> anyhow::Result<Self> {
+        // A daemon started to take over from one restarting in place waits
+        // for that one to exit (ADR-161); any other start fails at once.
+        let wait = if crate::host_update::launch_env().handoff {
+            crate::host_update::in_place::HANDOFF_WAIT
+        } else {
+            std::time::Duration::ZERO
+        };
+        Self::acquire_waiting(data_dir, wait)
+    }
+
+    /// Takes the lock, trying again for up to `wait` while another process
+    /// holds it.
+    fn acquire_waiting(
+        data_dir: &std::path::Path,
+        wait: std::time::Duration,
+    ) -> anyhow::Result<Self> {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match Self::try_acquire(data_dir) {
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn try_acquire(data_dir: &std::path::Path) -> anyhow::Result<Self> {
         // The 1.x name on purpose: a 2.x daemon and a 1.x daemon on the same
         // folder must exclude each other (ADR-066).
         let path = data_dir.join(crate::legacy::LEGACY_DAEMON_LOCK_FILE);
@@ -367,6 +395,9 @@ impl DaemonBuilder {
         // second process on the same directory must not adopt or clear what
         // the first one owns.
         let data_lock = DataDirLock::acquire(&self.config.data_dir)?;
+        // A restart in place waits for a slow start (a migration) from here
+        // while this process lives (ADR-161).
+        crate::host_update::in_place::announce_started();
         // Resolve the daemon-owned setting once: it decides whether the secure
         // transport is exposed on a LAN interface and is persisted so the CLI
         // and the desktop agree.
@@ -1127,15 +1158,20 @@ impl DaemonBuilder {
                 .as_deref(),
         ));
         // Installing and signing in harnesses from the Welcome page (ADR-116).
-        let harness_setup = Arc::new(crate::harness_setup::HarnessSetupService::new(
-            Arc::clone(&catalog),
-            Arc::new(crate::harness_setup::ProcessSetupRunner),
-            Arc::new(crate::harness_setup::DaemonSetupChanged {
-                versions: Arc::clone(&harness_versions),
-                models: Arc::clone(&harness_models),
-                hosts: Arc::clone(&hosts),
-            }),
-        ));
+        // Its installs share the machine's slot and restart count with
+        // harness updates (ADR-161).
+        let harness_setup = Arc::new(
+            crate::harness_setup::HarnessSetupService::new(
+                Arc::clone(&catalog),
+                Arc::new(crate::harness_setup::ProcessSetupRunner),
+                Arc::new(crate::harness_setup::DaemonSetupChanged {
+                    versions: Arc::clone(&harness_versions),
+                    models: Arc::clone(&harness_models),
+                    hosts: Arc::clone(&hosts),
+                }),
+            )
+            .with_machine_installs(harness_versions.machine_installs()),
+        );
         let account_limits = crate::account_limits::AccountLimitService::new(
             Arc::clone(&catalog),
             Arc::clone(&hosts),
@@ -1159,7 +1195,7 @@ impl DaemonBuilder {
             &self.config.data_dir,
             Arc::new(crate::host_update::RestartWork {
                 turns: Arc::clone(&manager) as Arc<dyn crate::host_update::ActiveTurns>,
-                installs: Arc::clone(&harness_versions),
+                installs: harness_versions.machine_installs(),
             }),
         )
         .await;
@@ -1382,6 +1418,11 @@ impl Daemon {
     /// Harness model detection and cache (tests and diagnostics).
     pub fn harness_models(&self) -> Arc<crate::harness_models::HarnessModelService> {
         Arc::clone(&self.harness_models)
+    }
+
+    /// This machine's harness install admission (tests and diagnostics).
+    pub fn harness_installs(&self) -> Arc<crate::harness_versions::MachineInstalls> {
+        self.harness_versions.machine_installs()
     }
 
     /// Remote updates of this machine (ADR-095).
@@ -2430,6 +2471,16 @@ async fn watch_direct_pairing(
 /// adapter lands; this function deliberately contains no fake adapter.
 pub async fn serve(config: Config) -> anyhow::Result<()> {
     rein_harness::resources::initialize();
+    // A daemon taking over from a restart in place listens for a stop from
+    // its first moments, before its data folder and any migration: a stop
+    // then is a stop its watcher honours, not a failed start that brings the
+    // previous version back (ADR-161). Any other start listens once bound.
+    let stops = Arc::new(Stops::default());
+    if crate::host_update::launch_env().ready_file.is_some() {
+        stops
+            .listen(crate::supervisor::ShutdownSignal::install())
+            .await;
+    }
     // The one place a daemon manages the person's own skill folders.
     let mut builder = DaemonBuilder::new(config).with_skills_home(SkillsHome::User);
     builder.proxy_files = dirs::home_dir().map(|home| {
@@ -2480,6 +2531,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     });
     let models = daemon.harness_models();
     let restart = daemon.host_updates().restart_signal();
+    let _ = stops.restart.set(Arc::clone(&restart));
     let bound = daemon.bind().await?;
     // Detect every harness's models as soon as the daemon is up, so the
     // first picker opens on a fresh list. Reads are answered from the cache
@@ -2487,18 +2539,37 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     models.start();
     // Listening for SIGTERM before saying it is ready: from that line on, a
     // stop is graceful (a signal before the listener would kill it outright).
-    let shutdown = crate::supervisor::ShutdownSignal::install();
+    if !stops.listening() {
+        stops
+            .listen(crate::supervisor::ShutdownSignal::install())
+            .await;
+    }
     tracing::info!(addr = %bound.local_addr(), "reind ready");
+    // A restart in place hands over only once this daemon serves (ADR-161).
+    stops.serving();
     let stop = Arc::clone(&restart);
+    // A stop signal, even one that arrives while an update's restart is
+    // already shutting the daemon down, means stop: never start the new
+    // binary after it (ADR-161). One listener, for the rest of the process:
+    // the stop stays in the restart signal, which a commit finishing later
+    // and the restart itself read again.
+    let stop_seen = Arc::clone(&stops.seen);
     bound
         .serve(async move {
             tokio::select! {
-                () = shutdown.recv() => {}
-                () = stop.wait() => tracing::info!("stopping to start the updated reind"),
+                () = stop_seen.notified() => {}
+                () = stop.wait() => {
+                    tracing::info!("stopping to start the updated reind");
+                }
             }
         })
         .await?;
-    if restart.requested() {
+    let exit = after_serve(restart.requested(), restart.stopping());
+    if exit == AfterServe::Exit && restart.requested() {
+        // The stop left a restart in place's watcher its note.
+        tracing::info!("stopped during an update; nothing is started");
+    }
+    if exit == AfterServe::Restart {
         rein_harness::resources::shutdown();
         // This exit skips `main`'s own: end the git trees still running
         // first, as it would (ADR-099).
@@ -2506,10 +2577,101 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         if ended > 0 {
             tracing::info!(ended, "ended child processes still running at exit");
         }
+        // Nothing would start this daemon again: it starts the new binary
+        // itself (ADR-161).
+        if let Some(handoff) = restart.in_place() {
+            tracing::info!(
+                path = %handoff.current.display(),
+                "restarting in place on the updated reind"
+            );
+            crate::host_update::in_place::restart(&handoff, &restart);
+        }
         // A failure code, so the service starts the new binary (ADR-095).
         std::process::exit(crate::service::RESTART_EXIT_CODE);
     }
     Ok(())
+}
+
+/// The stop signal as `serve` follows it, from before the daemon serves.
+#[derive(Default)]
+struct Stops {
+    /// Set once the daemon serves, under the lock a stop before then takes.
+    serving: std::sync::Mutex<bool>,
+    /// A listener is installed.
+    listening: std::sync::atomic::AtomicBool,
+    /// Where a stop goes once the daemon serves.
+    restart: std::sync::OnceLock<Arc<crate::host_update::RestartSignal>>,
+    /// Told when a stop came after the daemon served.
+    seen: Arc<tokio::sync::Notify>,
+}
+
+impl Stops {
+    fn listening(&self) -> bool {
+        self.listening.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Follows `shutdown` for the rest of the process. A stop before the
+    /// daemon serves ends it at once, with a "stopped" note for a restart
+    /// in place's watcher; after, it goes to the restart signal and `serve`.
+    ///
+    /// Returns once the listener runs: a task only spawned could wait behind
+    /// a worker that blocks next (the data-folder lock's wait, a migration).
+    async fn listen(self: &Arc<Self>, shutdown: crate::supervisor::ShutdownSignal) {
+        self.listening
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let stops = Arc::clone(self);
+        let (running, started) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _ = running.send(());
+            shutdown.recv().await;
+            {
+                let serving = stops
+                    .serving
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !*serving {
+                    crate::host_update::in_place::announce_stopped();
+                    tracing::info!("stopped before serving");
+                    std::process::exit(0);
+                }
+            }
+            if let Some(restart) = stops.restart.get() {
+                restart.stop();
+            }
+            stops.seen.notify_one();
+        });
+        let _ = started.await;
+    }
+
+    /// The daemon serves: says so to a restart in place's watcher, under the
+    /// lock a stop before serving takes, so the two never cross.
+    fn serving(&self) {
+        let mut serving = self
+            .serving
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::host_update::in_place::announce_ready();
+        *serving = true;
+    }
+}
+
+/// What `serve` does once its shutdown is over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterServe {
+    /// Return: the process exits normally.
+    Exit,
+    /// Start the updated binary (the service, or in place).
+    Restart,
+}
+
+/// A stop signal wins over an update's restart, whenever it arrived: the
+/// person asked the daemon to stop (ADR-161).
+fn after_serve(restart_requested: bool, stop_signalled: bool) -> AfterServe {
+    if restart_requested && !stop_signalled {
+        AfterServe::Restart
+    } else {
+        AfterServe::Exit
+    }
 }
 
 /// The thread manager as the load sampler's list of agents (ADR-140).
@@ -2525,6 +2687,33 @@ impl crate::host_load::AgentSource for ManagerAgents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_signal_wins_over_an_update_restart() {
+        assert_eq!(after_serve(true, false), AfterServe::Restart);
+        assert_eq!(after_serve(true, true), AfterServe::Exit);
+        assert_eq!(after_serve(false, true), AfterServe::Exit);
+        assert_eq!(after_serve(false, false), AfterServe::Exit);
+    }
+
+    /// A daemon taking over from one restarting in place waits for its
+    /// data-folder lock; any other start fails at once.
+    #[test]
+    fn a_handed_over_start_waits_for_the_data_folder_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = DataDirLock::acquire_waiting(dir.path(), std::time::Duration::ZERO).unwrap();
+        assert!(
+            DataDirLock::acquire_waiting(dir.path(), std::time::Duration::ZERO).is_err(),
+            "a plain start fails at once"
+        );
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(held);
+        });
+        DataDirLock::acquire_waiting(dir.path(), std::time::Duration::from_secs(10))
+            .expect("the handed-over start gets it once released");
+        release.join().unwrap();
+    }
 
     fn bound(addr: &str) -> (SocketAddr, server::ListenerKind) {
         let addr: SocketAddr = addr.parse().expect("address");

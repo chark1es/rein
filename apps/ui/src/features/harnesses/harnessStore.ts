@@ -9,6 +9,8 @@ import type {
   AcpAgentProbe,
   AcpAgentSpec,
   HarnessUpdateEvent,
+  HarnessUpdateOutcome,
+  HarnessUpdateReason,
   HarnessVersionInfo,
   ProtoError,
 } from "@/gen";
@@ -17,12 +19,18 @@ import { clientProto, ReinRequestError, toProtoError } from "@/lib/client/errors
 import { onHarnessFrame } from "@/lib/client/frames";
 import { onClientChange } from "@/lib/store/appStore";
 import type { MachineKey } from "@/lib/store/machines";
+import { ensureHarnessActivity, followHarnessClient } from "./harnessActivity";
 
 export type HarnessResult = {
   ok: boolean;
+  /** rein's own sentence (the daemon's, in English); the log keeps it under the translated words. */
   message: string;
   /** This app lost track of the update (its connection dropped); not a failure. */
   interrupted?: boolean;
+  /** How an update ended, from a daemon that says (ADR-161). */
+  outcome?: HarnessUpdateOutcome;
+  /** Why it did not update, as a code this app words itself (ADR-161). */
+  reason?: HarnessUpdateReason;
 };
 
 export type HarnessState = {
@@ -72,11 +80,41 @@ const initialState: HarnessState = {
 
 type Listener = () => void;
 
+/**
+ * Update methods rein runs itself (ADR-043, ADR-161). A method a newer daemon
+ * adds is not runnable here until this view knows it.
+ */
+const RUNNABLE_METHODS: ReadonlySet<HarnessVersionInfo["method"]["kind"]> = new Set([
+  "self_update",
+  "npm",
+  "bun",
+  "pnpm",
+  "yarn",
+  "homebrew",
+]);
+
+/** Whether rein can run this harness's update method itself. */
+export function harnessRunnable(row: HarnessVersionInfo): boolean {
+  return RUNNABLE_METHODS.has(row.method.kind);
+}
+
 /** Whether rein can run this harness's update itself (Update now). */
 export function harnessUpdatable(row: HarnessVersionInfo): boolean {
-  const runnable =
-    row.method.kind === "self_update" || row.method.kind === "npm" || row.method.kind === "bun";
-  return row.update_available && runnable;
+  return row.update_available && harnessRunnable(row);
+}
+
+/**
+ * Whether a missing harness can be installed from here (ADR-161):
+ * `available` when its machine runs a vendor installer for it, `unknown`
+ * when it knows none, `older` when its daemon predates the offer and must be
+ * updated first. `null` for a harness that is installed.
+ */
+export function harnessInstallOffer(
+  row: HarnessVersionInfo,
+): "available" | "unknown" | "older" | null {
+  if (row.installed !== null || row.version_timed_out === true) return null;
+  if (!row.install) return "older";
+  return row.install.kind === "available" ? "available" : "unknown";
 }
 
 /** Harnesses whose installed copy is older than the registry's. */
@@ -94,7 +132,12 @@ function protoMessage(error: unknown): string {
  * computer through `storeForComputer`; the module's own exports below are the
  * instance for the computer in front.
  */
-export function createHarnessStore(clientOf: () => ReinClient, front = true) {
+export function createHarnessStore(
+  clientOf: () => ReinClient,
+  front = true,
+  /** Whether this store's computer is in front now: its handshakes drive the sidebar's pill. */
+  inFront: () => boolean = () => front,
+) {
   let state = initialState;
   const listeners = new Set<Listener>();
   let unsubscribeFrames: (() => void) | null = null;
@@ -183,6 +226,8 @@ export function createHarnessStore(clientOf: () => ReinClient, front = true) {
     // Update frames and front changes are the computer in front's; another
     // computer's store (Settings, ADR-159) only reads its own lists.
     if (!front || unsubscribeFrames) return;
+    // The sidebar's pill follows a run started from this page too (ADR-161).
+    ensureHarnessActivity();
     unsubscribeFrames = onHarnessFrame(applyHarnessEvent);
     // Another computer came to the front (ADR-115): the versions shown are
     // the last one's, so once read they are read again from it, and so are
@@ -206,6 +251,8 @@ export function createHarnessStore(clientOf: () => ReinClient, front = true) {
     let client: ReinClient | null = null;
     try {
       client = clientOf();
+      // The sidebar's pill follows the front client's handshakes (ADR-161).
+      if (inFront()) followHarnessClient(client);
       const response = await client.request({ type: "list_harness_versions" });
       if (response.type !== "harness_versions") {
         patch({ loading: false });
@@ -448,7 +495,7 @@ export type HarnessStore = ReturnType<typeof createHarnessStore>;
 const stores = perComputer((key, clientOf) => {
   // Update frames and front changes are wired once, below, for whichever
   // store is in front: this one takes none of its own.
-  const store = createHarnessStore(clientOf, false);
+  const store = createHarnessStore(clientOf, false, () => key === frontComputerKey());
   store.setFinishFollowed(() => key === frontComputerKey() && frontFinishFollowed());
   store.subscribeHarnesses(() => {
     if (key === frontComputerKey()) for (const listener of [...frontListeners]) listener();
@@ -470,6 +517,8 @@ let stopFrontEvents: (() => void) | null = null;
 
 /** Update frames go to the computer in front's store; a new front reads its own lists. */
 function ensureFrontEvents(): void {
+  // The sidebar's pill follows a run started from this page too (ADR-161).
+  ensureHarnessActivity();
   if (stopFrontEvents) return;
   const stopFrames = onHarnessFrame((event) => stores.front().applyHarnessEvent(event));
   // Another computer came to the front (ADR-115): its own store is shown now,
