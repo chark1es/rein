@@ -849,6 +849,7 @@ impl ClaudeStreamParser {
                                 started_at,
                                 completed_at: None,
                                 stats: None,
+                                is_command: None,
                                 mcp_app: None,
                             },
                         });
@@ -1009,6 +1010,7 @@ impl ClaudeStreamParser {
                             started_at,
                             completed_at: None,
                             stats: None,
+                            is_command: None,
                             mcp_app: None,
                         },
                     });
@@ -1175,6 +1177,7 @@ impl ClaudeStreamParser {
                     started_at: meta.started_at,
                     completed_at: Some(completed_at),
                     stats,
+                    is_command: None,
                     mcp_app: None,
                 },
             });
@@ -1183,7 +1186,11 @@ impl ClaudeStreamParser {
     }
 
     fn on_result(&mut self, frame: ResultFrame) -> Vec<HarnessEvent> {
-        let is_error = frame.is_error;
+        let context_full = matches!(
+            frame.terminal_reason.as_deref(),
+            Some("prompt_too_long" | "blocking_limit")
+        );
+        let is_error = frame.is_error || context_full;
         let usage = frame
             .usage
             .as_ref()
@@ -1196,18 +1203,24 @@ impl ClaudeStreamParser {
 
         let mut events = Vec::new();
         if is_error {
-            let text = frame.result.clone().unwrap_or_default();
+            let text = frame.result.as_deref().unwrap_or_default().trim();
+            // A blocking limit can also be a quota refusal. A rate event
+            // or a reset reported in the result takes precedence.
             if !self.limit_seen
-                && let Some(signal) = limit::detect_limit(&text, Utc::now())
+                && let Some(signal) = limit::detect_limit(text, Utc::now())
             {
                 self.limit_seen = true;
                 events.push(HarnessEvent::LimitHit {
                     reset_at: signal.reset_at,
                     auto_resume: signal.reset_at.is_some(),
                 });
-            } else if !self.error_seen && !self.limit_seen && !text.trim().is_empty() {
+            } else if !self.error_seen && !self.limit_seen && (context_full || !text.is_empty()) {
                 events.push(HarnessEvent::Error {
-                    message: truncate_chars(text.trim(), OUTPUT_PREVIEW_CHARS),
+                    message: if text.is_empty() {
+                        "Context window exceeded".into()
+                    } else {
+                        truncate_chars(text, OUTPUT_PREVIEW_CHARS)
+                    },
                     retryable: true,
                 });
             }
@@ -1774,6 +1787,8 @@ struct UserMessage {
 #[derive(Debug, Default, Deserialize)]
 struct ResultFrame {
     #[serde(default)]
+    terminal_reason: Option<String>,
+    #[serde(default)]
     subtype: Option<String>,
     #[serde(default)]
     is_error: bool,
@@ -1824,6 +1839,63 @@ struct RateLimitInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_refusals_keep_the_trimmed_result_or_use_a_fallback() {
+        for reason in ["prompt_too_long", "blocking_limit"] {
+            for (result, expected) in [
+                (
+                    "  Prompt is too long: 201000 tokens\n",
+                    "Prompt is too long: 201000 tokens",
+                ),
+                (" \n", "Context window exceeded"),
+            ] {
+                let mut parser = ClaudeStreamParser::new();
+                let events = parser.push_line(
+                    &serde_json::json!({
+                        "type":"result", "terminal_reason":reason, "result":result
+                    })
+                    .to_string(),
+                );
+                assert!(
+                    matches!(
+                        events.as_slice(),
+                        [HarnessEvent::Error { message, .. }, HarnessEvent::TurnCompleted { status: TurnStatus::Failed, .. }]
+                            if message == expected
+                    ),
+                    "{events:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn context_refusals_do_not_repeat_a_synthetic_error() {
+        for reason in ["prompt_too_long", "blocking_limit"] {
+            let mut parser = ClaudeStreamParser::new();
+            parser.note_prompt_sent();
+            let first = parser.push_line(
+                r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"Prompt is too long: 201000 tokens"}]}}"#,
+            );
+            assert!(matches!(first.as_slice(), [HarnessEvent::Error { .. }]));
+            let events = parser.push_line(
+                &serde_json::json!({
+                    "type":"result", "terminal_reason":reason, "result":"Prompt is too long"
+                })
+                .to_string(),
+            );
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [HarnessEvent::TurnCompleted {
+                        status: TurnStatus::Failed,
+                        ..
+                    }]
+                ),
+                "{events:?}"
+            );
+        }
+    }
 
     /// Two model requests (a tool call, then the answer), with the counters
     /// Claude Code 2.x streams for each and the result's turn total.

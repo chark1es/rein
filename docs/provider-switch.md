@@ -80,6 +80,48 @@ The thread's sidebar row keeps the providers it used before as a small stack beh
 logo ([thread-extras.md](thread-extras.md#thread-rows)). Moving a thread to another project uses the
 same fresh-session handoff ([thread-extras.md](thread-extras.md#move-to-project)).
 
+## What the next session receives
+
+A portable handoff uses the same history after a switch, an import that cannot
+resume, a fork that cannot copy the session, a rewind, or a full context window.
+Short conversations fit intact. In a long one, rein gives priority to the most
+recent question and reply, the original request, and recent tool outcomes.
+It keeps the selected entries in order, including partial replies from interrupted
+turns. A command can include its status and a short tail of its output. Reasoning,
+raw tool state and earlier attachments stay out. Your new message goes through
+in full with its attachments.
+
+The handoff lists every range it left out. An agent with
+[rein tools](outside-agents.md) enabled can use `rein__thread_read` to look up
+saved entries in this thread. The numbers count from one, including the
+request being retried if the first session accepted it. If a constraint is critical, repeat it in the
+new message. Codex receives the history as individual messages when supported.
+Other harnesses and older Codex versions get a block of text with the authors
+identified. If Codex might have received the history but failed to start the
+turn, the next attempt uses a fresh session to avoid sending it twice.
+
+## When the context is full
+
+If the harness rejects your request because the conversation filled its context
+window, rein starts a fresh session and tries that turn again once. A quiet line
+in the thread marks the change. You do not need to run `/compact`. A second
+refusal is shown as an error. If the request and attachments alone are too large,
+shorten the message, remove attachments or choose a model with a larger window.
+
+Terminals and delegated threads keep running. If replacing the session would
+stop work the harness still owns, rein leaves it running. Wait for that work to
+finish or stop it before trying again. If a request is waiting for approval,
+answer or dismiss it first.
+
+rein uses the model's reported window when available and otherwise assumes
+128,000 tokens. It budgets one token per UTF-8 byte of text, 8,192 per image and
+4,096 per other attachment. For instructions, tools and work, it reserves the
+larger of 16,000 tokens and a quarter of the window, up to half of a small
+window. During recovery the history gets up to `REIN_HANDOFF_BYTES`
+(default 16,000 bytes) from the room left after the request and reserve.
+If nothing fits, rein uses a short note from the reserve to point to the
+saved entries.
+
 ## Settings that carry over
 
 The permission mode, reasoning effort and fast tier follow the thread when the

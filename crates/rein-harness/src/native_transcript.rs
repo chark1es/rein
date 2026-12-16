@@ -499,6 +499,7 @@ fn codex_item(
                 started_at,
                 completed_at,
                 stats: None,
+                is_command: None,
                 mcp_app: None,
             },
         })

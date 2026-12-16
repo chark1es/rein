@@ -1237,7 +1237,7 @@
     },
     "harness": {
       "title": "Sustitución por harness",
-      "hint": "Desactivado significa que el harness conserva su propia credencial. No cambia nada en un harness que no actives.",
+      "hint": "Con una clave de acceso, rein actualiza los archivos de inicio de sesión que Codex, Claude Code y OpenCode comparten con otras herramientas en este equipo. Desactiva el enrutamiento para recuperar el acceso anterior. Antigravity y las rutas sin clave solo se aplican a las sesiones que inicia rein.",
       "routed": "Enrutado",
       "own": "Credencial propia",
       "routeLabel": "Enrutar {{harness}} a través de CLIProxyAPI",

@@ -27,7 +27,8 @@
 //!
 //! # Configuration
 //!
-//! rein never edits the user's `opencode.json`. The child receives a generated
+//! The daemon mirrors keyed CLIProxyAPI routing in opencode.json and auth.json
+//! for standalone tools (ADR-171). Each session also receives a generated
 //! `OPENCODE_CONFIG_CONTENT` document, which OpenCode merges over the user's
 //! global config. A CLIProxyAPI/custom provider is declared there from
 //! [`ENV_OPENCODE_BASE_URL`], [`ENV_OPENCODE_API_KEY`],

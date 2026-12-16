@@ -181,7 +181,7 @@ describe("the library pages in other languages", () => {
     await act(() => setLocalePreference("ja"));
 
     render(<McpPage />);
-    const main = screen.getByRole("main", { name: "MCP サーバーの詳細" });
+    const main = screen.getByRole("main", { name: "MCP サーバー" });
     const text = main.textContent ?? "";
     expect(text).toContain("github");
     expect(text).toContain("npx -y @modelcontextprotocol/server-github");

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { i18n } from "@/lib/i18n";
+import { ensureNamespaces, i18n, localePreference, setLocalePreference } from "@/lib/i18n";
 import { localizeThreadError } from "./threadErrors";
 
 const t = i18n.getFixedT("en", "thread");
@@ -16,6 +16,38 @@ describe("localizeThreadError", () => {
       "This harness now routes through Team proxy; choose one of its models.",
     );
     expect(localized.hint).toBe("Pick a model from the thread's model picker, then send again.");
+  });
+
+  it("translates each context refusal into Spanish and hides the generic hint", async () => {
+    const previous = localePreference();
+    try {
+      await setLocalePreference("es");
+      await ensureNamespaces(["thread"]);
+      const es = i18n.getFixedT("es", "thread");
+      for (const [message, key] of [
+        [
+          "Your message and attachments are too large. Shorten the message, remove attachments, or choose a model with a larger context window.",
+          "turn.errors.contextTooLarge",
+        ],
+        [
+          "The context is full. Let background work finish or stop it before trying again.",
+          "turn.errors.contextBusy",
+        ],
+        [
+          "The context is full. Answer or dismiss the pending request before trying again.",
+          "turn.errors.contextApproval",
+        ],
+      ] as const) {
+        const translated = es(key);
+        expect(translated).toMatch(/^El /);
+        expect(localizeThreadError(message, "generic hint", es)).toEqual({
+          message: translated,
+          hint: null,
+        });
+      }
+    } finally {
+      await setLocalePreference(previous);
+    }
   });
 
   it("passes any other row through", () => {

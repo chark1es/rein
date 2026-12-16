@@ -13558,6 +13558,75 @@ sidebar beside them.
 - Any later page that belongs to Settings joins `isSettingsRoute` rather than adding its own
   checks to the sidebar and the Esc handler.
 
+## ADR-171: CLIProxyAPI routing follows the harness's sign-in on this computer
+
+**Status:** Accepted
+
+A terminal or IDE that starts a CLI independently cannot see the environment rein gives its
+own child processes (ADR-015). T3 Code, for example, asks Codex's app-server for the account
+in its Codex home. A routed session in rein could work while that app-server asked for a login.
+
+The production daemon now mirrors the winning profile and selected access key (ADR-058) into
+the native user files for Codex, Claude Code and OpenCode. The admin request still names only
+the profile, harness and key id. The daemon resolves fixed filenames on its own computer.
+A test or embedded service must explicitly supply a home to opt into file writes.
+
+- Codex uses its built-in OpenAI provider and file-based API key. Claude Code reads gateway
+  credentials from settings. OpenCode gets a separate provider and auth entry. OpenCode 2
+  also needs the key in the provider settings for a standalone server.
+- These files necessarily expose the selected client key to other programs running as the
+  user. The daemon keeps its own secret store (ADR-016) and never copies a management key.
+  Keyless routes cannot safely replace a personal credential. Antigravity accepts a Gemini
+  key through the environment only. Both retain their session recipes.
+- The profile store prepares changes for all affected harnesses under the same write lock as
+  the metadata change. An owner-only backup precedes the first edit. Each file is replaced
+  atomically. A failed save rolls back in reverse order. Startup reconciles each harness
+  independently, using the original backup until routing ends. A corrupt file must leave
+  the daemon available to fix other profiles.
+- Record a SHA-256 fingerprint of each managed field and mark absent fields explicitly.
+  On reapply, refuse any changed field. On disable, restore only matching fields and leave
+  deleted files absent. Use original bytes when possible. OpenCode ownership stops at
+  the auth type and key, provider name and package, endpoint, key and model map. Keep other
+  nested settings. Refuse JSONC so a rewrite cannot silently strip comments. A sibling
+  JSONC file blocks applying a route but does not block restoring the plain JSON file.
+- Check the endpoint and sign-in together before restoring Claude Code or either Codex
+  file. On an outside edit to either side, clear matching proxy fields and keep the edit.
+  Save the original in an inactive recovery copy and report the reason in the toggle
+  response and daemon log. OpenCode uses a dedicated provider with no prior login.
+- Disabling a nonwinning profile does not reapply the winner. If outside edits prevent
+  a handoff, remove the proxy fields and keep the fallback for rein sessions. A marker
+  pauses file updates across restarts until the last keyed route is off.
+- On Windows the first adoption stages a restricted replacement even for matching bytes.
+  On Unix check the file mode before skipping an unchanged file.
+- Retire the backup by atomically replacing it with an inactive marker before committing
+  metadata. A failed commit restores the active backup. A leftover marker is inert.
+  Only the daemon’s resolved roots and fixed filenames direct writes. Disable after a
+  folder change sets the original aside for manual recovery without editing either home.
+- Bind cached catalogues to the effective endpoint and access key by digest. Preserve known
+  models while the cache is unavailable on an unchanged route. A view-only refresh may update
+  the managed map and its fingerprint. A file error cannot fail a successful model read.
+  See [the file list and undo instructions](cliproxyapi.md#using-the-same-sign-in-outside-rein).
+
+## ADR-172: MCP servers live in one compact tab with inline details and visible actions
+
+**Status:** Accepted (2026-12-16).
+
+The plus beside Tools added only MCP servers. The desktop sidebar listed every server, the
+phone opened a separate detail screen, and each harness repeated the computer in a table.
+A large inventory made it hard to find a server and compare its settings.
+
+**Decision.** Settings → MCP servers owns Add and Import on every screen. The settings sidebar
+shows a count and still finds servers by name. The tab lists all servers and offers a name
+filter above eight entries. One row expands at a time. Its actions are visible, and Escape
+returns focus to the row. Tool discovery can start a process, so only View tools or Test
+requests it. Running a tool takes a separate Test call.
+
+The row switch writes the current computer's override. The expanded row groups harness
+switches under that computer and shows one switch for each other computer with a share or
+an explicit override. The daemon stores harness and computer choices independently. A
+computer switch therefore never rewrites the harness choices. Sync decisions, credential
+storage, approvals and the per-computer Apps switch keep their existing protocol.
+
 ## ADR-173: Change several installed skills on the connected computer
 
 **Status:** Accepted. Extends ADR-130 and ADR-135.
@@ -13616,3 +13685,54 @@ The composer still asks before moving a thread to a different harness (ADR-048).
 and command palette initially show other harnesses. After a switch they keep the new harness
 in the list so its selected model stays visible. Another choice on that harness changes only
 the model and leaves the session handoff alone.
+
+## ADR-177: A full context window can hand the same turn to a fresh session
+
+**Status** Accepted
+
+### Context
+
+A native session can run out of room even when the next message fits on its
+own. The import, switch, fork and rewind paths already share a portable history
+builder (ADR-045, ADR-048, ADR-049, ADR-050). Reading completed messages alone
+lost interrupted replies and the results that explain what the agent tried.
+
+### Decision
+
+The daemon folds visible deltas and completions by turn and item, applies
+rewind cuts and excludes undelivered messages. It passes only attributed text
+and short tool outcomes to one selector. Recent conversation takes precedence
+over bulk activity. Codex keeps the end of long command output after
+redaction, and ACP records an optional command flag so a custom title can
+still carry a result. Recovery charges the request and attachments once
+against the model window (ADR-079), then caps the remaining history space
+at the configured allowance. When the work reserve leaves no space for
+history, only a retrieval note uses part of that reserve.
+
+The selector and the bounded, read-only `thread_read` number the same
+delivered entries from one before filtering or pagination. The selector
+leaves the current request out without renumbering later partial replies.
+Its note lists every missing range. The MCP scope limits reads to this
+thread (ADR-046). Redaction precedes pagination. A fork reads its own copy.
+
+Codex can take the selection via `thread/inject_items`. Only JSON-RPC method
+not found permits fallback to the attributed text used by the other harnesses.
+After an ambiguous injection or a failed prompt write following injection,
+the daemon retires the session and clears its resume id before settlement.
+The next attempt cannot inject the same history into that conversation.
+
+A prompt refusal or failed turn with a context error can replace the session
+once. The running dispatch keeps its turn id, permission ceiling, grant, original
+request and attachments. The daemon claims the retry before clearing the old resume id durably and sends
+the history through normal delivery. A Stop, stale session, or second refusal
+cannot start another recovery. A stream that closes before the failed
+completion still reports the refusal. Pending approvals and session-owned
+background work each prevent replacement and have separate guidance. Independent threads and terminals continue on their own.
+
+### Consequences
+
+The transcript records one system message using the existing wire format.
+Older clients can read its English text. New clients localize the note and the
+advice for a request too large on its own or work still running. The estimate
+is conservative. If a second attempt runs out of context, the person sees the
+harness error.

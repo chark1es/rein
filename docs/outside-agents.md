@@ -36,6 +36,7 @@ the calling thread and accept no thread id:
 | `list_thread_pull_requests` | The thread's links with their latest forge state. |
 | `watch_pull_request` | Starts the two-minute PR watch; a change starts a turn in the thread. |
 | `unwatch_pull_request` | Stops the watch; the link stays. |
+| `thread_read` | Read saved messages and compact tool outcomes in this thread. `start` counts from 1, `count` defaults to 10 (maximum 20), and `offset` skips characters in the first entry. Each page returns up to 4,000 characters of redacted text. Pass `next` back as the arguments to continue. |
 | `thread_status` | The thread's state and how many messages wait behind the running turn. |
 | `list_forge_pull_requests` | Open, mine or review-requested PRs in the workspace repository. |
 | `memory_search`, `memory_get`, `memory_list`, `memory_context` | Read rein's memory in the thread's own scopes: personal, its project, the thread (and its parents), this machine. Listed only while Settings → Labs → Memory is on ([memory.md](memory.md)). |

@@ -32,9 +32,17 @@ All notable changes to rein are recorded here. The format follows
   on the phone. Open it from Settings → Memory → Open Memory, or ⌘K → Memory; the Settings
   sidebar stays beside it with Memory marked, and on a phone it opens from the Settings tab with a
   way back to Memory settings. Links from threads work as before.
+- **Manage MCP servers in one list.** Add or import a server in Settings → MCP servers. Search
+  by name when you have more than eight, then expand a row to see its tools, change which
+  harnesses use it or share it with another computer. New servers open in the list, and
+  shared servers show which computer runs them.
 - **Change several skills at once.** In Settings → Skills, filter the list and select skills to
   enable, disable or remove together. On a phone, tap Select. If a change fails, the skill stays
   selected with a reason even if you left Skills while the change was running.
+- **Full conversations can continue in a fresh session.** rein tries your request once more
+  with recent history, including partial replies and command outcomes. After a handoff the agent
+  can look up every missing range in the same thread. If an approval blocks recovery, rein
+  asks you to answer or dismiss the request.
 
 ### Fixed
 
@@ -52,6 +60,11 @@ All notable changes to rein are recorded here. The format follows
   a change of computer or a late reply from an agent that supports it. If the harness can’t
   use your choice, the composer names the fallback or tells you when no mode is compatible.
   A choice you make for one draft stays with its text, even in the prompt stash.
+- **CLIProxyAPI works outside rein.** Routing Codex, Claude Code or OpenCode with an access key
+  updates the files other tools on that computer read, so they can use the proxy without asking
+  you to sign in again. Turning routing off restores your previous sign-in. If you changed
+  the endpoint or signed in elsewhere, rein keeps your edits and saves the old sign-in in
+  a private backup.
 - **Computer names stick after a refresh or reconnect.** The hosts menu and Settings keep the
   name you saved while rein-connect catches up. You can also clear a computer's name in
   Settings → Devices to use its host name again.

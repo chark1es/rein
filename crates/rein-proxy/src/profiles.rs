@@ -306,6 +306,7 @@ pub struct ProfileStore {
     keys_path: PathBuf,
     state: RwLock<StoredState>,
     secrets: CachedSecrets,
+    pub(crate) files: Option<crate::HarnessFiles>,
 }
 
 /// The secret store, remembering which secrets exist.
@@ -483,6 +484,7 @@ impl ProfileStore {
             keys_path,
             state: RwLock::new(state),
             secrets: CachedSecrets::new(secrets),
+            files: None,
         };
         store.reconcile(keys, profiles_read);
         Ok(store)
@@ -741,15 +743,113 @@ impl ProfileStore {
             }
             changed += 1;
         }
-        if let Err(error) = self.persist(&next, WriteOrder::KeysFirst) {
-            if let Err(error) = self.persist(state, WriteOrder::KeysFirst) {
-                tracing::warn!(%error, "could not restore the proxy profile files after a failed save");
-            }
+        if let Err(error) = self.save_routes(state, &next, writes, WriteOrder::KeysFirst, None) {
             restore(changed);
             return Err(error);
         }
         *state = next;
         Ok(())
+    }
+
+    // The same winning profile and effective key as active_for, including
+    // default changes, key removal and a fallback after profile removal.
+    fn plan_files(
+        &self,
+        state: &StoredState,
+        kind: HarnessKind,
+        changes: &mut crate::harness_files::Changes,
+        fallback: bool,
+    ) -> Result<(), ProxyError> {
+        let Some(files) = &self.files else {
+            return Ok(());
+        };
+        files.plan(
+            changes,
+            self.path.parent().expect("profile directory"),
+            kind,
+            file_route(state, kind),
+            fallback,
+            |id, key| {
+                self.secrets
+                    .get(&key_secret(id, key))
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| {
+                        ProxyError::new(
+                            ProxyErrorKind::Secret,
+                            format!("Cannot read the access key for {}.", kind.slug()),
+                        )
+                        .with_hint("Unlock the keychain or replace the access key and try again.")
+                    })
+            },
+        )
+    }
+
+    pub(crate) fn sync_files(&self, kind: HarnessKind) -> Result<(), ProxyError> {
+        let state = self.write();
+        let mut changes = crate::harness_files::Changes::default();
+        self.plan_files(&state, kind, &mut changes, false)?;
+        changes.apply(|| Ok(())).map(drop)
+    }
+
+    // ListProxyModels needs only View. It must never apply a route or
+    // rewrite credentials, even if someone signed in outside rein.
+    pub(crate) fn refresh_opencode_models(
+        &self,
+        catalog: &rein_protocol::ProxyModelCatalog,
+    ) -> Result<(), ProxyError> {
+        let Some(files) = &self.files else {
+            return Ok(());
+        };
+        let state = self.write();
+        let Some((id, _, key)) = file_route(&state, HarnessKind::Opencode) else {
+            return Ok(());
+        };
+        if catalog.profile_id.as_str() != id || catalog.access_key.as_ref() != Some(&key) {
+            return Ok(());
+        }
+        files.refresh_models(self.path.parent().expect("profile directory"), catalog)
+    }
+
+    fn save_routes(
+        &self,
+        old: &StoredState,
+        next: &StoredState,
+        writes: &[(String, String)],
+        order: WriteOrder,
+        force: Option<HarnessKind>,
+    ) -> Result<Vec<(HarnessKind, &'static str)>, ProxyError> {
+        let mut changes = crate::harness_files::Changes::default();
+        if self.files.is_some() {
+            for kind in crate::harness_files::KINDS {
+                let target = file_route(next, kind);
+                let rotated = target.as_ref().is_some_and(|(id, _, key)| {
+                    writes.iter().any(|(name, _)| *name == key_secret(id, key))
+                });
+                let previous = file_route(old, kind);
+                if rotated || force == Some(kind) || target != previous {
+                    // A removed or disabled winner may hand off to another
+                    // profile. Its off switch must still work after a login.
+                    let fallback = target.is_some()
+                        && previous.is_some_and(|(id, _, _)| {
+                            !next
+                                .profiles
+                                .iter()
+                                .any(|p| p.id == id && harness(&p.harnesses, kind.slug()).enabled)
+                        });
+                    self.plan_files(next, kind, &mut changes, fallback)?;
+                }
+            }
+        }
+        changes.apply(|| {
+            if let Err(error) = self.persist(next, order) {
+                if self.persist(old, order).is_err() {
+                    tracing::warn!("could not restore proxy metadata after a failed save");
+                }
+                return Err(error);
+            }
+            Ok(())
+        })
     }
 
     /// Writes both metadata files, in `order`.
@@ -1129,13 +1229,15 @@ impl ProfileStore {
             .iter()
             .position(|profile| profile.id == id.as_str())
             .ok_or_else(|| not_found(id))?;
-        let removed = state.profiles.remove(index);
+        let mut next = state.clone();
+        let removed = next.profiles.remove(index);
         if removed.default
-            && let Some(first) = state.profiles.first_mut()
+            && let Some(first) = next.profiles.first_mut()
         {
             first.default = true;
         }
-        self.persist(&state, WriteOrder::ProfilesFirst)?;
+        self.save_routes(&state, &next, &[], WriteOrder::ProfilesFirst, None)?;
+        *state = next;
         drop(state);
         let _ = self
             .secrets
@@ -1156,7 +1258,8 @@ impl ProfileStore {
         access_key: Option<String>,
     ) -> Result<ResolvedProfile, ProxyError> {
         let mut state = self.write();
-        let profile = state
+        let mut next = state.clone();
+        let profile = next
             .profiles
             .iter_mut()
             .find(|profile| profile.id == id.as_str())
@@ -1174,9 +1277,26 @@ impl ProfileStore {
         profile
             .harnesses
             .insert(harness_kind.slug().to_owned(), entry);
-        self.persist(&state, WriteOrder::KeysFirst)?;
+        let notices = self.save_routes(
+            &state,
+            &next,
+            &[],
+            WriteOrder::KeysFirst,
+            enabled.then_some(harness_kind),
+        )?;
+        *state = next;
         drop(state);
-        self.get(id).ok_or_else(|| not_found(id))
+        let mut result = self.get(id).ok_or_else(|| not_found(id))?;
+        for (kind, note) in notices {
+            if let Some(entry) = result
+                .harnesses
+                .iter_mut()
+                .find(|entry| entry.harness == kind)
+            {
+                entry.note = Some(note.into());
+            }
+        }
+        Ok(result)
     }
 
     /// Builds the client-facing profile list, attaching cached capabilities.
@@ -1298,6 +1418,18 @@ fn routed(state: &StoredState, kind: HarnessKind) -> Option<&StoredProfile> {
                 .iter()
                 .find(|profile| harness(&profile.harnesses, key).enabled)
         })
+}
+
+// Keyless routes stay process-local. Redirecting an existing login without
+// supplying a replacement credential could send that login to the proxy.
+fn file_route(state: &StoredState, kind: HarnessKind) -> Option<(&str, &str, String)> {
+    let profile = routed(state, kind)?;
+    let key = profile.effective_key(
+        harness(&profile.harnesses, kind.slug())
+            .access_key
+            .as_deref(),
+    )?;
+    Some((&profile.id, &profile.base_url, key))
 }
 
 /// What a patch does to a profile's access keys.

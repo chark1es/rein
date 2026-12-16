@@ -314,11 +314,12 @@ impl CodexParser {
     }
 
     fn on_error(&mut self, params: &Value) -> Vec<HarnessEvent> {
-        let message = params["error"]["message"]
-            .as_str()
-            .unwrap_or("codex reported an error")
-            .to_string();
+        let message = crate::context::provider_error(&params["error"], "codex reported an error");
         let retryable = params["willRetry"].as_bool().unwrap_or(false);
+        if retryable && crate::is_context_overflow(&message) {
+            // Codex owns this retry. A terminal refusal follows if it fails.
+            return Vec::new();
+        }
         if let Some(signal) = limit::detect_limit(&message, Utc::now()) {
             if self.limit_seen {
                 return Vec::new();
@@ -399,7 +400,7 @@ impl CodexParser {
             item["aggregatedOutput"]
                 .as_str()
                 .filter(|output| !output.trim().is_empty())
-                .map(|output| truncate_chars(output.trim(), OUTPUT_PREVIEW_CHARS))
+                .map(|output| command_preview(output.trim()))
         } else {
             None
         };
@@ -576,6 +577,7 @@ impl CodexParser {
                 started_at,
                 completed_at,
                 stats,
+                is_command: None,
                 mcp_app: None,
             },
         }]
@@ -584,7 +586,10 @@ impl CodexParser {
     fn on_turn_completed(&mut self, params: &Value) -> Vec<HarnessEvent> {
         let turn = &params["turn"];
         let status_text = turn["status"].as_str().unwrap_or("failed");
-        let error_message = turn["error"]["message"].as_str().map(str::to_string);
+        let error_message = turn
+            .get("error")
+            .filter(|error| !error.is_null())
+            .map(|error| crate::context::provider_error(error, ""));
         let duration_ms = turn["durationMs"]
             .as_u64()
             .or_else(|| duration_from_timestamps(turn))
@@ -1086,6 +1091,23 @@ fn value_preview(value: &Value) -> String {
         Value::String(text) => truncate_chars(text.trim(), OUTPUT_PREVIEW_CHARS),
         other => truncate_chars(&other.to_string(), OUTPUT_PREVIEW_CHARS),
     }
+}
+
+/// Keep the verdict at the end of long test runs. Redact before slicing so
+/// a token whose prefix falls outside the preview cannot leak its suffix.
+/// The daemon also applies its live-value redactor before selecting activity.
+fn command_preview(text: &str) -> String {
+    let text = rein_forge::redact(text);
+    if text.chars().nth(OUTPUT_PREVIEW_CHARS).is_none() {
+        return text;
+    }
+    const TAIL: usize = 512;
+    let mut preview: String = text.chars().take(OUTPUT_PREVIEW_CHARS - TAIL - 1).collect();
+    preview.push('…');
+    if let Some((start, _)) = text.char_indices().rev().nth(TAIL - 1) {
+        preview.push_str(&text[start..]);
+    }
+    preview
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
