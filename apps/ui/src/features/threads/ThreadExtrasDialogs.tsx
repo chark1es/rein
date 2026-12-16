@@ -20,6 +20,8 @@ import type { Project, ThreadSummary } from "@/gen";
 import { sameFolder } from "@/lib/paths";
 import { sliceFor, summaryOf, threadTarget, useApp } from "@/lib/store/appStore";
 import { LOCAL_MACHINE } from "@/lib/store/machines";
+import { ComputerMoveDialog } from "./ComputerMoveDialog";
+import { useComputerMove } from "./computerMove";
 import { closeMoveThread, moveThreadToProject, startSideChat, useMovingThread } from "./extras";
 import { ThreadGroupDialogs } from "./ThreadGroupDialogs";
 
@@ -38,6 +40,7 @@ export { ProjectConfigReviewDialog } from "@/features/projectConfig/ReviewDialog
  */
 export function ThreadExtrasDialogs() {
   const moving = useMovingThread();
+  const computer = useComputerMove();
   const asking = useSideChatAsk();
   const movingThread = useApp((state) => (moving ? summaryOf(moving, state) : undefined));
   const askingThread = useApp((state) => (asking ? summaryOf(asking, state) : undefined));
@@ -47,6 +50,7 @@ export function ThreadExtrasDialogs() {
         <MoveThreadForm key={moving} id={moving} thread={movingThread} />
       ) : null}
       {asking && askingThread ? <AskSideForm key={asking} id={asking} /> : null}
+      {computer ? <ComputerMoveDialog key={computer} id={computer} /> : null}
       <ThreadGroupDialogs />
     </>
   );

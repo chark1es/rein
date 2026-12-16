@@ -117,13 +117,19 @@ const THREAD_EXTRAS_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "start_side_chat",
 ]);
 
-type ResponseOfRest<T extends ClientRequest["type"]> = T extends "set_machine_appearance"
-  ? Extract<ResponseBody, { type: "machine_appearance" }>
-  : T extends "get_secrets_status"
-    ? Extract<ResponseBody, { type: "secrets_status" }>
-    : T extends "check_secret_reference"
-      ? Extract<ResponseBody, { type: "secret_reference_checked" }>
-      : ResponseOfOthers<T>;
+type ResponseOfRest<T extends ClientRequest["type"]> = T extends "thread_move_options"
+  ? Extract<ResponseBody, { type: "thread_move_options" }>
+  : T extends "move_thread_to_computer" | "cancel_thread_move"
+    ? Extract<ResponseBody, { type: "thread_moved" }>
+    : T extends "set_thread_moves_enabled"
+      ? Extract<ResponseBody, { type: "thread_lifecycle_settings" }>
+      : T extends "set_machine_appearance"
+        ? Extract<ResponseBody, { type: "machine_appearance" }>
+        : T extends "get_secrets_status"
+          ? Extract<ResponseBody, { type: "secrets_status" }>
+          : T extends "check_secret_reference"
+            ? Extract<ResponseBody, { type: "secret_reference_checked" }>
+            : ResponseOfOthers<T>;
 
 /** Requests only a daemon that reports `hello.secrets` understands (ADR-151). */
 const SECRETS_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
@@ -902,6 +908,7 @@ export class ReinClient {
   private readonly harnessListeners = new Set<(event: HarnessUpdateEvent) => void>();
   private readonly availableListeners = new Set<(version: string | null) => void>();
   private readonly threadGroupsListeners = new Set<(enabled: boolean) => void>();
+  private readonly threadMovesListeners = new Set<(enabled: boolean) => void>();
   /** This computer's Labs → Devices switch; `null` from a daemon without devices (ADR-153). */
   private devicesNow: boolean | null = null;
   private readonly devicesListeners = new Set<(enabled: boolean | null) => void>();
@@ -1334,6 +1341,10 @@ export class ReinClient {
   onThreadGroupsChanged(listener: (enabled: boolean) => void): () => void {
     this.threadGroupsListeners.add(listener);
     return () => this.threadGroupsListeners.delete(listener);
+  }
+  onThreadMovesChanged(listener: (enabled: boolean) => void): () => void {
+    this.threadMovesListeners.add(listener);
+    return () => this.threadMovesListeners.delete(listener);
   }
 
   /**
@@ -1929,6 +1940,7 @@ export class ReinClient {
         threadLifecycle: hello.thread_lifecycle ?? 1,
         continueAfterRestart: hello.continue_after_restart ?? null,
         threadGroups: hello.thread_groups ?? null,
+        threadMoves: hello.thread_moves ?? null,
         // Unknown until the daemon measured two days, and from an older one.
         alwaysOn: hello.always_on ?? null,
         computerName: hello.computer_name ?? null,
@@ -2236,6 +2248,10 @@ export class ReinClient {
     // reconnect's hello says it again, so nothing is replayed.
     if (frame.kind === "thread_groups_changed") {
       for (const listener of this.threadGroupsListeners) listener(frame.enabled);
+      return;
+    }
+    if (frame.kind === "thread_moves_changed") {
+      for (const listener of this.threadMovesListeners) listener(frame.enabled);
       return;
     }
 

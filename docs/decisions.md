@@ -13696,6 +13696,41 @@ and command palette initially show other harnesses. After a switch they keep the
 in the list so its selected model stays visible. Another choice on that harness changes only
 the model and leaves the session handoff alone.
 
+## ADR-176: A computer move transfers one thread over the account peer route
+
+**Status:** Accepted (2026-12-16).
+
+**Problem.** A local project change keeps the thread on its daemon. A remote
+subagent has its own conversation. Neither lets a person continue the same work
+on a second computer with unpushed commits and uncommitted files. Retrying a
+move after a lost reply could leave two copies accepting turns.
+
+### Decision
+
+- Require the Labs switch on each computer. Use ADR-157’s authenticated account
+  peers and ADR-134’s repository identity. Resolve the selected project id on the
+  receiving daemon again before import. No caller supplies a checkout path.
+- Journal the attempt on the source thread and publish ordinary thread summaries.
+  A send cancels a waiting attempt under the same lock used for turn admission.
+  Departure blocks new turns. Before asking the peer to publish, persist that the
+  answer might be uncertain. A restart before this point releases the source.
+- Transfer bounded chunks. Publication and resolution consume the same temporary
+  upload under one lock. Commit the destination thread and its unique import
+  receipt together. After a disconnect or restart the source asks for that
+  receipt. A negative answer also prevents a late publish of that upload.
+  If the answer is unknown, keep the source closed until the peer can answer.
+- Bundle local commits and two private snapshot commits for the index and working
+  tree. Restore them into a freshly claimed worktree under the existing rollback
+  guard. Never reset either original checkout. Continue from journaled messages
+  with the bounded handoff of ADR-045 and ADR-048.
+
+### Consequences
+
+An older client can still read the conversation. The daemon enforces ownership
+regardless of the client version. A disconnected destination can delay recovery
+after publication. The user-facing limits and recovery steps live in
+[Move a thread to another computer](thread-move.md).
+
 ## ADR-177: A full context window can hand the same turn to a fresh session
 
 **Status** Accepted

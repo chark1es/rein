@@ -50,6 +50,7 @@ import {
   wakeThread,
 } from "@/lib/store/appStore";
 import { resetAppearance } from "@/lib/theme/appearance";
+import { moveClosed } from "@/lib/threadMenu";
 import { releaseUndoShortcut, undoClaimsShortcut, undoLatestThreadAction } from "@/lib/threadUndo";
 
 function isTypingTarget(target: EventTarget | null): boolean {
@@ -212,7 +213,7 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
       }
       return true;
     case "thread.pin":
-      if (!thread) return false;
+      if (!thread || moveClosed(thread)) return false;
       togglePin(thread.thread_id);
       return true;
     case "thread.undo":

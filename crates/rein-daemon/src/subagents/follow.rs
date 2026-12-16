@@ -185,6 +185,7 @@ impl super::SubagentManager {
             .set_remote_approvals(Arc::new(ApprovalLink(Arc::downgrade(&self.inner))));
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
+            inner.recover_moves().await;
             let hosts: Vec<HostId> = {
                 let records = inner.records.lock().await;
                 let mut hosts: Vec<HostId> = records
@@ -1379,6 +1380,14 @@ async fn session(
     }
     let mut online = true;
     for call in queued.drain(..) {
+        if call.method == "thread_move"
+            && call.params["computer"].as_str() != peer.machine_id.as_deref()
+        {
+            let _ = call
+                .reply
+                .send(Err(CallError::NotSent("the computer changed".into())));
+            continue;
+        }
         if client
             .send(AppFrame::text(wire::request(
                 next_id,
@@ -1400,6 +1409,10 @@ async fn session(
         tokio::select! {
             call = calls.recv() => {
                 let Some(call) = call else { break "the daemon is stopping".to_owned() };
+                if call.method == "thread_move" && call.params["computer"].as_str() != peer.machine_id.as_deref() {
+                    let _ = call.reply.send(Err(CallError::NotSent("the computer changed".into())));
+                    continue;
+                }
                 let frame = wire::request(next_id, call.method, call.params);
                 if client.send(AppFrame::text(frame)).await.is_err() {
                     let _ = call.reply.send(Err(CallError::NotSent("the link closed".into())));

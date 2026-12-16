@@ -42,6 +42,8 @@ pub enum HandoffKind {
     Forked,
     /// The kept part of an edited conversation, continuing after a rewind.
     Rewound,
+    /// Conversation moved from another computer.
+    Moved,
     /// The previous session ran out of context.
     Recovery,
 }
@@ -52,6 +54,9 @@ impl HandoffKind {
         match self {
             Self::Imported => "Earlier conversation history, imported from another harness.\n\n",
             Self::Forked => "Earlier conversation history, forked from another thread.\n\n",
+            Self::Moved => {
+                "Continue this conversation in its new checkout on this computer. The earlier session stayed there.\n\n"
+            }
             Self::Recovery => {
                 "Earlier conversation history, after the previous session ran out of context.\n\n"
             }

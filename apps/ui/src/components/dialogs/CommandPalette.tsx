@@ -127,7 +127,7 @@ import {
   wakeThread,
 } from "@/lib/store/appStore";
 import type { StreamTurn } from "@/lib/store/projection";
-import { settleRefused, threadMenuModel } from "@/lib/threadMenu";
+import { moveClosed, settleRefused, threadMenuModel } from "@/lib/threadMenu";
 import {
   findTextForHit,
   readSearchHistory,
@@ -300,6 +300,7 @@ export function CommandPalette() {
   const groupsHere =
     useGroupsFor(currentId) &&
     current !== undefined &&
+    !moveClosed(current) &&
     current.side_chat_of == null &&
     current.parent_thread_id == null;
   const currentGroup = groupsHere ? (current?.group ?? null) : null;
@@ -601,14 +602,23 @@ export function CommandPalette() {
               }),
             ]
           : []),
-        paletteRow({
-          key: "pin",
-          row: currentMenu?.pin === "unpin" ? item("unpin") : item("pin"),
-          synonyms: "pin unpin keep top",
-          icon: currentMenu?.pin === "unpin" ? <PinOffIcon aria-hidden /> : <PinIcon aria-hidden />,
-          command: "thread.pin",
-          onSelect: () => close(() => togglePin(current.thread_id)),
-        }),
+        ...(!moveClosed(current)
+          ? [
+              paletteRow({
+                key: "pin",
+                row: currentMenu?.pin === "unpin" ? item("unpin") : item("pin"),
+                synonyms: "pin unpin keep top",
+                icon:
+                  currentMenu?.pin === "unpin" ? (
+                    <PinOffIcon aria-hidden />
+                  ) : (
+                    <PinIcon aria-hidden />
+                  ),
+                command: "thread.pin",
+                onSelect: () => close(() => togglePin(current.thread_id)),
+              }),
+            ]
+          : []),
         paletteRow({
           key: "settle",
           row: currentMenu?.settle === "unsettle" ? item("unsettle") : item("settle"),

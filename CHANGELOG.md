@@ -16,6 +16,10 @@ All notable changes to rein are recorded here. The format follows
   the same menu to change only its settings without switching the computer the app uses; a computer
   that is offline, out of date, unreadable or refuses a change is named. The phone's Settings list
   has the same menu.
+- **Move a thread to another computer** from its menu and continue with the conversation,
+  local commits and uncommitted changes. Turn on [thread moves](docs/thread-move.md) in Labs
+  on both computers first. rein checks that the other computer can run the harness
+  before moving the thread.
 
 ### Changed
 

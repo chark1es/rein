@@ -3268,6 +3268,7 @@ class MockDaemon {
           browser_agent: true,
           devices: this.deviceHub.enabled,
           thread_groups: this.lifecycleSettings.thread_groups === true,
+          thread_moves: this.lifecycleSettings.thread_moves === true,
           // The mock machine was started by hand, so it says to update it
           // there (ADR-095).
           self_update: {
@@ -3636,6 +3637,62 @@ class MockDaemon {
             }),
           );
         }
+        return;
+      }
+      case "set_thread_moves_enabled": {
+        this.lifecycleSettings = { ...this.lifecycleSettings, thread_moves: body.enabled };
+        this.ok(frame.id, { type: "thread_lifecycle_settings", settings: this.lifecycleSettings });
+        this.handlers.onMessage(wire({ kind: "thread_moves_changed", enabled: body.enabled }));
+        return;
+      }
+      case "thread_move_options": {
+        this.ok(frame.id, {
+          type: "thread_move_options",
+          reason: null,
+          targets: [
+            {
+              computer: "mock-machine-orion",
+              name: "orion",
+              reason: null,
+              projects: [
+                { id: "api", path: "~/code/api" },
+                { id: "api-next", path: "~/code/api-next" },
+              ],
+            },
+            {
+              computer: MOCK_ATLAS_MACHINE_ID,
+              name: "atlas",
+              reason: null,
+              projects: [{ id: "api", path: "~/code/api" }],
+            },
+          ].filter(
+            (target) => target.computer !== (this.computer?.machineId ?? MOCK_ATLAS_MACHINE_ID),
+          ),
+        });
+        return;
+      }
+      case "cancel_thread_move":
+      case "move_thread_to_computer": {
+        const entry = this.threads.get(body.thread_id);
+        if (!entry) return;
+        const { computer_move: _previous, ...rest } = entry.summary;
+        entry.summary =
+          body.type === "cancel_thread_move"
+            ? rest
+            : {
+                ...rest,
+                computer_move: {
+                  id: "mock-move",
+                  computer: body.computer,
+                  name: body.computer === MOCK_ATLAS_MACHINE_ID ? "atlas" : "orion",
+                  project_id: body.project_id,
+                  phase: entry.summary.active_turn_id
+                    ? { state: "pending" }
+                    : { state: "failed", reason: "dirty" },
+                },
+              };
+        this.ok(frame.id, { type: "thread_moved", summary: entry.summary });
+        this.emit(body.thread_id, { type: "thread_upserted", ...entry.summary });
         return;
       }
       case "set_thread_groups_enabled": {

@@ -26,7 +26,11 @@ import type { UsageStreamEvent } from "./UsageStreamEvent";
 /**
  * One frame sent by the daemon.
  */
-export type ServerFrame = { "kind": "response", 
+export type ServerFrame = { "kind": "thread_moves_changed", 
+/**
+ * Whether new moves are allowed.
+ */
+enabled: boolean, } | { "kind": "response", 
 /**
  * The `id` from the request being answered.
  */

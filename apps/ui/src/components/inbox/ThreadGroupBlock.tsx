@@ -10,7 +10,6 @@ import {
 } from "lucide-react";
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-
 import {
   Menu,
   MenuContent,
@@ -31,6 +30,7 @@ import {
 import type { ThreadSummary } from "@/gen";
 import { formatNumber } from "@/lib/i18n";
 import { groupUrgency, type MergedGroup } from "@/lib/threadGroups";
+import { moveClosed } from "@/lib/threadMenu";
 import { cn } from "@/lib/utils";
 
 /**
@@ -76,6 +76,7 @@ export function ThreadGroupBlock({
         {t("groups.rename")}
       </MenuItem>
       <MenuItem
+        disabled={rows.every(moveClosed)}
         icon={pinned ? <PinOffIcon /> : <PinIcon />}
         onSelect={() =>
           pinned ? requestUnpinGroup(group) : void pinThreadGroup(group, rows, true)

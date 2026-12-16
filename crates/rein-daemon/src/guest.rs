@@ -3475,6 +3475,7 @@ mod tests {
     #[test]
     fn a_guest_projection_drops_workspace_and_approval_events() {
         let summary = ThreadSummary {
+            computer_move: None,
             lifecycle: Default::default(),
             thread_id: ThreadId::new("th_guest"),
             parent_thread_id: None,

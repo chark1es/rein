@@ -10,6 +10,7 @@ import {
   FolderPlusIcon,
   Layers2Icon,
   MessageCircleQuestionIcon,
+  MonitorIcon,
   PinIcon,
   PinOffIcon,
   RefreshCwIcon,
@@ -37,6 +38,11 @@ import {
 import { openGuestShare } from "@/features/guest/guestStore";
 import { openSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { openArrange } from "@/features/threads/arrange";
+import {
+  moveAvailability,
+  moveBlockReason,
+  showComputerMove,
+} from "@/features/threads/computerMove";
 import { openCustomSnooze } from "@/features/threads/customSnooze";
 import {
   canTurnIntoProject,
@@ -71,7 +77,7 @@ import {
   wakeThread,
 } from "@/lib/store/appStore";
 import { planMove } from "@/lib/threadDrop";
-import { settleRefused, threadMenuModel } from "@/lib/threadMenu";
+import { moveClosed, settleRefused, threadMenuModel } from "@/lib/threadMenu";
 import { snoozeWhen, useSnoozeLabel } from "./snoozeText";
 
 /**
@@ -112,6 +118,8 @@ export function ThreadMenuItems({
   const id = thread.thread_id;
   const inline = useIsPhone();
   const extras = useThreadExtras(id);
+  const closed = moveClosed(thread);
+  const move = useApp((state) => moveAvailability(thread, state));
   // Thread groups (ADR-145), while the thread's computer lists them; a
   // subagent or side chat lists under its thread and never joins one.
   const groups = useGroupsFor(id) && thread.side_chat_of == null && thread.parent_thread_id == null;
@@ -120,6 +128,7 @@ export function ThreadMenuItems({
   // Move up and Move down, where the thread's section keeps an order (T3).
   // A string, so the selector's answer compares equal between renders.
   const moves = useApp((state) => {
+    if (closed) return "none";
     const context = moveContext(state, id, now, { workingSection, groupByProject });
     if (!context) return "none";
     const can = (destination: "up" | "down") =>
@@ -179,6 +188,7 @@ export function ThreadMenuItems({
         {model.pin === "pin" ? (
           <MenuItem
             icon={<PinIcon />}
+            disabled={closed}
             command={shortcut("thread.pin")}
             onSelect={() => void pinThread(id)}
           >
@@ -187,6 +197,7 @@ export function ThreadMenuItems({
         ) : (
           <MenuItem
             icon={<PinOffIcon />}
+            disabled={closed}
             command={shortcut("thread.pin")}
             onSelect={() => requestUnpin(id)}
           >
@@ -297,11 +308,19 @@ export function ThreadMenuItems({
         <>
           <MenuSeparator />
           <MenuGroup>
-            <MenuItem icon={<Layers2Icon />} onSelect={() => openGroupAssign([id])}>
+            <MenuItem
+              disabled={closed}
+              icon={<Layers2Icon />}
+              onSelect={() => openGroupAssign([id])}
+            >
               {thread.group ? t("groups.moveToGroup") : t("groups.addToGroup")}
             </MenuItem>
             {thread.group ? (
-              <MenuItem icon={<UngroupIcon />} onSelect={() => void setThreadsGroup([id], null)}>
+              <MenuItem
+                disabled={closed}
+                icon={<UngroupIcon />}
+                onSelect={() => void setThreadsGroup([id], null)}
+              >
                 {t("groups.removeFromGroup")}
               </MenuItem>
             ) : null}
@@ -327,7 +346,7 @@ export function ThreadMenuItems({
             {thread.side_chat_of == null && thread.parent_thread_id == null ? (
               <MenuItem
                 icon={<FolderInputIcon />}
-                disabled={settleRefused(thread)}
+                disabled={settleRefused(thread) || !!moveBlockReason(thread.computer_move)}
                 onSelect={() => openMoveThread(id)}
               >
                 {t("menu.moveToProject")}
@@ -340,6 +359,16 @@ export function ThreadMenuItems({
             ) : null}
           </MenuGroup>
         </>
+      ) : null}
+      {move !== "hidden" ? (
+        <MenuItem
+          icon={<MonitorIcon />}
+          disabled={move !== "ready"}
+          description={move === "offline" ? t("computerMove.needBoth") : undefined}
+          onSelect={() => showComputerMove(id)}
+        >
+          {t("computerMove.menu")}
+        </MenuItem>
       ) : null}
       {model.share ? (
         <>
