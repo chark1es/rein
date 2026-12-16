@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { AutoResumePolicy, ThreadLifecycleSettings } from "@/gen";
@@ -23,7 +23,8 @@ const fake = vi.hoisted(() => {
   const listeners = new Set<() => void>();
   const clients: Record<string, { sent: Sent[]; request: (body: Sent) => Promise<unknown> }> = {};
   const getClient = vi.fn(() => clients.atlas);
-  return { state, listeners, clients, getClient };
+  const noThreads = {};
+  return { state, listeners, clients, getClient, noThreads };
 });
 
 vi.mock("@/lib/store/appStore", async (importOriginal) => {
@@ -36,6 +37,9 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
           threadLifecycle: 4,
           continueAfterRestart: true,
           daemonMachineId: null,
+          localHostId: `host-${key}`,
+          // The slice is stable, as the store's own is.
+          threads: fake.noThreads,
         }
       : undefined;
   return {
@@ -58,7 +62,11 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
 });
 
 const { ensureNamespaces } = await import("@/lib/i18n");
-await ensureNamespaces(["settings", "common", "shell", "secrets"]);
+await ensureNamespaces(["settings", "common", "shell", "secrets", "pullRequests"]);
+const { WorktreeSettings } = await import("@/features/worktrees/WorktreeSettings");
+const { ForgeSettings } = await import("@/features/forge/ForgeSettings");
+const { createHarnessStore } = await import("@/features/harnesses/harnessStore");
+const { resetComputerStoresForTests } = await import("./ScopedPage");
 const { SecretsSettings } = await import("@/features/secrets/SecretsSettings");
 const { AutoSettleSettings } = await import("@/features/threads/ThreadSettings");
 const { AutoResumeSettings } = await import("@/features/usage/AutoResumeSettings");
@@ -83,6 +91,12 @@ const POLICY: AutoResumePolicy = {
 };
 
 /** A computer's daemon: answers reads from `stored` and stores what it is sent. */
+/** What each computer keeps for the other pages: its worktree settings and forge accounts. */
+const own = {
+  worktrees: {} as Record<string, { location: string | null; branch_prefix: string }>,
+  accounts: {} as Record<string, string[]>,
+};
+
 function daemon(key: string, settings: ThreadLifecycleSettings, hold = false) {
   let stored = settings;
   let policy = { ...POLICY };
@@ -108,6 +122,36 @@ function daemon(key: string, settings: ThreadLifecycleSettings, hold = false) {
             settings: { refresh_interval: "off" },
             editable: true,
           });
+        case "get_worktree_settings":
+          return Promise.resolve({ type: "worktree_settings", settings: own.worktrees[key] });
+        case "set_worktree_settings":
+          own.worktrees[key] = body.settings as (typeof own.worktrees)[string];
+          return Promise.resolve({ type: "worktree_settings", settings: own.worktrees[key] });
+        case "list_worktrees":
+          return Promise.resolve({ type: "worktrees", worktrees: [] });
+        case "get_project_settings":
+          return Promise.resolve({
+            type: "project_settings",
+            settings: {
+              managed_root: `/home/${key}/rein`,
+              default_managed_root: `/home/${key}/rein`,
+            },
+          });
+        case "forge_list_accounts":
+          return Promise.resolve({
+            type: "forge_accounts",
+            accounts: (own.accounts[key] ?? []).map((login) => ({
+              account_id: `${key}-${login}`,
+              forge: "github",
+              base_url: "https://github.com",
+              username: login,
+              display_name: null,
+              scopes: [],
+              source: "pat",
+              created_at: "2026-01-01T00:00:00Z",
+            })),
+            capabilities: [],
+          });
         default:
           return Promise.reject(new Error(body.type));
       }
@@ -129,7 +173,13 @@ beforeEach(() => {
   fake.state.online = { atlas: true, orion: true };
   fake.getClient.mockClear();
   resetScopedResourcesForTests();
+  resetComputerStoresForTests();
   resetSettingsScope();
+  own.worktrees = {
+    atlas: { location: "~/wt-atlas", branch_prefix: "rein/" },
+    orion: { location: "/srv/worktrees", branch_prefix: "orion/" },
+  };
+  own.accounts = { atlas: ["ada"], orion: ["orion-bot"] };
 });
 
 afterEach(() => {
@@ -283,6 +333,123 @@ describe("Settings → Secrets, which each computer keeps for itself", () => {
       expect(orion.sent.map((body) => body.type)).toContain("get_secrets_status"),
     );
     expect(atlas.sent).toEqual([]);
+    expect(fake.getClient).not.toHaveBeenCalled();
+  });
+});
+
+describe("Settings → Worktrees under the Settings scope", () => {
+  it("shows Mixed for the branch prefix and saves one prefix on both, each keeping its own location", async () => {
+    const atlas = daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    render(<WorktreeSettings />);
+
+    const prefix = (await screen.findByLabelText("Branch prefix")) as HTMLInputElement;
+    await waitFor(() => expect(screen.getAllByText("Mixed").length).toBeGreaterThan(0));
+    expect(prefix.value).toBe("");
+    fireEvent.change(prefix, { target: { value: "team/" } });
+    const group = prefix.closest(".q-group") as HTMLElement;
+    fireEvent.click(within(group).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(sets(orion, "set_worktree_settings")).toHaveLength(1));
+    expect(sets(atlas, "set_worktree_settings")[0]?.settings).toEqual({
+      location: "~/wt-atlas",
+      branch_prefix: "team/",
+    });
+    expect(sets(orion, "set_worktree_settings")[0]?.settings).toEqual({
+      location: "/srv/worktrees",
+      branch_prefix: "team/",
+    });
+    expect(fake.getClient).not.toHaveBeenCalled();
+  });
+
+  it("lists each computer's own location and worktrees in its own section", async () => {
+    const atlas = daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    render(<WorktreeSettings />);
+
+    const atlasSection = screen.getByRole("region", { name: "atlas" });
+    const orionSection = screen.getByRole("region", { name: "orion" });
+    await waitFor(() =>
+      expect((within(orionSection).getByLabelText("Location") as HTMLInputElement).value).toBe(
+        "/srv/worktrees",
+      ),
+    );
+    expect((within(atlasSection).getByLabelText("Location") as HTMLInputElement).value).toBe(
+      "~/wt-atlas",
+    );
+    expect(sets(atlas, "list_worktrees")).toHaveLength(1);
+    expect(sets(orion, "list_worktrees")).toHaveLength(1);
+
+    // A location is a path on its own computer: saving it there touches no other.
+    const field = within(orionSection).getByLabelText("Location");
+    fireEvent.change(field, { target: { value: "/data/wt" } });
+    fireEvent.click(
+      within(field.closest(".q-group") as HTMLElement).getByRole("button", { name: "Save" }),
+    );
+    await waitFor(() => expect(sets(orion, "set_worktree_settings")).toHaveLength(1));
+    expect(sets(orion, "set_worktree_settings")[0]?.settings).toMatchObject({
+      location: "/data/wt",
+    });
+    expect(sets(atlas, "set_worktree_settings")).toHaveLength(0);
+  });
+
+  it("reads and writes only the chosen computer, never the one in front", async () => {
+    const atlas = daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
+    render(<WorktreeSettings />);
+
+    const prefix = (await screen.findByLabelText("Branch prefix")) as HTMLInputElement;
+    await waitFor(() => expect(prefix.value).toBe("orion/"));
+    expect(screen.queryByRole("region", { name: "atlas" })).toBeNull();
+    expect(atlas.sent).toEqual([]);
+    expect(orion.sent.map((body) => body.type)).toContain("list_worktrees");
+    expect(fake.getClient).not.toHaveBeenCalled();
+  });
+});
+
+describe("Settings → Forges under the Settings scope", () => {
+  it("lists each computer's own accounts in its own section", async () => {
+    daemon("atlas", lifecycle({}));
+    daemon("orion", lifecycle({}));
+    render(<ForgeSettings />);
+    const orion = screen.getByRole("region", { name: "orion" });
+    const atlas = screen.getByRole("region", { name: "atlas" });
+    expect(await within(orion).findByText(/orion-bot/)).toBeTruthy();
+    expect(await within(atlas).findByText(/ada/)).toBeTruthy();
+    expect(within(atlas).queryByText(/orion-bot/)).toBeNull();
+  });
+
+  it("asks only the chosen computer for its accounts", async () => {
+    const atlas = daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
+    render(<ForgeSettings />);
+    expect(await screen.findByText(/orion-bot/)).toBeTruthy();
+    expect(screen.queryByText(/\bada\b/)).toBeNull();
+    expect(atlas.sent).toEqual([]);
+    expect(sets(orion, "forge_list_accounts")).toHaveLength(1);
+    expect(fake.getClient).not.toHaveBeenCalled();
+  });
+});
+
+describe("a harness store for another computer", () => {
+  it("reads that computer's configured agents through its client, and takes no front frames", async () => {
+    const atlas = daemon("atlas", lifecycle({}));
+    const orion = {
+      sent: [] as Sent[],
+      request: (body: Sent) => {
+        orion.sent.push(body);
+        return Promise.resolve({ type: "acp_agents", agents: [{ id: "orion-agent" }] });
+      },
+    };
+    const store = createHarnessStore(() => orion as never, false);
+    await store.loadAcpAgents();
+    expect(orion.sent.map((body) => body.type)).toEqual(["list_acp_agents"]);
+    expect(store.getHarnessState().agents).toEqual([{ id: "orion-agent" }]);
+    expect(atlas.sent).toEqual([]);
+    // Update frames and front changes are the front's: this store ignores them.
+    store.ensureHarnessEvents();
     expect(fake.getClient).not.toHaveBeenCalled();
   });
 });
