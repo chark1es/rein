@@ -363,25 +363,8 @@ export function AddGenerator() {
   );
 }
 
-/**
- * Settings → Providers → Text generators.
- *
- * The Providers page owns its one page title, so this renders as a group.
- */
-export function TextGeneratorsSettings() {
-  return (
-    <EachComputer>
-      {(part) => (
-        <TextGenerationScope part={part}>
-          <ComputerGenerators hostName={part.computer.name} />
-        </TextGenerationScope>
-      )}
-    </EachComputer>
-  );
-}
-
 /** One computer's text generators; a generator is that computer's own (ADR-159). */
-function ComputerGenerators({ hostName }: { hostName: string }) {
+export function ComputerGenerators({ hostName }: { hostName: string }) {
   const textGen = useTextGenerationStore();
   const { t } = useTranslation(["settings", "common"]);
   // Only an online computer has a section.

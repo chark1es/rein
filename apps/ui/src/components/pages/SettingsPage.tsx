@@ -73,10 +73,7 @@ import { SettingsScopeBar } from "@/features/settingsScope/SettingsScopeBar";
 import { resetSettingsScope } from "@/features/settingsScope/scope";
 import { SourceControlSettings } from "@/features/source-control/SourceControlSettings";
 import { PromptModelSettings } from "@/features/text-generation/PromptModelSettings";
-import {
-  TextGeneratorsSettings,
-  ThreadSettings,
-} from "@/features/text-generation/TextGenerationSettings";
+import { ThreadSettings } from "@/features/text-generation/TextGenerationSettings";
 import { SnoozeOptionsSettings } from "@/features/threads/SnoozeOptionsSettings";
 import { ThreadRowSettings } from "@/features/threads/ThreadRowSettings";
 import {
@@ -1108,14 +1105,8 @@ const FORMS: Record<string, () => React.ReactNode> = {
   ),
   // One page title (the proxy form owns it) and one column: text generators
   // render as a group under the same page padding.
-  providers: () => (
-    <>
-      <ProxySettings />
-      <div className="q-form pt-0">
-        <TextGeneratorsSettings />
-      </div>
-    </>
-  ),
+  // CLIProxyAPI and text generators, one section per computer (ADR-159).
+  providers: ProxySettings,
   harnesses: HarnessSettings,
   worktrees: WorktreeSettings,
   projects: ProjectConfigSettings,

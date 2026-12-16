@@ -11,7 +11,7 @@ import {
   TriangleAlertIcon,
   XIcon,
 } from "lucide-react";
-import { Fragment, useEffect, useMemo, useState } from "react";
+import { createContext, Fragment, useContext, useEffect, useMemo, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
@@ -21,6 +21,15 @@ import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
+import {
+  EachComputer,
+  type SettingsComputer,
+  storeForComputer,
+} from "@/features/settingsScope/ScopedPage";
+import {
+  ComputerGenerators,
+  TextGenerationScope,
+} from "@/features/text-generation/TextGenerationSettings";
 import type {
   AgentState,
   HarnessKind,
@@ -31,28 +40,21 @@ import type {
   ProxyProfile,
   ProxyProfileId,
 } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { formatList, formatNumber, formatRelativeTime, i18n } from "@/lib/i18n";
 import { useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import {
   accessKeysOf,
-  addProxyProfile,
-  applyProxyOverrides,
+  createProxyStore,
   firstAccessKey,
+  frontProxyStore,
   harnessAccessKey,
-  loadProxyModels,
-  loadProxyProfiles,
+  type ProxyStore,
   proxyCatalogKey,
   proxyPatch,
-  selectProxyProfile,
-  setHarnessAccessKey,
-  setHarnessOverride,
   supportsAccessKeys,
-  testProxyProfile,
-  updateProxyProfile,
-  useProxy,
-  useProxyCatalog,
 } from "./proxyStore";
 
 const HARNESSES: HarnessKind[] = ["claude_code", "codex", "opencode", "antigravity"];
@@ -221,12 +223,24 @@ function detailRows(capabilities: ProxyCapabilities | null): ProbeRow[] {
   ];
 }
 
+/**
+ * The computer whose CLIProxyAPI profiles this part of the page shows
+ * (ADR-159): a profile, its keys and its overrides are that computer's own.
+ * Outside a computer's section it is the computer in front.
+ */
+const ProxyScope = createContext<{ store: ProxyStore; host: string } | null>(null);
+
+function useProxyStore(): ProxyStore {
+  return useContext(ProxyScope)?.store ?? frontProxyStore;
+}
+
 function useHostName(): string {
   const { t } = useTranslation(["settings", "common"]);
+  const scoped = useContext(ProxyScope)?.host ?? null;
   const name = useApp((state) =>
     state.localHostId ? (state.hosts[state.localHostId]?.name ?? null) : null,
   );
-  return name ?? t("textGeneration.thisHost");
+  return scoped ?? name ?? t("textGeneration.thisHost");
 }
 
 /** "480" → "8 min": a cooldown a person can plan around. */
@@ -373,6 +387,7 @@ function newKeyDraft(label: string): KeyDraft {
 }
 
 function AddProfile() {
+  const proxy = useProxyStore();
   const { t } = useTranslation(["settings", "common"]);
   const host = useHostName();
   const [open, setOpen] = useState(false);
@@ -527,22 +542,24 @@ function AddProfile() {
           disabled={saving || !name.trim() || !baseUrl.trim() || unlabelled}
           onClick={() => {
             setSaving(true);
-            void addProxyProfile({
-              name: name.trim(),
-              base_url: baseUrl.trim(),
-              management_key: managementKey.trim() || null,
-              // The first key also goes as `api_key`: a daemon from before
-              // access keys ignores the list and keeps that one.
-              api_key: entered[0]?.key.trim() || null,
-              access_keys: entered.map((key) => ({
-                label: key.label.trim(),
-                key: key.key.trim(),
-              })),
-              default: isDefault,
-            }).then((profile) => {
-              setSaving(false);
-              if (profile) setOpen(false);
-            });
+            void proxy
+              .addProxyProfile({
+                name: name.trim(),
+                base_url: baseUrl.trim(),
+                management_key: managementKey.trim() || null,
+                // The first key also goes as `api_key`: a daemon from before
+                // access keys ignores the list and keeps that one.
+                api_key: entered[0]?.key.trim() || null,
+                access_keys: entered.map((key) => ({
+                  label: key.label.trim(),
+                  key: key.key.trim(),
+                })),
+                default: isDefault,
+              })
+              .then((profile) => {
+                setSaving(false);
+                if (profile) setOpen(false);
+              });
           }}
         >
           {saving ? t("common:saving") : t("proxy.add.save")}
@@ -676,6 +693,7 @@ function AccessKeyRow({
   profile: ProxyProfile;
   accessKey: ProxyAccessKey;
 }) {
+  const proxy = useProxyStore();
   const { t } = useTranslation(["settings", "common"]);
   const host = useHostName();
   const [mode, setMode] = useState<"view" | "rename" | "replace">("view");
@@ -691,18 +709,20 @@ function AccessKeyRow({
   const save = () => {
     const next = value.trim();
     if (!next) return;
-    void updateProxyProfile(
-      profile.id,
-      proxyPatch({
-        update_access_keys: [
-          mode === "rename"
-            ? { id: accessKey.id, label: next, key: null }
-            : { id: accessKey.id, label: null, key: next },
-        ],
-      }),
-    ).then((saved) => {
-      if (saved) close();
-    });
+    void proxy
+      .updateProxyProfile(
+        profile.id,
+        proxyPatch({
+          update_access_keys: [
+            mode === "rename"
+              ? { id: accessKey.id, label: next, key: null }
+              : { id: accessKey.id, label: null, key: next },
+          ],
+        }),
+      )
+      .then((saved) => {
+        if (saved) close();
+      });
   };
   return (
     <div className="q-field">
@@ -773,7 +793,7 @@ function AccessKeyRow({
               confirmLabel={t("proxy.keys.removeButton")}
               onOpenChange={setConfirmRemove}
               onConfirm={() =>
-                void updateProxyProfile(
+                void proxy.updateProxyProfile(
                   profile.id,
                   proxyPatch({ remove_access_keys: [accessKey.id] }),
                 )
@@ -820,6 +840,7 @@ function AccessKeyRow({
 
 /** Adds one key to a stored profile. */
 function AddAccessKey({ profile }: { profile: ProxyProfile }) {
+  const proxy = useProxyStore();
   const { t } = useTranslation(["settings", "common"]);
   const host = useHostName();
   const [open, setOpen] = useState(false);
@@ -852,12 +873,14 @@ function AddAccessKey({ profile }: { profile: ProxyProfile }) {
         onSubmit={(event) => {
           event.preventDefault();
           if (!label.trim() || !key.trim()) return;
-          void updateProxyProfile(
-            profile.id,
-            proxyPatch({ add_access_keys: [{ label: label.trim(), key: key.trim() }] }),
-          ).then((saved) => {
-            if (saved) close();
-          });
+          void proxy
+            .updateProxyProfile(
+              profile.id,
+              proxyPatch({ add_access_keys: [{ label: label.trim(), key: key.trim() }] }),
+            )
+            .then((saved) => {
+              if (saved) close();
+            });
         }}
       >
         <div className="q-keydrafts">
@@ -898,6 +921,7 @@ function AddAccessKey({ profile }: { profile: ProxyProfile }) {
 }
 
 function AccessKeys({ profile }: { profile: ProxyProfile }) {
+  const proxy = useProxyStore();
   const { t } = useTranslation(["settings", "common"]);
   if (!supportsAccessKeys(profile)) {
     // A daemon from before access keys stores one key per profile.
@@ -908,8 +932,12 @@ function AccessKeys({ profile }: { profile: ProxyProfile }) {
           label={t("proxy.accessKey")}
           sub={t("proxy.accessKeyHint")}
           hasKey={profile.has_api_key}
-          onReplace={(value) => void updateProxyProfile(profile.id, proxyPatch({ api_key: value }))}
-          onClear={() => void updateProxyProfile(profile.id, proxyPatch({ clear_api_key: true }))}
+          onReplace={(value) =>
+            void proxy.updateProxyProfile(profile.id, proxyPatch({ api_key: value }))
+          }
+          onClear={() =>
+            void proxy.updateProxyProfile(profile.id, proxyPatch({ clear_api_key: true }))
+          }
         />
       </div>
     );
@@ -933,11 +961,14 @@ function AccessKeys({ profile }: { profile: ProxyProfile }) {
 }
 
 function HarnessRow({ profile, harness }: { profile: ProxyProfile; harness: HarnessKind }) {
+  const proxy = useProxyStore();
   const { t } = useTranslation(["settings", "common"]);
   const host = useHostName();
   const override = profile.harnesses.find((candidate) => candidate.harness === harness);
   const enabled = override?.enabled ?? false;
-  const saving = useProxy((state) => state.overridesSaving[`${profile.id}:${harness}`] ?? false);
+  const saving = proxy.useProxy(
+    (state) => state.overridesSaving[`${profile.id}:${harness}`] ?? false,
+  );
   // With one key there is nothing to choose; with several, the row names the
   // key and offers the others.
   const keyId = harnessAccessKey(profile, override);
@@ -961,7 +992,7 @@ function HarnessRow({ profile, harness }: { profile: ProxyProfile; harness: Harn
             checked={enabled}
             aria-label={t("proxy.harness.routeLabel", { harness: HARNESS_LABELS[harness] })}
             disabled={saving}
-            onCheckedChange={() => void setHarnessOverride(profile.id, harness, !enabled)}
+            onCheckedChange={() => void proxy.setHarnessOverride(profile.id, harness, !enabled)}
           />
           {several && enabled && override ? (
             <ChipSelect
@@ -971,7 +1002,7 @@ function HarnessRow({ profile, harness }: { profile: ProxyProfile; harness: Harn
               disabled={saving}
               options={accessKeysOf(profile).map((key) => ({ value: key.id, label: key.label }))}
               onChange={(next) => {
-                if (next !== keyId) void setHarnessAccessKey(profile.id, harness, next);
+                if (next !== keyId) void proxy.setHarnessAccessKey(profile.id, harness, next);
               }}
             />
           ) : null}
@@ -1015,11 +1046,12 @@ const RUNNING_STATES: ReadonlySet<AgentState> = new Set([
 
 /** The footer of the override group: what applying will interrupt, and the button. */
 function ApplyBar({ profile }: { profile: ProxyProfile }) {
+  const proxy = useProxyStore();
   const { t } = useTranslation(["settings", "common"]);
   const host = useHostName();
-  const dirty = useProxy((state) => state.overridesDirty[profile.id] ?? false);
-  const applying = useProxy((state) => state.applying[profile.id] ?? false);
-  const applied = useProxy((state) => state.applied[profile.id]);
+  const dirty = proxy.useProxy((state) => state.overridesDirty[profile.id] ?? false);
+  const applying = proxy.useProxy((state) => state.applying[profile.id] ?? false);
+  const applied = proxy.useProxy((state) => state.applied[profile.id]);
   const threads = useApp((state) => state.threads);
   const localHostId = useApp((state) => state.localHostId);
   const routed = new Set(profile.harnesses.filter((row) => row.enabled).map((row) => row.harness));
@@ -1057,7 +1089,7 @@ function ApplyBar({ profile }: { profile: ProxyProfile }) {
         type="button"
         className="q-btn primary"
         disabled={!dirty || applying}
-        onClick={() => void applyProxyOverrides(profile.id)}
+        onClick={() => void proxy.applyProxyOverrides(profile.id)}
       >
         {applying ? t("proxy.apply.restarting") : t("proxy.apply.button")}
       </button>
@@ -1066,18 +1098,19 @@ function ApplyBar({ profile }: { profile: ProxyProfile }) {
 }
 
 function ProfileDetail({ profile }: { profile: ProxyProfile }) {
+  const proxy = useProxyStore();
   const { t } = useTranslation(["settings", "common"]);
-  const report = useProxy((state) => state.reports[profile.id]);
-  const testing = useProxy((state) => state.testing[profile.id] ?? false);
+  const report = proxy.useProxy((state) => state.reports[profile.id]);
+  const testing = proxy.useProxy((state) => state.testing[profile.id] ?? false);
   // The catalogue shown is one key's: a proxy can list different models per key.
   const [viewKey, setViewKey] = useState<string | null>(null);
   const shownKey =
     viewKey && accessKeysOf(profile).some((key) => key.id === viewKey)
       ? viewKey
       : firstAccessKey(profile);
-  const catalog = useProxy((state) => state.catalogs[proxyCatalogKey(profile.id, shownKey)]);
-  const limits = useProxy((state) => state.limits[profile.id]);
-  const catalogLoading = useProxy((state) => state.catalogLoading);
+  const catalog = proxy.useProxy((state) => state.catalogs[proxyCatalogKey(profile.id, shownKey)]);
+  const limits = proxy.useProxy((state) => state.limits[profile.id]);
+  const catalogLoading = proxy.useProxy((state) => state.catalogLoading);
   const host = useHostName();
   const caps = report?.capabilities ?? profile.capabilities;
   const [probeHidden, setProbeHidden] = useProbeHidden(profile.id, caps?.detected_at ?? null);
@@ -1100,16 +1133,18 @@ function ProfileDetail({ profile }: { profile: ProxyProfile }) {
         <ProfileField
           label={t("forges.add.baseUrl")}
           value={profile.base_url}
-          onSave={(next) => void updateProxyProfile(profile.id, proxyPatch({ base_url: next }))}
+          onSave={(next) =>
+            void proxy.updateProxyProfile(profile.id, proxyPatch({ base_url: next }))
+          }
         />
         <SecretField
           label={t("proxy.managementKey")}
           hasKey={profile.has_management_key}
           onReplace={(value) =>
-            void updateProxyProfile(profile.id, proxyPatch({ management_key: value }))
+            void proxy.updateProxyProfile(profile.id, proxyPatch({ management_key: value }))
           }
           onClear={() =>
-            void updateProxyProfile(profile.id, proxyPatch({ clear_management_key: true }))
+            void proxy.updateProxyProfile(profile.id, proxyPatch({ clear_management_key: true }))
           }
         />
         <div className="q-field" style={{ alignItems: "flex-start" }}>
@@ -1127,7 +1162,7 @@ function ProfileDetail({ profile }: { profile: ProxyProfile }) {
                 type="button"
                 className="q-btn secondary"
                 disabled={testing}
-                onClick={() => void testProxyProfile(profile.id)}
+                onClick={() => void proxy.testProxyProfile(profile.id)}
               >
                 <RefreshCwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                 {testing ? t("proxy.probe.probing") : t("proxy.probe.title")}
@@ -1229,7 +1264,7 @@ function ProfileDetail({ profile }: { profile: ProxyProfile }) {
               options={accessKeysOf(profile).map((key) => ({ value: key.id, label: key.label }))}
               onChange={(next) => {
                 setViewKey(next);
-                void loadProxyModels(profile.id, { accessKey: next });
+                void proxy.loadProxyModels(profile.id, { accessKey: next });
               }}
             />
           ) : null}
@@ -1247,7 +1282,7 @@ function ProfileDetail({ profile }: { profile: ProxyProfile }) {
             className="ml-1.5 font-normal"
             disabled={catalogLoading}
             onClick={() =>
-              void loadProxyModels(profile.id, {
+              void proxy.loadProxyModels(profile.id, {
                 refresh: true,
                 ...(shownKey ? { accessKey: shownKey } : {}),
               })
@@ -1339,19 +1374,52 @@ function ProfileDetail({ profile }: { profile: ProxyProfile }) {
   );
 }
 
+/**
+ * Settings → Providers (ADR-159): each computer's CLIProxyAPI profiles and
+ * text generators, one section per computer, each through its own client.
+ */
 export function ProxySettings() {
+  const { t } = useTranslation(["settings", "sidebar"]);
+  return (
+    <div className="q-form">
+      <h1>{t("sidebar:settingsNav.sections.providers")}</h1>
+      <p className="lead">{t("proxy.pageLead")}</p>
+      <EachComputer>{(part) => <ComputerProviders part={part} />}</EachComputer>
+    </div>
+  );
+}
+
+function ComputerProviders({ part }: { part: SettingsComputer }) {
+  const store = part.computer.front
+    ? frontProxyStore
+    : storeForComputer("proxy", part.computer.key, (client) =>
+        createProxyStore(client as () => ReinClient),
+      );
+  return (
+    <ProxyScope.Provider value={{ store, host: part.computer.name }}>
+      <ComputerProxy />
+      <TextGenerationScope part={part}>
+        <ComputerGenerators hostName={part.computer.name} />
+      </TextGenerationScope>
+    </ProxyScope.Provider>
+  );
+}
+
+/** One computer's CLIProxyAPI profiles. */
+function ComputerProxy() {
+  const proxy = useProxyStore();
   const { t } = useTranslation(["settings", "common"]);
-  useProxyCatalog();
-  const profiles = useProxy((state) => state.profiles);
-  const selectedId = useProxy((state) => state.selectedId);
-  const loading = useProxy((state) => state.loading);
-  const error = useProxy((state) => state.error);
-  const saveError = useProxy((state) => state.saveError);
+  proxy.useProxyCatalog();
+  const profiles = proxy.useProxy((state) => state.profiles);
+  const selectedId = proxy.useProxy((state) => state.selectedId);
+  const loading = proxy.useProxy((state) => state.loading);
+  const error = proxy.useProxy((state) => state.error);
+  const saveError = proxy.useProxy((state) => state.saveError);
   const connection = useApp((state) => state.connection.status);
   const host = useHostName();
 
   useEffect(() => {
-    if (connection === "online") void loadProxyProfiles();
+    if (connection === "online") void proxy.loadProxyProfiles();
   }, [connection]);
 
   const selected = useMemo(
@@ -1361,8 +1429,8 @@ export function ProxySettings() {
 
   if (loading && profiles.length === 0) {
     return (
-      <div className="q-form">
-        <h1>CLIProxyAPI</h1>
+      <div className="q-group">
+        <h2>CLIProxyAPI</h2>
         <LoadingState label={t("common:loading")}>
           <Skeleton width={260} height={10} className="mb-6" />
           <SkeletonFields rows={3} />
@@ -1373,8 +1441,8 @@ export function ProxySettings() {
 
   if (error && profiles.length === 0) {
     return (
-      <div className="q-form">
-        <h1>CLIProxyAPI</h1>
+      <div className="q-group">
+        <h2>CLIProxyAPI</h2>
         <div className="q-empty">
           <p className="m-0">{error.message}</p>
           <p className="q-faint" style={{ margin: "4px 0 12px" }}>
@@ -1383,7 +1451,7 @@ export function ProxySettings() {
           <button
             type="button"
             className="q-btn secondary"
-            onClick={() => void loadProxyProfiles()}
+            onClick={() => void proxy.loadProxyProfiles()}
           >
             {t("common:tryAgain")}
           </button>
@@ -1393,14 +1461,11 @@ export function ProxySettings() {
   }
 
   return (
-    <div className="q-form">
-      <div className="q-form-head">
+    <div>
+      <div className="q-group-head">
         <div className="flex-1">
-          <h1>
-            {selected?.name ?? "CLIProxyAPI"}
-            {selected && !selected.name.includes(host) ? ` ${t("proxy.onHost", { host })}` : ""}
-          </h1>
-          <p className="lead">{t("proxy.lead", { host })}</p>
+          <h2>{selected?.name ?? "CLIProxyAPI"}</h2>
+          <p className="desc">{t("proxy.lead", { host })}</p>
         </div>
         {profiles.length > 1 ? (
           <ChipSelect
@@ -1411,7 +1476,7 @@ export function ProxySettings() {
               label: profile.name,
               hint: profile.base_url,
             }))}
-            onChange={(id) => selectProxyProfile(id as ProxyProfileId)}
+            onChange={(id) => proxy.selectProxyProfile(id as ProxyProfileId)}
           />
         ) : null}
       </div>

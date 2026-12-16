@@ -1090,7 +1090,6 @@
   },
   "proxy": {
     "lead": "将 {{host}} 上的 harness 通过一个端点、使用多个凭据进行路由。密钥保存在 {{host}} 上；此应用只知道密钥是否存在。",
-    "onHost": "（位于 {{host}}）",
     "profile": "配置",
     "noProfile": "还没有配置",
     "noProfileHint": "添加 CLIProxyAPI 实例的基础 URL 和它所需的密钥。rein 会在路由前先探测它。",
@@ -1245,7 +1244,8 @@
       "failed": "失败",
       "cooldown": "冷却",
       "ready": "就绪"
-    }
+    },
+    "pageLead": "每台电脑的 harness 从哪里获取凭据：一个 CLIProxyAPI 端点，以及用于标题和提交信息的文本生成器。"
   },
   "textGeneration": {
     "title": "文本生成器",

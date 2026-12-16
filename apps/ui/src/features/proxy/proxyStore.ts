@@ -13,6 +13,7 @@ import type {
   ProxyProfilePatch,
   ProxyTestReport,
 } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 import { onProxyFrame } from "@/lib/client/frames";
 import { getClient, onClientChange, useApp } from "@/lib/store/appStore";
@@ -62,22 +63,6 @@ const initialState: ProxyState = {
 };
 
 type Listener = () => void;
-
-let state = initialState;
-const listeners = new Set<Listener>();
-
-function setState(next: ProxyState): void {
-  state = next;
-  for (const listener of listeners) listener();
-}
-
-function patch(next: Partial<ProxyState>): void {
-  setState({ ...state, ...next });
-}
-
-export function getProxyState(): ProxyState {
-  return state;
-}
 
 /**
  * Where one access key's catalogue is kept: a proxy can list different
@@ -142,411 +127,483 @@ function storeCatalog(catalogs: ProxyState["catalogs"], catalog: ProxyModelCatal
   };
 }
 
-export function useProxy<T>(selector: (value: ProxyState) => T): T {
-  return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    () => selector(state),
-    () => selector(state),
-  );
-}
-
-/** Profiles first, then the chosen profile's catalogue and limits. */
-export async function loadProxyProfiles(): Promise<void> {
-  patch({ loading: true, error: null });
-  try {
-    const response = await getClient().request({ type: "list_proxy_profiles" });
-    if (response.type !== "proxy_profiles") return;
-    const selected =
-      state.selectedId && response.profiles.some((profile) => profile.id === state.selectedId)
-        ? state.selectedId
-        : (response.profiles.find((profile) => profile.default)?.id ??
-          response.profiles[0]?.id ??
-          null);
-    setState({
-      ...state,
-      profiles: response.profiles,
-      loaded: true,
-      loading: false,
-      error: null,
-      selectedId: selected,
-    });
-    if (selected) {
-      void loadProxyModels(selected);
-      void loadProxyLimits(selected);
-    }
-    // Each routed harness lists the catalogue of the key its toggle uses.
-    const asked = new Set<string>();
-    for (const profile of response.profiles) {
-      if (profile.id === selected) asked.add(proxyCatalogKey(profile.id, firstAccessKey(profile)));
-    }
-    for (const profile of response.profiles) {
-      for (const override of profile.harnesses) {
-        if (!override.enabled) continue;
-        const accessKey = harnessAccessKey(profile, override);
-        const id = proxyCatalogKey(profile.id, accessKey);
-        if (asked.has(id)) continue;
-        asked.add(id);
-        void loadProxyModels(profile.id, accessKey ? { accessKey } : {});
-      }
-    }
-  } catch (error) {
-    // Mark the attempt so the composer's lazy hook does not hammer a daemon
-    // that answered with an error; Settings offers an explicit retry.
-    patch({ loaded: true, loading: false, error: toProtoError(error) });
-  }
-}
-
-export function selectProxyProfile(profileId: ProxyProfileId): void {
-  patch({ selectedId: profileId, catalogError: null });
-  void loadProxyModels(profileId);
-  void loadProxyLimits(profileId);
-}
-
 /**
- * Reads the model catalogue one access key sees on a profile (its first key
- * when `accessKey` is left out). The daemon answers from its persisted copy;
- * `refresh` asks it to read the proxy again.
+ * The store for one computer (ADR-159): Settings makes one per connected
+ * computer through `storeForComputer`; the module's own exports below are the
+ * instance for the computer in front.
  */
-export async function loadProxyModels(
-  profileId: ProxyProfileId,
-  options: { refresh?: boolean; accessKey?: string | null } = {},
-): Promise<void> {
-  patch({ catalogLoading: true, catalogError: null });
-  try {
-    const response = await getClient().request({
-      type: "list_proxy_models",
-      profile_id: profileId,
-      refresh: options.refresh ?? false,
-      ...(options.accessKey ? { access_key: options.accessKey } : {}),
-    });
-    if (response.type !== "proxy_models") return;
-    patch({
-      catalogs: storeCatalog(state.catalogs, response.catalog),
-      catalogLoading: false,
-      catalogError: null,
-    });
-  } catch (error) {
-    patch({ catalogLoading: false, catalogError: toProtoError(error) });
-  }
-}
+export function createProxyStore(clientOf: () => ReinClient) {
+  let state = initialState;
+  const listeners = new Set<Listener>();
 
-export async function loadProxyLimits(profileId: ProxyProfileId): Promise<void> {
-  patch({ limitsLoading: true });
-  try {
-    const response = await getClient().request({
-      type: "list_proxy_limits",
-      profile_id: profileId,
-    });
-    if (response.type !== "proxy_limits") return;
-    patch({ limits: { ...state.limits, [profileId]: response.limits }, limitsLoading: false });
-  } catch {
-    patch({ limitsLoading: false });
+  function setState(next: ProxyState): void {
+    state = next;
+    for (const listener of listeners) listener();
   }
-}
 
-export async function addProxyProfile(draft: ProxyProfileDraft): Promise<ProxyProfile | null> {
-  patch({ saveError: null });
-  try {
-    const response = await getClient().request({ type: "add_proxy_profile", profile: draft });
-    if (response.type !== "proxy_profile") return null;
-    const profiles = [...state.profiles, response.profile].sort(
-      (left, right) =>
-        Number(right.default) - Number(left.default) || left.name.localeCompare(right.name),
+  function patch(next: Partial<ProxyState>): void {
+    setState({ ...state, ...next });
+  }
+
+  function getProxyState(): ProxyState {
+    return state;
+  }
+
+  // biome-ignore lint/correctness/noComponentHookFactories: made once per computer's store (ADR-159), never per render
+  function useProxy<T>(selector: (value: ProxyState) => T): T {
+    return useSyncExternalStore(
+      (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      () => selector(state),
+      () => selector(state),
     );
-    patch({ profiles, selectedId: response.profile.id });
-    void loadProxyModels(response.profile.id);
-    return response.profile;
-  } catch (error) {
-    patch({ saveError: toProtoError(error) });
-    return null;
   }
-}
 
-export async function updateProxyProfile(
-  profileId: ProxyProfileId,
-  values: ProxyProfilePatch,
-): Promise<boolean> {
-  patch({ saveError: null });
-  try {
-    const response = await getClient().request({
-      type: "update_proxy_profile",
-      profile_id: profileId,
-      patch: values,
-    });
-    if (response.type !== "proxy_profile") return false;
-    patch({
-      profiles: state.profiles.map((profile) =>
-        profile.id === profileId ? response.profile : profile,
-      ),
-    });
-    return true;
-  } catch (error) {
-    patch({ saveError: toProtoError(error) });
-    return false;
+  /** Profiles first, then the chosen profile's catalogue and limits. */
+  async function loadProxyProfiles(): Promise<void> {
+    patch({ loading: true, error: null });
+    try {
+      const response = await clientOf().request({ type: "list_proxy_profiles" });
+      if (response.type !== "proxy_profiles") return;
+      const selected =
+        state.selectedId && response.profiles.some((profile) => profile.id === state.selectedId)
+          ? state.selectedId
+          : (response.profiles.find((profile) => profile.default)?.id ??
+            response.profiles[0]?.id ??
+            null);
+      setState({
+        ...state,
+        profiles: response.profiles,
+        loaded: true,
+        loading: false,
+        error: null,
+        selectedId: selected,
+      });
+      if (selected) {
+        void loadProxyModels(selected);
+        void loadProxyLimits(selected);
+      }
+      // Each routed harness lists the catalogue of the key its toggle uses.
+      const asked = new Set<string>();
+      for (const profile of response.profiles) {
+        if (profile.id === selected)
+          asked.add(proxyCatalogKey(profile.id, firstAccessKey(profile)));
+      }
+      for (const profile of response.profiles) {
+        for (const override of profile.harnesses) {
+          if (!override.enabled) continue;
+          const accessKey = harnessAccessKey(profile, override);
+          const id = proxyCatalogKey(profile.id, accessKey);
+          if (asked.has(id)) continue;
+          asked.add(id);
+          void loadProxyModels(profile.id, accessKey ? { accessKey } : {});
+        }
+      }
+    } catch (error) {
+      // Mark the attempt so the composer's lazy hook does not hammer a daemon
+      // that answered with an error; Settings offers an explicit retry.
+      patch({ loaded: true, loading: false, error: toProtoError(error) });
+    }
   }
-}
 
-export async function removeProxyProfile(profileId: ProxyProfileId): Promise<void> {
-  try {
-    await getClient().request({ type: "remove_proxy_profile", profile_id: profileId });
-    const profiles = state.profiles.filter((profile) => profile.id !== profileId);
-    patch({
-      profiles,
-      selectedId: state.selectedId === profileId ? (profiles[0]?.id ?? null) : state.selectedId,
-    });
-  } catch (error) {
-    patch({ saveError: toProtoError(error) });
+  function selectProxyProfile(profileId: ProxyProfileId): void {
+    patch({ selectedId: profileId, catalogError: null });
+    void loadProxyModels(profileId);
+    void loadProxyLimits(profileId);
   }
-}
 
-export async function testProxyProfile(profileId: ProxyProfileId): Promise<void> {
-  patch({ testing: { ...state.testing, [profileId]: true }, saveError: null });
-  try {
-    const response = await getClient().request({
-      type: "test_proxy_profile",
-      profile_id: profileId,
-    });
-    if (response.type !== "proxy_tested") return;
-    // A probe is the moment someone checks the proxy; read every key's
-    // models fresh rather than showing the catalogues from before.
+  /**
+   * Reads the model catalogue one access key sees on a profile (its first key
+   * when `accessKey` is left out). The daemon answers from its persisted copy;
+   * `refresh` asks it to read the proxy again.
+   */
+  async function loadProxyModels(
+    profileId: ProxyProfileId,
+    options: { refresh?: boolean; accessKey?: string | null } = {},
+  ): Promise<void> {
+    patch({ catalogLoading: true, catalogError: null });
+    try {
+      const response = await clientOf().request({
+        type: "list_proxy_models",
+        profile_id: profileId,
+        refresh: options.refresh ?? false,
+        ...(options.accessKey ? { access_key: options.accessKey } : {}),
+      });
+      if (response.type !== "proxy_models") return;
+      patch({
+        catalogs: storeCatalog(state.catalogs, response.catalog),
+        catalogLoading: false,
+        catalogError: null,
+      });
+    } catch (error) {
+      patch({ catalogLoading: false, catalogError: toProtoError(error) });
+    }
+  }
+
+  async function loadProxyLimits(profileId: ProxyProfileId): Promise<void> {
+    patch({ limitsLoading: true });
+    try {
+      const response = await clientOf().request({
+        type: "list_proxy_limits",
+        profile_id: profileId,
+      });
+      if (response.type !== "proxy_limits") return;
+      patch({ limits: { ...state.limits, [profileId]: response.limits }, limitsLoading: false });
+    } catch {
+      patch({ limitsLoading: false });
+    }
+  }
+
+  async function addProxyProfile(draft: ProxyProfileDraft): Promise<ProxyProfile | null> {
+    patch({ saveError: null });
+    try {
+      const response = await clientOf().request({ type: "add_proxy_profile", profile: draft });
+      if (response.type !== "proxy_profile") return null;
+      const profiles = [...state.profiles, response.profile].sort(
+        (left, right) =>
+          Number(right.default) - Number(left.default) || left.name.localeCompare(right.name),
+      );
+      patch({ profiles, selectedId: response.profile.id });
+      void loadProxyModels(response.profile.id);
+      return response.profile;
+    } catch (error) {
+      patch({ saveError: toProtoError(error) });
+      return null;
+    }
+  }
+
+  async function updateProxyProfile(
+    profileId: ProxyProfileId,
+    values: ProxyProfilePatch,
+  ): Promise<boolean> {
+    patch({ saveError: null });
+    try {
+      const response = await clientOf().request({
+        type: "update_proxy_profile",
+        profile_id: profileId,
+        patch: values,
+      });
+      if (response.type !== "proxy_profile") return false;
+      patch({
+        profiles: state.profiles.map((profile) =>
+          profile.id === profileId ? response.profile : profile,
+        ),
+      });
+      return true;
+    } catch (error) {
+      patch({ saveError: toProtoError(error) });
+      return false;
+    }
+  }
+
+  async function removeProxyProfile(profileId: ProxyProfileId): Promise<void> {
+    try {
+      await clientOf().request({ type: "remove_proxy_profile", profile_id: profileId });
+      const profiles = state.profiles.filter((profile) => profile.id !== profileId);
+      patch({
+        profiles,
+        selectedId: state.selectedId === profileId ? (profiles[0]?.id ?? null) : state.selectedId,
+      });
+    } catch (error) {
+      patch({ saveError: toProtoError(error) });
+    }
+  }
+
+  async function testProxyProfile(profileId: ProxyProfileId): Promise<void> {
+    patch({ testing: { ...state.testing, [profileId]: true }, saveError: null });
+    try {
+      const response = await clientOf().request({
+        type: "test_proxy_profile",
+        profile_id: profileId,
+      });
+      if (response.type !== "proxy_tested") return;
+      // A probe is the moment someone checks the proxy; read every key's
+      // models fresh rather than showing the catalogues from before.
+      const profile = state.profiles.find((candidate) => candidate.id === profileId);
+      const keys = profile ? accessKeysOf(profile).map((key) => key.id) : [];
+      if (keys.length === 0) void loadProxyModels(profileId, { refresh: true });
+      for (const accessKey of keys) void loadProxyModels(profileId, { refresh: true, accessKey });
+      patch({
+        reports: { ...state.reports, [profileId]: response.report },
+        profiles: state.profiles.map((profile) =>
+          profile.id === profileId
+            ? { ...profile, capabilities: response.report.capabilities }
+            : profile,
+        ),
+      });
+    } catch (error) {
+      patch({ saveError: toProtoError(error) });
+    } finally {
+      patch({ testing: { ...state.testing, [profileId]: false } });
+    }
+  }
+
+  /**
+   * Optimistic harness toggle. The UI flips immediately, the daemon is the
+   * source of truth, and a failure restores the previous row.
+   */
+  async function setHarnessOverride(
+    profileId: ProxyProfileId,
+    harness: HarnessKind,
+    enabled: boolean,
+  ): Promise<void> {
     const profile = state.profiles.find((candidate) => candidate.id === profileId);
-    const keys = profile ? accessKeysOf(profile).map((key) => key.id) : [];
-    if (keys.length === 0) void loadProxyModels(profileId, { refresh: true });
-    for (const accessKey of keys) void loadProxyModels(profileId, { refresh: true, accessKey });
-    patch({
-      reports: { ...state.reports, [profileId]: response.report },
-      profiles: state.profiles.map((profile) =>
-        profile.id === profileId
-          ? { ...profile, capabilities: response.report.capabilities }
-          : profile,
-      ),
-    });
-  } catch (error) {
-    patch({ saveError: toProtoError(error) });
-  } finally {
-    patch({ testing: { ...state.testing, [profileId]: false } });
-  }
-}
-
-/**
- * Optimistic harness toggle. The UI flips immediately, the daemon is the
- * source of truth, and a failure restores the previous row.
- */
-export async function setHarnessOverride(
-  profileId: ProxyProfileId,
-  harness: HarnessKind,
-  enabled: boolean,
-): Promise<void> {
-  const profile = state.profiles.find((candidate) => candidate.id === profileId);
-  if (!profile) return;
-  const key = `${profileId}:${harness}`;
-  const previous = profile.harnesses;
-  const existing = previous.find((override) => override.harness === harness);
-  const optimistic: ProxyHarnessOverride = {
-    harness,
-    enabled,
-    access_key: existing?.access_key ?? null,
-    verified: existing?.verified ?? false,
-    note: existing?.note ?? null,
-    config_path: existing?.config_path ?? "",
-    preview: existing?.preview ?? [],
-  };
-  patch({
-    profiles: state.profiles.map((candidate) =>
-      candidate.id === profileId
-        ? {
-            ...candidate,
-            harnesses: existing
-              ? candidate.harnesses.map((override) =>
-                  override.harness === harness ? optimistic : override,
-                )
-              : [...candidate.harnesses, optimistic],
-          }
-        : candidate,
-    ),
-    overridesSaving: { ...state.overridesSaving, [key]: true },
-    saveError: null,
-  });
-  try {
-    const response = await getClient().request({
-      type: "set_proxy_harness_override",
-      profile_id: profileId,
+    if (!profile) return;
+    const key = `${profileId}:${harness}`;
+    const previous = profile.harnesses;
+    const existing = previous.find((override) => override.harness === harness);
+    const optimistic: ProxyHarnessOverride = {
       harness,
       enabled,
-    });
-    if (response.type === "proxy_profile") {
-      patch({
-        profiles: state.profiles.map((candidate) =>
-          candidate.id === profileId ? response.profile : candidate,
-        ),
-        overridesDirty: { ...state.overridesDirty, [profileId]: true },
-      });
-    }
-  } catch (error) {
+      access_key: existing?.access_key ?? null,
+      verified: existing?.verified ?? false,
+      note: existing?.note ?? null,
+      config_path: existing?.config_path ?? "",
+      preview: existing?.preview ?? [],
+    };
     patch({
       profiles: state.profiles.map((candidate) =>
-        candidate.id === profileId ? { ...candidate, harnesses: previous } : candidate,
+        candidate.id === profileId
+          ? {
+              ...candidate,
+              harnesses: existing
+                ? candidate.harnesses.map((override) =>
+                    override.harness === harness ? optimistic : override,
+                  )
+                : [...candidate.harnesses, optimistic],
+            }
+          : candidate,
       ),
-      saveError: toProtoError(error),
+      overridesSaving: { ...state.overridesSaving, [key]: true },
+      saveError: null,
     });
-  } finally {
-    patch({ overridesSaving: { ...state.overridesSaving, [key]: false } });
-  }
-}
-
-/**
- * Chooses the access key a harness uses, keeping its toggle as it is.
- * Optimistic like {@link setHarnessOverride}; running sessions keep their
- * old key until "Apply and restart".
- */
-export async function setHarnessAccessKey(
-  profileId: ProxyProfileId,
-  harness: HarnessKind,
-  accessKey: string,
-): Promise<void> {
-  const profile = state.profiles.find((candidate) => candidate.id === profileId);
-  const existing = profile?.harnesses.find((override) => override.harness === harness);
-  if (!profile || !existing) return;
-  const key = `${profileId}:${harness}`;
-  const previous = profile.harnesses;
-  const replace = (harnesses: ProxyHarnessOverride[]) =>
-    state.profiles.map((candidate) =>
-      candidate.id === profileId ? { ...candidate, harnesses } : candidate,
-    );
-  patch({
-    profiles: replace(
-      previous.map((override) =>
-        override.harness === harness ? { ...override, access_key: accessKey } : override,
-      ),
-    ),
-    overridesSaving: { ...state.overridesSaving, [key]: true },
-    saveError: null,
-  });
-  try {
-    const response = await getClient().request({
-      type: "set_proxy_harness_override",
-      profile_id: profileId,
-      harness,
-      enabled: existing.enabled,
-      access_key: accessKey,
-    });
-    if (response.type === "proxy_profile") {
+    try {
+      const response = await clientOf().request({
+        type: "set_proxy_harness_override",
+        profile_id: profileId,
+        harness,
+        enabled,
+      });
+      if (response.type === "proxy_profile") {
+        patch({
+          profiles: state.profiles.map((candidate) =>
+            candidate.id === profileId ? response.profile : candidate,
+          ),
+          overridesDirty: { ...state.overridesDirty, [profileId]: true },
+        });
+      }
+    } catch (error) {
       patch({
         profiles: state.profiles.map((candidate) =>
-          candidate.id === profileId ? response.profile : candidate,
+          candidate.id === profileId ? { ...candidate, harnesses: previous } : candidate,
         ),
-        overridesDirty: existing.enabled
-          ? { ...state.overridesDirty, [profileId]: true }
-          : state.overridesDirty,
+        saveError: toProtoError(error),
       });
-      if (!state.catalogs[proxyCatalogKey(profileId, accessKey)]) {
-        void loadProxyModels(profileId, { accessKey });
-      }
+    } finally {
+      patch({ overridesSaving: { ...state.overridesSaving, [key]: false } });
     }
-  } catch (error) {
-    patch({ profiles: replace(previous), saveError: toProtoError(error) });
-  } finally {
-    patch({ overridesSaving: { ...state.overridesSaving, [key]: false } });
   }
-}
 
-/**
- * "Apply and restart": the daemon interrupts any live turn of a routed
- * harness and drops its session, so the next message uses the new routing.
- */
-export async function applyProxyOverrides(profileId: ProxyProfileId): Promise<void> {
-  patch({ applying: { ...state.applying, [profileId]: true }, saveError: null });
-  try {
-    const response = await getClient().request({
-      type: "apply_proxy_overrides",
-      profile_id: profileId,
+  /**
+   * Chooses the access key a harness uses, keeping its toggle as it is.
+   * Optimistic like {@link setHarnessOverride}; running sessions keep their
+   * old key until "Apply and restart".
+   */
+  async function setHarnessAccessKey(
+    profileId: ProxyProfileId,
+    harness: HarnessKind,
+    accessKey: string,
+  ): Promise<void> {
+    const profile = state.profiles.find((candidate) => candidate.id === profileId);
+    const existing = profile?.harnesses.find((override) => override.harness === harness);
+    if (!profile || !existing) return;
+    const key = `${profileId}:${harness}`;
+    const previous = profile.harnesses;
+    const replace = (harnesses: ProxyHarnessOverride[]) =>
+      state.profiles.map((candidate) =>
+        candidate.id === profileId ? { ...candidate, harnesses } : candidate,
+      );
+    patch({
+      profiles: replace(
+        previous.map((override) =>
+          override.harness === harness ? { ...override, access_key: accessKey } : override,
+        ),
+      ),
+      overridesSaving: { ...state.overridesSaving, [key]: true },
+      saveError: null,
     });
-    if (response.type === "proxy_applied") {
-      patch({
-        applied: {
-          ...state.applied,
-          [profileId]: {
-            restarted: response.restarted.length,
-            interrupted: response.interrupted.length,
-          },
-        },
-        overridesDirty: { ...state.overridesDirty, [profileId]: false },
+    try {
+      const response = await clientOf().request({
+        type: "set_proxy_harness_override",
+        profile_id: profileId,
+        harness,
+        enabled: existing.enabled,
+        access_key: accessKey,
       });
+      if (response.type === "proxy_profile") {
+        patch({
+          profiles: state.profiles.map((candidate) =>
+            candidate.id === profileId ? response.profile : candidate,
+          ),
+          overridesDirty: existing.enabled
+            ? { ...state.overridesDirty, [profileId]: true }
+            : state.overridesDirty,
+        });
+        if (!state.catalogs[proxyCatalogKey(profileId, accessKey)]) {
+          void loadProxyModels(profileId, { accessKey });
+        }
+      }
+    } catch (error) {
+      patch({ profiles: replace(previous), saveError: toProtoError(error) });
+    } finally {
+      patch({ overridesSaving: { ...state.overridesSaving, [key]: false } });
     }
-  } catch (error) {
-    patch({ saveError: toProtoError(error) });
-  } finally {
-    patch({ applying: { ...state.applying, [profileId]: false } });
   }
-}
 
-export function proxyOverrideFor(harness: HarnessKind): {
-  profile: ProxyProfile;
-  override: ProxyHarnessOverride;
-} | null {
-  for (const profile of state.profiles) {
-    const override = profile.harnesses.find(
-      (candidate) => candidate.harness === harness && candidate.enabled,
-    );
-    if (override) return { profile, override };
+  /**
+   * "Apply and restart": the daemon interrupts any live turn of a routed
+   * harness and drops its session, so the next message uses the new routing.
+   */
+  async function applyProxyOverrides(profileId: ProxyProfileId): Promise<void> {
+    patch({ applying: { ...state.applying, [profileId]: true }, saveError: null });
+    try {
+      const response = await clientOf().request({
+        type: "apply_proxy_overrides",
+        profile_id: profileId,
+      });
+      if (response.type === "proxy_applied") {
+        patch({
+          applied: {
+            ...state.applied,
+            [profileId]: {
+              restarted: response.restarted.length,
+              interrupted: response.interrupted.length,
+            },
+          },
+          overridesDirty: { ...state.overridesDirty, [profileId]: false },
+        });
+      }
+    } catch (error) {
+      patch({ saveError: toProtoError(error) });
+    } finally {
+      patch({ applying: { ...state.applying, [profileId]: false } });
+    }
   }
-  return null;
-}
 
-/** Models offered to a harness: the catalogue of the key its toggle uses. */
-export function proxyModelsFor(harness: HarnessKind): ProxyModel[] {
-  const active = proxyOverrideFor(harness);
-  if (!active) return [];
-  const key = harnessAccessKey(active.profile, active.override);
-  return state.catalogs[proxyCatalogKey(active.profile.id, key)]?.models ?? [];
-}
-
-/**
- * Loads profiles lazily once the connection is online. Both the settings page
- * and the composer's model picker call this; the store deduplicates.
- */
-export function useProxyCatalog(): void {
-  const status = useApp((view) => view.connection.status);
-  const loading = useProxy((value) => value.loading);
-  const loaded = useProxy((value) => value.loaded);
-  useEffect(() => {
-    if (status !== "online" || loading || loaded) return;
-    void loadProxyProfiles();
-  }, [status, loading, loaded]);
-}
-
-let watching = false;
-
-export function startProxyWatch(): void {
-  if (watching) return;
-  watching = true;
-  // Profiles belong to one daemon: another computer coming to the front
-  // (ADR-115) or a new connection has its own, read afresh by the screens
-  // that show them once `loaded` is false.
-  onClientChange(() => {
-    if (state.loaded || state.loading || state.profiles.length > 0) setState(initialState);
-  });
-  onProxyFrame((event) => {
-    if (event.type === "profiles_changed") {
-      setState({ ...state, profiles: event.profiles });
-      return;
+  function proxyOverrideFor(harness: HarnessKind): {
+    profile: ProxyProfile;
+    override: ProxyHarnessOverride;
+  } | null {
+    for (const profile of state.profiles) {
+      const override = profile.harnesses.find(
+        (candidate) => candidate.harness === harness && candidate.enabled,
+      );
+      if (override) return { profile, override };
     }
-    if (event.type === "profile_tested") {
-      setState({ ...state, reports: { ...state.reports, [event.profile_id]: event.report } });
-      return;
-    }
-    if (event.type === "models_changed") {
-      setState({ ...state, catalogs: storeCatalog(state.catalogs, event.catalog) });
-      return;
-    }
-    setState({ ...state, limits: { ...state.limits, [event.profile_id]: event.limits } });
-  });
+    return null;
+  }
+
+  /** Models offered to a harness: the catalogue of the key its toggle uses. */
+  function proxyModelsFor(harness: HarnessKind): ProxyModel[] {
+    const active = proxyOverrideFor(harness);
+    if (!active) return [];
+    const key = harnessAccessKey(active.profile, active.override);
+    return state.catalogs[proxyCatalogKey(active.profile.id, key)]?.models ?? [];
+  }
+
+  /**
+   * Loads profiles lazily once the connection is online. Both the settings page
+   * and the composer's model picker call this; the store deduplicates.
+   */
+  // biome-ignore lint/correctness/noComponentHookFactories: made once per computer's store (ADR-159), never per render
+  function useProxyCatalog(): void {
+    const status = useApp((view) => view.connection.status);
+    const loading = useProxy((value) => value.loading);
+    const loaded = useProxy((value) => value.loaded);
+    useEffect(() => {
+      if (status !== "online" || loading || loaded) return;
+      void loadProxyProfiles();
+    }, [status, loading, loaded]);
+  }
+
+  let watching = false;
+
+  function startProxyWatch(): void {
+    if (watching) return;
+    watching = true;
+    // Profiles belong to one daemon: another computer coming to the front
+    // (ADR-115) or a new connection has its own, read afresh by the screens
+    // that show them once `loaded` is false.
+    onClientChange(() => {
+      if (state.loaded || state.loading || state.profiles.length > 0) setState(initialState);
+    });
+    onProxyFrame((event) => {
+      if (event.type === "profiles_changed") {
+        setState({ ...state, profiles: event.profiles });
+        return;
+      }
+      if (event.type === "profile_tested") {
+        setState({ ...state, reports: { ...state.reports, [event.profile_id]: event.report } });
+        return;
+      }
+      if (event.type === "models_changed") {
+        setState({ ...state, catalogs: storeCatalog(state.catalogs, event.catalog) });
+        return;
+      }
+      setState({ ...state, limits: { ...state.limits, [event.profile_id]: event.limits } });
+    });
+  }
+
+  function resetProxyStoreForTests(overrides: Partial<ProxyState> = {}): void {
+    state = { ...initialState, ...overrides };
+    for (const listener of listeners) listener();
+  }
+
+  return {
+    getProxyState,
+    useProxy,
+    loadProxyProfiles,
+    selectProxyProfile,
+    loadProxyModels,
+    loadProxyLimits,
+    addProxyProfile,
+    updateProxyProfile,
+    removeProxyProfile,
+    testProxyProfile,
+    setHarnessOverride,
+    setHarnessAccessKey,
+    applyProxyOverrides,
+    proxyOverrideFor,
+    proxyModelsFor,
+    useProxyCatalog,
+    startProxyWatch,
+    resetProxyStoreForTests,
+  };
 }
 
-export function resetProxyStoreForTests(overrides: Partial<ProxyState> = {}): void {
-  state = { ...initialState, ...overrides };
-  for (const listener of listeners) listener();
-}
+export type ProxyStore = ReturnType<typeof createProxyStore>;
+
+export const frontProxyStore = createProxyStore(() => getClient());
+
+export const {
+  getProxyState,
+  useProxy,
+  loadProxyProfiles,
+  selectProxyProfile,
+  loadProxyModels,
+  loadProxyLimits,
+  addProxyProfile,
+  updateProxyProfile,
+  removeProxyProfile,
+  testProxyProfile,
+  setHarnessOverride,
+  setHarnessAccessKey,
+  applyProxyOverrides,
+  proxyOverrideFor,
+  proxyModelsFor,
+  useProxyCatalog,
+  startProxyWatch,
+  resetProxyStoreForTests,
+} = frontProxyStore;

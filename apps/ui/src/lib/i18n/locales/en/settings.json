@@ -1105,7 +1105,6 @@
   },
   "proxy": {
     "lead": "Routes harnesses on {{host}} through one endpoint with several credentials. Keys stay on {{host}}; this app only sees whether they exist.",
-    "onHost": "on {{host}}",
     "profile": "Profile",
     "noProfile": "No profile yet",
     "noProfileHint": "Add the base URL of the CLIProxyAPI instance and the keys it expects. rein probes it before routing anything.",
@@ -1264,7 +1263,8 @@
       "failed": "Failed",
       "cooldown": "Cooldown",
       "ready": "Ready"
-    }
+    },
+    "pageLead": "Where each computer's harnesses get their credentials: a CLIProxyAPI endpoint, and text generators for titles and commit messages."
   },
   "textGeneration": {
     "title": "Text generators",

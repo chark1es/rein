@@ -1120,7 +1120,6 @@
   },
   "proxy": {
     "lead": "Enruta los harnesses de {{host}} a través de un único endpoint con varias credenciales. Las claves se quedan en {{host}}; esta app solo ve si existen.",
-    "onHost": "en {{host}}",
     "profile": "Perfil",
     "noProfile": "Aún no hay perfiles",
     "noProfileHint": "Añade la URL base de la instancia de CLIProxyAPI y las claves que espera. rein la sondea antes de enrutar nada.",
@@ -1283,7 +1282,8 @@
       "failed": "Fallidas",
       "cooldown": "Enfriamiento",
       "ready": "Lista"
-    }
+    },
+    "pageLead": "De dónde sacan las credenciales los harnesses de cada ordenador: un endpoint de CLIProxyAPI y generadores de texto para títulos y mensajes de commit."
   },
   "textGeneration": {
     "title": "Generadores de texto",
