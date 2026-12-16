@@ -13489,3 +13489,20 @@ skills selected with their reasons. The store keeps those failures per computer 
 clears the selection or tries again, even if they leave Skills before the replies arrive.
 Per-harness choices, version comparisons and decisions about individual folders stay in their
 existing views.
+
+## ADR-174: A draft remembers a permission choice only when the person makes one
+
+**Status** Accepted.
+
+A configured agent can report its modes after the home draft opens. Storing the first available
+mode in the same field as a person's choice made that temporary answer stick, even on a harness
+that supports the device default.
+
+The device keeps one default across computers. An explicit choice is saved with the draft text
+under its computer and folder, with the same revision and lifetime. Each time the catalogue
+changes the composer resolves that choice, or the current default, against the offered modes.
+Before falling back it waits for an outstanding agent check. If the choice is unavailable, it
+names the fallback and the reason. Only the resolved mode goes into the start request.
+
+A saved start keeps its original mode when retried (ADR-062). An existing thread takes its mode
+from the computer's summary. Neither follows later changes to the default.

@@ -64,6 +64,7 @@ export function PermissionPicker({
   modes,
   value,
   onChange,
+  allowReselect = false,
   showLabel = true,
   open,
   onOpenChange,
@@ -77,6 +78,8 @@ export function PermissionPicker({
   modes: readonly ModeChoice[];
   value: RuntimeMode;
   onChange: (mode: RuntimeMode) => void;
+  /** Drafts can turn the checked fallback or default into an explicit choice. */
+  allowReselect?: boolean;
   /** Show the mode's name beside its glyph (it is always the accessible name). */
   showLabel?: boolean;
   open?: boolean;
@@ -95,6 +98,7 @@ export function PermissionPicker({
 }) {
   const { t } = useTranslation(["composer", "common"]);
   const descriptionId = useId();
+  const changed = useRef(false);
   const [preview, setPreview] = useState<RuntimeMode | null>(null);
   const shown = preview ?? value;
   const Icon = MODE_ICONS[value] ?? HandIcon;
@@ -105,8 +109,14 @@ export function PermissionPicker({
   return (
     <Menu
       {...(open === undefined ? {} : { open })}
-      onOpenChange={(next: boolean) => {
-        if (!next) setPreview(null);
+      onOpenChange={(next, details) => {
+        if (next) {
+          changed.current = false;
+        } else {
+          setPreview(null);
+          // The SDK skips onValueChange when the checked row is activated.
+          if (allowReselect && details.reason === "item-press" && !changed.current) onChange(value);
+        }
         if (next && document.activeElement instanceof HTMLElement) {
           focusedBefore.current = document.activeElement;
         }
@@ -141,7 +151,8 @@ export function PermissionPicker({
                 aria-label={t("controls.permissionMode")}
                 value={value}
                 onValueChange={(next: string) => {
-                  if (next !== value) onChange(next as RuntimeMode);
+                  changed.current = true;
+                  onChange(next as RuntimeMode);
                 }}
                 className="flex rounded-md bg-muted p-0.5 dark:shadow-[inset_0_0_0_1px_var(--line)]"
                 onKeyDown={moveAcross}
