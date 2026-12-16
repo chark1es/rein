@@ -235,8 +235,11 @@ pub fn run_blocking(job: &ShellJob, cancel: &AtomicBool) -> ShellEnd {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .text();
     match ending {
-        Ending::Exit(_) if let Some(reason) = failure => {
-            ShellEnd::Failed(format!("{reason}\n{output}"))
+        Ending::Exit(status)
+            if !status.success()
+                && let Some(reason) = failure =>
+        {
+            ShellEnd::Failed(format!("{status}. {reason}\n{output}"))
         }
         Ending::Exit(status) => ShellEnd::Exited {
             code: status.code().unwrap_or(-1),

@@ -3647,6 +3647,7 @@ name = "rein-resources"
 version = "2.7.0"
 dependencies = [
  "libc",
+ "tempfile",
  "tracing",
  "windows-sys 0.61.2",
 ]

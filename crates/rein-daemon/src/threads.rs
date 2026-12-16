@@ -15796,7 +15796,12 @@ impl Inner {
         }
         let inner = Arc::clone(self);
         tokio::spawn(async move {
-            let result = service.thread_title(&prompt, &workspace, harness).await;
+            // Only top-level threads are eligible for a generated title.
+            let result = rein_harness::agent_process::in_family(
+                thread_id.to_string(),
+                service.thread_title(&prompt, &workspace, harness),
+            )
+            .await;
             match result {
                 Ok(title) => inner.apply_generated_title(&thread_id, title).await,
                 // Titles were turned off after the job started: still nothing
@@ -18654,10 +18659,14 @@ impl Inner {
         // Keep the durable turn in its startup slot under host pressure.
         // No fork window, MCP token, session lock or process is held while
         // waiting. A Stop, restart or shutdown still invalidates this claim.
-        if rein_harness::resources::under_pressure() {
+        use rein_harness::resources::{Admission, session_admission};
+        let waiting_since = tokio::time::Instant::now();
+        let mut admission = session_admission(Duration::ZERO);
+        if admission == Admission::Wait {
             tracing::warn!(%thread_id, "waiting for workload CPU or memory capacity");
-            while rein_harness::resources::under_pressure() {
+            while admission == Admission::Wait {
                 tokio::time::sleep(Duration::from_millis(500)).await;
+                admission = session_admission(waiting_since.elapsed());
                 let mut record = handle.lock().await;
                 if record.closed
                     || self.closed.load(Ordering::Relaxed)
@@ -18665,8 +18674,26 @@ impl Inner {
                 {
                     return;
                 }
-                if record.active.is_none() {
+                let Some(turn_id) = record
+                    .active
+                    .as_ref()
+                    .map(|active| active.dispatch.turn_id.clone())
+                else {
                     record.session = SessionSlot::None;
+                    return;
+                };
+                if admission == Admission::LowMemory {
+                    record.session = SessionSlot::None;
+                    let end = TurnEnd::failed(
+                        "Rein waited 15 seconds for memory. This turn did not start.".into(),
+                        Some(
+                            "Close other workloads or free memory, then retry the message.".into(),
+                        ),
+                        true,
+                    );
+                    self.settle_turn_locked(&mut record, &turn_id, end).await;
+                    drop(record);
+                    self.spawn_advance(handle);
                     return;
                 }
             }

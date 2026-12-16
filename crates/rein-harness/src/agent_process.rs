@@ -127,7 +127,8 @@ pub async fn in_family<F: std::future::Future>(id: String, start: F) -> F::Outpu
     FAMILY.scope(id, start).await
 }
 
-pub(crate) struct Child {
+/// A supervised agent whose workload lives until it is reaped or dropped.
+pub struct Child {
     child: tokio::process::Child,
     tree: Option<std::sync::Arc<rein_resources::Tree>>,
 }
@@ -162,28 +163,37 @@ impl Child {
             .unwrap_or_default()
     }
 
-    pub(crate) async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+    /// Report the actual exit. A previous descendant's allocation failure
+    /// need not have caused this process to exit.
+    pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         let result = self.child.wait().await;
         if let Some(tree) = self.tree.take() {
-            let failure = tree.failure();
+            tree.failure();
             tree.end();
-            if let Some(message) = failure
-                && result.as_ref().is_ok_and(|s| !s.success())
-            {
-                return Err(std::io::Error::other(message));
-            }
         }
         result
     }
 }
 
-pub(crate) fn spawn(mut command: std::process::Command) -> std::io::Result<Child> {
+/// Local text generation shares the originating thread's workload. Standalone
+/// generation requests share a single auxiliary budget under the device limit.
+pub fn spawn_auxiliary(command: std::process::Command) -> std::io::Result<Child> {
+    spawn_with_family(command, Some("auxiliary-text-generation"))
+}
+
+pub(crate) fn spawn(command: std::process::Command) -> std::io::Result<Child> {
+    spawn_with_family(command, None)
+}
+
+fn spawn_with_family(
+    mut command: std::process::Command,
+    fallback: Option<&str>,
+) -> std::io::Result<Child> {
     as_agent(&mut command);
-    // Standalone adapter probes have no conversation.
-    let tree = FAMILY
-        .try_with(|id| rein_resources::Tree::prepare(id))
-        .ok()
-        .transpose()?;
+    let tree = match FAMILY.try_with(|id| rein_resources::Tree::prepare(id)) {
+        Ok(tree) => Some(tree?),
+        Err(_) => fallback.map(rein_resources::Tree::prepare).transpose()?,
+    };
     if let Some(tree) = &tree {
         for key in ["CARGO_BUILD_JOBS", "RAYON_NUM_THREADS", "RUST_TEST_THREADS"] {
             if std::env::var_os(key).is_none() && !command.get_envs().any(|(k, _)| k == key) {
@@ -244,6 +254,16 @@ mod tests {
         assert!(!text.is_empty());
         assert!(child.wait().await.unwrap().success());
         assert!(guard.upgrade().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn standalone_text_generation_is_supervised_and_preserves_exit_status() {
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "exit 17"]);
+        let mut child = spawn_auxiliary(command).unwrap();
+        assert!(child.workload().upgrade().is_some());
+        assert_eq!(child.wait().await.unwrap().code(), Some(17));
     }
 
     #[test]

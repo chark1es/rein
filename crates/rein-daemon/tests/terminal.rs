@@ -332,6 +332,59 @@ async fn host_id_for(daemon: &TestDaemon) -> HostId {
     }
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_interrupt_keeps_the_packaged_terminal_alive() {
+    let daemon = boot().await;
+    let host = host_id_for(&daemon).await;
+    let cwd = tempfile::tempdir().unwrap();
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+    let terminal = client
+        .open(
+            host,
+            &cwd.path().to_string_lossy(),
+            Some("cmd.exe"),
+            vec!["/d".into(), "/q".into()],
+            80,
+            24,
+        )
+        .await;
+    client.attach(&terminal.terminal_id, 80, 24).await;
+    // Mark actual execution in files so the terminal's echo can't satisfy
+    // the check. A loopback ping would otherwise run for nearly 30 seconds.
+    let wait_for = |name: &'static str| {
+        let path = cwd.path().join(name);
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !path.is_file() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the shell must execute the command");
+        }
+    };
+    client
+        .send_input(terminal.stream_id, b"ping.exe -n 30 127.0.0.1 >started\r")
+        .await;
+    wait_for("started").await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    client.send_input(terminal.stream_id, b"\x03").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    client
+        .send_input(terminal.stream_id, b"echo passed>after-interrupt\r")
+        .await;
+    wait_for("after-interrupt").await;
+    client
+        .request(ClientRequest::TerminalClose {
+            terminal_id: terminal.terminal_id,
+        })
+        .await
+        .expect("close terminal");
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn echoes_input_and_outlives_the_viewer() {
     let daemon = boot().await;

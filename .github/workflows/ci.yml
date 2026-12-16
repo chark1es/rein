@@ -365,6 +365,19 @@ jobs:
           -p rein-daemon -p rein-harness -p rein-resources --lib
           -E 'package(rein-resources) | (package(rein-daemon) & (test(terminal::session) | test(project_config::) | test(local_servers::) | test(workflows::shell))) | (package(rein-harness) & test(windows_cmd_shim))'
 
+      - run: cargo test --locked -p rein-daemon --test terminal windows_interrupt_keeps_the_packaged_terminal_alive
+      - name: Verify a Playwright browser and its workers in nested jobs
+        shell: pwsh
+        run: |
+          $version = (Get-Content apps/ui/package.json -Raw | ConvertFrom-Json).devDependencies.'playwright-core'
+          if (-not $version) { throw "Missing Playwright version" }
+          $dir = Join-Path $env:RUNNER_TEMP 'rein-job-browser'
+          npm install --ignore-scripts --no-audit --no-fund --prefix "$dir" "playwright-core@$version"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:NODE_PATH = Join-Path $dir 'node_modules'
+          $env:REIN_TEST_PLAYWRIGHT = '1'
+          cargo test --locked -p rein-resources --lib windows_browser_workers_join_the_thread_job
+
   wasm:
     name: Browser transport wasm is current
     needs: changes

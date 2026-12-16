@@ -88,8 +88,7 @@ fn query<T: Default>(job: &Job, class: JOBOBJECTINFOCLASS) -> Option<T> {
     (ok != 0).then_some(value)
 }
 
-const FAMILY_LIMIT: &str =
-    "The thread reached its Windows memory budget. Reduce parallelism and retry";
+const MEMORY_LIMIT: &str = "Windows denied a workload memory allocation. Reduce parallelism or close other workloads and retry";
 
 impl Group {
     fn limited(limits: Limits, parent: Limits) -> io::Result<Self> {
@@ -187,11 +186,7 @@ impl Group {
                     }
                 });
                 if let Some(owner) = owner {
-                    owner.hit(if family.is_some() {
-                        FAMILY_LIMIT
-                    } else {
-                        "Windows denied a memory allocation at Rein's shared workload limit. Close other workloads and retry"
-                    });
+                    owner.hit(MEMORY_LIMIT);
                 } else {
                     unresolved = true;
                 }
@@ -203,7 +198,7 @@ impl Group {
             }
         }
         if unresolved && let (Some(id), Some(report)) = (family, super::REPORTER.get()) {
-            report(id, FAMILY_LIMIT);
+            report(id, MEMORY_LIMIT);
         }
     }
 
@@ -377,6 +372,66 @@ mod tests {
         .ActiveProcesses
     }
 
+    // The Windows CI runner supplies the repository's version of
+    // playwright-core and its preinstalled Chrome. No network navigation.
+    #[test]
+    fn windows_browser_workers_join_the_thread_job() {
+        if std::env::var_os("REIN_TEST_PLAYWRIGHT").is_none() {
+            return;
+        }
+        let tree = Tree::prepare("browser-test").unwrap();
+        let mut child = Command::new("node")
+            .args([
+                "-e",
+                r#"
+                (async () => {
+                    const { chromium } = require('playwright-core');
+                    const browser = await chromium.launch({ channel: 'chrome', timeout: 15000 });
+                    try {
+                        const page = await browser.newPage();
+                        await page.setContent('<title>Rein test</title>');
+                        if (await page.title() !== 'Rein test') throw Error('renderer failed');
+                    } finally {
+                        await browser.close();
+                    }
+                })().catch(error => { console.error(error); process.exit(1); });
+            "#,
+            ])
+            .creation_flags(CREATE_SUSPENDED)
+            .spawn()
+            .unwrap();
+        if let Err(error) = tree.attach(child.id(), Some(child.as_raw_handle()), true) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("failed to attach browser driver: {error}");
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                tree.end();
+                let _ = child.wait();
+                panic!("browser driver timed out");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success());
+        // Cumulative membership includes short-lived browser workers.
+        for group in [&tree.group, &tree.family.group] {
+            let stats = query::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>(
+                &group.job,
+                JobObjectBasicAccountingInformation,
+            )
+            .unwrap();
+            assert!(
+                stats.TotalProcesses >= 3,
+                "expected driver, browser and workers"
+            );
+        }
+    }
+
     #[test]
     fn nested_jobs_count_descendants_and_cancel_one_leaf() {
         let (one, mut a) = launch("one");
@@ -390,6 +445,14 @@ mod tests {
         }
         assert_eq!(active(&one.family.group), 4);
         assert_eq!(active(&two.family.group), 2);
+        // Windows returns the enforced job commit ceiling in whole pages.
+        let mut info = PERFORMANCE_INFORMATION::default();
+        // SAFETY: a sized Win32 output structure.
+        assert_ne!(
+            unsafe { GetPerformanceInfo(&mut info, size_of::<PERFORMANCE_INFORMATION>() as u32) },
+            0
+        );
+        let page = info.PageSize as u64;
         for (group, limits, rate) in [
             (&d.group, d.budget.device, 8000),
             // The child job's rate is relative to the 80% parent.
@@ -397,7 +460,7 @@ mod tests {
         ] {
             let memory: JOBOBJECT_EXTENDED_LIMIT_INFORMATION =
                 query(&group.job, JobObjectExtendedLimitInformation).unwrap();
-            assert_eq!(memory.JobMemoryLimit as u64, limits.bytes);
+            assert_eq!(memory.JobMemoryLimit as u64, limits.bytes / page * page);
             let cpu: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION =
                 query(&group.job, JobObjectCpuRateControlInformation).unwrap();
             assert_ne!(cpu.ControlFlags & JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, 0);

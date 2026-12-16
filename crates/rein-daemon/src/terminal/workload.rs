@@ -43,7 +43,22 @@ pub fn init_launcher(executable: std::path::PathBuf) -> io::Result<()> {
         Err(command.exec())
     }
     #[cfg(windows)]
-    std::process::exit(command.status()?.code().unwrap_or(1))
+    {
+        use windows_sys::Win32::System::Console::{
+            CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler,
+        };
+        // Console events are broadcast to the shell and this waiting parent.
+        // A custom handler is local to the parent. Setting the inherited
+        // ignore-Ctrl+C flag instead would also disable shell interrupts.
+        unsafe extern "system" fn handle_interrupt(event: u32) -> i32 {
+            i32::from(matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT))
+        }
+        // SAFETY: a static handler with no shared state or allocations.
+        if unsafe { SetConsoleCtrlHandler(Some(handle_interrupt), 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        std::process::exit(command.status()?.code().unwrap_or(1))
+    }
 }
 
 pub(super) struct Workload {

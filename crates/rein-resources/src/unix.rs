@@ -79,6 +79,20 @@ fn number(path: PathBuf) -> Option<u64> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
+// An ancestor's memory.current includes cold file cache left behind by
+// finished builds. Use the same working set for both admission checks.
+fn working_set(path: &std::path::Path) -> Option<u64> {
+    let used = number(path.join("memory.current"))?;
+    let inactive = fs::read_to_string(path.join("memory.stat"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|line| line.strip_prefix("inactive_file ")?.parse::<u64>().ok())
+        })
+        .unwrap_or_default();
+    Some(used.saturating_sub(inactive))
+}
+
 pub(super) fn available() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -88,10 +102,8 @@ pub(super) fn available() -> Option<u64> {
                 .ancestors()
                 .take_while(|p| p.starts_with("/sys/fs/cgroup"))
             {
-                if let (Some(max), Some(used)) = (
-                    number(dir.join("memory.max")),
-                    number(dir.join("memory.current")),
-                ) {
+                if let (Some(max), Some(used)) = (number(dir.join("memory.max")), working_set(dir))
+                {
                     bytes = bytes.min(max.saturating_sub(used));
                 }
             }
@@ -135,7 +147,17 @@ impl Group {
         fs::create_dir_all(&control)?;
         fs::write(control.join("cgroup.procs"), "0")?;
         fs::write(parent.join("cgroup.subtree_control"), "+cpu +memory")?;
-        Self::create(parent.join("rein-workloads"), Some(budget.device))
+        let workloads = parent.join("rein-workloads");
+        // A previous daemon may have exited before dropping the device
+        // group. rmdir can only remove an empty cgroup. Never kill or
+        // migrate unknown occupants to reclaim the path.
+        if workloads.exists() {
+            fs::remove_dir(&workloads).inspect_err(|error| {
+                tracing::error!(target: "rein_daemon::resources", %error,
+                    "cannot reclaim the previous workload cgroup, falling back to sampling");
+            })?;
+        }
+        Self::create(workloads, Some(budget.device))
     }
 
     pub(super) fn backend(&self) -> &'static str {
@@ -166,16 +188,7 @@ impl Group {
             }
         }
         self.path.as_ref().is_some_and(|path| {
-            // Cold file cache is reclaimable and can outlive the last worker.
-            let inactive = fs::read_to_string(path.join("memory.stat"))
-                .ok()
-                .and_then(|s| {
-                    s.lines()
-                        .find_map(|line| line.strip_prefix("inactive_file ")?.parse::<u64>().ok())
-                })
-                .unwrap_or_default();
-            number(path.join("memory.current"))
-                .is_some_and(|used| used.saturating_sub(inactive) > budget.device.bytes * 9 / 10)
+            working_set(path).is_some_and(|used| used > budget.device.bytes * 9 / 10)
         })
     }
 
@@ -238,9 +251,10 @@ impl Group {
     pub(super) fn check(&self, tree: &Tree) {
         if let Some(path) = &self.path
             && let Ok(events) = fs::read_to_string(path.join("memory.events"))
-            && events
+            && let Some(kills) = events
                 .lines()
-                .any(|line| line.strip_prefix("oom_kill ").is_some_and(|n| n != "0"))
+                .find_map(|line| line.strip_prefix("oom_kill ")?.parse::<u64>().ok())
+            && tree.new_oom_kill(kills)
         {
             tree.hit("A process was killed under memory pressure. Reduce parallelism or close other workloads and retry");
         }
@@ -356,6 +370,36 @@ mod tests {
             .read_line(&mut line)
             .unwrap();
         (tree, child, line.trim().parse().unwrap())
+    }
+
+    #[test]
+    fn cold_build_cache_does_not_block_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let budget = Budget::new(Limits {
+            cpu: 1000,
+            bytes: 1024 * super::super::MIB,
+        });
+        let used = budget.host.bytes - super::super::MIB;
+        fs::write(path.join("memory.current"), used.to_string()).unwrap();
+        let admit = || budget.admit(budget.host.bytes.saturating_sub(working_set(path).unwrap()));
+        assert!(admit().is_err());
+        fs::write(
+            path.join("memory.stat"),
+            "anon 1024\ninactive_file 268435456\n",
+        )
+        .unwrap();
+        assert!(admit().is_ok());
+    }
+
+    #[test]
+    fn repeated_samples_only_report_new_kills() {
+        let tree = Tree::prepare("event-test").unwrap();
+        assert!(!tree.new_oom_kill(0));
+        assert!(tree.new_oom_kill(1));
+        assert!(!tree.new_oom_kill(1));
+        assert!(tree.new_oom_kill(2));
+        assert!(!tree.new_oom_kill(1));
     }
 
     #[test]

@@ -36,6 +36,7 @@ COPY crates/rein-memory/Cargo.toml crates/rein-memory/Cargo.toml
 COPY crates/rein-meter/Cargo.toml crates/rein-meter/Cargo.toml
 COPY crates/rein-protocol/Cargo.toml crates/rein-protocol/Cargo.toml
 COPY crates/rein-proxy/Cargo.toml crates/rein-proxy/Cargo.toml
+COPY crates/rein-resources/Cargo.toml crates/rein-resources/Cargo.toml
 COPY crates/rein-skills/Cargo.toml crates/rein-skills/Cargo.toml
 COPY crates/rein-test-fixtures/Cargo.toml crates/rein-test-fixtures/Cargo.toml
 COPY crates/rein-transport/Cargo.toml crates/rein-transport/Cargo.toml

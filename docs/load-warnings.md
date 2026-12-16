@@ -23,14 +23,17 @@ over scheduling intervals, so brief spikes are possible.
 
 The same budget follows a harness's commands, builds, test runners, browser workers such
 as Playwright, and their descendants. A delegated agent running as a separate session on
-the same host shares its top-level thread's budget. Each launch has its own lifetime.
+the same host shares its top-level thread's budget. Local CLI title generation
+also uses that budget. Other local text generation shares one auxiliary budget. Each launch has its own lifetime.
 Closing a terminal or retiring a session ends its managed tree without closing sibling
 terminals. A normal turn interrupt still asks the agent to cancel and can keep its
 session alive. Work that stays alive stays charged. Terminals without a thread share
 one budget. Project actions use the same terminal path. Shell steps in a standalone
 workflow share a budget per run and count toward the same daemon ceiling.
 
-Under memory pressure a new session waits in its startup slot. Stop still works. A
+Under pressure a new session waits up to 15 seconds. Stop still works. If memory is
+still low, the turn ends with a retry message. CPU pressure alone lets the session
+start after the wait and never prevents opening a terminal. A
 launch that cannot get its limits can fail with a retry message. CPU throttling
 usually just makes work slower. At the memory ceiling an allocation may fail or the
 system may end a worker. Rein records detected memory failures on the owning thread,
@@ -63,7 +66,8 @@ a failed command. An interrupted program can leave partial output or lose unsave
   A crash can leave descendants on these hosts. The fallback cannot provide the
   same guarantees as a kernel group.
 - Harnesses get default Cargo, Rayon and Rust test worker counts based on available
-  CPU and RAM when these settings are unset. A separate browser opened by the desktop,
+  CPU and RAM when these settings are unset. Desktop-hosted browser tabs, separate browsers opened by the desktop,
+  processes inside a WSL guest,
   shared services such as external build daemons, processes launched on another
   computer, and unrelated applications are outside the tree. The shared ceiling is
   per daemon. Independent daemon instances do not coordinate.

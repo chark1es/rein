@@ -135,15 +135,36 @@ pub fn initialize() {
     }
 }
 
-/// New turns can wait without holding a thread lock or launching a process.
+/// Agent starts can wait for short bursts. Persistent CPU load still
+/// permits lower-priority work, while a memory shortage needs a retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admission {
+    Start,
+    Wait,
+    LowMemory,
+}
+
+fn admission(cpu_busy: bool, low_memory: bool, waited: Duration) -> Admission {
+    if (cpu_busy || low_memory) && waited < Duration::from_secs(15) {
+        Admission::Wait
+    } else if low_memory {
+        Admission::LowMemory
+    } else {
+        Admission::Start
+    }
+}
+
 /// A permanent backend error is reported by prepare, never queued forever.
-pub fn under_pressure() -> bool {
+pub fn session_admission(waited: Duration) -> Admission {
     let Some(Ok(device)) = DEVICE.get() else {
-        return false;
+        return Admission::Start;
     };
-    BUSY.load(Ordering::Acquire)
-        || device.group.pressure(device.budget)
-        || platform::available().is_some_and(|available| available < device.budget.margin())
+    admission(
+        BUSY.load(Ordering::Acquire),
+        device.group.pressure(device.budget)
+            || platform::available().is_some_and(|available| available < device.budget.margin()),
+        waited,
+    )
 }
 
 /// Close admission and end any trees whose async supervisors are still alive.
@@ -170,6 +191,10 @@ pub struct Tree {
     pid: std::sync::atomic::AtomicU32,
     stopped: std::sync::atomic::AtomicBool,
     reason: OnceLock<&'static str>,
+    #[cfg(unix)]
+    oom_kills: std::sync::atomic::AtomicU64,
+    #[cfg(windows)]
+    last_notice: Mutex<Option<std::time::Instant>>,
 }
 
 use std::sync::atomic::Ordering;
@@ -185,11 +210,8 @@ impl Tree {
         }
         live.families.retain(|_, family| family.strong_count() > 0);
         live.trees.retain(|tree| tree.strong_count() > 0);
-        if !live.trees.is_empty() && BUSY.load(Ordering::Acquire) {
-            return Err(io::Error::other(
-                "Rein is at its CPU budget. Retry when the running work slows down",
-            ));
-        }
+        // CPU pressure delays new sessions only. In particular, keep a
+        // terminal available to investigate or cancel a busy command.
         if device.group.pressure(device.budget) {
             return Err(io::Error::other(
                 "Rein is near its memory budget. Close other workloads and retry",
@@ -217,6 +239,10 @@ impl Tree {
             pid: 0.into(),
             stopped: false.into(),
             reason: OnceLock::new(),
+            #[cfg(unix)]
+            oom_kills: 0.into(),
+            #[cfg(windows)]
+            last_notice: Mutex::new(None),
         });
         live.trees.push(Arc::downgrade(&tree));
         Ok(tree)
@@ -256,20 +282,35 @@ impl Tree {
         }
     }
 
-    /// A supervisor includes this explanation in a failed turn.
+    /// Diagnostic context for a single command. A long-lived harness may
+    /// outlive many limit events, so never infer its exit cause from this.
     pub fn failure(&self) -> Option<&'static str> {
         self.group.check(self);
         self.reason.get().copied()
     }
 
+    #[cfg(unix)]
+    fn new_oom_kill(&self, kills: u64) -> bool {
+        self.oom_kills.fetch_max(kills, Ordering::AcqRel) < kills
+    }
+
     fn hit(&self, reason: &'static str) {
-        if self.reason.set(reason).is_ok() {
-            if let Some(report) = REPORTER.get() {
-                report(&self.family.id, reason);
+        self.reason.get_or_init(|| reason);
+        #[cfg(windows)]
+        {
+            // Nested jobs can deliver the same denial to both completion
+            // ports. Coalesce a burst without silencing later turns.
+            let mut last = lock(&self.last_notice);
+            if last.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+                return;
             }
-            tracing::warn!(target: "rein_daemon::resources", family = %self.family.id, pid = self.pid.load(Ordering::Acquire),
-                %reason, "workload limit reached");
+            *last = Some(std::time::Instant::now());
         }
+        if let Some(report) = REPORTER.get() {
+            report(&self.family.id, reason);
+        }
+        tracing::warn!(target: "rein_daemon::resources", family = %self.family.id, pid = self.pid.load(Ordering::Acquire),
+            %reason, "workload limit reached");
     }
 }
 
@@ -322,6 +363,26 @@ fn monitor() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_waits_are_bounded_and_cpu_alone_never_refuses_a_launch() {
+        for busy in [false, true] {
+            assert_eq!(admission(busy, true, Duration::ZERO), Admission::Wait);
+            assert_eq!(
+                admission(busy, true, Duration::from_secs(15)),
+                Admission::LowMemory
+            );
+            assert_eq!(
+                admission(busy, false, Duration::from_secs(15)),
+                Admission::Start
+            );
+        }
+        assert_eq!(admission(true, false, Duration::ZERO), Admission::Wait);
+        assert_eq!(
+            admission(false, false, Duration::from_secs(1)),
+            Admission::Start
+        );
+    }
 
     #[test]
     fn fractional_and_large_hosts_always_keep_headroom() {
