@@ -23,6 +23,7 @@ import {
 import { LoadingState, Skeleton, SkeletonText } from "@/components/ui/skeleton";
 import { closeReview, useProjectConfigState } from "@/features/projectConfig/store";
 import { closeSideChatAsk, useSideChatAsk } from "@/features/sideChats/sideChatStore";
+import { showComputerMove, useComputerMove } from "@/features/threads/computerMove";
 import { closeMoveThread, useMovingThread } from "@/features/threads/extras";
 import { closeGroupDialog, useGroupDialog } from "@/features/threads/groupDialogs";
 import { ensureNamespaces, type Namespace } from "@/lib/i18n";
@@ -606,20 +607,24 @@ export function SettingsPage(props: { section?: string | undefined }) {
 export function ThreadExtrasDialogs() {
   const { t } = useTranslation(["sidebar", "thread"]);
   const moving = useMovingThread();
+  const computer = useComputerMove();
   const asking = useSideChatAsk();
   const grouping = useGroupDialog();
-  const opener = useModalOpener(Boolean(moving || asking || grouping));
-  if (!moving && !asking && !grouping) return null;
-  const title = moving
-    ? t("sidebar:extras.moveTitle")
-    : asking
-      ? t("thread:sideChat.askTitle")
-      : grouping?.kind === "rename"
-        ? t("sidebar:groups.renameDialog.title")
-        : grouping?.kind === "unpin"
-          ? t("sidebar:groups.unpin")
-          : t("sidebar:groups.dialog.addTitle");
+  const opener = useModalOpener(Boolean(computer || moving || asking || grouping));
+  if (!computer && !moving && !asking && !grouping) return null;
+  const title = computer
+    ? t("sidebar:computerMove.title")
+    : moving
+      ? t("sidebar:extras.moveTitle")
+      : asking
+        ? t("thread:sideChat.askTitle")
+        : grouping?.kind === "rename"
+          ? t("sidebar:groups.renameDialog.title")
+          : grouping?.kind === "unpin"
+            ? t("sidebar:groups.unpin")
+            : t("sidebar:groups.dialog.addTitle");
   const close = () => {
+    showComputerMove(null);
     closeMoveThread();
     closeSideChatAsk();
     closeGroupDialog();
