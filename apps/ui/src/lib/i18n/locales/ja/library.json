@@ -8,6 +8,11 @@
     }
   },
   "mcp": {
+    "search": "サーバーを検索",
+    "noMatch": "一致するサーバーはありません",
+    "viewTools": "ツールを表示",
+    "onComputer": "{{host}} で {{name}} を使用",
+    "confirmUnshare": "共有の停止を確認",
     "summary_other": "サーバー {{count, number}} 件 · harness とマシンごとに配信",
     "import": "インポート",
     "empty": {

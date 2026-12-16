@@ -8,6 +8,11 @@
     }
   },
   "mcp": {
+    "search": "Buscar servidores",
+    "noMatch": "No hay servidores que coincidan",
+    "viewTools": "Ver herramientas",
+    "onComputer": "Usar {{name}} en {{host}}",
+    "confirmUnshare": "Dejar de compartir",
     "summary_one": "{{count, number}} servidor · entregado por harness y máquina",
     "summary_many": "{{count, number}} servidores · entregados por harness y máquina",
     "summary_other": "{{count, number}} servidores · entregados por harness y máquina",

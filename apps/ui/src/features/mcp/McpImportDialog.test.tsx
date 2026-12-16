@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HarnessKind, McpImportCandidate, McpImportConflict } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
@@ -87,11 +87,8 @@ const boxes = (name: string) =>
     name: new RegExp(`^Import ${name} from`),
   }) as HTMLInputElement[];
 
-/** Opens a ChipSelect's menu; Radix listens for the pointer down, not the click. */
-async function pick(trigger: HTMLElement, option: string) {
-  fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false, pointerType: "mouse" });
-  fireEvent.click(trigger);
-  fireEvent.click(await screen.findByRole("option", { name: option }));
+async function pick(group: HTMLElement, option: string) {
+  fireEvent.click(within(group).getByRole("radio", { name: option }));
 }
 
 beforeAll(() => {
@@ -204,7 +201,7 @@ describe("MCP import", () => {
     fireEvent.change(folder, { target: { value: "~/edited" } });
 
     await pick(
-      screen.getByRole("combobox", { name: /^Resolution for playwright from Codex/ }),
+      screen.getByRole("group", { name: /^Resolution for playwright from Codex/ }),
       "Rename theirs",
     );
     const rename = screen.getByLabelText("New name for playwright from Codex") as HTMLInputElement;
@@ -308,17 +305,20 @@ describe("MCP import", () => {
     });
     render(<McpImportDialog open onClose={() => undefined} />);
     await pick(
-      await screen.findByRole("combobox", { name: /^Resolution for a from/ }),
+      await screen.findByRole("group", { name: /^Resolution for a from/ }),
       "Rename theirs",
     );
-    await pick(screen.getByRole("combobox", { name: /^Resolution for b from/ }), "Use theirs");
+    await pick(screen.getByRole("group", { name: /^Resolution for b from/ }), "Use theirs");
     fireEvent.click(screen.getByRole("button", { name: "Import 2 servers" }));
 
     expect(await screen.findByText("Some servers were not imported.")).toBeTruthy();
     // The rename to a-2 worked, so it is not offered again as a taken name.
     expect(screen.queryByText("That name is taken")).toBeNull();
     expect(
-      screen.getByRole("combobox", { name: /^Resolution for a from Claude Code: Keep mine/ }),
+      within(screen.getByRole("group", { name: /^Resolution for a from Claude Code/ })).getByRole(
+        "radio",
+        { name: "Keep mine", checked: true },
+      ),
     ).toBeTruthy();
     expect(screen.getByRole("button", { name: "Import 1 server" })).toHaveProperty(
       "disabled",

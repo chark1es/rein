@@ -8,6 +8,11 @@
     }
   },
   "mcp": {
+    "search": "搜索服务器",
+    "noMatch": "没有匹配的服务器",
+    "viewTools": "查看工具",
+    "onComputer": "在 {{host}} 上使用 {{name}}",
+    "confirmUnshare": "确认取消共享",
     "summary_other": "{{count, number}} 个服务器 · 按 harness 和机器分发",
     "import": "导入",
     "empty": {

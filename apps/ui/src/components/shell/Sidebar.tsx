@@ -20,7 +20,6 @@ import {
   PanelLeftIcon,
   PencilIcon,
   PlugIcon,
-  PlusIcon,
   QrCodeIcon,
   SearchIcon,
   ServerIcon,
@@ -36,7 +35,6 @@ import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ThreadSections } from "@/components/inbox/ThreadSections";
 import { RenameComputerDialog } from "@/components/shell/lazyDialogs";
-import { Button } from "@/components/ui/button";
 import { ShortcutCaps } from "@/components/ui/kbd";
 import {
   Menu,
@@ -1079,9 +1077,7 @@ function SettingsSidebar() {
       t("settingsNav.workflows").toLowerCase().includes(needle) ||
       "workflows".includes(needle));
   const showTools = showMcp || showSkills || showWorkflows;
-  const showMcpSubrows =
-    matchingMcpServers.length > 0 &&
-    ((library && !skillsActive && !workflowsActive) || (needle !== "" && !mcpLabelMatch));
+  const showMcpSubrows = needle !== "" && !mcpLabelMatch && matchingMcpServers.length > 0;
   const emptySearch = needle !== "" && visibleSections.length === 0 && !showTools;
 
   const openFirstMatch = () => {
@@ -1093,13 +1089,13 @@ function SettingsSidebar() {
       if (needle && !mcpLabelMatch && matchingMcpServers[0]) {
         openMcp(matchingMcpServers[0].name);
       } else {
-        setLibrarySelected(mcpServers[0]?.name ?? "");
+        setLibrarySelected("");
         goLibrary("/library");
       }
       return;
     }
     if (showSkills) {
-      setLibrarySelected("skills");
+      setLibrarySelected("");
       goLibrary("/library/skills");
       return;
     }
@@ -1210,30 +1206,15 @@ function SettingsSidebar() {
           <>
             <div className="q-side-h">
               <span>{t("settingsNav.tools")}</span>
-              <Tip label={t("settingsNav.addMcp")}>
-                {/* Its hover pad hangs past the edge so the + ends with the counts below. */}
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  className="-me-1"
-                  aria-label={t("settingsNav.addMcp")}
-                  onClick={() => {
-                    setLibrarySelected("__new");
-                    goLibrary("/library");
-                  }}
-                >
-                  <PlusIcon strokeWidth={1.5} aria-hidden />
-                </Button>
-              </Tip>
             </div>
             {showMcp ? (
               <>
                 <button
                   type="button"
-                  className={cn("q-nav", library && !skillsActive && !workflowsActive && "parent")}
+                  className="q-nav"
                   aria-current={library && !skillsActive && !workflowsActive ? "page" : undefined}
                   onClick={() => {
-                    setLibrarySelected(mcpServers[0]?.name ?? "");
+                    setLibrarySelected("");
                     goLibrary("/library");
                   }}
                 >
@@ -1269,7 +1250,7 @@ function SettingsSidebar() {
                 className="q-nav"
                 aria-current={skillsActive ? "page" : undefined}
                 onClick={() => {
-                  setLibrarySelected("skills");
+                  setLibrarySelected("");
                   goLibrary("/library/skills");
                 }}
               >

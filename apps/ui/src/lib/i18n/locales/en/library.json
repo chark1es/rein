@@ -8,6 +8,11 @@
     }
   },
   "mcp": {
+    "search": "Search servers",
+    "noMatch": "No matching servers",
+    "viewTools": "View tools",
+    "onComputer": "Use {{name}} on {{host}}",
+    "confirmUnshare": "Confirm unshare",
     "summary_one": "{{count, number}} server · delivered per harness and machine",
     "summary_other": "{{count, number}} servers · delivered per harness and machine",
     "import": "Import",
