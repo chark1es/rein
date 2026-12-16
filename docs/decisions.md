@@ -13832,8 +13832,13 @@ second, and the stop flag is read again right before anything is started. A proc
 stop has five seconds to end by itself before it is killed. **The new daemon listens for a stop from
 its first moments**, before it takes the data folder: a stop that reaches only the new image during
 a long first start (`kill <pid>`, `killall reind`, a unit with `KillMode=process`) writes
-`stage: "stopped"` to the ready note, and the watcher takes that as a stop, not a crash, so it never
-starts the previous version onto a schema the new one may have migrated.
+`stage: "stopped"` to the ready note, and the watcher takes that as a stop, not a crash: it starts
+nothing and, as on Windows, leaves the update installed for the next start, because the update
+passed its check and may have migrated the data folder already (any stop of a migrated install that
+rolls back carries that risk, `reind update --rollback` included). Only a stop the update never
+said it took (the watcher's own, or the old daemon's stop note before its `exec`) puts the previous
+binary back, and starts nothing; an update that ends or stays silent without a ready note is
+rolled back and the previous version started.
 
 The watcher is checked as a process, not a PID: its acknowledgement carries its start time where
 Linux reports one, and `restart()` compares both. The `--detach` launcher gives up on its watcher
@@ -13874,9 +13879,18 @@ on the machine (`installs_running`, whoever started them), for a client about to
 its daemon, so the app takes the same count-and-close step first: `HoldInstallsForRestart
 {hold_id}` (admin) closes admission when nothing runs or waits and answers `InstallHold {held,
 installs_running}`; it is refused, with the count, otherwise. Closing is counted, so a hold never
-reopens what a host update's commit closed, nor the reverse. The app releases the hold with
-`ReleaseInstallHold` when the restart did not happen (the shell reported a failure); a page that
-went away leaves it to end by itself after a minute.
+reopens what a host update's commit closed, nor the reverse. While the shell still checks the feed
+and downloads a newer release before it stops reind, the app takes the same hold again every 20
+seconds (the same id renews it), so a slow download never lets an install in. The app releases the
+hold with `ReleaseInstallHold` when the restart did not happen (the shell reported a failure),
+when nothing restarts (the hold only counted, or the account that asked was left), and, through
+an id kept in local storage, on its next start: a daemon this app does not own (a service, a
+cargo install) keeps running through the restart, hold and all. A page that went away otherwise
+leaves it to end by itself after a minute. The restart question always counts both: the turns,
+then the installs through the same hold request, given back before it asks. It names the turns
+(which may pause and continue) and the agent installs (which stop halfway and do not resume), and
+says so when either could not be counted. A shell that refuses or fails the install, with the
+download still there, leaves Update all's "Restart to update" on offer.
 
 **An update aims at what is installed now.** Once an update holds the machine's slot it detects
 the CLI again, works out its update method again, and reads the registry for that install's
@@ -13966,6 +13980,8 @@ the same session, ask the same, one question per install at a time: once the mac
 runs, only the recheck timer asks again (an installer can put its executable in place before it
 finishes), and the reconcile's own list read asks nothing. An answer of "still running" is never
 taken for done: past the last recheck the row is left unresolved with Check again, and the
-install's own `finished`, when it comes, still lands on it. A machine that moved behind the front
+install's own `finished`, when it comes, still lands on it. Check again asks the machine once more
+about every unresolved install, though the row no longer shows it running, until a real finish, a
+new start or a settled answer (installed, or gone) ends it. A machine that moved behind the front
 keeps writing its run's log. The sidebar pill settles a run whose end it did not hear after the
 same limit, and on a reconnect of the same client, as "lost track".
