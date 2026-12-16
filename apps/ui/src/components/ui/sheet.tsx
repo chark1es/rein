@@ -72,7 +72,7 @@ function SheetBody({ className, ...props }: React.ComponentProps<"div">) {
     <div
       data-slot="sheet-body"
       className={cn(
-        "flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overscroll-contain px-4 pb-4",
+        "flex min-h-0 flex-auto flex-col gap-3 overflow-y-auto overscroll-contain px-4 pb-4",
         className,
       )}
       {...props}

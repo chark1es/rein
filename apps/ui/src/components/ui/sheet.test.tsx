@@ -32,6 +32,14 @@ describe("Sheet", () => {
     expect(dialog.querySelector('[data-slot="sheet-grabber"]')).not.toBeNull();
   });
 
+  it("gives its body a content-sized flex basis so WebKit doesn't collapse it", async () => {
+    render(<Example onClosed={() => undefined} onApprove={() => undefined} />);
+    await screen.findByRole("dialog", { name: "Run npm test on studio" });
+    const body = screen.getByText("npm test").closest<HTMLElement>("[data-slot=sheet-body]");
+    expect(body?.classList.contains("flex-auto")).toBe(true);
+    expect(body?.classList.contains("flex-1")).toBe(false);
+  });
+
   it("leaves its backdrop's fade to the drawer", async () => {
     render(<Example onClosed={() => undefined} onApprove={() => undefined} />);
     await screen.findByRole("dialog");

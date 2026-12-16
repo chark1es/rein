@@ -72,6 +72,17 @@ describe("Dialog", () => {
     expect(names).toEqual(["Cancel", "Save"]);
   });
 
+  // WebKit (macOS, iOS) sizes a content-height column from its items' flex
+  // bases: a `flex-1` (0%) body collapsed every dialog to its header there.
+  it("gives its body a content-sized flex basis so WebKit doesn't collapse it", async () => {
+    render(<Example />);
+    fireEvent.click(screen.getByRole("button", { name: "Rename" }));
+    const dialog = await screen.findByRole("dialog", { name: "Rename thread" });
+    const body = dialog.querySelector<HTMLElement>("[data-slot=dialog-body]");
+    expect(body?.classList.contains("flex-auto")).toBe(true);
+    expect(body?.classList.contains("flex-1")).toBe(false);
+  });
+
   it("moves focus in on open, closes on Escape and gives focus back to the trigger", async () => {
     render(<Example />);
     const trigger = screen.getByRole("button", { name: "Rename" });

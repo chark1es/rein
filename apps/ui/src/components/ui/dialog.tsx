@@ -200,14 +200,18 @@ function DialogHeader({ className, children, ...props }: React.ComponentProps<"d
   );
 }
 
-/** The part between header and footer; it scrolls when the dialog is taller than the window. */
+/**
+ * The part between header and footer; it scrolls when the dialog is taller than the window.
+ * `flex-auto`, not `flex-1`: WebKit (macOS and iOS) sizes a content-height column from its
+ * items' flex bases, so a 0% basis collapsed the body to nothing there.
+ */
 function DialogBody({ className, ...props }: React.ComponentProps<"div">) {
   const sheet = useDialogSheet();
   return (
     <div
       data-slot="dialog-body"
       className={cn(
-        "flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain px-5 pt-1 pb-5",
+        "flex min-h-0 flex-auto flex-col gap-4 overflow-y-auto overscroll-contain px-5 pt-1 pb-5",
         sheet && "px-4 pb-4",
         className,
       )}
