@@ -188,7 +188,7 @@ describe("MCP servers in Settings", () => {
       }
       const row = await screen.findByRole("button", { name: /^zulu/ });
       expect(row.getAttribute("aria-expanded")).toBe("true");
-      expect(scroll.mock.contexts).toContain(row);
+      expect(scroll.mock.contexts).toContain(row.closest("li"));
     },
   );
   it("marks the local computer off without changing its saved harness choices", async () => {
@@ -198,7 +198,7 @@ describe("MCP servers in Settings", () => {
     });
     fireEvent.click(screen.getByText("linear"));
     expect(screen.getByText("Off on atlas")).toBeTruthy();
-    const codex = screen.getByRole("switch", { name: /for Codex/ });
+    const codex = screen.getByRole("switch", { name: /for Codex/, description: "Off on atlas" });
     expect(codex.getAttribute("aria-checked")).toBe("true");
     expect(
       screen.getByRole("switch", { name: /for Claude Code/ }).getAttribute("aria-checked"),

@@ -319,7 +319,7 @@ function Targets({ server }: { server: McpServerView }) {
                   }
                   onClick={() => void setMcpEnabled(server.name, { harness }, !checked)}
                 >
-                  <span className="flex items-center gap-1.5">
+                  <span className="flex flex-wrap items-center gap-x-1.5">
                     <EntityAvatar
                       seed={harnessSeed(local, harness)}
                       kind="harness"
@@ -549,6 +549,7 @@ function ServerRow({
 }) {
   const { t } = useTranslation("library");
   const local = useApp((state) => state.localHostId);
+  const row = useRef<HTMLLIElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const id = useId();
   const ownerName = useApp((state) =>
@@ -558,10 +559,11 @@ function ServerRow({
   const summary =
     server.transport.type === "stdio" ? transport : transport.replace(/^https?:\/\//i, "");
   useEffect(() => {
-    if (expanded) trigger.current?.scrollIntoView?.({ block: "nearest" });
+    if (expanded) row.current?.scrollIntoView?.({ block: "nearest" });
   }, [expanded]);
   return (
     <li
+      ref={row}
       className="mcp-server"
       onKeyDown={(event) => {
         if (
