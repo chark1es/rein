@@ -32,7 +32,15 @@ pub(super) async fn handle(
                 .harness_versions
                 .list_into(&conn.state.hosts)
                 .await;
-            Ok(ResponseBody::HarnessVersions { harnesses })
+            let running = conn
+                .state
+                .harness_versions
+                .machine_installs()
+                .in_flight();
+            Ok(ResponseBody::HarnessVersions {
+                harnesses,
+                installs_running: Some(u32::try_from(running).unwrap_or(u32::MAX)),
+            })
         }
         ClientRequest::UpdateHarness { harness } => conn
             .state

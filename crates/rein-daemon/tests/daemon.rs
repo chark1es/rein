@@ -4206,7 +4206,7 @@ async fn harness_versions_list_every_harness_and_treat_offline_as_unknown() {
         .await
         .expect("list harness versions")
     {
-        ResponseBody::HarnessVersions { harnesses } => {
+        ResponseBody::HarnessVersions { harnesses, .. } => {
             assert_eq!(harnesses.len(), 4);
             // The offline registry is "unknown" for every row, not an error.
             assert!(harnesses.iter().all(|row| row.latest.is_none()));

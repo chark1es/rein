@@ -1268,7 +1268,13 @@ path: string, } | { "type": "harness_versions",
 /**
  * One row per harness, in stable order.
  */
-harnesses: Array<HarnessVersionInfo>, } | { "type": "harness_setup", 
+harnesses: Array<HarnessVersionInfo>, 
+/**
+ * Harness installs and updates running or waiting on this machine
+ * now, whoever started them (ADR-161): a client about to restart
+ * rein here checks it. Absent from an older daemon.
+ */
+installs_running?: number, } | { "type": "harness_setup", 
 /**
  * One row per harness, in stable order.
  */
