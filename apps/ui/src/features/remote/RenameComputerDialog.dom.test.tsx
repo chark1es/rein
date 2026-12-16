@@ -3,9 +3,10 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { ensureNamespaces } from "@/lib/i18n";
+import { store } from "@/lib/store/appStore";
 import { installPopupStubs } from "@/test/popups";
 import type { ConnectClient } from "./connect";
-import { RenameComputerDialog } from "./RenameComputerDialog";
+import { RenameComputerDialog, type RenameComputerTarget } from "./RenameComputerDialog";
 import { remoteStore } from "./remoteStore";
 import { setConnectClient } from "./session";
 
@@ -17,17 +18,21 @@ vi.mock("@/lib/toast", async (original) => ({
 
 await ensureNamespaces(["settings"]);
 const initial = remoteStore.getState();
-const target = { key: null, machineId: "m1", name: "Studio" };
+const initialApp = store.getState();
 
 beforeAll(installPopupStubs);
 afterEach(() => {
   cleanup();
   setConnectClient(null);
   remoteStore.setState(initial);
+  store.setState(initialApp);
   toast.mockClear();
 });
 
-function open(renameMachine: ConnectClient["renameMachine"]) {
+function open(
+  renameMachine: ConnectClient["renameMachine"],
+  target: RenameComputerTarget = { key: null, machineId: "m1", name: "Studio" },
+) {
   setConnectClient({ renameMachine } as ConnectClient);
   remoteStore.setState({
     ...initial,
@@ -51,6 +56,40 @@ function open(renameMachine: ConnectClient["renameMachine"]) {
 }
 
 describe("renaming a computer out of reach", () => {
+  it("restores an empty field over the host name when the first rename fails", async () => {
+    const key = "machine:m1";
+    store.setState({
+      ...initialApp,
+      machines: {
+        [key]: {
+          key,
+          kind: "account",
+          machineId: "m1",
+          name: "atlas",
+          hostName: "atlas",
+          alwaysOn: null,
+        },
+      },
+    });
+    const renameMachine = vi
+      .fn<ConnectClient["renameMachine"]>()
+      .mockRejectedValue(new Error("Offline"));
+    const { close } = open(renameMachine, { key, machineId: "m1", name: "atlas" });
+    const input = (await screen.findByRole("textbox", {
+      name: "Computer name",
+    })) as HTMLInputElement;
+    expect(input.value).toBe("");
+    fireEvent.change(input, { target: { value: "Office" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save name" }));
+    });
+    expect(renameMachine).toHaveBeenCalledWith("m1", "Office");
+    expect(close).not.toHaveBeenCalled();
+    expect(input.value).toBe("");
+    expect(input.placeholder).toBe("atlas");
+    expect(screen.getByText("Leave it empty to use its host name, atlas.")).toBeTruthy();
+  });
+
   it("restores the old name on failure and lets Save retry a reset", async () => {
     const renameMachine = vi
       .fn<ConnectClient["renameMachine"]>()

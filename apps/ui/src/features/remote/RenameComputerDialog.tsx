@@ -61,6 +61,8 @@ export function RenameComputerDialog({
   });
   const hostName = info?.hostName ?? null;
   const current = target?.name ?? "";
+  // A computer nobody named shows an empty field over its host name.
+  const initialValue = hostName !== null && current === hostName ? "" : current;
 
   // Seed once per opening: a name arriving from another device while this is
   // open must not replace what is being typed.
@@ -73,12 +75,11 @@ export function RenameComputerDialog({
     const id = `${target.key ?? ""}|${target.machineId ?? ""}`;
     if (openedFor.current?.id === id) return;
     openedFor.current = { id };
-    // A computer nobody named shows an empty field over its host name.
-    setValue(hostName !== null && target.name === hostName ? "" : target.name);
+    setValue(initialValue);
     setSaving(false);
     const frame = window.requestAnimationFrame(() => input.current?.select());
     return () => window.cancelAnimationFrame(frame);
-  }, [target, hostName]);
+  }, [target, initialValue]);
 
   const check = checkComputerName(value);
   const blocked = route?.startsWith("none:") ?? false;
@@ -100,7 +101,7 @@ export function RenameComputerDialog({
     setSaving(false);
     if (ok) onClose();
     else {
-      setValue(current);
+      setValue(initialValue);
       input.current?.select();
     }
   };
