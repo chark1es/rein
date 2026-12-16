@@ -1,0 +1,156 @@
+use super::*;
+use rein_protocol::{ComputerMove, MoveFailure, MovePhase};
+
+fn attempt(id: &str) -> ComputerMove {
+    ComputerMove {
+        id: id.into(),
+        computer: HostId::new("studio"),
+        name: "Studio".into(),
+        project_id: "project".into(),
+        phase: MovePhase::Pending,
+    }
+}
+
+#[tokio::test]
+async fn thread_move_waits_can_be_cancelled_and_yields_to_a_message() {
+    let workspace = tempfile::tempdir().unwrap();
+    let host = HostId::new("laptop");
+    let (harness, injector) = FakeHarness::with_events(vec![HarnessEvent::TextDelta {
+        text: "working".into(),
+    }])
+    .with_event_injector();
+    let manager = open_test_manager(harness, host.clone()).await;
+    let mut events = manager.subscribe();
+    let id = manager
+        .create_thread(new_thread(host, workspace.path(), "start"))
+        .await
+        .unwrap()
+        .thread_id;
+    wait_for_running_turn(&mut events).await;
+    assert!(manager.begin_move(&id, attempt("a")).await.is_err());
+    manager.set_thread_moves_enabled(true).await.unwrap();
+    assert_eq!(
+        manager
+            .begin_move(&id, attempt("a"))
+            .await
+            .unwrap()
+            .computer_move
+            .unwrap()
+            .phase,
+        MovePhase::Pending
+    );
+    assert!(manager.cancel_move(&id, "other").await.is_err());
+    assert!(
+        manager
+            .cancel_move(&id, "a")
+            .await
+            .unwrap()
+            .computer_move
+            .is_none()
+    );
+    manager.begin_move(&id, attempt("b")).await.unwrap();
+    manager
+        .send_message(&id, "stay".into(), vec![])
+        .await
+        .unwrap();
+    assert!(!manager.await_departure(&id, "b").await.unwrap());
+    assert!(
+        manager
+            .thread_summary(&id)
+            .await
+            .unwrap()
+            .computer_move
+            .is_none()
+    );
+    injector.emit(HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        usage: Usage::default(),
+    });
+    wait_for_running_turn(&mut events).await;
+    manager.begin_move(&id, attempt("c")).await.unwrap();
+    injector.emit(HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        usage: Usage::default(),
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), manager.await_departure(&id, "c"))
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    assert!(
+        manager
+            .send_message(&id, "blocked".into(), vec![])
+            .await
+            .is_err()
+    );
+    manager
+        .set_departure(&id, "c", Some(Err(MoveFailure::Dirty)))
+        .await
+        .unwrap();
+    manager
+        .send_message(&id, "here".into(), vec![])
+        .await
+        .unwrap();
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn thread_move_restart_releases_preparation_but_never_an_uncertain_or_departed_source() {
+    let workspace = tempfile::tempdir().unwrap();
+    let host = HostId::new("laptop");
+    let journal: Arc<dyn Journal> = Arc::new(SqliteJournal::in_memory().await.unwrap());
+    let manager =
+        open_test_manager_with_journal(FakeHarness::new(), host.clone(), journal.clone()).await;
+    let mut events = manager.subscribe();
+    let id = manager
+        .create_thread(new_thread(host.clone(), workspace.path(), "start"))
+        .await
+        .unwrap()
+        .thread_id;
+    next_turn_status(&mut events).await;
+    manager.set_thread_moves_enabled(true).await.unwrap();
+    manager.begin_move(&id, attempt("a")).await.unwrap();
+    manager.shutdown().await;
+    let manager =
+        open_test_manager_with_journal(FakeHarness::new(), host.clone(), journal.clone()).await;
+    assert_eq!(
+        manager
+            .thread_summary(&id)
+            .await
+            .unwrap()
+            .computer_move
+            .unwrap()
+            .phase,
+        MovePhase::Failed {
+            reason: MoveFailure::Interrupted
+        }
+    );
+    manager.set_thread_moves_enabled(true).await.unwrap();
+    manager.begin_move(&id, attempt("b")).await.unwrap();
+    manager.set_departure(&id, "b", None).await.unwrap();
+    manager.shutdown().await;
+    let manager =
+        open_test_manager_with_journal(FakeHarness::new(), host.clone(), journal.clone()).await;
+    assert_eq!(manager.recovering_moves().await.len(), 1);
+    assert!(
+        manager
+            .send_message(&id, "blocked".into(), vec![])
+            .await
+            .is_err()
+    );
+    manager
+        .set_departure(&id, "b", Some(Ok(ThreadId::new("there"))))
+        .await
+        .unwrap();
+    manager.shutdown().await;
+    let manager = open_test_manager_with_journal(FakeHarness::new(), host, journal).await;
+    assert!(
+        manager
+            .send_message(&id, "blocked".into(), vec![])
+            .await
+            .is_err()
+    );
+    assert!(manager.cancel_move(&id, "b").await.is_err());
+    manager.shutdown().await;
+}

@@ -42,12 +42,17 @@ pub enum HandoffKind {
     Forked,
     /// The kept part of an edited conversation, continuing after a rewind.
     Rewound,
+    /// Conversation moved from another computer.
+    Moved,
 }
 
 impl HandoffKind {
     /// The line that introduces the history to the agent.
     fn header(self) -> &'static str {
         match self {
+            Self::Moved => {
+                "Continue this conversation in its new checkout on this computer. The earlier session stayed there. Older messages may be omitted.\n\n"
+            }
             Self::Imported => {
                 "Earlier conversation history, imported from another harness. Older messages may be omitted.\n\n"
             }

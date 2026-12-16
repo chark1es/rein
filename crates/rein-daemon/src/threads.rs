@@ -642,7 +642,7 @@ impl Drop for WorktreeRollback {
 mod extras;
 mod goals;
 mod groups;
-mod moves;
+pub(crate) mod moves;
 mod native_scrub;
 mod native_tails;
 pub use extras::MAX_SIDE_QUESTION_CHARS;
@@ -4295,7 +4295,7 @@ impl ThreadRecord {
         let working = rein_core::working_with_grace(state, now, settings);
         let snoozed = is_snoozed(state, now);
         ThreadSummary {
-            computer_move: None,
+            computer_move: self.meta.moves.outgoing.clone(),
             thread_id: self.meta.thread_id.clone(),
             parent_thread_id: self.meta.parent_thread_id.clone(),
             host: self.meta.host.clone(),
@@ -4315,6 +4315,7 @@ impl ThreadRecord {
                 .imported
                 .as_ref()
                 .and_then(|imported| imported.project_path.clone())
+                .or_else(|| self.meta.moves.project.clone())
                 .or_else(|| {
                     self.meta
                         .forked_from
@@ -4572,7 +4573,9 @@ impl ThreadRecord {
     /// A fork has its own heading; an import, and a thread that switched
     /// harness, carry the imported shape.
     fn handoff_kind(&self) -> crate::handoff::HandoffKind {
-        if self.meta.forked_from.is_some() {
+        if self.meta.moves.project.is_some() && self.meta.switch_generation == 0 {
+            crate::handoff::HandoffKind::Moved
+        } else if self.meta.forked_from.is_some() {
             crate::handoff::HandoffKind::Forked
         } else {
             crate::handoff::HandoffKind::Imported
@@ -4670,6 +4673,12 @@ impl ThreadRecord {
     /// yet. It is not "running" but it is still work the old harness owns, so
     /// only a parked prompt or a session startup describes it; both are refused.
     fn switch_refusal(&self) -> Option<(&'static str, &'static str)> {
+        if self.move_closed() {
+            return Some((
+                "This thread is moving or has moved.",
+                "Open it on the other computer.",
+            ));
+        }
         let parked = self.meta.parked.is_some();
         crate::provider_switch::refusal(
             self.active.is_some() && !parked,
@@ -8596,6 +8605,7 @@ impl ThreadManager {
             group: None,
             goal: None,
             goal_controls: Vec::new(),
+            moves: Default::default(),
         };
         meta.worktree_identity =
             crate::worktrees::git::linked_identity(std::path::Path::new(&meta.workspace_path));
@@ -8869,6 +8879,7 @@ impl ThreadManager {
             group: None,
             goal: None,
             goal_controls: Vec::new(),
+            moves: Default::default(),
         };
         let mut state = ThreadState::new(created_at);
         state.last_activity = last_active;
@@ -9281,6 +9292,7 @@ impl ThreadManager {
             group: None,
             goal: None,
             goal_controls: Vec::new(),
+            moves: Default::default(),
         };
         let mut state = ThreadState::new(created_at);
         state.last_activity = last_active;
@@ -10605,7 +10617,8 @@ impl ThreadManager {
 
         if mode == SendMode::Steer {
             let active = {
-                let record = handle.lock().await;
+                let mut record = handle.lock().await;
+                self.before_move_send(&mut record).await?;
                 if record.closed {
                     return Err(ManagerError::NotFound(format!(
                         "thread {thread_id} is closed"
@@ -10985,6 +10998,7 @@ impl ThreadManager {
         }
 
         let mut record = handle.lock().await;
+        self.before_move_send(&mut record).await?;
         if record.closed {
             return Err(ManagerError::NotFound(format!(
                 "thread {thread_id} is closed"
@@ -11109,6 +11123,7 @@ impl ThreadManager {
         let switch_lock = handle.lock().await.switch_lock.clone();
         let _switch = switch_lock.lock().await;
         record = handle.lock().await;
+        self.before_move_send(&mut record).await?;
         if record.closed {
             return Err(ManagerError::NotFound(format!(
                 "thread {thread_id} is closed"
@@ -14149,6 +14164,7 @@ impl ThreadManager {
             levels_unknown,
         ) = {
             let record = handle.lock().await;
+            record.check_move_open()?;
             (
                 record.meta.harness,
                 ThreadSettings::of(&record.meta),
@@ -17660,13 +17676,28 @@ impl Inner {
             // adapter never demonstrably took goes back to the queue; a
             // delivered one is dropped so the restart cannot send it twice.
             let recovered = record.recover_claimed_messages();
+            // Nothing was allowed to publish on the peer before confirming.
+            if !record.meta.moves.confirming
+                && let Some(attempt) = record.meta.moves.outgoing.as_mut()
+                && matches!(
+                    attempt.phase,
+                    rein_protocol::MovePhase::Pending | rein_protocol::MovePhase::Departing
+                )
+            {
+                attempt.phase = rein_protocol::MovePhase::Failed {
+                    reason: rein_protocol::MoveFailure::Interrupted,
+                };
+                self.emit(&mut record, vec![], vec![]).await?;
+            }
 
             // An imported or forked conversation that never ran shows its
             // agent as finished, and the sidebar sorts it by the newest
             // message it contains, not by the moment rein wrote the thread.
             // Its placement (Settled for an import, Active for a fork) is a
             // stored event, so nothing else is restored here.
-            if (record.meta.imported.is_some() || record.meta.forked_from.is_some())
+            if (record.meta.imported.is_some()
+                || record.meta.forked_from.is_some()
+                || record.meta.moves.project.is_some())
                 && record.state.turn_count == 0
                 && !record.state.phase.is_active()
             {
@@ -26131,6 +26162,7 @@ mod tests {
     mod goals;
     mod groups;
     mod lifecycle;
+    mod moves;
     mod peer_grants;
     mod restart_resume;
     mod secrets;
