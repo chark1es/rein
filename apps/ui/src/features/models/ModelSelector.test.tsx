@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { requestComposerPicker } from "@/lib/composerPickers";
 import { ensureNamespaces } from "@/lib/i18n";
 
 import { installPopupStubs } from "@/test/popups";
@@ -72,7 +74,77 @@ function openPanel() {
 
 const panelOpen = () => document.querySelector("[data-model-selector]") !== null;
 
+function StatefulPicker() {
+  const [value, setValue] = useState("model-a");
+  return (
+    <ModelSelector
+      providers={PROVIDERS}
+      provider="claude_code"
+      value={value}
+      onPick={(_, model) => setValue(model)}
+      efforts={value === "model-b" ? ["high"] : ["low"]}
+      effort={null}
+      onEffort={vi.fn()}
+      label="Model"
+      chordActive
+    />
+  );
+}
+
 describe("ModelSelector", () => {
+  it("keeps the clicked option active and updates reasoning until Escape returns focus", async () => {
+    render(<StatefulPicker />);
+    const trigger = screen.getByRole("button", { name: /^Model:/ });
+    openPanel();
+    const search = screen.getByRole("combobox");
+    await waitFor(() => expect(document.activeElement).toBe(search));
+    fireEvent.change(search, { target: { value: "Model" } });
+    const row = screen.getByRole("option", { name: /Model B/ });
+    await act(async () => fireEvent.click(row));
+    expect(panelOpen()).toBe(true);
+    expect(row.hasAttribute("data-current")).toBe(true);
+    expect(row.getAttribute("aria-selected")).toBe("true");
+    expect(search.getAttribute("aria-activedescendant")).toBe(row.id);
+    expect(document.activeElement).toBe(search);
+    expect(screen.getByRole("group", { name: "Reasoning effort" }).textContent).toBe("High");
+    expect((search as HTMLInputElement).value).toBe("Model");
+    fireEvent.keyDown(search, { key: "Escape" });
+    await waitFor(() => expect(panelOpen()).toBe(false));
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
+  });
+
+  it("opens from the chord, accepts repeated arrow and Enter picks, and toggles shut", async () => {
+    render(<StatefulPicker />);
+    act(() => {
+      expect(requestComposerPicker("model")).toBe(true);
+    });
+    const search = screen.getByRole("combobox");
+    await waitFor(() => expect(document.activeElement).toBe(search));
+    for (const [key, name] of [
+      ["ArrowDown", /Model B/],
+      ["ArrowUp", /Model A/],
+    ] as const) {
+      fireEvent.keyDown(search, { key });
+      await act(async () => fireEvent.keyDown(search, { key: "Enter" }));
+      const current = screen.getByRole("option", { name, selected: true });
+      expect(current.hasAttribute("data-current")).toBe(true);
+      expect(document.activeElement).toBe(search);
+    }
+    fireEvent.click(screen.getByRole("button", { name: /^Model:/ }));
+    await waitFor(() => expect(panelOpen()).toBe(false));
+  });
+
+  it("dismisses on an outside click after choosing", async () => {
+    render(<StatefulPicker />);
+    openPanel();
+    await act(async () => fireEvent.click(screen.getByRole("option", { name: /Model B/ })));
+    expect(panelOpen()).toBe(true);
+    fireEvent.pointerDown(document.body, { button: 0, pointerType: "mouse" });
+    fireEvent.pointerUp(document.body, { button: 0, pointerType: "mouse" });
+    fireEvent.click(document.body);
+    await waitFor(() => expect(panelOpen()).toBe(false));
+  });
+
   it("names the harness, model and level on its trigger", () => {
     renderSelector({ effort: "high" });
     const trigger = screen.getByRole("button", { name: /^Model:/ });
@@ -90,7 +162,8 @@ describe("ModelSelector", () => {
     fireEvent.click(screen.getByRole("button", { name: "Codex" }));
     fireEvent.click(screen.getByRole("option", { name: /GPT X/ }));
     expect(props.onPick).toHaveBeenCalledWith("codex", "gpt-x", "harness");
-    await waitFor(() => expect(panelOpen()).toBe(false));
+    await act(async () => {});
+    expect(panelOpen()).toBe(true);
   });
 
   it("shows why an agent can't be chosen and ignores picks from it", () => {
@@ -156,7 +229,8 @@ describe("ModelSelector", () => {
       ctrlKey: true,
     });
     expect(props.onPick).toHaveBeenCalledWith("claude_code", "model-b", "harness");
-    await waitFor(() => expect(panelOpen()).toBe(false));
+    await act(async () => {});
+    expect(panelOpen()).toBe(true);
   });
 
   it("opens in the search, and the rail is one tab stop walked with the arrows", async () => {
@@ -215,7 +289,8 @@ describe("ModelSelector", () => {
       shiftKey: true,
     });
     expect(props.onPick).toHaveBeenCalledWith("codex", "gpt-x", "harness");
-    await waitFor(() => expect(panelOpen()).toBe(false));
+    await act(async () => {});
+    expect(panelOpen()).toBe(true);
   });
 
   it("leaves the keypad's arrows to the search when NumLock is off", () => {

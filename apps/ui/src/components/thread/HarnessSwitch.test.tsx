@@ -172,7 +172,7 @@ describe("HarnessSwitch", () => {
       ok: true,
       dropped: [{ setting: "runtime_mode", value: "plan" }],
     });
-    render(<HarnessSwitch summary={summary()} />);
+    const { rerender } = render(<HarnessSwitch summary={summary()} />);
     openSwitch();
     // Only the other installed harness is offered.
     expect(screen.queryByRole("group", { name: "Claude Code" })).toBeNull();
@@ -188,9 +188,12 @@ describe("HarnessSwitch", () => {
         }),
       ),
     );
-    await waitFor(() =>
-      expect(screen.queryByRole("dialog", { name: "Switch harness" })).toBeNull(),
-    );
+    rerender(<HarnessSwitch summary={summary({ harness: "codex", model: "model-c" })} />);
+    const selected = screen.getByRole("option", { name: /Model C/, selected: true });
+    expect(selected.hasAttribute("data-current")).toBe(true);
+    expect(screen.getByRole("combobox").getAttribute("aria-activedescendant")).toBe(selected.id);
+    fireEvent.click(selected);
+    expect(mock.switchThreadHarness).toHaveBeenCalledTimes(1);
   });
 
   it("says the thread continues from a handoff, not a summary", () => {
@@ -334,15 +337,22 @@ describe("HarnessSwitch", () => {
     expect(screen.getByRole("dialog", { name: "Switch harness" })).toBeTruthy();
   });
 
-  it("opens a viewport-bounded sheet with full-size rows on a phone", () => {
+  it("keeps the phone sheet open on selection until Done restores focus", async () => {
     mock.phone = true;
-    render(<HarnessSwitch summary={summary()} />);
+    const { rerender } = render(<HarnessSwitch summary={summary()} />);
+    const trigger = screen.getByRole("button", { name: /Switch harness/i });
     const dialog = openSwitch();
     expect(dialog.className).toContain("q-ph-sheet");
     expect(dialog.className).toContain("q-switch-sheet");
     // The phone gets a Done button, not a desktop popover.
     expect(screen.queryByRole("button", { name: "Done" })).not.toBeNull();
     expect(dialog.textContent).toContain("Codex");
+    await act(async () => fireEvent.click(screen.getByRole("option", { name: /Model D/ })));
+    rerender(<HarnessSwitch summary={summary({ harness: "codex", model: "model-d" })} />);
+    expect(within(dialog).getByRole("option", { name: /Model D/, selected: true })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
   });
 
   it("asks for a switch from the command palette", () => {

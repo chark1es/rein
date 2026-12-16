@@ -2180,6 +2180,9 @@ describe("NewThreadView drafts", () => {
     await pickRow("Model C");
     await waitFor(() => expect(providerShown()).toBe("Codex"));
     expect(modelValue()).toBe("model-c");
+    expect(
+      screen.getByRole("option", { name: /Model C/, selected: true }).hasAttribute("data-current"),
+    ).toBe(true);
   });
 
   it("keeps a non-first harness and its typed model when the bound host is picked again", async () => {

@@ -430,7 +430,9 @@ describe("ThreadControls", () => {
       ok: true,
       dropped: [{ setting: "fast", value: "true" }],
     });
-    render(<ThreadControls summary={summary({ model: "claude-sonnet-5-5" })} />);
+    const { rerender } = render(
+      <ThreadControls summary={summary({ model: "claude-sonnet-5-5" })} />,
+    );
     openModelPanel();
     const rail = within(screen.getByRole("toolbar", { name: "Harnesses" }));
     expect(rail.getAllByRole("button").map((tab) => tab.getAttribute("aria-label"))).toEqual([
@@ -465,6 +467,13 @@ describe("ThreadControls", () => {
       ),
     );
     expect(mock.actions.setThreadModel).not.toHaveBeenCalled();
+    rerender(
+      <ThreadControls summary={summary({ harness: "acp", agent_id: "demo", model: "d-1" })} />,
+    );
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(
+      screen.getByRole("option", { name: /d-1/, selected: true }).hasAttribute("data-current"),
+    ).toBe(true);
   });
 
   it("drops a confirmation when another thread comes into view, and never moves it", async () => {
