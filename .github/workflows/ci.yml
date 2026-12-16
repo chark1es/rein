@@ -357,13 +357,27 @@ jobs:
           tool: cargo-nextest@0.9.151
       # rein.json's tests run here too: Windows paths and cmd.exe quoting
       # (ADR-147) behave differently from every other platform.
-      # Run both Windows-only unit test groups in a single Cargo invocation so
+      # Run the harness and terminal tests in one Cargo invocation so
       # rein-harness compiles alongside rein-daemon with unified features instead
       # of sequentially after it.
       - run: >-
           cargo nextest run --locked --profile ci
           -p rein-daemon -p rein-harness --lib
           -E '(package(rein-daemon) & (test(terminal::session) | test(project_config::) | test(local_servers::) | test(workflows::shell))) | (package(rein-harness) & test(windows_cmd_shim))'
+
+      - run: cargo test --locked -p rein-daemon --test terminal windows_interrupt_keeps_the_packaged_terminal_alive
+      - name: Measure nested job limits and verify Playwright workers
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $version = (Get-Content apps/ui/package.json -Raw | ConvertFrom-Json).devDependencies.'playwright-core'
+          if (-not $version) { throw "Missing Playwright version" }
+          $dir = Join-Path $env:RUNNER_TEMP 'rein-job-browser'
+          npm install --ignore-scripts --no-audit --no-fund --prefix "$dir" "playwright-core@$version"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:NODE_PATH = Join-Path $dir 'node_modules'
+          $env:REIN_TEST_PLAYWRIGHT = '1'
+          cargo test --locked -p rein-resources --lib -- --test-threads=1 --nocapture
 
   wasm:
     name: Browser transport wasm is current

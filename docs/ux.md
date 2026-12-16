@@ -558,8 +558,10 @@ Rules for every screen:
 **Terminals shared by several viewers.** A desktop and a phone attached to one terminal look the
 same on both, and both can type. Only one viewer answers the terminal's automatic device, cursor and
 colour reports, so a shell or TUI receives each answer once instead of one per viewer. Closing a
-terminal ends the shell and the jobs it started; a job the person detached with `nohup` or `setsid`
-keeps running, and the UI does not claim otherwise.
+terminal gives jobs time to clean up on Unix, then ends the managed process tree.
+`nohup` and `setsid` do not exempt a process from the workload budget. On hosts using
+sampling, a process that detaches before observation can survive. Disconnect the
+viewer to leave the terminal running.
 
 ### Why the connection is down (ADR-092)
 

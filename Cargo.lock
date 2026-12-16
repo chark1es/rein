@@ -3515,6 +3515,7 @@ dependencies = [
  "libc",
  "rand 0.9.5",
  "rein-protocol",
+ "rein-resources",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
@@ -3639,6 +3640,16 @@ dependencies = [
  "tracing",
  "url",
  "wiremock",
+]
+
+[[package]]
+name = "rein-resources"
+version = "2.7.0"
+dependencies = [
+ "libc",
+ "tempfile",
+ "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

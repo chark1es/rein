@@ -117,9 +117,154 @@ fn format_adjustment(value: i32, out: &mut [u8; 8]) -> usize {
     count
 }
 
+tokio::task_local! {
+    static FAMILY: String;
+}
+
+/// Run adapter startup with the root thread's budget, including a native
+/// fork's separately spawned startup task. No environment key can override it.
+pub async fn in_family<F: std::future::Future>(id: String, start: F) -> F::Output {
+    FAMILY.scope(id, start).await
+}
+
+/// A supervised agent whose workload lives until it is reaped or dropped.
+pub struct Child {
+    child: tokio::process::Child,
+    tree: Option<std::sync::Arc<rein_resources::Tree>>,
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        // End the tree before kill_on_drop can orphan the leader's children.
+        if let Some(tree) = self.tree.take() {
+            tree.end();
+        }
+    }
+}
+
+impl std::ops::Deref for Child {
+    type Target = tokio::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.child
+    }
+}
+
+impl std::ops::DerefMut for Child {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.child
+    }
+}
+
+impl Child {
+    pub(crate) fn workload(&self) -> std::sync::Weak<rein_resources::Tree> {
+        self.tree
+            .as_ref()
+            .map(std::sync::Arc::downgrade)
+            .unwrap_or_default()
+    }
+
+    /// Report the actual exit. A previous descendant's allocation failure
+    /// need not have caused this process to exit.
+    pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let result = self.child.wait().await;
+        if let Some(tree) = self.tree.take() {
+            tree.failure();
+            tree.end();
+        }
+        result
+    }
+}
+
+/// Local text generation shares the originating thread's workload. Standalone
+/// generation requests share a single auxiliary budget under the device limit.
+pub fn spawn_auxiliary(command: std::process::Command) -> std::io::Result<Child> {
+    spawn_with_family(command, Some("auxiliary-text-generation"))
+}
+
+pub(crate) fn spawn(command: std::process::Command) -> std::io::Result<Child> {
+    spawn_with_family(command, None)
+}
+
+fn spawn_with_family(
+    mut command: std::process::Command,
+    fallback: Option<&str>,
+) -> std::io::Result<Child> {
+    as_agent(&mut command);
+    let tree = match FAMILY.try_with(|id| rein_resources::Tree::prepare(id)) {
+        Ok(tree) => Some(tree?),
+        Err(_) => fallback.map(rein_resources::Tree::prepare).transpose()?,
+    };
+    if let Some(tree) = &tree {
+        for key in ["CARGO_BUILD_JOBS", "RAYON_NUM_THREADS", "RUST_TEST_THREADS"] {
+            if std::env::var_os(key).is_none() && !command.get_envs().any(|(k, _)| k == key) {
+                command.env(key, tree.workers().to_string());
+            }
+        }
+        #[cfg(unix)]
+        tree.configure(&mut command)?;
+    }
+    let mut command = tokio::process::Command::from(command);
+    command.kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            BELOW_NORMAL_PRIORITY_CLASS, CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED,
+        };
+        let flags = if tree.is_some() {
+            CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS
+        } else {
+            0
+        };
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP | flags);
+    }
+    let child = command
+        .spawn()
+        .inspect_err(|error| tracing::warn!(%error, "agent process launch failed"))?;
+    if let Some(tree) = &tree {
+        let pid = child
+            .id()
+            .ok_or_else(|| std::io::Error::other("missing workload pid"))?;
+        #[cfg(windows)]
+        tree.attach(pid, child.raw_handle(), true)?;
+        #[cfg(unix)]
+        tree.attach(pid, false)?;
+    }
+    Ok(Child { child, tree })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_scoped_adapter_launch_limits_tools_and_releases_its_guard() {
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", r#"sh -c 'printf %s "$RAYON_NUM_THREADS"'"#])
+            .stdout(std::process::Stdio::piped());
+        let mut child = in_family("adapter-test".into(), async { spawn(command) })
+            .await
+            .unwrap();
+        let guard = std::sync::Arc::downgrade(child.tree.as_ref().unwrap());
+        let mut text = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut child.stdout.take().unwrap(), &mut text)
+            .await
+            .unwrap();
+        assert!(!text.is_empty());
+        assert!(child.wait().await.unwrap().success());
+        assert!(guard.upgrade().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn standalone_text_generation_is_supervised_and_preserves_exit_status() {
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "exit 17"]);
+        let mut child = spawn_auxiliary(command).unwrap();
+        assert!(child.workload().upgrade().is_some());
+        assert_eq!(child.wait().await.unwrap().code(), Some(17));
+    }
 
     #[test]
     fn adjustments_parse_and_format_without_allocating() {

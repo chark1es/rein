@@ -28,7 +28,7 @@ use rein_protocol::{
     AgentState, ApprovalDecision, HarnessKind, ToolCall, ToolCallStatus, TurnStatus, Usage,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -723,7 +723,7 @@ pub(crate) fn spawn(
 
     spawn_stderr_reader(stderr, stderr_ring.clone());
     spawn_stdout_reader(
-        stdout,
+        crate::worker_lines::Lines::protocol(stdout, child.workload()),
         shared.clone(),
         events_tx.clone(),
         shutting_down.clone(),
@@ -748,14 +748,13 @@ pub(crate) fn spawn(
 }
 
 fn spawn_stdout_reader(
-    stdout: tokio::process::ChildStdout,
+    mut lines: crate::worker_lines::Lines<tokio::process::ChildStdout>,
     shared: Arc<Mutex<StreamShared>>,
     events_tx: mpsc::Sender<HarnessEvent>,
     shutting_down: Arc<AtomicBool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut parser = AgyStreamParser::new();
-        let mut lines = BufReader::new(stdout).lines();
         loop {
             let line = match lines.next_line().await {
                 Ok(Some(line)) => line,
@@ -825,7 +824,7 @@ fn spawn_stdin_writer(
 }
 
 fn spawn_supervisor(
-    mut child: tokio::process::Child,
+    mut child: crate::agent_process::Child,
     stderr: StderrRing,
     shutting_down: Arc<AtomicBool>,
     events_tx: mpsc::Sender<HarnessEvent>,

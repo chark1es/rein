@@ -22,6 +22,7 @@ rein-mcp = { path = "crates/rein-mcp" }
 rein-memory = { path = "crates/rein-memory" }
 rein-meter = { path = "crates/rein-meter" }
 rein-protocol = { path = "crates/rein-protocol" }
+rein-resources = { path = "crates/rein-resources" }
 rein-proxy = { path = "crates/rein-proxy" }
 rein-skills = { path = "crates/rein-skills" }
 rein-transport = { path = "crates/rein-transport" }

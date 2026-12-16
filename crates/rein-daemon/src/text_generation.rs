@@ -39,8 +39,8 @@ use rein_protocol::{
     TextGeneratorTestReport, TitleModelMode, TitleModelSetting,
 };
 use serde::{Deserialize, Serialize};
+use std::process::Command;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
 
 use crate::config::create_private_dir;
 
@@ -965,8 +965,7 @@ impl TextGenerationService {
             .current_dir(cwd)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(std::process::Stdio::piped());
         let stdin_payload = match harness {
             HarnessKind::ClaudeCode => {
                 // No tools, no slash commands, no MCP servers, and no user,
@@ -1001,7 +1000,7 @@ impl TextGenerationService {
                 ));
             }
         };
-        let mut child = command.spawn().map_err(|error| {
+        let mut child = rein_harness::agent_process::spawn_auxiliary(command).map_err(|error| {
             TextGenerationError::Local(format!("start the coding agent: {error}"))
         })?;
         let mut stdin = child.stdin.take();

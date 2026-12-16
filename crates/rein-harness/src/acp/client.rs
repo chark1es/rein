@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+#[cfg(test)]
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
 use super::process::{GroupSignal, StderrRing, signal_group, spawn_agent, spawn_stderr_reader};
@@ -553,7 +555,7 @@ impl AcpClient {
         let stderr_ring = StderrRing::new();
         let stderr_task = spawn_stderr_reader(stderr, stderr_ring.clone());
 
-        let client = Self::start(config, workspace, stdout, stdin, Some(pid), stderr_ring);
+        let client = Self::start(config, workspace, stdout, stdin, Some(&child), stderr_ring);
         {
             let shared = client.shared.clone();
             let supervisor = tokio::spawn(async move {
@@ -634,13 +636,15 @@ impl AcpClient {
         workspace: PathBuf,
         stdout: R,
         stdin: W,
-        pid: Option<u32>,
+        process: Option<&crate::agent_process::Child>,
         stderr: StderrRing,
     ) -> Self
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
+        let pid = process.and_then(|child| child.id());
+        let workload = process.map(|child| child.workload()).unwrap_or_default();
         let (events_tx, events_rx) = mpsc::channel(config.event_capacity.max(16));
         let (reader_events, mut reader_events_rx) = mpsc::unbounded_channel::<(u64, AcpEvent)>();
         let (reader_control, mut reader_control_rx) = mpsc::unbounded_channel::<(u64, AcpEvent)>();
@@ -830,7 +834,10 @@ impl AcpClient {
         });
 
         let writer = spawn_writer(stdin, stdin_rx, shared.clone());
-        let reader = spawn_reader(stdout, shared.clone());
+        let reader = spawn_reader(
+            crate::worker_lines::Lines::protocol(stdout, workload),
+            shared.clone(),
+        );
         *lock(&shared.writer) = Some(writer);
         *lock(&shared.reader) = Some(reader);
 
@@ -1806,12 +1813,14 @@ where
     })
 }
 
-fn spawn_reader<R>(stdout: R, shared: Arc<Shared>) -> tokio::task::JoinHandle<()>
+fn spawn_reader<R>(
+    mut lines: crate::worker_lines::Lines<R>,
+    shared: Arc<Shared>,
+) -> tokio::task::JoinHandle<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
         // The close this reader observed: a failed read is not the same as the
         // stdout ending, and the pending calls it wakes must say which.
         let mut close_kind = TransportCloseKind::Eof;
