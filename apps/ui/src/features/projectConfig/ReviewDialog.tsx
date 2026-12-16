@@ -25,6 +25,7 @@ import {
 } from "@/components/ui/dialog";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import type { ProjectActionIcon, ProjectConfigView, ProjectConfigWarning } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { tildePath } from "@/lib/format";
 import { getClient, useApp } from "@/lib/store/appStore";
 import { runProjectAction } from "./ProjectActionsItems";
@@ -44,8 +45,10 @@ import {
  * Approves exactly the content `view` shows. A file that changed since is
  * refused by the daemon, and the review shows the new content instead.
  */
-export async function approveProjectConfig(view: ProjectConfigView): Promise<boolean> {
-  const client = getClient();
+export async function approveProjectConfig(
+  view: ProjectConfigView,
+  client: ReinClient = getClient(),
+): Promise<boolean> {
   if (!view.hash) return false;
   try {
     const reply = await client.request({
@@ -58,7 +61,7 @@ export async function approveProjectConfig(view: ProjectConfigView): Promise<boo
     return true;
   } catch (error) {
     failure(error);
-    void loadProjectConfig(view.host, view.path);
+    void loadProjectConfig(view.host, view.path, client);
     return false;
   }
 }
@@ -135,7 +138,12 @@ export function ProjectConfigCommands({ view }: { view: ProjectConfigView }) {
 export function ProjectConfigReviewDialog() {
   const { t } = useTranslation(["thread", "common"]);
   const reviewing = useProjectConfigState((state) => state.reviewing);
-  const entry = useProjectConfig(reviewing?.host ?? null, reviewing?.path ?? null);
+  const entry = useProjectConfig(
+    reviewing?.host ?? null,
+    reviewing?.path ?? null,
+    null,
+    reviewing?.client ?? null,
+  );
   const hostName = useApp((state) =>
     reviewing ? (state.hosts[reviewing.host]?.name ?? reviewing.host) : "",
   );
@@ -144,7 +152,7 @@ export function ProjectConfigReviewDialog() {
 
   // Always show what is on disk now, not what an earlier read saw.
   useEffect(() => {
-    if (reviewing) void loadProjectConfig(reviewing.host, reviewing.path);
+    if (reviewing) void loadProjectConfig(reviewing.host, reviewing.path, reviewing.client);
   }, [reviewing]);
 
   const view = entry?.view ?? null;
@@ -156,7 +164,7 @@ export function ProjectConfigReviewDialog() {
   const approve = async () => {
     if (!view || !reviewing) return;
     setBusy(true);
-    const approved = await approveProjectConfig(view);
+    const approved = await approveProjectConfig(view, reviewing?.client);
     setBusy(false);
     if (!approved) return;
     closeReview();

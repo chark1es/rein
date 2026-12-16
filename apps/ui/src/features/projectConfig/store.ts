@@ -34,7 +34,13 @@ export type ConfigEntry = {
   client: ReinClient;
 };
 
-export type Reviewing = { host: string; path: string; runAfter?: ProjectAction["name"] };
+export type Reviewing = {
+  host: string;
+  path: string;
+  runAfter?: ProjectAction["name"];
+  /** The computer the file is on, when it is not the one in front (Settings, ADR-159). */
+  client?: ReinClient;
+};
 
 type State = {
   entries: Record<string, ConfigEntry>;
@@ -111,8 +117,11 @@ const reading = new WeakMap<ReinClient, Map<string, Promise<void>>>();
  * Reads `path`'s `rein.json` from the computer in front. What it showed
  * before stays while the read runs, so a menu does not flicker.
  */
-export function loadProjectConfig(host: string, path: string): Promise<void> {
-  const client = getClient();
+export function loadProjectConfig(
+  host: string,
+  path: string,
+  client: ReinClient = getClient(),
+): Promise<void> {
   if (!client.projectConfig) return Promise.resolve();
   const key = configKey(host, path);
   let inFlight = reading.get(client);
@@ -156,9 +165,13 @@ export function useProjectConfig(
   host: string | null,
   path: string | null,
   refreshKey: string | null = null,
+  /** Another computer's client (Settings, ADR-159); the one in front otherwise. */
+  on: ReinClient | null = null,
 ): ConfigEntry | null {
-  const online = useApp((app) => app.connection.status === "online");
-  const client = getClient();
+  const frontOnline = useApp((app) => app.connection.status === "online");
+  const client = on ?? getClient();
+  // A computer Settings shows is online, or it would have no section.
+  const online = on !== null || frontOnline;
   const supported = online && client.projectConfig;
   const entry = useProjectConfigState((current) =>
     host && path ? current.entries[configKey(host, path)] : undefined,
@@ -166,7 +179,7 @@ export function useProjectConfig(
   const current = entry && entry.client === client ? entry : null;
   // biome-ignore lint/correctness/useExhaustiveDependencies: `client` and `refreshKey` are triggers
   useEffect(() => {
-    if (supported && host && path) void loadProjectConfig(host, path);
+    if (supported && host && path) void loadProjectConfig(host, path, client);
   }, [supported, client, host, path, refreshKey]);
   return current;
 }
@@ -191,8 +204,10 @@ export function closeReview(): void {
 }
 
 /** Withdraws this computer's approval of the project's file. */
-export async function revokeProjectConfig(view: ProjectConfigView): Promise<void> {
-  const client = getClient();
+export async function revokeProjectConfig(
+  view: ProjectConfigView,
+  client: ReinClient = getClient(),
+): Promise<void> {
   try {
     const reply = await client.request({
       type: "set_project_config_trust",

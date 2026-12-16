@@ -5,6 +5,9 @@ import { useTranslation } from "react-i18next";
 
 import { type ChipOption, ChipSelect } from "@/components/common/ChipSelect";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
+import { type ScopedResource, useScopedSettings } from "@/features/settingsScope/resource";
+import { MixedLabel, OutdatedNote } from "@/features/settingsScope/ScopedControls";
+import { EachComputer, type SettingsComputer } from "@/features/settingsScope/ScopedPage";
 import type {
   Project,
   ProjectConfigDefaults,
@@ -13,8 +16,9 @@ import type {
   ProjectSettingSource,
   WorktreeSubmodules,
 } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { tildePath } from "@/lib/format";
-import { getClient, useApp } from "@/lib/store/appStore";
+import { getClient, sliceFor } from "@/lib/store/appStore";
 import { useProjects } from "../projects/store";
 import {
   failure,
@@ -23,17 +27,15 @@ import {
   openReview,
   putView,
   revokeProjectConfig,
-  set,
   useProjectConfig,
-  useProjectConfigState,
 } from "./store";
 
 /** Replaces the project's overrides on its computer. */
 export async function saveProjectOverrides(
   view: ProjectConfigView,
   overrides: ProjectConfigOverrides,
+  client: ReinClient = getClient(),
 ): Promise<boolean> {
-  const client = getClient();
   try {
     const reply = await client.request({
       type: "set_project_config_overrides",
@@ -49,41 +51,39 @@ export async function saveProjectOverrides(
   }
 }
 
-/** This computer's settings for every project, read once per computer. */
-export function useProjectConfigDefaults(host: string | null): ProjectConfigDefaults | null {
-  const online = useApp((app) => app.connection.status === "online");
-  const client = getClient();
-  const defaults = useProjectConfigState((current) => current.defaults);
-  const current = defaults && defaults.client === client ? defaults.value : null;
-  const missing = current === null;
-  useEffect(() => {
-    if (!online || !host || !missing || !client.projectConfig) return;
-    void client
-      .request({ type: "get_project_config_defaults", host })
-      .then((reply) => set({ defaults: { value: reply.defaults, client } }))
-      .catch(() => undefined);
-  }, [online, host, missing, client]);
-  return current;
+/** A computer's own daemon host, which the project config requests name. */
+function hostOf(key: string): string {
+  const host = sliceFor(key)?.localHostId;
+  // i18n-ignore-next-line: a computer with no host yet has not said hello, a bug if reached
+  if (!host) throw new Error("This computer has not said which host it is yet.");
+  return host;
 }
 
-export async function saveProjectConfigDefaults(
-  host: string,
-  defaults: ProjectConfigDefaults,
-): Promise<void> {
-  const client = getClient();
-  try {
-    const reply = await client.request({ type: "set_project_config_defaults", host, defaults });
-    set({ defaults: { value: reply.defaults, client } });
-    // Every resolved setting may have moved: read each folder again.
-    for (const [key, entry] of Object.entries(getProjectConfigState().entries)) {
+/**
+ * A computer's defaults for every project (ADR-159): edited together on every
+ * computer in scope. A change reads each of that computer's folders again,
+ * since every resolved setting may have moved.
+ */
+export const projectDefaultsResource: ScopedResource<ProjectConfigDefaults> = {
+  id: "project-config-defaults",
+  supported: (_slice, client) => client?.projectConfig === true,
+  read: async (client, key) =>
+    (await client.request({ type: "get_project_config_defaults", host: hostOf(key) })).defaults,
+  write: async (client, next, _patch, key) => {
+    const defaults: ProjectConfigDefaults = next.submodules ? { submodules: next.submodules } : {};
+    const reply = await client.request({
+      type: "set_project_config_defaults",
+      host: hostOf(key),
+      defaults,
+    });
+    for (const [entryKey, entry] of Object.entries(getProjectConfigState().entries)) {
       if (entry.client !== client) continue;
-      const [entryHost, path] = key.split("\u0000");
-      if (entryHost && path) void loadProjectConfig(entryHost, path);
+      const [entryHost, path] = entryKey.split("\u0000");
+      if (entryHost && path) void loadProjectConfig(entryHost, path, client);
     }
-  } catch (error) {
-    failure(error);
-  }
-}
+    return reply.defaults;
+  },
+};
 
 type SubmoduleChoice = WorktreeSubmodules | "inherit";
 
@@ -118,10 +118,10 @@ function TrustStatus({ view }: { view: ProjectConfigView }) {
   return <span className="q-pc-status warn">{t("projectConfig.status.untrusted")}</span>;
 }
 
-function ProjectGroup({ project }: { project: Project }) {
+function ProjectGroup({ project, client }: { project: Project; client: ReinClient }) {
   const { t } = useTranslation(["settings", "common"]);
   const sourceWords = useSourceWords();
-  const entry = useProjectConfig(project.host, project.path);
+  const entry = useProjectConfig(project.host, project.path, null, client);
   const view = entry?.view ?? null;
   const [branch, setBranch] = useState("");
   const [saving, setSaving] = useState(false);
@@ -171,7 +171,7 @@ function ProjectGroup({ project }: { project: Project }) {
     if (branch) overrides.base_branch = branch;
     if (mode && mode !== "inherit") overrides.submodules = mode;
     setSaving(true);
-    await saveProjectOverrides(view, overrides);
+    await saveProjectOverrides(view, overrides, client);
     setSaving(false);
   };
 
@@ -213,7 +213,7 @@ function ProjectGroup({ project }: { project: Project }) {
                 <button
                   type="button"
                   className="q-btn secondary"
-                  onClick={() => void revokeProjectConfig(view)}
+                  onClick={() => void revokeProjectConfig(view, client)}
                 >
                   {t("projectConfig.withdraw")}
                 </button>
@@ -222,7 +222,7 @@ function ProjectGroup({ project }: { project: Project }) {
                 <button
                   type="button"
                   className="q-btn secondary"
-                  onClick={() => openReview({ host: view.host, path: view.path })}
+                  onClick={() => openReview({ host: view.host, path: view.path, client })}
                 >
                   {t("projectConfig.review")}
                 </button>
@@ -301,76 +301,85 @@ function ProjectGroup({ project }: { project: Project }) {
 }
 
 /**
- * Settings → Projects: each project's `rein.json` on the computer in front,
- * its approval, and the project's own worktree settings above the
- * computer's and the file's.
+ * Settings → Projects (ADR-159): the submodule default every computer has,
+ * edited together under All computers; then each computer's projects, each
+ * with its `rein.json`, its approval and its own worktree settings.
  */
 export function ProjectConfigSettings() {
   const { t } = useTranslation(["settings", "common"]);
-  const online = useApp((state) => state.connection.status === "online");
-  const host = useApp((state) => state.localHostId);
-  const hostName = useApp((state) => (host ? (state.hosts[host]?.name ?? host) : ""));
-  const projects = useProjects((state) => state.projects);
-  const loaded = useProjects((state) => state.loaded);
-  const defaults = useProjectConfigDefaults(host);
-  const supported = getClient().projectConfig;
-
+  const scoped = useScopedSettings(projectDefaultsResource);
   const computerOptions: ChipOption<SubmoduleChoice>[] = [
     { value: "inherit", label: t("projectConfig.computerInherit") },
     ...MODES.map((mode) => ({ value: mode, label: t(`projectConfig.submodules.${mode}`) })),
   ];
+  const defaults = scoped.value;
+  const mixed = scoped.mixed((value) => value.submodules ?? "inherit");
 
   return (
     <div className="q-form">
       <h1>{t("projectConfig.title")}</h1>
       <p className="lead">{t("projectConfig.lead")}</p>
 
-      {!online ? (
-        <p className="q-muted">{t("projectConfig.offline")}</p>
-      ) : !supported ? (
-        <p className="q-muted">{t("projectConfig.unsupported", { computer: hostName })}</p>
-      ) : (
-        <>
-          <div className="q-group">
-            <div className="q-group-head">
-              <h2>{t("projectConfig.computer", { computer: hostName })}</h2>
+      {scoped.writable.length > 0 ? (
+        <div className="q-group">
+          <div className="q-group-head">
+            <h2>{t("projectConfig.computerDefaults")}</h2>
+          </div>
+          <p className="desc">{t("projectConfig.computerHint")}</p>
+          <div className="q-field">
+            <div className="lab">
+              <div className="t">{t("projectConfig.submodules.label")}</div>
+              <div className="s">{t("projectConfig.submodules.hint")}</div>
             </div>
-            <p className="desc">{t("projectConfig.computerHint")}</p>
-            <div className="q-field">
-              <div className="lab">
-                <div className="t">{t("projectConfig.submodules.label")}</div>
-                <div className="s">{t("projectConfig.submodules.hint")}</div>
-              </div>
-              <div className="ctl">
-                <ChipSelect<SubmoduleChoice>
-                  block
-                  label={t("projectConfig.submodules.label")}
-                  value={defaults ? (defaults.submodules ?? "inherit") : ""}
-                  options={computerOptions}
-                  disabled={!defaults || !host}
-                  onChange={(value) => {
-                    if (host)
-                      void saveProjectConfigDefaults(
-                        host,
-                        value === "inherit" ? {} : { submodules: value },
-                      );
-                  }}
-                />
-              </div>
+            <div className="ctl">
+              {mixed ? <MixedLabel /> : null}
+              <ChipSelect<SubmoduleChoice>
+                block
+                label={t("projectConfig.submodules.label")}
+                value={defaults ? (defaults.submodules ?? "inherit") : ""}
+                options={computerOptions}
+                disabled={!defaults || scoped.saving}
+                onChange={(value) => {
+                  // "Inherit" clears the computer's own choice.
+                  void scoped.save(
+                    value === "inherit"
+                      ? ({ submodules: undefined } as unknown as Partial<ProjectConfigDefaults>)
+                      : { submodules: value },
+                  );
+                }}
+              />
             </div>
           </div>
+          <OutdatedNote computers={scoped.outdated} />
+        </div>
+      ) : null}
 
-          {!loaded ? (
-            <LoadingState label={t("common:loading")}>
-              <SkeletonFields rows={3} />
-            </LoadingState>
-          ) : projects.length === 0 ? (
-            <p className="q-muted">{t("projectConfig.empty")}</p>
-          ) : (
-            projects.map((project) => <ProjectGroup key={project.id} project={project} />)
-          )}
-        </>
-      )}
+      <EachComputer>{(part) => <ComputerProjects part={part} />}</EachComputer>
     </div>
+  );
+}
+
+/** One computer's projects and their `rein.json`, through its own client. */
+function ComputerProjects({ part }: { part: SettingsComputer }) {
+  const { t } = useTranslation(["settings", "common"]);
+  const key = part.computer.key;
+  const projects = useProjects((state) => state.byMachine[key]?.projects ?? null);
+  if (!part.client.projectConfig) {
+    return (
+      <p className="q-muted">{t("projectConfig.unsupported", { computer: part.computer.name })}</p>
+    );
+  }
+  return projects === null ? (
+    <LoadingState label={t("common:loading")}>
+      <SkeletonFields rows={3} />
+    </LoadingState>
+  ) : projects.length === 0 ? (
+    <p className="q-muted">{t("projectConfig.empty")}</p>
+  ) : (
+    <>
+      {projects.map((project) => (
+        <ProjectGroup key={project.id} project={project} client={part.client} />
+      ))}
+    </>
   );
 }

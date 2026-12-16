@@ -1679,9 +1679,8 @@
   "projectConfig": {
     "title": "项目",
     "lead": "仓库可以提交一个 rein.json，包含操作、工作树设置和图标。每项设置使用找到的第一个值：此项目、此电脑、rein.json，然后是 rein 的默认值。",
-    "offline": "连接后即可查看此电脑的项目。",
     "unsupported": "请在 {{computer}} 上更新 rein 以使用 rein.json。",
-    "computer": "在 {{computer}} 上",
+    "computerDefaults": "所有项目",
     "computerHint": "适用于此电脑上的所有项目，除非项目单独设置。",
     "computerInherit": "使用各项目的 rein.json",
     "empty": "此电脑上还没有项目。",

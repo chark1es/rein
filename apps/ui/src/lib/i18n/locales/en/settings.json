@@ -1703,9 +1703,8 @@
   "projectConfig": {
     "title": "Projects",
     "lead": "A repository can check in a rein.json with actions, worktree settings and an icon. Each setting uses the first value it finds: this project, this computer, rein.json, then rein's default.",
-    "offline": "Connect to see this computer's projects.",
     "unsupported": "Update rein on {{computer}} to use rein.json.",
-    "computer": "On {{computer}}",
+    "computerDefaults": "For every project",
     "computerHint": "Applies to every project on this computer unless the project sets its own.",
     "computerInherit": "Use each project's rein.json",
     "empty": "No projects on this computer yet.",

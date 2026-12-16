@@ -1679,9 +1679,8 @@
   "projectConfig": {
     "title": "プロジェクト",
     "lead": "リポジトリに rein.json を含めると、アクション、ワークツリー設定、アイコンを共有できます。各設定は最初に見つかった値を使います: このプロジェクト、このコンピューター、rein.json、rein の既定値の順です。",
-    "offline": "接続するとこのコンピューターのプロジェクトが表示されます。",
     "unsupported": "rein.json を使うには {{computer}} の rein を更新してください。",
-    "computer": "{{computer}} 上",
+    "computerDefaults": "すべてのプロジェクト",
     "computerHint": "プロジェクト側で設定しない限り、このコンピューターのすべてのプロジェクトに適用されます。",
     "computerInherit": "各プロジェクトの rein.json に従う",
     "empty": "このコンピューターにはまだプロジェクトがありません。",

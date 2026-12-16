@@ -83,6 +83,14 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
   return {
     ...actual,
     getClient: () => client,
+    // One computer, in front: Settings reaches it through the scope (ADR-159).
+    clientFor: () => client,
+    connectedMachines: () => ["local"],
+    sliceFor: () => ({
+      connection: { status: connection },
+      localHostId: "host_1",
+      daemonMachineId: null,
+    }),
     useApp: <T,>(selector: (state: unknown) => T) =>
       selector({
         connection: { status: connection },
@@ -90,8 +98,15 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
         localHostId: "host_1",
         ui: { selectedThreadId: "thread_1" },
         threads: {},
+        focus: "local",
+        machines: {},
       }),
-    getState: () => ({ ui: { selectedThreadId: "thread_1", route }, threads: {} }),
+    getState: () => ({
+      ui: { selectedThreadId: "thread_1", route },
+      threads: {},
+      focus: "local",
+      machines: {},
+    }),
     openThread: vi.fn(),
     setLayout: vi.fn(),
   };
@@ -102,6 +117,11 @@ vi.mock("../projects/store", () => ({
     selector({
       loaded: true,
       projects: [{ id: "p1", host: "host_1", path: "/work", name: "work", git: true }],
+      byMachine: {
+        local: {
+          projects: [{ id: "p1", host: "host_1", path: "/work", name: "work", git: true }],
+        },
+      },
     }),
 }));
 

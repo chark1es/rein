@@ -1727,9 +1727,8 @@
   "projectConfig": {
     "title": "Proyectos",
     "lead": "Un repositorio puede incluir un rein.json con acciones, ajustes de worktree y un icono. Cada ajuste usa el primer valor que encuentra: este proyecto, esta computadora, rein.json y, por último, el valor predeterminado de rein.",
-    "offline": "Conéctate para ver los proyectos de esta computadora.",
     "unsupported": "Actualiza rein en {{computer}} para usar rein.json.",
-    "computer": "En {{computer}}",
+    "computerDefaults": "Para todos los proyectos",
     "computerHint": "Se aplica a todos los proyectos de esta computadora salvo que el proyecto tenga el suyo.",
     "computerInherit": "Usar el rein.json de cada proyecto",
     "empty": "Aún no hay proyectos en esta computadora.",
