@@ -109,7 +109,7 @@ impl Inner {
                 text: NOTE.into(),
                 attachments: Vec::new(),
             },
-            at: Some(self.now()),
+            at: None,
         };
         if let Err(error) = self.emit(record, Vec::new(), vec![note]).await {
             tracing::warn!(%error,"could not record a context recovery");
