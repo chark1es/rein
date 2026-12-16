@@ -249,8 +249,17 @@ export type RestartCheck =
   /** Nothing to do now: no shell, a command already pending, or the restart is held. */
   | { kind: "skipped" };
 
+/**
+ * How often a held restart takes its hold again while the shell still checks,
+ * downloads and stops reind, well inside the daemon's one-minute expiry
+ * (`RESTART_HOLD_TTL`): a slow download never lets an install in (ADR-161).
+ */
+const HOLD_RENEW_MS = 20_000;
+
 /** A hold on this computer's installs, released when the restart did not happen. */
-type InstallHold = { held: true; release: () => void } | { held: false; running: number | null };
+type InstallHold =
+  | { held: true; renew: () => void; release: () => void }
+  | { held: false; running: number | null };
 
 /**
  * Closes this computer's daemon to new agent installs and updates for the
@@ -265,10 +274,26 @@ async function holdLocalInstalls(): Promise<InstallHold> {
   }
   const client = getClient();
   const holdId = `restart-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  const release = () => {
-    client
-      .request({ type: "release_install_hold", hold_id: holdId }, { timeoutMs: 2_000 })
+  // The same id again renews the hold on the daemon; an answer is not needed.
+  // A release waits for a renewal on its way, so none lands after it.
+  let renewing: Promise<unknown> = Promise.resolve();
+  let released = false;
+  const renew = () => {
+    if (released) return;
+    renewing = client
+      .request(
+        { type: "hold_installs_for_restart", hold_id: holdId },
+        { timeoutMs: RUNNING_QUERY_TIMEOUT_MS },
+      )
       .catch(() => undefined);
+  };
+  const release = () => {
+    released = true;
+    void renewing.then(() =>
+      client
+        .request({ type: "release_install_hold", hold_id: holdId }, { timeoutMs: 2_000 })
+        .catch(() => undefined),
+    );
   };
   try {
     const response = await client.request(
@@ -277,7 +302,7 @@ async function holdLocalInstalls(): Promise<InstallHold> {
     );
     if (response.type !== "install_hold") return { held: false, running: null };
     if (!response.held) return { held: false, running: response.installs_running };
-    return { held: true, release };
+    return { held: true, renew, release };
   } catch {
     // The hold may have landed after the timeout: give it back (it also
     // ends by itself after a minute).
@@ -310,8 +335,9 @@ async function restartIfFree(ask: boolean): Promise<RestartCheck> {
     release();
     return { kind: "skipped" };
   }
-  const installs = hold.held ? 0 : hold.running;
-  if (turns !== 0 || installs !== 0) {
+  // A refusal that counts nothing is no answer.
+  const installs = hold.held ? 0 : hold.running || null;
+  if (turns !== 0 || !hold.held) {
     // Nothing restarts: installs may start again.
     release();
     const reason: RestartBlock =
@@ -323,9 +349,13 @@ async function restartIfFree(ask: boolean): Promise<RestartCheck> {
       count: reason === "installs" ? installs : reason === "turns" ? turns : null,
     };
   }
+  // The shell may check and download a newer release before it stops reind:
+  // the hold is kept until it answers.
+  const renewing = setInterval(hold.renew, HOLD_RENEW_MS);
   try {
     await installAppUpdate();
   } finally {
+    clearInterval(renewing);
     // Still here: the restart did not happen, so installs may start again.
     release();
   }

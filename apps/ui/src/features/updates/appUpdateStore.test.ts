@@ -197,6 +197,64 @@ describe("app update store", () => {
     );
   });
 
+  /**
+   * Opus r4 P2-1: the shell may check and download a newer release before it
+   * stops reind, which can take longer than the daemon keeps a hold. The
+   * hold is taken again meanwhile, and given back once the shell answers.
+   */
+  it("keeps installs held while the shell takes longer than a hold lasts", async () => {
+    vi.useFakeTimers();
+    try {
+      // The daemon's holds by id, each ending a minute after it was taken.
+      const holds = new Map<string, number>();
+      const admits = () => [...holds.values()].every((until) => until <= Date.now());
+      daemon.request.mockImplementation(async (body: { type: string; hold_id?: string }) => {
+        if (body.type === "hold_installs_for_restart" && body.hold_id) {
+          holds.set(body.hold_id, Date.now() + 60_000);
+          return { type: "install_hold", held: true, installs_running: 0 };
+        }
+        if (body.type === "release_install_hold" && body.hold_id) {
+          holds.delete(body.hold_id);
+          return { type: "ack" };
+        }
+        return { type: "threads", threads: [] };
+      });
+      let answer: (value: AppUpdateState) => void = () => undefined;
+      const active = bridge({
+        install: vi.fn(
+          () =>
+            new Promise<AppUpdateState>((resolve) => {
+              answer = resolve;
+            }),
+        ),
+      });
+      connectAppUpdateBridgeForTests(active);
+      applyUpdateState(downloaded);
+      const restart = requestAppRestart();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(active.install).toHaveBeenCalled();
+      // A two-and-a-half-minute download: no install gets in at any point.
+      for (let elapsed = 0; elapsed < 150_000; elapsed += 5_000) {
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(admits()).toBe(false);
+      }
+      const ids = new Set(sent("hold_installs_for_restart").map((body) => body.hold_id));
+      expect(ids.size).toBe(1);
+      // The shell answered: the restart did not happen, and the hold ends
+      // now, not a minute later.
+      answer(downloaded);
+      await restart;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(admits()).toBe(true);
+      const taken = sent("hold_installs_for_restart").length;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(sent("hold_installs_for_restart")).toHaveLength(taken);
+      expect(admits()).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("asks, naming the installs it would stop, when the daemon refuses the hold", async () => {
     const active = bridge();
     connectAppUpdateBridgeForTests(active);
