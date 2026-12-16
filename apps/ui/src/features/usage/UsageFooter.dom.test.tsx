@@ -167,6 +167,21 @@ describe("the usage footer", () => {
     expect(meter?.getAttribute("data-percent")).toBe("22");
   });
 
+  it("gives every value the narrow footer hides a short form beside it", () => {
+    mock.threads.thread_1 = {
+      usage: usage({ input_tokens: 9_000 }),
+      ttft_ms: null,
+      context_window: 200_000,
+      context_tokens: 45_000,
+    };
+    const { container } = render(<UsageFooter threadId="thread_1" />);
+    const hidden = [...container.querySelectorAll(".q-ctxmeter .full")];
+    expect(hidden.length).toBeGreaterThan(0);
+    for (const node of hidden) {
+      expect(node.nextElementSibling?.classList.contains("short")).toBe(true);
+    }
+  });
+
   it("moves the context meter with the running turn", () => {
     mock.threads.thread_1 = {
       usage: usage({ input_tokens: 9_000, output_tokens: 1_000 }),
@@ -200,6 +215,10 @@ describe("the usage footer", () => {
     const { container } = render(<UsageFooter threadId="thread_1" />);
     expect(screen.getByText("12.3K")).toBeTruthy();
     expect(container.querySelector(".q-ctxbar")).toBeNull();
+    // The narrow footer hides only a value that has a short form beside it:
+    // with no window the count has none, so it is never hidden.
+    expect(container.querySelector(".q-ctxmeter .full")).toBeNull();
+    expect(screen.getByText("12.3K").classList.contains("full")).toBe(false);
   });
 
   it("puts the stats in the order they give way, the tokens kept apart", () => {
