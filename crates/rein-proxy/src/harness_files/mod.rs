@@ -53,23 +53,25 @@ struct Backup {
 }
 
 #[derive(Clone, Copy, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Recovery {
-    EndpointChanged,
-    SignInChanged,
-    FolderChanged,
+enum OutsideChange {
+    #[serde(rename = "endpoint_changed")]
+    Endpoint,
+    #[serde(rename = "sign_in_changed")]
+    SignIn,
+    #[serde(rename = "folder_changed")]
+    Folder,
 }
 
-impl Recovery {
+impl OutsideChange {
     fn note(self) -> &'static str {
         match self {
-            Self::EndpointChanged => {
+            Self::Endpoint => {
                 "The endpoint changed outside rein. The previous sign-in was left in a retired backup for manual recovery."
             }
-            Self::SignInChanged => {
+            Self::SignIn => {
                 "The sign-in changed outside rein. The previous sign-in was left in a retired backup for manual recovery."
             }
-            Self::FolderChanged => {
+            Self::Folder => {
                 "The harness folder changed. The previous sign-in was left in a retired backup without editing either folder."
             }
         }
@@ -181,14 +183,14 @@ impl HarnessFiles {
         dir: &Path,
         kind: HarnessKind,
         backup: &Backup,
-        reason: Recovery,
+        reason: OutsideChange,
     ) -> Result<(), ProxyError> {
         use sha2::{Digest, Sha256};
         #[derive(Serialize)]
         struct Retired<'a> {
             #[serde(flatten)]
             backup: &'a Backup,
-            retired_reason: Recovery,
+            retired_reason: OutsideChange,
         }
         let text = serde_json::to_string(&Retired {
             backup,
@@ -271,7 +273,7 @@ impl HarnessFiles {
                     return Err(failure(kind, "cannot use a backup from a different harness folder")
                         .with_hint("Restore the previous folder setting or turn routing off to set the backup aside."));
                 }
-                self.save_recovery(changes, dir, kind, backup, Recovery::FolderChanged)?;
+                self.save_recovery(changes, dir, kind, backup, OutsideChange::Folder)?;
                 changes.retire(kind, &backup_path, saved, self.restrict);
                 return Ok(());
             }

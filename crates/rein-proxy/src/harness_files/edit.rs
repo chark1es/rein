@@ -2,7 +2,7 @@
 //! the ChatGPT tokens set aside while Codex is using an API key.
 use std::collections::BTreeMap;
 
-use super::{Recovery, Route};
+use super::{OutsideChange, Route};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use toml_edit::{DocumentMut, value};
@@ -60,8 +60,8 @@ impl File {
         &self,
         current: Option<&str>,
         last: &Prints,
-    ) -> Result<Option<Recovery>, EditError> {
-        use Recovery::{EndpointChanged, SignInChanged};
+    ) -> Result<Option<OutsideChange>, EditError> {
+        use OutsideChange::{Endpoint, SignIn};
         if matches!(self, Self::CodexConfig) {
             let doc = parse_config(current)?;
             return Ok(
@@ -69,9 +69,9 @@ impl File {
                     .iter()
                     .any(|key| !config_matches(&doc, key, last))
                 {
-                    Some(EndpointChanged)
+                    Some(Endpoint)
                 } else if !config_matches(&doc, "cli_auth_credentials_store", last) {
-                    Some(SignInChanged)
+                    Some(SignIn)
                 } else {
                     None
                 },
@@ -80,13 +80,13 @@ impl File {
         let doc = self.json(current)?;
         let changed = |key: &str| last.get(key) != Some(&fingerprint(doc.pointer(key)));
         let keys: &[&str] = match self {
-            Self::Claude if changed("/env/ANTHROPIC_BASE_URL") => return Ok(Some(EndpointChanged)),
+            Self::Claude if changed("/env/ANTHROPIC_BASE_URL") => return Ok(Some(Endpoint)),
             Self::Claude => &["/env/ANTHROPIC_API_KEY", "/env/ANTHROPIC_AUTH_TOKEN"],
             Self::CodexAuth => &["/tokens", "/OPENAI_API_KEY", "/auth_mode", "/last_refresh"],
             // OpenCode's dedicated provider cannot have a previous sign-in.
             _ => &[],
         };
-        Ok(keys.iter().any(|key| changed(key)).then_some(SignInChanged))
+        Ok(keys.iter().any(|key| changed(key)).then_some(SignIn))
     }
 
     // Other managed settings (e.g. OpenCode models) can block applying a
