@@ -10,15 +10,32 @@ const mock = vi.hoisted(() => ({
   lifecycle: 2,
 }));
 
+const client = vi.hoisted(() => ({ request: (body: unknown) => mock.request(body) }));
+
 vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({ request: mock.request }),
+  getClient: () => client,
+  // One computer, in front: Settings reaches it through the scope (ADR-159).
+  clientFor: () => client,
+  connectedMachines: () => ["local"],
+  sliceFor: () => ({
+    connection: { status: "online" },
+    threadLifecycle: mock.lifecycle,
+    daemonMachineId: null,
+  }),
+  getState: () => ({ focus: "local" }),
   pushToast: vi.fn(),
   noteContinueAfterRestart: vi.fn(),
   threadLifecycleSupported: (state: { threadLifecycle: number }) => state.threadLifecycle >= 2,
   useApp: (selector: (state: unknown) => unknown) =>
-    selector({ connection: { status: "online" }, threadLifecycle: mock.lifecycle }),
+    selector({
+      connection: { status: "online" },
+      threadLifecycle: mock.lifecycle,
+      focus: "local",
+      machines: {},
+    }),
 }));
 
+import { resetScopedResourcesForTests } from "@/features/settingsScope/resource";
 import {
   currentSnoozePresets,
   loadLifecycleSettings,
@@ -35,6 +52,7 @@ let stored: ThreadLifecycleSettings;
 
 beforeEach(() => {
   resetLifecycleSettingsForTests();
+  resetScopedResourcesForTests();
   mock.lifecycle = 2;
   stored = { ...base, snooze_presets: [...DEFAULT_SNOOZE_PRESETS] };
   mock.request.mockReset();
@@ -125,6 +143,7 @@ describe("Settings → Threads → Snooze options", () => {
     };
     cleanup();
     resetLifecycleSettingsForTests();
+    resetScopedResourcesForTests();
     render(<SnoozeOptionsSettings />);
     expect(
       ((await screen.findByRole("button", { name: "Add option" })) as HTMLButtonElement).disabled,

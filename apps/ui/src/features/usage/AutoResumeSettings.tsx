@@ -3,16 +3,15 @@ import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
+import { type ScopedSettings, useScopedSettings } from "@/features/settingsScope/resource";
+import { MixedLabel } from "@/features/settingsScope/ScopedControls";
 import type { AccountLimitsInterval, AutoResumePolicy } from "@/gen";
 import { errorWords } from "@/lib/client/errors";
 import { formatDuration, formatNumber } from "@/lib/i18n";
-import { useApp } from "@/lib/store/appStore";
 import {
-  loadAccountLimitsSettings,
-  loadLimits,
-  setAccountLimitsInterval,
-  setAutoResumePolicy,
-  useUsage,
+  accountLimitsSettingsResource,
+  autoResumePolicyResource,
+  type ScopedAutoResumePolicy,
 } from "./usageStore";
 
 const WAIT_CHOICES: Array<{ amount: number; unit: "minute" | "hour"; ms: number }> = [
@@ -45,19 +44,12 @@ const INTERVALS: AccountLimitsInterval[] = ["off", "one_minute", "five_minutes",
  */
 function AccountLimitsCheck() {
   const { t } = useTranslation(["settings", "common"]);
-  const settings = useUsage((state) => state.accountLimitsSettings);
-  const saving = useUsage((state) => state.accountLimitsSettingsSaving);
-  const error = useUsage((state) => state.accountLimitsSettingsError);
-  const editable = useUsage((state) => state.accountLimitsSettingsEditable);
-  const unsupported = useUsage((state) => state.accountLimitsUnsupported);
-  const connection = useApp((state) => state.connection.status);
-
-  useEffect(() => {
-    if (connection === "online") void loadAccountLimitsSettings();
-  }, [connection]);
-
+  const scoped = useScopedSettings(accountLimitsSettingsResource);
+  const { value: settings, saving, mixed, save } = scoped;
   // A daemon older than account limits has no interval to set.
-  if (unsupported) return null;
+  if (settings?.unsupported || scoped.writable.length === 0) return null;
+  const editable = settings?.editable ?? true;
+  const intervalMixed = mixed((value) => value.refresh_interval);
 
   return (
     <div className="q-group">
@@ -71,18 +63,23 @@ function AccountLimitsCheck() {
         </div>
         <div className="ctl">
           {settings ? (
-            <ChipSelect<AccountLimitsInterval>
-              label={t("resume.checkLimits")}
-              value={settings.refresh_interval}
-              disabled={saving || !editable}
-              options={INTERVALS.map((interval) => ({
-                value: interval,
-                label: t(`resume.interval.${interval}`),
-              }))}
-              onChange={(next) => {
-                if (next !== settings.refresh_interval) void setAccountLimitsInterval(next);
-              }}
-            />
+            <>
+              {intervalMixed ? <MixedLabel /> : null}
+              <ChipSelect<AccountLimitsInterval>
+                label={t("resume.checkLimits")}
+                value={settings.refresh_interval}
+                disabled={saving || !editable}
+                options={INTERVALS.map((interval) => ({
+                  value: interval,
+                  label: t(`resume.interval.${interval}`),
+                }))}
+                onChange={(next) => {
+                  if (intervalMixed || next !== settings.refresh_interval) {
+                    void save({ refresh_interval: next });
+                  }
+                }}
+              />
+            </>
           ) : (
             <LoadingState label={t("common:loading")}>
               <Skeleton className="h-8 w-36 rounded-md" />
@@ -90,44 +87,59 @@ function AccountLimitsCheck() {
           )}
         </div>
       </div>
-      {error ? <p className="q-danger text-xs mt-2">{errorWords(error).message}</p> : null}
+      {scoped.error ? (
+        <p className="q-danger text-xs mt-2">{errorWords(scoped.error).message}</p>
+      ) : null}
     </div>
   );
 }
 
 /**
  * Settings for the daemon's auto-resume policy. The form edits a draft and
- * sends the whole policy; the daemon is the only scheduler.
+ * sends the whole policy to every computer in the Settings scope (ADR-159);
+ * each daemon is the only scheduler of its own threads.
  */
 export function AutoResumeSettings() {
+  const scoped = useScopedSettings(autoResumePolicyResource);
+  // A new scope starts a new draft from the computers it names.
+  return (
+    <PolicyForm
+      key={scoped.writable.map((computer) => computer.key).join("\u0000")}
+      scoped={scoped}
+    />
+  );
+}
+
+function PolicyForm({ scoped }: { scoped: ScopedSettings<ScopedAutoResumePolicy> }) {
   const { t } = useTranslation(["settings", "common"]);
-  const limits = useUsage((state) => state.limits);
-  const saving = useUsage((state) => state.policySaving);
-  const error = useUsage((state) => state.policyError);
-  const connection = useApp((state) => state.connection.status);
-  const [draft, setDraft] = useState<AutoResumePolicy | null>(null);
+  const { value: policy, saving, error, mixed } = scoped;
+  const [draft, setDraft] = useState<ScopedAutoResumePolicy | null>(null);
 
   useEffect(() => {
-    if (connection === "online") void loadLimits();
-  }, [connection]);
+    if (policy && !draft) setDraft(policy);
+  }, [policy, draft]);
 
-  useEffect(() => {
-    if (limits?.policy && !draft) setDraft(limits.policy);
-  }, [limits, draft]);
-
-  if (!draft) {
+  if (!draft || !policy) {
     return (
       <div className="q-form">
         <h1>{t("resume.title")}</h1>
-        <LoadingState label={t("common:loading")}>
-          <Skeleton className="h-3 w-60 rounded-sm" />
-          <Skeleton className="mt-4 h-30 rounded-md" />
-        </LoadingState>
+        {error ? (
+          <p className="q-danger text-xs mt-2">{errorWords(error).message}</p>
+        ) : (
+          <LoadingState label={t("common:loading")}>
+            <Skeleton className="h-3 w-60 rounded-sm" />
+            <Skeleton className="mt-4 h-30 rounded-md" />
+          </LoadingState>
+        )}
       </div>
     );
   }
 
   const patch = (next: Partial<AutoResumePolicy>) => setDraft({ ...draft, ...next });
+  const { observed: _observed, ...sent } = draft;
+  // A field the computers disagree on, and the draft has not touched.
+  const differs = (field: keyof AutoResumePolicy) =>
+    mixed((value) => value[field]) && draft[field] === policy[field];
 
   return (
     <div className="q-form">
@@ -144,6 +156,7 @@ export function AutoResumeSettings() {
             </div>
           </div>
           <div className="ctl">
+            {differs("failover") ? <MixedLabel /> : null}
             <Toggle
               checked={draft.failover}
               label={t("resume.failoverLabel")}
@@ -160,6 +173,7 @@ export function AutoResumeSettings() {
             <div className="s">{t("resume.longestWaitHint")}</div>
           </div>
           <div className="ctl">
+            {differs("max_wait_ms") ? <MixedLabel /> : null}
             <ChipSelect<string>
               label={t("resume.longestWait")}
               value={String(draft.max_wait_ms)}
@@ -186,6 +200,7 @@ export function AutoResumeSettings() {
             <div className="s">{t("resume.jitterHint")}</div>
           </div>
           <div className="ctl">
+            {differs("jitter_ms") ? <MixedLabel /> : null}
             <input
               className="q-input q-mono"
               type="number"
@@ -208,6 +223,7 @@ export function AutoResumeSettings() {
             <div className="s">{t("resume.promptHint")}</div>
           </div>
           <div className="ctl">
+            {differs("prompt") ? <MixedLabel /> : null}
             <textarea
               value={draft.prompt}
               aria-label={t("resume.prompt")}
@@ -227,14 +243,14 @@ export function AutoResumeSettings() {
         </div>
         <div className="q-savebar">
           <span className="note">
-            {t("resume.observed", { count: limits?.limits.length ?? 0 })}
+            {t("resume.observed", { count: policy.observed })}
             {" · "}
-            {limits?.policy.failover ? t("resume.failoverOn") : t("resume.failoverOff")}
+            {policy.failover ? t("resume.failoverOn") : t("resume.failoverOff")}
           </span>
           <button
             type="button"
             className="q-btn ghost"
-            onClick={() => limits && setDraft(limits.policy)}
+            onClick={() => setDraft(policy)}
             disabled={saving}
           >
             {t("common:reset")}
@@ -244,18 +260,12 @@ export function AutoResumeSettings() {
             className="q-btn primary"
             disabled={saving}
             onClick={() => {
-              void setAutoResumePolicy(draft);
+              void scoped.save(sent);
             }}
           >
             {saving ? t("common:saving") : t("resume.savePolicy")}
           </button>
         </div>
-        {error ? (
-          <p className="q-danger text-xs mt-2">
-            {error.message}
-            {error.hint ? ` ${error.hint}` : ""}
-          </p>
-        ) : null}
       </div>
       <AccountLimitsCheck />
     </div>

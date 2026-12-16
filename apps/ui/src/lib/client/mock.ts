@@ -2786,6 +2786,16 @@ class MockDaemon {
       // Each computer registers its own projects; the same repository can be
       // on both, at different paths (ADR-134).
       this.projects = mockComputerProjects(computer.host);
+      // orion keeps different thread and auto-resume settings, so Settings
+      // under All computers shows them as Mixed (ADR-159).
+      if (computer.host === "orion") {
+        this.lifecycleSettings = {
+          ...this.lifecycleSettings,
+          auto_settle_after_days: 14,
+          keep_pull_requests: true,
+        };
+        this.resumePolicy = { ...this.resumePolicy, failover: false };
+      }
     }
     // Demo colours for the dev account's computers (ADR-150), so the sidebar
     // shows their marks; the plain mock daemon is atlas.

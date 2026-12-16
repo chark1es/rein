@@ -3,14 +3,15 @@ import { useTranslation } from "react-i18next";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
+import { useRepresentativeSlice, useScopedSettings } from "@/features/settingsScope/resource";
+import { MixedLabel, ScopedSwitch } from "@/features/settingsScope/ScopedControls";
+import type { ScopeComputer } from "@/features/settingsScope/scope";
 import {
   AUTO_SETTLE_DEFAULT_DAYS,
   AUTO_SETTLE_MAX_DAYS,
   AUTO_SETTLE_MIN_DAYS,
   clampAutoSettleDays,
-  loadLifecycleSettings,
-  saveLifecycleSettings,
-  useLifecycleSettings,
+  lifecycleResource,
 } from "@/features/threads/lifecycleSettings";
 import {
   setConfirmUnpin,
@@ -22,12 +23,8 @@ import {
 import type { RuntimeMode } from "@/gen";
 import { machineName } from "@/hooks/use-inbox-input";
 import { errorWords } from "@/lib/client/errors";
-import {
-  restartContinueSupported,
-  threadLifecycleSupported,
-  threadPullRequestSettleSupported,
-  useApp,
-} from "@/lib/store/appStore";
+import { formatList } from "@/lib/i18n";
+import { useApp } from "@/lib/store/appStore";
 import { MODE_CHOICES } from "@/lib/threadControls";
 import { setThreadGroupsOn } from "./groups";
 
@@ -72,34 +69,34 @@ export function NewThreadDefaults() {
   );
 }
 
-/** Whether the connected daemon stores ADR-056 placement and its settings. */
-function useLifecycleDaemon(): boolean {
-  return useApp((state) => threadLifecycleSupported(state));
-}
-
 /** The 1–90 day field. It saves on Enter or when it loses focus, as T3's does. */
 function AutoSettleDays({
   days,
+  mixed,
   disabled,
   onCommit,
 }: {
   days: number;
+  /** The computers in scope keep different day counts: the field starts empty. */
+  mixed: boolean;
   disabled: boolean;
   onCommit: (days: number) => void;
 }) {
   const { t } = useTranslation("settings");
-  const [text, setText] = useState(String(days));
-  useEffect(() => setText(String(days)), [days]);
+  const shown = mixed ? "" : String(days);
+  const [text, setText] = useState(shown);
+  useEffect(() => setText(shown), [shown]);
   const commit = () => {
     const next = clampAutoSettleDays(Number(text));
-    if (next === null) {
-      setText(String(days));
+    if (text === "" || next === null) {
+      setText(shown);
       return;
     }
-    if (next !== days) onCommit(next);
+    if (mixed || next !== days) onCommit(next);
   };
   return (
     <>
+      {mixed && text === "" ? <MixedLabel /> : null}
       <input
         className="q-input q-num q-input-num"
         type="number"
@@ -126,22 +123,39 @@ function AutoSettleDays({
   );
 }
 
+/** Names the computers in scope too old for these settings, which keep their own. */
+export function OutdatedNote({ computers }: { computers: readonly ScopeComputer[] }) {
+  const { t } = useTranslation("settings");
+  if (computers.length === 0) return null;
+  return (
+    <p className="q-field-note">
+      {t("scope.outdated", {
+        computers: formatList(computers.map((computer) => computer.name)),
+        count: computers.length,
+      })}
+    </p>
+  );
+}
+
 /**
  * Settings → Threads → Auto-settle: the daemon's machine-wide rules. They
  * run on the daemon every minute, so they apply while the apps are closed.
+ * Settings edits them on the computers in its scope (ADR-159).
  */
 export function AutoSettleSettings() {
   const { t } = useTranslation(["settings", "common"]);
-  const lifecycle = useLifecycleDaemon();
-  const settlesFromPullRequests = useApp((state) => threadPullRequestSettleSupported(state));
-  const connection = useApp((state) => state.connection.status);
-  const { settings, loading, saving, error } = useLifecycleSettings();
+  const scoped = useScopedSettings(lifecycleResource);
+  const settlesFromPullRequests = useRepresentativeSlice(
+    scoped,
+    (slice) => slice.threadLifecycle >= 4,
+    false,
+  );
+  const { value: settings, loading, saving, error, mixed, save } = scoped;
 
-  useEffect(() => {
-    if (lifecycle && connection === "online") void loadLifecycleSettings();
-  }, [lifecycle, connection]);
-
-  if (!lifecycle) {
+  if (scoped.writable.length === 0) {
+    // Every computer in scope is older than ADR-056 (an unreachable one shows
+    // the scope's own notice instead).
+    if (scoped.outdated.length === 0) return null;
     return (
       <div className="q-group">
         <h2>{t("threads.autoSettle.title")}</h2>
@@ -160,7 +174,7 @@ export function AutoSettleSettings() {
               type="button"
               className="q-btn secondary"
               style={{ marginTop: 12 }}
-              onClick={() => void loadLifecycleSettings()}
+              onClick={scoped.reload}
             >
               {t("common:tryAgain")}
             </button>
@@ -174,28 +188,31 @@ export function AutoSettleSettings() {
     );
   }
   const days = settings.auto_settle_after_days;
+  const inactiveMixed = mixed((value) => value.auto_settle_after_days === null);
   return (
     <div className="q-group">
       <h2>{t("threads.autoSettle.title")}</h2>
+      <OutdatedNote computers={scoped.outdated} />
       <div className="q-field">
         <div className="lab">
           <div className="t">{t("threads.autoSettle.inactive")}</div>
           <div className="s">{t("threads.autoSettle.inactiveHint")}</div>
         </div>
         <div className="ctl">
-          <Switch
+          <ScopedSwitch
             checked={days !== null}
-            aria-label={t("threads.autoSettle.inactive")}
+            mixed={inactiveMixed}
+            label={t("threads.autoSettle.inactive")}
             disabled={saving}
-            onCheckedChange={() =>
-              void saveLifecycleSettings({
-                auto_settle_after_days: days === null ? AUTO_SETTLE_DEFAULT_DAYS : null,
+            onChange={(on) =>
+              void save({
+                auto_settle_after_days: on ? (days ?? AUTO_SETTLE_DEFAULT_DAYS) : null,
               })
             }
           />
         </div>
       </div>
-      {days !== null ? (
+      {days !== null || inactiveMixed ? (
         <>
           <div className="q-field">
             <div className="lab">
@@ -204,9 +221,10 @@ export function AutoSettleSettings() {
             </div>
             <div className="ctl">
               <AutoSettleDays
-                days={days}
+                days={days ?? AUTO_SETTLE_DEFAULT_DAYS}
+                mixed={mixed((value) => value.auto_settle_after_days)}
                 disabled={saving}
-                onCommit={(next) => void saveLifecycleSettings({ auto_settle_after_days: next })}
+                onCommit={(next) => void save({ auto_settle_after_days: next })}
               />
             </div>
           </div>
@@ -216,13 +234,12 @@ export function AutoSettleSettings() {
               <div className="s">{t("threads.autoSettle.keepPullRequestsHint")}</div>
             </div>
             <div className="ctl">
-              <Switch
+              <ScopedSwitch
                 checked={settings.keep_pull_requests}
-                aria-label={t("threads.autoSettle.keepPullRequests")}
+                mixed={mixed((value) => value.keep_pull_requests)}
+                label={t("threads.autoSettle.keepPullRequests")}
                 disabled={saving}
-                onCheckedChange={() =>
-                  void saveLifecycleSettings({ keep_pull_requests: !settings.keep_pull_requests })
-                }
+                onChange={(next) => void save({ keep_pull_requests: next })}
               />
             </div>
           </div>
@@ -241,13 +258,12 @@ export function AutoSettleSettings() {
           {/* An older daemon stores the choice but never acts on it, so there
               the switch stays off and cannot be changed rather than claiming
               to work. */}
-          <Switch
+          <ScopedSwitch
             checked={settlesFromPullRequests && settings.settle_on_merge}
-            aria-label={t("threads.autoSettle.merged")}
+            mixed={settlesFromPullRequests && mixed((value) => value.settle_on_merge)}
+            label={t("threads.autoSettle.merged")}
             disabled={!settlesFromPullRequests || saving}
-            onCheckedChange={() =>
-              void saveLifecycleSettings({ settle_on_merge: !settings.settle_on_merge })
-            }
+            onChange={(next) => void save({ settle_on_merge: next })}
           />
         </div>
       </div>
@@ -263,14 +279,14 @@ export function AutoSettleSettings() {
  */
 export function RestartSettings() {
   const { t } = useTranslation("settings");
-  const supported = useApp((state) => restartContinueSupported(state));
-  const connection = useApp((state) => state.connection.status);
-  const { settings, saving } = useLifecycleSettings();
-
-  useEffect(() => {
-    if (supported && connection === "online" && !settings) void loadLifecycleSettings();
-  }, [supported, connection, settings]);
-
+  const scoped = useScopedSettings(lifecycleResource);
+  const supported = useRepresentativeSlice(
+    scoped,
+    (slice) => slice.continueAfterRestart !== null,
+    false,
+  );
+  const { value: settings, saving, mixed, save } = scoped;
+  if (scoped.writable.length === 0) return null;
   if (!supported) {
     return (
       <div className="q-group">
@@ -292,11 +308,12 @@ export function RestartSettings() {
           <div className="s">{t("threads.restarts.continueHint")}</div>
         </div>
         <div className="ctl">
-          <Switch
+          <ScopedSwitch
             checked={enabled}
-            aria-label={t("threads.restarts.continue")}
+            mixed={mixed((value) => value.continue_after_restart !== false)}
+            label={t("threads.restarts.continue")}
             disabled={saving}
-            onCheckedChange={() => void saveLifecycleSettings({ continue_after_restart: !enabled })}
+            onChange={(next) => void save({ continue_after_restart: next })}
           />
         </div>
       </div>
@@ -312,11 +329,10 @@ export function RestartSettings() {
  */
 export function SuggestionSettings() {
   const { t } = useTranslation("settings");
-  const supported = useApp((state) => threadLifecycleSupported(state));
-  const { settings, saving } = useLifecycleSettings();
+  const { value: settings, saving, mixed, save, writable } = useScopedSettings(lifecycleResource);
   // The auto-settle group above loads the settings both groups share and
   // shows their loading and error states.
-  if (!supported || !settings) return null;
+  if (writable.length === 0 || !settings) return null;
   if (settings.suggest_next_prompt === undefined) {
     return (
       <div className="q-group">
@@ -335,11 +351,12 @@ export function SuggestionSettings() {
           <div className="s">{t("threads.suggestions.suggestHint")}</div>
         </div>
         <div className="ctl">
-          <Switch
+          <ScopedSwitch
             checked={enabled}
-            aria-label={t("threads.suggestions.suggest")}
+            mixed={mixed((value) => value.suggest_next_prompt === true)}
+            label={t("threads.suggestions.suggest")}
             disabled={saving}
-            onCheckedChange={() => void saveLifecycleSettings({ suggest_next_prompt: !enabled })}
+            onChange={(next) => void save({ suggest_next_prompt: next })}
           />
         </div>
       </div>

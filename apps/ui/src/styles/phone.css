@@ -6,6 +6,18 @@
  */
 
 @media (max-width: 639px) {
+  /* The Settings scope line sits on the phone form's own 16 px gutter. */
+  .q-scope-bar {
+    padding: 12px 16px 0;
+  }
+  .q-scope-bar > .row,
+  .q-scope-bar > .q-scope-note {
+    max-width: none;
+  }
+  .q-scope-bar .q-scope-pick {
+    height: 34px;
+    font-size: 14px;
+  }
   /* Inbox line 2 (DESIGN.md: project, harness and status word). The status
      word and the harness logo keep their size; the branch takes only the room
      that is left and hides its contents when that is too little to read, so

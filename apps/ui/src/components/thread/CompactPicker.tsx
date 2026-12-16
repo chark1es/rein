@@ -19,6 +19,8 @@ export type CompactPickerOption = {
   /** Shown but not choosable, with `hint` saying why. */
   disabled?: boolean;
   hint?: string;
+  /** A face or glyph before the name, in the menu row. */
+  icon?: ReactNode;
 };
 
 /** A titled run of options, such as the built-in harnesses, then configured agents. */
@@ -119,8 +121,21 @@ export function CompactPicker({
                   title={option.hint}
                   closeOnSelect
                 >
-                  <span className="truncate">{option.label}</span>
-                  {option.hint ? (
+                  {option.icon ? (
+                    // One line: the face, the name, and the hint at the end.
+                    <span className="flex min-w-0 items-center gap-2">
+                      {option.icon}
+                      <span className="truncate">{option.label}</span>
+                      {option.hint ? (
+                        <span className="ms-auto truncate ps-3 text-xs text-muted-foreground">
+                          {option.hint}
+                        </span>
+                      ) : null}
+                    </span>
+                  ) : (
+                    <span className="truncate">{option.label}</span>
+                  )}
+                  {option.hint && !option.icon ? (
                     <span className="ms-auto truncate ps-3 text-xs text-muted-foreground">
                       {option.hint}
                     </span>

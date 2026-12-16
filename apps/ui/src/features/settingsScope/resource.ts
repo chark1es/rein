@@ -1,0 +1,304 @@
+/**
+ * One kind of computer setting (a `get_…` / `set_…` pair), read and written
+ * on the computers the Settings scope names (ADR-159), as T3 Code's scoped
+ * settings are.
+ *
+ * - Values are kept per computer, so switching the scope never shows one
+ *   computer's values under another's name, not even for a frame.
+ * - A write goes to every target at once, each through its own client, with
+ *   each computer's own value as the base, so the computers stay in step
+ *   with no further step.
+ * - A write shows at once and stays shown until its computer answers; the
+ *   answer replaces it, and a refusal drops it on that computer alone.
+ * - An answer always lands on the computer the write was sent to, whatever
+ *   the scope or the computer in front is by then.
+ */
+
+import { useEffect, useMemo, useSyncExternalStore } from "react";
+
+import type { ProtoError } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
+import { errorWords, toProtoError } from "@/lib/client/errors";
+import { formatList, i18n } from "@/lib/i18n";
+import { clientFor, type MachineSlice, pushToast, sliceFor, useApp } from "@/lib/store/appStore";
+import type { MachineKey } from "@/lib/store/machines";
+
+import { type ResolvedSettingsScope, type ScopeComputer, useResolvedSettingsScope } from "./scope";
+
+export type ScopedResource<T extends object> = {
+  id: string;
+  /** Whether this computer's daemon has the requests at all (an older one does not). */
+  supported: (slice: MachineSlice) => boolean;
+  /** Reads the computer's value. */
+  read: (client: ReinClient) => Promise<T>;
+  /** Saves `next` (the computer's own value with the change); answers with what it stored. */
+  write: (client: ReinClient, next: T, patch: Partial<T>) => Promise<T>;
+  /** After a computer stored a change, e.g. to keep the app's own copy for the computer in front. */
+  saved?: (key: MachineKey, value: T) => void;
+};
+
+type Pending<T> = { id: number; patch: Partial<T> };
+
+export type ResourceEntry<T> = {
+  /** What the computer last said it stores; `null` until it has answered. */
+  base: T | null;
+  pending: Pending<T>[];
+  loading: boolean;
+  error: ProtoError | null;
+  /** The client the value was read through: a new connection reads again. */
+  source: ReinClient | null;
+};
+
+type Store<T> = {
+  entries: Record<MachineKey, ResourceEntry<T>>;
+  listeners: Set<() => void>;
+};
+
+const stores = new Map<string, Store<object>>();
+let nextWrite = 1;
+
+function storeOf<T extends object>(resource: ScopedResource<T>): Store<T> {
+  let store = stores.get(resource.id);
+  if (!store) {
+    store = { entries: {}, listeners: new Set() };
+    stores.set(resource.id, store);
+  }
+  return store as unknown as Store<T>;
+}
+
+const EMPTY: ResourceEntry<never> = {
+  base: null,
+  pending: [],
+  loading: false,
+  error: null,
+  source: null,
+};
+
+function entryOf<T extends object>(store: Store<T>, key: MachineKey): ResourceEntry<T> {
+  return store.entries[key] ?? (EMPTY as ResourceEntry<T>);
+}
+
+function patchEntry<T extends object>(
+  store: Store<T>,
+  key: MachineKey,
+  change: (entry: ResourceEntry<T>) => Partial<ResourceEntry<T>>,
+): void {
+  const entry = entryOf(store, key);
+  store.entries = { ...store.entries, [key]: { ...entry, ...change(entry) } };
+  for (const listener of store.listeners) listener();
+}
+
+/** The value a computer shows: what it stores with the writes still on their way. */
+export function shownValue<T extends object>(entry: ResourceEntry<T>): T | null {
+  if (!entry.base) return null;
+  if (entry.pending.length === 0) return entry.base;
+  const value: T = { ...entry.base };
+  for (const write of entry.pending) Object.assign(value, write.patch);
+  return value;
+}
+
+/** One computer's value as shown now: what it stores, with its writes on their way. */
+export function scopedValue<T extends object>(
+  resource: ScopedResource<T>,
+  key: MachineKey,
+): T | null {
+  return shownValue(entryOf(storeOf(resource), key));
+}
+
+/** Reads one computer's value through its own client. */
+export async function loadScoped<T extends object>(
+  resource: ScopedResource<T>,
+  key: MachineKey,
+): Promise<void> {
+  const store = storeOf(resource);
+  const client = clientFor(key);
+  if (!client || entryOf(store, key).loading) return;
+  patchEntry(store, key, () => ({ loading: true }));
+  try {
+    const value = await resource.read(client);
+    patchEntry(store, key, () => ({ base: value, loading: false, error: null, source: client }));
+  } catch (error) {
+    patchEntry(store, key, () => ({ loading: false, error: toProtoError(error), source: client }));
+  }
+}
+
+/**
+ * Writes `patch` to each target, side by side, on top of each one's own
+ * value. Answers whether every target stored it; a computer that refused is
+ * named in one notice while the others keep the change.
+ */
+export async function saveScoped<T extends object>(
+  resource: ScopedResource<T>,
+  targets: readonly ScopeComputer[],
+  patch: Partial<T>,
+): Promise<boolean> {
+  const store = storeOf(resource);
+  const failed: { computer: ScopeComputer; error: ProtoError }[] = [];
+  await Promise.all(
+    targets.map(async (computer) => {
+      const client = clientFor(computer.key);
+      const entry = entryOf(store, computer.key);
+      const current = shownValue(entry);
+      if (!client || !current) return;
+      const id = nextWrite++;
+      patchEntry(store, computer.key, (latest) => ({
+        pending: [...latest.pending, { id, patch }],
+      }));
+      try {
+        const stored = await resource.write(client, { ...current, ...patch }, patch);
+        patchEntry(store, computer.key, (latest) => ({
+          base: stored,
+          error: null,
+          pending: latest.pending.filter((write) => write.id !== id),
+        }));
+        resource.saved?.(computer.key, stored);
+      } catch (error) {
+        patchEntry(store, computer.key, (latest) => ({
+          pending: latest.pending.filter((write) => write.id !== id),
+        }));
+        failed.push({ computer, error: toProtoError(error) });
+      }
+    }),
+  );
+  if (failed.length > 0) {
+    const first = failed[0];
+    pushToast({
+      variant: "error",
+      title: i18n.t("settings:scope.notSaved", {
+        computers: formatList(failed.map((entry) => entry.computer.name)),
+        count: failed.length,
+      }),
+      ...(first ? { description: errorWords(first.error).message } : {}),
+    });
+  }
+  return failed.length === 0;
+}
+
+/** Forgets every computer's values, between tests. */
+export function resetScopedResourcesForTests(): void {
+  stores.clear();
+  nextWrite = 1;
+}
+
+export type ScopedSettings<T extends object> = {
+  scope: ResolvedSettingsScope;
+  /** The values the page shows: the representative computer's. `null` while none has answered. */
+  value: T | null;
+  /** Whether nothing has answered yet. */
+  loading: boolean;
+  /** A read that failed on the representative, with nothing to show. */
+  error: ProtoError | null;
+  /** Targets too old for these settings; they are left out of reads and writes. */
+  outdated: ScopeComputer[];
+  /** Targets that read and write these settings. */
+  writable: ScopeComputer[];
+  /** A write is on its way to at least one computer. */
+  saving: boolean;
+  /** Whether the writable computers disagree on what `pick` reads. */
+  mixed: (pick: (value: T) => unknown) => boolean;
+  save: (patch: Partial<T>) => Promise<boolean>;
+  reload: () => void;
+  /** The representative's value as the store holds it this moment, newer than this render. */
+  current: () => T | null;
+};
+
+/**
+ * The scoped settings a page shows and changes. Under All computers the
+ * value is the representative's, `mixed` says where the computers differ,
+ * and `save` writes to every one of them.
+ */
+export function useScopedSettings<T extends object>(
+  resource: ScopedResource<T>,
+): ScopedSettings<T> {
+  const scope = useResolvedSettingsScope();
+  const store = storeOf(resource);
+  const entries = useSyncExternalStore(
+    (listener) => {
+      store.listeners.add(listener);
+      return () => store.listeners.delete(listener);
+    },
+    () => store.entries,
+    () => store.entries,
+  );
+  // Which targets have the requests, as their hellos say.
+  const supportKey = useApp((state) =>
+    scope.targets
+      .map((computer) => {
+        const slice = sliceFor(computer.key, state);
+        return `${computer.key}:${slice && resource.supported(slice) ? 1 : 0}`;
+      })
+      .join(","),
+  );
+  const { writable, outdated } = useMemo(() => {
+    const supported = new Set(
+      supportKey
+        .split(",")
+        .filter((entry) => entry.endsWith(":1"))
+        .map((entry) => entry.slice(0, -2)),
+    );
+    return {
+      writable: scope.targets.filter((computer) => supported.has(computer.key)),
+      outdated: scope.targets.filter((computer) => !supported.has(computer.key)),
+    };
+  }, [scope.targets, supportKey]);
+
+  // Each writable computer is read once per connection.
+  useEffect(() => {
+    for (const computer of writable) {
+      const entry = entryOf(store, computer.key);
+      if (!entry.loading && (entry.source === null || entry.source !== clientFor(computer.key))) {
+        void loadScoped(resource, computer.key);
+      }
+    }
+  }, [writable, store, resource]);
+
+  const representative =
+    writable.find((computer) => computer.key === scope.representative?.key) ?? writable[0] ?? null;
+  const representativeEntry = representative ? entries[representative.key] : undefined;
+  const value = representativeEntry ? shownValue(representativeEntry) : null;
+  const shown = writable
+    .map((computer) => entries[computer.key])
+    .map((entry) => (entry ? shownValue(entry) : null))
+    .filter((entry): entry is T => entry !== null);
+
+  return {
+    scope,
+    value,
+    loading: value === null && writable.some((computer) => !entries[computer.key]?.error),
+    error: value === null ? (representativeEntry?.error ?? null) : null,
+    outdated,
+    writable,
+    saving: writable.some((computer) => (entries[computer.key]?.pending.length ?? 0) > 0),
+    mixed: (pick) => {
+      if (shown.length < 2) return false;
+      const first = JSON.stringify(pick(shown[0] as T));
+      return shown.some((entry) => JSON.stringify(pick(entry)) !== first);
+    },
+    save: (patch) => saveScoped(resource, writable, patch),
+    reload: () => {
+      for (const computer of writable) void loadScoped(resource, computer.key);
+    },
+    current: () => (representative ? shownValue(entryOf(store, representative.key)) : null),
+  };
+}
+
+/**
+ * What the representative computer's connection says (its daemon's version
+ * gates, say), so a page shows what the computer whose values it shows can do.
+ */
+export function useRepresentativeSlice<R>(
+  settings: Pick<ScopedSettings<object>, "scope" | "writable">,
+  select: (slice: MachineSlice) => R,
+  fallback: R,
+): R {
+  const key =
+    settings.writable.find((computer) => computer.key === settings.scope.representative?.key)
+      ?.key ??
+    settings.writable[0]?.key ??
+    null;
+  return useApp((state) => {
+    if (key === null) return fallback;
+    const slice = sliceFor(key, state);
+    return slice ? select(slice) : fallback;
+  });
+}

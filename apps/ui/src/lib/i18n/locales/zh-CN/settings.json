@@ -1788,5 +1788,21 @@
       "appText": "应用文本是应用提供给辅助功能工具的内容：标签、按钮、输入框，以及文档中显示在屏幕上的部分。它可能包含图片中看不到的文本，例如页面上屏幕外的链接。密码字段永远不会被读取。",
       "wayland": "图片显示什么由桌面的选择器决定：一个窗口、一个区域或整个屏幕。GNOME 还会在你的“图片”文件夹中保留每张截图的副本。"
     }
+  },
+  "scope": {
+    "label": "设置对象",
+    "all": "所有电脑",
+    "together": "一起",
+    "oneComputer": "一台电脑",
+    "inUse": "使用中",
+    "offline": "离线",
+    "mixed": "不一致",
+    "skipped_other": "{{computers}} 未连接，保留各自的设置。",
+    "unreachable": "无法连接 {{computer}}。在它重新连接前，无法读取或更改它的设置。",
+    "outdated_other": "{{computers}} 需要更新才能使用这些设置，因此保留各自的设置。",
+    "notSaved_other": "未能在 {{computers}} 上保存",
+    "perComputer": "这里的内容由每台电脑各自保存。请选择一台电脑来查看和更改。",
+    "frontOnly": "此页面显示正在使用的电脑 {{front}}。要在这里更改 {{computer}}，请在应用中使用它。",
+    "useComputer": "使用 {{computer}}"
   }
 }

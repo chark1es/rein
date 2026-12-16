@@ -4,13 +4,9 @@ import { useTranslation } from "react-i18next";
 
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { Button } from "@/components/ui/button";
-import {
-  currentSnoozePresets,
-  loadLifecycleSettings,
-  saveLifecycleSettings,
-  snoozePresetsStored,
-  useLifecycleSettings,
-} from "@/features/threads/lifecycleSettings";
+import { useScopedSettings } from "@/features/settingsScope/resource";
+import { MixedLabel } from "@/features/settingsScope/ScopedControls";
+import { lifecycleResource, snoozePresetsStored } from "@/features/threads/lifecycleSettings";
 import type { SnoozePresetDay } from "@/gen";
 import { useNow } from "@/hooks/use-now";
 import { formatDateTime } from "@/lib/i18n";
@@ -24,7 +20,6 @@ import {
   type SnoozePresetSetting,
   sameSnoozeOptions,
 } from "@/lib/snooze";
-import { threadLifecycleSupported, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 
 const UNIT_MINUTES = { minutes: 1, hours: 60, days: 24 * 60 } as const;
@@ -141,19 +136,11 @@ function nextCandidate(presets: readonly SnoozePresetSetting[]): SnoozePresetSet
  */
 export function SnoozeOptionsSettings() {
   const { t } = useTranslation(["settings", "common"]);
-  const lifecycle = useApp((state) => threadLifecycleSupported(state));
-  const connection = useApp((state) => state.connection.status);
-  const { settings, loading, saving } = useLifecycleSettings();
+  const scoped = useScopedSettings(lifecycleResource);
+  const { value: settings, saving } = scoped;
 
-  useEffect(() => {
-    if (lifecycle && connection === "online" && !settings && !loading) {
-      void loadLifecycleSettings();
-    }
-  }, [lifecycle, connection, settings, loading]);
-
-  // The auto-settle section shows the load error and its retry; this one waits quietly.
-  if (lifecycle && !settings) return null;
-  if (!lifecycle || !snoozePresetsStored(settings)) {
+  if (scoped.writable.length === 0) {
+    if (scoped.outdated.length === 0) return null;
     return (
       <div className="q-group" id="snooze-options">
         <h2>{t("threads.snooze.title")}</h2>
@@ -161,9 +148,22 @@ export function SnoozeOptionsSettings() {
       </div>
     );
   }
-  const presets = settings?.snooze_presets ?? [];
+  // The auto-settle section shows the load error and its retry; this one waits quietly.
+  if (!settings) return null;
+  if (!snoozePresetsStored(settings)) {
+    return (
+      <div className="q-group" id="snooze-options">
+        <h2>{t("threads.snooze.title")}</h2>
+        <p className="q-field-note">{t("threads.snooze.updateDaemon")}</p>
+      </div>
+    );
+  }
+  const presets = settings.snooze_presets ?? [];
+  // The list is one value: under All computers a change writes the whole list
+  // to every computer, so they end up with the same options.
+  const mixed = scoped.mixed((value) => value.snooze_presets ?? DEFAULT_SNOOZE_PRESETS);
   const save = (next: readonly SnoozePresetSetting[]) =>
-    void saveLifecycleSettings({ snooze_presets: [...next] }, "snooze");
+    void scoped.save({ snooze_presets: [...next] });
 
   return (
     <div className="q-group" id="snooze-options">
@@ -174,7 +174,8 @@ export function SnoozeOptionsSettings() {
           <div className="s">{t("threads.snooze.optionsHint")}</div>
         </div>
         <div className="ctl">
-          {sameSnoozeOptions(presets, DEFAULT_SNOOZE_PRESETS) ? null : (
+          {mixed ? <MixedLabel /> : null}
+          {!mixed && sameSnoozeOptions(presets, DEFAULT_SNOOZE_PRESETS) ? null : (
             <Button
               variant="ghost"
               size="sm"
@@ -186,7 +187,12 @@ export function SnoozeOptionsSettings() {
           )}
         </div>
       </div>
-      <SnoozeOptionList presets={presets} disabled={saving} onSave={save} />
+      <SnoozeOptionList
+        presets={presets}
+        disabled={saving}
+        onSave={save}
+        current={() => scoped.current()?.snooze_presets ?? presets}
+      />
     </div>
   );
 }
@@ -195,10 +201,13 @@ function SnoozeOptionList({
   presets,
   disabled,
   onSave,
+  current,
 }: {
   presets: readonly SnoozePresetSetting[];
   disabled: boolean;
   onSave: (next: readonly SnoozePresetSetting[]) => void;
+  /** The options as stored this moment, a blur's save included. */
+  current: () => readonly SnoozePresetSetting[];
 }) {
   const { t } = useTranslation("settings");
   const now = new Date(useNow(60_000));
@@ -223,9 +232,9 @@ function SnoozeOptionList({
           // The same blur may have just saved a typed value (a duration
           // commits on blur), so sort the list as it is now, not as this
           // render saw it (T3 sorts its current rows).
-          const current = currentSnoozePresets();
-          const sorted = orderSnoozeOptions(current);
-          if (sorted.some((preset, index) => preset !== current[index])) onSave(sorted);
+          const now = current();
+          const sorted = orderSnoozeOptions(now);
+          if (sorted.some((preset, index) => preset !== now[index])) onSave(sorted);
         });
       }}
     >

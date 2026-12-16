@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import type { ScopedResource } from "@/features/settingsScope/resource";
 import type {
   AccountLimitsInterval,
   AccountLimitsReport,
@@ -372,7 +373,7 @@ const ACCOUNT_LIMITS_FRESH_MS = 60_000;
 export const ACCOUNT_LIMITS_TIMEOUT_MS = 50_000;
 
 /** Whether `error` is the client refusing a request an older daemon cannot parse. */
-function isUnsupported(error: unknown): boolean {
+export function isUnsupported(error: unknown): boolean {
   const proto = toProtoError(error);
   return clientSource(proto)?.kind === "accountLimitsUnsupported";
 }
@@ -1390,3 +1391,64 @@ export function resetUsageStoreForTests(): void {
   reconnectedSinceReport = false;
   for (const listener of listeners) listener();
 }
+
+/**
+ * The auto-resume policy as Settings edits it (ADR-159): on every computer in
+ * the Settings scope. The daemon answers a save with nothing, so a stored
+ * policy is the one sent.
+ */
+export type ScopedAutoResumePolicy = AutoResumePolicy & {
+  /** How many limits the computer has seen; read with the policy, never sent. */
+  observed: number;
+};
+
+export const autoResumePolicyResource: ScopedResource<ScopedAutoResumePolicy> = {
+  id: "auto-resume-policy",
+  supported: () => true,
+  read: async (client) => {
+    const response = await client.request({ type: "get_limits" });
+    if (response.type !== "limits") throw new Error(response.type);
+    return { ...response.report.policy, observed: response.report.limits.length };
+  },
+  write: async (client, next) => {
+    const { observed, ...policy } = next;
+    await client.request({ type: "set_auto_resume_policy", policy });
+    return next;
+  },
+  saved: (key) => {
+    if (key === getAppState().focus) void loadLimits({ quiet: true });
+  },
+};
+
+/** How often a computer reads every account, with whether this device may change it. */
+export type ScopedAccountLimitsSettings = AccountLimitsSettings & {
+  editable: boolean;
+  /** The daemon is older than account limits: there is nothing to set. */
+  unsupported: boolean;
+};
+
+export const accountLimitsSettingsResource: ScopedResource<ScopedAccountLimitsSettings> = {
+  id: "account-limits-settings",
+  supported: () => true,
+  read: async (client) => {
+    try {
+      const response = await client.request({ type: "get_account_limits_settings" });
+      if (response.type !== "account_limits_settings") throw new Error(response.type);
+      return { ...response.settings, editable: response.editable ?? true, unsupported: false };
+    } catch (error) {
+      if (!isUnsupported(error)) throw error;
+      return { refresh_interval: "off", editable: false, unsupported: true };
+    }
+  },
+  write: async (client, next) => {
+    const { editable, unsupported, ...settings } = next;
+    const response = await client.request({ type: "set_account_limits_settings", settings });
+    if (response.type !== "account_limits_settings") throw new Error(response.type);
+    return { ...response.settings, editable, unsupported };
+  },
+  saved: (key, value) => {
+    if (key !== getAppState().focus) return;
+    const { editable: _editable, unsupported: _unsupported, ...settings } = value;
+    patch({ accountLimitsSettings: settings });
+  },
+};

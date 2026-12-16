@@ -1838,5 +1838,27 @@
       "appText": "El texto de la app es lo que la app comparte con las herramientas de accesibilidad: etiquetas, botones, campos y la parte de un documento que está en pantalla. Puede incluir texto que la imagen no muestra, como enlaces de una página fuera de la pantalla. Los campos de contraseña nunca se leen.",
       "wayland": "El selector de tu escritorio decide qué muestra la imagen: una ventana, un área o toda la pantalla. GNOME además guarda su propia copia de cada captura en tu carpeta Imágenes."
     }
+  },
+  "scope": {
+    "label": "Ajustes de",
+    "all": "Todos los ordenadores",
+    "together": "Juntos",
+    "oneComputer": "Un ordenador",
+    "inUse": "en uso",
+    "offline": "sin conexión",
+    "mixed": "Mixto",
+    "skipped_one": "{{computers}} no está conectado y conserva sus propios ajustes.",
+    "skipped_other": "{{computers}} no están conectados y conservan sus propios ajustes.",
+    "skipped_many": "{{computers}} no están conectados y conservan sus propios ajustes.",
+    "unreachable": "No se puede contactar con {{computer}}. Sus ajustes no se pueden leer ni cambiar hasta que vuelva a conectarse.",
+    "outdated_one": "{{computers}} necesita una actualización para estos ajustes, así que conserva los suyos.",
+    "outdated_other": "{{computers}} necesitan una actualización para estos ajustes, así que conservan los suyos.",
+    "outdated_many": "{{computers}} necesitan una actualización para estos ajustes, así que conservan los suyos.",
+    "notSaved_one": "No se guardó en {{computers}}",
+    "notSaved_other": "No se guardó en {{computers}}",
+    "notSaved_many": "No se guardó en {{computers}}",
+    "perComputer": "Aquí cada ordenador guarda lo suyo. Elige un ordenador para verlo y cambiarlo.",
+    "frontOnly": "Esta página muestra el ordenador en uso, {{front}}. Para cambiar {{computer}} aquí, úsalo en la app.",
+    "useComputer": "Usar {{computer}}"
   }
 }

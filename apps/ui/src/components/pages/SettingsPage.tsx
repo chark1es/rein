@@ -68,6 +68,9 @@ import { useRemote } from "@/features/remote/remoteStore";
 import { LiveAccountForm, LiveHostsForm } from "@/features/remote/SettingsRemote";
 import { SchedulesSettings } from "@/features/schedules/SchedulesSettings";
 import { SecretsSettings } from "@/features/secrets/SecretsSettings";
+import { ScopedPage, type ScopedPageKind } from "@/features/settingsScope/ScopedPage";
+import { SettingsScopeBar } from "@/features/settingsScope/SettingsScopeBar";
+import { resetSettingsScope } from "@/features/settingsScope/scope";
 import { SourceControlSettings } from "@/features/source-control/SourceControlSettings";
 import { PromptModelSettings } from "@/features/text-generation/PromptModelSettings";
 import {
@@ -1135,6 +1138,29 @@ const FORMS: Record<string, () => React.ReactNode> = {
 };
 
 /**
+ * The computer-backed pages and how each takes the Settings scope (ADR-159).
+ * Every other page is this device's own and shows no computer picker:
+ * general, appearance, notifications, chat, voice, capture, shortcuts,
+ * account and labs, plus hosts and devices, which list the computers
+ * themselves.
+ */
+export const SCOPED_SECTIONS: Partial<Record<string, { kind: ScopedPageKind; frontOnly?: true }>> =
+  {
+    threads: { kind: "together" },
+    worktrees: { kind: "each", frontOnly: true },
+    "source-control": { kind: "each", frontOnly: true },
+    providers: { kind: "each", frontOnly: true },
+    memory: { kind: "each", frontOnly: true },
+    resume: { kind: "together" },
+    harnesses: { kind: "each", frontOnly: true },
+    projects: { kind: "each", frontOnly: true },
+    schedules: { kind: "each", frontOnly: true },
+    forges: { kind: "each", frontOnly: true },
+    secrets: { kind: "each", frontOnly: true },
+    access: { kind: "each", frontOnly: true },
+  };
+
+/**
  * Static settings surfaces, ported from the approved prototype. With no
  * section, a phone lists the sections and a wider screen shows Hosts &
  * devices beside the sidebar's list.
@@ -1142,9 +1168,12 @@ const FORMS: Record<string, () => React.ReactNode> = {
 export function SettingsPage({ section }: { section?: string | undefined }) {
   const { t } = useTranslation(["settings", "common"]);
   const isPhone = useIsPhone();
+  // The scope is Settings' own: leaving Settings starts the next visit on All computers.
+  useEffect(() => resetSettingsScope, []);
   if (isPhone && !section) return <PhoneSettingsIndex />;
   const key = section && FORMS[section] ? section : "hosts";
   const Form = FORMS[key] ?? (() => <LiveHostsForm />);
+  const scoped = SCOPED_SECTIONS[key];
 
   return (
     <main className="q-main" aria-label={t("page.label")}>
@@ -1157,7 +1186,16 @@ export function SettingsPage({ section }: { section?: string | undefined }) {
         </div>
       ) : null}
       <div className="q-page">
-        <Form />
+        {scoped ? (
+          <>
+            <SettingsScopeBar />
+            <ScopedPage kind={scoped.kind} frontOnly={scoped.frontOnly === true}>
+              <Form />
+            </ScopedPage>
+          </>
+        ) : (
+          <Form />
+        )}
       </div>
     </main>
   );

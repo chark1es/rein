@@ -10,12 +10,13 @@
  */
 
 import { useEffect, useSyncExternalStore } from "react";
-
+import type { ScopedResource } from "@/features/settingsScope/resource";
 import type { ProtoError, ThreadLifecycleSettings } from "@/gen";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { DEFAULT_SNOOZE_PRESETS, type SnoozePresetSetting } from "@/lib/snooze";
 import {
+  getState as getAppState,
   getClient,
   noteContinueAfterRestart,
   pushToast,
@@ -180,3 +181,30 @@ export async function saveLifecycleSettings(
     return false;
   }
 }
+
+/**
+ * The same settings as Settings edits them (ADR-159): on every computer in
+ * the Settings scope, each through its own client. A change stored on the
+ * computer in front also updates the copy the menus read.
+ */
+export const lifecycleResource: ScopedResource<ThreadLifecycleSettings> = {
+  id: "thread-lifecycle",
+  supported: (slice) => slice.threadLifecycle >= 2,
+  read: async (client) => {
+    const response = await client.request({ type: "get_thread_lifecycle_settings" });
+    if (response.type !== "thread_lifecycle_settings") throw new Error(response.type);
+    return response.settings;
+  },
+  write: async (client, next) => {
+    // Never the Thread groups switch: it has a request of its own (ADR-145).
+    const { thread_groups: _groups, ...settings } = next;
+    const response = await client.request({ type: "set_thread_lifecycle_settings", settings });
+    if (response.type !== "thread_lifecycle_settings") throw new Error(response.type);
+    return response.settings;
+  },
+  saved: (key, value) => {
+    if (key !== getAppState().focus) return;
+    update({ settings: value, error: null });
+    noteContinueAfterRestart(value.continue_after_restart);
+  },
+};

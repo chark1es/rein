@@ -1,0 +1,200 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import type { ScopedResource } from "./resource";
+
+/** One fake client per computer: each records what it was sent. */
+const fake = vi.hoisted(() => {
+  type Sent = { type: string; [key: string]: unknown };
+  const clients: Record<string, { sent: Sent[]; request: (body: Sent) => Promise<unknown> }> = {};
+  const toasts: { title: string; description?: string }[] = [];
+  return { clients, toasts };
+});
+
+vi.mock("@/lib/store/appStore", () => ({
+  clientFor: (key: string) => fake.clients[key] ?? null,
+  sliceFor: () => ({ connection: { status: "online" } }),
+  connectedMachines: () => Object.keys(fake.clients),
+  pushToast: (toast: { title: string; description?: string }) => fake.toasts.push(toast),
+  useApp: () => "",
+}));
+
+const { ensureNamespaces } = await import("@/lib/i18n");
+await ensureNamespaces(["settings"]);
+
+const { getSettingsScope, resetSettingsScope, resolveSettingsScope, setSettingsScope } =
+  await import("./scope");
+const { loadScoped, resetScopedResourcesForTests, saveScoped, scopedValue } = await import(
+  "./resource"
+);
+
+type Settings = { days: number; keep: boolean };
+
+const computer = (key: string, overrides: { online?: boolean; front?: boolean } = {}) => ({
+  key,
+  name: key,
+  seed: key,
+  online: overrides.online ?? true,
+  front: overrides.front ?? false,
+});
+
+function serve(key: string, stored: Settings, refuse = false) {
+  const client = {
+    sent: [] as { type: string; [key: string]: unknown }[],
+    request: async (body: { type: string; [key: string]: unknown }) => {
+      client.sent.push(body);
+      if (body.type === "set") {
+        if (refuse) throw new Error("permission denied");
+        Object.assign(stored, body.next as Settings);
+      }
+      return { ...stored };
+    },
+  };
+  fake.clients[key] = client;
+  return client;
+}
+
+const fakeResource = {
+  id: "test-settings",
+  supported: () => true,
+  read: async (client: { request: (body: { type: string }) => Promise<unknown> }) =>
+    (await client.request({ type: "get" })) as Settings,
+  write: async (
+    client: { request: (body: { type: string; next: Settings }) => Promise<unknown> },
+    next: Settings,
+  ) => (await client.request({ type: "set", next })) as Settings,
+};
+/** The fake clients stand in for ReinClient. */
+const resource = fakeResource as unknown as ScopedResource<Settings>;
+
+beforeEach(() => {
+  for (const key of Object.keys(fake.clients)) delete fake.clients[key];
+  fake.toasts.length = 0;
+  resetScopedResourcesForTests();
+  resetSettingsScope();
+});
+
+afterEach(() => resetSettingsScope());
+
+describe("the Settings scope", () => {
+  it("starts on All computers, keeps a choice across pages and resets when Settings is left", () => {
+    expect(getSettingsScope()).toEqual({ kind: "all" });
+    setSettingsScope({ kind: "computer", key: "orion", name: "orion" });
+    // Moving to another Settings page reads the same store: the choice stays.
+    expect(getSettingsScope()).toEqual({ kind: "computer", key: "orion", name: "orion" });
+    resetSettingsScope();
+    expect(getSettingsScope()).toEqual({ kind: "all" });
+  });
+
+  it("targets every online computer under All computers and names the rest", () => {
+    const resolved = resolveSettingsScope({ kind: "all" }, [
+      computer("atlas", { front: true }),
+      computer("orion"),
+      computer("buildbox", { online: false }),
+    ]);
+    expect(resolved.targets.map((entry) => entry.key)).toEqual(["atlas", "orion"]);
+    expect(resolved.skipped.map((entry) => entry.key)).toEqual(["buildbox"]);
+    // The values shown are the computer in front's.
+    expect(resolved.representative?.key).toBe("atlas");
+    expect(resolved.unreachable).toBeNull();
+  });
+
+  it("shows another computer's values when the one in front is not reached", () => {
+    const resolved = resolveSettingsScope({ kind: "all" }, [
+      computer("atlas", { front: true, online: false }),
+      computer("orion"),
+    ]);
+    expect(resolved.representative?.key).toBe("orion");
+  });
+
+  it("narrows to the chosen computer alone", () => {
+    const resolved = resolveSettingsScope({ kind: "computer", key: "orion", name: "orion" }, [
+      computer("atlas", { front: true }),
+      computer("orion"),
+    ]);
+    expect(resolved.targets.map((entry) => entry.key)).toEqual(["orion"]);
+    expect(resolved.representative?.key).toBe("orion");
+  });
+
+  it("reads a chosen computer that dropped or went away as unreachable, never as another", () => {
+    const offline = resolveSettingsScope({ kind: "computer", key: "orion", name: "orion" }, [
+      computer("atlas", { front: true }),
+      computer("orion", { online: false }),
+    ]);
+    expect(offline.targets).toEqual([]);
+    expect(offline.representative).toBeNull();
+    expect(offline.unreachable).toEqual({ key: "orion", name: "orion" });
+
+    const gone = resolveSettingsScope({ kind: "computer", key: "orion", name: "orion" }, [
+      computer("atlas", { front: true }),
+    ]);
+    expect(gone.targets).toEqual([]);
+    expect(gone.unreachable?.name).toBe("orion");
+  });
+});
+
+describe("a scoped write", () => {
+  it("reaches every connected computer, each on top of its own value", async () => {
+    const atlas = serve("atlas", { days: 7, keep: false });
+    const orion = serve("orion", { days: 14, keep: true });
+    await loadScoped(resource, "atlas");
+    await loadScoped(resource, "orion");
+
+    const ok = await saveScoped(resource, [computer("atlas"), computer("orion")], { keep: false });
+    expect(ok).toBe(true);
+    expect(atlas.sent.at(-1)).toEqual({ type: "set", next: { days: 7, keep: false } });
+    expect(orion.sent.at(-1)).toEqual({ type: "set", next: { days: 14, keep: false } });
+  });
+
+  it("writes only to the one computer a narrowed scope names", async () => {
+    const atlas = serve("atlas", { days: 7, keep: false });
+    const orion = serve("orion", { days: 14, keep: true });
+    await loadScoped(resource, "atlas");
+    await loadScoped(resource, "orion");
+
+    await saveScoped(resource, [computer("orion")], { days: 30 });
+    expect(orion.sent.at(-1)).toEqual({ type: "set", next: { days: 30, keep: true } });
+    expect(atlas.sent.some((body) => body.type === "set")).toBe(false);
+  });
+
+  it("keeps the change where it was stored and names the computer that refused it", async () => {
+    serve("atlas", { days: 7, keep: false });
+    serve("orion", { days: 14, keep: true }, true);
+    await loadScoped(resource, "atlas");
+    await loadScoped(resource, "orion");
+
+    const ok = await saveScoped(resource, [computer("atlas"), computer("orion")], { days: 3 });
+    expect(ok).toBe(false);
+    expect(fake.toasts).toHaveLength(1);
+    expect(fake.toasts[0]?.title).toContain("orion");
+    expect(fake.toasts[0]?.title).not.toContain("atlas");
+    expect(fake.toasts[0]?.description).toContain("permission denied");
+    // atlas keeps the change; orion's shown value drops the refused write.
+    expect(scopedValue(resource, "atlas")).toEqual({ days: 3, keep: false });
+    expect(scopedValue(resource, "orion")).toEqual({ days: 14, keep: true });
+  });
+
+  it("shows a write at once, and only on the computer it was sent to", async () => {
+    serve("atlas", { days: 7, keep: false });
+    let release: () => void = () => undefined;
+    const orion = {
+      sent: [] as { type: string }[],
+      request: (body: { type: string; next?: Settings }) => {
+        orion.sent.push(body);
+        if (body.type === "get") return Promise.resolve({ days: 14, keep: true });
+        return new Promise((resolve) => {
+          release = () => resolve(body.next);
+        });
+      },
+    };
+    fake.clients.orion = orion as never;
+    await loadScoped(resource, "atlas");
+    await loadScoped(resource, "orion");
+
+    const saving = saveScoped(resource, [computer("orion")], { days: 30 });
+    // While orion has not answered, its value already shows the change; atlas's does not.
+    expect(scopedValue(resource, "orion")).toEqual({ days: 30, keep: true });
+    expect(scopedValue(resource, "atlas")).toEqual({ days: 7, keep: false });
+    release();
+    expect(await saving).toBe(true);
+  });
+});

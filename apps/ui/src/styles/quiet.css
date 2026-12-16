@@ -6561,6 +6561,83 @@ dl.q-tool-io-in {
 .q-form:not(.wide) > * {
   max-width: var(--container-form);
 }
+/* "Settings for [All computers ▾]" over a computer-backed Settings page
+   (ADR-159): one quiet line on the form's column, then at most one line on
+   what a change will not reach. */
+.q-scope-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-2);
+}
+.q-scope-note > .q-icon {
+  flex: none;
+  margin-top: 2px;
+  color: var(--fg-3);
+}
+.q-scope-bar {
+  max-width: var(--container-settings);
+  margin: 0 auto;
+  padding: 20px 32px 0;
+}
+.q-scope-bar > .row,
+.q-scope-bar > .q-scope-note {
+  max-width: var(--container-form);
+}
+.q-scope-bar > .row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--fg-2);
+}
+.q-scope-bar .lbl {
+  flex: none;
+}
+.q-scope-bar .q-scope-pick {
+  height: 28px;
+  font-size: 13px;
+  color: var(--fg-1);
+}
+.q-scope-bar + .q-form {
+  padding-top: 16px;
+}
+/* A page each computer keeps for itself, under All computers: which one? */
+.q-scope-choose {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--fg-2);
+}
+.q-scope-choose > .list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.q-scope-choose .q-btn {
+  gap: 8px;
+  max-width: 100%;
+}
+.q-form .q-group > .q-scope-choose {
+  margin-top: 8px;
+}
+/* Where the computers in scope disagree (T3 Code's "Mixed"). */
+.q-mixed {
+  flex: none;
+  margin-right: 8px;
+  font-size: 12px;
+  color: var(--fg-3);
+}
 /* A 28px line from the top of the header, the height of the buttons beside
    it, so a title and its actions share a centre line; the lead below stays
    where it was. */
