@@ -187,7 +187,9 @@ describe("app update store", () => {
     connectAppUpdateBridgeForTests(active);
     applyUpdateState(downloaded);
     answers([]);
-    expect(await requestAppRestart()).toEqual({ kind: "restarting" });
+    // The shell answers only when the install did not happen, here with the
+    // download still there.
+    expect(await requestAppRestart()).toEqual({ kind: "failed" });
     expect(active.install).toHaveBeenCalledWith("1.1.0");
     const types = daemon.request.mock.calls.map(([body]) => (body as { type: string }).type);
     expect(types).toEqual(["list_threads", "hold_installs_for_restart", "release_install_hold"]);
@@ -253,6 +255,23 @@ describe("app update store", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("says the restart failed when the shell rejects the install or returns its failure", async () => {
+    const active = bridge({
+      install: vi
+        .fn()
+        .mockRejectedValueOnce(new Error("no updater"))
+        .mockResolvedValueOnce({ ...downloaded, status: "error", errorContext: "install" })
+        .mockResolvedValueOnce(state({ status: "up-to-date" })),
+    });
+    connectAppUpdateBridgeForTests(active);
+    applyUpdateState(downloaded);
+    expect(await requestAppRestart()).toEqual({ kind: "failed" });
+    expect(await requestAppRestart()).toEqual({ kind: "failed" });
+    expect(getAppUpdateView().update?.status).toBe("error");
+    // Nothing left to install: there is nothing to try again.
+    expect(await requestAppRestart()).toEqual({ kind: "restarting" });
   });
 
   it("asks, naming the installs it would stop, when the daemon refuses the hold", async () => {

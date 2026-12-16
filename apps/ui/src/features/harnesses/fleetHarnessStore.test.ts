@@ -2328,7 +2328,7 @@ describe("Update all's restart decides with this computer's daemon (ADR-161)", (
       notAppliedVersion: null,
       revision: 1,
     };
-    const install = vi.fn(async () => downloaded);
+    const install = vi.fn(async (): Promise<AppUpdateState> => downloaded);
     const bridge: AppUpdateBridge = {
       state: async () => downloaded,
       check: async () => downloaded,
@@ -2339,7 +2339,7 @@ describe("Update all's restart decides with this computer's daemon (ADR-161)", (
     };
     connectAppUpdateBridgeForTests(bridge);
     applyUpdateState(downloaded);
-    return { installs: () => install.mock.calls.length };
+    return { installs: () => install.mock.calls.length, install, downloaded };
   }
 
   /** This app's machine, in front, with nothing to update. */
@@ -2363,6 +2363,38 @@ describe("Update all's restart decides with this computer's daemon (ADR-161)", (
     // The shell reported a failure: the hold is given back.
     expect(host.holds.size).toBe(0);
     expect(host.sent.at(-1)).toMatchObject({ type: "release_install_hold" });
+  });
+
+  /**
+   * GPT r4 nit: the shell answers the install only when it did not happen.
+   * With the download still there, the notice keeps its "Restart to update",
+   * whether the bridge call was rejected or returned the failure.
+   */
+  it("keeps the notice's restart when the shell refuses or fails the install", async () => {
+    const shell = shellWithUpdate();
+    const host = await desk();
+    const store = await hostStore();
+    expect(await store.updateAll()).toBe("done");
+    expect(shell.installs()).toBe(1);
+    expect(store.getHostUpdates().harnessRun?.restartWaiting).toBe(true);
+
+    shell.install.mockRejectedValueOnce(new Error("the shell is busy"));
+    await store.restartAfterUpdateAll();
+    expect(shell.installs()).toBe(2);
+    expect(store.getHostUpdates().harnessRun?.restartWaiting).toBe(true);
+
+    shell.install.mockResolvedValueOnce({
+      ...shell.downloaded,
+      status: "error",
+      errorContext: "install",
+      message: "could not stop reind",
+      revision: 2,
+    });
+    await store.restartAfterUpdateAll();
+    expect(shell.installs()).toBe(3);
+    expect(store.getHostUpdates().harnessRun?.restartWaiting).toBe(true);
+    // Every hold was given back.
+    expect(host.holds.size).toBe(0);
   });
 
   it("counts an install whose start frame comes while the last count is on its way", async () => {

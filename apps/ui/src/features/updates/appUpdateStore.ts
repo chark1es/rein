@@ -244,6 +244,11 @@ export type RestartBlock =
 export type RestartCheck =
   /** The install was asked for: the app restarts unless the shell reports a failure. */
   | { kind: "restarting" }
+  /**
+   * The shell refused or failed the install (it answers only then) and the
+   * download is still there: the restart can be tried again.
+   */
+  | { kind: "failed" }
   /** Something the restart would stop may run here; nothing was stopped. */
   | { kind: "blocked"; reason: RestartBlock; count: number | null }
   /** Nothing to do now: no shell, a command already pending, or the restart is held. */
@@ -359,6 +364,9 @@ async function restartIfFree(ask: boolean): Promise<RestartCheck> {
     // Still here: the restart did not happen, so installs may start again.
     release();
   }
+  // A rejected call leaves the last state, a refusal reports its own; either
+  // way a download still there keeps "Restart to update" on offer.
+  if (view.update?.downloadedVersion) return { kind: "failed" };
   return { kind: "restarting" };
 }
 
