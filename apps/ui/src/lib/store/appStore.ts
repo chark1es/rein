@@ -2319,7 +2319,6 @@ function wireClient(app: ReinClient): void {
     // until it is told otherwise.
     if (info.followedThreads) watchedKeys.set(app, info.followedThreads.join("\u0000"));
     else watchedKeys.delete(app);
-    noteMachineHello(app, info);
     if (app !== client) {
       backgroundReady(app, info);
       return;
@@ -2348,6 +2347,7 @@ function wireClient(app: ReinClient): void {
       ...readyFields(state, info),
       connection: { ...state.connection, error: null },
     });
+    noteMachineHello(app, info);
     const reached = machineIdOf(clientKeys.get(app) ?? null);
     for (const listener of [...readyListeners]) {
       listener({ machineId: reached, daemonMachineId: info.daemonMachineId });
@@ -2406,8 +2406,9 @@ function readyFields(
 
 /**
  * Remembers what a hello says about its computer: whether it is usually on
- * (kept on this device for when it cannot be reached) and, for this device's
- * own daemon, its name.
+ * (kept on this device for when it cannot be reached) and its name. Call after
+ * readyFields on either connection: the name listener looks up the local
+ * daemon's account id, which this very hello may have supplied or changed.
  */
 function noteMachineHello(app: ReinClient, info: ReadyInfo): void {
   const key = clientKeys.get(app);
@@ -2581,6 +2582,7 @@ function backgroundReady(app: ReinClient, info: ReadyInfo): void {
     ),
     ...(keepList ? { loadingThreads: false, threadsError: null, lastSyncAt: Date.now() } : {}),
   }));
+  noteMachineHello(app, info);
   syncThreadWatch();
   if (!keepList) void listBackground(key, app);
   noteMachineReady(key);
