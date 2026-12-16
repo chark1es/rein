@@ -8,6 +8,11 @@
     }
   },
   "mcp": {
+    "search": "サーバーを検索",
+    "noMatch": "一致するサーバーはありません",
+    "viewTools": "ツールを表示",
+    "onComputer": "{{host}} で {{name}} を使用",
+    "confirmUnshare": "共有の停止を確認",
     "summary_other": "サーバー {{count, number}} 件 · harness とマシンごとに配信",
     "import": "インポート",
     "empty": {
@@ -15,9 +20,7 @@
       "body": "サーバーを一度追加すると、rein が選んだ harness とマシンに配信します。シークレットはそのサーバーを実行するマシンに残ります。",
       "importFound_other": "見つかった {{count, number}} 件をインポート"
     },
-    "detail": "MCP サーバーの詳細",
     "loading": "サーバーを読み込んでいます",
-    "allServers": "すべてのサーバー",
     "tools_other": "ツール {{count, number}} 件",
     "checked": {
       "never": "未確認",
@@ -25,13 +28,6 @@
       "ago": "{{when}}に確認"
     },
     "test": "テスト",
-    "actions": "サーバーの操作",
-    "menu": {
-      "tools": "ツールの一覧とテスト",
-      "edit": "設定を編集",
-      "share": "共有…",
-      "remove": "サーバーを削除…"
-    },
     "credential": {
       "title": "認証情報",
       "hint": "ホストの外には出ません",
@@ -41,22 +37,14 @@
       "headers_other": "ヘッダー {{count, number}} 件 · 値は書き込み専用",
       "noEnv": "このサーバーには環境変数が保存されていません。",
       "noHeaders": "このサーバーにはヘッダーが保存されていません。",
-      "sharedWith": "{{hosts}} と共有中",
       "syncedHint": "このコンピューターから出るのは、承認済みのほかのコンピューター宛てに暗号化されたときだけです",
       "notHereYet": "まだこのコンピューターにはありません"
     },
     "where": {
       "title": "実行場所",
-      "aside": "それぞれの対象が独自の方法でサーバーを受け取ります",
-      "host": "ホスト",
-      "harness": "Harness",
-      "deliveredAs": "配信方法",
-      "status": "状態",
-      "ready": "準備完了",
-      "nameConflict": "名前の競合",
-      "canCall": "このマシンのサーバーを呼び出せます",
       "turnOn": "{{host}} の {{harness}} で {{name}} をオンにする",
-      "turnOff": "{{host}} の {{harness}} で {{name}} をオフにする"
+      "turnOff": "{{host}} の {{harness}} で {{name}} をオフにする",
+      "offOn": "{{host}} ではオフ"
     },
     "delivery": {
       "claude_code": "ホストの設定ファイル",
@@ -94,15 +82,10 @@
       "resolve": "解決"
     },
     "sharedWithYou": {
-      "title": "共有されたサーバー",
-      "aside": "別のホストで定義",
       "from": "{{host}} から",
-      "runsOn": "{{host}} で実行",
-      "use": "このマシンで {{name}} を使う"
+      "runsOn": "{{host}} で実行"
     },
     "sharedFromHere": {
-      "title": "このマシンから共有",
-      "aside": "このマシンがサーバーを実行し、ポリシーを適用します",
       "proxies": "リレーまたは Tailscale 経由でこのサーバーをプロキシします。",
       "unshare": "共有を解除"
     },
@@ -114,8 +97,6 @@
       "title": "設定",
       "importedFrom": "{{source}} からインポート",
       "managed": "rein が管理",
-      "transport": "トランスポート",
-      "transportHint": "hub がサーバーを起動または接続する方法",
       "cwd": "cwd {{path}}"
     },
     "approval": {

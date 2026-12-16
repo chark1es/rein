@@ -7,6 +7,28 @@ the security boundaries around secrets. The design is recorded in
 [ADR-036](decisions.md#adr-036-mcp-is-implemented-in-tree-with-server__tool-names-and-deterministic-collisions)
 and [ADR-037](decisions.md#adr-037-mcp-configuration-and-secrets-live-apart-sharing-is-owner-executed).
 
+## Manage servers in Settings
+
+Open **Settings → Tools → MCP servers**. **Add** and **Import** are at the top of the server
+list. On a phone, use the plus to add a server or the arrow to import one. After you add or
+import a server, its row opens and scrolls into view. If you import several, the first selected
+server in the list opens. With nine or more servers, type part of a name in **Search servers**
+to filter the list.
+
+Each row shows the transport, status and tool count. A shared server also names the computer
+it runs on. The row switch controls the server on the current computer. Open the row to see
+the full command or URL, where credentials are stored and which harnesses use the server.
+**Where it runs** groups the switches by computer. The harness switches dim when the server
+is off on this computer. You can still change them, and turning the server back on keeps
+your choices. On a keyboard, press Enter on the row to open it and Escape inside it to close
+it and return focus to the row.
+
+**View tools** lists tools inline and can start the server. **Test** opens the same list with an
+arguments field. Choose a tool, enter JSON and press **Test call** to run it with your own
+permissions. Saving an edit closes the tool list and clears the arguments and result. Open
+**Test** again to load the updated list and choose a tool. You can also share a local server
+or remove it from the expanded row. Removing a server or revoking a share asks for confirmation.
+
 ## The endpoint
 
 - `POST /mcp` implements MCP revision `2025-06-18` (with `2025-03-26` and `2024-11-05` accepted for
@@ -388,7 +410,7 @@ on the desktop, the phone and the web app, and through the relay
 
 ### Turning apps off
 
-Each server's page in Settings → MCP has an **Apps** switch (**Show its apps in threads**). It is
+Each expanded server row has an **Apps** switch (**Show its apps in threads**). It is
 on by default and applies to this computer's threads only (it is stored in `mcp.db`, beside the
 synced definition, not in it). With it off the tools still run; their views are not recorded or
 served (`SetAppsEnabled`). The change reaches open apps of that server on that computer at once
