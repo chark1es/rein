@@ -18,7 +18,9 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use rein_protocol::{HarnessKind, HarnessManualReason, HarnessOutputStream, HarnessUpdateMethod};
+use rein_protocol::{
+    HarnessKind, HarnessManualReason, HarnessOutputStream, HarnessUpdateMethod, HarnessUpdateReason,
+};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 /// How long a successful registry answer stays fresh.
@@ -514,6 +516,21 @@ struct InstallDirs {
     path: Option<OsString>,
     /// rein runs as root, which Homebrew refuses.
     root: bool,
+    /// The folders a Homebrew install lives under (`/usr/local/Homebrew` is
+    /// the repository of the `/usr/local` prefix).
+    brew_prefixes: Vec<PathBuf>,
+}
+
+/// Where Homebrew installs on macOS and Linux.
+fn default_brew_prefixes() -> Vec<PathBuf> {
+    [
+        "/opt/homebrew",
+        "/home/linuxbrew/.linuxbrew",
+        "/usr/local/Homebrew",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .collect()
 }
 
 impl InstallDirs {
@@ -531,6 +548,7 @@ impl InstallDirs {
             home,
             path: std::env::var_os("PATH"),
             root: running_as_root(),
+            brew_prefixes: default_brew_prefixes(),
         }
     }
 }
@@ -652,24 +670,6 @@ fn install_owner(path: &Path, dirs: &InstallDirs) -> InstallOwner {
             };
         }
     }
-    let path_text = path.to_string_lossy();
-    if let Some(prefix) = [
-        "/opt/homebrew",
-        "/home/linuxbrew/.linuxbrew",
-        "/usr/local/Homebrew",
-    ]
-    .iter()
-    .find(|prefix| path_text.starts_with(&format!("{prefix}/")))
-    {
-        // `/usr/local/Homebrew` is the repository; its prefix is `/usr/local`.
-        let prefix = prefix.trim_end_matches("/Homebrew");
-        return InstallOwner::Homebrew {
-            name: None,
-            cask: false,
-            prefix: Some(PathBuf::from(prefix)),
-        };
-    }
-
     if in_dir(&dirs.bun_bin) || has_run(&target, &[".bun", "install", "global"]) {
         return InstallOwner::Bun;
     }
@@ -711,6 +711,28 @@ fn install_owner(path: &Path, dirs: &InstallDirs) -> InstallOwner {
         || target.iter().any(|part| part == "node_modules")
     {
         return InstallOwner::Npm;
+    }
+
+    // Only now a bare Homebrew prefix: `/opt/homebrew/bin` also holds npm's
+    // global shims (Homebrew's node puts them there), and those resolved
+    // into `node_modules` above (ADR-161). What is left there with no keg
+    // in its path is a link whose target could not be read.
+    if let Some(prefix) = dirs
+        .brew_prefixes
+        .iter()
+        .find(|prefix| path.starts_with(prefix) && path != prefix.as_path())
+    {
+        // `/usr/local/Homebrew` is the repository; its prefix is `/usr/local`.
+        let prefix = if prefix.file_name().is_some_and(|name| name == "Homebrew") {
+            prefix.parent().unwrap_or(prefix)
+        } else {
+            prefix
+        };
+        return InstallOwner::Homebrew {
+            name: None,
+            cask: false,
+            prefix: Some(prefix.to_path_buf()),
+        };
     }
 
     InstallOwner::SelfManaged
@@ -912,15 +934,62 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// The pnpm home a shim sits in (`~/.local/share/pnpm`, `~/Library/pnpm`,
-/// `%LOCALAPPDATA%\pnpm`), when the daemon was started without `PNPM_HOME`.
-/// pnpm refuses a global add without it ("no global bin directory").
-fn pnpm_home_for(install: &Path, daemon_has_it: bool) -> Option<PathBuf> {
-    if daemon_has_it {
-        return None;
-    }
+/// The pnpm home a shim sits in: pnpm 10 links global bins into the home
+/// itself (`~/.local/share/pnpm`, `~/Library/pnpm`, `%LOCALAPPDATA%\pnpm`),
+/// pnpm 11 into its `bin` folder.
+fn pnpm_home_of_shim(install: &Path) -> Option<PathBuf> {
     let dir = install.parent()?;
-    (dir.file_name()? == "pnpm").then(|| dir.to_path_buf())
+    if dir.file_name()? == "pnpm" {
+        return Some(dir.to_path_buf());
+    }
+    let home = dir.parent()?;
+    (dir.file_name()? == "bin" && home.file_name()? == "pnpm").then(|| home.to_path_buf())
+}
+
+/// The variables a pnpm global add needs (ADR-161).
+///
+/// pnpm refuses a global add without a home ("no global bin directory"),
+/// and checks that its global bin folder is on `PATH`
+/// (`GLOBAL_BIN_DIR_NOT_IN_PATH`). That folder is the home itself up to
+/// pnpm 10 and `PNPM_HOME/bin` from pnpm 11 on, so the version decides
+/// which folder goes first on `PATH`, whether or not the daemon inherited
+/// `PNPM_HOME`. The home is the inherited one, else the shim's.
+pub fn pnpm_env(
+    install: &Path,
+    pnpm_version: Option<&str>,
+    inherited_home: Option<&std::ffi::OsStr>,
+    inherited_path: Option<&std::ffi::OsStr>,
+) -> Vec<(String, String)> {
+    let Some(home) = inherited_home
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| pnpm_home_of_shim(install))
+    else {
+        return Vec::new();
+    };
+    let eleven = pnpm_version.is_some_and(|version| at_least(version, "11.0.0"));
+    let bin = if eleven {
+        home.join("bin")
+    } else {
+        home.clone()
+    };
+    let mut dirs = vec![bin];
+    if let Some(path) = inherited_path {
+        dirs.extend(std::env::split_paths(path));
+    }
+    let mut env = vec![("PNPM_HOME".to_string(), home.display().to_string())];
+    if let Ok(path) = std::env::join_paths(dirs) {
+        env.push(("PATH".to_string(), path.to_string_lossy().into_owned()));
+    }
+    env
+}
+
+/// Sets `vars` on `command`, replacing a variable it already sets.
+fn set_env(command: &mut UpdateCommand, vars: Vec<(String, String)>) {
+    for (key, value) in vars {
+        command.env.retain(|(existing, _)| *existing != key);
+        command.env.push((key, value));
+    }
 }
 
 /// The Homebrew prefix a CLI's path names, for that prefix's own `brew`.
@@ -946,21 +1015,20 @@ fn brew_prefix(install: &Path) -> Option<PathBuf> {
 
 /// The arguments of a pnpm global add.
 ///
-/// pnpm 11 resolves `@latest` to the newest release older than its
-/// `minimumReleaseAge` and exits 0, so a release the registry just published
-/// would never install: the exact version is named when it is known. pnpm 10
-/// skips a package's build scripts unless they are allowed, and the flag that
-/// allows them exists from 10.4 on.
-pub fn pnpm_add_args(
-    package: &str,
-    latest: Option<&str>,
-    pnpm_version: Option<&str>,
-) -> Vec<String> {
+/// `pin` is a version strictly newer than the installed one, read from the
+/// registry after the update took the machine's slot (ADR-161); the caller
+/// never passes an older or equal one. pnpm 11 resolves `@latest` to the
+/// newest release older than its `minimumReleaseAge`, which can be older
+/// than what is installed; a pin either installs the newer version or fails
+/// with `NO_MATURE_MATCHING_VERSION`, which rein reports as "still needs an
+/// update". pnpm 10 skips a package's build scripts unless they are allowed,
+/// and the flag that allows them exists from 10.4 on.
+pub fn pnpm_add_args(package: &str, pin: Option<&str>, pnpm_version: Option<&str>) -> Vec<String> {
     let mut args = vec!["add".to_string(), "-g".to_string()];
     if pnpm_version.is_some_and(|version| at_least(version, "10.4.0")) {
         args.push(format!("--allow-build={package}"));
     }
-    args.push(format!("{package}@{}", latest.unwrap_or("latest")));
+    args.push(format!("{package}@{}", pin.unwrap_or("latest")));
     args
 }
 
@@ -968,13 +1036,13 @@ pub fn pnpm_add_args(
 /// anything (manual and unknown methods).
 ///
 /// `install` is the CLI's path; package managers are taken from beside it when
-/// one is there. `latest` is the version the registry publishes, when known
+/// one is there. `pin` is a version strictly newer than the installed one
 /// (pnpm installs that exact version). A pnpm command still needs its version
 /// read ([`with_pnpm_version`]) before it runs.
 pub fn update_command(
     method: &HarnessUpdateMethod,
     install: &Path,
-    latest: Option<&str>,
+    pin: Option<&str>,
 ) -> Option<UpdateCommand> {
     let home = home_dir();
     let in_home = |mut command: UpdateCommand| {
@@ -1004,24 +1072,17 @@ pub fn update_command(
         HarnessUpdateMethod::Pnpm { package, .. } => {
             let mut command = in_home(UpdateCommand::new(
                 sibling_program(install, "pnpm"),
-                pnpm_add_args(package, latest, None),
+                pnpm_add_args(package, pin, None),
             ));
-            if let Some(pnpm_home) = pnpm_home_for(install, std::env::var_os("PNPM_HOME").is_some())
-            {
-                // pnpm also wants its home on `PATH` before it links a bin.
-                let mut dirs = vec![pnpm_home.clone()];
-                if let Some(path) = std::env::var_os("PATH") {
-                    dirs.extend(std::env::split_paths(&path));
-                }
-                if let Ok(path) = std::env::join_paths(dirs) {
-                    command
-                        .env
-                        .push(("PATH".to_string(), path.to_string_lossy().into_owned()));
-                }
-                command
-                    .env
-                    .push(("PNPM_HOME".to_string(), pnpm_home.display().to_string()));
-            }
+            set_env(
+                &mut command,
+                pnpm_env(
+                    install,
+                    None,
+                    std::env::var_os("PNPM_HOME").as_deref(),
+                    std::env::var_os("PATH").as_deref(),
+                ),
+            );
             Some(command)
         }
         HarnessUpdateMethod::Yarn { package, .. } => Some(in_home(UpdateCommand::new(
@@ -1053,17 +1114,66 @@ pub fn update_command(
     }
 }
 
-/// Adds what pnpm's version allows to a pnpm command ([`pnpm_add_args`]).
+/// Adds what pnpm's version allows and needs to a pnpm command
+/// ([`pnpm_add_args`], [`pnpm_env`]).
 pub fn with_pnpm_version(
     mut command: UpdateCommand,
     method: &HarnessUpdateMethod,
-    latest: Option<&str>,
+    install: &Path,
+    pin: Option<&str>,
     pnpm_version: Option<&str>,
 ) -> UpdateCommand {
     if let HarnessUpdateMethod::Pnpm { package, .. } = method {
-        command.args = pnpm_add_args(package, latest, pnpm_version);
+        command.args = pnpm_add_args(package, pin, pnpm_version);
+        set_env(
+            &mut command,
+            pnpm_env(
+                install,
+                pnpm_version,
+                std::env::var_os("PNPM_HOME").as_deref(),
+                std::env::var_os("PATH").as_deref(),
+            ),
+        );
     }
     command
+}
+
+/// The Homebrew command that reads the version its formula or cask would
+/// install ([`parse_brew_info`]), with the same `brew` and variables as the
+/// upgrade. It reads the local tap and never updates it.
+pub fn brew_info_command(method: &HarnessUpdateMethod, install: &Path) -> Option<UpdateCommand> {
+    let HarnessUpdateMethod::Homebrew { name, cask, .. } = method else {
+        return None;
+    };
+    let mut command = update_command(method, install, None)?;
+    command.args = vec![
+        "info".to_string(),
+        "--json=v2".to_string(),
+        if *cask { "--cask" } else { "--formula" }.to_string(),
+        name.clone(),
+    ];
+    set_env(
+        &mut command,
+        vec![("HOMEBREW_NO_AUTO_UPDATE".to_string(), "1".to_string())],
+    );
+    Some(command)
+}
+
+/// The version `brew info --json=v2` says its formula or cask installs.
+pub fn parse_brew_info(json: &str, cask: bool) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let version = if cask {
+        value.get("casks")?.get(0)?.get("version")?.as_str()?
+    } else {
+        value
+            .get("formulae")?
+            .get(0)?
+            .get("versions")?
+            .get("stable")?
+            .as_str()?
+    };
+    // A cask version may carry a build after a comma.
+    parse_version(version.split(',').next().unwrap_or(version))
 }
 
 /// The package manager an update method runs, as a person names it.
@@ -1078,33 +1188,26 @@ fn manager_name(method: &HarnessUpdateMethod) -> &'static str {
     }
 }
 
-/// Why a failed update failed, in plain words, read from its output.
+/// Why a failed update failed, read from its output (ADR-161).
 ///
 /// `None` when the output names no cause rein knows; the exit code then
 /// stands alone and the log has the rest. rein never retries with `sudo`: a
 /// global folder owned by another user is reported as such.
-pub fn explain_failure(
-    harness: &str,
+pub fn failure_reason(
     method: &HarnessUpdateMethod,
     output: &[String],
-) -> Option<String> {
+) -> Option<HarnessUpdateReason> {
     let text = output.join("\n").to_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
-    let manager = manager_name(method);
     if has(&["running homebrew as root"]) {
-        return Some(
-            "Homebrew does not run as root, and rein runs as root on this machine. Run rein as your own user to update it from here."
-                .to_string(),
-        );
+        return Some(HarnessUpdateReason::HomebrewAsRoot);
     }
     if has(&[
         "a password is required",
         "a terminal is required to read the password",
         "sudo: no tty present",
     ]) {
-        return Some(format!(
-            "The update asked for an administrator password, and rein does not use sudo. Reinstall {harness} so that your own user owns it."
-        ));
+        return Some(HarnessUpdateReason::PasswordPrompt);
     }
     if matches!(method, HarnessUpdateMethod::Yarn { .. })
         && has(&[
@@ -1113,18 +1216,21 @@ pub fn explain_failure(
             "command not found: global",
         ])
     {
-        return Some(format!(
-            "This machine's yarn is Yarn 2 or later, which has no global installs. Put Yarn 1 on rein's PATH, or reinstall {harness} with npm."
-        ));
+        return Some(HarnessUpdateReason::YarnBerry);
+    }
+    if has(&["no_mature_matching_version", "minimumreleaseage constraint"]) {
+        return Some(HarnessUpdateReason::PnpmReleaseAge);
+    }
+    if has(&["global_bin_dir_not_in_path", "global bin directory"])
+        && has(&["is not in path", "not_in_path"])
+    {
+        return Some(HarnessUpdateReason::PnpmBinNotOnPath);
     }
     if has(&[
         "err_pnpm_no_global_bin_dir",
         "unable to find the global bin directory",
     ]) {
-        return Some(
-            "pnpm has no global bin folder for rein. Run `pnpm setup` once as the user rein runs as, then try again."
-                .to_string(),
-        );
+        return Some(HarnessUpdateReason::PnpmNoGlobalBin);
     }
     if has(&[
         "eacces",
@@ -1133,10 +1239,9 @@ pub fn explain_failure(
         "operation not permitted",
         "access is denied",
         "is not writable",
+        "pnpm_dir_not_writable",
     ]) {
-        return Some(format!(
-            "{manager} could not write to its global folder (permission denied). It likely belongs to another user, such as root, and rein does not use sudo. Give your user that folder, or reinstall {harness} without sudo."
-        ));
+        return Some(HarnessUpdateReason::PermissionDenied);
     }
     if has(&[
         "enotfound",
@@ -1147,12 +1252,51 @@ pub fn explain_failure(
         "could not resolve host",
         "network is unreachable",
     ]) {
-        return Some(
-            "The package registry could not be reached. Check this machine's network, then try again."
-                .to_string(),
-        );
+        return Some(HarnessUpdateReason::RegistryUnreachable);
     }
     None
+}
+
+/// rein's English sentence for `reason`, for the daemon's own `message`
+/// and log; a client words the code itself.
+pub fn reason_text(
+    harness: &str,
+    method: &HarnessUpdateMethod,
+    reason: HarnessUpdateReason,
+) -> String {
+    let manager = manager_name(method);
+    match reason {
+        HarnessUpdateReason::HomebrewAsRoot => "Homebrew does not run as root, and rein runs as root on this machine. Run rein as your own user to update it from here.".to_string(),
+        HarnessUpdateReason::PasswordPrompt => format!(
+            "The update asked for an administrator password, and rein does not use sudo. Reinstall {harness} so that your own user owns it."
+        ),
+        HarnessUpdateReason::YarnBerry => format!(
+            "This machine's yarn is Yarn 2 or later, which has no global installs. Put Yarn 1 on rein's PATH, or reinstall {harness} with npm."
+        ),
+        HarnessUpdateReason::PnpmReleaseAge => "pnpm installs a release only once it is older than its minimumReleaseAge, and this one is newer. Try again later.".to_string(),
+        HarnessUpdateReason::PnpmBinNotOnPath => "pnpm 11 keeps global commands in PNPM_HOME/bin, which is not on the PATH rein runs with. Run `pnpm setup` once as the user rein runs as, then restart rein.".to_string(),
+        HarnessUpdateReason::PnpmNoGlobalBin => "pnpm has no global bin folder for rein. Run `pnpm setup` once as the user rein runs as, then try again.".to_string(),
+        HarnessUpdateReason::PermissionDenied => format!(
+            "{manager} could not write to its global folder (permission denied). It likely belongs to another user, such as root, and rein does not use sudo. Give your user that folder, or reinstall {harness} without sudo."
+        ),
+        HarnessUpdateReason::RegistryUnreachable => "The package registry could not be reached. Check this machine's network, then try again.".to_string(),
+        HarnessUpdateReason::HomebrewBehind => format!(
+            "Homebrew has no newer {harness} yet; it often follows npm by a few days."
+        ),
+        HarnessUpdateReason::TimedOut => format!("The {harness} update ran too long, so rein stopped it."),
+        HarnessUpdateReason::TurnRunning => format!("{harness} is working on a turn."),
+        HarnessUpdateReason::NotRunnable => format!("rein cannot update {harness} on this machine."),
+    }
+}
+
+/// Why a failed update failed, in plain words ([`failure_reason`],
+/// [`reason_text`]).
+pub fn explain_failure(
+    harness: &str,
+    method: &HarnessUpdateMethod,
+    output: &[String],
+) -> Option<String> {
+    failure_reason(method, output).map(|reason| reason_text(harness, method, reason))
 }
 
 /// One line of update output.
@@ -1636,6 +1780,11 @@ mod tests {
                 home: Some(home),
                 path: None,
                 root: false,
+                brew_prefixes: {
+                    let mut prefixes = default_brew_prefixes();
+                    prefixes.push(root.path().join("opt").join("homebrew"));
+                    prefixes
+                },
             };
             Self { root, dirs }
         }
@@ -1853,6 +2002,145 @@ mod tests {
         );
     }
 
+    /// `/opt/homebrew/bin` also holds npm's global shims (Homebrew's node
+    /// links them there). One that resolves into `node_modules` is npm's,
+    /// not a formula's: `brew upgrade codex` would update another copy or
+    /// fail (ADR-161).
+    #[cfg(unix)]
+    #[test]
+    fn an_npm_shim_under_a_homebrew_prefix_is_npm() {
+        let host = Host::new();
+        let target = host.file("opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js");
+        let shim = host.link("opt/homebrew/bin/codex", &target);
+        assert_eq!(
+            host.method(HarnessKind::Codex, &shim, "0.172.0"),
+            HarnessUpdateMethod::Npm {
+                package: "@openai/codex".into(),
+                command: "npm i -g @openai/codex@latest".into(),
+            }
+        );
+        // A keg still wins, and a link nothing resolves stays Homebrew's.
+        let keg = host.file("opt/homebrew/Cellar/codex/0.172.0/bin/codex");
+        let link = host.link("opt/homebrew/bin/codex-keg", &keg);
+        assert!(matches!(
+            host.method(HarnessKind::Codex, &link, "0.172.0"),
+            HarnessUpdateMethod::Homebrew { cask: false, .. }
+        ));
+        let dangling = host
+            .root
+            .path()
+            .join("opt")
+            .join("homebrew")
+            .join("bin")
+            .join("claude");
+        assert!(matches!(
+            host.method(HarnessKind::ClaudeCode, &dangling, "2.1.0"),
+            HarnessUpdateMethod::Homebrew { .. }
+        ));
+    }
+
+    /// pnpm 11 checks that `PNPM_HOME/bin` is on `PATH`; pnpm 10 links into
+    /// the home itself. The probed version picks the folder, with the home
+    /// from the daemon or from where the shim is (ADR-161).
+    #[test]
+    fn pnpm_gets_its_home_and_the_bin_folder_its_version_checks() {
+        let env_of = |vars: Vec<(String, String)>, key: &str| {
+            vars.into_iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value)
+        };
+        let first_on_path = |vars: Vec<(String, String)>| {
+            env_of(vars, "PATH").map(|path| {
+                std::env::split_paths(&OsString::from(path))
+                    .next()
+                    .expect("one folder")
+            })
+        };
+        let home = Path::new("/home/me/.local/share/pnpm");
+        let inherited_path = OsString::from(home.as_os_str());
+        // A pnpm 10 shim in the home, pnpm now 11, no PNPM_HOME inherited.
+        let v10_shim = home.join("codex");
+        assert_eq!(
+            first_on_path(pnpm_env(&v10_shim, Some("11.28.12"), None, None)),
+            Some(home.join("bin"))
+        );
+        assert_eq!(
+            env_of(
+                pnpm_env(&v10_shim, Some("11.28.12"), None, None),
+                "PNPM_HOME"
+            ),
+            Some(home.display().to_string())
+        );
+        // The same with PNPM_HOME and only the home on PATH inherited.
+        let vars = pnpm_env(
+            &v10_shim,
+            Some("11.0.0"),
+            Some(home.as_os_str()),
+            Some(&inherited_path),
+        );
+        assert_eq!(first_on_path(vars.clone()), Some(home.join("bin")));
+        assert!(
+            env_of(vars, "PATH")
+                .unwrap()
+                .contains(&home.display().to_string())
+        );
+        // pnpm 10 keeps the home itself.
+        assert_eq!(
+            first_on_path(pnpm_env(&v10_shim, Some("10.6.0"), None, None)),
+            Some(home.to_path_buf())
+        );
+        // A pnpm 11 shim in `…/pnpm/bin` with nothing inherited.
+        let v11_shim = home.join("bin").join("codex");
+        assert_eq!(
+            env_of(pnpm_env(&v11_shim, Some("11.1.0"), None, None), "PNPM_HOME"),
+            Some(home.display().to_string())
+        );
+        assert_eq!(
+            first_on_path(pnpm_env(&v11_shim, Some("11.1.0"), None, None)),
+            Some(home.join("bin"))
+        );
+        // No home to be found: nothing set.
+        assert!(pnpm_env(Path::new("/usr/bin/codex"), Some("11.1.0"), None, None).is_empty());
+    }
+
+    #[test]
+    fn brew_says_what_its_formula_or_cask_would_install() {
+        let formula = HarnessUpdateMethod::Homebrew {
+            name: "codex".into(),
+            cask: false,
+            command: String::new(),
+        };
+        let command = brew_info_command(&formula, Path::new("/nowhere/codex")).expect("a brew row");
+        assert_eq!(command.args, ["info", "--json=v2", "--formula", "codex"]);
+        assert!(
+            command
+                .env
+                .contains(&("HOMEBREW_NO_AUTO_UPDATE".into(), "1".into()))
+        );
+        assert_eq!(
+            parse_brew_info(
+                r#"{"formulae":[{"name":"codex","versions":{"stable":"0.171.0"}}],"casks":[]}"#,
+                false
+            )
+            .as_deref(),
+            Some("0.171.0")
+        );
+        assert_eq!(
+            parse_brew_info(
+                r#"{"formulae":[],"casks":[{"token":"codex","version":"0.172.0,abc"}]}"#,
+                true
+            )
+            .as_deref(),
+            Some("0.172.0")
+        );
+        assert_eq!(parse_brew_info("not json", false), None);
+        let npm = HarnessUpdateMethod::Npm {
+            package: "@openai/codex".into(),
+            command: String::new(),
+        };
+        assert!(brew_info_command(&npm, Path::new("/nowhere/codex")).is_none());
+    }
+
     /// Homebrew stops at once under root, so rein says why instead of
     /// running it.
     #[test]
@@ -1937,7 +2225,8 @@ mod tests {
                 "{command:?}"
             );
         }
-        let with_version = with_pnpm_version(command, &pnpm, Some("0.180.0"), Some("10.6.0"));
+        let with_version =
+            with_pnpm_version(command, &pnpm, &pnpm_shim, Some("0.180.0"), Some("10.6.0"));
         assert_eq!(
             with_version.args,
             [
@@ -2065,6 +2354,30 @@ mod tests {
             explain_failure("Codex", &npm, &lines("npm error code ENOTFOUND")).expect("explained");
         assert!(offline.contains("network"), "{offline}");
         assert!(explain_failure("Codex", &npm, &lines("npm error something new")).is_none());
+
+        // pnpm 11's own words, from its source.
+        assert_eq!(
+            failure_reason(
+                &pnpm,
+                &lines(
+                    " ERR_PNPM_GLOBAL_BIN_DIR_NOT_IN_PATH  The configured global bin directory \"/home/me/.local/share/pnpm/bin\" is not in PATH"
+                )
+            ),
+            Some(HarnessUpdateReason::PnpmBinNotOnPath)
+        );
+        assert_eq!(
+            failure_reason(
+                &pnpm,
+                &lines(
+                    " ERR_PNPM_NO_MATURE_MATCHING_VERSION  1 version does not meet the minimumReleaseAge constraint:"
+                )
+            ),
+            Some(HarnessUpdateReason::PnpmReleaseAge)
+        );
+        assert_eq!(
+            failure_reason(&npm, &lines("npm error code EACCES")),
+            Some(HarnessUpdateReason::PermissionDenied)
+        );
     }
 
     #[test]

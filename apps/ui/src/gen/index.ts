@@ -199,6 +199,8 @@ export type * from "./HarnessSignInMethod";
 export type * from "./HarnessSignInPrompt";
 export type * from "./HarnessUpdateEvent";
 export type * from "./HarnessUpdateMethod";
+export type * from "./HarnessUpdateOutcome";
+export type * from "./HarnessUpdateReason";
 export type * from "./HarnessVersionInfo";
 export type * from "./HostId";
 export type * from "./HostLoad";

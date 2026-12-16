@@ -173,7 +173,68 @@ pub enum HarnessUpdateEvent {
         from_version: Option<String>,
         /// Version after the update, when known.
         to_version: Option<String>,
+        /// How it ended (ADR-161). Absent from older daemons, whose `ok`
+        /// alone stands.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        outcome: Option<HarnessUpdateOutcome>,
+        /// Why it did not update, as a code the client words in its own
+        /// language; `message` keeps rein's English sentence and the log has
+        /// the rest (ADR-161).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        reason: Option<HarnessUpdateReason>,
     },
+}
+
+/// How one harness update ended (ADR-161).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessUpdateOutcome {
+    /// The CLI now runs another (newer) version. `ok` is true.
+    Updated,
+    /// It already runs the newest version, so nothing ran. `ok` is true.
+    AlreadyCurrent,
+    /// The update ran but the CLI's version did not change while a newer
+    /// one exists, for example Homebrew trailing npm or pnpm waiting for a
+    /// release to age. It still needs an update; `ok` is false.
+    StillOutdated,
+    /// The update ran, but rein no longer finds the CLI. `ok` is false.
+    NotFound,
+    /// The update failed. `ok` is false.
+    Failed,
+}
+
+/// Why a harness update did not update (ADR-161).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessUpdateReason {
+    /// The package manager could not write its global folder.
+    PermissionDenied,
+    /// The command asked for an administrator password; rein never uses sudo.
+    PasswordPrompt,
+    /// Homebrew refuses to run as root, which rein does here.
+    HomebrewAsRoot,
+    /// Homebrew has no newer version yet (it trails npm).
+    HomebrewBehind,
+    /// The machine's `yarn` is Yarn 2 or later, which has no global installs.
+    YarnBerry,
+    /// pnpm has no global bin folder for the user rein runs as.
+    PnpmNoGlobalBin,
+    /// pnpm's global bin folder is not on rein's `PATH` (pnpm 11 moved it to
+    /// `PNPM_HOME/bin`).
+    PnpmBinNotOnPath,
+    /// pnpm installs a release only once it has aged past its
+    /// `minimumReleaseAge`.
+    PnpmReleaseAge,
+    /// The package registry could not be reached.
+    RegistryUnreachable,
+    /// The update ran past rein's time limit and was stopped.
+    TimedOut,
+    /// A turn started on the harness while the update waited.
+    TurnRunning,
+    /// rein cannot run this harness's update here (see its update method).
+    NotRunnable,
 }
 
 /// One model a harness can run, as the harness (or its proxy) reports it.

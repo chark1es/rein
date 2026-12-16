@@ -140,7 +140,8 @@ pub use guest::{
 pub use harness::{
     HarnessCommand, HarnessCommandKind, HarnessInstallOffer, HarnessManualReason, HarnessModel,
     HarnessModelCatalog, HarnessModelSource, HarnessModelStatus, HarnessOutputStream,
-    HarnessUpdateEvent, HarnessUpdateMethod, HarnessVersionInfo,
+    HarnessUpdateEvent, HarnessUpdateMethod, HarnessUpdateOutcome, HarnessUpdateReason,
+    HarnessVersionInfo,
 };
 pub use harness_setup::{
     HarnessSetupEvent, HarnessSetupInfo, HarnessSetupOutcome, HarnessSetupStep,
