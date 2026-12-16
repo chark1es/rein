@@ -2,7 +2,7 @@
 //! project, turn a chat into a project, and side chats.
 //!
 //! **Regenerate title** waits for a model, so the read loop runs it off the
-//! loop ([`regenerate_off_loop`]); the others are quick record changes.
+//! loop ([`thread_off_loop`]); the others are quick record changes.
 
 use rein_protocol::{
     ClientRequest, Project, ProjectSource, ProtoError, ProtoErrorCode, ResponseBody,
@@ -18,6 +18,9 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
     matches!(
         request,
         ClientRequest::RegenerateThreadTitle { .. }
+            | ClientRequest::ThreadMoveOptions { .. }
+            | ClientRequest::MoveThreadToComputer { .. }
+            | ClientRequest::CancelThreadMove { .. }
             | ClientRequest::MoveThreadToProject { .. }
             | ClientRequest::TurnChatIntoProject { .. }
             | ClientRequest::StartSideChat { .. }
@@ -30,8 +33,11 @@ pub(super) async fn handle(
     request: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
     match request {
-        request @ ClientRequest::RegenerateThreadTitle { .. } => {
-            regenerate_off_loop(&conn.state, &conn.origin, request).await
+        request @ (ClientRequest::RegenerateThreadTitle { .. }
+        | ClientRequest::ThreadMoveOptions { .. }
+        | ClientRequest::MoveThreadToComputer { .. }
+        | ClientRequest::CancelThreadMove { .. }) => {
+            thread_off_loop(&conn.state, &conn.origin, request).await
         }
         ClientRequest::MoveThreadToProject {
             thread_id,
@@ -180,11 +186,49 @@ async fn turn_chat_into_project(
 ///
 /// The model can take its whole deadline to answer, and the connection must
 /// keep answering everything else meanwhile.
-pub(crate) async fn regenerate_off_loop(
+pub(crate) async fn thread_off_loop(
     state: &AppState,
     origin: &SessionOrigin,
     request: ClientRequest,
 ) -> Result<ResponseBody, ProtoError> {
+    match request {
+        ClientRequest::ThreadMoveOptions { thread_id } => {
+            let (targets, reason) = match state.subagents.thread_move_options(&thread_id).await {
+                Ok(targets) => (targets, None),
+                Err(reason) => (Vec::new(), Some(reason)),
+            };
+            return Ok(ResponseBody::ThreadMoveOptions { targets, reason });
+        }
+        ClientRequest::MoveThreadToComputer {
+            thread_id,
+            computer,
+            project_id,
+        } => {
+            let summary = state
+                .subagents
+                .move_thread_to_computer(thread_id.clone(), computer, project_id)
+                .await
+                .map_err(ManagerError::into_proto)?;
+            crate::server::record_audit(
+                state,
+                origin,
+                "thread.move_started",
+                Some("thread"),
+                Some(thread_id.as_str()),
+                json!({}),
+            );
+            return Ok(ResponseBody::ThreadMoved { summary });
+        }
+        ClientRequest::CancelThreadMove { thread_id, move_id } => {
+            let summary = state
+                .manager
+                .cancel_move(&thread_id, &move_id)
+                .await
+                .map_err(ManagerError::into_proto)?;
+            return Ok(ResponseBody::ThreadMoved { summary });
+        }
+        _ => {}
+    }
     let ClientRequest::RegenerateThreadTitle { thread_id } = request else {
         return Err(crate::server::not_implemented(&request));
     };

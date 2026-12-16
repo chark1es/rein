@@ -1,0 +1,510 @@
+//! Thread moves use the authenticated peer request channel (ADR-157).
+//! Uploads are inert, bounded and volatile. Publishing consumes an upload
+//! exactly once. Resolve takes the same lock and consumes it too, so even a
+//! delayed Publish cannot land after a negative Resolve.
+use super::{Inner, RemoteOrigin, SubagentError, SubagentManager, follow::CallError};
+use crate::{
+    thread_move_git as git,
+    threads::{ManagerError, moves::Conversation},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use futures::{StreamExt, stream};
+use rein_protocol::{
+    ComputerMove, HostId, MoveFailure as Failure, MovePhase, MoveProject, MoveTarget, ThreadId,
+    ThreadSummary,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+use tokio::sync::Mutex;
+
+// Safely below the 512 KiB transport frame after base64 and JSON framing.
+const CHUNK: usize = 256 * 1024;
+const MAX_UPLOADS: usize = 4;
+const METHOD: &str = "thread_move";
+const TTL: Duration = Duration::from_secs(180);
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum Request {
+    Options {
+        repo: String,
+    },
+    Chunk {
+        id: String,
+        offset: usize,
+        data: String,
+    },
+    Publish {
+        id: String,
+        length: usize,
+    },
+    Resolve {
+        id: String,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+enum Answer {
+    Projects(Vec<MoveProject>),
+    Received,
+    Published(ThreadId),
+    Refused(Failure),
+}
+
+#[derive(Serialize, Deserialize)]
+struct Manifest {
+    repo: String,
+    project: String,
+    branch: String,
+    conversation: Conversation,
+}
+
+#[derive(Default)]
+pub(super) struct IncomingMoves {
+    uploads: Mutex<HashMap<String, Vec<u8>>>,
+    // Survives a connection closing. Publication is detached from the
+    // connection and owns this guard through commit or rollback.
+    publication: Mutex<()>,
+}
+
+impl SubagentManager {
+    /// Probe only daemons enrolled on this account. Projects are resolved
+    /// there, from the actual remote, then resolved again at import.
+    pub async fn thread_move_options(&self, id: &ThreadId) -> Result<Vec<MoveTarget>, Failure> {
+        if !self.inner.threads.thread_moves_enabled().await {
+            return Err(Failure::Disabled);
+        }
+        let meta = self
+            .inner
+            .threads
+            .thread_meta(id)
+            .await
+            .ok_or(Failure::Interrupted)?;
+        if meta.agent_id.is_some() {
+            return Err(Failure::Harness);
+        }
+        let repo =
+            tokio::task::spawn_blocking(move || git::repository(Path::new(&meta.workspace_path)))
+                .await
+                .map_err(|_| Failure::Git)??;
+        let peers = self
+            .inner
+            .followers
+            .peers()
+            .into_iter()
+            .filter(|p| p.online)
+            .filter_map(|p| Some((HostId::new(p.machine_id?), p.name)));
+        let mut options = stream::iter(peers)
+            .map(|(computer, name)| {
+                let repo = repo.clone();
+                async move {
+                    let (projects, reason) = match self
+                        .inner
+                        .move_call(&computer, Request::Options { repo })
+                        .await
+                    {
+                        Ok(Answer::Projects(projects)) if projects.is_empty() => return None,
+                        Ok(Answer::Projects(projects)) => (projects, None),
+                        Ok(Answer::Refused(reason)) | Err(reason) => (vec![], Some(reason)),
+                        _ => return None,
+                    };
+                    Some(MoveTarget {
+                        computer,
+                        name,
+                        projects,
+                        reason,
+                    })
+                }
+            })
+            .buffer_unordered(6)
+            .filter_map(|option| async move { option })
+            .collect::<Vec<_>>()
+            .await;
+        options.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(options)
+    }
+
+    /// Start a move on the source. No link or client needs to stay open.
+    pub async fn move_thread_to_computer(
+        &self,
+        id: ThreadId,
+        computer: HostId,
+        project_id: String,
+    ) -> Result<ThreadSummary, ManagerError> {
+        let peer = self
+            .inner
+            .followers
+            .peers()
+            .into_iter()
+            .find(|p| p.machine_id.as_deref() == Some(computer.as_str()) && p.online)
+            .ok_or_else(|| {
+                ManagerError::Conflict("This computer is no longer connected.".into())
+            })?;
+        let attempt = ComputerMove {
+            id: uuid::Uuid::now_v7().to_string(),
+            computer,
+            name: peer.name,
+            project_id,
+            phase: MovePhase::Pending,
+        };
+        let summary = self.inner.threads.begin_move(&id, attempt.clone()).await?;
+        let inner = self.inner.clone();
+        tokio::spawn(async move {
+            if inner
+                .threads
+                .await_departure(&id, &attempt.id)
+                .await
+                .unwrap_or(false)
+            {
+                let outcome = inner.transfer(&id, &attempt).await;
+                inner.conclude(id, attempt, outcome).await;
+            }
+        });
+        Ok(summary)
+    }
+}
+
+impl Inner {
+    pub(super) async fn recover_moves(self: &Arc<Self>) {
+        for (id, attempt) in self.threads.recovering_moves().await {
+            let inner = self.clone();
+            tokio::spawn(async move {
+                inner.conclude(id, attempt, None).await;
+            });
+        }
+    }
+
+    async fn move_call(
+        self: &Arc<Self>,
+        computer: &HostId,
+        request: Request,
+    ) -> Result<Answer, Failure> {
+        let peer = self
+            .followers
+            .peers()
+            .into_iter()
+            .find(|p| p.machine_id.as_deref() == Some(computer.as_str()) && p.online)
+            .ok_or(Failure::Offline)?;
+        let timeout = match request {
+            Request::Options { .. } => 10,
+            Request::Publish { .. } => 120,
+            _ => 30,
+        };
+        let params = serde_json::json!({"computer":computer,"request":request});
+        let value = self
+            .call(&peer.host, METHOD, params, Duration::from_secs(timeout))
+            .await
+            .map_err(|err| match err {
+                CallError::Refused(_) => Failure::Update,
+                _ => Failure::Offline,
+            })?;
+        serde_json::from_value(value).map_err(|_| Failure::Update)
+    }
+
+    async fn prepare(
+        self: &Arc<Self>,
+        id: &ThreadId,
+        attempt: &ComputerMove,
+    ) -> Result<usize, Failure> {
+        if !self.threads.thread_moves_enabled().await {
+            return Err(Failure::Disabled);
+        }
+        if self
+            .records
+            .lock()
+            .await
+            .values()
+            .any(|record| &record.view.parent_thread_id == id && !record.view.is_terminal())
+        {
+            return Err(Failure::Busy);
+        }
+        let (workspace, conversation) = self.threads.export_move(id).await?;
+        let project = attempt.project_id.clone();
+        let repo = tokio::task::spawn_blocking({
+            let workspace = workspace.clone();
+            move || git::repository(Path::new(&workspace))
+        })
+        .await
+        .map_err(|_| Failure::Git)??;
+        match self
+            .move_call(&attempt.computer, Request::Options { repo: repo.clone() })
+            .await?
+        {
+            Answer::Projects(projects) if projects.iter().any(|p| p.id == project) => {}
+            Answer::Refused(reason) => return Err(reason),
+            _ => return Err(Failure::Repository),
+        }
+        let bytes = tokio::task::spawn_blocking(move || {
+            let (branch, bundle) = git::pack(Path::new(&workspace), &repo)?;
+            let mut bytes = serde_json::to_vec(&Manifest {
+                repo,
+                project,
+                branch,
+                conversation,
+            })
+            .map_err(|_| Failure::Interrupted)?;
+            if bytes.len() + 1 + bundle.len() > git::MAX_BYTES {
+                return Err(Failure::Size);
+            }
+            bytes.push(b'\n');
+            bytes.extend_from_slice(&bundle);
+            Ok(bytes)
+        })
+        .await
+        .map_err(|_| Failure::Interrupted)??;
+        for (index, chunk) in bytes.chunks(CHUNK).enumerate() {
+            let request = Request::Chunk {
+                id: attempt.id.clone(),
+                offset: index * CHUNK,
+                data: STANDARD.encode(chunk),
+            };
+            match self.move_call(&attempt.computer, request).await? {
+                Answer::Received => {}
+                Answer::Refused(reason) => return Err(reason),
+                _ => return Err(Failure::Interrupted),
+            }
+        }
+        if !self.threads.thread_moves_enabled().await {
+            return Err(Failure::Disabled);
+        }
+        self.threads
+            .set_departure(id, &attempt.id, None)
+            .await
+            .map_err(|_| Failure::Interrupted)?;
+        Ok(bytes.len())
+    }
+
+    async fn transfer(
+        self: &Arc<Self>,
+        id: &ThreadId,
+        attempt: &ComputerMove,
+    ) -> Option<Result<ThreadId, Failure>> {
+        let length = match self.prepare(id, attempt).await {
+            Ok(length) => length,
+            Err(reason) => return Some(Err(reason)),
+        };
+        let request = Request::Publish {
+            id: attempt.id.clone(),
+            length,
+        };
+        outcome(self.move_call(&attempt.computer, request).await)
+    }
+
+    async fn conclude(
+        self: &Arc<Self>,
+        id: ThreadId,
+        attempt: ComputerMove,
+        mut result: Option<Result<ThreadId, Failure>>,
+    ) {
+        let mut delay = 1;
+        while !self.closed.load(Ordering::Relaxed) {
+            if result.is_none() {
+                result = outcome(
+                    self.move_call(
+                        &attempt.computer,
+                        Request::Resolve {
+                            id: attempt.id.clone(),
+                        },
+                    )
+                    .await,
+                );
+            }
+            if result.is_some()
+                && self
+                    .threads
+                    .set_departure(&id, &attempt.id, result.clone())
+                    .await
+                    .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            delay = (delay * 2).min(30);
+        }
+    }
+
+    async fn matching(&self, repo: &str) -> Result<Vec<MoveProject>, Failure> {
+        if !self.threads.thread_moves_enabled().await {
+            return Err(Failure::Disabled);
+        }
+        let projects = self.projects.get().ok_or(Failure::Repository)?.list().await;
+        let repo = repo.to_owned();
+        tokio::task::spawn_blocking(move || {
+            projects
+                .into_iter()
+                .filter(|p| {
+                    crate::projects::repo::repo_key(Path::new(&p.path)).as_ref() == Some(&repo)
+                })
+                .map(|p| MoveProject {
+                    id: p.id,
+                    path: p.path,
+                })
+                .collect()
+        })
+        .await
+        .map_err(|_| Failure::Interrupted)
+    }
+
+    async fn import(&self, key: &str, bytes: Vec<u8>) -> Result<ThreadId, Failure> {
+        let (json, bundle) = bytes.split_at(
+            bytes
+                .iter()
+                .position(|b| *b == b'\n')
+                .ok_or(Failure::Interrupted)?,
+        );
+        let manifest: Manifest = serde_json::from_slice(json).map_err(|_| Failure::Interrupted)?;
+        let path = self
+            .matching(&manifest.repo)
+            .await?
+            .into_iter()
+            .find(|p| p.id == manifest.project)
+            .ok_or(Failure::Repository)?
+            .path;
+        let target = path.clone();
+        let bundle = bundle[1..].to_vec();
+        let snapshot = tokio::task::spawn_blocking(move || {
+            git::unpack(
+                Path::new(&target),
+                &manifest.repo,
+                &manifest.branch,
+                &bundle,
+            )
+        })
+        .await
+        .map_err(|_| Failure::Interrupted)??;
+        self.threads
+            .accept_move(key, &path, snapshot, manifest.conversation)
+            .await
+    }
+
+    pub(super) async fn answer_move(
+        self: &Arc<Self>,
+        origin: &RemoteOrigin,
+        params: Value,
+    ) -> Result<Value, SubagentError> {
+        let unknown = || SubagentError::Invalid("invalid thread move".into());
+        let peer = self
+            .followers
+            .peers()
+            .into_iter()
+            .find(|p| p.host == origin.machine)
+            .and_then(|p| p.machine_id)
+            .ok_or_else(unknown)?;
+        let request: Request =
+            serde_json::from_value(params["request"].clone()).map_err(|_| unknown())?;
+        let answer = match request {
+            Request::Options { repo } => self
+                .matching(&repo)
+                .await
+                .map(Answer::Projects)
+                .unwrap_or_else(Answer::Refused),
+            request => {
+                let id = match &request {
+                    Request::Options { .. } => unreachable!(),
+                    Request::Chunk { id, .. }
+                    | Request::Publish { id, .. }
+                    | Request::Resolve { id } => id,
+                };
+                let key = format!(
+                    "move:{peer}:{}",
+                    uuid::Uuid::parse_str(id).map_err(|_| unknown())?
+                );
+                if let Request::Chunk { offset, data, .. } = request {
+                    self.receive_chunk(key, offset, data)
+                        .await
+                        .unwrap_or_else(Answer::Refused)
+                } else {
+                    // The session JoinSet may be dropped on disconnect. Never
+                    // cancel a worktree adoption or its transaction with it.
+                    let inner = self.clone();
+                    tokio::spawn(async move { inner.publish_or_resolve(key, request).await })
+                        .await
+                        .map_err(|_| SubagentError::Internal("move interrupted".into()))??
+                }
+            }
+        };
+        serde_json::to_value(answer).map_err(|_| unknown())
+    }
+
+    async fn receive_chunk(
+        self: &Arc<Self>,
+        key: String,
+        offset: usize,
+        data: String,
+    ) -> Result<Answer, Failure> {
+        if !self.threads.thread_moves_enabled().await {
+            return Err(Failure::Disabled);
+        }
+        let bytes = STANDARD.decode(data).map_err(|_| Failure::Interrupted)?;
+        if bytes.is_empty()
+            || bytes.len() > CHUNK
+            || offset.saturating_add(bytes.len()) > git::MAX_BYTES
+        {
+            return Err(Failure::Size);
+        }
+        let mut uploads = self.moves.uploads.lock().await;
+        if offset == 0 {
+            if uploads.len() >= MAX_UPLOADS || uploads.contains_key(&key) {
+                return Err(Failure::Busy);
+            }
+            uploads.insert(key.clone(), Vec::new());
+            let weak = Arc::downgrade(self);
+            let expires = key.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(TTL).await;
+                if let Some(inner) = weak.upgrade() {
+                    inner.moves.uploads.lock().await.remove(&expires);
+                }
+            });
+        }
+        let staged = uploads
+            .get_mut(&key)
+            .filter(|data| data.len() == offset)
+            .ok_or(Failure::Interrupted)?;
+        staged.extend_from_slice(&bytes);
+        Ok(Answer::Received)
+    }
+
+    async fn publish_or_resolve(
+        &self,
+        key: String,
+        request: Request,
+    ) -> Result<Answer, SubagentError> {
+        let _lock = self.moves.publication.lock().await;
+        let bytes = self.moves.uploads.lock().await.remove(&key);
+        let receipt = || async {
+            self.threads
+                .move_receipt(&key)
+                .await
+                .map_err(|_| SubagentError::Internal("cannot read move receipt".into()))
+        };
+        if let Some(id) = receipt().await? {
+            return Ok(Answer::Published(id));
+        }
+        if let (Request::Publish { length, .. }, Some(bytes)) = (request, bytes)
+            && bytes.len() == length
+        {
+            return match self.import(&key, bytes).await {
+                Ok(id) => Ok(Answer::Published(id)),
+                Err(reason) => Ok(receipt()
+                    .await?
+                    .map_or(Answer::Refused(reason), Answer::Published)),
+            };
+        }
+        Ok(Answer::Refused(Failure::Interrupted))
+    }
+}
+
+fn outcome(answer: Result<Answer, Failure>) -> Option<Result<ThreadId, Failure>> {
+    match answer {
+        Ok(Answer::Published(id)) => Some(Ok(id)),
+        Ok(Answer::Refused(reason)) => Some(Err(reason)),
+        _ => None,
+    }
+}

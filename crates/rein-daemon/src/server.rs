@@ -1358,15 +1358,14 @@ impl Connection {
         });
     }
 
-    /// Runs **Regenerate title** off the read loop (ADR-112).
-    fn spawn_title_regeneration(&self, id: u64, request: ClientRequest) {
+    /// Runs title generation and peer moves off the read loop (ADR-112, ADR-176).
+    fn spawn_thread_request(&self, id: u64, request: ClientRequest) {
         let state = self.state.clone();
         let origin = self.origin.clone();
         let tx = self.tx.clone();
         let frame_limit = self.frame_limit();
         tokio::spawn(async move {
-            let result =
-                handlers::thread_extras::regenerate_off_loop(&state, &origin, request).await;
+            let result = handlers::thread_extras::thread_off_loop(&state, &origin, request).await;
             let frame = match result {
                 Ok(body) => response_frame(id, body, frame_limit),
                 Err(error) => error_frame(id, error),
@@ -1964,8 +1963,14 @@ impl Connection {
         }
 
         // Regenerating a title waits for the title model the same way.
-        if matches!(&body, ClientRequest::RegenerateThreadTitle { .. }) {
-            self.spawn_title_regeneration(id, body);
+        if matches!(
+            &body,
+            ClientRequest::RegenerateThreadTitle { .. }
+                | ClientRequest::ThreadMoveOptions { .. }
+                | ClientRequest::MoveThreadToComputer { .. }
+                | ClientRequest::CancelThreadMove { .. }
+        ) {
+            self.spawn_thread_request(id, body);
             return None;
         }
 
