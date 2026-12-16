@@ -485,15 +485,12 @@ impl HostUpdateService {
                 return refuse(turns + self.turns.running_installs().await);
             }
         }
-        // From here no new install or update starts on this machine: the
-        // count and the closing are one step (ADR-161).
-        if let Err(installs) = self.turns.close_installs(stop_running_turns) {
-            return refuse(installs);
-        }
         {
             let mut inner = self.lock();
             // Claimed under the lock: a cancel or a second commit meanwhile
-            // wins or loses here, never both.
+            // wins or loses here, never both. The flight is checked again
+            // before admission closes, so a commit that loses never touches
+            // the admission the winner closed (ADR-161).
             let refusal = match &inner.flight {
                 Flight::Prepared {
                     request_id: prepared,
@@ -511,9 +508,13 @@ impl HostUpdateService {
                 _ => Some(HostUpdateFailure::NotPrepared),
             };
             if let Some(refusal) = refusal {
-                drop(inner);
-                self.turns.reopen_installs();
                 return Some(refusal);
+            }
+            // From here no new install or update starts on this machine: the
+            // count and the closing are one step, taken by the commit that
+            // owns the flight. Only that commit reopens it.
+            if let Err(installs) = self.turns.close_installs(stop_running_turns) {
+                return refuse(installs);
             }
             inner.flight = Flight::Committing {
                 request_id: request_id.clone(),
@@ -1029,6 +1030,79 @@ mod tests {
             // The refusal kept the preparation; a yes goes ahead.
             assert_eq!(service.commit("r1".into(), true).await, None);
         }
+    }
+
+    /// Turns that both commits count at the same moment, so neither has
+    /// claimed the flight when the other checks it.
+    struct MeetingTurns(tokio::sync::Barrier);
+
+    #[async_trait]
+    impl ActiveTurns for MeetingTurns {
+        async fn active_turns(&self) -> usize {
+            self.0.wait().await;
+            0
+        }
+    }
+
+    /// A commit that loses to another for the same preparation leaves the
+    /// winner's closed admission alone: no install starts while the winner
+    /// replaces the binary and restarts (ADR-161).
+    #[tokio::test]
+    async fn a_losing_commit_never_reopens_the_winners_install_gate() {
+        let fake = Fake::new(SelfUpdateMethod::Daemon);
+        // The winner stays mid-install for the whole test.
+        *fake.commit_gate.lock().unwrap() = true;
+        let installs = crate::harness_versions::MachineInstalls::new();
+        let service = HostUpdateService::new(
+            Arc::clone(&fake) as Arc<dyn Backend>,
+            Arc::new(RestartWork {
+                turns: Arc::new(MeetingTurns(tokio::sync::Barrier::new(2))),
+                installs: Arc::clone(&installs),
+            }),
+            Arc::new(RestartSignal::default()),
+        );
+        prepared(&service, "r1").await;
+        let (first, second) = tokio::join!(
+            service.commit("r1".into(), false),
+            service.commit("r1".into(), false)
+        );
+        let mut results = [first, second];
+        results.sort_by_key(Option::is_some);
+        assert_eq!(results, [None, Some(HostUpdateFailure::Busy)]);
+        assert!(
+            installs.admit().is_err(),
+            "admission stays closed for the commit that won"
+        );
+        fake.commit_release.notify_one();
+    }
+
+    /// A backend commit that fails opens the machine to installs again,
+    /// through the service itself.
+    #[tokio::test]
+    async fn a_failed_commit_reopens_the_machine_to_installs() {
+        let fake = Fake::new(SelfUpdateMethod::Daemon);
+        *fake.commit.lock().unwrap() = Some(Err((HostUpdateFailure::InstallFailed, None)));
+        *fake.commit_gate.lock().unwrap() = true;
+        let installs = crate::harness_versions::MachineInstalls::new();
+        let service = HostUpdateService::new(
+            Arc::clone(&fake) as Arc<dyn Backend>,
+            Arc::new(RestartWork {
+                turns: Arc::new(Turns(0)),
+                installs: Arc::clone(&installs),
+            }),
+            Arc::new(RestartSignal::default()),
+        );
+        prepared(&service, "r1").await;
+        let mut events = service.subscribe();
+        assert_eq!(service.commit("r1".into(), false).await, None);
+        assert!(installs.admit().is_err(), "closed while it installs");
+        fake.commit_release.notify_one();
+        loop {
+            if matches!(next(&mut events).await.state, HostUpdateStage::Failed { .. }) {
+                break;
+            }
+        }
+        assert!(installs.admit().is_ok(), "open again after the failure");
     }
 
     #[tokio::test]
