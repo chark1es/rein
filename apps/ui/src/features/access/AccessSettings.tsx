@@ -19,6 +19,7 @@ import {
 } from "@/features/settingsScope/ScopedPage";
 import type { OutsideAgentLevel, OutsideAgentSignIn, OutsideAgentView } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
+import { errorWords } from "@/lib/client/errors";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { absoluteDateTime } from "@/lib/format";
 import { formatRelativeTime } from "@/lib/i18n";
@@ -208,11 +209,28 @@ function ToolsSetting() {
       <p className="q-faint" style={{ marginTop: -4, marginBottom: 12 }}>
         {t("access.toolsHint")}
       </p>
-      <OutdatedNote computers={scoped.outdated} unreadable={scoped.unreadable} />
+      {switches === null && scoped.error && !scoped.loading ? (
+        // No computer answered: say why and offer another read, not a skeleton.
+        <div className="q-empty">
+          <p className="m-0">{errorWords(scoped.error).message}</p>
+          <button
+            type="button"
+            className="q-btn secondary"
+            style={{ marginTop: 12 }}
+            onClick={scoped.reload}
+          >
+            {t("common:tryAgain")}
+          </button>
+        </div>
+      ) : (
+        <OutdatedNote computers={scoped.outdated} unreadable={scoped.unreadable} />
+      )}
       {switches === null ? (
-        <LoadingState label={t("common:loading")}>
-          <SkeletonFields rows={3} control="switch" />
-        </LoadingState>
+        scoped.loading ? (
+          <LoadingState label={t("common:loading")}>
+            <SkeletonFields rows={3} control="switch" />
+          </LoadingState>
+        ) : null
       ) : (
         TOOL_HARNESSES.map((harness) => {
           const enabled = switches[harness];

@@ -297,3 +297,16 @@ describe("the MCP URL when this app is a remote client", () => {
     expect(notes[0]?.textContent).not.toContain("Desk");
   });
 });
+
+describe("rein's tools when no computer answers", () => {
+  it("says why and offers another read instead of a skeleton that never ends", async () => {
+    // The fake client refuses every request it was not told about, agent_tools included.
+    render(<AccessSettings />);
+    const group = (
+      await screen.findByRole("heading", { name: "rein tools in your agents" })
+    ).closest(".q-group") as HTMLElement;
+    await waitFor(() => expect(group.textContent).toContain("unexpected request"));
+    expect(group.querySelector("[aria-busy='true'], [data-slot='skeleton']")).toBeNull();
+    expect(screen.getAllByRole("button", { name: "Try again" }).length).toBeGreaterThan(0);
+  });
+});
