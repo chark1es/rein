@@ -1,10 +1,15 @@
 import { CircleCheckIcon, KeyRoundIcon, PlusIcon, TriangleAlertIcon } from "lucide-react";
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { createContext, type ReactNode, useContext, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { useHarnesses, useHarnessVersions } from "@/features/harnesses/harnessStore";
+import {
+  EachComputer,
+  type SettingsComputer,
+  storeForComputer,
+} from "@/features/settingsScope/ScopedPage";
 import type {
   HarnessKind,
   TextGenerationSettings,
@@ -14,25 +19,31 @@ import type {
   TitleModelMode,
   TitleModelSetting,
 } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { useApp } from "@/lib/store/appStore";
 
 import {
-  addTextGenerator,
-  clearGeneratorSaveError,
+  createTextGenerationStore,
+  frontTextGenerationStore,
   installedTitleAgents,
-  loadTextGenerators,
-  loadTitleModel,
-  removeTextGenerator,
-  saveTitleModel,
-  testTextGenerator,
+  type TextGenerationStore,
   titleModelSummary,
-  useTextGeneration,
   validateGeneratorDraft,
 } from "./textGenerationStore";
 
 const MODES: TitleModelMode[] = ["off", "coding_agent", "text_generator"];
+
+/**
+ * The computer whose generators and title model this part of Settings shows
+ * (ADR-159); outside a computer's section it is the computer in front's.
+ */
+const TextGenerationStoreContext = createContext<TextGenerationStore | null>(null);
+
+export function useTextGenerationStore(): TextGenerationStore {
+  return useContext(TextGenerationStoreContext) ?? frontTextGenerationStore;
+}
 
 /**
  * The coding-agent picker has one value the protocol does not: `thread`
@@ -60,9 +71,10 @@ function kindHint(kind: TextGeneratorKind): string {
 }
 
 function TestResult({ generatorId }: { generatorId: TextGeneratorId }) {
-  const report = useTextGeneration((state) => state.reports[generatorId]);
-  const error = useTextGeneration((state) => state.testErrors[generatorId]);
-  const testing = useTextGeneration((state) => state.testing[generatorId] === true);
+  const textGen = useTextGenerationStore();
+  const report = textGen.useTextGeneration((state) => state.reports[generatorId]);
+  const error = textGen.useTextGeneration((state) => state.testErrors[generatorId]);
+  const testing = textGen.useTextGeneration((state) => state.testing[generatorId] === true);
   const { t } = useTranslation(["settings", "common"]);
   if (testing) {
     return (
@@ -113,10 +125,11 @@ function TestResult({ generatorId }: { generatorId: TextGeneratorId }) {
 }
 
 function GeneratorRow({ id }: { id: TextGeneratorId }) {
-  const generator = useTextGeneration((state) =>
+  const textGen = useTextGenerationStore();
+  const generator = textGen.useTextGeneration((state) =>
     state.generators.find((candidate) => candidate.id === id),
   );
-  const testing = useTextGeneration((state) => state.testing[id] === true);
+  const testing = textGen.useTextGeneration((state) => state.testing[id] === true);
   const host = useHostName();
   const { t } = useTranslation(["settings", "common"]);
   if (!generator) return null;
@@ -143,14 +156,14 @@ function GeneratorRow({ id }: { id: TextGeneratorId }) {
             type="button"
             className="q-btn secondary"
             disabled={testing}
-            onClick={() => void testTextGenerator(generator.id)}
+            onClick={() => void textGen.testTextGenerator(generator.id)}
           >
             {testing ? t("textGeneration.testing") : t("textGeneration.test")}
           </button>
           <button
             type="button"
             className="q-btn ghost"
-            onClick={() => void removeTextGenerator(generator.id)}
+            onClick={() => void textGen.removeTextGenerator(generator.id)}
           >
             {t("common:remove")}
           </button>
@@ -165,6 +178,7 @@ function GeneratorRow({ id }: { id: TextGeneratorId }) {
 
 /** The add form, exported so its reset behaviour can be tested. */
 export function AddGenerator() {
+  const textGen = useTextGenerationStore();
   const { t } = useTranslation(["settings", "common"]);
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
@@ -174,7 +188,7 @@ export function AddGenerator() {
   const [apiKey, setApiKey] = useState("");
   const [errors, setErrors] = useState<ReturnType<typeof validateGeneratorDraft>>(null);
   const [saving, setSaving] = useState(false);
-  const saveError = useTextGeneration((state) => state.saveError);
+  const saveError = textGen.useTextGeneration((state) => state.saveError);
   const host = useHostName();
 
   // Closing the form always forgets the key and everything typed beside it,
@@ -187,7 +201,7 @@ export function AddGenerator() {
     setApiKey("");
     setErrors(null);
     setSaving(false);
-    clearGeneratorSaveError();
+    textGen.clearGeneratorSaveError();
   };
 
   if (!open) {
@@ -328,7 +342,7 @@ export function AddGenerator() {
             setErrors(invalid);
             if (invalid) return;
             setSaving(true);
-            void addTextGenerator(draft).then((generator) => {
+            void textGen.addTextGenerator(draft).then((generator) => {
               setSaving(false);
               if (!generator) return;
               reset();
@@ -355,17 +369,32 @@ export function AddGenerator() {
  * The Providers page owns its one page title, so this renders as a group.
  */
 export function TextGeneratorsSettings() {
+  return (
+    <EachComputer>
+      {(part) => (
+        <TextGenerationScope part={part}>
+          <ComputerGenerators hostName={part.computer.name} />
+        </TextGenerationScope>
+      )}
+    </EachComputer>
+  );
+}
+
+/** One computer's text generators; a generator is that computer's own (ADR-159). */
+function ComputerGenerators({ hostName }: { hostName: string }) {
+  const textGen = useTextGenerationStore();
   const { t } = useTranslation(["settings", "common"]);
-  const connection = useApp((state) => state.connection.status);
-  const generators = useTextGeneration((state) => state.generators);
-  const loaded = useTextGeneration((state) => state.loaded);
-  const loading = useTextGeneration((state) => state.loading);
-  const error = useTextGeneration((state) => state.error);
-  const host = useHostName();
+  // Only an online computer has a section.
+  const connection = "online";
+  const generators = textGen.useTextGeneration((state) => state.generators);
+  const loaded = textGen.useTextGeneration((state) => state.loaded);
+  const loading = textGen.useTextGeneration((state) => state.loading);
+  const error = textGen.useTextGeneration((state) => state.error);
+  const host = hostName;
 
   useEffect(() => {
-    if (connection === "online") void loadTextGenerators();
-  }, [connection]);
+    if (connection === "online") void textGen.loadTextGenerators();
+  }, [textGen]);
 
   return (
     <div className="q-group">
@@ -385,7 +414,7 @@ export function TextGeneratorsSettings() {
           <button
             type="button"
             className="q-btn secondary"
-            onClick={() => void loadTextGenerators()}
+            onClick={() => void textGen.loadTextGenerators()}
           >
             {t("common:tryAgain")}
           </button>
@@ -440,12 +469,13 @@ export function ModePicker({
 }
 
 function TitleDraftForm({ saved }: { saved: TextGenerationSettings }) {
+  const textGen = useTextGenerationStore();
   const { t } = useTranslation(["settings", "common"]);
   const [draft, setDraft] = useState<TitleModelSetting>(saved.title);
-  const generators = useTextGeneration((state) => state.generators);
-  const saving = useTextGeneration((state) => state.savingSettings);
-  const saveError = useTextGeneration((state) => state.saveError);
-  const testing = useTextGeneration((state) =>
+  const generators = textGen.useTextGeneration((state) => state.generators);
+  const saving = textGen.useTextGeneration((state) => state.savingSettings);
+  const saveError = textGen.useTextGeneration((state) => state.saveError);
+  const testing = textGen.useTextGeneration((state) =>
     draft.generator_id ? state.testing[draft.generator_id] === true : false,
   );
   useHarnessVersions();
@@ -578,7 +608,7 @@ function TitleDraftForm({ saved }: { saved: TextGenerationSettings }) {
                 disabled={!draft.generator_id || testing}
                 onClick={() => {
                   if (draft.generator_id) {
-                    void testTextGenerator(draft.generator_id, model);
+                    void textGen.testTextGenerator(draft.generator_id, model);
                   }
                 }}
               >
@@ -621,7 +651,7 @@ function TitleDraftForm({ saved }: { saved: TextGenerationSettings }) {
           className="q-btn primary"
           disabled={saving || !canSave || !changed}
           onClick={() => {
-            void saveTitleModel({
+            void textGen.saveTitleModel({
               title: {
                 mode: draft.mode,
                 harness: draft.mode === "coding_agent" ? (draft.harness ?? null) : null,
@@ -642,26 +672,55 @@ function TitleDraftForm({ saved }: { saved: TextGenerationSettings }) {
   );
 }
 
-/** Settings → Threads. */
+/**
+ * Settings → Threads. The title model names a computer's own generators, so
+ * each computer has its own (ADR-159).
+ */
 export function ThreadSettings({ children }: { children?: ReactNode }) {
   const { t } = useTranslation(["settings", "common"]);
-  const connection = useApp((state) => state.connection.status);
-  const settings = useTextGeneration((state) => state.settings);
-  const loading = useTextGeneration((state) => state.settingsLoading);
-  const error = useTextGeneration((state) => state.settingsError);
-
-  useEffect(() => {
-    if (connection === "online") {
-      void loadTextGenerators();
-      void loadTitleModel();
-    }
-  }, [connection]);
-
   return (
     <div className="q-form">
       <h1>{t("threads.title")}</h1>
       <p className="lead">{t("threads.lead")}</p>
       {children}
+      <EachComputer>
+        {(part) => (
+          <TextGenerationScope part={part}>
+            <ComputerTitleModel />
+          </TextGenerationScope>
+        )}
+      </EachComputer>
+    </div>
+  );
+}
+
+/** Gives a computer's section its own text-generation store. */
+function TextGenerationScope({ part, children }: { part: SettingsComputer; children: ReactNode }) {
+  const store = storeForComputer("text-generation", part.computer.key, (client) =>
+    createTextGenerationStore(client as () => ReinClient),
+  );
+  return (
+    <TextGenerationStoreContext.Provider value={store}>
+      {children}
+    </TextGenerationStoreContext.Provider>
+  );
+}
+
+/** One computer's title model. */
+function ComputerTitleModel() {
+  const textGen = useTextGenerationStore();
+  const { t } = useTranslation(["settings", "common"]);
+  const settings = textGen.useTextGeneration((state) => state.settings);
+  const loading = textGen.useTextGeneration((state) => state.settingsLoading);
+  const error = textGen.useTextGeneration((state) => state.settingsError);
+
+  useEffect(() => {
+    void textGen.loadTextGenerators();
+    void textGen.loadTitleModel();
+  }, [textGen]);
+
+  return (
+    <>
       {settings ? (
         <TitleDraftForm saved={settings} />
       ) : (
@@ -680,7 +739,7 @@ export function ThreadSettings({ children }: { children?: ReactNode }) {
               <button
                 type="button"
                 className="q-btn secondary"
-                onClick={() => void loadTitleModel()}
+                onClick={() => void textGen.loadTitleModel()}
               >
                 {t("common:tryAgain")}
               </button>
@@ -690,6 +749,6 @@ export function ThreadSettings({ children }: { children?: ReactNode }) {
           )}
         </div>
       )}
-    </div>
+    </>
   );
 }

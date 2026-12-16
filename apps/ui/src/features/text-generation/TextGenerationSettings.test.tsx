@@ -3,6 +3,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetComputerStoresForTests } from "@/features/settingsScope/ScopedPage";
 import { ensureNamespaces } from "@/lib/i18n";
 
 const mocks = vi.hoisted(() => ({
@@ -14,9 +15,17 @@ const mocks = vi.hoisted(() => ({
   },
 }));
 
+const client = vi.hoisted(() => ({ request: (...args: unknown[]) => mocks.request(...args) }));
+
 vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({ request: mocks.request }),
-  useApp: (selector: (state: typeof mocks.app) => unknown) => selector(mocks.app),
+  getClient: () => client,
+  // One computer, in front: Settings reaches it through the scope (ADR-159).
+  clientFor: () => client,
+  connectedMachines: () => ["local"],
+  sliceFor: () => ({ connection: { status: "online" }, daemonMachineId: null }),
+  getState: () => ({ focus: "local", machines: {} }),
+  useApp: (selector: (state: typeof mocks.app) => unknown) =>
+    selector({ ...mocks.app, focus: "local", machines: {} } as typeof mocks.app),
 }));
 
 vi.mock("@/features/harnesses/harnessStore", () => ({
@@ -98,29 +107,33 @@ describe("the title-mode picker", () => {
 
 describe("the coding-agent choice", () => {
   beforeEach(() => {
+    resetComputerStoresForTests();
     mocks.request.mockReset();
-    mocks.request.mockResolvedValue({ type: "ack" });
-    resetTextGenerationForTests({
-      settings: {
-        title: { mode: "coding_agent", harness: null, generator_id: null, model: null },
-        source_control: {
-          mode: "off",
-          harness: null,
-          generator_id: null,
-          model: null,
-          instructions: null,
-        },
+    const settings = {
+      title: { mode: "coding_agent", harness: null, generator_id: null, model: null },
+      source_control: {
+        mode: "off",
+        harness: null,
+        generator_id: null,
+        model: null,
+        instructions: null,
       },
-      settingsLoaded: true,
-      loaded: true,
-      generators: [],
+    };
+    resetTextGenerationForTests({ settings, settingsLoaded: true, loaded: true, generators: [] });
+    // Settings reads the computer's own settings through its client (ADR-159).
+    mocks.request.mockImplementation(async (body: { type: string }) => {
+      if (body.type === "get_text_generation_settings") {
+        return { type: "text_generation_settings", settings };
+      }
+      if (body.type === "list_text_generators") return { type: "text_generators", generators: [] };
+      return { type: "ack" };
     });
   });
 
   it("defaults to following the thread's agent and can pick one agent instead", async () => {
     render(<ThreadSettings />);
 
-    const trigger = screen.getByRole("combobox", {
+    const trigger = await screen.findByRole("combobox", {
       name: "Coding agent for titles: Follow the thread's agent",
     });
     openChip(trigger);
@@ -149,16 +162,17 @@ describe("the coding-agent choice", () => {
     );
   });
 
-  it("says Codex threads keep the first line or use a text generator", () => {
+  it("says Codex threads keep the first line or use a text generator", async () => {
     render(<ThreadSettings />);
     expect(
-      screen.getByText(/Codex threads keep the first-line title or use a text generator/),
+      await screen.findByText(/Codex threads keep the first-line title or use a text generator/),
     ).toBeTruthy();
   });
 });
 
 describe("the add-generator form", () => {
   beforeEach(() => {
+    resetComputerStoresForTests();
     mocks.request.mockReset();
     resetTextGenerationForTests();
   });
