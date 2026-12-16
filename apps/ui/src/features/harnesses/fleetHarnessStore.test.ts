@@ -111,7 +111,8 @@ vi.mock("@/features/updates/appUpdateStore", async (original) => {
           },
     holdAppRestart: () => (appUpdate.real ? real.holdAppRestart() : () => undefined),
     requestAppRestart: () => (appUpdate.real ? real.requestAppRestart() : restart()),
-    restartWhenFree: () => (appUpdate.real ? real.restartWhenFree() : restart()),
+    restartWhenFree: (valid?: () => boolean) =>
+      appUpdate.real ? real.restartWhenFree(valid) : restart(),
   };
 });
 vi.mock("@/lib/store/appStore", () => ({
@@ -2447,6 +2448,24 @@ describe("Update all's restart decides with this computer's daemon (ADR-161)", (
     host.installsRunning = 0;
     await store.restartAfterUpdateAll();
     expect(shell.installs()).toBe(1);
+  });
+
+  /**
+   * GPT r4 nit: the account is left while the restart asks this computer
+   * what runs. Nothing more goes out for the old account: no hold, no install.
+   */
+  it("stops the restart when the account is left during the turns query", async () => {
+    const shell = shellWithUpdate();
+    const host = await desk();
+    const store = await hostStore();
+    host.duringTurns = () => {
+      for (const teardown of remote.teardowns) teardown();
+    };
+    await store.updateAll();
+    expect(shell.installs()).toBe(0);
+    expect(host.sent.some((body) => body.type === "hold_installs_for_restart")).toBe(false);
+    expect(host.holds.size).toBe(0);
+    expect(store.getHostUpdates().harnessRun).toBeNull();
   });
 
   it("leaves the restart to the person when the daemon cannot hold installs", async () => {

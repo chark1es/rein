@@ -321,9 +321,13 @@ async function holdLocalInstalls(): Promise<InstallHold> {
  * this computer: no turn (asked first), then no install, with new installs
  * held closed until the restart (ADR-161). With `ask`, anything in the way
  * opens the confirmation instead, which says what the restart stops.
+ * `valid` is read again after every wait: once it says no (the account that
+ * asked was left), nothing more happens and a hold taken is given back.
  */
-async function restartIfFree(ask: boolean): Promise<RestartCheck> {
-  if (!bridge || view.pending || checkingRestart || view.restartHeld) return { kind: "skipped" };
+async function restartIfFree(ask: boolean, valid: () => boolean): Promise<RestartCheck> {
+  if (!bridge || view.pending || checkingRestart || view.restartHeld || !valid()) {
+    return { kind: "skipped" };
+  }
   checkingRestart = true;
   let turns: number | null = null;
   let hold: InstallHold | null = null;
@@ -331,12 +335,12 @@ async function restartIfFree(ask: boolean): Promise<RestartCheck> {
     turns = await localRunningTurnCount();
     // Taken whatever the turns are: with turns running it still counts the
     // installs, so the question can name both (and is given back below).
-    if (bridge && !view.pending && !view.restartHeld) hold = await holdLocalInstalls();
+    if (bridge && !view.pending && !view.restartHeld && valid()) hold = await holdLocalInstalls();
   } finally {
     checkingRestart = false;
   }
   const release = hold?.held ? hold.release : () => undefined;
-  if (!bridge || view.pending || view.restartHeld || !hold) {
+  if (!bridge || view.pending || view.restartHeld || !hold || !valid()) {
     release();
     return { kind: "skipped" };
   }
@@ -376,15 +380,17 @@ async function restartIfFree(ask: boolean): Promise<RestartCheck> {
  * When that cannot be known, it asks too.
  */
 export function requestAppRestart(): Promise<RestartCheck> {
-  return restartIfFree(true);
+  return restartIfFree(true, () => true);
 }
 
 /**
  * Update all's own restart (ADR-161): restarts only when nothing it would
  * stop runs on this computer, and otherwise says why without asking.
+ * `valid` says whether the batch that asked still counts (its account is
+ * still signed in); it is checked after each wait.
  */
-export function restartWhenFree(): Promise<RestartCheck> {
-  return restartIfFree(false);
+export function restartWhenFree(valid: () => boolean = () => true): Promise<RestartCheck> {
+  return restartIfFree(false, valid);
 }
 
 export function setRestartConfirming(open: boolean): void {

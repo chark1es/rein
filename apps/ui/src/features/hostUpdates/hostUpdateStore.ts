@@ -1015,7 +1015,7 @@ async function runUpdateAll(): Promise<BatchOutcome> {
     // stop work still running here: the person restarts when ready. The
     // restart itself checks this computer once more and holds its installs
     // closed until it stops rein, so none starts in between (ADR-161).
-    const check = restartsQuietly(summary, localBusy) ? await restartWhenFree() : null;
+    const check = restartsQuietly(summary, localBusy) ? await restartWhenFree(current) : null;
     if (check?.kind !== "restarting" && current()) {
       const block: RestartBlock | undefined =
         check?.kind === "blocked"

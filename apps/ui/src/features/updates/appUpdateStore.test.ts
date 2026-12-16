@@ -78,6 +78,7 @@ import {
   localRunningTurnCount,
   requestAppRestart,
   resetAppUpdateStoreForTests,
+  restartWhenFree,
   setRestartConfirming,
   startAppUpdates,
 } from "./appUpdateStore";
@@ -272,6 +273,24 @@ describe("app update store", () => {
     expect(getAppUpdateView().update?.status).toBe("error");
     // Nothing left to install: there is nothing to try again.
     expect(await requestAppRestart()).toEqual({ kind: "restarting" });
+  });
+
+  it("gives back a hold taken for a batch that no longer counts", async () => {
+    const active = bridge();
+    connectAppUpdateBridgeForTests(active);
+    applyUpdateState(downloaded);
+    let valid = true;
+    daemon.request.mockImplementation(async (body: { type: string }) => {
+      // The account is left while the hold is on its way.
+      if (body.type === "hold_installs_for_restart") valid = false;
+      return respond(body);
+    });
+    expect(await restartWhenFree(() => valid)).toEqual({ kind: "skipped" });
+    await Promise.resolve();
+    expect(active.install).not.toHaveBeenCalled();
+    expect(sent("release_install_hold")[0]?.hold_id).toBe(
+      sent("hold_installs_for_restart")[0]?.hold_id,
+    );
   });
 
   it("asks, naming the installs it would stop, when the daemon refuses the hold", async () => {
