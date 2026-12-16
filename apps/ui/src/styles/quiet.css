@@ -2557,7 +2557,7 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
 /* ── Tool calls ──────────────────────────────────────────────────────────
    T3 Code's work log: each call is one quiet line (kind icon, the tool's
    name as words, what it worked on, what came of it). A finished call has
-   no status glyph; a failed one turns its icon red and says so. */
+   no status glyph; a failed one tints its icon faintly red and says so. */
 .q-tools {
   margin: 4px 0 14px;
 }
