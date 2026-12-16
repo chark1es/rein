@@ -32,6 +32,9 @@ All notable changes to rein are recorded here. The format follows
   a change of computer or a late reply from an agent that supports it. If the harness can’t
   use your choice, the composer names the fallback or tells you when no mode is compatible.
   A choice you make for one draft stays with its text, even in the prompt stash.
+- **Computer names stick after a refresh or reconnect.** The hosts menu and Settings keep the
+  name you saved while rein-connect catches up. You can also clear a computer's name in
+  Settings → Devices to use its host name again.
 
 ## 2.7.0 — 2026-12-15
 
