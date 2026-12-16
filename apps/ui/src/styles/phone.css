@@ -600,6 +600,12 @@
   .q-ph-tools > * {
     flex: none;
   }
+  /* The mic's own box, measured for the layout rule: it widens while it
+     listens. */
+  .q-ph-mic {
+    display: inline-flex;
+    align-items: center;
+  }
   .q-ph-tools > .q-tctrls {
     flex: 0 1 auto;
     position: relative;
@@ -643,12 +649,13 @@
   .q-ph-text textarea::placeholder {
     color: var(--fg-3);
   }
-  /* A plain placeholder ("Reply to Codex", a reason the box is off) stays on
-     one line and ends in an ellipsis, so the empty pill is one row in every
-     language and at 320 px. An offered suggestion wraps instead: it is laid
-     out like the words it would become. */
-  .q-ph-text textarea:placeholder-shown:not([data-suggestion]),
-  .q-ph-text textarea:not([data-suggestion])::placeholder {
+  /* A plain placeholder ("Reply to Codex") stays on one line and ends in an
+     ellipsis, so the empty pill is one row in every language and at 320 px.
+     An offered suggestion wraps instead (it is laid out like the words it
+     would become), and so does the reason the box can't send now: offline,
+     it says the reply waits and sends when the computer is back. */
+  .q-ph-text textarea:placeholder-shown:not([data-suggestion], [data-reason]),
+  .q-ph-text textarea:not([data-suggestion], [data-reason])::placeholder {
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;

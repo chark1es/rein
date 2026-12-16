@@ -19,13 +19,16 @@ ending at a line; the last message stays readable above it.
 - **One row** while the text fits on a line, and while the box is empty: **+** (attach), the box,
   the model as its harness's logo, the microphone and **Send**. A placeholder too long for the row
   ends in an ellipsis rather than making the empty box taller. An offered suggestion counts as the
-  words it would become: a short one keeps the one row, one that wraps brings the two rows.
+  words it would become: a short one keeps the one row, one that wraps brings the two rows. So
+  does the reason the box can't send now (the computer is out of reach and the reply waits to be
+  sent), which is never cut short.
 - **Two rows** once the text wraps: the text takes the whole width on top, up to four lines and
   then it scrolls, and a row of controls sits under it: **+** and **Enhance prompt** on the left;
   the model with its name, the permission mode as its glyph, the microphone and **Send** on the
-  right. In one row `⌘⇧A` still opens the permission menu straight away. The text alone decides which layout shows, never focus, and the box goes back to one row
-  only when the text would fit it with room to spare, so it does not jump back and forth while you
-  type. After **Enhance prompt**, the two rows stay until your next edit so **Undo prompt
+  right. In one row `⌘⇧A` still opens the permission menu straight away. The text alone decides
+  which layout shows, never focus, and the box goes back to one row only when the text would fit
+  it with room to spare, so it does not jump back and forth while you type. A change of width
+  (the screen turning, the microphone's timer coming and going) is weighed again the same way. After **Enhance prompt**, the two rows stay until your next edit so **Undo prompt
   enhancement** stays in reach. Enhance needs the second row: a one-line reply has no room for it.
 - **Send is always there**, a filled circle that stays faint until there is something to send.
   While a turn runs it queues or steers as the follow-up setting says, and shows which. Editing a

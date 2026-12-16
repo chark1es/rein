@@ -3769,24 +3769,49 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
   describe("when the box's width changes without its text", () => {
     /** 8 px a character; the one-row slot is `slot` wide, wrapped text 180 px more. */
     let slot = 200;
-    let observed: ((entries: { contentRect: { width: number } }[]) => void) | null = null;
+    /** The mic's width: 44 px, wider while it listens (its timer). */
+    let mic = 44;
+    type Report = (entries: { contentRect: { width: number } }[]) => void;
+    /** Each observer's callback, by the element it watches. */
+    let observers: { target: Element; callback: Report }[] = [];
     const boxWidth = (box: HTMLTextAreaElement) =>
       box.closest(".q-ph-pill")?.hasAttribute("data-expanded") ? slot + 180 : slot;
-    /** The observer reports the box's width as a browser would after layout. */
-    const reportWidth = () =>
-      act(() => observed?.([{ contentRect: { width: boxWidth(textarea()) } }]));
+    /**
+     * The observers report the box's and the mic's widths as a browser would
+     * after layout; the composer re-lays itself out on the next frame.
+     */
+    const reportWidth = () => {
+      act(() => {
+        for (const { target, callback } of observers) {
+          const width =
+            target instanceof HTMLTextAreaElement
+              ? boxWidth(target)
+              : target.classList.contains("q-ph-mic")
+                ? mic
+                : 0;
+          callback([{ contentRect: { width } }]);
+        }
+      });
+      runAnimationFrames();
+    };
 
     beforeEach(() => {
       slot = 200;
-      observed = null;
+      mic = 44;
+      observers = [];
       vi.stubGlobal(
         "ResizeObserver",
         class {
-          constructor(callback: typeof observed) {
-            observed = callback;
+          callback: Report;
+          constructor(callback: Report) {
+            this.callback = callback;
           }
-          observe() {}
-          disconnect() {}
+          observe(target: Element) {
+            observers.push({ target, callback: this.callback });
+          }
+          disconnect() {
+            observers = observers.filter((entry) => entry.callback !== this.callback);
+          }
         },
       );
       vi.spyOn(HTMLTextAreaElement.prototype, "clientWidth", "get").mockImplementation(function (
@@ -3835,6 +3860,40 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
       reportWidth();
       expect(pill(view).hasAttribute("data-expanded")).toBe(false);
     });
+
+    it("goes back to one row when dictation ends without an edit", () => {
+      const view = renderComposer();
+      reportWidth();
+      // 19 characters, 152 px: one line in the 200 px slot.
+      fireEvent.change(textarea(), { target: { value: "Run the tests again" } });
+      expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+      // Dictation starts: the mic's timer takes 60 px from the one row.
+      mic = 104;
+      slot = 140;
+      reportWidth();
+      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+      // Under wrapped text the box keeps its width; only the mic shrinks back.
+      mic = 44;
+      slot = 200;
+      reportWidth();
+      expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+    });
+
+    it("lays out once a frame, never inside the observers' callbacks", () => {
+      const view = renderComposer();
+      reportWidth();
+      fireEvent.change(textarea(), { target: { value: "Run the tests again" } });
+      slot = 120;
+      act(() => {
+        for (const { target, callback } of observers) {
+          if (target instanceof HTMLTextAreaElement) callback([{ contentRect: { width: 120 } }]);
+        }
+      });
+      // Still the old layout until the frame runs.
+      expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+      runAnimationFrames();
+      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+    });
   });
 
   it("opens the permission menu from its shortcut in the one row, at once", async () => {
@@ -3870,6 +3929,30 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
     expect(textarea().hasAttribute("data-suggestion")).toBe(false);
     expect(textarea().style.height).toBe("22px");
     expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+  });
+
+  it("lets the offline reason wrap and expand the row, so it can be read", () => {
+    // A browser counts a placeholder that wraps in an empty box's height; the
+    // reason is long enough to wrap in the one-row slot.
+    vi.spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get").mockImplementation(function (
+      this: HTMLTextAreaElement,
+    ) {
+      if (this.value.length === 0) return 44;
+      return this.value.length > 40 ? 44 : Math.max(1, this.value.split("\n").length) * 22;
+    });
+    mock.state.hosts.host_ui = { online: false, name: "atlas" };
+    try {
+      const view = renderComposer(idle);
+      runAnimationFrames();
+      const input = textarea();
+      expect(input.placeholder).toContain("atlas");
+      expect(input.hasAttribute("data-reason")).toBe(true);
+      // Not cut to one line: the box is as tall as the reason's words.
+      expect(input.style.height).toBe("44px");
+      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+    } finally {
+      mock.state.hosts.host_ui = { online: true, name: "atlas" };
+    }
   });
 
   describe("with a suggestion offered in the empty box", () => {

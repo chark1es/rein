@@ -13373,10 +13373,13 @@ stop a turn or change the model, and its layout shifted as text came and went.
   grid, so the box is never remounted and keeps focus, selection and IME state. An offered
   suggestion is measured as the text it would become, as T3 does, so a long one expands the row;
   a plain placeholder stays one line with an ellipsis, so the empty pill is one row at 320 px and in
-  every language. The rule is decided again whenever the box's width changes without its text (the
-  screen turns, the microphone widens while it listens): under wrapped text the hidden one-row slot
-  moves by the same amount as the row, and a width change caused by the switch itself is only
-  noted.
+  every language. The reason the box can't send (offline, the reply waits in the outbox, ADR-093)
+  is measured like a suggestion instead, because cutting it would hide that the reply is held. The
+  rule is decided again whenever the box's width changes without its text (the screen turns, the
+  microphone widens while it listens): under wrapped text the hidden one-row slot moves by the
+  same amount as the row, or against the microphone's own change, which the box can't see; a
+  width change caused by the switch itself is only noted, and the re-layout runs once a frame,
+  outside the observers' callbacks.
 - **Send is always in its slot**, a 30 px circle in a 44 px target: faint when there is nothing to
   send, the accent when there is, with the queue, steer, goal or save glyph the desktop button
   shows.

@@ -479,7 +479,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // short one keeps the row, a long one expands it. A plain placeholder
     // never does.
     const empty = element.value.length === 0;
-    const offered = empty && suggestionShown.current && element.placeholder.length > 0;
+    const offered = empty && placeholderIsWords() && element.placeholder.length > 0;
     const contentHeight = (offered ? placeholderHeight(element) : element.scrollHeight) - padY;
     // The unwrapped width only matters for one line in the expanded row:
     // text that wraps (or a long paste) is decided by its height alone, and
@@ -518,7 +518,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // ellipsis instead).
     const empty = element.value.length === 0;
     const shown =
-      empty && suggestionShown.current
+      empty && placeholderIsWords()
         ? Math.max(element.scrollHeight, placeholderHeight(element))
         : empty && isPhone
           ? phoneBoxLine(element)
@@ -533,7 +533,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // biome-ignore lint/correctness/useExhaustiveDependencies: autosize reads the box itself; text and layout are what change it.
   useLayoutEffect(() => {
     if (isPhone) autosize();
-  }, [isPhone, text, phoneExpanded]);
+  }, [isPhone, text, phoneExpanded, disabledReason]);
 
   // The box's width changes without its text too: the screen turns, a window
   // is resized, the mic widens while it listens. The layout is decided again
@@ -542,24 +542,57 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // other.
   const autosizeRef = useRef(autosize);
   autosizeRef.current = autosize;
+  /** The phone's mic, whose width changes while it listens (its timer). */
+  const micRef = useRef<HTMLSpanElement | null>(null);
   useEffect(() => {
     const element = ref.current;
     if (!isPhone || !element || typeof ResizeObserver === "undefined") return;
+    // One re-layout per frame, after the observers have all reported: laying
+    // out inside their callback would resize what they watch in the same
+    // frame and the browser reports an undelivered-notifications loop.
+    let frame = 0;
+    const relayout = () => {
+      // A new width is a new decision: the text that expanded the row may
+      // fit the wider one now.
+      expandedFor.current = null;
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        autosizeRef.current();
+      });
+    };
     let last: PhoneBoxWidth | null = null;
-    const observer = new ResizeObserver((entries) => {
+    const boxObserver = new ResizeObserver((entries) => {
       const width = entries[entries.length - 1]?.contentRect.width ?? element.clientWidth;
       const current = { width, expanded: phoneExpandedRef.current };
       const resized = resizedCompactWidth(last, current, compactWidth.current);
       last = current;
       if (resized === null) return;
       compactWidth.current = resized;
-      // A new width is a new decision: the text that expanded the row may
-      // fit the wider one now.
-      expandedFor.current = null;
-      autosizeRef.current();
+      relayout();
     });
-    observer.observe(element);
-    return () => observer.disconnect();
+    boxObserver.observe(element);
+    // Under wrapped text the box keeps the full width while the mic grows or
+    // shrinks (dictation starting, then ending), so the box can't see it; the
+    // out-of-sight one-row slot changes by the mic's change, the other way.
+    // In the one row the box itself shrinks or grows and is measured afresh.
+    const mic = micRef.current;
+    let micWidth: number | null = null;
+    const micObserver = new ResizeObserver((entries) => {
+      const width = entries[entries.length - 1]?.contentRect.width ?? 0;
+      const previous = micWidth;
+      micWidth = width;
+      if (previous === null || Math.abs(previous - width) < 0.5) return;
+      if (!phoneExpandedRef.current || compactWidth.current <= 0) return;
+      compactWidth.current = Math.max(0, compactWidth.current - (width - previous));
+      relayout();
+    });
+    if (mic) micObserver.observe(mic);
+    return () => {
+      boxObserver.disconnect();
+      micObserver.disconnect();
+      if (frame) cancelAnimationFrame(frame);
+    };
   }, [isPhone]);
 
   // The harness's prediction of the next message (ADR-143), offered only in an
@@ -571,6 +604,15 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   });
   const suggestionShown = useRef(false);
   suggestionShown.current = suggestion.text !== null;
+  /**
+   * Whether the empty box's placeholder is words to read rather than a plain
+   * "Reply to …": an offered suggestion, or on a phone why the box can't send
+   * now (offline, the reply waits in the outbox). Those wrap and count for the
+   * phone's layout like text; a plain placeholder stays one line.
+   */
+  const reasonShown = useRef(false);
+  reasonShown.current = isPhone && disabledReason !== null;
+  const placeholderIsWords = () => suggestionShown.current || reasonShown.current;
   // A phone has no Tab or Escape key: it is told about the button instead.
   const announceWords = useCallback(
     (words: string) =>
@@ -1043,6 +1085,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       aria-label={replyTo}
       placeholder={disabledReason ?? (isPhone ? phoneGhost : null) ?? suggestion.text ?? replyTo}
       data-suggestion={suggestion.text !== null ? "" : undefined}
+      data-reason={isPhone && disabledReason !== null ? "" : undefined}
       disabled={!typable}
       {...editor.textareaProps}
       onInput={autosize}
@@ -1343,18 +1386,20 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
                 modelTrigger={phoneExpanded ? "name" : "icon"}
                 permission={phoneExpanded ? "icon" : "hidden"}
               />
-              <DictationButton
-                scope={`${summary.host}/${summary.thread_id}`}
-                target={ref}
-                onChange={(value) => {
-                  // Like typing: a recall the words land in becomes the draft.
-                  update(value);
-                  requestAnimationFrame(autosize);
-                }}
-                disabled={!writable}
-                active={!newThreadOpen}
-                size={20}
-              />
+              <span ref={micRef} className="q-ph-mic">
+                <DictationButton
+                  scope={`${summary.host}/${summary.thread_id}`}
+                  target={ref}
+                  onChange={(value) => {
+                    // Like typing: a recall the words land in becomes the draft.
+                    update(value);
+                    requestAnimationFrame(autosize);
+                  }}
+                  disabled={!writable}
+                  active={!newThreadOpen}
+                  size={20}
+                />
+              </span>
               {sendSlot}
             </div>
           </div>
