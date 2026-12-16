@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { ProjectCloneEvent, ScheduleEvent } from "@/gen";
+import type { HarnessModelCatalog, ProjectCloneEvent, ScheduleEvent } from "@/gen";
 import {
+  emitHarnessModelsFrame,
   emitProjectCloneFrame,
   emitScheduleFrame,
   frameMachine,
+  onHarnessModelsFrame,
   onProjectCloneFrame,
   onScheduleFrame,
   setFrameFront,
@@ -30,13 +32,24 @@ describe("frames from computers in the background (ADR-134)", () => {
     expect(heard).toHaveBeenCalledWith("studio");
   });
 
+  it("delivers a task's frames from every computer, naming it, for Settings' lists (ADR-159)", () => {
+    setFrameFront((source) => source === front);
+    setFrameMachine((source) => (source === studio ? "studio" : "local"));
+    const heard = vi.fn();
+    const off = onScheduleFrame((_, source) => heard(frameMachine(source, "local")));
+    emitScheduleFrame(studio, {} as ScheduleEvent);
+    emitScheduleFrame(front, {} as ScheduleEvent);
+    off();
+    expect(heard.mock.calls).toEqual([["studio"], ["local"]]);
+  });
+
   it("still keeps every other kind of frame to the computer in front", () => {
     setFrameFront((source) => source === front);
     const heard = vi.fn();
-    const off = onScheduleFrame(heard);
-    emitScheduleFrame(studio, {} as ScheduleEvent);
+    const off = onHarnessModelsFrame(heard);
+    emitHarnessModelsFrame(studio, {} as HarnessModelCatalog);
     expect(heard).not.toHaveBeenCalled();
-    emitScheduleFrame(front, {} as ScheduleEvent);
+    emitHarnessModelsFrame(front, {} as HarnessModelCatalog);
     off();
     expect(heard).toHaveBeenCalledTimes(1);
   });

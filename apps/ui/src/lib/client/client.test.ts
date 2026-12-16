@@ -1077,7 +1077,10 @@ describe("ReinClient", () => {
       // Another client is in front: this one is kept in the background.
       setFrameFront((source) => source !== client);
       send();
-      expect(seen).toEqual([]);
+      // Only task frames come from a computer in the background: Settings
+      // lists every computer's tasks (ADR-159).
+      expect(seen).toEqual(["schedule"]);
+      seen.length = 0;
       setFrameFront((source) => source === client);
       send();
       expect(seen).toEqual(["usage:schedule_changed", "models", "schedule", "limits"]);
