@@ -6168,6 +6168,14 @@ dl.q-tool-io-in {
   flex-basis: 0;
   min-width: 12rem;
 }
+.q-move-bar .q-resume-text {
+  overflow-wrap: anywhere;
+}
+@media (pointer: coarse) {
+  .q-move-bar .q-resume-act {
+    min-height: 44px;
+  }
+}
 .q-restart-ic {
   flex: none;
   color: var(--fg-3);
