@@ -24,6 +24,9 @@ All notable changes to rein are recorded here. The format follows
   so the thread keeps showing that it is working instead of turning red as Failed (and counting
   as needing you) until the turn ends. The tool's row still says it failed, quietly, with a faint
   tint on its icon. Only an error of the turn itself shows the thread as failed.
+- **CLIProxyAPI works outside rein.** Routing Codex, Claude Code or OpenCode with an access key
+  updates the files other tools on that computer read, so they can use the proxy without asking
+  you to sign in again. Turn routing off to restore your previous sign-in.
 
 ## 2.7.0 — 2026-12-15
 

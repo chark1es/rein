@@ -13465,3 +13465,32 @@ sidebar beside them.
 - A daemon without memory still hides Settings → Memory (ADR-085), so nothing new appears there.
 - Any later page that belongs to Settings joins `isSettingsRoute` rather than adding its own
   checks to the sidebar and the Esc handler.
+
+## ADR-171: CLIProxyAPI routing follows the harness's sign-in on this computer
+
+**Status:** Accepted
+
+A terminal or IDE that starts a CLI independently cannot see the environment rein gives its
+own child processes (ADR-015). T3 Code, for example, asks Codex's app-server for the account
+in its Codex home. A routed session in rein could work while that app-server asked for a login.
+
+The production daemon now mirrors the winning profile and selected access key (ADR-058) into
+the native user files for Codex, Claude Code and OpenCode. The admin request still names only
+the profile, harness and key id. The daemon resolves fixed filenames on its own computer.
+A test or embedded service must explicitly supply a home to opt into file writes.
+
+- Codex uses its built-in OpenAI provider and file-based API key. Claude Code reads gateway
+  credentials from settings. OpenCode gets a separate provider and auth entry. OpenCode 2
+  also needs the key in the provider settings for a standalone server.
+- These files necessarily expose the selected client key to other programs running as the
+  user. The daemon keeps its own secret store (ADR-016) and never copies a management key.
+  Keyless routes cannot safely replace a personal credential. Antigravity accepts a Gemini
+  key through the environment only. Both retain their session recipes.
+- The profile store prepares changes for all affected harnesses under the same write lock as
+  the metadata change. An owner-only backup precedes the first edit. Each file is replaced
+  atomically. A failed save rolls back in reverse order. Startup reconciles each harness
+  independently, using the original backup until routing ends. A corrupt file must leave
+  the daemon available to fix other profiles.
+- Restore only the fields rein changed, using the original bytes when unrelated settings
+  are unchanged. Paths in a backup must match the daemon's current destinations and never
+  direct a write. See [the file list and undo instructions](cliproxyapi.md#using-the-same-sign-in-outside-rein).
