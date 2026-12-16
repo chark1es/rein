@@ -113,4 +113,31 @@ mod tests {
             assert!(!is_context_overflow(message));
         }
     }
+
+    #[test]
+    fn claude_terminal_reasons_report_context_even_with_empty_results() {
+        for reason in ["prompt_too_long", "blocking_limit"] {
+            let mut parser = crate::ClaudeStreamParser::new();
+            let events = parser.push_line(
+                &json!({"type":"result","is_error":true,"terminal_reason":reason,"result":""})
+                    .to_string(),
+            );
+            assert!(events.iter().any(|event| matches!(event,crate::HarnessEvent::Error {message,..} if is_context_overflow(message))), "{events:?}");
+        }
+        let mut parser = crate::ClaudeStreamParser::new();
+        let rate = parser
+            .push_line(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}}"#);
+        assert!(
+            rate.iter()
+                .any(|event| matches!(event, crate::HarnessEvent::LimitHit { .. }))
+        );
+        let events = parser.push_line(
+            r#"{"type":"result","is_error":true,"terminal_reason":"blocking_limit","result":""}"#,
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, crate::HarnessEvent::Error { .. }))
+        );
+    }
 }

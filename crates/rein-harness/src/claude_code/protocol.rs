@@ -1183,7 +1183,11 @@ impl ClaudeStreamParser {
     }
 
     fn on_result(&mut self, frame: ResultFrame) -> Vec<HarnessEvent> {
-        let is_error = frame.is_error;
+        let context_full = matches!(
+            frame.terminal_reason.as_deref(),
+            Some("prompt_too_long" | "blocking_limit")
+        );
+        let is_error = frame.is_error || context_full;
         let usage = frame
             .usage
             .as_ref()
@@ -1204,6 +1208,13 @@ impl ClaudeStreamParser {
                 events.push(HarnessEvent::LimitHit {
                     reset_at: signal.reset_at,
                     auto_resume: signal.reset_at.is_some(),
+                });
+            } else if context_full && !self.limit_seen {
+                // A blocking limit can also be a quota refusal. A rate event
+                // or a reset reported in the result takes precedence.
+                events.push(HarnessEvent::Error {
+                    message: "Context window exceeded".into(),
+                    retryable: true,
                 });
             } else if !self.error_seen && !self.limit_seen && !text.trim().is_empty() {
                 events.push(HarnessEvent::Error {
@@ -1773,6 +1784,8 @@ struct UserMessage {
 
 #[derive(Debug, Default, Deserialize)]
 struct ResultFrame {
+    #[serde(default)]
+    terminal_reason: Option<String>,
     #[serde(default)]
     subtype: Option<String>,
     #[serde(default)]
