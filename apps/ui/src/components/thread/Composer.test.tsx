@@ -3736,6 +3736,30 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
     expect(textarea()).toBe(input);
   });
 
+  it("keeps a long paste scrolled to its end in the expanded row", () => {
+    const view = renderComposer();
+    const input = textarea();
+    fireEvent.change(input, { target: { value: "first line\nsecond line" } });
+    expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+    // Measuring the unwrapped width squeezes the box, which a browser
+    // answers by scrolling it back to its first line.
+    const squeezed = vi
+      .spyOn(HTMLTextAreaElement.prototype, "scrollWidth", "get")
+      .mockImplementation(function (this: HTMLTextAreaElement) {
+        this.scrollTop = 0;
+        return 0;
+      });
+    const pasted = ["one", "two", "three", "four", "five", "six"].join("\n");
+    // The browser has scrolled the caret's line (the last) into view.
+    input.scrollTop = 44;
+    fireEvent.change(input, { target: { value: pasted } });
+    runAnimationFrames();
+    expect(input.scrollTop).toBe(44);
+    // Six lines wrap by their height alone: nothing squeezes the box.
+    expect(squeezed).not.toHaveBeenCalled();
+    expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+  });
+
   it("stays one row for an empty box", () => {
     const view = renderComposer();
     fireEvent.change(textarea(), { target: { value: "a\nb" } });

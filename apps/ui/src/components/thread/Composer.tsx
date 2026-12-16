@@ -99,7 +99,13 @@ import {
 } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { composerMessage } from "./composerMessage";
-import { boxMetrics, phoneBoxCap, phoneRowExpanded, unwrappedWidth } from "./phoneComposer";
+import {
+  boxMetrics,
+  phoneBoxCap,
+  phoneRowExpanded,
+  unwrappedWidth,
+  wrapsByHeight,
+} from "./phoneComposer";
 import { ThreadControls } from "./ThreadControls";
 import { useComposerBox, useComposerEditor } from "./useComposerEditor";
 import { FileDropOverlay, useFileDrop } from "./useFileDrop";
@@ -460,12 +466,18 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const { lineHeight, padX, padY } = boxMetrics(element);
     const expanded = phoneExpandedRef.current;
     if (!expanded) compactWidth.current = Math.max(0, element.clientWidth - padX);
+    const contentHeight = element.scrollHeight - padY;
+    // The unwrapped width only matters for one line in the expanded row:
+    // text that wraps (or a long paste) is decided by its height alone, and
+    // the measurement is skipped rather than run for nothing.
+    const needsWidth =
+      expanded && element.value.length > 0 && !wrapsByHeight(contentHeight, lineHeight);
     const next = phoneRowExpanded({
       hasText: element.value.length > 0,
       expanded,
       lineHeight,
-      contentHeight: element.scrollHeight - padY,
-      naturalWidth: expanded && element.value.length > 0 ? unwrappedWidth(element) : 0,
+      contentHeight,
+      naturalWidth: needsWidth ? unwrappedWidth(element) : 0,
       compactWidth: compactWidth.current,
     });
     if (next === expanded) return;

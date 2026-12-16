@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { COLLAPSE_SLACK, type PhoneRowMeasure, phoneRowExpanded } from "./phoneComposer";
+import {
+  COLLAPSE_SLACK,
+  type PhoneRowMeasure,
+  phoneRowExpanded,
+  unwrappedWidth,
+} from "./phoneComposer";
 
 const LINE = 22;
 
@@ -44,5 +49,29 @@ describe("the phone composer's layout rule (ADR-165)", () => {
 
   it("never expands on width alone from one row: wrapping decides that", () => {
     expect(phoneRowExpanded(measure({ naturalWidth: 400 }))).toBe(false);
+  });
+});
+
+describe("measuring the phone box's unwrapped width", () => {
+  it("puts the box back where it was scrolled to", () => {
+    // A browser scrolls a box squeezed to no width back to its first line.
+    let scrollTop = 110;
+    const style = { whiteSpace: "", width: "120px", minWidth: "", paddingInline: "" };
+    const box = {
+      style,
+      get scrollTop() {
+        return scrollTop;
+      },
+      set scrollTop(value: number) {
+        scrollTop = value;
+      },
+      get scrollWidth() {
+        scrollTop = 0;
+        return style.whiteSpace === "pre" ? 240 : 120;
+      },
+    } as unknown as HTMLTextAreaElement;
+    expect(unwrappedWidth(box)).toBe(240);
+    expect(scrollTop).toBe(110);
+    expect(style).toEqual({ whiteSpace: "", width: "120px", minWidth: "", paddingInline: "" });
   });
 });

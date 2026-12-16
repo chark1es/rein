@@ -34,11 +34,15 @@ export type PhoneRowMeasure = {
   compactWidth: number;
 };
 
+/** More than a line and a half: the text wraps (or holds a line break). */
+export function wrapsByHeight(contentHeight: number, lineHeight: number): boolean {
+  return contentHeight > lineHeight * 1.5;
+}
+
 /** Whether the phone composer shows the text above a toolbar row. */
 export function phoneRowExpanded(measure: PhoneRowMeasure): boolean {
   if (!measure.hasText) return false;
-  // More than a line and a half: the text wraps (or holds a line break).
-  if (measure.contentHeight > measure.lineHeight * 1.5) return true;
+  if (wrapsByHeight(measure.contentHeight, measure.lineHeight)) return true;
   // One line at the full width: stay expanded while it would still wrap in
   // the one-row slot, so collapsing never makes it wrap and expand again.
   return (
@@ -82,6 +86,9 @@ export function phoneBoxCap(element: HTMLTextAreaElement): number {
  */
 export function unwrappedWidth(element: HTMLTextAreaElement): number {
   const { whiteSpace, width, minWidth, paddingInline } = element.style;
+  // Squeezing the box to no width scrolls it back to its first line; the
+  // person's place (the caret's line after a long paste) comes back after.
+  const { scrollTop } = element;
   element.style.whiteSpace = "pre";
   element.style.width = "0px";
   element.style.minWidth = "0px";
@@ -91,5 +98,6 @@ export function unwrappedWidth(element: HTMLTextAreaElement): number {
   element.style.width = width;
   element.style.minWidth = minWidth;
   element.style.paddingInline = paddingInline;
+  element.scrollTop = scrollTop;
   return measured;
 }
