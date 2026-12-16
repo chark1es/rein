@@ -54,6 +54,8 @@
     "noHarness": "未检测到 harness",
     "detectingHarnesses": "正在检测 harness…",
     "checkingModes": "正在检查权限模式…",
+    "noCompatibleMode": "此智能体没有兼容的权限模式。请选择其他 harness。",
+    "uncheckedModes": "rein 无法检查此智能体的权限模式。将请求使用“{{actual}}”。",
     "modeFallback": "此 harness 不支持“{{requested}}”。此线程将使用“{{actual}}”。",
     "agentMode": "此智能体自行管理权限。rein 将使用“{{actual}}”而非“{{requested}}”。",
     "installHarnessFirst": "请先安装一个 harness 再开始对话。",

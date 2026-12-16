@@ -676,8 +676,8 @@ export function NewThreadView() {
       ? (selectedAgent?.name ?? t("newThread.agent.theAgent"))
       : HARNESS_LABELS[harness],
   );
-  // Only a mode rein can actually select is offered; an agent that names its
-  // own modes is left alone.
+  // Keep the raw catalogue too: an empty list and unmappable ids lead to
+  // different start rules in the ACP adapter.
   const agentModes = acpModeChoices(probe, probeFailed, selectedAgent?.modes);
   const runtimeModeChoices =
     harness === "acp" ? threadModeChoices("acp", agentModes) : threadModeChoices(harness);
@@ -689,17 +689,33 @@ export function NewThreadView() {
   const fixedMode =
     activeStart?.mode ??
     (savedStart ? (savedStart.input.runtimeMode ?? "approval_required") : null);
-  const waitingForModes = !fixedMode && !offered && harness === "acp" && !probe && !probeFailed;
-  const runtimeMode =
-    fixedMode ?? (offered ? preferredMode : (runtimeModeChoices[0]?.value ?? "approval_required"));
-  const modeNote = waitingForModes
+  const newAgentStart = !fixedMode && harness === "acp";
+  const waitingForModes = newAgentStart && !offered && !probe && !probeFailed;
+  // With no catalogue a fresh session can request Approval required (no
+  // mode change). With a nonempty catalogue the daemon requires a match.
+  const incompatibleModes =
+    newAgentStart && !waitingForModes && agentModes.length > 0 && runtimeModeChoices.length === 0;
+  const uncheckedModes = newAgentStart && probeFailed && agentModes.length === 0;
+  const modeBlock = waitingForModes
     ? t("newThread.checkingModes")
-    : !fixedMode && runtimeMode !== preferredMode
-      ? t(runtimeModeChoices.length ? "newThread.modeFallback" : "newThread.agentMode", {
-          requested: modeLabel(preferredMode),
-          actual: modeLabel(runtimeMode),
-        })
+    : incompatibleModes
+      ? t("newThread.noCompatibleMode")
       : null;
+  const runtimeMode =
+    fixedMode ??
+    (offered || waitingForModes
+      ? preferredMode
+      : (runtimeModeChoices[0]?.value ?? "approval_required"));
+  const modeNote =
+    modeBlock ??
+    (uncheckedModes
+      ? t("newThread.uncheckedModes", { actual: modeLabel(runtimeMode) })
+      : !fixedMode && runtimeMode !== preferredMode
+        ? t(runtimeModeChoices.length ? "newThread.modeFallback" : "newThread.agentMode", {
+            requested: modeLabel(preferredMode),
+            actual: modeLabel(runtimeMode),
+          })
+        : null);
   // The levels come from the chosen model as the harness listed it. A
   // configured agent's probe names the levels of its session's default model
   // only.
@@ -936,7 +952,7 @@ export function NewThreadView() {
   // gate it; they gate only a fresh start.
   const disabledReason =
     (savedStart ? null : attachments.blockedReason) ??
-    (waitingForModes ? modeNote : null) ??
+    modeBlock ??
     (offline
       ? t("newThread.reconnectToStart")
       : !boundHost || !hostEligible(boundHost)
@@ -1060,7 +1076,7 @@ export function NewThreadView() {
       await resendSaved(savedStart);
       return;
     }
-    if (waitingForModes || attachments.blockedReason) return;
+    if (modeBlock !== null || attachments.blockedReason) return;
     if (!preset) return;
     // Cmd+Enter with no host yet: nothing has been committed or saved.
     const session = draftSession();
@@ -1516,12 +1532,12 @@ export function NewThreadView() {
 
   // The permission mode. T3 Code shows a draft's in the row under the
   // composer; a phone keeps it beside the model, as in a thread's composer.
-  const permission = waitingForModes ? null : (
+  const permission = incompatibleModes ? null : (
     <PermissionPicker
       allowReselect
       modes={runtimeModeChoices}
       value={runtimeMode}
-      disabled={fixedMode !== null}
+      disabled={fixedMode !== null || waitingForModes || uncheckedModes}
       onChange={(mode) => {
         draftSession().pickMode(mode);
         setPickedMode(mode);

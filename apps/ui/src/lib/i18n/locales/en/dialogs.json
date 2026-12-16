@@ -54,6 +54,8 @@
     "noHarness": "No harness detected",
     "detectingHarnesses": "Detecting harnesses…",
     "checkingModes": "Checking permission modes…",
+    "noCompatibleMode": "This agent offers no compatible permission mode. Choose another harness.",
+    "uncheckedModes": "rein couldn’t check this agent’s permission modes. It will request {{actual}}.",
     "modeFallback": "This harness doesn’t offer {{requested}}. This thread will use {{actual}}.",
     "agentMode": "This agent manages its own permissions. rein will use {{actual}} instead of {{requested}}.",
     "installHarnessFirst": "Install a harness to start a thread.",
