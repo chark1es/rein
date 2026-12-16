@@ -628,6 +628,14 @@
   .q-ph-text textarea::placeholder {
     color: var(--fg-3);
   }
+  /* Focus shows on the pill's edge, as the desktop composer's does, not as a
+     square ring inside it. */
+  .q-ph-text textarea:focus-visible {
+    outline: none;
+  }
+  .q-ph-pill:has(textarea:focus) {
+    border-color: var(--focus);
+  }
   .q-ph-pill[data-expanded] .q-ph-text textarea {
     padding: 10px 14px 4px;
   }
