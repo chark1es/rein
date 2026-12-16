@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { requestComposerPicker } from "@/lib/composerPickers";
 import { ensureNamespaces } from "@/lib/i18n";
 
-import { installPopupStubs } from "@/test/popups";
+import { installPopupStubs, stubPhoneLayout } from "@/test/popups";
 
 import { resetFavoritesForTest } from "./favorites";
 import { type ModelProvider, ModelSelector } from "./ModelSelector";
@@ -145,6 +145,53 @@ describe("ModelSelector", () => {
     await waitFor(() => expect(panelOpen()).toBe(false));
   });
 
+  it("keeps a tapped model focused in the phone sheet until Done", async () => {
+    stubPhoneLayout(true);
+    try {
+      render(<StatefulPicker />);
+      const trigger = screen.getByRole("button", { name: /^Model:/ });
+      openPanel();
+      const panel = await screen.findByRole("dialog", { name: "Model" });
+      expect(panel.getAttribute("data-presentation")).toBe("sheet");
+      const row = within(panel).getByRole("option", { name: /Model B/ });
+      await act(async () => {
+        fireEvent(row, new PointerEvent("click", { bubbles: true, pointerType: "touch" }));
+      });
+      expect(row.getAttribute("aria-checked")).toBe("true");
+      expect(document.activeElement).toBe(row);
+      fireEvent.keyDown(row, { key: "ArrowUp" });
+      const search = within(panel).getByRole("combobox");
+      expect(document.activeElement).toBe(search);
+      fireEvent.keyDown(search, { key: "Enter" });
+      expect(
+        within(panel)
+          .getByRole("option", { name: /Model A/ })
+          .getAttribute("aria-checked"),
+      ).toBe("true");
+      fireEvent.click(within(panel).getByRole("button", { name: "Done" }));
+      await waitFor(() => expect(trigger.getAttribute("aria-expanded")).toBe("false"));
+    } finally {
+      stubPhoneLayout(false);
+    }
+  });
+
+  it("marks a custom alias as current and keeps the search editable", async () => {
+    render(<StatefulPicker />);
+    openPanel();
+    const search = screen.getByRole("combobox");
+    fireEvent.change(search, { target: { value: "custom-id" } });
+    const alias = screen.getByRole("option", { name: /Use “custom-id”/ });
+    await act(async () => {
+      fireEvent.click(alias);
+    });
+    expect(alias.getAttribute("aria-checked")).toBe("true");
+    expect(alias.querySelector(".lucide-check")).not.toBeNull();
+    fireEvent.change(search, { target: { value: "other-id" } });
+    expect(
+      screen.getByRole("option", { name: /Use “other-id”/ }).getAttribute("aria-checked"),
+    ).toBe("false");
+  });
+
   it("names the harness, model and level on its trigger", () => {
     renderSelector({ effort: "high" });
     const trigger = screen.getByRole("button", { name: /^Model:/ });
@@ -160,9 +207,10 @@ describe("ModelSelector", () => {
       "true",
     );
     fireEvent.click(screen.getByRole("button", { name: "Codex" }));
-    fireEvent.click(screen.getByRole("option", { name: /GPT X/ }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("option", { name: /GPT X/ }));
+    });
     expect(props.onPick).toHaveBeenCalledWith("codex", "gpt-x", "harness");
-    await act(async () => {});
     expect(panelOpen()).toBe(true);
   });
 
@@ -224,12 +272,13 @@ describe("ModelSelector", () => {
     fireEvent.click(screen.getByRole("button", { name: "Favorites" }));
     expect(screen.getByRole("option", { name: /Model B/ }).textContent).toContain("Claude Code");
 
-    fireEvent.keyDown(document.querySelector("[data-model-selector]") as Element, {
-      key: "1",
-      ctrlKey: true,
+    await act(async () => {
+      fireEvent.keyDown(document.querySelector("[data-model-selector]") as Element, {
+        key: "1",
+        ctrlKey: true,
+      });
     });
     expect(props.onPick).toHaveBeenCalledWith("claude_code", "model-b", "harness");
-    await act(async () => {});
     expect(panelOpen()).toBe(true);
   });
 
@@ -282,14 +331,15 @@ describe("ModelSelector", () => {
     expect(screen.getByRole("option", { name: /GPT X/ }).textContent).toMatch(/1/);
 
     // AZERTY: the key printed 1 sends "&" without Shift, "1" with it.
-    fireEvent.keyDown(document.querySelector("[data-model-selector]") as Element, {
-      key: "1",
-      code: "Digit1",
-      ctrlKey: true,
-      shiftKey: true,
+    await act(async () => {
+      fireEvent.keyDown(document.querySelector("[data-model-selector]") as Element, {
+        key: "1",
+        code: "Digit1",
+        ctrlKey: true,
+        shiftKey: true,
+      });
     });
     expect(props.onPick).toHaveBeenCalledWith("codex", "gpt-x", "harness");
-    await act(async () => {});
     expect(panelOpen()).toBe(true);
   });
 

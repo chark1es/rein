@@ -117,6 +117,7 @@ beforeAll(installPopupStubs);
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  resetModelStoreForTests({ loaded: true });
   mock.agents = [];
   mock.rows = [];
   mock.loaded = false;
@@ -368,6 +369,67 @@ describe("ThreadControls", () => {
     expect(listed).toEqual([expect.stringContaining("m-1"), expect.stringContaining("m-3")]);
   });
 
+  it("shows the pending model and its controls immediately, then restores a refused choice", async () => {
+    let answer!: (ok: boolean) => void;
+    mock.actions.setThreadModel.mockReturnValueOnce(
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+    );
+    resetModelStoreForTests({
+      loaded: true,
+      catalogs: {
+        codex: {
+          harness: "codex",
+          status: "ready",
+          source: { kind: "harness" },
+          models: [
+            {
+              id: "gpt-a",
+              display_name: null,
+              description: null,
+              is_default: true,
+              efforts: ["low"],
+            },
+            {
+              id: "gpt-b",
+              display_name: null,
+              description: null,
+              is_default: false,
+              efforts: ["high"],
+            },
+          ],
+          fetched_at: "2026-12-16T00:00:00Z",
+          error: null,
+          refreshing: false,
+          revision: 1,
+        },
+      },
+    });
+    render(
+      <ThreadControls
+        summary={summary({
+          harness: "codex",
+          model: "gpt-a",
+          fast_available: false,
+          fast_models: { "gpt-b": true },
+        })}
+      />,
+    );
+    openModelPanel();
+    const row = screen.getByRole("option", { name: /gpt-b/ });
+    fireEvent.click(row);
+    expect(row.getAttribute("aria-checked")).toBe("true");
+    expect(levelsOffered()).toEqual(["High"]);
+    expect(speedRow()).toBeTruthy();
+    await act(async () => {
+      answer(false);
+    });
+    expect(row.getAttribute("aria-checked")).toBe("false");
+    expect(levelsOffered()).toEqual(["Low"]);
+    expect(speedRow()).toBeNull();
+  });
+
   it("switches to a listed model, or to an id typed into the search", async () => {
     render(
       <ThreadControls
@@ -375,13 +437,11 @@ describe("ThreadControls", () => {
       />,
     );
     openModelPanel();
-    fireEvent.click(screen.getByRole("option", { name: /gpt-b/ }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("option", { name: /gpt-b/ }));
+    });
     expect(mock.actions.setThreadModel).toHaveBeenCalledWith("th_1", "gpt-b");
-    await waitFor(() =>
-      expect(screen.queryByRole("combobox", { name: "Search Codex models" })).toBeNull(),
-    );
-
-    openModelPanel();
+    expect(screen.getByRole("option", { name: /gpt-b/, selected: true })).toBeTruthy();
     const search = screen.getByRole("combobox", { name: "Search Codex models" });
     fireEvent.change(search, { target: { value: "my-alias" } });
     fireEvent.click(screen.getByRole("option", { name: /Use “my-alias”/ }));

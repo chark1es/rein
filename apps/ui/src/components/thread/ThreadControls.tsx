@@ -150,11 +150,34 @@ export function ThreadControls({
   // effort levels before a session reports them.
   const detected =
     catalogs[catalogKey(summary.harness, summary.agent_id ?? null)]?.models ?? NO_MODELS;
+  const providerKey = summary.harness === "acp" ? `acp:${summary.agent_id ?? ""}` : summary.harness;
+  // Preview just the last in-flight choice. A refusal restores the daemon's
+  // selection, and an earlier reply cannot clear a more recent pick.
+  const [picking, setPicking] = useState<{
+    threadId: string;
+    provider: string;
+    model: string;
+  } | null>(null);
+  const preview =
+    picking?.threadId === summary.thread_id &&
+    picking.provider === providerKey &&
+    picking.model !== summary.model
+      ? picking.model
+      : null;
+  const changeModel = async (model: string) => {
+    const request = { threadId: summary.thread_id, provider: providerKey, model };
+    setPicking(request);
+    try {
+      return await setThreadModel(summary.thread_id, model);
+    } finally {
+      setPicking((latest) => (latest === request ? null : latest));
+    }
+  };
   // A label only: what the session reported running (an agent's own model
   // on a thread left on its default), else the selection, else for a thread
   // on the placeholder the harness's reported default. A pick is compared
   // with the selection, `summary.model`, which is all that is ever sent.
-  const model = shownModel(summary.model, detected, summary.reported_model);
+  const model = preview ?? shownModel(summary.model, detected, summary.reported_model);
   const modes = threadModeChoices(
     summary.harness,
     agent?.modes.map((mode) => mode.id),
@@ -165,15 +188,21 @@ export function ThreadControls({
   const chosen = detectedModel(detected, model);
   const efforts = threadEffortChoices(
     summary.harness,
-    summary.harness === "acp" ? reportedEfforts(summary) : (summary.reasoning_efforts ?? []),
+    summary.harness === "acp"
+      ? reportedEfforts(summary)
+      : preview
+        ? undefined
+        : summary.reasoning_efforts,
     modelEffortsOf(chosen),
     isDefaultModelChoice(model, detected) ? agent?.efforts : undefined,
   );
   // No level chosen runs the model's own default: show that one as chosen.
-  const effort = summary.reasoning_effort ?? keptEffort(chosen?.default_effort ?? null, efforts);
-  const fastOffered = threadFastSupported(summary);
+  const effort =
+    (preview ? keptEffort(summary.reasoning_effort ?? null, efforts) : summary.reasoning_effort) ??
+    keptEffort(chosen?.default_effort ?? null, efforts);
+  const fastAvailable = preview ? summary.fast_models?.[preview] : summary.fast_available;
+  const fastOffered = preview ? fastAvailable === true : threadFastSupported(summary);
   const harnessName = threadHarnessLabel(summary.harness, agent?.name || summary.agent_id);
-  const providerKey = summary.harness === "acp" ? `acp:${summary.agent_id ?? ""}` : summary.harness;
   const viaProxy = t("controls.viaProxy");
   // A switch happens between turns; the daemon refuses one before that.
   const busy = summary.active_turn_id != null || summary.queued_count > 0;
@@ -350,7 +379,7 @@ export function ThreadControls({
         onPick={(key, picked) => {
           const next = picked.trim();
           if (key === providerKey) {
-            if (next && next !== summary.model) void setThreadModel(summary.thread_id, next);
+            if (next && next !== (preview ?? summary.model)) return changeModel(next);
             return;
           }
           const target = providers.find((entry) => entry.key === key);
@@ -378,7 +407,7 @@ export function ThreadControls({
           onChange: (fast) => void setThreadFast(summary.thread_id, fast),
           note: fastOffered
             ? t("controls.fastHint")
-            : summary.fast_available === false
+            : fastAvailable === false
               ? t("controls.noFastTier")
               : t("controls.unknownFastTier"),
         }}
