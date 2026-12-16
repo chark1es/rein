@@ -28,12 +28,12 @@ import {
 } from "@/features/models/modelChoice";
 import { catalogKey, useModels } from "@/features/models/modelStore";
 import { useProjects } from "@/features/projects/store";
-import { type ComputerModels, computerModels } from "@/features/subagents/remoteSubagents";
 import {
   EachComputer,
   type SettingsComputer,
   storeForComputer,
 } from "@/features/settingsScope/ScopedPage";
+import { type ComputerModels, computerModels } from "@/features/subagents/remoteSubagents";
 import type {
   HarnessKind,
   HarnessModelCatalog,
