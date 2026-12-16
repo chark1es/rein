@@ -667,7 +667,7 @@ impl ImportedOrigin {
 ///
 /// Read back from the journaled items when a handoff needs it, so the imported
 /// origin does not hold a second copy of the transcript.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ImportedMessage {
     /// Who authored it.
     pub role: rein_protocol::MessageRole,

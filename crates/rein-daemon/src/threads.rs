@@ -757,15 +757,7 @@ pub struct ForkedThread {
 }
 
 /// One saved message of a conversation being imported.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ImportedThreadMessage {
-    /// Who authored it.
-    pub role: rein_protocol::MessageRole,
-    /// Text, already redacted.
-    pub text: String,
-    /// When it was written in the source conversation.
-    pub at: DateTime<Utc>,
-}
+pub use crate::journal::ImportedMessage as ImportedThreadMessage;
 
 /// A thread built from a saved conversation instead of a first prompt.
 #[derive(Clone, Debug)]
