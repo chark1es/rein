@@ -3591,12 +3591,13 @@ class MockDaemon {
       case "move_thread_to_computer": {
         const entry = this.threads.get(body.thread_id);
         if (!entry) return;
-        entry.summary = {
-          ...entry.summary,
-          computer_move:
-            body.type === "cancel_thread_move"
-              ? undefined
-              : {
+        const { computer_move: _previous, ...rest } = entry.summary;
+        entry.summary =
+          body.type === "cancel_thread_move"
+            ? rest
+            : {
+                ...rest,
+                computer_move: {
                   id: "mock-move",
                   computer: body.computer,
                   name: body.computer === MOCK_ATLAS_MACHINE_ID ? "atlas" : "orion",
@@ -3605,7 +3606,7 @@ class MockDaemon {
                     ? { state: "pending" }
                     : { state: "failed", reason: "dirty" },
                 },
-        };
+              };
         this.ok(frame.id, { type: "thread_moved", summary: entry.summary });
         this.emit(body.thread_id, { type: "thread_upserted", ...entry.summary });
         return;

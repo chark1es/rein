@@ -1,5 +1,5 @@
 import { MonitorIcon } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { ComputerMove } from "@/gen";
 import { openThread, sliceFor, threadTarget, useApp } from "@/lib/store/appStore";
@@ -20,9 +20,16 @@ export function ComputerMoveBanner({ id, move }: { id: string; move: ComputerMov
       : null;
   });
   const enabled = useApp((state) => state.threadMoves);
+  // Follow a move we watched. Reopening the read-only source later must
+  // leave it open, including when its computer comes back online.
+  const watching = useRef<string | null>(null);
   useEffect(() => {
-    if (target) openThread(target);
-  }, [target]);
+    if (move.phase.state !== "departed") watching.current = move.id;
+    if (target && watching.current === move.id) {
+      watching.current = null;
+      openThread(target);
+    }
+  }, [target, move.id, move.phase.state]);
   async function keep() {
     setSaving(true);
     try {

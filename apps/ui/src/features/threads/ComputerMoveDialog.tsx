@@ -29,7 +29,10 @@ export function ComputerMoveDialog({ id }: { id: string }) {
     JSON.stringify(reachableMachines(state).map((entry) => entry.id)),
   );
   const connected = new Set<string>(JSON.parse(online));
-  const source = useApp((state) => threadTarget(id, state).client);
+  const source = useApp((state) => {
+    const { key, client } = threadTarget(id, state);
+    return reachableMachines(state).some((entry) => entry.key === key) ? client : null;
+  });
   const sourceName = useApp(
     (state) => state.machines[threadTarget(id, state).key ?? ""]?.name ?? "",
   );
@@ -56,7 +59,7 @@ export function ComputerMoveDialog({ id }: { id: string }) {
     ) ?? [];
   const chosen =
     eligible.find((target) => target.computer === computer) ??
-    (eligible.length === 1 ? eligible[0] : undefined);
+    (!computer && eligible.length === 1 ? eligible[0] : undefined);
   const path =
     chosen?.projects.length === 1
       ? chosen.projects[0]
@@ -137,13 +140,15 @@ export function ComputerMoveDialog({ id }: { id: string }) {
                 {t("computerMove.offline")}
               </p>
             ) : null}
-            {options && !eligible.length && !failed ? (
+            {options && (!source || !eligible.length) && !failed ? (
               <p className="q-field-note m-0">
                 {options.reason
                   ? t(`computerMove.${options.reason}`, { computer: sourceName })
                   : options.targets.some((target) => !target.reason)
                     ? t("computerMove.needBoth")
-                    : t("computerMove.noTargets")}
+                    : options.targets.length === 0
+                      ? t("computerMove.noTargets")
+                      : null}
               </p>
             ) : null}
             {options?.targets.map((target) =>

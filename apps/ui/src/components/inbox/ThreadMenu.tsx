@@ -340,16 +340,6 @@ export function ThreadMenuItems({
                 {t("menu.moveToProject")}
               </MenuItem>
             ) : null}
-            {move !== "hidden" ? (
-              <MenuItem
-                icon={<MonitorIcon />}
-                disabled={move !== "ready"}
-                description={move === "offline" ? t("computerMove.needBoth") : undefined}
-                onSelect={() => showComputerMove(id)}
-              >
-                {t("computerMove.menu")}
-              </MenuItem>
-            ) : null}
             {canTurnIntoProject(thread) ? (
               <MenuItem icon={<FolderPlusIcon />} onSelect={() => void turnChatIntoProject(id)}>
                 {t("menu.turnIntoProject")}
@@ -357,6 +347,16 @@ export function ThreadMenuItems({
             ) : null}
           </MenuGroup>
         </>
+      ) : null}
+      {move !== "hidden" ? (
+        <MenuItem
+          icon={<MonitorIcon />}
+          disabled={move !== "ready"}
+          description={move === "offline" ? t("computerMove.needBoth") : undefined}
+          onSelect={() => showComputerMove(id)}
+        >
+          {t("computerMove.menu")}
+        </MenuItem>
       ) : null}
       {model.share ? (
         <>
