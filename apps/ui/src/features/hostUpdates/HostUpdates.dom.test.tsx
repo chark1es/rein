@@ -30,7 +30,7 @@ vi.mock("./hostUpdateStore", async (original) => {
   return { ...real, updateMachine: update };
 });
 
-import { HostUpdateConfirm, HostVersionCell } from "./HostUpdates";
+import { HarnessRunNotice, HostUpdateConfirm, HostVersionCell } from "./HostUpdates";
 import type { FleetMachine } from "./hostUpdateLogic";
 import {
   getHostUpdates,
@@ -225,5 +225,45 @@ describe("HostUpdateConfirm", () => {
       ),
     ).toBeTruthy();
     expect(screen.getByRole("button", { name: "Update and restart" })).toBeTruthy();
+  });
+});
+
+describe("HarnessRunNotice", () => {
+  /**
+   * Opus r3 nit: when the only reason to wait is an agent install on this
+   * computer, the notice says so, and that restarting stops it.
+   */
+  it("says what on this computer keeps the restart waiting", () => {
+    patchHostUpdatesForTests({
+      harnessRun: {
+        problems: [],
+        unresolved: [],
+        stillRunning: [],
+        hostFailed: [],
+        restartWaiting: true,
+        restartBlock: "installs",
+      },
+    });
+    render(<HarnessRunNotice />);
+    expect(
+      screen.getByText(
+        "An agent install is still running on this computer, and restarting stops it.",
+      ),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Restart to update" })).toBeTruthy();
+  });
+
+  it("keeps a machine whose rein update failed in view", () => {
+    patchHostUpdatesForTests({
+      harnessRun: {
+        problems: [],
+        unresolved: [],
+        stillRunning: [],
+        hostFailed: ["vega"],
+        restartWaiting: true,
+      },
+    });
+    render(<HarnessRunNotice />);
+    expect(screen.getByText("rein didn't update on vega; the table says why.")).toBeTruthy();
   });
 });

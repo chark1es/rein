@@ -1733,6 +1733,10 @@
       "thisMachine": "este ordenador",
       "stillRunning": "El trabajo de los agentes seguía en curso en {{machines}} cuando Actualizar todo dejó de esperar.",
       "restartWaiting": "La actualización de esta app está lista. Reiníciala cuando hayas leído esto.",
+      "hostFailed": "rein no se actualizó en {{machines}}; la tabla explica por qué.",
+      "restartInstalls": "Hay una instalación de agente en curso en este ordenador, y reiniciar la detiene.",
+      "restartUnknown": "rein no pudo saber si hay una instalación de agente en curso en este ordenador. Reiniciar detiene cualquiera que lo esté.",
+      "restartTurns": "Hay hilos en ejecución en este ordenador. Reiniciar pregunta antes de detenerlos.",
       "restart": "Reiniciar para actualizar",
       "dismiss": "Descartar"
     }

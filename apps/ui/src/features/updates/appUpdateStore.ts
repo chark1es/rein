@@ -29,6 +29,11 @@ export type AppUpdateView = {
    */
   runningCount: number | null;
   /**
+   * Agent installs and updates running or waiting on this computer when the
+   * confirmation opened, which the restart stops (ADR-161); 0 when none.
+   */
+  runningInstalls: number;
+  /**
    * "Update all" is updating other machines: this app's own restart waits
    * for it, because it would end the batch halfway (ADR-095).
    */
@@ -41,6 +46,7 @@ const initialView: AppUpdateView = {
   pending: null,
   confirming: false,
   runningCount: null,
+  runningInstalls: 0,
   restartHeld: false,
 };
 
@@ -224,26 +230,126 @@ export async function localRunningTurnCount(): Promise<number | null> {
   }
 }
 
+/** Why this app's restart waits for the person (ADR-161). */
+export type RestartBlock =
+  /** Turns run on this computer. */
+  | "turns"
+  /** Agent installs or updates run or wait on this computer. */
+  | "installs"
+  /** Neither could be ruled out: no answer, or a daemon too old to hold installs. */
+  | "unknown";
+
+/** What a restart check did. */
+export type RestartCheck =
+  /** The install was asked for: the app restarts unless the shell reports a failure. */
+  | { kind: "restarting" }
+  /** Something the restart would stop may run here; nothing was stopped. */
+  | { kind: "blocked"; reason: RestartBlock; count: number | null }
+  /** Nothing to do now: no shell, a command already pending, or the restart is held. */
+  | { kind: "skipped" };
+
+/** A hold on this computer's installs, released when the restart did not happen. */
+type InstallHold = { held: true; release: () => void } | { held: false; running: number | null };
+
 /**
- * "Restart to update": asks first unless the local daemon says no turn is
- * running on this computer, because the restart stops it and every turn with
- * it. When that cannot be known, it asks too.
+ * Closes this computer's daemon to new agent installs and updates for the
+ * restart, in the same step as their count (ADR-161): an install another
+ * device starts after this is refused there, so the restart never stops one
+ * halfway. `running` is what refused it, or `null` when that is unknown (no
+ * answer, or a daemon too old to hold them).
  */
-export async function requestAppRestart(): Promise<void> {
-  if (!bridge || view.pending || checkingRestart || view.restartHeld) return;
-  checkingRestart = true;
-  let count: number | null;
+async function holdLocalInstalls(): Promise<InstallHold> {
+  if (!viewingLocalDaemon() || getAppState().connection.status !== "online") {
+    return { held: false, running: null };
+  }
+  const client = getClient();
+  const holdId = `restart-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const release = () => {
+    client
+      .request({ type: "release_install_hold", hold_id: holdId }, { timeoutMs: 2_000 })
+      .catch(() => undefined);
+  };
   try {
-    count = await localRunningTurnCount();
+    const response = await client.request(
+      { type: "hold_installs_for_restart", hold_id: holdId },
+      { timeoutMs: RUNNING_QUERY_TIMEOUT_MS },
+    );
+    if (response.type !== "install_hold") return { held: false, running: null };
+    if (!response.held) return { held: false, running: response.installs_running };
+    return { held: true, release };
+  } catch {
+    // The hold may have landed after the timeout: give it back (it also
+    // ends by itself after a minute).
+    release();
+    return { held: false, running: null };
+  }
+}
+
+/**
+ * Restarts into the downloaded update when nothing it would stop runs on
+ * this computer: no turn (asked first), then no install, with new installs
+ * held closed until the restart (ADR-161). With `ask`, anything in the way
+ * opens the confirmation instead, which says what the restart stops.
+ */
+async function restartIfFree(ask: boolean): Promise<RestartCheck> {
+  if (!bridge || view.pending || checkingRestart || view.restartHeld) return { kind: "skipped" };
+  checkingRestart = true;
+  let blocked: { reason: RestartBlock; turns: number | null; installs: number } | null = null;
+  let hold: InstallHold | null = null;
+  try {
+    const turns = await localRunningTurnCount();
+    if (turns !== 0) {
+      blocked = { reason: turns === null ? "unknown" : "turns", turns, installs: 0 };
+    } else if (bridge && !view.pending && !view.restartHeld) {
+      hold = await holdLocalInstalls();
+      if (!hold.held) {
+        blocked =
+          hold.running === null
+            ? { reason: "unknown", turns: null, installs: 0 }
+            : { reason: "installs", turns: 0, installs: hold.running };
+      }
+    }
   } finally {
     checkingRestart = false;
   }
-  if (!bridge || view.pending || view.restartHeld) return;
-  if (count !== 0) {
-    patch({ confirming: true, runningCount: count });
-    return;
+  const release = hold?.held ? hold.release : () => undefined;
+  if (!bridge || view.pending || view.restartHeld) {
+    release();
+    return { kind: "skipped" };
   }
-  await installAppUpdate();
+  if (blocked) {
+    if (ask)
+      patch({ confirming: true, runningCount: blocked.turns, runningInstalls: blocked.installs });
+    return {
+      kind: "blocked",
+      reason: blocked.reason,
+      count: blocked.reason === "installs" ? blocked.installs : blocked.turns,
+    };
+  }
+  try {
+    await installAppUpdate();
+  } finally {
+    // Still here: the restart did not happen, so installs may start again.
+    release();
+  }
+  return { kind: "restarting" };
+}
+
+/**
+ * "Restart to update": asks first unless the local daemon says no turn and
+ * no agent install runs on this computer, because the restart stops them.
+ * When that cannot be known, it asks too.
+ */
+export function requestAppRestart(): Promise<RestartCheck> {
+  return restartIfFree(true);
+}
+
+/**
+ * Update all's own restart (ADR-161): restarts only when nothing it would
+ * stop runs on this computer, and otherwise says why without asking.
+ */
+export function restartWhenFree(): Promise<RestartCheck> {
+  return restartIfFree(false);
 }
 
 export function setRestartConfirming(open: boolean): void {

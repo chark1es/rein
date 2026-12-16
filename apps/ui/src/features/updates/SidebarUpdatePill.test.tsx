@@ -9,8 +9,24 @@ import { store } from "@/lib/store/appStore";
 
 vi.mock("@/lib/toast", () => ({ pushToast: vi.fn() }));
 
-/** The local daemon's answer to the restart check: nothing running. */
-const listThreads = vi.hoisted(() => vi.fn(async () => ({ type: "threads", threads: [] })));
+/**
+ * The local daemon's answers to the restart check: nothing running, and the
+ * install hold taken (ADR-161) unless `installs` run.
+ */
+const daemon = vi.hoisted(() => ({ installs: 0 }));
+const listThreads = vi.hoisted(() =>
+  vi.fn(async (body: { type: string }): Promise<unknown> => {
+    if (body.type === "hold_installs_for_restart") {
+      return {
+        type: "install_hold",
+        held: daemon.installs === 0,
+        installs_running: daemon.installs,
+      };
+    }
+    if (body.type === "release_install_hold") return { type: "ack" };
+    return { type: "threads", threads: [] };
+  }),
+);
 vi.mock("@/lib/store/appStore", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/store/appStore")>()),
   getClient: () => ({ request: listThreads }),
@@ -71,6 +87,7 @@ function pill(): string {
 
 beforeEach(() => {
   resetAppUpdateStoreForTests();
+  daemon.installs = 0;
   // The local daemon is connected and idle unless a test says otherwise.
   const current = store.getState();
   store.setState({
@@ -188,6 +205,21 @@ describe("SidebarUpdatePill", () => {
     await act(() => requestAppRestart());
     expect(
       screen.getByText("Running agents on this computer will stop, and rein comes back on 1.1.0."),
+    ).toBeTruthy();
+    expect(active.install).not.toHaveBeenCalled();
+  });
+
+  it("says the restart stops an agent install running on this computer", async () => {
+    const active = bridge();
+    connectAppUpdateBridgeForTests(active);
+    applyUpdateState(ready);
+    daemon.installs = 1;
+    render(<AppUpdateRestartDialog />);
+    await act(() => requestAppRestart());
+    expect(
+      screen.getByText(
+        "1 agent install is running on this computer. Restarting stops it halfway, and rein comes back on 1.1.0.",
+      ),
     ).toBeTruthy();
     expect(active.install).not.toHaveBeenCalled();
   });

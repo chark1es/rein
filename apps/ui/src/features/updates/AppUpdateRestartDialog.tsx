@@ -13,6 +13,7 @@ export function AppUpdateRestartDialog() {
   const { t } = useTranslation("shell");
   const confirming = useAppUpdate((view) => view.confirming);
   const count = useAppUpdate((view) => view.runningCount);
+  const installs = useAppUpdate((view) => view.runningInstalls);
   const version = useAppUpdate((view) => view.update?.downloadedVersion ?? null);
   // The count comes from this computer's daemon, which then also says
   // whether its turns pause and continue rather than stop (ADR-117).
@@ -23,11 +24,14 @@ export function AppUpdateRestartDialog() {
       open={confirming}
       title={t("update.confirmTitle")}
       description={
-        count === null
-          ? t("update.confirmBodyUnknown", { version })
-          : continues
-            ? t("update.confirmBodyContinue", { count, version })
-            : t("update.confirmBody", { count, version })
+        // No turn runs, but an agent install does (ADR-161): it stops too.
+        installs > 0
+          ? t("update.confirmBodyInstalls", { count: installs, version })
+          : count === null
+            ? t("update.confirmBodyUnknown", { version })
+            : continues
+              ? t("update.confirmBodyContinue", { count, version })
+              : t("update.confirmBody", { count, version })
       }
       confirmLabel={t("update.confirmAction")}
       onOpenChange={setRestartConfirming}

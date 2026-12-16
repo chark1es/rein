@@ -5363,6 +5363,12 @@ class MockDaemon {
       case "list_harness_versions":
         this.ok(frame.id, { type: "harness_versions", harnesses: this.harnessVersions });
         return;
+      case "hold_installs_for_restart":
+        this.ok(frame.id, { type: "install_hold", held: true, installs_running: 0 });
+        return;
+      case "release_install_hold":
+        this.ok(frame.id, { type: "ack" });
+        return;
       case "update_harness":
         this.updateHarness(frame.id, body.harness);
         return;

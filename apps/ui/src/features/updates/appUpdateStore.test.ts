@@ -25,8 +25,29 @@ vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({ request: daemon.request }),
 }));
 
-function answers(rows: Row[]): void {
-  daemon.request.mockImplementation(async () => ({ type: "threads", threads: rows }));
+/**
+ * How the local daemon answers: `rows` for the turns, and the install hold
+ * the restart takes (ADR-161), refused while `installs` run.
+ */
+function answers(rows: Row[], installs = 0): void {
+  daemon.request.mockImplementation(async (body: { type: string }) =>
+    respond(body, rows, installs),
+  );
+}
+
+function respond(body: { type: string }, rows: Row[] = [], installs = 0): unknown {
+  if (body.type === "hold_installs_for_restart") {
+    return { type: "install_hold", held: installs === 0, installs_running: installs };
+  }
+  if (body.type === "release_install_hold") return { type: "ack" };
+  return { type: "threads", threads: rows };
+}
+
+/** The requests of `type` the daemon got. */
+function sent(type: string): Array<Record<string, unknown>> {
+  return daemon.request.mock.calls
+    .map(([body]) => body as Record<string, unknown>)
+    .filter((body) => body.type === type);
 }
 
 /** How the page connects: the desktop shell's loopback daemon unless a test switches. */
@@ -156,6 +177,51 @@ describe("app update store", () => {
     );
   });
 
+  /**
+   * GPT r3 P1: an install another device starts after the turns were counted
+   * must not be stopped halfway. The count and the closing of installs are
+   * one step on the daemon, and the restart takes it after the turns check.
+   */
+  it("holds installs closed before it restarts, and gives the hold back when it did not", async () => {
+    const active = bridge();
+    connectAppUpdateBridgeForTests(active);
+    applyUpdateState(downloaded);
+    answers([]);
+    expect(await requestAppRestart()).toEqual({ kind: "restarting" });
+    expect(active.install).toHaveBeenCalledWith("1.1.0");
+    const types = daemon.request.mock.calls.map(([body]) => (body as { type: string }).type);
+    expect(types).toEqual(["list_threads", "hold_installs_for_restart", "release_install_hold"]);
+    // The shell answered: the restart did not happen, so the same hold ends.
+    expect(sent("release_install_hold")[0]?.hold_id).toBe(
+      sent("hold_installs_for_restart")[0]?.hold_id,
+    );
+  });
+
+  it("asks, naming the installs it would stop, when the daemon refuses the hold", async () => {
+    const active = bridge();
+    connectAppUpdateBridgeForTests(active);
+    applyUpdateState(downloaded);
+    // No turn runs; an install another device started does.
+    answers([], 2);
+    expect(await requestAppRestart()).toEqual({ kind: "blocked", reason: "installs", count: 2 });
+    expect(getAppUpdateView()).toMatchObject({ confirming: true, runningInstalls: 2 });
+    expect(active.install).not.toHaveBeenCalled();
+    expect(sent("release_install_hold")).toHaveLength(0);
+  });
+
+  it("asks when the daemon is too old to hold installs", async () => {
+    const active = bridge();
+    connectAppUpdateBridgeForTests(active);
+    applyUpdateState(downloaded);
+    daemon.request.mockImplementation(async (body: { type: string }) => {
+      if (body.type === "list_threads") return { type: "threads", threads: [] };
+      throw new Error("unknown request");
+    });
+    expect(await requestAppRestart()).toEqual({ kind: "blocked", reason: "unknown", count: null });
+    expect(getAppUpdateView()).toMatchObject({ confirming: true, runningCount: null });
+    expect(active.install).not.toHaveBeenCalled();
+  });
+
   it("does not restart while Update all holds it, and closes an open question", async () => {
     const active = bridge();
     connectAppUpdateBridgeForTests(active);
@@ -260,11 +326,12 @@ describe("app update store", () => {
     connectAppUpdateBridgeForTests(active);
     applyUpdateState(downloaded);
     let reply: (value: unknown) => void = () => undefined;
-    daemon.request.mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          reply = resolve;
-        }),
+    daemon.request.mockImplementation((body: { type: string }) =>
+      body.type === "list_threads"
+        ? new Promise((resolve) => {
+            reply = resolve;
+          })
+        : Promise.resolve(respond(body)),
     );
     const first = requestAppRestart();
     await requestAppRestart();

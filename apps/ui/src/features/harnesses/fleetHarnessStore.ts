@@ -1147,6 +1147,10 @@ class Controller {
     if (this.busy()) return true;
     try {
       const response = await this.session.request({ type: "list_harness_versions" });
+      // An install that began while the count was on its way (its start
+      // frame came first) counts too, whatever the count says.
+      if (!this.current()) return null;
+      if (this.busy()) return true;
       if (response.type !== "harness_versions") return null;
       const running = response.installs_running;
       return running === undefined ? null : running > 0;

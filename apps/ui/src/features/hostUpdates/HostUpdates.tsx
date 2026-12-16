@@ -242,6 +242,13 @@ export function UpdateAllButton({ list, target }: { list: FleetMachine[]; target
  * surface that started it until dismissed; View log is in Settings →
  * Harnesses, which keeps each run's log.
  */
+/** What on this computer keeps Update all from restarting this app (ADR-161). */
+const RESTART_BLOCK_TEXT = {
+  installs: "hostUpdate.harnessRun.restartInstalls",
+  unknown: "hostUpdate.harnessRun.restartUnknown",
+  turns: "hostUpdate.harnessRun.restartTurns",
+} as const;
+
 export function HarnessRunNotice() {
   const { t } = useTranslation("settings");
   const run = useHostUpdates((state) => state.harnessRun);
@@ -250,6 +257,7 @@ export function HarnessRunNotice() {
     (run.problems.length === 0 &&
       run.unresolved.length === 0 &&
       run.stillRunning.length === 0 &&
+      run.hostFailed.length === 0 &&
       !run.restartWaiting)
   ) {
     return null;
@@ -268,6 +276,13 @@ export function HarnessRunNotice() {
             })}
           </div>
         ))}
+        {run.hostFailed.length > 0 ? (
+          <div className="s bad">
+            {t("hostUpdate.harnessRun.hostFailed", {
+              machines: formatList(run.hostFailed.map((name) => name ?? thisMachine)),
+            })}
+          </div>
+        ) : null}
         {run.unresolved.length > 0 ? (
           <div className="s">
             {t("hostUpdate.harnessRun.unresolved", {
@@ -284,6 +299,9 @@ export function HarnessRunNotice() {
         ) : null}
         {run.restartWaiting ? (
           <div className="s">{t("hostUpdate.harnessRun.restartWaiting")}</div>
+        ) : null}
+        {run.restartWaiting && run.restartBlock ? (
+          <div className="s">{t(RESTART_BLOCK_TEXT[run.restartBlock])}</div>
         ) : null}
       </div>
       <div className="ctl">

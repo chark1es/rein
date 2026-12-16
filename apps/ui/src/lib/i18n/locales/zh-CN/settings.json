@@ -1685,6 +1685,10 @@
       "thisMachine": "这台电脑",
       "stillRunning": "全部更新停止等待时，{{machines}} 上的智能体工作仍在运行。",
       "restartWaiting": "此应用的更新已就绪。看完这些后再重启。",
+      "hostFailed": "{{machines}} 上的 rein 未能更新，表格中说明了原因。",
+      "restartInstalls": "这台电脑上仍有智能体安装正在运行，重启会将其停止。",
+      "restartUnknown": "rein 无法确定这台电脑上是否有智能体安装正在运行。重启会停止正在运行的安装。",
+      "restartTurns": "这台电脑上有线程正在运行。重启前会先询问是否停止它们。",
       "restart": "重启以更新",
       "dismiss": "关闭"
     }

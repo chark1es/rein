@@ -110,9 +110,18 @@ vi.mock("@/features/updates/appUpdateStore", () => ({
   },
   requestAppRestart: async () => {
     // Update all lets go of its hold before its own restart.
-    if (app.held > 0) return;
+    if (app.held > 0) return { kind: "skipped" };
     app.order.push("local");
     app.restarts += 1;
+    return { kind: "restarting" };
+  },
+  // Update all's own restart: the store's checks of this computer are
+  // under test in the harness store's tests, against its daemon.
+  restartWhenFree: async () => {
+    if (app.held > 0) return { kind: "skipped" };
+    app.order.push("local");
+    app.restarts += 1;
+    return { kind: "restarting" };
   },
 }));
 
@@ -676,7 +685,44 @@ describe("updating machines", () => {
       ],
       unresolved: [null],
       stillRunning: [],
+      hostFailed: [],
       restartWaiting: false,
+    });
+  });
+
+  /**
+   * GPT r3 P2-2: a machine's rein update failed (its watcher did not start,
+   * so it kept serving), the harness phase went fine and this app's update
+   * is downloaded. Restarting now would erase the failed row unread.
+   */
+  it("leaves this app's restart to the person when a machine's rein update failed", async () => {
+    downloaded("2.2.0");
+    const orion = new FakeMachine("orion", "2.1.0");
+    const vega = new FakeMachine("vega", "2.1.0");
+    fleetOf(orion, vega);
+    await probeMachines(true);
+    const all = updateAll();
+    for (const machine of [orion, vega]) await prepared(machine);
+    orion.emit({ stage: "ready_to_install", target_version: "2.2.0" });
+    vega.emit({ stage: "ready_to_install", target_version: "2.2.0" });
+    await until(() => orion.commits().length === 1 && vega.commits().length === 1);
+    orion.restart("2.2.0");
+    vega.emit({
+      stage: "failed",
+      failure: { kind: "install_failed" },
+      detail: "the restart watcher did not start",
+    });
+    expect(await all).toBe("done");
+    expect(app.order).toContain("harnesses");
+    expect(app.restarts).toBe(0);
+    expect(getHostUpdates().runs["m-vega"]).toMatchObject({
+      kind: "failed",
+      failure: { kind: "daemon", failure: { kind: "install_failed" } },
+    });
+    expect(getHostUpdates().harnessRun).toMatchObject({
+      problems: [],
+      hostFailed: ["vega"],
+      restartWaiting: true,
     });
   });
 

@@ -82,24 +82,38 @@ vi.mock("@/features/remote/remoteStore", () => ({
   shellKind: () => remote.shell,
   useRemote: () => null,
 }));
-/** This desktop app's own downloaded update, for Update all's last step. */
-const appUpdate = vi.hoisted(() => ({ ready: null as string | null, restarts: 0 }));
-vi.mock("@/features/updates/appUpdateStore", () => ({
-  getAppUpdateView: () => ({
-    update: appUpdate.ready
-      ? {
-          currentVersion: "2.1.0",
-          availableVersion: appUpdate.ready,
-          downloadedVersion: appUpdate.ready,
-          status: "downloaded",
-        }
-      : null,
-  }),
-  holdAppRestart: () => () => undefined,
-  requestAppRestart: async () => {
+/**
+ * This desktop app's own downloaded update, for Update all's last step. With
+ * `real`, the app update store itself decides the restart (ADR-161): what
+ * restarts is the shell's install, which the test's bridge counts.
+ */
+const appUpdate = vi.hoisted(() => ({ ready: null as string | null, restarts: 0, real: false }));
+vi.mock("@/features/updates/appUpdateStore", async (original) => {
+  const real = await original<typeof import("@/features/updates/appUpdateStore")>();
+  const restart = async () => {
     appUpdate.restarts += 1;
-  },
-}));
+    return { kind: "restarting" as const };
+  };
+  return {
+    ...real,
+    getAppUpdateView: () =>
+      appUpdate.real
+        ? real.getAppUpdateView()
+        : {
+            update: appUpdate.ready
+              ? {
+                  currentVersion: "2.1.0",
+                  availableVersion: appUpdate.ready,
+                  downloadedVersion: appUpdate.ready,
+                  status: "downloaded",
+                }
+              : null,
+          },
+    holdAppRestart: () => (appUpdate.real ? real.holdAppRestart() : () => undefined),
+    requestAppRestart: () => (appUpdate.real ? real.requestAppRestart() : restart()),
+    restartWhenFree: () => (appUpdate.real ? real.restartWhenFree() : restart()),
+  };
+});
 vi.mock("@/lib/store/appStore", () => ({
   getState: () => ({
     focus: app.focus,
@@ -121,6 +135,8 @@ vi.mock("@/lib/store/appStore", () => ({
     const client = app.clients.get(machine);
     return client ? { machine, client } : null;
   },
+  // The local daemon, which the desktop restart asks and holds (ADR-161).
+  getClient: () => app.clients.get(app.focus ?? "local"),
   clientFor: (key: string | null) => app.clients.get(key ?? app.focus ?? "local") ?? null,
   onClientChange: (listener: () => void) => {
     app.changes.push(listener);
@@ -162,6 +178,13 @@ import {
   clearRemovedMachines,
   removeMachineHere,
 } from "@/features/remote/removedMachines";
+import {
+  applyUpdateState,
+  connectAppUpdateBridgeForTests,
+  getAppUpdateView,
+  resetAppUpdateStoreForTests,
+} from "@/features/updates/appUpdateStore";
+import type { AppUpdateBridge, AppUpdateState } from "@/lib/platform/appUpdate";
 import {
   clientSession,
   type HostSession,
@@ -289,11 +312,39 @@ class FakeHost implements HostSession {
   async request(body: any): Promise<any> {
     this.sent.push(body);
     if (body.type === "list_harness_versions") {
-      return {
+      const response = {
         type: "harness_versions",
         harnesses: this.rows,
         ...(this.installsRunning === undefined ? {} : { installs_running: this.installsRunning }),
       };
+      // The answer is made; what happens before it arrives runs now.
+      const during = this.duringCount;
+      this.duringCount = null;
+      await during?.();
+      return response;
+    }
+    if (body.type === "list_threads") {
+      const during = this.duringTurns;
+      this.duringTurns = null;
+      await during?.();
+      return {
+        type: "threads",
+        threads: Array.from({ length: this.turns }, (_, index) => ({
+          thread_id: `t${index}`,
+          active_turn_id: "turn",
+        })),
+      };
+    }
+    if (body.type === "hold_installs_for_restart") {
+      if (this.noHold) throw new Error("unknown request");
+      const running = this.installsRunning ?? 0;
+      if (running > 0) return { type: "install_hold", held: false, installs_running: running };
+      this.holds.add(body.hold_id);
+      return { type: "install_hold", held: true, installs_running: 0 };
+    }
+    if (body.type === "release_install_hold") {
+      this.holds.delete(body.hold_id);
+      return { type: "ack" };
     }
     if (body.type === "install_harness") {
       if (this.refuseInstall) {
@@ -344,6 +395,16 @@ class FakeHost implements HostSession {
   installsRunning: number | undefined = undefined;
   /** `get_harness_setup` does not answer. */
   noSetup = false;
+  /** Turns running there, for the restart's `list_threads`. */
+  turns = 0;
+  /** Runs once while the next install count is on its way back. */
+  duringCount: (() => void | Promise<void>) | null = null;
+  /** Runs once while the next turns query is on its way back. */
+  duringTurns: (() => void | Promise<void>) | null = null;
+  /** A daemon too old to hold installs for a restart. */
+  noHold = false;
+  /** The restart holds taken and not released. */
+  holds = new Set<string>();
   onHostUpdate() {
     return () => {};
   }
@@ -502,6 +563,8 @@ beforeEach(() => {
   remote.shell = "phone";
   appUpdate.ready = null;
   appUpdate.restarts = 0;
+  appUpdate.real = false;
+  resetAppUpdateStoreForTests();
   app.focus = null;
   app.daemonMachineId = null;
   app.allowed = true;
@@ -2204,5 +2267,140 @@ describe("Update all and this app's restart (ADR-161)", () => {
     desk.installsRunning = 0;
     await store.updateAll();
     expect(appUpdate.restarts).toBe(1);
+  });
+});
+
+describe("Update all's restart decides with this computer's daemon (ADR-161)", () => {
+  async function hostStore() {
+    const store = await import("../hostUpdates/hostUpdateStore");
+    store.resetHostUpdatesForTests();
+    store.setLoopbackForTests(async () => ({ machineId: "desk", version: "2.1.0" }));
+    return store;
+  }
+
+  /**
+   * The desktop shell with 2.2.0 downloaded, and the real app update store
+   * deciding the restart. Its install is the restart; here it reports a
+   * failure, so the page lives on and the hold is given back.
+   */
+  function shellWithUpdate() {
+    appUpdate.real = true;
+    remote.shell = "desktop";
+    const downloaded: AppUpdateState = {
+      enabled: true,
+      status: "downloaded",
+      currentVersion: "2.1.0",
+      availableVersion: "2.2.0",
+      downloadedVersion: "2.2.0",
+      releaseNotes: null,
+      downloadPercent: 100,
+      checkedAt: null,
+      message: null,
+      errorContext: null,
+      canRetry: true,
+      autoCheck: true,
+      notAppliedVersion: null,
+      revision: 1,
+    };
+    const install = vi.fn(async () => downloaded);
+    const bridge: AppUpdateBridge = {
+      state: async () => downloaded,
+      check: async () => downloaded,
+      download: async () => downloaded,
+      install,
+      setAuto: async () => downloaded,
+      onState: async () => () => undefined,
+    };
+    connectAppUpdateBridgeForTests(bridge);
+    applyUpdateState(downloaded);
+    return { installs: () => install.mock.calls.length };
+  }
+
+  /** This app's machine, in front, with nothing to update. */
+  async function desk() {
+    const host = new FakeHost([row("codex", false)]);
+    host.installsRunning = 0;
+    account("desk", [[summary("desk"), host]]);
+    release = watchProviders();
+    await ready("desk");
+    return host;
+  }
+
+  it("restarts by itself, holding installs closed, when nothing runs here", async () => {
+    const shell = shellWithUpdate();
+    const host = await desk();
+    const store = await hostStore();
+    expect(await store.updateAll()).toBe("done");
+    expect(shell.installs()).toBe(1);
+    const held = host.sent.filter((body) => body.type === "hold_installs_for_restart");
+    expect(held).toHaveLength(1);
+    // The shell reported a failure: the hold is given back.
+    expect(host.holds.size).toBe(0);
+    expect(host.sent.at(-1)).toMatchObject({ type: "release_install_hold" });
+  });
+
+  it("counts an install whose start frame comes while the last count is on its way", async () => {
+    const shell = shellWithUpdate();
+    const host = await desk();
+    const store = await hostStore();
+    // Another device starts OpenCode's install after the daemon made the count.
+    host.duringCount = () => {
+      host.installsRunning = 1;
+      host.setup({ type: "started", harness: "opencode", step: "install", command: "curl … | sh" });
+    };
+    expect(await store.updateAll()).toBe("done");
+    expect(host.duringCount).toBeNull();
+    expect(machine("desk")?.installing.opencode).toBe(true);
+    // The controller saw the start after the count: the restart waits and
+    // says why, without even asking the daemon to hold.
+    expect(shell.installs()).toBe(0);
+    expect(host.sent.some((body) => body.type === "hold_installs_for_restart")).toBe(false);
+    expect(store.getHostUpdates().harnessRun).toMatchObject({
+      restartWaiting: true,
+      restartBlock: "installs",
+    });
+  });
+
+  it("holds off when an install is admitted while the turns are counted", async () => {
+    const shell = shellWithUpdate();
+    const host = await desk();
+    const store = await hostStore();
+    // Every count said nothing runs; then, during the turns query, another
+    // device's install is admitted there.
+    host.duringTurns = () => {
+      host.installsRunning = 1;
+    };
+    expect(await store.updateAll()).toBe("done");
+    expect(shell.installs()).toBe(0);
+    expect(store.getHostUpdates().harnessRun).toMatchObject({
+      restartWaiting: true,
+      restartBlock: "installs",
+    });
+    expect(host.holds.size).toBe(0);
+
+    // "Restart to update" checks again: the install still runs, so the
+    // question opens and says the restart stops it.
+    await store.restartAfterUpdateAll();
+    expect(shell.installs()).toBe(0);
+    expect(getAppUpdateView()).toMatchObject({ confirming: true, runningInstalls: 1 });
+    expect(store.getHostUpdates().harnessRun?.restartWaiting).toBe(true);
+
+    // Once it ends, the same button restarts.
+    host.installsRunning = 0;
+    await store.restartAfterUpdateAll();
+    expect(shell.installs()).toBe(1);
+  });
+
+  it("leaves the restart to the person when the daemon cannot hold installs", async () => {
+    const shell = shellWithUpdate();
+    const host = await desk();
+    host.noHold = true;
+    const store = await hostStore();
+    expect(await store.updateAll()).toBe("done");
+    expect(shell.installs()).toBe(0);
+    expect(store.getHostUpdates().harnessRun).toMatchObject({
+      restartWaiting: true,
+      restartBlock: "unknown",
+    });
   });
 });
