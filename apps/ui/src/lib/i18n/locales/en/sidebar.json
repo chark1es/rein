@@ -532,10 +532,17 @@
     "upstream": "No shared base commit was found. Fetch the upstream branch on both computers.",
     "submodules": "Projects with submodules can’t move yet.",
     "lfs": "Git LFS pointers can’t move with this thread.",
-    "size": "The conversation and Git bundle exceed 32 MiB. Push local commits or reduce the changes.",
+    "size": "The changes or transfer exceed 32 MiB. Push local commits or reduce the changes.",
     "git": "Git couldn’t prepare the checkout. Check for conflicts and finish any merge or rebase.",
     "harness": "This harness can’t continue on {{computer}}. Choose another harness first.",
     "busy": "Finish outstanding work and send or remove queued messages first.",
-    "interrupted": "The move was interrupted. You can continue here."
+    "interrupted": "The move was interrupted. You can continue here.",
+    "source_disabled": "Turn on thread moves in Labs on the source computer.",
+    "destination_busy": "{{computer}} is busy. Try again shortly.",
+    "not_root": "This folder isn’t at the root of a Git checkout. Start a thread at the repository root.",
+    "git_timeout": "Git took too long. Reduce the changes and try again.",
+    "harness_missing": "{{harness}} isn’t installed on {{computer}}. Install it there and try again.",
+    "harness_timeout": "Couldn’t verify {{harness}} on {{computer}} in time. Try again.",
+    "unknown": "{{computer}} declined the move. You can continue here."
   }
 }

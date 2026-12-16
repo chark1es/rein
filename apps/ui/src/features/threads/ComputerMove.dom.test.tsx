@@ -2,6 +2,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ComputerMove, ThreadSummary } from "@/gen";
+import { ReinRequestError } from "@/lib/client/errors";
 import { ensureNamespaces } from "@/lib/i18n";
 import { emptySlice, getState, openThread, store } from "@/lib/store/appStore";
 import { scopedThreadId } from "@/lib/store/machines";
@@ -19,7 +20,7 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => ({
 }));
 
 const initial = getState();
-const thread = { thread_id: "here" } as ThreadSummary;
+const thread = { thread_id: "here", harness: "codex" } as ThreadSummary;
 const destination = "machine:studio";
 const move: ComputerMove = {
   id: "first",
@@ -124,6 +125,45 @@ describe("Move to computer", () => {
       project_id: "web",
     });
   });
+  it("shows the daemon refusal and hint after submit", async () => {
+    request
+      .mockResolvedValueOnce({
+        targets: [{ ...move, reason: null, projects: [{ id: "api", path: "/api" }] }],
+        reason: null,
+      })
+      .mockRejectedValueOnce(
+        new ReinRequestError({
+          code: "forbidden",
+          message: "This device cannot move threads.",
+          hint: "Sign in again.",
+        }),
+      );
+    render(<ComputerMoveDialog id="here" />);
+    await screen.findByText("/api");
+    fireEvent.click(screen.getByRole("button", { name: "Move thread" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("This device cannot move threads.");
+    expect(alert.textContent).toContain("Sign in again.");
+  });
+  it("explains why a matching computer cannot run the harness", async () => {
+    request.mockResolvedValueOnce({
+      targets: [{ ...move, reason: "harness_missing", projects: [] }],
+      reason: null,
+    });
+    render(<ComputerMoveDialog id="here" />);
+    expect(await screen.findByText(/Codex isn’t installed on Studio/)).toBeTruthy();
+    expect(screen.queryByRole("combobox")).toBeNull();
+  });
+  it.each([
+    ["source_disabled", /Labs on the source computer/],
+    ["destination_busy", /Studio is busy/],
+    ["harness_timeout", /verify Codex on Studio/],
+    ["unknown", /declined the move/],
+  ] as const)("explains %s in the banner", (reason, words) => {
+    render(<ComputerMoveBanner id="here" move={{ ...move, phase: { state: "failed", reason } }} />);
+    expect(screen.getByRole("status").textContent).toMatch(words);
+  });
+
   it("keeps the composer open while waiting and cancels just this attempt", async () => {
     render(<ComputerMoveBanner id="here" move={move} />);
     expect(screen.getByRole("status").textContent).toContain("Sending a message keeps it here");

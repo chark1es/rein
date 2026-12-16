@@ -549,10 +549,17 @@
     "upstream": "No se encontró un commit base común. Descarga la rama remota en ambos equipos.",
     "submodules": "Aún no se pueden mover proyectos con submódulos.",
     "lfs": "No se pueden mover punteros de Git LFS con este hilo.",
-    "size": "La conversación y el paquete de Git superan los 32 MiB. Sube los commits locales o reduce los cambios.",
+    "size": "Los cambios o la transferencia superan los 32 MiB. Sube los commits locales o reduce los cambios.",
     "git": "Git no pudo preparar el árbol de trabajo. Resuelve los conflictos y termina la fusión o el rebase.",
     "harness": "Este agente no puede continuar en {{computer}}. Elige otro primero.",
     "busy": "Termina el trabajo pendiente y envía o quita los mensajes en cola.",
-    "interrupted": "Se interrumpió el traslado. Puedes continuar aquí."
+    "interrupted": "Se interrumpió el traslado. Puedes continuar aquí.",
+    "source_disabled": "Activa el traslado de hilos en Labs en el equipo de origen.",
+    "destination_busy": "{{computer}} está ocupado. Vuelve a intentarlo en un momento.",
+    "not_root": "Esta carpeta no está en la raíz de un árbol de trabajo de Git. Inicia un hilo en la raíz del repositorio.",
+    "git_timeout": "Git tardó demasiado. Reduce los cambios y vuelve a intentarlo.",
+    "harness_missing": "{{harness}} no está instalado en {{computer}}. Instálalo allí y vuelve a intentarlo.",
+    "harness_timeout": "No se pudo verificar {{harness}} en {{computer}} a tiempo. Vuelve a intentarlo.",
+    "unknown": "{{computer}} rechazó el traslado. Puedes continuar aquí."
   }
 }

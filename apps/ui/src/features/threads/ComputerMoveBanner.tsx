@@ -5,7 +5,12 @@ import type { ComputerMove } from "@/gen";
 import { openThread, sliceFor, threadTarget, useApp } from "@/lib/store/appStore";
 import { scopedThreadId } from "@/lib/store/machines";
 import { pushToast } from "@/lib/toast";
-import { moveBlockReason, reachableMachines, showComputerMove } from "./computerMove";
+import {
+  moveBlockReason,
+  reachableMachines,
+  showComputerMove,
+  useMoveHarness,
+} from "./computerMove";
 
 /** Follow only after the destination row arrives. Losing the connection
  * between departure and that upsert must leave a usable link on the source. */
@@ -43,7 +48,7 @@ export function ComputerMoveBanner({ id, move }: { id: string; move: ComputerMov
     }
   }
   const phase = move.phase;
-  const name = { computer: move.name };
+  const name = { computer: move.name, harness: useMoveHarness(id) };
   const title =
     moveBlockReason(move) ??
     (phase.state === "pending" ? t("computerMove.pending", name) : t("computerMove.failed", name));
@@ -51,7 +56,10 @@ export function ComputerMoveBanner({ id, move }: { id: string; move: ComputerMov
     phase.state === "pending"
       ? t("computerMove.keepHint")
       : phase.state === "failed"
-        ? t(`computerMove.${phase.reason}`, name)
+        ? t(`computerMove.${phase.reason}`, {
+            ...name,
+            defaultValue: t("computerMove.unknown", name),
+          })
         : null;
   return (
     <div role="status" className="q-resume-bar q-restart-bar q-move-bar">

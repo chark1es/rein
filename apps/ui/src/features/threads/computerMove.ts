@@ -1,9 +1,17 @@
 /** The dialog and navigation use scoped IDs. The daemon owns every transition. */
 import { useSyncExternalStore } from "react";
 import type { ComputerMove, ThreadSummary } from "@/gen";
+import { harnessLabel } from "@/lib/entities";
 import { hostEnabled } from "@/lib/host-switch";
 import { i18n } from "@/lib/i18n";
-import { type AppState, connectedMachines, getState, sliceFor } from "@/lib/store/appStore";
+import {
+  type AppState,
+  connectedMachines,
+  getState,
+  sliceFor,
+  summaryOf,
+  useApp,
+} from "@/lib/store/appStore";
 import { machineIdOf, machineOfRow, stableThreadId } from "@/lib/store/machines";
 
 let dialog: string | null = null;
@@ -57,4 +65,11 @@ export function moveBlockReason(move?: ComputerMove) {
     return i18n.t(`sidebar:computerMove.${move.phase.state}`, { computer: move.name });
   }
   return null;
+}
+
+export function useMoveHarness(id: string) {
+  return useApp((state) => {
+    const thread = summaryOf(id, state);
+    return thread ? harnessLabel(thread.harness) : "";
+  });
 }

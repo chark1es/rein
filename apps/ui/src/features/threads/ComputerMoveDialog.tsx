@@ -12,9 +12,11 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
-import type { MoveFailure, MoveTarget } from "@/gen";
+import type { MoveFailure, MoveTarget, ProtoError } from "@/gen";
+import { errorWords, toProtoError } from "@/lib/client/errors";
+import { joinSentences } from "@/lib/i18n/sentences";
 import { threadTarget, useApp } from "@/lib/store/appStore";
-import { reachableMachines, showComputerMove } from "./computerMove";
+import { reachableMachines, showComputerMove, useMoveHarness } from "./computerMove";
 
 type Options = { targets: MoveTarget[]; reason: MoveFailure | null };
 
@@ -24,7 +26,9 @@ export function ComputerMoveDialog({ id }: { id: string }) {
   const [computer, setComputer] = useState("");
   const [project, setProject] = useState("");
   const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [failure, setFailure] = useState<ProtoError | null>(null);
+  const failed = failure && errorWords(failure);
+  const harness = useMoveHarness(id);
   const online = useApp((state) =>
     JSON.stringify(reachableMachines(state).map((entry) => entry.id)),
   );
@@ -43,9 +47,9 @@ export function ComputerMoveDialog({ id }: { id: string }) {
         const { client, threadId } = threadTarget(id);
         const reply = await client?.request({ type: "thread_move_options", thread_id: threadId });
         if (current && reply) setOptions(reply);
-        else if (current) setFailed(true);
-      } catch {
-        if (current) setFailed(true);
+        else if (current) setOptions({ targets: [], reason: "offline" });
+      } catch (error) {
+        if (current) setFailure(toProtoError(error));
       }
     }
     void load();
@@ -69,6 +73,7 @@ export function ComputerMoveDialog({ id }: { id: string }) {
     if (!chosen || !path || busy || !sourceOnline) return;
     const { client, threadId } = threadTarget(id);
     if (!client) return;
+    setFailure(null);
     setBusy(true);
     try {
       await client.request({
@@ -80,8 +85,8 @@ export function ComputerMoveDialog({ id }: { id: string }) {
       // The ordinary upsert is authoritative. The reply can arrive after
       // another state change and must never reopen a fenced composer.
       close();
-    } catch {
-      setFailed(true);
+    } catch (error) {
+      setFailure(toProtoError(error));
       setBusy(false);
     }
   };
@@ -137,14 +142,14 @@ export function ComputerMoveDialog({ id }: { id: string }) {
               <p className="q-field-note q-mono m-0 [overflow-wrap:anywhere]">{path?.path}</p>
             ) : null}
             {failed ? (
-              <p className="q-field-note m-0" role="alert">
-                {t("computerMove.offline")}
+              <p className="q-field-note m-0 [overflow-wrap:anywhere]" role="alert">
+                {joinSentences([failed.message, failed.hint])}
               </p>
             ) : null}
             {options && (!sourceOnline || !eligible.length) && !failed ? (
               <p className="q-field-note m-0">
                 {options.reason
-                  ? t(`computerMove.${options.reason}`, { computer: sourceName })
+                  ? t(`computerMove.${options.reason}`, { computer: sourceName, harness })
                   : options.targets.some((target) => !target.reason)
                     ? t("computerMove.needBoth")
                     : options.targets.length === 0
@@ -155,7 +160,7 @@ export function ComputerMoveDialog({ id }: { id: string }) {
             {options?.targets.map((target) =>
               target.reason ? (
                 <p className="q-field-note m-0" key={target.computer}>
-                  {t(`computerMove.${target.reason}`, { computer: target.name })}
+                  {t(`computerMove.${target.reason}`, { computer: target.name, harness })}
                 </p>
               ) : null,
             )}
