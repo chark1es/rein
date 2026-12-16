@@ -534,6 +534,13 @@ impl Control {
     }
 }
 
+/// HTTP header carrying a base64url-encoded initial plain `Noise_IK` handshake
+/// packet on `GET /secure` so WebSocket upgrade and Noise message 1 share one
+/// RTT (ADR-163). Older daemons ignore unknown request headers and omit the
+/// `x-rein-handshake: 1` response header, causing the client to send the same
+/// packet as the first WebSocket binary frame.
+pub const HANDSHAKE_UPGRADE_HEADER: &str = "x-rein-handshake";
+
 /// Prefix for a `Control::Open` carried inside plain `Noise_IK` message 1.
 ///
 /// Older daemons decrypt and discard the message 1 payload and answer with an

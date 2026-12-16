@@ -23,7 +23,10 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header::SEC_WEBSOCKET_PROTOCOL};
+use axum::http::{
+    HeaderMap, StatusCode,
+    header::{HeaderName, HeaderValue, SEC_WEBSOCKET_PROTOCOL},
+};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Router, serve};
@@ -1036,6 +1039,7 @@ async fn ws_handler(
 async fn secure_handler(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
     let Some(service) = state.secure.clone() else {
@@ -1054,9 +1058,25 @@ async fn secure_handler(
     } else {
         rein_transport::server::LinkOrigin::Remote
     };
-    ws.on_upgrade(move |socket| async move {
+    // Optional plain `Noise_IK` message 1 piggybacked on the HTTP upgrade
+    // header so upgrade and handshake share one RTT (ADR-163). Bounded to 4 KiB
+    // to prevent oversized header allocations.
+    let initial_packet = headers
+        .get(rein_transport::wire::HANDSHAKE_UPGRADE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|text| !text.is_empty() && text.len() <= 4096)
+        .and_then(|text| hex::decode(text).ok())
+        .filter(|bytes| {
+            rein_transport::wire::Packet::decode(bytes)
+                .is_ok_and(|packet| packet.kind == rein_transport::wire::PacketKind::Handshake)
+        });
+    let accepted_upgrade_hs = initial_packet.is_some();
+    let mut response = ws.on_upgrade(move |socket| async move {
         let link = Box::new(WsLink { socket });
-        match service.accept_from(link, origin).await {
+        match service
+            .accept_with_initial_packet(link, origin, initial_packet)
+            .await
+        {
             Ok(AcceptOutcome::New(handle)) => {
                 if refuse_peer_daemon(&state, &handle.device) {
                     handle.into_parts().0.close();
@@ -1078,7 +1098,14 @@ async fn secure_handler(
             }
             Err(error) => tracing::warn!(%error, "secure transport handshake failed"),
         }
-    })
+    });
+    if accepted_upgrade_hs && response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        response.headers_mut().insert(
+            HeaderName::from_static(rein_transport::wire::HANDSHAKE_UPGRADE_HEADER),
+            HeaderValue::from_static("1"),
+        );
+    }
+    response
 }
 
 /// Whether `key` is a registered peer daemon. Peer daemons authenticate on

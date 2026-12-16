@@ -753,9 +753,20 @@ impl SecureService {
         link: Box<dyn Link>,
         origin: LinkOrigin,
     ) -> Result<AcceptOutcome, SecureError> {
+        self.accept_with_initial_packet(link, origin, None).await
+    }
+
+    /// Like [`Self::accept_from`], optionally seeded with the first handshake
+    /// packet carried on the HTTP WebSocket upgrade header (ADR-163).
+    pub async fn accept_with_initial_packet(
+        self: &Arc<Self>,
+        link: Box<dyn Link>,
+        origin: LinkOrigin,
+        initial_packet: Option<Vec<u8>>,
+    ) -> Result<AcceptOutcome, SecureError> {
         match tokio::time::timeout(
             self.options.handshake_timeout,
-            self.accept_unbounded(link, origin),
+            self.accept_unbounded(link, origin, initial_packet),
         )
         .await
         {
@@ -768,18 +779,25 @@ impl SecureService {
         self: &Arc<Self>,
         mut link: Box<dyn Link>,
         origin: LinkOrigin,
+        initial_packet: Option<Vec<u8>>,
     ) -> Result<AcceptOutcome, SecureError> {
         // A held service takes no path: the link drops as an unreachable
         // network's would, and the client tries again later.
         if self.paths_held.load(Ordering::SeqCst) {
             return Err(SecureError::Link("paths are held".into()));
         }
-        let Some(first) = link
-            .recv_packet()
-            .await
-            .map_err(|error| SecureError::Link(error.to_string()))?
-        else {
-            return Err(SecureError::Closed);
+        let first = match initial_packet {
+            Some(packet) => packet,
+            None => {
+                let Some(packet) = link
+                    .recv_packet()
+                    .await
+                    .map_err(|error| SecureError::Link(error.to_string()))?
+                else {
+                    return Err(SecureError::Closed);
+                };
+                packet
+            }
         };
         let packet = Packet::decode(&first)?;
         if packet.kind != PacketKind::Handshake {

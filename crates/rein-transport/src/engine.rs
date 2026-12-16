@@ -438,6 +438,24 @@ impl TransportEngine {
         self.start_handshake(path, now_ms, false)
     }
 
+    /// Initializes the plain `Noise_IK` handshake before dialing a WebSocket
+    /// path and returns the encoded message 1 packet so native clients can
+    /// carry it in the `x-rein-handshake` HTTP upgrade header (ADR-163).
+    pub fn prepare_upgrade_handshake(
+        &mut self,
+        path: PathId,
+        now_ms: u64,
+    ) -> Result<Vec<u8>, EngineError> {
+        let effects = self.start_handshake(path, now_ms, false)?;
+        effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Send { packet, .. } => Some(packet),
+                _ => None,
+            })
+            .ok_or(EngineError::Protocol("handshake produced no message 1"))
+    }
+
     fn start_handshake(
         &mut self,
         path: PathId,
