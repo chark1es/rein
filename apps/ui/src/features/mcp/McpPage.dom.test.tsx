@@ -27,6 +27,15 @@ const server: McpServerView = {
   apps_enabled: true,
 };
 
+const readTool = {
+  name: "linear__read",
+  server: server.name,
+  tool: "read",
+  description: "Read issue",
+  input_schema: {},
+  read_only: true,
+};
+
 beforeAll(installPopupStubs);
 beforeEach(() => {
   resetMcpStore();
@@ -54,10 +63,10 @@ afterEach(() => {
   setMcpRequesterForTests(null);
 });
 
-async function show(count = 2) {
+async function show(count = 2, first = server) {
   const requests: McpRequest[] = [];
   const servers = Array.from({ length: count }, (_, i) =>
-    i ? { ...server, name: `docs-${i}`, id: `docs-${i}` } : server,
+    i ? { ...server, name: `docs-${i}`, id: `docs-${i}` } : first,
   );
   setMcpRequesterForTests(async (request) => {
     requests.push(request);
@@ -67,16 +76,7 @@ async function show(count = 2) {
       return {
         type: "mcp_tools",
         server: server.name,
-        tools: [
-          {
-            name: "linear__read",
-            server: server.name,
-            tool: "read",
-            description: "Read issue",
-            input_schema: {},
-            read_only: true,
-          },
-        ],
+        tools: [readTool],
       };
     if (request.type === "test_call")
       return {
@@ -165,6 +165,59 @@ describe("MCP servers in Settings", () => {
       tool: "read",
       arguments: {},
     });
+  });
+  it("discards discovery, arguments and the result after saving a new endpoint under the same id", async () => {
+    const staging: McpServerView = {
+      ...server,
+      transport: { type: "http", url: "https://staging.test", header_keys: [] },
+    };
+    const requests = await show(1, staging);
+    fireEvent.click(screen.getByText("linear"));
+    fireEvent.click(screen.getByRole("button", { name: "Test" }));
+    fireEvent.click(await screen.findByText("Read issue"));
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: '{"issue":42}' } });
+    fireEvent.click(screen.getByRole("button", { name: "Test call" }));
+    expect(await screen.findByText(/Issue found/)).toBeTruthy();
+
+    const production = "https://production.test";
+    setMcpRequesterForTests(async (request) => {
+      requests.push(request);
+      if (request.type === "upsert" && request.input.transport.type === "http") {
+        return {
+          type: "mcp_server",
+          server: {
+            ...staging,
+            updated_at: "2026-12-12T10:00:00.000Z",
+            transport: { type: "http", url: request.input.transport.url, header_keys: [] },
+          },
+        };
+      }
+      if (request.type === "list_tools")
+        return {
+          type: "mcp_tools",
+          server: server.name,
+          tools: [{ ...readTool, description: "Production issue" }],
+        };
+      throw new Error(request.type);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    fireEvent.change(dialog.getByDisplayValue("https://staging.test"), {
+      target: { value: production },
+    });
+    fireEvent.click(dialog.getByRole("button", { name: "Save changes" }));
+    expect(await screen.findByText(production)).toBeTruthy();
+    expect(screen.queryByText("Read issue")).toBeNull();
+    expect(requests.filter((r) => r.type === "list_tools")).toHaveLength(1);
+    fireEvent.click(await screen.findByRole("button", { name: "Test", expanded: false }));
+    expect(await screen.findByText("Production issue")).toBeTruthy();
+    expect(screen.queryByText(/Issue found/)).toBeNull();
+    expect(screen.getByDisplayValue("{}")).toBeTruthy();
+    const call = screen.getByRole("button", { name: "Test call" });
+    expect(call.hasAttribute("disabled")).toBe(true);
+    fireEvent.click(screen.getByText("Production issue"));
+    expect(call.hasAttribute("disabled")).toBe(false);
+    expect(requests.filter((r) => r.type === "list_tools")).toHaveLength(2);
   });
   it("offers the other computers directly and sends the selected sharing policy", async () => {
     const requests = await show();

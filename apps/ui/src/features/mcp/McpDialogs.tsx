@@ -64,8 +64,6 @@ function FieldLabel({
   );
 }
 
-const NO_TOOLS: McpToolInfo[] = [];
-
 /** Example values for the placeholders: code, so the same in every language. */
 const EXAMPLE_ARGS = "-y\n@modelcontextprotocol/server-github";
 const EXAMPLE_ALLOWED_TOOLS = "search, read_file";
@@ -1013,8 +1011,9 @@ export function McpTools({
   testing: boolean;
   onTest: () => void;
 }) {
-  const tools = useMcp((state) => state.tools[name] ?? NO_TOOLS);
-  const loading = useMcp((state) => state.pending[`${name}:tools`]);
+  // Discovery and test results belong only to this opening. A late reply
+  // from a previous configuration must never populate the new panel.
+  const [tools, setTools] = useState<McpToolInfo[] | null>(null);
   const [tool, setTool] = useState("");
   const [args, setArgs] = useState("{}");
   const { t } = useTranslation(["dialogs", "common"]);
@@ -1023,7 +1022,7 @@ export function McpTools({
   const [problem, setProblem] = useState<"badJson" | "failed" | null>(null);
 
   useEffect(() => {
-    void loadMcpTools(name);
+    void loadMcpTools(name).then(setTools);
   }, [name]);
 
   const call = async () => {
@@ -1047,11 +1046,11 @@ export function McpTools({
     <section className="grid min-w-0 gap-2 py-2" aria-label={t("mcp.tools.title", { name })}>
       <div className="q-sec-h">
         <h2>{t("mcp.tools.heading")}</h2>
-        <span className="aside">{t("mcp.tools.available", { count: tools.length })}</span>
+        <span className="aside">{t("mcp.tools.available", { count: tools?.length ?? 0 })}</span>
       </div>
       <p className="q-muted text-xs">{t("mcp.tools.description")}</p>
       <div className="q-list" style={{ maxHeight: 220, overflow: "auto" }}>
-        {loading ? (
+        {tools === null ? (
           <div role="status">{t("common:loading")}</div>
         ) : tools.length === 0 ? (
           <div className="q-li">
@@ -1121,7 +1120,7 @@ export function McpTools({
           <div className="flex justify-end">
             <Button
               onClick={() => void call()}
-              disabled={busy || !tool || loading || !tools.some((entry) => entry.tool === tool)}
+              disabled={busy || !tool || !tools?.some((entry) => entry.tool === tool)}
             >
               {busy ? t("mcp.tools.calling") : t("mcp.tools.testCall")}
             </Button>

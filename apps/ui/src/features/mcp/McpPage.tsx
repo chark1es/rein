@@ -378,19 +378,64 @@ function Targets({ server }: { server: McpServerView }) {
   );
 }
 
-function ServerDetails({
-  server,
-  onEdit,
-  onShare,
-  onRemove,
-}: {
+type ServerActionProps = {
   server: McpServerView;
   onEdit: () => void;
   onShare: () => void;
   onRemove: () => void;
-}) {
+};
+
+function ServerActions({ server, onEdit, onShare, onRemove }: ServerActionProps) {
   const { t } = useTranslation(["library", "common", "dialogs"]);
   const [tools, setTools] = useState<"view" | "test" | null>(null);
+  return (
+    <>
+      <div className="mcp-actions">
+        <Button
+          variant="secondary"
+          aria-expanded={tools === "test"}
+          onClick={() => setTools(tools === "test" ? null : "test")}
+        >
+          <RefreshCwIcon aria-hidden />
+          {t("mcp.test")}
+        </Button>
+        <Button
+          variant="secondary"
+          aria-expanded={tools === "view"}
+          onClick={() => setTools(tools === "view" ? null : "view")}
+        >
+          <WrenchIcon aria-hidden />
+          {t("mcp.viewTools")}
+        </Button>
+        <Button variant="ghost" onClick={onEdit}>
+          <PencilIcon aria-hidden />
+          {t("common:edit")}
+        </Button>
+        {!server.runs_on ? (
+          <Button variant="ghost" onClick={onShare}>
+            <Share2Icon aria-hidden />
+            {t("dialogs:mcp.share.share")}
+          </Button>
+        ) : null}
+        <Button
+          variant="ghost"
+          className="text-destructive hover:bg-danger-soft hover:text-destructive"
+          onClick={onRemove}
+        >
+          <Trash2Icon aria-hidden />
+          {t("common:remove")}
+        </Button>
+      </div>
+      {tools ? (
+        <McpTools name={server.name} testing={tools === "test"} onTest={() => setTools("test")} />
+      ) : null}
+    </>
+  );
+}
+
+function ServerDetails(props: ServerActionProps) {
+  const { server } = props;
+  const { t } = useTranslation("library");
   const checkedAt = useMcp((state) => state.checkedAt);
   const refreshing = useMcp((state) => state.refreshing);
   const appsBusy = useMcp((state) => state.pending[`${server.name}:apps`]);
@@ -403,52 +448,13 @@ function ServerDetails({
   const count = secretNames(server.transport).length;
   return (
     <div className="mcp-details">
+      {/* Upsert preserves the id. Local configuration writes change updated_at,
+          while proxy timestamps are regenerated on every list request. */}
       {server.status !== "waiting" ? (
-        <>
-          <div className="mcp-actions">
-            <Button
-              variant="secondary"
-              aria-expanded={tools === "test"}
-              onClick={() => setTools(tools === "test" ? null : "test")}
-            >
-              <RefreshCwIcon aria-hidden />
-              {t("mcp.test")}
-            </Button>
-            <Button
-              variant="secondary"
-              aria-expanded={tools === "view"}
-              onClick={() => setTools(tools === "view" ? null : "view")}
-            >
-              <WrenchIcon aria-hidden />
-              {t("mcp.viewTools")}
-            </Button>
-            <Button variant="ghost" onClick={onEdit}>
-              <PencilIcon aria-hidden />
-              {t("common:edit")}
-            </Button>
-            {!server.runs_on ? (
-              <Button variant="ghost" onClick={onShare}>
-                <Share2Icon aria-hidden />
-                {t("dialogs:mcp.share.share")}
-              </Button>
-            ) : null}
-            <Button
-              variant="ghost"
-              className="text-destructive hover:bg-danger-soft hover:text-destructive"
-              onClick={onRemove}
-            >
-              <Trash2Icon aria-hidden />
-              {t("common:remove")}
-            </Button>
-          </div>
-          {tools ? (
-            <McpTools
-              name={server.name}
-              testing={tools === "test"}
-              onTest={() => setTools("test")}
-            />
-          ) : null}
-        </>
+        <ServerActions
+          key={JSON.stringify([server.runs_on ?? server.updated_at, server.transport])}
+          {...props}
+        />
       ) : null}
       {server.last_error && !conflictText(server) ? (
         <div className="q-banner err">
