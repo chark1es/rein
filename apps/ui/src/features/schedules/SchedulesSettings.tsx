@@ -294,7 +294,7 @@ function WebhookPanel({ task }: { task: ScheduleTask | null }) {
   useEffect(() => {
     if (!taskId) return;
     void schedules.loadScheduleWebhookUrl(taskId);
-  }, [taskId]);
+  }, [taskId, schedules]);
 
   const copy = async () => {
     if (!path) return;

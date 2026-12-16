@@ -376,10 +376,8 @@ function ComputerProjects({ part }: { part: SettingsComputer }) {
   ) : projects.length === 0 ? (
     <p className="q-muted">{t("projectConfig.empty")}</p>
   ) : (
-    <>
-      {projects.map((project) => (
-        <ProjectGroup key={project.id} project={project} client={part.client} />
-      ))}
-    </>
+    projects.map((project) => (
+      <ProjectGroup key={project.id} project={project} client={part.client} />
+    ))
   );
 }

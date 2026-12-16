@@ -873,7 +873,11 @@ describe("every computer at once (ADR-115)", () => {
     const usage = await import("@/features/usage/usageStore");
     models.startModelWatch();
     usage.startUsageWatch();
-    const stopSchedules = frames.onScheduleFrame(schedules.applyScheduleEvent);
+    // Task frames come from every computer (Settings lists each one's tasks,
+    // ADR-159); a list takes only its own computer's, as Settings routes them.
+    const stopSchedules = frames.onScheduleFrame((event, source) => {
+      if (frames.frameMachine(source, "local") === "local") schedules.applyScheduleEvent(event);
+    });
     const local = clientNamed("local");
     const laptop = clientNamed("laptop");
     const catalog = {
