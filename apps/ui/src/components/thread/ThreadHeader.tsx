@@ -18,9 +18,9 @@ import { useTitlebarTint } from "@/components/common/MachineMark";
 import { ThreadMenuItems } from "@/components/inbox/ThreadMenu";
 import { RenameThreadDialog } from "@/components/shell/lazyDialogs";
 import { SidebarReveal } from "@/components/shell/Sidebar";
-import { useThreadProject } from "@/components/thread/ThreadContextBar";
 import { ThreadForkLine } from "@/components/thread/ThreadForkLine";
 import { ToolCallModeMenu } from "@/components/thread/ToolCallModeMenu";
+import { useThreadProject } from "@/components/thread/threadProject";
 import {
   Menu,
   MenuContent,

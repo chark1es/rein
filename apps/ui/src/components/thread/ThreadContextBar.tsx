@@ -5,31 +5,11 @@ import { useTranslation } from "react-i18next";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { Tip, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ThreadMemory } from "@/features/memory/ThreadMemory";
-import { useProjects } from "@/features/projects/store";
 import { ContextMeter, UsageStats, useThreadUsage } from "@/features/usage/UsageFooter";
 import type { HostSummary, ThreadSummary } from "@/gen";
 import { useHostSeed } from "@/hooks/use-host-seed";
 import { harnessSeed, threadHarnessLabel } from "@/lib/entities";
-import { projectName } from "@/lib/grouping";
 import { HarnessSwitch } from "./HarnessSwitch";
-
-/**
- * The name the sidebar gives a thread's project: the saved project's name,
- * else its folder. A chat has no project, so it reads as the Chats group.
- */
-export function useThreadProject(
-  summary: Pick<ThreadSummary, "host" | "workspace_path" | "project_path" | "chat">,
-): string {
-  const { t } = useTranslation("sidebar");
-  const path = summary.project_path ?? summary.workspace_path;
-  const saved = useProjects(
-    (state) =>
-      state.projects.find((project) => project.host === summary.host && project.path === path)
-        ?.name ?? null,
-  );
-  if (summary.chat) return t("chats.title");
-  return saved || projectName(path);
-}
 
 /**
  * The one row under the composer: where the thread runs on the left (the
