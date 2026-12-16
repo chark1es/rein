@@ -1170,9 +1170,11 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     // T3 Code mobile's thread composer (ADR-165): one pill, one row while the
     // text fits a line, and the text over a toolbar row once it wraps. Send
     // is always in its slot; with nothing to send while a turn runs, the same
-    // slot stops the turn.
+    // slot stops the turn. Every file in the tray counts, done or not, as in
+    // T3: a file still uploading (or one that failed) shows a disabled Send
+    // with the tray's reason, never a Stop that would drop it from view.
     const hasContent =
-      text.trim().length > 0 || attachments.attachments.length > 0 || references.length > 0;
+      text.trim().length > 0 || attachments.tasks.length > 0 || references.length > 0;
     const showStop = !hasContent && !editing && canStopTurn(summary, { stale, hostOnline });
     // A long press (or the context-menu key) on Send offers the other of
     // queue and steer, the way the opposite chord does on a keyboard.

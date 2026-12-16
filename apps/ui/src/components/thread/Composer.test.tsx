@@ -39,6 +39,14 @@ const mock = vi.hoisted(() => {
     calls: [] as string[],
     hold: null as Promise<void> | null,
   };
+  /**
+   * Files still in the tray but not done: uploading or failed tasks, and the
+   * reason the tray then gives for blocking a send.
+   */
+  const tray = {
+    pending: [] as { key: string; phase: "uploading" | "failed"; name: string }[],
+    blockedReason: null as string | null,
+  };
   const state: {
     connection: { status: string };
     hosts: Record<string, { online: boolean; name: string }>;
@@ -96,29 +104,47 @@ const mock = vi.hoisted(() => {
     restoreAttachments,
     discarded,
     prepare,
+    tray,
     /** What the daemon answers a request other than a file listing. */
     request: vi.fn(async (_request: { type: string }): Promise<unknown> => {
       throw new Error("Tests inject a workspace file lister.");
     }),
     attachments: (threadId: string) => ({
       attachments: restoredAttachments,
-      tasks: restoredAttachments.map((attachment, index) => ({
-        key: `restored-${index}`,
-        file: { name: attachment.name, size: attachment.size },
-        snapshot: {
-          phase: "done",
-          totalBytes: attachment.size,
-          sentBytes: attachment.size,
-          blob: { ...attachment, created_at: "", has_thumbnail: false },
-        },
-        failure: null,
-        invalid: null,
-        previewUrl: null,
-        restored: attachment,
-      })),
-      uploading: false,
-      failed: false,
-      blockedReason: null,
+      tasks: restoredAttachments
+        .map((attachment, index) => ({
+          key: `restored-${index}`,
+          file: { name: attachment.name, size: attachment.size },
+          snapshot: {
+            phase: "done",
+            totalBytes: attachment.size,
+            sentBytes: attachment.size,
+            blob: { ...attachment, created_at: "", has_thumbnail: false },
+          },
+          failure: null,
+          invalid: null,
+          previewUrl: null,
+          restored: attachment,
+        }))
+        .concat(
+          tray.pending.map((task) => ({
+            key: task.key,
+            file: { name: task.name, size: 400_000 },
+            snapshot: {
+              phase: task.phase === "uploading" ? "uploading" : "failed",
+              totalBytes: 400_000,
+              sentBytes: task.phase === "uploading" ? 100_000 : 0,
+              blob: null,
+            },
+            failure: task.phase === "failed" ? "The file is empty." : null,
+            invalid: null,
+            previewUrl: null,
+            restored: null,
+          })) as never[],
+        ),
+      uploading: tray.pending.some((task) => task.phase === "uploading"),
+      failed: tray.pending.some((task) => task.phase === "failed"),
+      blockedReason: tray.blockedReason,
       inputRef: { current: null },
       addFiles: () => undefined,
       addPastedText: () => false,
@@ -447,6 +473,8 @@ beforeEach(() => {
   mock.prepare.gone = false;
   mock.prepare.hold = null;
   mock.prepare.calls.length = 0;
+  mock.tray.pending.length = 0;
+  mock.tray.blockedReason = null;
   mock.state.connection.status = "online";
   mock.state.ui.phone = false;
   mock.state.ui.layout = { terminalOpen: false, view: "thread" };
@@ -3732,6 +3760,27 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
     fireEvent.click(stop);
     expect(mock.interruptThread).toHaveBeenCalledWith(THREAD);
     expect(mock.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("keeps Send, disabled with the tray's reason, while a file uploads or failed", () => {
+    for (const phase of ["uploading", "failed"] as const) {
+      mock.tray.pending.splice(0, mock.tray.pending.length, {
+        key: `pending-${phase}`,
+        phase,
+        name: "notes.txt",
+      });
+      mock.tray.blockedReason =
+        phase === "uploading"
+          ? "Wait for the files to finish uploading."
+          : "Remove the failed file.";
+      const view = renderComposer(runningTurn);
+      expect(screen.queryByRole("button", { name: "Stop" }), phase).toBeNull();
+      const send = sendSlot(view);
+      expect(send.getAttribute("data-action"), phase).toBe("queue");
+      expect(send.disabled, phase).toBe(true);
+      expect(send.title, phase).toBe(mock.tray.blockedReason);
+      cleanup();
+    }
   });
 
   it("turns the slot back into Queue or Steer once there is text", () => {
