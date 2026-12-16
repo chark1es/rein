@@ -2,7 +2,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 /** Two computers, each with its own client; `focus` is the one in front. */
 const app = vi.hoisted(() => {
-  const clients: Record<string, { name: string; request: ReturnType<typeof vi.fn> }> = {};
+  const clients: Record<
+    string,
+    { name: string; proxyFails: boolean; request: ReturnType<typeof vi.fn> }
+  > = {};
   return { focus: "atlas", clients, changes: new Set<() => void>() };
 });
 
@@ -24,11 +27,55 @@ const { frontHarnessStore, harnessStoreOf, loadHarnessVersions } = await import(
 const { addTextGenerator, frontTextGenerationStore, textGenerationStoreOf } = await import(
   "@/features/text-generation/textGenerationStore"
 );
+const { frontProxyStore, proxyStoreOf } = await import("@/features/proxy/proxyStore");
+
+/** One CLIProxyAPI profile, named for its computer. */
+function profile(name: string) {
+  return {
+    id: `p_${name}`,
+    name: `${name} proxy`,
+    base_url: "https://proxy.example",
+    default: true,
+    has_management_key: false,
+    has_api_key: true,
+    access_keys: [],
+    harnesses: [],
+    capabilities: null,
+  };
+}
 
 function client(name: string, harness: string) {
   return {
     name,
+    /** Set to make this computer's proxy profiles unreadable. */
+    proxyFails: false,
     request: vi.fn(async (body: { type: string; generator?: { name: string; model: string } }) => {
+      if (body.type === "list_proxy_profiles") {
+        if (app.clients[name]?.proxyFails) throw new Error("proxy unreadable");
+        return { type: "proxy_profiles", profiles: [profile(name)] };
+      }
+      if (body.type === "set_proxy_harness_override") {
+        return {
+          type: "proxy_profile",
+          profile: {
+            ...profile(name),
+            harnesses: [
+              {
+                harness: "codex",
+                enabled: true,
+                access_key: null,
+                verified: false,
+                note: null,
+                config_path: "",
+                preview: [],
+              },
+            ],
+          },
+        };
+      }
+      if (body.type === "list_proxy_models" || body.type === "list_proxy_limits") {
+        throw new Error("not in this test");
+      }
       if (body.type === "list_harness_versions") {
         return {
           type: "harness_versions",
@@ -144,5 +191,31 @@ describe("one store per computer, kept across changes of the computer in front",
     // The new store asks the new client.
     await fresh.loadTextGenerators().catch(() => undefined);
     expect(app.clients.orion?.request).toHaveBeenCalledWith({ type: "list_text_generators" });
+  });
+
+  it("keeps a proxy change not yet applied on orion when orion comes to the front", async () => {
+    const orion = proxyStoreOf("orion");
+    await orion.loadProxyProfiles();
+    await orion.setHarnessOverride("p_orion", "codex", true);
+    expect(orion.getProxyState().overridesDirty.p_orion).toBe(true);
+    bringToFront("orion");
+    // The app's own screens now read orion's one store: the change is still to apply.
+    expect(frontProxyStore.getProxyState().overridesDirty.p_orion).toBe(true);
+    expect(frontProxyStore.getProxyState().profiles.map((entry) => entry.id)).toEqual(["p_orion"]);
+  });
+
+  it("never shows atlas's proxy profile for orion when orion's read fails", async () => {
+    await frontProxyStore.loadProxyProfiles();
+    expect(frontProxyStore.getProxyState().profiles.map((entry) => entry.id)).toEqual(["p_atlas"]);
+    if (app.clients.orion) app.clients.orion.proxyFails = true;
+    bringToFront("orion");
+    await frontProxyStore.loadProxyProfiles();
+    expect(frontProxyStore.getProxyState().profiles).toEqual([]);
+    expect(frontProxyStore.getProxyState().error).not.toBeNull();
+    expect(
+      proxyStoreOf("atlas")
+        .getProxyState()
+        .profiles.map((entry) => entry.id),
+    ).toEqual(["p_atlas"]);
   });
 });

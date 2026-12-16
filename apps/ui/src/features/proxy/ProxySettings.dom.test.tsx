@@ -82,3 +82,52 @@ it("explains shared sign-ins and announces which harness file prevented a save",
   expect(alert.textContent).toContain("auth.json");
   expect(alert.textContent).toContain("permissions");
 });
+
+it("keeps Probe and Apply off until this computer's own profiles are read", async () => {
+  await ensureNamespaces(["settings", "common"]);
+  const home = {
+    id: "proxy_a",
+    name: "Home",
+    base_url: "https://proxy.example",
+    default: true,
+    has_management_key: false,
+    has_api_key: true,
+    access_keys: [],
+    harnesses: [
+      {
+        harness: "codex" as const,
+        config_path: "~/.codex/config.toml",
+        enabled: true,
+        verified: true,
+        note: null,
+        preview: [],
+      },
+    ],
+    capabilities: null,
+  };
+  // The last read of this computer failed: nothing may be sent for its profile.
+  resetProxyStoreForTests({
+    profiles: [home],
+    loaded: true,
+    error: { code: "internal", message: "proxy unreadable", hint: null },
+    overridesDirty: { proxy_a: true },
+  });
+  const view = render(<ProxySettings />);
+  expect(screen.getByRole("button", { name: "Probe" }).hasAttribute("disabled")).toBe(true);
+  expect(screen.getByRole("button", { name: "Apply and restart" }).hasAttribute("disabled")).toBe(
+    true,
+  );
+  view.unmount();
+  // Read again, successfully: both work.
+  resetProxyStoreForTests({
+    profiles: [home],
+    loaded: true,
+    profilesRead: true,
+    overridesDirty: { proxy_a: true },
+  });
+  render(<ProxySettings />);
+  expect(screen.getByRole("button", { name: "Probe" }).hasAttribute("disabled")).toBe(false);
+  expect(screen.getByRole("button", { name: "Apply and restart" }).hasAttribute("disabled")).toBe(
+    false,
+  );
+});

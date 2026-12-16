@@ -1,8 +1,14 @@
 import { useEffect, useSyncExternalStore } from "react";
+import {
+  perComputer,
+  useComputerClient,
+  useFrontComputerKey,
+} from "@/features/settingsScope/perComputer";
 import type {
   HarnessKind,
   ProtoError,
   ProxyAccessKey,
+  ProxyEvent,
   ProxyHarnessOverride,
   ProxyLimits,
   ProxyModel,
@@ -16,12 +22,18 @@ import type {
 import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 import { onProxyFrame } from "@/lib/client/frames";
-import { getClient, onClientChange, useApp } from "@/lib/store/appStore";
+import { onClientChange, useApp } from "@/lib/store/appStore";
+import type { MachineKey } from "@/lib/store/machines";
 
 export type ProxyState = {
   profiles: ProxyProfile[];
   /** A profile list has been read, even when the daemon reported none. */
   loaded: boolean;
+  /**
+   * The latest finished read of this computer's profiles succeeded: Probe and
+   * Apply act on them only then (a read on its way keeps the last answer).
+   */
+  profilesRead: boolean;
   loading: boolean;
   error: ProtoError | null;
   selectedId: ProxyProfileId | null;
@@ -45,6 +57,7 @@ export type ProxyState = {
 const initialState: ProxyState = {
   profiles: [],
   loaded: false,
+  profilesRead: false,
   loading: false,
   error: null,
   selectedId: null,
@@ -177,6 +190,7 @@ export function createProxyStore(clientOf: () => ReinClient) {
         ...state,
         profiles: response.profiles,
         loaded: true,
+        profilesRead: true,
         loading: false,
         error: null,
         selectedId: selected,
@@ -204,7 +218,7 @@ export function createProxyStore(clientOf: () => ReinClient) {
     } catch (error) {
       // Mark the attempt so the composer's lazy hook does not hammer a daemon
       // that answered with an error; Settings offers an explicit retry.
-      patch({ loaded: true, loading: false, error: toProtoError(error) });
+      patch({ loaded: true, profilesRead: false, loading: false, error: toProtoError(error) });
     }
   }
 
@@ -528,32 +542,36 @@ export function createProxyStore(clientOf: () => ReinClient) {
     }, [status, loading, loaded]);
   }
 
+  /** A proxy frame from this store's computer. */
+  function applyProxyFrame(event: ProxyEvent): void {
+    if (event.type === "profiles_changed") {
+      setState({ ...state, profiles: event.profiles });
+      return;
+    }
+    if (event.type === "profile_tested") {
+      setState({ ...state, reports: { ...state.reports, [event.profile_id]: event.report } });
+      return;
+    }
+    if (event.type === "models_changed") {
+      setState({ ...state, catalogs: storeCatalog(state.catalogs, event.catalog) });
+      return;
+    }
+    setState({ ...state, limits: { ...state.limits, [event.profile_id]: event.limits } });
+  }
+
   let watching = false;
 
+  /**
+   * For a store that follows the computer in front (as the module's own one
+   * did): frames go here, and a new front or connection starts afresh.
+   */
   function startProxyWatch(): void {
     if (watching) return;
     watching = true;
-    // Profiles belong to one daemon: another computer coming to the front
-    // (ADR-115) or a new connection has its own, read afresh by the screens
-    // that show them once `loaded` is false.
     onClientChange(() => {
       if (state.loaded || state.loading || state.profiles.length > 0) setState(initialState);
     });
-    onProxyFrame((event) => {
-      if (event.type === "profiles_changed") {
-        setState({ ...state, profiles: event.profiles });
-        return;
-      }
-      if (event.type === "profile_tested") {
-        setState({ ...state, reports: { ...state.reports, [event.profile_id]: event.report } });
-        return;
-      }
-      if (event.type === "models_changed") {
-        setState({ ...state, catalogs: storeCatalog(state.catalogs, event.catalog) });
-        return;
-      }
-      setState({ ...state, limits: { ...state.limits, [event.profile_id]: event.limits } });
-    });
+    onProxyFrame(applyProxyFrame);
   }
 
   function resetProxyStoreForTests(overrides: Partial<ProxyState> = {}): void {
@@ -579,13 +597,79 @@ export function createProxyStore(clientOf: () => ReinClient) {
     proxyModelsFor,
     useProxyCatalog,
     startProxyWatch,
+    applyProxyFrame,
     resetProxyStoreForTests,
   };
 }
 
 export type ProxyStore = ReturnType<typeof createProxyStore>;
 
-export const frontProxyStore = createProxyStore(() => getClient());
+/**
+ * One CLIProxyAPI store per computer and connection (ADR-159), kept across
+ * changes of the computer in front: Providers' section for a computer, the
+ * composer and a model field's "routed through" line read the same profiles
+ * for it, and changes not yet applied stay with it. No profile is ever shown
+ * under another computer, and a new connection starts a new, empty store.
+ */
+const stores = perComputer((_key, clientOf) => createProxyStore(clientOf));
+
+/** A computer's own proxy store, for its current client. */
+export function proxyStoreOf(key: MachineKey): ProxyStore {
+  return stores.of(key);
+}
+
+/** A computer's own proxy store, re-rendering onto a new one when its client is replaced. */
+export function useProxyStoreOf(key: MachineKey): ProxyStore {
+  useComputerClient(key);
+  return stores.of(key);
+}
+
+function useFrontStore(): ProxyStore {
+  return useProxyStoreOf(useFrontComputerKey());
+}
+
+/** Calls one of the computer in front's store functions. */
+function front<K extends keyof ProxyStore>(name: K): ProxyStore[K] {
+  return ((...args: unknown[]) =>
+    (stores.front()[name] as (...values: unknown[]) => unknown)(...args)) as ProxyStore[K];
+}
+
+let watchingFront = false;
+
+/**
+ * The computer in front's store, as the app's own screens use it: every call
+ * goes to that computer's entry of the map, and the hooks follow it when
+ * another computer comes to the front or its client is replaced.
+ */
+export const frontProxyStore: ProxyStore = {
+  getProxyState: front("getProxyState"),
+  useProxy: <T>(selector: (value: ProxyState) => T): T => useFrontStore().useProxy(selector),
+  loadProxyProfiles: front("loadProxyProfiles"),
+  selectProxyProfile: front("selectProxyProfile"),
+  loadProxyModels: front("loadProxyModels"),
+  loadProxyLimits: front("loadProxyLimits"),
+  addProxyProfile: front("addProxyProfile"),
+  updateProxyProfile: front("updateProxyProfile"),
+  removeProxyProfile: front("removeProxyProfile"),
+  testProxyProfile: front("testProxyProfile"),
+  setHarnessOverride: front("setHarnessOverride"),
+  setHarnessAccessKey: front("setHarnessAccessKey"),
+  applyProxyOverrides: front("applyProxyOverrides"),
+  proxyOverrideFor: front("proxyOverrideFor"),
+  proxyModelsFor: front("proxyModelsFor"),
+  useProxyCatalog: () => useFrontStore().useProxyCatalog(),
+  // Frames come over the app's own client, from the computer in front.
+  startProxyWatch: () => {
+    if (watchingFront) return;
+    watchingFront = true;
+    onProxyFrame((event) => stores.front().applyProxyFrame(event));
+  },
+  applyProxyFrame: front("applyProxyFrame"),
+  resetProxyStoreForTests: (overrides) => {
+    stores.forget();
+    stores.front().resetProxyStoreForTests(overrides);
+  },
+};
 
 export const {
   getProxyState,

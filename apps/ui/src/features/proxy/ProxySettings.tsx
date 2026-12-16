@@ -21,11 +21,8 @@ import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "@/components/ui/menu";
 import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
-import {
-  EachComputer,
-  type SettingsComputer,
-  storeForComputer,
-} from "@/features/settingsScope/ScopedPage";
+import { storeGeneration } from "@/features/settingsScope/perComputer";
+import { EachComputer, type SettingsComputer } from "@/features/settingsScope/ScopedPage";
 import {
   ComputerGenerators,
   TextGenerationScope,
@@ -41,14 +38,12 @@ import type {
   ProxyProfileId,
   ThreadSummary,
 } from "@/gen";
-import type { ReinClient } from "@/lib/client/client";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { formatList, formatNumber, formatRelativeTime, i18n } from "@/lib/i18n";
 import { sliceFor, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import {
   accessKeysOf,
-  createProxyStore,
   firstAccessKey,
   frontProxyStore,
   harnessAccessKey,
@@ -56,6 +51,7 @@ import {
   proxyCatalogKey,
   proxyPatch,
   supportsAccessKeys,
+  useProxyStoreOf,
 } from "./proxyStore";
 
 const HARNESSES: HarnessKind[] = ["claude_code", "codex", "opencode", "antigravity"];
@@ -1057,12 +1053,19 @@ const RUNNING_STATES: ReadonlySet<AgentState> = new Set([
 ]);
 
 /** The footer of the override group: what applying will interrupt, and the button. */
+/** The latest finished read of this computer's profiles succeeded. */
+function proxyReadOk(state: { profilesRead: boolean }): boolean {
+  return state.profilesRead;
+}
+
 function ApplyBar({ profile }: { profile: ProxyProfile }) {
   const proxy = useProxyStore();
   const { t } = useTranslation(["settings", "common"]);
   const host = useHostName();
   const dirty = proxy.useProxy((state) => state.overridesDirty[profile.id] ?? false);
   const applying = proxy.useProxy((state) => state.applying[profile.id] ?? false);
+  // Applying restarts this computer's harnesses: only once its own read succeeded.
+  const readOk = proxy.useProxy(proxyReadOk);
   const applied = proxy.useProxy((state) => state.applied[profile.id]);
   // The section's own computer: its running threads are the ones an apply interrupts.
   const key = useContext(ProxyScope)?.key ?? null;
@@ -1106,7 +1109,7 @@ function ApplyBar({ profile }: { profile: ProxyProfile }) {
       <button
         type="button"
         className="q-btn primary"
-        disabled={!dirty || applying}
+        disabled={!dirty || applying || !readOk}
         onClick={() => void proxy.applyProxyOverrides(profile.id)}
       >
         {applying ? t("proxy.apply.restarting") : t("proxy.apply.button")}
@@ -1120,6 +1123,8 @@ function ProfileDetail({ profile }: { profile: ProxyProfile }) {
   const { t } = useTranslation(["settings", "common"]);
   const report = proxy.useProxy((state) => state.reports[profile.id]);
   const testing = proxy.useProxy((state) => state.testing[profile.id] ?? false);
+  // Probe sends this profile's id to this computer: only once its own read succeeded.
+  const readOk = proxy.useProxy(proxyReadOk);
   // The catalogue shown is one key's: a proxy can list different models per key.
   const [viewKey, setViewKey] = useState<string | null>(null);
   const shownKey =
@@ -1179,7 +1184,7 @@ function ProfileDetail({ profile }: { profile: ProxyProfile }) {
               <button
                 type="button"
                 className="q-btn secondary"
-                disabled={testing}
+                disabled={testing || !readOk}
                 onClick={() => void proxy.testProxyProfile(profile.id)}
               >
                 <RefreshCwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
@@ -1408,13 +1413,14 @@ export function ProxySettings() {
 }
 
 function ComputerProviders({ part }: { part: SettingsComputer }) {
-  const store = part.computer.front
-    ? frontProxyStore
-    : storeForComputer("proxy", part.computer.key, (client) =>
-        createProxyStore(client as () => ReinClient),
-      );
+  // The computer's one store, the same the composer uses for it while it is
+  // in front; a new connection is a new store, built on afresh.
+  const store = useProxyStoreOf(part.computer.key);
   return (
-    <ProxyScope.Provider value={{ store, host: part.computer.name, key: part.computer.key }}>
+    <ProxyScope.Provider
+      value={{ store, host: part.computer.name, key: part.computer.key }}
+      key={storeGeneration(store)}
+    >
       <ComputerProxy />
       <TextGenerationScope part={part}>
         <ComputerGenerators hostName={part.computer.name} />

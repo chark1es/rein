@@ -5,7 +5,7 @@ import type { ReinClient } from "@/lib/client/client";
 import { machineSeed } from "@/lib/entities";
 import { clientFor, getState, type MachineSlice, sliceFor, useApp } from "@/lib/store/appStore";
 import type { MachineKey } from "@/lib/store/machines";
-import { resetPerComputerStoresForTests } from "./perComputer";
+import { perComputer, resetPerComputerStoresForTests } from "./perComputer";
 
 import { type ScopeComputer, useResolvedSettingsScope } from "./scope";
 
@@ -101,29 +101,28 @@ export function EachComputer({
 }
 
 /**
- * One instance of a per-computer store for each computer (ADR-159): a store
- * written as a factory over "the client to use" gets an instance per
- * computer key, so two computers' lists never share state. The instance for
- * the computer in front is whatever the store's own module exports.
+ * One instance of a per-computer store for each computer and connection
+ * (ADR-159): a store written as a factory over "the client to use" gets an
+ * instance per computer, bound to that computer's client; a new connection
+ * (switched off and on, reconnected) gets a new, empty one, and the last one
+ * sends nothing more (`perComputer`).
  */
-const instances = new Map<string, unknown>();
+const registries = new Map<string, ReturnType<typeof perComputer<unknown>>>();
 
 export function storeForComputer<T>(
   id: string,
   key: MachineKey,
   create: (client: () => ReinClient | null) => T,
 ): T {
-  const name = `${id}\u0000${key}`;
-  let instance = instances.get(name) as T | undefined;
-  if (instance === undefined) {
-    instance = create(() => clientFor(key));
-    instances.set(name, instance);
+  let registry = registries.get(id);
+  if (registry === undefined) {
+    registry = perComputer<unknown>((_key, clientOf) => create(clientOf));
+    registries.set(id, registry);
   }
-  return instance;
+  return registry.of(key) as T;
 }
 
 /** Forgets every per-computer store instance, between tests. */
 export function resetComputerStoresForTests(): void {
-  instances.clear();
   resetPerComputerStoresForTests();
 }

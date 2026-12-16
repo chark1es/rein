@@ -3,9 +3,10 @@ import { useTranslation } from "react-i18next";
 
 import { SuggestInput, type Suggestion } from "@/components/ui/autocomplete";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
-import { useProxy } from "@/features/proxy/proxyStore";
+import { proxyStoreOf, useProxy } from "@/features/proxy/proxyStore";
 import type { HarnessKind, HarnessModel, HarnessModelCatalog } from "@/gen";
 import { isModelPlaceholder } from "@/lib/models";
+import type { MachineKey } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
 
 import { catalogKey, refreshModels, useHarnessModels, useModels } from "./modelStore";
@@ -39,6 +40,8 @@ export function modelSuggestions(
  * the computer in front's.
  */
 export type RemoteModels = {
+  /** The computer the list is from: a routed harness names that computer's profile. */
+  computer: MachineKey;
   /** Its list; `undefined` while it is read. */
   catalog: HarnessModelCatalog | undefined;
   /** The read failed. */
@@ -133,9 +136,17 @@ export function useModelStatus(
   const catalog = remote ? remote.catalog : frontCatalog;
   const listFailed = remote ? remote.failed && !remote.catalog : frontFailed;
   const profileId = catalog?.source.kind === "proxy" ? catalog.source.profile_id : null;
-  const profileName = useProxy((state) =>
+  const frontName = useProxy((state) =>
     profileId ? state.profiles.find((profile) => profile.id === profileId)?.name : undefined,
   );
+  // The profile is the list's own computer's: its CLIProxyAPI, never the front's.
+  const profileName = remote
+    ? profileId
+      ? proxyStoreOf(remote.computer)
+          .getProxyState()
+          .profiles.find((profile) => profile.id === profileId)?.name
+      : undefined
+    : frontName;
   const count = catalog?.models.length ?? 0;
 
   let line: ModelStatusLine["line"] = null;

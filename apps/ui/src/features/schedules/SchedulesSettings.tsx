@@ -506,6 +506,7 @@ function ScheduleEditor({
     remote === null
       ? null
       : {
+          computer: remote,
           // A computer whose reply has no list for it lists no models.
           catalog: remoteModels
             ? (remoteModels.catalog ??
