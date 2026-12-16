@@ -1229,11 +1229,18 @@ describe("every computer at once (ADR-115)", () => {
     expect(state.chosenMachine).toBeNull();
     expect(store.machineInUse(state)).toBe(STUDIO);
     // Start goes to the studio's own daemon, and nowhere else.
-    await store.startThread(draftStart("host_studio", "/srv/api", STUDIO));
+    await store.startThread({
+      ...draftStart("host_studio", "/srv/api", STUDIO),
+      runtimeMode: "full_access",
+    });
     const created = (client: FakeClient) =>
       client.requests.filter((body) => body.type === "create_thread");
     expect(created(studio)).toHaveLength(1);
-    expect(created(studio)[0]).toMatchObject({ host: "host_studio", workspace_path: "/srv/api" });
+    expect(created(studio)[0]).toMatchObject({
+      host: "host_studio",
+      workspace_path: "/srv/api",
+      runtime_mode: "full_access",
+    });
     expect(created(clientNamed("laptop"))).toHaveLength(0);
     expect(created(clientNamed("local"))).toHaveLength(0);
   });

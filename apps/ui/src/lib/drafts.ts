@@ -1,4 +1,5 @@
-import type { HostId, ThreadId } from "@/gen";
+import type { HostId, RuntimeMode, ThreadId } from "@/gen";
+import { isRuntimeMode } from "./runtimeMode";
 
 /**
  * Unsent composer text, kept on this device across reloads and restarts.
@@ -64,6 +65,8 @@ export type DraftRevision = {
 /** A value as stored: the text, its revision and when it was last touched. */
 export type StoredDraft = DraftRevision & {
   text: string;
+  /** Only a choice the person made for this new-thread draft. */
+  pickedMode?: RuntimeMode;
 };
 
 export type DraftTarget = {
@@ -75,6 +78,7 @@ export type DraftTarget = {
 /** One saved draft as this tab sees it. */
 export type DraftEntry = {
   text: string;
+  pickedMode?: RuntimeMode;
   revision: DraftRevision | null;
 };
 
@@ -119,7 +123,12 @@ export function parseDraftValue(raw: string | null): StoredDraft | null {
     if (typeof record.updatedAt !== "number" || !Number.isFinite(record.updatedAt)) return null;
     // Values written before revisions carried a nonce are still drafts.
     const nonce = typeof record.nonce === "string" ? record.nonce : "";
-    return { text: record.text, updatedAt: record.updatedAt, nonce };
+    return {
+      text: record.text,
+      updatedAt: record.updatedAt,
+      nonce,
+      ...(isRuntimeMode(record.pickedMode) ? { pickedMode: record.pickedMode } : {}),
+    };
   } catch {
     return null;
   }
@@ -127,6 +136,14 @@ export function parseDraftValue(raw: string | null): StoredDraft | null {
 
 export function revisionOf(value: StoredDraft): DraftRevision {
   return { updatedAt: value.updatedAt, nonce: value.nonce };
+}
+
+function draftEntry(value: StoredDraft | null | undefined): DraftEntry {
+  return {
+    text: value?.text ?? "",
+    revision: value ? revisionOf(value) : null,
+    ...(value?.pickedMode ? { pickedMode: value.pickedMode } : {}),
+  };
 }
 
 export function sameRevision(a: DraftRevision | null, b: DraftRevision | null): boolean {
@@ -302,11 +319,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     if (!options.onAdopt) return;
     const target = parseDraftStorageKey(key);
     if (!target) return;
-    options.onAdopt({
-      ...target,
-      text: value?.text ?? "",
-      revision: value ? revisionOf(value) : null,
-    });
+    options.onAdopt({ ...target, ...draftEntry(value) });
   }
 
   function dropBehindCap(): void {
@@ -509,19 +522,16 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     if (pendingRemoves.has(key)) return { text: "", revision: null };
     if (scope === "thread" && isLocalThreadId(target)) {
       // Temporary ids are memory-only, so a missing storage key says nothing.
-      const known = memory.get(key);
-      return { text: known?.text ?? "", revision: known ? revisionOf(known) : null };
+      return draftEntry(memory.get(key));
     }
     const pending = pendingWrites.get(key);
-    if (pending) return { text: pending.text, revision: revisionOf(pending) };
+    if (pending) return draftEntry(pending);
     if (!storage) {
-      const known = memory.get(key);
-      return { text: known?.text ?? "", revision: known ? revisionOf(known) : null };
+      return draftEntry(memory.get(key));
     }
     const read = readStored(storage, key);
     if (read.state === "unreadable") {
-      const known = memory.get(key);
-      return { text: known?.text ?? "", revision: known ? revisionOf(known) : null };
+      return draftEntry(memory.get(key));
     }
     if (read.state === "corrupt") {
       forgetCorrupt(key);
@@ -532,7 +542,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
       return { text: "", revision: null };
     }
     memory.set(key, read.value);
-    return { text: read.value.text, revision: revisionOf(read.value) };
+    return draftEntry(read.value);
   }
 
   /** The revision storage holds now, or null when it holds nothing usable. */
@@ -549,6 +559,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     host: string,
     target: string,
     text: string,
+    pickedMode?: RuntimeMode,
   ): DraftRevision | null {
     load();
     const key = draftStorageKey(scope, host, target);
@@ -584,6 +595,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     const base = storedRevision(key);
     const value: StoredDraft = {
       text,
+      ...(pickedMode ? { pickedMode } : {}),
       updatedAt: Math.max(now(), (base?.updatedAt ?? 0) + 1, previous + 1),
       nonce,
     };
@@ -705,8 +717,13 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
     return readNewThreadEntry(host, workspace).text;
   }
 
-  function writeNewThread(host: HostId, workspace: string, text: string): DraftRevision | null {
-    return write("new-thread", host, normalizeWorkspace(workspace), text);
+  function writeNewThread(
+    host: HostId,
+    workspace: string,
+    text: string,
+    pickedMode?: RuntimeMode,
+  ): DraftRevision | null {
+    return write("new-thread", host, normalizeWorkspace(workspace), text, pickedMode);
   }
 
   function clearNewThread(host: HostId, workspace: string): void {
@@ -768,7 +785,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
         const current = readStored(storage, key);
         if (current.state === "ok") {
           memory.set(key, current.value);
-          return { ...target, text: current.value.text, revision: revisionOf(current.value) };
+          return { ...target, ...draftEntry(current.value) };
         }
         if (current.state === "missing") memory.delete(key);
         if (current.state === "corrupt") forgetCorrupt(key);
@@ -779,7 +796,7 @@ export function createDraftStore(storage: DraftStorage | null, options: DraftSto
       return { ...target, text: "", revision: null };
     }
     memory.set(key, value);
-    return { ...target, text: value.text, revision: revisionOf(value) };
+    return { ...target, ...draftEntry(value) };
   }
 
   return {
