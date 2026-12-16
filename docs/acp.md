@@ -128,7 +128,7 @@ updates already read.
 The new-thread and composer mode pickers only offer a choice rein can map onto an advertised mode id.
 The mapping is the daemon's: Approval required → `default`, `ask`, `manual` or `supervised`;
 Auto-accept edits → `accept-edits`, `acceptEdits` or `accept_edits`; Plan → `plan`, `read-only` or
-`readonly`; Full access → `auto`, `full-access`, `bypass` or `bypassPermissions`. An agent whose
+`readonly`; Full access → `auto`, `full-access`, `full_access`, `bypass` or `bypassPermissions`. An agent whose
 ids map to none of those, or that advertises no mode catalogue at all, shows **Mode is managed by the
 agent** in the dialog and no permission rows in the thread; rein does not guess the four built-in
 modes for a catalogue it cannot see. A mode the agent does not advertise is refused with the
