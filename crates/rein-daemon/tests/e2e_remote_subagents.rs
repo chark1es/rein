@@ -2293,3 +2293,128 @@ async fn a_follow_up_after_an_offline_stop_is_confirmed() {
     a.stop().await;
     b.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn thread_move_has_one_live_copy_across_two_noise_daemons() {
+    use rein_protocol::MovePhase;
+    let (harness, prompts) = FakeHarness::new().with_sent_prompts();
+    let (studio, laptop, _a, _b) = pair_with(vec![harness]).await;
+    for (here, there) in [(&studio, &laptop), (&laptop, &studio)] {
+        let mut peer = there.as_peer();
+        peer.machine_id = Some(there.name.clone());
+        here.mcp.peers().replace_source("static", vec![peer]);
+        here.manager
+            .set_thread_lifecycle_settings(rein_protocol::ThreadLifecycleSettings {
+                thread_moves: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    let source = laptop.project.path();
+    let git = |path: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(source, &["init", "-b", "main"]);
+    std::fs::write(source.join("file"), "base").unwrap();
+    git(source, &["add", "."]);
+    git(
+        source,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-m",
+            "base",
+        ],
+    );
+    git(
+        source,
+        &["clone", ".", studio.project.path().to_str().unwrap()],
+    );
+    for path in [source, studio.project.path()] {
+        git(
+            path,
+            &[
+                "config",
+                "remote.origin.url",
+                "https://github.com/example/rein-move.git",
+            ],
+        );
+    }
+    git(source, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(source, &["switch", "-c", "feature/move"]);
+    std::fs::write(source.join("untracked"), [0, 255, 1]).unwrap();
+    let id = create_parent(&laptop, source).await;
+    laptop.manager.pin_thread(&id, None).await.unwrap();
+    let options = laptop.subagents.thread_move_options(&id).await.unwrap();
+    assert_eq!(options.len(), 1);
+    let target = &options[0];
+    assert_eq!(target.reason, None);
+    let project = target.projects[0].id.clone();
+    laptop
+        .subagents
+        .move_thread_to_computer(id.clone(), target.computer.clone(), project)
+        .await
+        .unwrap();
+    let arrived = tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            let state = laptop
+                .manager
+                .thread_summary(&id)
+                .await
+                .unwrap()
+                .computer_move
+                .unwrap();
+            match state.phase {
+                MovePhase::Departed { thread_id } => break thread_id,
+                MovePhase::Failed { reason } => panic!("move failed: {reason:?}"),
+                _ => tokio::time::sleep(Duration::from_millis(30)).await,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let row = studio.manager.thread_summary(&arrived).await.unwrap();
+    assert!(row.pinned);
+    assert_eq!(row.runtime_mode, RuntimeMode::FullAccess);
+    assert_eq!(row.branch.as_deref(), Some("feature/move"));
+    assert_eq!(
+        std::fs::read(std::path::Path::new(&row.workspace_path).join("untracked")).unwrap(),
+        [0, 255, 1]
+    );
+    assert!(
+        laptop
+            .manager
+            .send_message(&id, "old".into(), vec![])
+            .await
+            .is_err()
+    );
+    studio
+        .manager
+        .send_message(&arrived, "new".into(), vec![])
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while prompts.get().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(prompts.get()[0].contains("parent thread"));
+    assert!(prompts.get()[0].contains("new checkout"));
+    laptop.stop().await;
+    studio.stop().await;
+}
