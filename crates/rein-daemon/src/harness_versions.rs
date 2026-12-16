@@ -822,7 +822,9 @@ impl HarnessVersionService {
                         to_version: Some(to),
                     }
                 }
-                Some(to) if to != from => UpdateEnd {
+                // Only a newer version is an update: "1.2" read after "1.2.0"
+                // is the same release.
+                Some(to) if is_newer(&to, &from) => UpdateEnd {
                     outcome: HarnessUpdateOutcome::Updated,
                     reason: None,
                     message: format!("Updated {name} from {from} to {to}."),
@@ -2272,6 +2274,27 @@ mod tests {
         assert!(!ok, "{message}");
         assert_eq!(outcome, Some(HarnessUpdateOutcome::Failed));
         assert_eq!(reason, Some(HarnessUpdateReason::Downgraded));
+        assert!(!message.contains("Updated"), "{message}");
+    }
+
+    /// GPT r3 nit: the same release read another way ("0.168" after
+    /// "0.168.0") is no update.
+    #[tokio::test]
+    async fn the_same_release_written_another_way_is_not_an_update() {
+        let mut moving = moving_by("/usr/lib/node_modules/@openai/codex/bin/codex", |version| {
+            Box::new(move |_| {
+                *version.lock().unwrap() = Some("0.168".into());
+                (vec![], 0)
+            })
+        });
+        moving
+            .service
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("accepted");
+        let (ok, outcome, _reason, message) = finished_with(&mut moving.events).await;
+        assert!(!ok, "{message}");
+        assert_eq!(outcome, Some(HarnessUpdateOutcome::StillOutdated));
         assert!(!message.contains("Updated"), "{message}");
     }
 
