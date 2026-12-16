@@ -13315,15 +13315,19 @@ settings meant making it the computer in front for the whole app.
 **One scope for Settings, as T3 Code's "Applying settings for …".** A line at the top of every
 computer-backed page reads "Settings for [All computers ▾]". The menu lists **All computers** (the
 default), then each connected computer by face and name, marking the one in use and listing an
-offline one disabled. It shows only while two or more computers are connected (or while a chosen
-computer is out of reach); with one there is nothing to choose. The scope lives in
+offline one disabled. The menu shows only while two or more computers are known (or one was
+chosen); with one there is nothing to choose, but the line naming a computer a change will not
+reach shows on its own, so a lone offline computer explains the empty page. The phone's Settings
+list carries the same line above its groups, and a pick there holds for the pages it opens. The
+scope lives in
 `features/settingsScope/scope.ts`, not in the URL: it is kept while moving between Settings pages
 and goes back to All computers when Settings is left (the page unmounts). Choosing a computer
 never changes the computer in front.
 
 **Resolution never widens.** Under All computers, the targets are the connected computers that
 are online; the others are named in one line ("buildbox is not connected and keeps its own
-settings") and keep their values, as in T3. A chosen computer that disconnects or is switched off
+settings") and keep their values, as in T3. A computer seen during this Settings visit that goes
+away (switched off on Hosts, say) stays named in that line until Settings is left. A chosen computer that disconnects or is switched off
 resolves to *unreachable*: no targets, a line saying it cannot be read or changed until it
 reconnects, and no form drawn, so there is no control left that could write to another computer.
 
@@ -13333,8 +13337,13 @@ so switching the scope never shows one computer's values under another's name. T
 the representative's values (the computer in front when it is a target, else the first target);
 a control the targets disagree on reads **Mixed** (a switch reads off, and turning it on writes on
 to all; a day count reads empty; a picker keeps the representative's choice beside the word). A
-change is written to every target in parallel, each on top of that computer's own value, so a
-change to one field never copies the others across. A write shows at once and stays shown until
+change is written to every target in parallel, each on top of a fresh read of that computer's own
+value (a resource whose request carries only the changed fields, `partial`, skips the read), so a
+change to one field never copies the others across, nor brings back a value another device changed
+meanwhile. A page re-reads every target each time it opens and on every reconnect, and an answer
+overtaken by a newer read is dropped. A target whose value cannot be read, or that has no client,
+is never written blind: it counts as failed and is named, and the page names targets it could not
+read. A form of several fields sends only the fields edited. A write shows at once and stays shown until
 its computer answers; the answer replaces it, a refusal drops it on that computer only, and one
 notice names the computers that refused while the others keep the change. An answer always lands
 on the computer the write was sent to. A target whose daemon is too old for the requests is left
@@ -13358,20 +13367,24 @@ computer. Switching the app's computer is never how another computer's settings 
 
 | Page | Edited together (Mixed, written to every computer) | Each computer's own (a section per computer) |
 | --- | --- | --- |
-| Threads | auto-settle, restarts, suggestions, snooze options | title model (names that computer's generators and agents) |
+| Threads | auto-settle, restarts, suggestions, snooze options, who writes titles and which coding agent | the title generator and model (names that computer's generators), where its mode uses one |
 | Auto-resume | policy, account-limit checks | — |
 | Worktrees | branch prefix | location (a path), clone folder (a path), the worktrees |
 | Projects | submodule default for every project | the projects, their `rein.json`, approvals and overrides |
-| Sharing & access | rein's tools per harness, preview tunnel | outside agents, sign-ins, MCP URL |
+| Sharing & access | rein's tools per harness, preview tunnel | outside agents, sign-ins, MCP URL (copyable only for this device's own computer; any other is named as working only there) |
 | Memory | retrieval, budgets, review, retention | project exclusions, storage, export, delete all |
 | Harnesses | — ("Update all harnesses" across computers is All computers' own action) | CLI versions and updates, configured ACP agents |
 | Providers | — | CLIProxyAPI profiles and keys, text generators |
-| Source control | — | the message model (names that computer's agents and generators), Linear link |
+| Source control | who writes messages, the coding agent, instructions | the generator and model (names that computer's generators), Linear link (its own projects) |
 | Scheduled tasks, Forges, Secrets | — | everything on the page |
 | General, Appearance, Notifications, Chat, Voice, Capture, Shortcuts, Account, Labs, Hosts & devices | this device's own: no picker | |
 
 Harnesses no longer lists account machines that are not connected: a computer that is switched
-off, removed on this device or not paired has no section, and the scope's line names it. Task
+off, removed on this device or not paired has no section, and the scope's line names it. Its CLI
+version watcher asks only the computers in scope, and a computer off the account (SSH, this
+device's own daemon) reads its versions through its own client. A thread setting only some
+targets support (settle-on-merge, restarts) is written only to those, and the rest are named.
+Project configuration entries are keyed by computer as well as host and folder. Task
 frames now reach Settings from every computer and go to that computer's list.
 
 **No protocol change.** Every request already exists per computer; the client picks which
@@ -13382,11 +13395,8 @@ the page names it as needing an update.
 
 - The menus' snooze options and the app's own thread-settings copy still come from the computer
   in front; a scoped write that lands there also updates that copy.
-- Follow-ups: the text-generator choice and the source-control mode could be edited together
-  where every computer has the generator or agent they name; a harness's enable switch and default
-  model have no settings page yet, so there is nothing to bulk-edit for them. The old front-only
-  resume store functions (`setAutoResumePolicy`, `setAccountLimitsInterval`) are now used only by
-  their tests. Settings reads a non-front computer's memory, schedules and harness lists on open
+- Follow-ups: a harness's enable switch and default model have no settings page yet, so there is
+  nothing to bulk-edit for them. Settings reads a non-front computer's memory, schedules and harness lists on open
   and on its own changes; live update frames reach only the computer in front's lists, except task
   frames.
 - Phone and the hosted web app use the same line and menu; the menu opens as a sheet on the phone.

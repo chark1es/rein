@@ -14,14 +14,15 @@ All notable changes to rein are recorded here. The format follows
   each computer keeps for itself (harnesses, projects, scheduled tasks, secrets, forges,
   CLIProxyAPI, text generators, worktrees) is listed in a section per computer. Pick one computer in
   the same menu to change only its settings without switching the computer the app uses; a computer
-  that is offline, out of date or refuses a change is named.
+  that is offline, out of date, unreadable or refuses a change is named. The phone's Settings list
+  has the same menu.
 
 ### Changed
 
 - **One row under the composer.** A thread's computer, harness, stats, context meter and branch now
   share one line under the composer instead of two. When the thread pane is narrow, the stats give
   way one at a time (time to first token first, the token total last), then the meter's label and
-  the computer's name; hover or focus the stats to see all of them. The phone's footer is one line
+  the computer's name; hover, focus or tap the stats to see all of them. The phone's footer is one line
   too, with the context meter at its end.
 - **The phone's reply box works like T3 Code mobile's.** In a thread it is one rounded box that
   stays a single row (attach, text, model, microphone, Send) until your text wraps, then puts the
