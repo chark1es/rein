@@ -87,7 +87,6 @@ import {
   type HarnessResult,
   type HarnessStore,
   harnessUpdatable,
-  useHarnessVersions,
 } from "./harnessStore";
 
 /** One sentence naming where the row stands; the version numbers sit beside it. */
@@ -1067,7 +1066,6 @@ function useHarnessStore(): HarnessStore {
  */
 export function HarnessSettings() {
   const { t } = useTranslation(["settings", "common"]);
-  useHarnessVersions();
   const scope = useResolvedSettingsScope();
   const machines = useOtherMachines();
   const many = scope.computers.length > 1;

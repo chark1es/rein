@@ -4,7 +4,11 @@ import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
-import { useHarnesses, useHarnessVersions } from "@/features/harnesses/harnessStore";
+import {
+  createHarnessStore,
+  frontHarnessStore,
+  type HarnessStore,
+} from "@/features/harnesses/harnessStore";
 import {
   EachComputer,
   type SettingsComputer,
@@ -461,8 +465,10 @@ function TitleDraftForm({ saved }: { saved: TextGenerationSettings }) {
   const testing = textGen.useTextGeneration((state) =>
     draft.generator_id ? state.testing[draft.generator_id] === true : false,
   );
-  useHarnessVersions();
-  const harnessRows = useHarnesses((state) => state.rows);
+  // The agents installed on this section's computer (ADR-159).
+  const harnesses = useContext(TextGenerationHarnessContext) ?? frontHarnessStore;
+  harnesses.useHarnessVersions();
+  const harnessRows = harnesses.useHarnesses((state) => state.rows);
   const agents = useMemo(() => installedTitleAgents(harnessRows), [harnessRows]);
   const generator = generators.find((candidate) => candidate.id === draft.generator_id);
 
@@ -678,6 +684,9 @@ export function ThreadSettings({ children }: { children?: ReactNode }) {
 }
 
 /** Gives a computer's section its own text-generation store. */
+/** The harness store of the computer a text-generation section is for. */
+const TextGenerationHarnessContext = createContext<HarnessStore | null>(null);
+
 export function TextGenerationScope({
   part,
   children,
@@ -688,9 +697,16 @@ export function TextGenerationScope({
   const store = storeForComputer("text-generation", part.computer.key, (client) =>
     createTextGenerationStore(client as () => ReinClient),
   );
+  const harnesses = part.computer.front
+    ? frontHarnessStore
+    : storeForComputer("harnesses", part.computer.key, (client) =>
+        createHarnessStore(client as () => ReinClient, false),
+      );
   return (
     <TextGenerationStoreContext.Provider value={store}>
-      {children}
+      <TextGenerationHarnessContext.Provider value={harnesses}>
+        {children}
+      </TextGenerationHarnessContext.Provider>
     </TextGenerationStoreContext.Provider>
   );
 }

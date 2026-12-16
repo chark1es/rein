@@ -29,16 +29,19 @@ vi.mock("@/lib/store/appStore", () => ({
     selector({ ...mocks.app, focus: "local", machines: {} } as typeof mocks.app),
 }));
 
-vi.mock("@/features/harnesses/harnessStore", () => ({
-  useHarnessVersions: () => undefined,
-  useHarnesses: (selector: (state: unknown) => unknown) =>
-    selector({
-      rows: [
-        { harness: "claude_code", installed: "2.1.0" },
-        { harness: "codex", installed: "0.171.0" },
-      ],
-    }),
-}));
+vi.mock("@/features/harnesses/harnessStore", () => {
+  const one = {
+    useHarnessVersions: () => undefined,
+    useHarnesses: (selector: (state: unknown) => unknown) =>
+      selector({
+        rows: [
+          { harness: "claude_code", installed: "2.1.0" },
+          { harness: "codex", installed: "0.171.0" },
+        ],
+      }),
+  };
+  return { ...one, frontHarnessStore: one, createHarnessStore: () => one };
+});
 
 import type { TitleModelMode } from "@/gen";
 import { AddGenerator, ModePicker, ThreadSettings } from "./TextGenerationSettings";
