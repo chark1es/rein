@@ -823,7 +823,8 @@ describe("NewThreadView drafts", () => {
     expect(modelValue()).toBe("agent-main");
   });
 
-  it("offers only the approval modes the agent actually advertises", async () => {
+  it("blocks even an Approval required default when the agent lists only custom modes", async () => {
+    setDefaultPermissionMode("approval_required");
     mock.state.hosts = { host_a: host("host_a", "atlas") };
     mock.state.localHostId = "host_a";
     mock.harness.agents = [
@@ -859,16 +860,15 @@ describe("NewThreadView drafts", () => {
     await waitFor(() => expect(providerShown()).toBe("Claude Code"));
     await chooseModel("demo-model", "Demo agent");
 
-    // The permission control says the agent manages its mode instead of
-    // offering a row of modes it would refuse.
     await waitFor(() => expect(providerShown()).toBe("Demo agent"));
-    fireEvent.pointerDown(screen.getByRole("button", { name: /^Permissions:/ }), {
-      button: 0,
-      ctrlKey: false,
-      pointerType: "mouse",
-    });
-    expect(await screen.findByText(/the agent manages its own mode/)).toBeTruthy();
-    expect(screen.queryByRole("group", { name: "Permission mode" })).toBeNull();
+    fireEvent.change(textarea(), { target: { value: "review first" } });
+    expect(screen.queryByRole("button", { name: /^Permissions:/ })).toBeNull();
+    expect(screen.getByText(/no compatible permission mode/i)).toBeTruthy();
+    const start = screen.getByRole("button", { name: "Start" }) as HTMLButtonElement;
+    expect(start.disabled).toBe(true);
+    await chooseModel("model-r", "Claude Code");
+    expect(start.disabled).toBe(false);
+    expect(screen.getByRole("button", { name: "Permissions: Approval required" })).toBeTruthy();
   });
 
   it("shows no mode picker until the agent names any mode", async () => {
