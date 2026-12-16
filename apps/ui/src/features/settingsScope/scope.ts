@@ -9,12 +9,14 @@
  *
  * A computer chosen here that disconnects, or is switched off, reads as not
  * reachable: the scope never quietly widens to another computer or to All.
+ * Under All, a computer seen during this visit that has since gone (switched
+ * off on Hosts, say) stays named as one a change does not reach.
  */
 
 import { useMemo, useSyncExternalStore } from "react";
 
 import { machineName } from "@/hooks/use-inbox-input";
-import { type AppState, connectedMachines, sliceFor, useApp } from "@/lib/store/appStore";
+import { type AppState, connectedMachines, getState, sliceFor, useApp } from "@/lib/store/appStore";
 import { type MachineKey, machineIdOf } from "@/lib/store/machines";
 
 export type SettingsScope = { kind: "all" } | { kind: "computer"; key: MachineKey; name: string };
@@ -33,7 +35,10 @@ export type ScopeComputer = {
 
 export type ResolvedSettingsScope = {
   scope: SettingsScope;
-  /** Every connected computer, the one in front first. */
+  /**
+   * Every connected computer, the one in front first, then any seen during
+   * this Settings visit that has since gone (not online).
+   */
   computers: ScopeComputer[];
   /** Where reads and writes go: the online computers in scope. */
   targets: ScopeComputer[];
@@ -74,7 +79,42 @@ export function setSettingsScope(next: SettingsScope): void {
 
 /** Leaving Settings: the next visit starts on All computers again. */
 export function resetSettingsScope(): void {
+  visiting = false;
+  known.clear();
   setSettingsScope(ALL);
+}
+
+/** Computers seen during this Settings visit, by key. */
+const known = new Map<MachineKey, { name: string; seed: string }>();
+let visiting = false;
+
+/**
+ * Opens a Settings visit: computers seen from now on are remembered until it
+ * ends, so one that goes away stays named. Returns the end of the visit.
+ */
+export function beginSettingsVisit(): () => void {
+  visiting = true;
+  // The page may have drawn before the visit began: remember what it showed.
+  withKnownComputers(scopeComputers(getState()));
+  return resetSettingsScope;
+}
+
+/**
+ * The connected computers plus those seen this visit that have gone since,
+ * which read as not online. Outside a visit, only the connected ones.
+ */
+function withKnownComputers(computers: ScopeComputer[]): ScopeComputer[] {
+  if (!visiting) return computers;
+  for (const computer of computers) {
+    known.set(computer.key, { name: computer.name, seed: computer.seed });
+  }
+  const gone: ScopeComputer[] = [];
+  for (const [key, info] of known) {
+    if (!computers.some((computer) => computer.key === key)) {
+      gone.push({ key, ...info, online: false, front: false });
+    }
+  }
+  return gone.length === 0 ? computers : [...computers, ...gone];
 }
 
 export function useSettingsScopeChoice(): SettingsScope {
@@ -164,7 +204,7 @@ export function useResolvedSettingsScope(): ResolvedSettingsScope {
   const signature = useApp(computersSignature);
   const focus = useApp((state) => state.focus);
   return useMemo(
-    () => resolveSettingsScope(scope, parseSignature(signature, focus)),
+    () => resolveSettingsScope(scope, withKnownComputers(parseSignature(signature, focus))),
     [scope, signature, focus],
   );
 }

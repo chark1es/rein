@@ -70,7 +70,7 @@ import { SchedulesSettings } from "@/features/schedules/SchedulesSettings";
 import { SecretsSettings } from "@/features/secrets/SecretsSettings";
 import { ScopedPage } from "@/features/settingsScope/ScopedPage";
 import { SettingsScopeBar } from "@/features/settingsScope/SettingsScopeBar";
-import { resetSettingsScope } from "@/features/settingsScope/scope";
+import { beginSettingsVisit } from "@/features/settingsScope/scope";
 import { SourceControlSettings } from "@/features/source-control/SourceControlSettings";
 import { PromptModelSettings } from "@/features/text-generation/PromptModelSettings";
 import { ThreadSettings } from "@/features/text-generation/TextGenerationSettings";
@@ -1159,7 +1159,7 @@ export function SettingsPage({ section }: { section?: string | undefined }) {
   const { t } = useTranslation(["settings", "common"]);
   const isPhone = useIsPhone();
   // The scope is Settings' own: leaving Settings starts the next visit on All computers.
-  useEffect(() => resetSettingsScope, []);
+  useEffect(() => beginSettingsVisit(), []);
   if (isPhone && !section) return <PhoneSettingsIndex />;
   const key = section && FORMS[section] ? section : "hosts";
   const Form = FORMS[key] ?? (() => <LiveHostsForm />);

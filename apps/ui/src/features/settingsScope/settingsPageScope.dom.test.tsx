@@ -87,4 +87,46 @@ describe("which Settings pages take the computer picker", () => {
       restore();
     }
   });
+
+  it("explains a lone computer that is offline instead of showing a bare page", () => {
+    const before = getState();
+    act(() =>
+      store.setState({
+        ...before,
+        focus: "atlas",
+        connection: { ...before.connection, status: "offline" },
+        elsewhere: {},
+        machines: { atlas: { name: "atlas" } } as never,
+      }),
+    );
+    try {
+      render(<SettingsPage section="harnesses" />);
+      // No picker with one computer, but the line saying why nothing is here.
+      expect(screen.queryByRole("button", { name: /Settings for:/ })).toBeNull();
+      expect(document.querySelector(".q-scope-note")?.textContent).toContain(
+        "atlas is not connected",
+      );
+    } finally {
+      act(() => store.setState(before));
+    }
+  });
+
+  it("keeps naming a computer that goes away under All computers", () => {
+    const restore = twoComputers();
+    try {
+      render(<SettingsPage section="harnesses" />);
+      expect(document.querySelector(".q-scope-note")).toBeNull();
+      // orion is switched off on Hosts: it leaves the connected computers.
+      act(() => store.setState({ ...getState(), elsewhere: {} }));
+      expect(document.querySelector(".q-scope-note")?.textContent).toContain(
+        "orion is not connected",
+      );
+      cleanup();
+      // A new visit starts from the computers connected then.
+      render(<SettingsPage section="harnesses" />);
+      expect(document.querySelector(".q-scope-note")).toBeNull();
+    } finally {
+      restore();
+    }
+  });
 });

@@ -35,14 +35,22 @@ function Face({
 /**
  * "Settings for [All computers ▾]" at the top of a computer-backed Settings
  * page (ADR-159), as T3 Code's "Applying settings for …": All computers (the
- * default) or one connected computer. It shows while more than one computer
- * is connected, or while a chosen computer is out of reach, and says which
- * computers a change will not reach.
+ * default) or one connected computer. The picker shows while there is more
+ * than one computer to choose from, or one was chosen; the line naming the
+ * computers a change will not reach shows whenever there are any, picker or
+ * not, so a lone offline computer still explains the empty page.
  */
 export function SettingsScopeBar() {
   const { t } = useTranslation("settings");
   const scope = useResolvedSettingsScope();
-  if (scope.computers.length < 2 && scope.scope.kind === "all") return null;
+  if (scope.computers.length < 2 && scope.scope.kind === "all") {
+    if (scope.skipped.length === 0) return null;
+    return (
+      <div className="q-scope-bar" data-scope="all">
+        <ScopeNotice scope={scope} />
+      </div>
+    );
+  }
   const choice = scope.scope;
   const chosen =
     choice.kind === "computer"
