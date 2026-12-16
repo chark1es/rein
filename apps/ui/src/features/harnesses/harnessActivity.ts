@@ -21,7 +21,8 @@ import type {
   HarnessUpdateOutcome,
 } from "@/gen";
 import { onHarnessFrame, onHarnessSetupFrame } from "@/lib/client/frames";
-import { onClientChange, onConnectionReady } from "@/lib/store/appStore";
+import type { ReadyInfo } from "@/lib/client/types";
+import { onClientChange } from "@/lib/store/appStore";
 
 import { logFinished, logLine, logStarted } from "./harnessLogs";
 
@@ -167,6 +168,24 @@ export function dismissHarnessActivity(): void {
 }
 
 let stop: (() => void) | null = null;
+/** The front client's handshake listener. */
+let stopReady: (() => void) | null = null;
+
+/** What this listens to on the front's client. */
+type ReadySource = { onReady?: (listener: (info: ReadyInfo) => void) => () => void };
+
+/**
+ * Follows the handshakes of the client in front: a reconnect of that same
+ * client settles what ran while it was down (`settleUnheard`).
+ */
+export function followHarnessClient(client: ReadySource | null | undefined): void {
+  stopReady?.();
+  stopReady = null;
+  if (typeof client?.onReady !== "function") return;
+  stopReady = client.onReady((info) => {
+    if (info.reconnected) settleUnheard();
+  });
+}
 
 /** Starts listening once, however many sidebars mount. */
 export function ensureHarnessActivity(): void {
@@ -174,13 +193,16 @@ export function ensureHarnessActivity(): void {
   const stops = [
     onHarnessFrame((event) => applyUpdateFrame(event)),
     onHarnessSetupFrame((event) => applySetupFrame(event)),
-    // Another computer came to the front: these were the last one's.
-    onClientChange(() => resetHarnessActivity()),
-    // Every handshake of the front's client; a fresh client has no runs yet.
-    onConnectionReady(() => settleUnheard()),
+    // Another computer came to the front: these were the last one's, and
+    // its handshakes are the ones to follow now.
+    onClientChange((client) => {
+      resetHarnessActivity();
+      followHarnessClient(client);
+    }),
   ];
   stop = () => {
     for (const each of stops) each();
+    followHarnessClient(null);
   };
 }
 

@@ -14,7 +14,7 @@ import type { ReinClient } from "@/lib/client/client";
 import { clientProto, ReinRequestError, toProtoError } from "@/lib/client/errors";
 import { onHarnessFrame } from "@/lib/client/frames";
 import { getClient, onClientChange } from "@/lib/store/appStore";
-import { ensureHarnessActivity } from "./harnessActivity";
+import { ensureHarnessActivity, followHarnessClient } from "./harnessActivity";
 
 export type HarnessResult = {
   ok: boolean;
@@ -204,6 +204,7 @@ export function ensureHarnessEvents(): void {
   // The sidebar's pill follows a run started from this page too (ADR-161).
   ensureHarnessActivity();
   if (unsubscribeFrames) return;
+  followHarnessClient(getClient());
   unsubscribeFrames = onHarnessFrame(applyHarnessEvent);
   // Another computer came to the front (ADR-115): the versions shown are
   // the last one's, so once read they are read again from it, and so are

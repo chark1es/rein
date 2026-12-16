@@ -1,21 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const readyListeners = new Set<() => void>();
-vi.mock("@/lib/store/appStore", () => ({
-  onClientChange: () => () => undefined,
-  onConnectionReady: (listener: () => void) => {
-    readyListeners.add(listener);
-    return () => readyListeners.delete(listener);
-  },
-}));
+vi.mock("@/lib/store/appStore", () => ({ onClientChange: () => () => undefined }));
 
+import type { ReadyInfo } from "@/lib/client/types";
 import { ensureNamespaces, i18n } from "@/lib/i18n";
 import {
   applySetupFrame,
   applyUpdateFrame,
   dismissHarnessActivity,
-  ensureHarnessActivity,
   FINISHED_VISIBLE_MS,
+  followHarnessClient,
   getHarnessActivity,
   type HarnessActivity,
   RUN_UNHEARD_MS,
@@ -139,10 +133,20 @@ describe("the sidebar's harness pill (ADR-161)", () => {
 
   /** A finish lost while the connection was down does not spin for ever. */
   it("settles a run when the same connection comes back", () => {
-    ensureHarnessActivity();
+    const readies = new Set<(info: ReadyInfo) => void>();
+    followHarnessClient({
+      onReady: (listener) => {
+        readies.add(listener);
+        return () => readies.delete(listener);
+      },
+    });
     applySetupFrame({ type: "started", harness: "antigravity", step: "install", command: "x" });
     expect(text(getHarnessActivity())).toBe("Installing Antigravity…");
-    for (const listener of [...readyListeners]) listener();
+    // A replayed handshake (a computer brought to the front) is not a reconnect.
+    for (const listener of [...readies]) listener({ reconnected: false } as ReadyInfo);
+    expect(text(getHarnessActivity())).toBe("Installing Antigravity…");
+    for (const listener of [...readies]) listener({ reconnected: true } as ReadyInfo);
+    followHarnessClient(null);
     expect(getHarnessActivity().running).toEqual([]);
     expect(text(getHarnessActivity())).toBe("Lost track of Antigravity");
   });

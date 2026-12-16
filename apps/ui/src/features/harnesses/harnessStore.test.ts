@@ -22,7 +22,6 @@ vi.mock("@/lib/store/appStore", () => ({
     if (noClient.on) throw new Error("no client");
     return front.current;
   },
-  onConnectionReady: () => () => undefined,
   onClientChange: (listener: () => void) => {
     front.changes.add(listener);
     return () => front.changes.delete(listener);
