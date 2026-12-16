@@ -213,6 +213,10 @@ export function ThreadControls({
       error: modelsError,
     });
 
+  // A routed model already has a row. Adding it to the native list as a
+  // custom id would unmount the chosen option as soon as the reply arrives.
+  const routed =
+    summary.harness === "acp" ? [] : proxyModelsFor(summary.harness).map((entry) => entry.id);
   const own: ModelProvider = {
     key: providerKey,
     harness: summary.harness,
@@ -220,15 +224,13 @@ export function ThreadControls({
     groups: providerGroups(
       threadModelChoices(
         summary.harness,
-        summary.model,
+        routed.includes(summary.model) ? "" : summary.model,
         agent?.models.map((entry) => entry.id) ?? [],
         [],
         summary.models ?? [],
         detected.map((entry) => entry.id),
       ),
-      // A configured agent names its own models; proxy profiles route the
-      // built-in harnesses.
-      summary.harness === "acp" ? [] : proxyModelsFor(summary.harness).map((entry) => entry.id),
+      routed,
       detected,
       harnessName,
       viaProxy,

@@ -35,6 +35,7 @@ const mock = vi.hoisted(() => ({
   /** The host's harness rows; the rail lists the other harnesses once loaded. */
   rows: [] as { harness: string; installed: string | null }[],
   loaded: false,
+  proxyModels: [] as { id: string }[],
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
@@ -63,7 +64,7 @@ vi.mock("@/features/harnesses/harnessStore", () => ({
 vi.mock("@/features/proxy/proxyStore", () => ({
   useProxyCatalog: () => undefined,
   useProxy: () => undefined,
-  proxyModelsFor: () => [],
+  proxyModelsFor: () => mock.proxyModels,
 }));
 
 function summary(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
@@ -118,6 +119,7 @@ afterEach(() => {
   cleanup();
   vi.clearAllMocks();
   resetModelStoreForTests({ loaded: true });
+  mock.proxyModels = [];
   mock.agents = [];
   mock.rows = [];
   mock.loaded = false;
@@ -369,6 +371,19 @@ describe("ThreadControls", () => {
     expect(listed).toEqual([expect.stringContaining("m-1"), expect.stringContaining("m-3")]);
   });
 
+  it("keeps a routed model in its group when the thread reports the choice", async () => {
+    mock.proxyModels = [{ id: "routed-x" }];
+    const { rerender } = render(<ThreadControls summary={summary()} />);
+    openModelPanel();
+    const row = screen.getByRole("option", { name: /routed-x/ });
+    await act(async () => {
+      fireEvent.click(row);
+    });
+    rerender(<ThreadControls summary={summary({ model: "routed-x" })} />);
+    expect(screen.getByRole("option", { name: /routed-x/, selected: true })).toBe(row);
+    expect(row.getAttribute("aria-checked")).toBe("true");
+  });
+
   it("shows the pending model and its controls immediately, then restores a refused choice", async () => {
     let answer!: (ok: boolean) => void;
     mock.actions.setThreadModel.mockReturnValueOnce(
@@ -431,7 +446,7 @@ describe("ThreadControls", () => {
   });
 
   it("switches to a listed model, or to an id typed into the search", async () => {
-    render(
+    const { rerender } = render(
       <ThreadControls
         summary={summary({ harness: "codex", model: "gpt-a", models: ["gpt-a", "gpt-b"] })}
       />,
@@ -441,6 +456,11 @@ describe("ThreadControls", () => {
       fireEvent.click(screen.getByRole("option", { name: /gpt-b/ }));
     });
     expect(mock.actions.setThreadModel).toHaveBeenCalledWith("th_1", "gpt-b");
+    rerender(
+      <ThreadControls
+        summary={summary({ harness: "codex", model: "gpt-b", models: ["gpt-a", "gpt-b"] })}
+      />,
+    );
     expect(screen.getByRole("option", { name: /gpt-b/, selected: true })).toBeTruthy();
     const search = screen.getByRole("combobox", { name: "Search Codex models" });
     fireEvent.change(search, { target: { value: "my-alias" } });

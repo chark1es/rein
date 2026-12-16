@@ -282,6 +282,18 @@ describe("ModelSelector", () => {
     expect(panelOpen()).toBe(true);
   });
 
+  it("moves the active option with a favorite shortcut", async () => {
+    render(<StatefulPicker />);
+    openPanel();
+    fireEvent.click(screen.getByRole("button", { name: "Add Model B to favorites" }));
+    const search = screen.getByRole("combobox");
+    await waitFor(() => expect(document.activeElement).toBe(search));
+    fireEvent.keyDown(search, { key: "1", ctrlKey: true });
+    const row = screen.getByRole("option", { name: /Model B/ });
+    expect(row.getAttribute("aria-checked")).toBe("true");
+    expect(search.getAttribute("aria-activedescendant")).toBe(row.id);
+  });
+
   it("opens in the search, and the rail is one tab stop walked with the arrows", async () => {
     renderSelector();
     openPanel();

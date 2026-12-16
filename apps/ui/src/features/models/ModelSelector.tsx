@@ -282,6 +282,7 @@ export function ModelSelector({
     if (!entry) return;
     event.preventDefault();
     event.stopPropagation();
+    if (shownTab !== FAVORITES && entry.provider !== shownTab) setBrowsing(FAVORITES);
     void pickFavorite(`${entry.provider}${FAV_SEP}${entry.model}`);
   };
 

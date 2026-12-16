@@ -7,7 +7,7 @@ import {
   createCommandController,
 } from "@ui-sdk/react/command";
 import { CheckIcon, SearchIcon, TextCursorInputIcon } from "lucide-react";
-import { type ReactNode, type Ref, useState } from "react";
+import { type ReactNode, type Ref, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { CommandEmpty, CommandItem, CommandList, CommandSeparator } from "@/components/ui/command";
@@ -104,6 +104,19 @@ export function ModelPickerList({
   const { t } = useTranslation("common");
   const [command] = useState(createCommandController);
   const [query, setQuery] = useState("");
+  const selectedOwner = groups.find(
+    (group) =>
+      (selectedGroup === undefined || group.key === selectedGroup) &&
+      group.options.some((option) => option.id === value),
+  );
+  const selectedItem = selectedOwner ? itemValue(selectedOwner.key, value) : null;
+
+  // A favorite shortcut can pick without pressing a row. Follow that choice
+  // unless a filter is in charge of the highlight.
+  useEffect(() => {
+    if (selectedItem && !command.getQuery()) command.setValue(selectedItem);
+  }, [command, selectedItem]);
+
   const typed = query.trim();
   const exact = groups.some((group) => group.options.some((option) => option.id === typed));
   // A placeholder (`default`) is no model id, so it is never offered as one.
@@ -146,7 +159,7 @@ export function ModelPickerList({
         if (details.reason === "escape-key" && onEscape) onEscape();
         else setQuery(next);
       }}
-      defaultValue={value ? itemValue(selectedGroup ?? groupOf(groups, value), value) : null}
+      defaultValue={selectedItem}
       onAction={pick}
     >
       <div className="flex h-9 shrink-0 items-center gap-2 border-b border-border px-2.5 phone:h-11">
@@ -273,8 +286,4 @@ export function ModelPickerList({
       <CommandEmpty className="py-5 text-xs">{t("models.noMatch")}</CommandEmpty>
     </CommandPrimitive>
   );
-}
-
-function groupOf(groups: readonly ModelPickerGroup[], id: string): string {
-  return groups.find((group) => group.options.some((option) => option.id === id))?.key ?? "";
 }
