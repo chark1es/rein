@@ -3,11 +3,13 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
+import type { ComputerMove } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => {
   const summary = {
     thread_id: "thread_ui",
+    computer_move: undefined as ComputerMove | undefined,
     parent_thread_id: null,
     host: "host_ui",
     harness: "claude_code",
@@ -227,6 +229,32 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+});
+
+describe("ThreadPane move ownership", () => {
+  afterEach(() => {
+    mock.state.threads.thread_ui.computer_move = undefined;
+  });
+  it("replaces the phone reply box with its reason only while the source is closed", () => {
+    const summary = mock.state.threads.thread_ui;
+    const move: ComputerMove = {
+      id: "a",
+      computer: "studio",
+      name: "Studio",
+      project_id: "api",
+      phase: { state: "pending" },
+    };
+    summary.computer_move = move;
+    const { rerender } = render(<ThreadPane threadId="thread_ui" />);
+    expect(composer()).toBeTruthy();
+    summary.computer_move = { ...move, phase: { state: "departing" } };
+    rerender(<ThreadPane threadId="thread_ui" />);
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.getByText("Moving to Studio…")).toBeTruthy();
+    summary.computer_move = { ...move, phase: { state: "failed", reason: "offline" } };
+    rerender(<ThreadPane threadId="thread_ui" />);
+    expect(composer()).toBeTruthy();
+  });
 });
 
 describe("ThreadPane phone / commands", () => {

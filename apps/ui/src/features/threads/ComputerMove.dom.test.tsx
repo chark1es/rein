@@ -2,16 +2,19 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ComputerMove, ThreadSummary } from "@/gen";
+import { ensureNamespaces } from "@/lib/i18n";
 import { emptySlice, getState, openThread, store } from "@/lib/store/appStore";
 import { scopedThreadId } from "@/lib/store/machines";
 import { ComputerMoveBanner } from "./ComputerMoveBanner";
 import { ComputerMoveDialog } from "./ComputerMoveDialog";
 import { moveAvailability, moveBlockReason, showComputerMove } from "./computerMove";
+import { ThreadMovesSetting } from "./ThreadSettings";
 
 const request = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/store/appStore", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/store/appStore")>()),
   openThread: vi.fn(),
+  clientFor: () => ({ request }),
   threadTarget: () => ({ key: "local", client: { request }, threadId: "here" }),
 }));
 
@@ -33,7 +36,8 @@ function connect(online: boolean) {
   store.setState({ ...getState(), elsewhere: { [destination]: slice } });
 }
 
-beforeAll(() => {
+beforeAll(async () => {
+  await ensureNamespaces(["settings", "sidebar"]);
   Element.prototype.hasPointerCapture ??= () => false;
   Element.prototype.releasePointerCapture ??= () => {};
   Element.prototype.scrollIntoView ??= () => {};
@@ -57,6 +61,23 @@ afterEach(() => {
 });
 
 describe("Move to computer", () => {
+  it("changes just this computer’s Labs switch and disables it on an older daemon", async () => {
+    store.setState({ ...getState(), threadMoves: null });
+    render(<ThreadMovesSetting />);
+    const toggle = screen.getByRole("switch", { name: "Move threads between computers" });
+    expect(toggle.hasAttribute("disabled")).toBe(true);
+    act(() => store.setState({ ...getState(), threadMoves: false }));
+    request.mockResolvedValueOnce({
+      type: "thread_lifecycle_settings",
+      settings: { thread_moves: true },
+    });
+    await act(async () => {
+      fireEvent.click(toggle);
+    });
+    expect(request).toHaveBeenCalledWith({ type: "set_thread_moves_enabled", enabled: true });
+    expect(getState().threadMoves).toBe(true);
+    expect(getState().elsewhere[destination]?.threadMoves).toBeNull();
+  });
   it("requires an opted-in source and live connections on the viewing device", () => {
     expect(moveAvailability(thread, { ...getState(), threadMoves: null })).toBe("hidden");
     expect(moveAvailability(thread, { ...getState(), threadMoves: false })).toBe("hidden");
