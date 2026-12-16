@@ -4302,18 +4302,7 @@ impl ThreadRecord {
             chat: self.meta.chat,
             start_id: self.meta.start_id.clone(),
             workspace_path: self.meta.workspace_path.clone(),
-            project_path: self
-                .meta
-                .imported
-                .as_ref()
-                .and_then(|imported| imported.project_path.clone())
-                .or_else(|| self.meta.moves.project.clone())
-                .or_else(|| {
-                    self.meta
-                        .forked_from
-                        .as_ref()
-                        .and_then(|forked| forked.project_path.clone())
-                }),
+            project_path: self.meta.project_path(),
             forked_from: self.meta.forked_from.as_ref().map(|forked| ForkRef {
                 thread_id: forked.thread_id.clone(),
                 turn_id: forked.turn_id.clone(),
@@ -9215,15 +9204,7 @@ impl ThreadManager {
             ));
         };
         let last_active = item_times.last().copied().unwrap_or(created_at);
-        let project_path = meta
-            .imported
-            .as_ref()
-            .and_then(|imported| imported.project_path.clone())
-            .or_else(|| {
-                meta.forked_from
-                    .as_ref()
-                    .and_then(|forked| forked.project_path.clone())
-            });
+        let project_path = meta.project_path();
         // A native fork copies the provider's own conversation, including the
         // tool work rein never journaled. How far it can reach is the adapter's
         // own fact: Claude Code copies the whole session, so only its newest

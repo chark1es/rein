@@ -391,6 +391,19 @@ pub struct ContinuedTurn {
 }
 
 impl ThreadMeta {
+    /// The original project when this conversation runs in a separate checkout.
+    pub(crate) fn project_path(&self) -> Option<String> {
+        self.imported
+            .as_ref()
+            .and_then(|imported| imported.project_path.clone())
+            .or_else(|| self.moves.project.clone())
+            .or_else(|| {
+                self.forked_from
+                    .as_ref()
+                    .and_then(|forked| forked.project_path.clone())
+            })
+    }
+
     /// A minimal row for unit tests.
     #[cfg(test)]
     pub(crate) fn for_tests(

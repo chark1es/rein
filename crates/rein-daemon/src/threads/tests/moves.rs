@@ -211,3 +211,34 @@ async fn thread_move_freezes_group_and_pin_during_and_after_departure() {
     }
     manager.shutdown().await;
 }
+
+#[tokio::test]
+async fn thread_move_forks_and_side_chats_inherit_the_project() {
+    let workspace = tempfile::tempdir().unwrap();
+    let host = HostId::new("studio");
+    let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread(new_thread(host, workspace.path(), "start"))
+        .await
+        .unwrap();
+    next_turn_status(&mut events).await;
+    manager
+        .inner
+        .handle(&created.thread_id)
+        .await
+        .unwrap()
+        .lock()
+        .await
+        .meta
+        .moves
+        .project = Some("/original".into());
+    for title in [None, Some("Aside".into())] {
+        let fork = manager
+            .fork_thread_as(&created.thread_id, &created.turn_id, title)
+            .await
+            .unwrap();
+        assert_eq!(fork.summary.project_path.as_deref(), Some("/original"));
+    }
+    manager.shutdown().await;
+}
