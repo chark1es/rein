@@ -257,6 +257,9 @@ function wantedKind(key: string): "borrowed" | "side" | null {
  * is still followed.
  */
 function takesWork(key: string): boolean {
+  // Outside the Settings scope nothing takes new work, the front included:
+  // its controller may still be busy with an update started under All.
+  if (!inScope(key)) return false;
   if (key === frontKey()) {
     // `machine` is undefined for a front on no account: the desktop's own
     // daemon over loopback before its hello named its machine, a direct

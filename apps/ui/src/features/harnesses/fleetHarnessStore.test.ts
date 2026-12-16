@@ -680,6 +680,25 @@ describe("the Settings scope (ADR-159)", () => {
     expect(everywherePlan()).toEqual({ count: 1, machineIds: ["orion"], checking: false });
   });
 
+  it("plans no new work for a front still busy from an update started before the scope narrowed", async () => {
+    const atlas = new FakeHost([row("opencode"), row("codex")]);
+    const orion = new FakeHost([row("codex")]);
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("orion"), orion],
+    ]);
+    release = watchProviders();
+    await ready("atlas", "orion");
+    // Under All computers, an update starts on atlas and is still running...
+    void updateMachineHarness("atlas", "opencode");
+    await until(() => atlas.updates().length === 1);
+    // ...when Settings narrows to orion: atlas's busy controller stays, but
+    // takes no part in Update all.
+    setProviderScope(new Set(["orion"]));
+    expect(everywherePlan().machineIds).toEqual(["orion"]);
+    atlas.finish("opencode");
+  });
+
   it("does not wait for a computer in front that is out of scope (offline), so Update all can run", async () => {
     const atlas = new FakeHost([row("opencode")]);
     const orion = new FakeHost([row("codex")]);
