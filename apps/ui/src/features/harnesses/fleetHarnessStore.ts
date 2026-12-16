@@ -254,8 +254,31 @@ export function setProviderScope(ids: ReadonlySet<string> | null): void {
   syncProviderSessions();
 }
 
+/**
+ * Machines an app-wide "Update all" is running on, by how many runs: they
+ * keep their sessions whatever Settings' scope is until the run ends.
+ */
+const pinned = new Map<string, number>();
+
 function inScope(key: string): boolean {
-  return scopeIds === null || scopeIds.has(key);
+  return scopeIds === null || scopeIds.has(key) || pinned.has(key);
+}
+
+/** Keeps `keys` reachable for a run started outside Settings; returns the release. */
+function pinForRun(keys: readonly string[]): () => void {
+  for (const key of keys) pinned.set(key, (pinned.get(key) ?? 0) + 1);
+  syncProviderSessions();
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    for (const key of keys) {
+      const count = (pinned.get(key) ?? 1) - 1;
+      if (count > 0) pinned.set(key, count);
+      else pinned.delete(key);
+    }
+    syncProviderSessions();
+  };
 }
 
 /** What kind of connection a machine's controller should have now, if any. */
@@ -274,9 +297,9 @@ function wantedKind(key: string): "borrowed" | "side" | null {
  * is still followed.
  */
 function takesWork(key: string): boolean {
-  // Outside the Settings scope nothing takes new work, the front included:
-  // its controller may still be busy with an update started under All.
-  if (!inScope(key)) return false;
+  // Reach and permission only: the Settings scope decides what a Settings
+  // page plans and starts (`everywherePlan`, `updateEverywhere`), never what
+  // a run already queued or running goes on to do.
   if (key === frontKey()) {
     // `machine` is undefined for a front on no account: the desktop's own
     // daemon over loopback before its hello named its machine, a direct
@@ -1579,7 +1602,8 @@ export function everywherePlan(): { count: number; machineIds: string[]; checkin
   const machineIds: string[] = [];
   let count = 0;
   for (const [key, entry] of Object.entries(state.machines)) {
-    if (!controllers.get(key)?.takesWork()) continue;
+    // The page plans only within its scope.
+    if (!inScope(key) || !controllers.get(key)?.takesWork()) continue;
     const updatable = updatableOn(entry);
     if (updatable.length === 0) continue;
     count += updatable.length;
@@ -1666,10 +1690,12 @@ export async function updateEverywhere(only?: ReadonlySet<string>): Promise<Ever
   try {
     // Planned and sent by the same rule: a machine turned off or gone offline
     // since the page drew gets nothing new.
+    // The Settings page's own button starts work only within its scope; a
+    // run named by the app (`only`) keeps its own machines.
     const eligible = [...controllers.values()].filter(
       (controller) =>
         controller.takesWork() &&
-        (only === undefined || only.has(controller.key)) &&
+        (only === undefined ? inScope(controller.key) : only.has(controller.key)) &&
         controller.entry()?.phase === "ready",
     );
     const asked = new Map(eligible.map((controller) => [controller.key, controller.updatable()]));
@@ -1720,8 +1746,10 @@ export async function updateHarnessesEverywhere(
   localKey?: string | null,
 ): Promise<EverywhereResult> {
   const release = watchProviders();
+  const keys = only ? [...only] : eligibleHarnessMachines();
+  // Settings' scope never takes a machine out of this run.
+  const unpin = pinForRun(keys);
   try {
-    const keys = only ? [...only] : eligibleHarnessMachines();
     const deadline = Date.now() + CHECK_LIMIT_MS;
     while (
       keys.some((key) => {
@@ -1747,6 +1775,7 @@ export async function updateHarnessesEverywhere(
     const localBusy = local ? await local.installsRunning() : null;
     return { ...result, stillRunning, localBusy };
   } finally {
+    unpin();
     release();
   }
 }
@@ -1754,6 +1783,7 @@ export async function updateHarnessesEverywhere(
 /** Test hook. */
 export function resetFleetProvidersForTests(): void {
   scopeIds = null;
+  pinned.clear();
   for (const controller of [...controllers.values()]) controller.dispose();
   controllers.clear();
   clearHarnessLogs();

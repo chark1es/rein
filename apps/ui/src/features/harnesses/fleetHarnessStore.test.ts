@@ -861,6 +861,50 @@ describe("the Settings scope (ADR-159)", () => {
     atlas.finish("opencode");
   });
 
+  it("finishes an Update all started under All computers after Settings narrows to orion", async () => {
+    // desk is in front, with Codex and OpenCode to update.
+    const desk = new FakeHost([row("codex"), row("opencode")]);
+    const orion = new FakeHost([row("claude_code", false)]);
+    account("desk", [
+      [summary("desk"), desk],
+      [summary("orion"), orion],
+    ]);
+    release = watchProviders();
+    await ready("desk", "orion");
+    const run = updateEverywhere();
+    // Codex runs on desk, OpenCode waits behind it...
+    await until(() => desk.updates().length === 1);
+    expect(machine("desk")?.queued.opencode).toBe(true);
+    // ...when Settings narrows to orion: the run keeps its machines.
+    setProviderScope(new Set(["orion"]));
+    desk.finish(desk.updates()[0] as HarnessKind);
+    await until(() => desk.updates().length === 2);
+    desk.finish(desk.updates()[1] as HarnessKind);
+    await run;
+    expect(desk.updates().sort()).toEqual(["codex", "opencode"]);
+  });
+
+  it("lets an app-wide Update all reach a computer outside Settings' scope", async () => {
+    const atlas = new FakeHost([row("opencode")]);
+    const orion = new FakeHost([row("codex")]);
+    account(null, [
+      [summary("atlas"), atlas],
+      [summary("orion"), orion],
+    ]);
+    // Settings is open, narrowed to orion: atlas has no session for the page.
+    setProviderScope(new Set(["orion"]));
+    release = watchProviders();
+    await ready("orion");
+    expect(machine("atlas")).toBeUndefined();
+    // The app's own Update all names atlas.
+    const run = updateHarnessesEverywhere(new Set(["atlas"]));
+    await vi.waitFor(() => expect(atlas.updates()).toHaveLength(1), { timeout: 5000 });
+    atlas.finish("opencode");
+    await run;
+    expect(atlas.updates()).toEqual(["opencode"]);
+    expect(orion.updates()).toEqual([]);
+  });
+
   it("does not wait for a computer in front that is out of scope (offline), so Update all can run", async () => {
     const atlas = new FakeHost([row("opencode")]);
     const orion = new FakeHost([row("codex")]);
