@@ -13316,24 +13316,27 @@ person's thumb.
   "Connecting to {name}"; it still says when the threads on screen are this phone's saved copy
   (ADR-094). The bar under the title and the banner over phone pages show only a problem that
   waits on the person (`problemNeedsPerson`): a blocked reason (signed out, a refused device, a
-  switched-off computer, an unsupported version) or a device the computer has not let in yet.
+  switched-off computer, an unsupported version), a device the computer has not let in yet, or a
+  client that stopped retrying (only Retry now brings that one back, so it must not be something
+  the person can close away).
 - **A toast says when it can't reconnect.** `PhoneReconnectToast` raises one error toast, "Can't
   reconnect to {name}", once a problem rein is still retrying has lasted 10 s
-  (`RECONNECT_TOAST_AFTER_MS`, counted from when the link went down), or at once when the client
-  stopped retrying. Its description names the cause when that says more ("This device is
-  offline", "Can't reach rein-connect", "atlas is offline · since 14:02") and "rein keeps trying"
-  while it does. It carries Retry now wherever the banner would (not for a device with no network).
-  It stays until the connection comes back, the person dismisses it, or a problem that needs them
-  replaces it. A Retry that does not reconnect starts the 10 s again, and its toast is new (each
-  outage and each Retry has its own toast id, because Sonner keeps a dismissed toast's fields under
-  its id).
+  (`RECONNECT_TOAST_AFTER_MS`, counted from when the link went down). Its description names the
+  cause when that says more ("This device is offline", "Can't reach rein-connect", "atlas is
+  offline · since 14:02") and ends "rein keeps trying". It carries Retry now wherever the banner would (not for a device with no network).
+  It stays until the connection comes back, the person closes it (then it stays closed for that
+  outage), or a problem that needs them replaces it. When its words change (the phone's network
+  came back but the computer still does not answer, so Retry helps) a new toast replaces
+  it: Sonner merges an update into the old toast's fields, which would keep a stale action, so
+  every toast has its own id. A Retry that does not reconnect starts the 10 s again, and another
+  computer coming to the front takes the toast down and starts over.
 - The toast also runs `useConnectionProblem`'s effects (presence re-reads while a rein-connect
   computer is down, and an immediate retry when it comes back), which the phone's bar used to run.
 
 ### Consequences
 
-- A blip, a resume from the background or a relay restart is silent on the phone. Details (hops,
-  facts, Copy details) is on the desktop banner only; the phone's toast has the words and the one
-  action.
+- A blip, a resume from the background or a relay restart is silent on the phone. For these
+  problems the phone has no Details (hops, facts, Copy details): the toast has the words and the
+  one action. A problem that needs the person keeps its bar with Details, as before.
 - A phone-width window of the desktop app behaves like the phone; a tablet-width phone app keeps
   the desktop banner.

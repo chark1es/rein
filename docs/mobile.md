@@ -29,9 +29,9 @@ setup screen in front of it:
   quiet while it does: no "Connecting to atlas", no bar. If it still can't reconnect after 10 s, a
   toast says so ("Can't reconnect to atlas", with the cause when it says more, such as "This device
   is offline") and offers **Retry now**; it goes away when the connection comes back (ADR-160).
-  Only a problem the person must fix shows as a line under the title, with the one action that
-  helps and **Details** ("Sign in again to reach atlas", "atlas no longer accepts this device";
-  docs/ux.md, ADR-092).
+  Only a problem the person must fix, or a connection rein stopped retrying, shows as a line under
+  the title, with the one action that helps and **Details** ("Sign in again to reach atlas", "atlas
+  no longer accepts this device"; docs/ux.md, ADR-092).
 - When the app comes back to the foreground, the shell's Tauri `Resumed` window event dispatches
   `rein-app-resumed` into the webview. The client treats it like the network returning: it asks
   the transport to re-dial, sends a cheap request with a 3 s deadline, and reconnects only if

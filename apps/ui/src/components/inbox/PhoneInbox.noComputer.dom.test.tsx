@@ -69,6 +69,19 @@ describe("the phone home with no computer (ADR-083)", () => {
     expect(screen.queryByRole("heading", { name: "No computer connected" })).toBeNull();
   });
 
+  it("offers Retry now under the title once the client stopped retrying", () => {
+    store.setState({
+      ...getState(),
+      noComputer: false,
+      loadingThreads: false,
+      connection: { ...getState().connection, status: "offline" },
+      ui: { ...getState().ui, route: { kind: "inbox" } },
+    });
+    render(<PhoneInbox />);
+    expect(screen.getByRole("status").textContent).toBe("Can't reach your computer");
+    expect(screen.getByRole("button", { name: "Retry now" })).toBeTruthy();
+  });
+
   it("says the saved threads on screen are from the cache, not that it is connecting", () => {
     store.setState({
       ...getState(),

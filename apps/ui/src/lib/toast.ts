@@ -18,6 +18,8 @@ export type ToastInput = {
   action?: ToastAction;
   /** A fixed id, for a toast its owner dismisses later; by default the words are the id. */
   id?: ToastId;
+  /** Runs when the toast is closed: by the person, or by `dismissToast`. */
+  onDismiss?: () => void;
 };
 
 const SHOW = { error: toast.error, info: toast.info, success: toast.success } as const;
@@ -37,6 +39,7 @@ export function pushToast(input: ToastInput): ToastId {
     ...(input.description ? { description: input.description } : {}),
     ...(duration === undefined ? {} : { duration }),
     ...(action ? { action: { label: action.label, onClick: () => action.onClick() } } : {}),
+    ...(input.onDismiss ? { onDismiss: () => input.onDismiss?.() } : {}),
   });
 }
 

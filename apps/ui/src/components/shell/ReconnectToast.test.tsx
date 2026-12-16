@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { StrictMode } from "react";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -16,12 +17,17 @@ const mock = vi.hoisted(() => ({
   reconnectNow: vi.fn(),
   wake: vi.fn(),
   navigate: vi.fn(),
+  clientListeners: new Set<() => void>(),
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
   getClient: () => ({ reconnectNow: mock.reconnectNow, wake: mock.wake }),
   navigate: mock.navigate,
+  onClientChange: (listener: () => void) => {
+    mock.clientListeners.add(listener);
+    return () => mock.clientListeners.delete(listener);
+  },
 }));
 
 import { Toaster } from "@/components/ui/sonner";
@@ -61,8 +67,12 @@ const TITLE = "Can't reconnect to atlas";
 
 /** The toast on screen with this title; a dismissed one leaving does not count. */
 function shown(title: string): HTMLElement | null {
-  const item = screen.queryByText(title)?.closest<HTMLElement>("[data-sonner-toast]") ?? null;
-  return item && item.dataset.removed !== "true" ? item : null;
+  const items = screen
+    .queryAllByText(title)
+    .map((each) => each.closest<HTMLElement>("[data-sonner-toast]"))
+    .filter((item): item is HTMLElement => item !== null && item.dataset.removed !== "true");
+  expect(items.length).toBeLessThanOrEqual(1);
+  return items[0] ?? null;
 }
 
 /** Sonner draws a new or dismissed toast on its next timer turn. */
@@ -153,6 +163,83 @@ describe("the phone's reconnect toast (ADR-160)", () => {
       status: "offline",
       downSince: Date.now() - RECONNECT_TOAST_AFTER_MS - 1_000,
       error: clientProto("unauthorized", "unauthorized"),
+    });
+    view.rerender(shell());
+    await act(() => vi.advanceTimersByTimeAsync(RECONNECT_TOAST_AFTER_MS));
+    expect(shown(TITLE)).toBeNull();
+  });
+
+  it("says Retry now once the phone's network is back and the computer still isn't", async () => {
+    const onLine = vi.spyOn(window.navigator, "onLine", "get").mockReturnValue(false);
+    try {
+      const view = render(shell());
+      connection({ downSince: Date.now() - RECONNECT_TOAST_AFTER_MS - 1_000 });
+      view.rerender(shell());
+      await settle();
+      expect(screen.getByText("This device is offline · rein keeps trying")).toBeTruthy();
+
+      onLine.mockReturnValue(true);
+      window.dispatchEvent(new Event("online"));
+      connection({ downSince: Date.now() - RECONNECT_TOAST_AFTER_MS - 2_000, attempt: 4 });
+      view.rerender(shell());
+      await settle();
+      const toast = shown(TITLE);
+      expect(toast?.textContent).not.toContain("This device is offline");
+      expect(toast?.textContent).toContain("rein keeps trying");
+      expect(toast?.querySelector("[data-action]")?.textContent).toBe("Retry now");
+    } finally {
+      onLine.mockRestore();
+    }
+  });
+
+  it("stays closed for this outage once the person closes it", async () => {
+    const view = render(shell());
+    connection({ downSince: Date.now() - RECONNECT_TOAST_AFTER_MS - 1_000 });
+    view.rerender(shell());
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    await settle();
+    expect(shown(TITLE)).toBeNull();
+
+    connection({
+      downSince: (mock.state.connection.downSince as number) ?? 0,
+      attempt: 6,
+    });
+    view.rerender(shell());
+    await settle();
+    expect(shown(TITLE)).toBeNull();
+  });
+
+  it("takes the toast down when another computer comes to the front", async () => {
+    const view = render(shell());
+    connection({ downSince: Date.now() - RECONNECT_TOAST_AFTER_MS - 1_000 });
+    view.rerender(shell());
+    await settle();
+    expect(shown(TITLE)).not.toBeNull();
+
+    // The new computer's link is down too, but still inside its own wait.
+    act(() => {
+      for (const listener of mock.clientListeners) listener();
+    });
+    connection({ downSince: Date.now() - 2_000 });
+    view.rerender(shell());
+    await settle();
+    expect(shown(TITLE)).toBeNull();
+  });
+
+  it("shows an outage that is already due under StrictMode", async () => {
+    connection({ downSince: Date.now() - RECONNECT_TOAST_AFTER_MS - 1_000 });
+    render(<StrictMode>{shell()}</StrictMode>);
+    await settle();
+    expect(shown(TITLE)).not.toBeNull();
+  });
+
+  it("leaves a client that stopped retrying to the bar, whose Retry stays on screen", async () => {
+    const view = render(shell());
+    connection({
+      status: "offline",
+      downSince: Date.now() - RECONNECT_TOAST_AFTER_MS - 1_000,
+      error: clientProto("internal", "noAnswer"),
     });
     view.rerender(shell());
     await act(() => vi.advanceTimersByTimeAsync(RECONNECT_TOAST_AFTER_MS));
