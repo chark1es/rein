@@ -116,7 +116,7 @@ import {
 } from "./connect";
 import { computerOfRow, removedWith } from "./deviceGroups";
 import { browserDeviceName, deviceLabel } from "./deviceName";
-import { keyForMachine, ownMachineIdOf } from "./machineStatus";
+import { connectionOf, keyForMachine, ownMachineIdOf } from "./machineStatus";
 import { mockOffer, offerFromCreate, type PairingOffer } from "./pairingOffer";
 import { DEFAULT_PAIR_SCOPES, isPairScope, orderedScopes } from "./pairingScopes";
 import { type RemoteError, RemoteFailure, remoteErrorText, toRemoteError } from "./remoteError";
@@ -1325,32 +1325,39 @@ function withPushedPresence(machines: MachineSummary[], since: number): MachineS
   });
 }
 
+/**
+ * A push during a read wins. Even a later read can predate the daemon's
+ * save: it sends its copy to rein-connect asynchronously (ADR-141). Use the
+ * connected computer's name until it goes offline, when the relay can take
+ * a new name on its behalf. A relay rename push updates that live name too.
+ */
+function nameForRead(machineId: string, since: number): string | undefined {
+  const pushed = pushedNames.get(machineId);
+  if (pushed && pushed.seq > since) return pushed.name;
+  const app = getAppState();
+  const key = keyForMachine(app, machineId);
+  if (connectionOf(app, key)?.status !== "online") return undefined;
+  const info = app.machines[key];
+  return info?.renameable && info.named ? info.name : undefined;
+}
+
 function withPushedNames(machines: MachineSummary[], since: number): MachineSummary[] {
-  if (namePushes === since) return machines;
   return machines.map((machine) => {
-    const pushed = pushedNames.get(machine.id);
-    return pushed && pushed.seq > since && pushed.name !== machine.name
-      ? { ...machine, name: pushed.name }
-      : machine;
+    const name = nameForRead(machine.id, since);
+    return name && name !== machine.name ? { ...machine, name } : machine;
   });
 }
 
-/**
- * A computer's daemon row under Settings → Devices carries the computer's
- * name (ADR-141), so it follows a name pushed after an account read began.
- */
+/** Only the computer's current daemon shares its name under Settings → Devices. */
 function withPushedDeviceNames(
   devices: ConnectDevice[],
   since: number,
   machines: readonly MachineSummary[],
 ): ConnectDevice[] {
-  if (namePushes === since) return devices;
   return devices.map((device) => {
     const machineId = computerOfRow(device, machines);
-    const pushed = machineId ? pushedNames.get(machineId) : undefined;
-    return pushed && pushed.seq > since && pushed.name !== device.name
-      ? { ...device, name: pushed.name }
-      : device;
+    const name = machineId && nameForRead(machineId, since);
+    return name && name !== device.name ? { ...device, name } : device;
   });
 }
 
