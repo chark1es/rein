@@ -22,7 +22,8 @@ const fake = vi.hoisted(() => {
   };
   const listeners = new Set<() => void>();
   const clients: Record<string, { sent: Sent[]; request: (body: Sent) => Promise<unknown> }> = {};
-  const getClient = vi.fn(() => clients.atlas);
+  // The app's own client is the computer in front's, as the store's is.
+  const getClient = vi.fn(() => clients[state.focus]);
   const noThreads = {};
   /** Each computer's thread-settings version; 4 settles on a merged pull request. */
   const lifecycle: Record<string, number> = {};
@@ -1366,6 +1367,93 @@ describe("a thread setting only some computers can take", () => {
       suggest_next_prompt: true,
     });
     act(() => answer());
+  });
+});
+
+/**
+ * Holds a computer's first read of one setting until `release`: the page is
+ * used before that computer has answered.
+ */
+function holdFirstRead(
+  client: { request: (body: Sent) => Promise<unknown>; sent: Sent[] },
+  isRead: (body: Sent) => boolean,
+): () => void {
+  let release: () => void = () => undefined;
+  const late = new Promise<void>((resolve) => (release = resolve));
+  const request = client.request;
+  let held = false;
+  client.request = async (body) => {
+    if (held || !isRead(body)) return request(body);
+    held = true;
+    client.sent.push(body);
+    await late;
+    return request(body);
+  };
+  return () => release();
+}
+
+const innerType = (body: Sent) => (body.request as { type?: string } | undefined)?.type;
+
+// orion has not answered yet when the control is used; its answer then says
+// this device may not change it. It gets no setter call.
+describe("a computer whose late answer does not let this device change the setting", () => {
+  beforeEach(() => {
+    installPopupStubs();
+    own.readOnly = new Set(["orion"]);
+  });
+
+  it("sends the preview tunnel change to atlas only", async () => {
+    const atlas = daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    for (const client of [atlas, orion]) (client as { localServers?: boolean }).localServers = true;
+    const release = holdFirstRead(
+      orion,
+      (body) => body.type === "local_servers" && innerType(body) === "get_settings",
+    );
+    render(<PreviewTunnelSetting />);
+    const toggle = await screen.findByRole("switch", { name: "Preview tunnel" });
+    await waitFor(() => expect(toggle.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(toggle);
+    act(() => release());
+    const setter = (client: { sent: Sent[] }) =>
+      sets(client, "local_servers").filter((body) => innerType(body) === "set_tunnel_enabled");
+    await waitFor(() => expect(setter(atlas)).toHaveLength(1));
+    expect(await screen.findByText(/orion doesn.t let this device change this/)).toBeTruthy();
+    expect(setter(orion)).toHaveLength(0);
+  });
+
+  it("sends the memory settings change to atlas only", async () => {
+    const atlas = daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    const release = holdFirstRead(
+      orion,
+      (body) => body.type === "memory" && innerType(body) === "get_settings",
+    );
+    render(<MemorySettingsForm />);
+    const toggle = await screen.findByRole("switch", { name: /Send relevant memories/ });
+    await waitFor(() => expect(toggle.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(toggle);
+    act(() => release());
+    const setter = (client: { sent: Sent[] }) =>
+      sets(client, "memory").filter((body) => innerType(body) === "set_settings");
+    await waitFor(() => expect(setter(atlas)).toHaveLength(1));
+    expect(await screen.findByText(/orion doesn.t let this device change this/)).toBeTruthy();
+    expect(setter(orion)).toHaveLength(0);
+  });
+
+  it("sends the account-limit check change to atlas only", async () => {
+    const atlas = daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    const release = holdFirstRead(orion, (body) => body.type === "get_account_limits_settings");
+    render(<AutoResumeSettings />);
+    const trigger = await screen.findByRole("combobox", { name: /Check account limits/ });
+    await waitFor(() => expect(trigger.hasAttribute("disabled")).toBe(false));
+    openChip(trigger);
+    fireEvent.click(await screen.findByRole("option", { name: "Every minute" }));
+    act(() => release());
+    await waitFor(() => expect(sets(atlas, "set_account_limits_settings")).toHaveLength(1));
+    expect(await screen.findByText(/orion doesn.t let this device change this/)).toBeTruthy();
+    expect(sets(orion, "set_account_limits_settings")).toHaveLength(0);
   });
 });
 

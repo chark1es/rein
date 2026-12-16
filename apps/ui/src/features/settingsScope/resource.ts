@@ -198,7 +198,8 @@ export async function saveScoped<T extends object>(
   resource: ScopedResource<T>,
   targets: readonly ScopeComputer[],
   change: ScopedChange<T>,
-  options: { present?: (value: T) => boolean } = {},
+  /** The field's rules: a computer whose fresh answer fails one is skipped, not written. */
+  field: FieldSpec<T> = {},
 ): Promise<boolean> {
   // A change worked out from each computer's own value (a field nested in an
   // object, say): applied to what is shown now, then to the fresh read.
@@ -223,9 +224,10 @@ export async function saveScoped<T extends object>(
         const base = resource.partial
           ? (entryOf(store, computer.key).base ?? (await resource.read(client, computer.key)))
           : await resource.read(client, computer.key);
-        if (options.present && !options.present(base)) {
-          // Its daemon turns out not to have the field: nothing is sent, and
-          // the page names it beside the field from this answer.
+        if ((field.present && !field.present(base)) || (field.editable && !field.editable(base))) {
+          // Its daemon turns out not to have the field, or not to let this
+          // device change it: nothing is sent, and the page names it beside
+          // the field from this answer.
           patchEntry(store, computer.key, (latest) => ({
             base,
             error: null,
@@ -484,7 +486,7 @@ export function useScopedSettings<T extends object>(
       const first = JSON.stringify(pick(shown[0] as T));
       return shown.some((entry) => JSON.stringify(pick(entry)) !== first);
     },
-    save: (change) => saveScoped(resource, targets, change, present ? { present } : {}),
+    save: (change) => saveScoped(resource, targets, change, field),
     reload: () => {
       for (const computer of candidates) void loadScoped(resource, computer.key);
     },
