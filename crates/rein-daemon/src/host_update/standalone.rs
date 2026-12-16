@@ -9,11 +9,15 @@
 //! write a record of the install, replace the binary the same way
 //! `reind update` does, and ask the daemon to stop with
 //! [`crate::service::RESTART_EXIT_CODE`]: the service starts the new binary.
-//! Once the replace has started it runs to the end on its own thread, and the
-//! restart is asked for only after it succeeded.
+//! A daemon its service would not start again (started by hand, a unit with
+//! no restart policy) first checks that the new binary runs, putting the old
+//! one back when it does not, and then restarts itself in place
+//! ([`super::in_place`], ADR-161). Once the replace has started it runs to
+//! the end on its own thread, and the restart is asked for only after it
+//! succeeded.
 //!
-//! Only a daemon its service started, and will start again, offers this
-//! ([`decide`]). A build without the signing key never does.
+//! Every signed standalone daemon offers this ([`decide`]). A build without
+//! the signing key never does.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -24,6 +28,7 @@ use rein_protocol::{HostUpdateFailure, HostUpdateStage, SelfUpdateBlock, SelfUpd
 use serde::{Deserialize, Serialize};
 
 use super::availability::ReleaseCheck;
+use super::in_place::{self, RestartMode};
 use super::{Backend, Capability, Failure, LaunchEnv, Progress, RestartSignal};
 use crate::service::Supervision;
 use crate::update::{self, ReleaseInfo};
@@ -40,20 +45,19 @@ const SUPERVISION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const BEGIN_TIMEOUT: Duration = super::COMMIT_TIMEOUT;
 
 /// The method for a standalone daemon, from what is known at startup.
-pub fn decide(signed: bool, supervision: Supervision) -> Capability {
+///
+/// Every signed build updates itself (ADR-161): one its service starts again
+/// exits for it, any other restarts in place ([`in_place::restart_mode`],
+/// decided again at commit). `NoService` and `ServiceNoRestart` are no
+/// longer reported; a view keeps their words for older daemons.
+pub fn decide(signed: bool, _supervision: Supervision) -> Capability {
     if !signed {
         return Capability::blocked(SelfUpdateBlock::DevBuild);
     }
-    match supervision {
-        Supervision::NotStarted => Capability::blocked(SelfUpdateBlock::NoService),
-        Supervision::Started { restarts: false } => {
-            Capability::blocked(SelfUpdateBlock::ServiceNoRestart)
-        }
-        Supervision::Started { restarts: true } => Capability {
-            method: SelfUpdateMethod::Daemon,
-            blocked: None,
-            not_applied_version: None,
-        },
+    Capability {
+        method: SelfUpdateMethod::Daemon,
+        blocked: None,
+        not_applied_version: None,
     }
 }
 
@@ -103,14 +107,31 @@ impl Releases for SignedReleases {
 /// What a commit does to the installation; injectable so a test never
 /// replaces itself. Both steps block.
 pub trait Installer: Send + Sync {
-    /// Everything before the binary changes: the service still starts this
-    /// daemon again after the restart exit, the installation lock, the
+    /// Everything before the binary changes: how this daemon comes back
+    /// after it (its service, or in place), the installation lock, the
     /// Windows task's launcher. Returns what must be held until the replace
     /// ends (the lock). A failure changes nothing.
     fn begin(&self, current: &Path) -> Result<Box<dyn Send>, Failure>;
 
+    /// How the daemon comes back, as the last [`Self::begin`] found it.
+    fn restart_mode(&self) -> RestartMode {
+        RestartMode::Service
+    }
+
     /// Puts the new binary in place.
     fn replace(&self, current: &Path, binary: &[u8]) -> anyhow::Result<()>;
+
+    /// Checks that the binary now at `current` starts and is `version`,
+    /// before a restart in place: nothing would bring the machine back from
+    /// one that does not ([`in_place::verify`]).
+    fn verify(&self, current: &Path, version: &str) -> anyhow::Result<()> {
+        in_place::verify(current, version)
+    }
+
+    /// Puts the previous binary back after a failed [`Self::verify`].
+    fn rollback(&self, current: &Path) -> anyhow::Result<()> {
+        update::rollback_binary(current)
+    }
 }
 
 /// `{fromVersion, targetVersion}`, written right before the binary is
@@ -261,6 +282,7 @@ impl StandaloneBackend {
             data_dir,
             Arc::new(ServiceInstaller {
                 launch: launch.clone(),
+                mode: Mutex::new(in_place::restart_mode(supervision)),
             }),
             restart,
         );
@@ -292,28 +314,23 @@ impl StandaloneBackend {
 /// service is asked again whether it will start the new binary.
 struct ServiceInstaller {
     launch: LaunchEnv,
+    /// How the daemon comes back, from the last probe of its service.
+    mode: Mutex<RestartMode>,
 }
 
 impl Installer for ServiceInstaller {
     fn begin(&self, current: &Path) -> Result<Box<dyn Send>, Failure> {
         // The unit, launch agent or task may have changed since startup (a
-        // drop-in, a reinstall): replacing the binary under a service that no
-        // longer restarts this daemon would leave the machine down.
+        // drop-in, a reinstall): a service that no longer restarts this
+        // daemon means it restarts in place instead (ADR-161).
         let supervision = crate::service::supervision(
             self.launch.windows_launcher.as_deref(),
             self.launch.launchd_job.as_deref(),
         );
-        if let Capability {
-            method: SelfUpdateMethod::None,
-            blocked,
-            ..
-        } = decide(true, supervision)
-        {
-            return Err((
-                HostUpdateFailure::Unavailable { blocked },
-                Some("the service would not start the updated daemon".to_owned()),
-            ));
-        }
+        *self
+            .mode
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = in_place::restart_mode(supervision);
         let install_failed =
             |error: anyhow::Error| (HostUpdateFailure::InstallFailed, Some(format!("{error:#}")));
         let lock = update::UpdateLock::acquire(current).map_err(install_failed)?;
@@ -327,6 +344,13 @@ impl Installer for ServiceInstaller {
         }
         crate::service::prepare_replace(current).map_err(install_failed)?;
         Ok(Box::new(lock))
+    }
+
+    fn restart_mode(&self) -> RestartMode {
+        *self
+            .mode
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn replace(&self, current: &Path, binary: &[u8]) -> anyhow::Result<()> {
@@ -462,22 +486,51 @@ impl Backend for StandaloneBackend {
             if let Err(error) = write_record(&path, &record) {
                 tracing::warn!(%error, "could not record the update install");
             }
-            let result = installer.replace(&current, &prepared.binary);
+            let mode = installer.restart_mode();
+            let mut result = installer.replace(&current, &prepared.binary);
+            // Nothing would bring this machine back from a binary that does
+            // not start, so it is run once before the old one stops, still
+            // under the lock (its startup recovery then leaves the install
+            // alone). One that does not run is swapped back for the old one.
+            if result.is_ok()
+                && mode == RestartMode::InPlace
+                && let Err(error) = installer.verify(&current, &prepared.version)
+            {
+                let error = error.context("the new reind did not start");
+                result = match installer.rollback(&current) {
+                    Ok(()) => Err(error.context("the previous version was put back")),
+                    Err(rollback) => Err(error.context(format!(
+                        "the previous version could not be put back: {rollback:#}"
+                    ))),
+                };
+            }
             drop(lock);
             if let Err(error) = result {
                 let _ = std::fs::remove_file(&path);
                 tracing::warn!(error = %format!("{error:#}"), "remote update install failed");
                 return Err((HostUpdateFailure::InstallFailed, Some(format!("{error:#}"))));
             }
-            tracing::info!(
-                version = %prepared.version,
-                "installed reind {}; restarting through the service",
-                prepared.version
-            );
             progress(HostUpdateStage::Restarting {
                 target_version: prepared.version.clone(),
             });
-            restart.request();
+            match mode {
+                RestartMode::Service => {
+                    tracing::info!(
+                        version = %prepared.version,
+                        "installed reind {}; restarting through the service",
+                        prepared.version
+                    );
+                    restart.request();
+                }
+                RestartMode::InPlace => {
+                    tracing::info!(
+                        version = %prepared.version,
+                        "installed reind {}; restarting in place",
+                        prepared.version
+                    );
+                    restart.request_in_place(current.clone());
+                }
+            }
             Ok(prepared.version)
         });
         // Only the steps before the replace are bounded. `begun` also ends
@@ -514,22 +567,28 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// ADR-161: a daemon started by hand, or by a service with no restart
+    /// policy, was refused ("Update on that machine"). Every signed build
+    /// now updates; only a development build is still refused.
     #[test]
-    fn only_a_signed_daemon_its_service_restarts_offers_updates() {
-        let started = Supervision::Started { restarts: true };
-        assert_eq!(decide(true, started).method, SelfUpdateMethod::Daemon);
-        assert_eq!(
-            decide(false, started).blocked,
-            Some(SelfUpdateBlock::DevBuild)
-        );
-        assert_eq!(
-            decide(true, Supervision::NotStarted).blocked,
-            Some(SelfUpdateBlock::NoService)
-        );
-        assert_eq!(
-            decide(true, Supervision::Started { restarts: false }).blocked,
-            Some(SelfUpdateBlock::ServiceNoRestart)
-        );
+    fn every_signed_daemon_offers_updates_whatever_started_it() {
+        for supervision in [
+            Supervision::Started { restarts: true },
+            Supervision::Started { restarts: false },
+            Supervision::NotStarted,
+        ] {
+            let capability = decide(true, supervision);
+            assert_eq!(
+                capability.method,
+                SelfUpdateMethod::Daemon,
+                "{supervision:?}"
+            );
+            assert_eq!(capability.blocked, None);
+            assert_eq!(
+                decide(false, supervision).blocked,
+                Some(SelfUpdateBlock::DevBuild)
+            );
+        }
     }
 
     struct FakeReleases {
@@ -724,6 +783,121 @@ mod tests {
             "{stage:?}"
         );
         assert_eq!(backend.release_check().unwrap().known(), None);
+    }
+
+    /// An installer for a daemon nothing would start again: it records
+    /// what the commit asked of it.
+    struct InPlace {
+        verify: Result<(), String>,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Installer for InPlace {
+        fn begin(&self, _current: &Path) -> Result<Box<dyn Send>, Failure> {
+            Ok(Box::new(()))
+        }
+
+        fn restart_mode(&self) -> RestartMode {
+            RestartMode::InPlace
+        }
+
+        fn replace(&self, _current: &Path, _binary: &[u8]) -> anyhow::Result<()> {
+            self.log.lock().unwrap().push("replace".into());
+            Ok(())
+        }
+
+        fn verify(&self, _current: &Path, version: &str) -> anyhow::Result<()> {
+            self.log.lock().unwrap().push(format!("verify {version}"));
+            self.verify.clone().map_err(anyhow::Error::msg)
+        }
+
+        fn rollback(&self, _current: &Path) -> anyhow::Result<()> {
+            self.log.lock().unwrap().push("rollback".into());
+            Ok(())
+        }
+    }
+
+    fn in_place_backend(
+        dir: &Path,
+        verify: Result<(), String>,
+    ) -> (
+        StandaloneBackend,
+        Arc<RestartSignal>,
+        Arc<Mutex<Vec<String>>>,
+    ) {
+        let restart = Arc::new(RestartSignal::default());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let backend = StandaloneBackend::new(
+            decide(true, Supervision::NotStarted),
+            Some(Arc::new(FakeReleases {
+                latest: newer(),
+                fail_download: false,
+                unsigned: false,
+            })),
+            dir.join("reind"),
+            dir,
+            Arc::new(InPlace {
+                verify,
+                log: Arc::clone(&log),
+            }),
+            Arc::clone(&restart),
+        );
+        (backend, restart, log)
+    }
+
+    /// ADR-161: a daemon started by hand installs, checks the new binary
+    /// runs, and restarts itself in place on the path it started from.
+    #[tokio::test]
+    async fn a_daemon_nothing_restarts_checks_the_new_binary_and_restarts_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, restart, log) = in_place_backend(dir.path(), Ok(()));
+        assert_eq!(backend.capability().method, SelfUpdateMethod::Daemon);
+        backend.prepare("r1", quiet()).await;
+        assert_eq!(backend.commit("r1", quiet()).await.unwrap(), newer());
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["replace".to_string(), format!("verify {}", newer())]
+        );
+        assert!(restart.requested());
+        assert_eq!(restart.in_place(), Some(dir.path().join("reind")));
+        assert!(
+            dir.path().join(RECORD_FILE).exists(),
+            "the record says what to expect"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_binary_that_does_not_run_is_rolled_back_and_nothing_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, restart, log) = in_place_backend(dir.path(), Err("exec format error".into()));
+        backend.prepare("r1", quiet()).await;
+        let (failure, detail) = backend.commit("r1", quiet()).await.unwrap_err();
+        assert_eq!(failure, HostUpdateFailure::InstallFailed);
+        let detail = detail.unwrap();
+        assert!(detail.contains("did not start"), "{detail}");
+        assert!(detail.contains("put back"), "{detail}");
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "replace".to_string(),
+                format!("verify {}", newer()),
+                "rollback".to_string()
+            ]
+        );
+        assert!(!restart.requested(), "the old daemon keeps running");
+        assert!(!dir.path().join(RECORD_FILE).exists());
+    }
+
+    /// A service that restarts this daemon keeps the restart exit, with no
+    /// extra start of the new binary.
+    #[tokio::test]
+    async fn a_service_restart_is_not_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let (backend, restart) = backend_on(dir.path(), &newer());
+        backend.prepare("r1", quiet()).await;
+        backend.commit("r1", quiet()).await.unwrap();
+        assert!(restart.requested());
+        assert_eq!(restart.in_place(), None);
     }
 
     fn backend_on(dir: &Path, latest: &str) -> (StandaloneBackend, Arc<RestartSignal>) {

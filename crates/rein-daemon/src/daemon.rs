@@ -63,6 +63,25 @@ impl Drop for DataDirLock {
 
 impl DataDirLock {
     pub(crate) fn acquire(data_dir: &std::path::Path) -> anyhow::Result<Self> {
+        // A daemon started to take over from one restarting in place waits
+        // for that one to exit (ADR-161); any other start fails at once.
+        let wait = if crate::host_update::launch_env().handoff {
+            crate::host_update::in_place::HANDOFF_WAIT
+        } else {
+            std::time::Duration::ZERO
+        };
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match Self::try_acquire(data_dir) {
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn try_acquire(data_dir: &std::path::Path) -> anyhow::Result<Self> {
         // The 1.x name on purpose: a 2.x daemon and a 1.x daemon on the same
         // folder must exclude each other (ADR-066).
         let path = data_dir.join(crate::legacy::LEGACY_DAEMON_LOCK_FILE);
@@ -2505,6 +2524,12 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         let ended = crate::process_tree::end_running_trees();
         if ended > 0 {
             tracing::info!(ended, "ended child processes still running at exit");
+        }
+        // Nothing would start this daemon again: it starts the new binary
+        // itself (ADR-161).
+        if let Some(current) = restart.in_place() {
+            tracing::info!(path = %current.display(), "restarting in place on the updated reind");
+            crate::host_update::in_place::restart(&current);
         }
         // A failure code, so the service starts the new binary (ADR-095).
         std::process::exit(crate::service::RESTART_EXIT_CODE);

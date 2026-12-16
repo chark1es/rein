@@ -8,10 +8,11 @@
 //!
 //! Two backends do the work:
 //!
-//! - [`standalone::StandaloneBackend`]: a `reind` its service started
-//!   downloads and verifies the signed release like `reind update`, then
-//!   replaces its binary and exits with
-//!   [`crate::service::RESTART_EXIT_CODE`] so the service starts the new one;
+//! - [`standalone::StandaloneBackend`]: a standalone `reind` downloads and
+//!   verifies the signed release like `reind update`, then replaces its
+//!   binary and exits with [`crate::service::RESTART_EXIT_CODE`] so its
+//!   service starts the new one, or, when nothing would start it again,
+//!   restarts itself in place ([`in_place`], ADR-161);
 //! - [`desktop::DesktopChannel`]: the bundled daemon of a desktop app forwards
 //!   the request over its stdin/stdout to the app that started it, which runs
 //!   its own updater (ADR-043) and stops this daemon to install.
@@ -21,6 +22,7 @@
 
 pub mod availability;
 pub mod desktop;
+pub mod in_place;
 pub mod standalone;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -170,10 +172,12 @@ impl ActiveTurns for crate::threads::ThreadManager {
     }
 }
 
-/// Asks `serve` to stop and exit with the restart code.
+/// Asks `serve` to stop and exit with the restart code, or to restart in
+/// place on the binary it names (ADR-161).
 #[derive(Default)]
 pub struct RestartSignal {
     requested: AtomicBool,
+    in_place: Mutex<Option<std::path::PathBuf>>,
     notify: Notify,
 }
 
@@ -183,6 +187,24 @@ impl RestartSignal {
     pub fn request(&self) {
         self.requested.store(true, Ordering::SeqCst);
         self.notify.notify_one();
+    }
+
+    /// Asks for a restart in place on the binary at `current`
+    /// ([`in_place::restart`]).
+    pub fn request_in_place(&self, current: std::path::PathBuf) {
+        *self
+            .in_place
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(current);
+        self.request();
+    }
+
+    /// The binary a restart in place runs, when one was asked for.
+    pub fn in_place(&self) -> Option<std::path::PathBuf> {
+        self.in_place
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Whether a restart was asked for.
@@ -559,6 +581,9 @@ pub struct LaunchEnv {
     pub windows_launcher: Option<String>,
     /// `XPC_SERVICE_NAME`: the launchd job that started this process.
     pub launchd_job: Option<String>,
+    /// Started to take over from a daemon that is exiting
+    /// ([`in_place::HANDOFF_ENV`]): the data-folder lock waits for it.
+    pub handoff: bool,
 }
 
 /// The variable the desktop app sets when it holds the daemon's stdin and
@@ -583,11 +608,13 @@ pub unsafe fn capture_launch_env() {
         desktop_control: read(DESKTOP_CONTROL_ENV).as_deref() == Some(DESKTOP_CONTROL_STDIO),
         windows_launcher: read(crate::service::WINDOWS_LAUNCHER_ENV),
         launchd_job: read("XPC_SERVICE_NAME"),
+        handoff: read(in_place::HANDOFF_ENV).is_some(),
     };
     // SAFETY: the caller guarantees no other thread reads the environment.
     unsafe {
         std::env::remove_var(DESKTOP_CONTROL_ENV);
         std::env::remove_var(crate::service::WINDOWS_LAUNCHER_ENV);
+        std::env::remove_var(in_place::HANDOFF_ENV);
     }
     if env.desktop_control {
         // The channel's stdin moves to a handle only its reader holds, and
