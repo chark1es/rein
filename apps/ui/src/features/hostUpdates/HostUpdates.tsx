@@ -35,6 +35,7 @@ import {
   probeMachines,
   probeSignature,
   resolveThisAppsMachine,
+  restartAfterUpdateAll,
   targetVersion,
   updateAll,
   updateMachine,
@@ -244,7 +245,15 @@ export function UpdateAllButton({ list, target }: { list: FleetMachine[]; target
 export function HarnessRunNotice() {
   const { t } = useTranslation("settings");
   const run = useHostUpdates((state) => state.harnessRun);
-  if (!run || (run.problems.length === 0 && run.unresolved.length === 0)) return null;
+  if (
+    !run ||
+    (run.problems.length === 0 &&
+      run.unresolved.length === 0 &&
+      run.stillRunning.length === 0 &&
+      !run.restartWaiting)
+  ) {
+    return null;
+  }
   const thisMachine = t("hostUpdate.harnessRun.thisMachine");
   return (
     <div className="q-field q-field-sub" role="status">
@@ -266,8 +275,23 @@ export function HarnessRunNotice() {
             })}
           </div>
         ) : null}
+        {run.stillRunning.length > 0 ? (
+          <div className="s">
+            {t("hostUpdate.harnessRun.stillRunning", {
+              machines: formatList(run.stillRunning.map((name) => name ?? thisMachine)),
+            })}
+          </div>
+        ) : null}
+        {run.restartWaiting ? (
+          <div className="s">{t("hostUpdate.harnessRun.restartWaiting")}</div>
+        ) : null}
       </div>
       <div className="ctl">
+        {run.restartWaiting ? (
+          <button type="button" className="q-btn" onClick={() => void restartAfterUpdateAll()}>
+            {t("hostUpdate.harnessRun.restart")}
+          </button>
+        ) : null}
         <button type="button" className="q-btn ghost" onClick={dismissHarnessRun}>
           {t("hostUpdate.harnessRun.dismiss")}
         </button>

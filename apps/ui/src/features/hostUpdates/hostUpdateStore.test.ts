@@ -88,12 +88,14 @@ vi.mock("@/lib/store/appStore", () => ({
 // "Update all" runs every machine's harness updates after rein (ADR-161).
 vi.mock("@/features/harnesses/fleetHarnessStore", () => ({
   THIS_MACHINE: "@this",
+  frontKey: () => "@this",
   eligibleHarnessMachines: () => ["@this", ...remote.machines.map((machine) => machine.id)],
   updateHarnessesEverywhere: async (only: ReadonlySet<string>, current: () => boolean) => {
     if (!current()) return { machines: [], unresolved: [] };
     app.order.push("harnesses");
     app.harnessOnly = only;
-    return app.harnessResult ?? { machines: [], unresolved: [] };
+    // Nothing runs on this app's own machine unless a test says.
+    return app.harnessResult ?? { machines: [], unresolved: [], localBusy: false };
   },
 }));
 vi.mock("@/features/updates/appUpdateStore", () => ({
@@ -125,6 +127,7 @@ import {
   answerConfirmation,
   fleet,
   getHostUpdates,
+  patchHostUpdatesForTests,
   probeMachines,
   probeSignature,
   type RunOptions,
@@ -627,9 +630,11 @@ describe("updating machines", () => {
     const all = updateAll();
     await until(() => orion.sent.some((body) => body.type === "prepare_host_update"));
     for (const teardown of app.teardowns) teardown();
+    // GPT r2 P2-7: what was not committed is withdrawn, never committed.
+    await until(() => orion.cancelled());
     orion.emit({ stage: "ready_to_install", target_version: "2.2.0" });
-    await until(() => orion.commits().length === 1);
-    orion.restart("2.2.0");
+    await tick();
+    expect(orion.commits()).toEqual([]);
     expect(await all).toBe("cancelled");
     expect(app.order).not.toContain("harnesses");
     expect(app.order).not.toContain("local");
@@ -652,6 +657,7 @@ describe("updating machines", () => {
         },
       ],
       unresolved: ["@this"],
+      localBusy: false,
     };
     const all = updateAll();
     await until(() => orion.sent.some((body) => body.type === "prepare_host_update"));
@@ -669,7 +675,72 @@ describe("updating machines", () => {
         },
       ],
       unresolved: [null],
+      stillRunning: [],
+      restartWaiting: false,
     });
+  });
+
+  /**
+   * GPT r2 P2-6: restarting this app at once would close the summary of what
+   * did not update before anyone read it. The restart waits for the person.
+   */
+  it("leaves this app's restart to the person when an agent did not update", async () => {
+    downloaded("2.2.0");
+    const orion = new FakeMachine("orion", "2.2.0");
+    fleetOf(orion);
+    await probeMachines(true);
+    app.harnessResult = {
+      machines: [
+        {
+          key: "m-orion",
+          results: {
+            codex: { ok: false, message: "x", outcome: "failed", reason: "permission_denied" },
+          },
+        },
+      ],
+      unresolved: [],
+      localBusy: false,
+    };
+    expect(await updateAll()).toBe("done");
+    expect(app.restarts).toBe(0);
+    expect(getHostUpdates().harnessRun).toMatchObject({
+      problems: [{ machineId: "m-orion", harness: "codex" }],
+      restartWaiting: true,
+    });
+  });
+
+  /**
+   * GPT r2 P2-7: signed out and into another account while this app still
+   * asks its loopback daemon which machine it is. The old run reaches no
+   * machine of either account.
+   */
+  it("sends nothing when the account changes during the loopback lookup", async () => {
+    downloaded("2.2.0");
+    const orion = new FakeMachine("orion", "2.1.0");
+    fleetOf(orion);
+    const probe = { version: "2.1.0", selfUpdate: updatable, at: Date.now() };
+    patchHostUpdatesForTests({ probes: { "m-orion": probe } });
+    let answer: (hello: { machineId: string; version: string }) => void = () => {};
+    setLoopbackForTests(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const all = updateAll();
+    await tick();
+    for (const teardown of app.teardowns) teardown();
+    // The new account's machine is known and behind.
+    const nova = new FakeMachine("nova", "2.1.0");
+    fleetOf(nova);
+    patchHostUpdatesForTests({ probes: { "m-nova": probe } });
+    answer({ machineId: "m-here", version: "2.2.0" });
+    expect(await all).toBe("cancelled");
+    expect(opened).toEqual([]);
+    expect(nova.sent).toEqual([]);
+    expect(orion.sent).toEqual([]);
+    expect(app.order).toEqual([]);
+    expect(app.restarts).toBe(0);
   });
 
   it("stops turns only on the machines the person agreed about", async () => {

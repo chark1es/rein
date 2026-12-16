@@ -1683,6 +1683,9 @@
       "problem": "{{machine}} の {{harness}}: {{why}}",
       "unresolved": "{{machines}} から時間内に応答がなかったため、そのエージェントは更新されていません。",
       "thisMachine": "このコンピューター",
+      "stillRunning": "すべて更新が待機を終えた時点で、{{machines}} ではエージェントの作業がまだ実行中でした。",
+      "restartWaiting": "このアプリのアップデートの準備ができています。内容を確認したら再起動してください。",
+      "restart": "再起動してアップデート",
       "dismiss": "閉じる"
     }
   },

@@ -1683,6 +1683,9 @@
       "problem": "{{machine}} 上的 {{harness}}：{{why}}",
       "unresolved": "没有及时收到 {{machines}} 的回应，因此它们的智能体未更新。",
       "thisMachine": "这台电脑",
+      "stillRunning": "全部更新停止等待时，{{machines}} 上的智能体工作仍在运行。",
+      "restartWaiting": "此应用的更新已就绪。看完这些后再重启。",
+      "restart": "重启以更新",
       "dismiss": "关闭"
     }
   },

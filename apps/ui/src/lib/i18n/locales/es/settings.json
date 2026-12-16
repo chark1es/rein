@@ -1731,6 +1731,9 @@
       "problem": "{{harness}} en {{machine}}: {{why}}",
       "unresolved": "{{machines}} no respondió a tiempo, así que sus agentes no se actualizaron.",
       "thisMachine": "este ordenador",
+      "stillRunning": "El trabajo de los agentes seguía en curso en {{machines}} cuando Actualizar todo dejó de esperar.",
+      "restartWaiting": "La actualización de esta app está lista. Reiníciala cuando hayas leído esto.",
+      "restart": "Reiniciar para actualizar",
       "dismiss": "Descartar"
     }
   },

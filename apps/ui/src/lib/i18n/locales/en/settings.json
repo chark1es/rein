@@ -1707,6 +1707,9 @@
       "problem": "{{harness}} on {{machine}}: {{why}}",
       "unresolved": "Didn't hear from {{machines}} in time, so their agents weren't updated.",
       "thisMachine": "this computer",
+      "stillRunning": "Agent work was still running on {{machines}} when Update all stopped waiting.",
+      "restartWaiting": "This app's update is ready. Restart it once you've read this.",
+      "restart": "Restart to update",
       "dismiss": "Dismiss"
     }
   },
