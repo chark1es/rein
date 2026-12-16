@@ -986,6 +986,7 @@ function SettingsSidebar() {
   const loading = useApp((state) => state.loadingThreads);
   const rows = useHostRows();
   const mcpServers = useMcp((state) => state.servers);
+  const hosts = useApp((state) => state.hosts);
   const skillInventory = useSkills((state) => state.inventory);
   const skills = skillInventory?.skills ?? NO_SKILLS;
   const daemonHost = useApp((state) => state.localHostId);
@@ -1226,7 +1227,10 @@ function SettingsSidebar() {
                 {showMcpSubrows ? (
                   <div className="q-set-sub">
                     {matchingMcpServers.map((server) => {
-                      const status = serverStatus(server);
+                      const status = serverStatus(
+                        server,
+                        server.runs_on ? hosts[server.runs_on]?.name : undefined,
+                      );
                       return (
                         <button
                           key={server.name}

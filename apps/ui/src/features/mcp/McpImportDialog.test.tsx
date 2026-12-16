@@ -151,7 +151,8 @@ describe("MCP import", () => {
     ]);
     mcp.applyMcpImport.mockImplementation(appliesAll);
     const onClose = vi.fn();
-    render(<McpImportDialog open onClose={onClose} />);
+    const onImported = vi.fn();
+    render(<McpImportDialog open onClose={onClose} onImported={onImported} />);
     await screen.findByText("figma");
     const figma = boxes("figma")[0];
     if (figma) fireEvent.click(figma);
@@ -160,6 +161,7 @@ describe("MCP import", () => {
     await waitFor(() => expect(onClose).toHaveBeenCalled());
     expect(mcp.applyMcpImport).toHaveBeenCalledWith("claude_code", null, ["github"]);
     expect(mcp.applyMcpImport).toHaveBeenCalledWith("codex", null, ["linear"]);
+    expect(onImported).toHaveBeenCalledWith("github");
   });
 
   it("imports one name at a time from a daemon that ignores names", async () => {
@@ -191,7 +193,8 @@ describe("MCP import", () => {
       .mockResolvedValueOnce([scan("codex", [], [conflict("playwright", "npx-b")])]);
     mcp.resolveMcpConflict.mockResolvedValue(true);
     const onClose = vi.fn();
-    render(<McpImportDialog open onClose={onClose} />);
+    const onImported = vi.fn();
+    render(<McpImportDialog open onClose={onClose} onImported={onImported} />);
     await screen.findByText("No new servers found.");
 
     const folder = screen.getByLabelText("Also scan a project folder");
@@ -224,6 +227,7 @@ describe("MCP import", () => {
       { action: "rename", name: "playwright-b" },
       "~/p",
     );
+    expect(onImported).toHaveBeenCalledWith("playwright-b");
   });
 
   it("never merges configs that hold secrets, which may be different accounts'", async () => {

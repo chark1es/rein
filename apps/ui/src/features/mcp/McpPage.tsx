@@ -40,6 +40,7 @@ import {
   enabledFor,
   harnessName,
   MCP_HARNESSES,
+  machineEnabled,
   secretNames,
   serverStatus,
   transportKind,
@@ -86,8 +87,7 @@ function checkedLabel(checkedAt: number | null, now: number): string {
   return i18n.t("library:mcp.checked.ago", { when: formatRelativeTime(checkedAt, now) });
 }
 
-function Health({ server }: { server: McpServerView }) {
-  const status = serverStatus(server);
+function Health({ status }: { status: ReturnType<typeof serverStatus> }) {
   return (
     <span
       className={cn(
@@ -254,8 +254,7 @@ function MachineSwitch({ server, machine }: { server: McpServerView; machine: Ho
   const { t } = useTranslation("library");
   const host = useApp((state) => machine && (state.hosts[machine]?.name ?? machine));
   const busy = useMcp((state) => state.pending[`${server.name}:toggle:${machine}`]);
-  const checked =
-    server.enabled.by_machine.find((entry) => entry.machine === machine)?.enabled ?? true;
+  const checked = machineEnabled(server, machine);
   return (
     <Toggle
       checked={checked}
@@ -279,10 +278,16 @@ function Targets({ server }: { server: McpServerView }) {
     ...server.shared_to,
     ...server.enabled.by_machine.map((entry) => entry.machine),
   ]);
+  const localOff = !machineEnabled(server, local);
+  const offNote = useId();
   const computer = (id: HostId) => (
     <span className="flex items-center gap-1.5 font-medium">
       <EntityAvatar seed={machineSeed(id)} kind="machine" label={hosts[id]?.name ?? id} size={16} />
-      {hosts[id]?.name ?? id}
+      {id === local && localOff ? (
+        <span id={offNote}>{t("mcp.where.offOn", { host: hosts[id]?.name ?? id })}</span>
+      ) : (
+        (hosts[id]?.name ?? id)
+      )}
     </span>
   );
   return (
@@ -291,7 +296,7 @@ function Targets({ server }: { server: McpServerView }) {
       {local ? (
         <div className="mcp-target">
           {computer(local)}
-          <div className="mcp-harnesses">
+          <div className="mcp-harnesses" data-off={localOff || undefined}>
             {MCP_HARNESSES.map((harness) => {
               const checked = enabledFor(server, harness, null);
               const delivery = deliveryLabel(harness);
@@ -302,6 +307,7 @@ function Targets({ server }: { server: McpServerView }) {
                   role="switch"
                   aria-checked={checked}
                   className="mcp-harness"
+                  aria-describedby={localOff ? offNote : undefined}
                   aria-label={t(checked ? "mcp.where.turnOff" : "mcp.where.turnOn", {
                     name: server.name,
                     harness: harnessName(harness),
@@ -545,6 +551,9 @@ function ServerRow({
   const local = useApp((state) => state.localHostId);
   const trigger = useRef<HTMLButtonElement>(null);
   const id = useId();
+  const ownerName = useApp((state) =>
+    server.runs_on ? state.hosts[server.runs_on]?.name : undefined,
+  );
   const transport = transportSummary(server.transport);
   const summary =
     server.transport.type === "stdio" ? transport : transport.replace(/^https?:\/\//i, "");
@@ -582,9 +591,14 @@ function ServerRow({
           />
           <span className="mcp-name">{server.name}</span>
           <span className="mcp-transport q-faint truncate">
-            {transportKind(server.transport)} · {summary}
+            {transportKind(server.transport)} ·{" "}
+            {server.runs_on
+              ? ownerName
+                ? t("mcp.sharedWithYou.from", { host: ownerName })
+                : t("mcp.delivery.proxied")
+              : summary}
           </span>
-          <Health server={server} />
+          <Health status={serverStatus(server, ownerName)} />
           <span className="mcp-count q-muted q-num">
             {t("mcp.tools", { count: server.tool_count })}
           </span>
@@ -722,12 +736,17 @@ export function McpPage() {
         open={addOpen}
         server={editing}
         onClose={closeAdd}
+        onSaved={setLibrarySelected}
         onImport={() => {
           closeAdd();
           setImportOpen(true);
         }}
       />
-      <McpImportDialog open={importOpen} onClose={() => setImportOpen(false)} />
+      <McpImportDialog
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+        onImported={setLibrarySelected}
+      />
       <McpShareDialog
         open={Boolean(shareServer)}
         server={shareServer}

@@ -22,9 +22,7 @@
       "importFound_one": "Import {{count, number}} found server",
       "importFound_other": "Import {{count, number}} found servers"
     },
-    "detail": "MCP server detail",
     "loading": "Loading server",
-    "allServers": "All servers",
     "tools_one": "{{count, number}} tool",
     "tools_other": "{{count, number}} tools",
     "checked": {
@@ -33,13 +31,6 @@
       "ago": "checked {{when}}"
     },
     "test": "Test",
-    "actions": "Server actions",
-    "menu": {
-      "tools": "List tools and test",
-      "edit": "Edit configuration",
-      "share": "Share…",
-      "remove": "Remove server…"
-    },
     "credential": {
       "title": "Credential",
       "hint": "Never leaves the host",
@@ -51,22 +42,14 @@
       "headers_other": "{{count, number}} headers · values are write-only",
       "noEnv": "No environment variables stored for this server.",
       "noHeaders": "No headers stored for this server.",
-      "sharedWith": "Shared with {{hosts}}",
       "syncedHint": "Leaves this computer only encrypted to your other approved computers",
       "notHereYet": "Not on this computer yet"
     },
     "where": {
       "title": "Where it runs",
-      "aside": "Each target receives the server its own way",
-      "host": "Host",
-      "harness": "Harness",
-      "deliveredAs": "Delivered as",
-      "status": "Status",
-      "ready": "Ready",
-      "nameConflict": "Name conflict",
-      "canCall": "Can call this machine's server",
       "turnOn": "Turn on {{name}} for {{harness}} on {{host}}",
-      "turnOff": "Turn off {{name}} for {{harness}} on {{host}}"
+      "turnOff": "Turn off {{name}} for {{harness}} on {{host}}",
+      "offOn": "Off on {{host}}"
     },
     "delivery": {
       "claude_code": "Host config file",
@@ -104,15 +87,10 @@
       "resolve": "Resolve"
     },
     "sharedWithYou": {
-      "title": "Shared with you",
-      "aside": "Defined on another host",
       "from": "from {{host}}",
-      "runsOn": "runs on {{host}}",
-      "use": "Use {{name}} on this machine"
+      "runsOn": "runs on {{host}}"
     },
     "sharedFromHere": {
-      "title": "Shared from this machine",
-      "aside": "This machine runs the server and enforces the policy",
       "proxies": "Proxies this server over the relay or Tailscale.",
       "unshare": "Unshare"
     },
@@ -124,8 +102,6 @@
       "title": "Configuration",
       "importedFrom": "Imported from {{source}}",
       "managed": "Managed by rein",
-      "transport": "Transport",
-      "transportHint": "How the hub starts or reaches it",
       "cwd": "cwd {{path}}"
     },
     "approval": {

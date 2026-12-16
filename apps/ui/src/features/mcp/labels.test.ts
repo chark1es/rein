@@ -27,11 +27,15 @@ function remote(patch: Partial<McpServerView> = {}): McpServerView {
 
 describe("serverStatus for a server shared from another machine", () => {
   it("names the owning machine", () => {
-    expect(serverStatus(remote())).toEqual({
+    expect(serverStatus(remote(), "Office Mac")).toEqual({
       kind: "sharedFrom",
-      label: "Shared from host_owner",
+      label: "Shared from Office Mac",
       tone: "off",
     });
+  });
+
+  it("keeps an unknown owner’s id out of the label", () => {
+    expect(serverStatus(remote()).label).toBe("Remote");
   });
 
   it("reports an unreachable owner as an error", () => {
@@ -48,6 +52,6 @@ describe("serverStatus in another language", () => {
       remote({ runs_on: null, status: "error", last_error: "GITHUB_TOKEN is not set" }),
     );
     expect(status).toEqual({ kind: "needsCredential", label: "認証情報が必要", tone: "warn" });
-    expect(serverStatus(remote()).label).toBe("host_owner から共有");
+    expect(serverStatus(remote(), "Office Mac").label).toBe("Office Mac から共有");
   });
 });

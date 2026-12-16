@@ -99,11 +99,13 @@ export function McpServerDialog({
   open,
   server,
   onClose,
+  onSaved,
   onImport,
 }: {
   open: boolean;
   server: McpServerView | null;
   onClose: () => void;
+  onSaved?: (name: string) => void;
   /** Offered when adding: switches to importing what the harnesses already have. */
   onImport?: () => void;
 }) {
@@ -185,8 +187,10 @@ export function McpServerDialog({
     setSaving(true);
     const saved = await upsertMcpServer(input);
     setSaving(false);
-    if (saved) onClose();
-    else setProblem("refused");
+    if (saved) {
+      onClose();
+      onSaved?.(saved.name);
+    } else setProblem("refused");
   };
 
   return (
@@ -473,7 +477,15 @@ function suggestedRename(conflict: McpImportConflict): string {
 }
 
 /** Lists the servers every harness already has, read as soon as it opens. */
-export function McpImportDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+export function McpImportDialog({
+  open,
+  onClose,
+  onImported,
+}: {
+  open: boolean;
+  onClose: () => void;
+  onImported?: (name: string) => void;
+}) {
   const hosts = useApp((state) => state.hosts);
   const localHostId = useApp((state) => state.localHostId);
   const known = useMcp((state) => state.servers);
@@ -654,6 +666,14 @@ export function McpImportDialog({ open, onClose }: { open: boolean; onClose: () 
     if (ok) {
       setPhase("idle");
       onClose();
+      // Only one row can open. Follow the first chosen server, including a
+      // conflict imported under a new name, after the whole import succeeds.
+      const first = settling[0];
+      const name =
+        picked[0]?.name ??
+        (first &&
+          (choiceOf(first.key) === "rename" ? renameTarget(first.key) : first.conflict.name));
+      if (name) onImported?.(name.toLowerCase());
       return;
     }
     // Read again so the list holds only what is still left to import, keeping

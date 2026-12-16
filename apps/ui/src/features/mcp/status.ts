@@ -21,7 +21,10 @@ export type ServerStatusKind =
   | "needsCredential"
   | McpServerStatusKind;
 
-export function serverStatus(server: McpServerView): {
+export function serverStatus(
+  server: McpServerView,
+  ownerName?: string,
+): {
   kind: ServerStatusKind;
   label: string;
   tone: "ok" | "warn" | "danger" | "off";
@@ -30,12 +33,12 @@ export function serverStatus(server: McpServerView): {
     kind,
     tone,
     // A state a newer daemon adds has no words yet; it is shown as sent.
-    label: i18n.t(`sidebar:mcpStatus.${kind}`, { host: server.runs_on ?? "", defaultValue: kind }),
+    label: i18n.t(`sidebar:mcpStatus.${kind}`, { host: ownerName, defaultValue: kind }),
   });
   if (server.runs_on) {
     return server.status === "error"
       ? status("unreachable", "danger")
-      : status("sharedFrom", "off");
+      : status(ownerName ? "sharedFrom" : "remote", "off");
   }
   if (needsCredential(server)) return status("needsCredential", "warn");
   switch (server.status) {

@@ -1,9 +1,18 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  within,
+} from "@testing-library/react";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostSummary, McpRequest, McpServerView } from "@/gen";
-import { ensureNamespaces } from "@/lib/i18n";
+import { useKeyboardShortcuts } from "@/hooks/use-keyboard-shortcuts";
+import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 import { getState, setLibrarySelected, store } from "@/lib/store/appStore";
 import { installPopupStubs, stubPhoneLayout } from "@/test/popups";
 import { McpPage } from "./McpPage";
@@ -53,12 +62,18 @@ beforeEach(() => {
   store.setState({
     ...getState(),
     localHostId: "atlas",
-    hosts: { atlas: host("atlas"), orion: host("orion"), studio: host("studio") },
+    hosts: {
+      atlas: host("atlas"),
+      orion: host("orion"),
+      studio: host("studio"),
+      host_42: { ...host("Office Mac"), host_id: "host_42" },
+    },
   });
   setLibrarySelected("");
 });
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   stubPhoneLayout(false);
   setMcpRequesterForTests(null);
 });
@@ -115,6 +130,114 @@ describe("MCP servers in Settings", () => {
       expect(main.queryByText("Where it runs")).toBeNull();
     },
   );
+  it("takes Escape before the global Settings shortcut, which handles the next Escape", async () => {
+    const route = { kind: "placeholder", surface: "library", path: "/library" } as const;
+    store.setState({ ...getState(), ui: { ...getState().ui, route } });
+    renderHook(useKeyboardShortcuts);
+    await show();
+    const row = screen.getByRole("button", { name: /^linear/ });
+    fireEvent.click(row);
+    fireEvent.keyDown(screen.getByRole("button", { name: "Edit" }), { key: "Escape" });
+    expect(row.getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(row);
+    expect(getState().ui.route).toEqual(route);
+    fireEvent.keyDown(row, { key: "Escape" });
+    expect(getState().ui.route).toEqual({ kind: "inbox" });
+  });
+  it.each(["Add MCP server", "Import"])(
+    "opens and scrolls to the new row after %s",
+    async (action) => {
+      await show(10);
+      const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+      const added = { ...server, id: "srv-2", name: "zulu" };
+      setMcpRequesterForTests(async (request) => {
+        if (request.type === "import")
+          return {
+            type: "mcp_import_preview",
+            preview: {
+              harness: request.harness,
+              origins: [],
+              selective: true,
+              conflicts: [],
+              candidates:
+                request.harness === "codex"
+                  ? [
+                      {
+                        name: added.name,
+                        transport: added.transport,
+                        origin: "config.toml",
+                        existing: false,
+                      },
+                    ]
+                  : [],
+            },
+          };
+        if (request.type === "upsert") return { type: "mcp_server", server: added };
+        if (request.type === "apply_import") return { type: "mcp_servers", servers: [added] };
+        throw new Error(request.type);
+      });
+      fireEvent.change(screen.getByRole("searchbox"), { target: { value: "docs-1" } });
+      fireEvent.click(screen.getByRole("button", { name: action }));
+      const dialog = within(await screen.findByRole("dialog"));
+      if (action === "Add MCP server") {
+        fireEvent.change(dialog.getByLabelText("Name"), { target: { value: "Zulu" } });
+        fireEvent.change(dialog.getByLabelText("Command"), { target: { value: "mcp-linear" } });
+        fireEvent.click(dialog.getByRole("button", { name: "Add server" }));
+      } else {
+        fireEvent.click(await dialog.findByRole("button", { name: "Import 1 server" }));
+      }
+      const row = await screen.findByRole("button", { name: /^zulu/ });
+      expect(row.getAttribute("aria-expanded")).toBe("true");
+      expect(scroll.mock.contexts).toContain(row);
+    },
+  );
+  it("marks the local computer off without changing its saved harness choices", async () => {
+    await show(1, {
+      ...server,
+      enabled: { ...server.enabled, by_machine: [{ machine: "atlas", enabled: false }] },
+    });
+    fireEvent.click(screen.getByText("linear"));
+    expect(screen.getByText("Off on atlas")).toBeTruthy();
+    const codex = screen.getByRole("switch", { name: /for Codex/ });
+    expect(codex.getAttribute("aria-checked")).toBe("true");
+    expect(
+      screen.getByRole("switch", { name: /for Claude Code/ }).getAttribute("aria-checked"),
+    ).toBe("false");
+    await act(async () =>
+      fireEvent.click(screen.getByRole("switch", { name: "Use linear on atlas" })),
+    );
+    expect(screen.queryByText("Off on atlas")).toBeNull();
+    expect(codex.getAttribute("aria-checked")).toBe("true");
+  });
+  it.each(["remote", "error"] as const)(
+    "names the owner on a collapsed %s share",
+    async (status) => {
+      await show(1, {
+        ...server,
+        status,
+        runs_on: "host_42",
+        shared_to: [],
+        transport: { type: "http", url: "rein-remote://host_42/linear", header_keys: [] },
+      });
+      const row = screen.getByRole("button", { name: /^linear/, expanded: false });
+      expect(row.textContent).not.toContain("host_42");
+      expect(within(row).getByText(/HTTP · from Office Mac/)).toBeTruthy();
+      expect(
+        within(row).getByText(status === "remote" ? "Shared from Office Mac" : "Unreachable"),
+      ).toBeTruthy();
+    },
+  );
+  it("distinguishes the Spanish unshare confirmation from the first click", async () => {
+    await setLocalePreference("es");
+    try {
+      await show();
+      fireEvent.click(screen.getByText("linear"));
+      fireEvent.click(screen.getByRole("button", { name: "Dejar de compartir" }));
+      expect(screen.getByRole("button", { name: "Confirmar: dejar de compartir" })).toBeTruthy();
+    } finally {
+      await act(async () => setLocalePreference("en"));
+    }
+  });
   it("filters a large list and opens a Settings search hit even when filtered out", async () => {
     await show(32);
     expect(screen.getAllByRole("button", { expanded: false })).toHaveLength(32);

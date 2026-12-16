@@ -101,6 +101,13 @@
 .mcp-harness .q-icon {
   color: var(--accent-tx);
 }
+.mcp-harnesses[data-off] .mcp-harness,
+.mcp-harnesses[data-off] .mcp-harness .q-icon {
+  color: var(--fg-3);
+}
+.mcp-harnesses[data-off] .mcp-harness[aria-checked="true"]:not(:hover) {
+  background: var(--bg-sunk);
+}
 @container (max-width: 670px) {
   .mcp-summary {
     grid-template-columns: 14px minmax(0, 1fr) auto;
