@@ -16,6 +16,15 @@ const client = vi.hoisted(() => ({
 const app = vi.hoisted(() => ({
   keys: ["local"] as string[],
   machines: {} as Record<string, { name: string }>,
+  /** Every computer but `local` has a client of its own. */
+  others: new Map<string, unknown>(),
+  /** Whether `local`'s client is this desktop's own daemon, proven (ADR-142). */
+  ownProven: true,
+}));
+
+vi.mock("@/features/remote/ownDaemon", () => ({
+  useOwnDaemon: () =>
+    app.ownProven ? { client, transport: "loopback", status: "online", hostName: null } : null,
 }));
 
 vi.mock("@/lib/store/appStore", () => {
@@ -28,7 +37,11 @@ vi.mock("@/lib/store/appStore", () => {
     getClient: () => client,
     onClientChange: () => () => undefined,
     pushToast: vi.fn(),
-    clientFor: () => client,
+    clientFor: (key: string) => {
+      if (key === "local") return client;
+      if (!app.others.has(key)) app.others.set(key, { ...client });
+      return app.others.get(key);
+    },
     connectedMachines: () => app.keys,
     sliceFor: () => ({ connection: { status: "online" }, daemonMachineId: null }),
     getState: state,
@@ -59,6 +72,8 @@ function ok(response: ResponseBody): Promise<ResponseBody> {
 beforeEach(() => {
   app.keys = ["local"];
   app.machines = {};
+  app.others = new Map();
+  app.ownProven = true;
   resetAccessStore();
   resetComputerStoresForTests();
   resetScopedResourcesForTests();
@@ -295,6 +310,17 @@ describe("the MCP URL when this app is a remote client", () => {
     expect(notes).toHaveLength(1);
     expect(notes[0]?.textContent).toContain("Studio");
     expect(notes[0]?.textContent).not.toContain("Desk");
+  });
+
+  it("treats a direct pairing in front as another computer: its loopback URL is not offered", async () => {
+    // `local` is this device's way in, here a pairing with a computer on the
+    // LAN, not the daemon this desktop runs.
+    app.ownProven = false;
+    app.machines = { local: { name: "Lanbox" } };
+    render(<AccessSettings />);
+    await waitFor(() => expect(document.body.textContent).toContain("cannot reach it yet"));
+    expect(document.body.textContent).toContain("Lanbox");
+    expect(screen.queryByRole("button", { name: "Copy the outside-agent MCP URL" })).toBeNull();
   });
 });
 
