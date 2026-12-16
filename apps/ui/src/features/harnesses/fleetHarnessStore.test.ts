@@ -2209,6 +2209,32 @@ describe("an install the machine still runs (ADR-161)", () => {
     // The recheck comes.
     await vi.advanceTimersByTimeAsync(2 * 60_000);
     await until(() => asked() === 2);
+    expect(machine("orion")?.installing.codex).toBe(true);
+
+    // GPT r3 P2-3: the third answer still says running. The rechecks are
+    // used up, but the executable on disk is no proof the install ended.
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    await until(() => asked() === 3);
+    await until(() => machine("orion")?.installing.codex === false);
+    expect(machine("orion")?.results.codex).toEqual({
+      ok: false,
+      interrupted: true,
+      message: "The machine still reports this install running. Check again to see how it went.",
+    });
+
+    // Then its own end comes, a failure: that is what the row says.
+    orion.setupRunning.delete("codex");
+    orion.setup({
+      type: "finished",
+      harness: "codex",
+      step: "install",
+      outcome: "failed",
+      message: "The installer exited with code 1.",
+    });
+    await until(
+      () => machine("orion")?.results.codex?.message === "The installer exited with code 1.",
+    );
+    expect(machine("orion")?.results.codex?.ok).toBe(false);
   });
 });
 

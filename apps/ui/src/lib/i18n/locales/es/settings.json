@@ -966,6 +966,7 @@
     "failed": "Fallido",
     "interrupted": "Se perdió el seguimiento de esta actualización al caerse la conexión. Vuelve a comprobar para ver cómo terminó.",
     "installInterrupted": "Se perdió el seguimiento de esta instalación al caerse la conexión. Vuelve a comprobar para ver cómo terminó.",
+    "installStillRunning": "La máquina sigue indicando que esta instalación está en curso. Vuelve a comprobar para ver cómo terminó.",
     "queued": "Esperando a que termine la actualización anterior.",
     "notStarted": "No se inició: la conexión se cayó antes de su turno. Vuelve a actualizarlo cuando la máquina esté de vuelta.",
     "notStartedSkipped": "No se inició: antes de su turno, esta máquina dejó de aceptar actualizaciones desde este dispositivo.",

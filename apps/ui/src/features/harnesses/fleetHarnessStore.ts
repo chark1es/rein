@@ -397,6 +397,15 @@ function installInterrupted(): HarnessResult {
   };
 }
 
+/** A result for an install the machine still reported running when this app stopped asking. */
+function installStillRunning(): HarnessResult {
+  return {
+    ok: false,
+    interrupted: true,
+    message: i18n.t("settings:harnesses.installStillRunning"),
+  };
+}
+
 /** A result for a row whose turn in the queue never came: the connection went first. */
 function notStarted(): HarnessResult {
   return {
@@ -800,6 +809,17 @@ class Controller {
         continue;
       }
       this.rechecking.delete(harness);
+      if (info?.running === "install") {
+        // The machine still says it runs, past every recheck: never taken
+        // for done, whatever is on disk. Its own `finished` still lands on
+        // the row; Check again asks afresh (ADR-161).
+        installing[harness] = false;
+        results[harness] = installStillRunning();
+        this.keep((machine) =>
+          logFinished(machine, harness, "install", results[harness] as HarnessResult),
+        );
+        continue;
+      }
       const row = entry.rows.find((candidate) => candidate.harness === harness);
       const installed = info ? info.installed : row?.installed != null;
       const version = info?.version ?? row?.installed ?? null;
