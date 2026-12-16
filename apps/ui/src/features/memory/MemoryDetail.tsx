@@ -78,7 +78,7 @@ export function MemoryDetail({ id }: { id: string }) {
   return (
     <main className="q-main" aria-label={memory?.title ?? t("title")}>
       {isPhone ? (
-        // A pushed screen's back control, like the list's own (ADR-160).
+        // A pushed screen's back control, like the list's own (ADR-166).
         <div className="q-ph-nav">
           <PhoneBackButton label={t("title")} onClick={() => openMemory()} />
           <span className="ttl" />

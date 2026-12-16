@@ -353,14 +353,6 @@
     "add": "コンピューターを追加",
     "download": "rein をダウンロード"
   },
-  "homeStatus": {
-    "connecting": "{{name}} に接続中",
-    "connectingUnnamed": "コンピューターに接続中",
-    "reconnecting": "{{name}} に再接続中",
-    "reconnectingUnnamed": "コンピューターに再接続中",
-    "unreachable": "{{name}} に接続できません",
-    "unreachableUnnamed": "コンピューターに接続できません"
-  },
   "machines": {
     "thisComputer": "このコンピューター"
   },

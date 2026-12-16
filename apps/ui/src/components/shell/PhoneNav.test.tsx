@@ -15,7 +15,7 @@ vi.mock("@/lib/store/appStore", () => ({
   navigate: vi.fn(),
 }));
 
-// Labs → Memory on: Memory still gets no tab of its own (ADR-160).
+// Labs → Memory on: Memory still gets no tab of its own (ADR-166).
 vi.mock("@/features/memory/store", () => ({ useMemoryOn: () => true }));
 
 import { setLocalePreference } from "@/lib/i18n";
@@ -97,7 +97,7 @@ describe("Phone tab bar", () => {
       [at("settings", "/settings"), "settings"],
       [at("settings", "/settings/general"), "settings"],
       [at("library", "/library/skills"), "settings"],
-      // Memory opens from Settings → Memory (ADR-160).
+      // Memory opens from Settings → Memory (ADR-166).
       [at("memory", "/memory"), "settings"],
       [at("memory", "/memory/mem_1"), "settings"],
     ] as const) {

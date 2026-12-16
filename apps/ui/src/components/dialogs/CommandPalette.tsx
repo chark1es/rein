@@ -818,7 +818,7 @@ export function CommandPalette() {
                     synonyms: "memory memories remember notes",
                     icon: <BookMarkedIcon aria-hidden />,
                     // A search result, not a button of its own: it lands on
-                    // the list under Settings → Memory (ADR-160).
+                    // the list under Settings → Memory (ADR-166).
                     onSelect: () => close(() => openMemory()),
                   }),
                 ]

@@ -375,14 +375,6 @@
     "add": "Añadir un ordenador",
     "download": "Descargar rein"
   },
-  "homeStatus": {
-    "connecting": "Conectando con {{name}}",
-    "connectingUnnamed": "Conectando con tu ordenador",
-    "reconnecting": "Reconectando con {{name}}",
-    "reconnectingUnnamed": "Reconectando con tu ordenador",
-    "unreachable": "No se puede acceder a {{name}}",
-    "unreachableUnnamed": "No se puede acceder a tu ordenador"
-  },
   "machines": {
     "thisComputer": "Este equipo"
   },

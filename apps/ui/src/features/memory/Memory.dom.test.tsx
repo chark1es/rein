@@ -480,7 +480,7 @@ describe("Settings → Memory and Labs", () => {
     await waitFor(() => expect(getMemoryState().settings?.settings.enabled).toBe(true));
   });
 
-  it("opens the memory list from the top of the page, its only way in (ADR-160)", async () => {
+  it("opens the memory list from the top of the page, its only way in (ADR-166)", async () => {
     await turnOn();
     render(<MemorySettingsForm />);
     const open = await screen.findByRole("button", { name: "Open Memory" });

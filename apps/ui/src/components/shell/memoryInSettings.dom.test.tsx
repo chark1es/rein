@@ -59,7 +59,7 @@ afterEach(() => {
   goTo({ kind: "inbox" });
 });
 
-describe("Memory has no button of its own (ADR-160)", () => {
+describe("Memory has no button of its own (ADR-166)", () => {
   it("leaves the sidebar footer without a Memory button while memory is on", () => {
     goTo({ kind: "inbox" });
     const { container } = render(<Sidebar />);

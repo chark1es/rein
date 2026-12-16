@@ -553,7 +553,7 @@ const NO_SKILLS: never[] = [];
 
 /**
  * MCP servers, skills and memory live under Settings, so none has a button of
- * its own (ADR-160).
+ * its own (ADR-166).
  */
 type Destination = "pr" | "issues" | "usage" | "settings";
 
@@ -1013,7 +1013,7 @@ function SettingsSidebar() {
     route.kind === "placeholder" && route.path.startsWith("/library/workflows");
   const workflowsOn = useWorkflowsOn();
   const workflowAsks = useWorkflows((state) => state.asks.length);
-  // The memory pages (`/memory`, `/memory/<id>`) are Settings → Memory's (ADR-160).
+  // The memory pages (`/memory`, `/memory/<id>`) are Settings → Memory's (ADR-166).
   const section =
     route.kind !== "placeholder"
       ? "hosts"

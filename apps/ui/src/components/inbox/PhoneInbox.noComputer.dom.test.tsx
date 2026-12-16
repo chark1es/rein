@@ -42,7 +42,7 @@ describe("the phone home with no computer (ADR-083)", () => {
     expect(getState().ui.route).toEqual({ kind: "placeholder", surface: "add", path: "/add" });
   });
 
-  it("says which computer it is reconnecting to once one is set", () => {
+  it("leaves a reconnect rein is still trying to the toast, not a bar (ADR-160)", () => {
     store.setState({
       ...getState(),
       noComputer: false,
@@ -64,13 +64,12 @@ describe("the phone home with no computer (ADR-083)", () => {
       ui: { ...getState().ui, route: { kind: "inbox" } },
     });
     render(<PhoneInbox />);
-    expect(screen.getByRole("status").textContent).toBe("Can't reach atlas, retrying");
-    // A problem sits under the title, where there is room for its action.
-    expect(screen.getByRole("status").closest(".q-ph-nav")).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry now" })).toBeNull();
     expect(screen.queryByRole("heading", { name: "No computer connected" })).toBeNull();
   });
 
-  it("offers Retry now once the client stopped retrying", () => {
+  it("offers Retry now under the title once the client stopped retrying", () => {
     store.setState({
       ...getState(),
       noComputer: false,
@@ -83,7 +82,7 @@ describe("the phone home with no computer (ADR-083)", () => {
     expect(screen.getByRole("button", { name: "Retry now" })).toBeTruthy();
   });
 
-  it("says the saved threads on screen are from the cache while it connects", () => {
+  it("says the saved threads on screen are from the cache, not that it is connecting", () => {
     store.setState({
       ...getState(),
       noComputer: false,
@@ -103,9 +102,7 @@ describe("the phone home with no computer (ADR-083)", () => {
       } as object),
     });
     render(<PhoneInbox />);
-    expect(screen.getByRole("status").textContent).toBe(
-      "Connecting to atlas, showing saved threads from 13:58",
-    );
+    expect(screen.getByRole("status").textContent).toBe("Showing saved threads from 13:58");
     // In the nav bar, whose height is fixed: connecting a moment later does
     // not move the list under the reader's thumb.
     expect(screen.getByRole("status").closest(".q-ph-nav")).not.toBeNull();

@@ -56,7 +56,7 @@ const VIEWS: MemoryView[] = ["active", "suggested", "review", "archived"];
  * The memory list, opened from Settings → Memory: one list in the main area,
  * and a memory's detail pushed in its place (DESIGN.md, Layout: no second
  * column). It has no button or tab of its own; the desktop shows the Settings
- * sidebar beside it and the phone pushes it from Settings (ADR-160).
+ * sidebar beside it and the phone pushes it from Settings (ADR-166).
  */
 export function MemoryPage({ path }: { path: string }) {
   const id = path.split("/")[2];
@@ -80,7 +80,7 @@ export function MemoryPage({ path }: { path: string }) {
 
 /**
  * The phone list's back control: it returns to Settings → Memory, the page
- * the list opens from (ADR-160). Until this computer says it has memory that
+ * the list opens from (ADR-166). Until this computer says it has memory that
  * page may not exist, so it returns to Settings itself.
  */
 function MemorySettingsBack() {

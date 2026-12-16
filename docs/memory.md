@@ -133,7 +133,7 @@ and a switch to turn memory off for the thread.
 
 Open it from **Settings → Memory → Open Memory**, or with ⌘K → Memory. Memory has no sidebar
 button or phone tab of its own: like MCP servers and Skills it lives under Settings
-([ADR-160](decisions.md#adr-160-memory-has-no-button-of-its-own-it-lives-under-settings-like-mcp-servers-and-skills)).
+([ADR-166](decisions.md#adr-166-memory-has-no-button-of-its-own-it-lives-under-settings-like-mcp-servers-and-skills)).
 On the desktop the Settings sidebar stays beside it with Memory marked, and Esc closes it like any
 Settings page; on a phone it opens from the Settings tab, and its back control returns to Memory
 settings (to Settings itself while the computer hasn't said it has memory). Links from a thread

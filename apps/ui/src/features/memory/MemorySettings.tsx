@@ -118,7 +118,7 @@ export function MemorySettingsForm() {
 
 /**
  * The way into the memory list. Memory has no button or tab of its own
- * (ADR-160), so this sits first on the page, above the settings.
+ * (ADR-166), so this sits first on the page, above the settings.
  */
 function OpenMemories() {
   const { t } = useTranslation("memory");

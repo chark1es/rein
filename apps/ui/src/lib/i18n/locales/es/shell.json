@@ -513,6 +513,11 @@
     "savedFromLine": "Mostrando hilos guardados de las {{time}}",
     "retrying": "reintentando",
     "lineBreak": ", ",
+    "toast": {
+      "title": "No se puede volver a conectar con {{name}}",
+      "titleUnnamed": "No se puede volver a conectar con tu ordenador",
+      "stillTrying": "rein sigue intentándolo"
+    },
     "actions": {
       "retry": "Reintentar ahora",
       "signIn": "Iniciar sesión",

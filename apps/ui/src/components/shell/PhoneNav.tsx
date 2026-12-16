@@ -23,7 +23,7 @@ import { everyThreadScoped } from "@/lib/store/machines";
  * The phone's tab bar. Each tab uses the name its destination has in the
  * sidebar, so a place is called the same everywhere; only pull requests get a
  * shorter name here, to fit five tabs on a phone. MCP servers, Skills and
- * Memory open from the Settings tab, with no tab of their own (ADR-160).
+ * Memory open from the Settings tab, with no tab of their own (ADR-166).
  */
 const TABS = [
   { key: "inbox", labelKey: "inbox", icon: InboxIcon, route: { kind: "inbox" } as Route },
@@ -134,7 +134,7 @@ export function PhoneLargeTitle({
   /** A back control for the nav bar's leading slot, such as `PhoneSettingsBack`. */
   back?: React.ReactNode;
   /**
-   * A passing status for the nav bar's middle ("Connecting to atlas"). The
+   * A passing status for the nav bar's middle ("Showing saved threads from 13:58"). The
    * bar's height is fixed, so the status coming and going moves nothing.
    */
   status?: React.ReactNode;
