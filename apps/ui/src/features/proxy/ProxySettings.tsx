@@ -976,7 +976,7 @@ function HarnessRow({ profile, harness }: { profile: ProxyProfile; harness: Harn
             />
           ) : null}
           <span className="q-mono q-faint q-cfgpath" title={override?.config_path}>
-            {override?.config_path.split(" · ").map((path) => {
+            {override?.config_path?.split(" · ").map((path) => {
               const file = path.lastIndexOf("/") + 1;
               return (
                 <span key={path} className="block">
