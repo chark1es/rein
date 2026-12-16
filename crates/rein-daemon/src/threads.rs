@@ -2614,6 +2614,8 @@ struct TurnDispatch {
     handoff_applied: AtomicBool,
     /// Shared by direct write refusals and asynchronous failed turns.
     recovered: AtomicBool,
+    /// A transport restart after recovery still belongs to the same notice.
+    recovery_noted: AtomicBool,
     /// The one memory deadline this turn has (ADR-087), set by whichever
     /// retrieval runs first: a fresh session's native instructions or the
     /// prompt's block. The other uses what is left of it, never a new one.
@@ -3095,6 +3097,7 @@ impl TurnDispatch {
             write_settled: tokio::sync::Notify::new(),
             handoff_applied: AtomicBool::new(false),
             recovered: AtomicBool::new(false),
+            recovery_noted: AtomicBool::new(false),
             memory_deadline: std::sync::OnceLock::new(),
             prompt_item_id: std::sync::Mutex::new(prompt_item_id),
             #[cfg(test)]
@@ -19378,7 +19381,9 @@ impl Inner {
             if let Some(window) = learned.or(context_window) {
                 record.context_window = Some(window);
             }
-            if turn.recovered.load(Ordering::SeqCst) && record.dispatch_for(&turn.turn_id).is_some()
+            if turn.recovered.load(Ordering::SeqCst)
+                && record.dispatch_for(&turn.turn_id).is_some()
+                && !turn.recovery_noted.swap(true, Ordering::SeqCst)
             {
                 self.note_context_recovery(&mut record, &turn).await;
             }
@@ -20530,8 +20535,10 @@ impl Inner {
         // can put the whole worktree back. Capturing it costs a whole-tree git
         // write per turn, so it only runs while the Labs switch is on: a turn
         // sent while the switch was off has no checkpoint and can only rewind
-        // its conversation.
-        if self.file_rewind.load(std::sync::atomic::Ordering::SeqCst)
+        // its conversation. A recovery may already have changed files. Preserve
+        // the original pre-turn checkpoint across the retry.
+        if !dispatch.recovered.load(Ordering::SeqCst)
+            && self.file_rewind.load(std::sync::atomic::Ordering::SeqCst)
             && let Some(store) = self.snapshots.get().cloned()
         {
             let checkpoint = {
