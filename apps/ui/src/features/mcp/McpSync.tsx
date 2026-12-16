@@ -19,7 +19,6 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Popover } from "@/components/common/Popover";
 import { Button } from "@/components/ui/button";
 import { attachedToLocalDaemon } from "@/features/remote/computerSignIn";
 import type { McpServerView, McpSyncConflict, McpSyncHold, McpSyncMachine } from "@/gen";
@@ -265,7 +264,7 @@ export function McpWaitingBanner({ server }: { server: McpServerView }) {
   if (server.sync?.held_back) {
     const reason = server.sync.held_reason;
     return (
-      <div className="q-banner" style={{ margin: "0 0 16px" }} role="status">
+      <div className="q-banner wrap" style={{ margin: "0 0 16px" }} role="status">
         <span className="ic">
           <TriangleAlertIcon className="q-icon s14" aria-hidden />
         </span>
@@ -286,7 +285,7 @@ export function McpWaitingBanner({ server }: { server: McpServerView }) {
   else if (confirmOn) text = t("mcp.sync.waitingConfirmOn", { machines: confirmOn });
   else text = t("mcp.sync.waitingBody");
   return (
-    <div className="q-banner" style={{ margin: "0 0 16px" }} role="status">
+    <div className="q-banner wrap" style={{ margin: "0 0 16px" }} role="status">
       <span className="ic">
         <RotateCwIcon className="q-icon s14" aria-hidden />
       </span>
@@ -333,6 +332,7 @@ function KeepBoth({ conflict, close }: { conflict: McpSyncConflict; close: () =>
 function ConflictRow({ conflict }: { conflict: McpSyncConflict }) {
   const { t } = useTranslation(["library", "common"]);
   const busy = useMcp((state) => Boolean(state.pending[`${conflict.id}:resolve`]));
+  const [renaming, setRenaming] = useState(false);
   const sameName = conflict.kind === "same_name";
   return (
     <div className="q-conflict">
@@ -370,15 +370,23 @@ function ConflictRow({ conflict }: { conflict: McpSyncConflict }) {
           >
             {t("mcp.sync.useSynced")}
           </Button>
-          <Popover
-            label={t("mcp.sync.keepBothLabel", { name: conflict.server })}
-            align="start"
-            width={300}
-            trigger={() => t("mcp.sync.keepBothTrigger")}
+          <Button
+            variant="secondary"
+            disabled={busy}
+            aria-expanded={renaming}
+            aria-label={
+              renaming ? t("common:cancel") : t("mcp.sync.keepBothLabel", { name: conflict.server })
+            }
+            onClick={() => setRenaming(!renaming)}
           >
-            {({ close }) => <KeepBoth conflict={conflict} close={close} />}
-          </Popover>
+            {renaming ? t("common:cancel") : t("mcp.sync.keepBothTrigger")}
+          </Button>
         </div>
+        {renaming ? (
+          <div className="mt-2">
+            <KeepBoth conflict={conflict} close={() => setRenaming(false)} />
+          </div>
+        ) : null}
       </div>
     </div>
   );

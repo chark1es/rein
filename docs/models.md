@@ -5,6 +5,22 @@ harness routed through CLIProxyAPI, from that profile's catalogue), and a new th
 model the harness reports as its default. No picker offers a "Default" placeholder row or level
 (ADR-081).
 
+## Choosing a model
+
+Open the model control in a new thread or a reply. Click or tap a model, or use the arrow keys
+and press Enter. The check moves to your choice and the picker stays open with your search intact.
+You can adjust the reasoning level and speed the model offers, or choose another model.
+If you choose several models quickly, the check stays on your last choice while the computer
+catches up. In a reply, changes to reasoning and speed show up immediately. rein sends them
+once the computer accepts the model. If you pick another model first, rein discards the waiting
+changes. If the computer refuses the model, the check returns to the last model it accepted.
+After tapping a model, you can type on a connected keyboard to keep searching.
+Choosing a model on another harness in a reply still asks you to
+[confirm the switch](provider-switch.md).
+
+Press Escape, click outside or click the model control again to close the picker. On a phone
+you can also tap **Done** or swipe the composer’s sheet down. Closing the picker keeps your choice.
+
 ## Detection
 
 The daemon asks each installed harness CLI for its models, all at once, every time it starts

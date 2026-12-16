@@ -8,6 +8,11 @@
     }
   },
   "mcp": {
+    "search": "搜索服务器",
+    "noMatch": "没有匹配的服务器",
+    "viewTools": "查看工具",
+    "onComputer": "在 {{host}} 上使用 {{name}}",
+    "confirmUnshare": "确认取消共享",
     "summary_other": "{{count, number}} 个服务器 · 按 harness 和机器分发",
     "import": "导入",
     "empty": {
@@ -15,9 +20,7 @@
       "body": "添加一次服务器，rein 就会把它分发到你选择的 harness 和机器。密钥保留在运行它的机器上。",
       "importFound_other": "导入找到的 {{count, number}} 个服务器"
     },
-    "detail": "MCP 服务器详情",
     "loading": "正在加载服务器",
-    "allServers": "所有服务器",
     "tools_other": "{{count, number}} 个工具",
     "checked": {
       "never": "尚未检查",
@@ -25,13 +28,6 @@
       "ago": "{{when}}检查"
     },
     "test": "测试",
-    "actions": "服务器操作",
-    "menu": {
-      "tools": "列出工具并测试",
-      "edit": "编辑配置",
-      "share": "共享…",
-      "remove": "移除服务器…"
-    },
     "credential": {
       "title": "凭据",
       "hint": "不会离开这台主机",
@@ -41,22 +37,14 @@
       "headers_other": "{{count, number}} 个请求头 · 值只能写入",
       "noEnv": "这个服务器没有存储环境变量。",
       "noHeaders": "这个服务器没有存储请求头。",
-      "sharedWith": "已与 {{hosts}} 共享",
       "syncedHint": "仅以加密形式发送到你其他已批准的电脑",
       "notHereYet": "尚未到达这台电脑"
     },
     "where": {
       "title": "运行位置",
-      "aside": "每个目标以自己的方式接收服务器",
-      "host": "主机",
-      "harness": "Harness",
-      "deliveredAs": "分发方式",
-      "status": "状态",
-      "ready": "就绪",
-      "nameConflict": "名称冲突",
-      "canCall": "可以调用这台机器的服务器",
       "turnOn": "在 {{host}} 上为 {{harness}} 开启 {{name}}",
-      "turnOff": "在 {{host}} 上为 {{harness}} 关闭 {{name}}"
+      "turnOff": "在 {{host}} 上为 {{harness}} 关闭 {{name}}",
+      "offOn": "已在 {{host}} 上关闭"
     },
     "delivery": {
       "claude_code": "主机配置文件",
@@ -94,15 +82,10 @@
       "resolve": "解决"
     },
     "sharedWithYou": {
-      "title": "共享给你的",
-      "aside": "在另一台主机上定义",
       "from": "来自 {{host}}",
-      "runsOn": "运行在 {{host}} 上",
-      "use": "在这台机器上使用 {{name}}"
+      "runsOn": "运行在 {{host}} 上"
     },
     "sharedFromHere": {
-      "title": "从这台机器共享",
-      "aside": "这台机器运行服务器并执行策略",
       "proxies": "通过中继或 Tailscale 代理这个服务器。",
       "unshare": "取消共享"
     },
@@ -114,8 +97,6 @@
       "title": "配置",
       "importedFrom": "从 {{source}} 导入",
       "managed": "由 rein 管理",
-      "transport": "传输方式",
-      "transportHint": "hub 如何启动或连接它",
       "cwd": "cwd {{path}}"
     },
     "approval": {
@@ -222,6 +203,25 @@
       "keepBoth": "两者都保留",
       "settling": "正在处理…",
       "resolve": "解决"
+    },
+    "bulk": {
+      "filter": "筛选技能",
+      "noMatch": "没有符合筛选条件的技能。",
+      "select": "选择",
+      "selectOne": "选择 {{name}}",
+      "all": "选择所有可见技能",
+      "clear": "清除选择",
+      "enable": "启用",
+      "disable": "禁用",
+      "removeBody": "将从注册表和所有 harness 中移除 {{names}}。与此账号同步的电脑也会移除这些技能。",
+      "reason": "{{name}} — {{reason}}",
+      "selected_other": "已选择 {{count, number}} 个",
+      "confirm_other": "移除 {{count, number}} 个技能？",
+      "more_other": "另外 {{count, number}} 个",
+      "enabled_other": "已启用 {{count, number}} 个",
+      "disabled_other": "已禁用 {{count, number}} 个",
+      "removed_other": "已移除 {{count, number}} 个",
+      "failed_other": "{{count, number}} 个失败"
     },
     "installed": {
       "title": "技能",

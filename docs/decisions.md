@@ -13466,6 +13466,50 @@ sidebar beside them.
 - Any later page that belongs to Settings joins `isSettingsRoute` rather than adding its own
   checks to the sidebar and the Esc handler.
 
+## ADR-172: MCP servers live in one compact tab with inline details and visible actions
+
+**Status:** Accepted (2026-12-16).
+
+The plus beside Tools added only MCP servers. The desktop sidebar listed every server, the
+phone opened a separate detail screen, and each harness repeated the computer in a table.
+A large inventory made it hard to find a server and compare its settings.
+
+**Decision.** Settings → MCP servers owns Add and Import on every screen. The settings sidebar
+shows a count and still finds servers by name. The tab lists all servers and offers a name
+filter above eight entries. One row expands at a time. Its actions are visible, and Escape
+returns focus to the row. Tool discovery can start a process, so only View tools or Test
+requests it. Running a tool takes a separate Test call.
+
+The row switch writes the current computer's override. The expanded row groups harness
+switches under that computer and shows one switch for each other computer with a share or
+an explicit override. The daemon stores harness and computer choices independently. A
+computer switch therefore never rewrites the harness choices. Sync decisions, credential
+storage, approvals and the per-computer Apps switch keep their existing protocol.
+
+## ADR-173: Change several installed skills on the connected computer
+
+**Status:** Accepted. Extends ADR-130 and ADR-135.
+
+**Problem.** Changing a group of skills took one switch or removal confirmation per skill.
+Running the existing optimistic actions together could also undo a successful change on screen
+when a neighbouring action failed and restored its earlier inventory.
+
+**Decision.** The Skills list keeps a selection of registry IDs for one computer and filter.
+Only visible matches count. Remove asks once with a count and a short list of names. On a phone,
+Select makes row taps change the selection and shows each switch's state as text.
+
+A batch uses the same local daemon as a single switch or removal. Up to four existing
+`SkillsSetOn` or `SkillsRemove` requests can be in flight to cover relay latency. The daemon
+already serializes folder changes. A computer change stops the remaining requests and the old
+replies cannot update the new computer's list. Account sync carries changes as usual.
+
+**Consequences.** No wire change is needed. Each result stands on its own. The client applies
+confirmed changes together, coalesces inventory refreshes during the batch and leaves failed
+skills selected with their reasons. The store keeps those failures per computer until the person
+clears the selection or tries again, even if they leave Skills before the replies arrive.
+Per-harness choices, version comparisons and decisions about individual folders stay in their
+existing views.
+
 ## ADR-174: A draft remembers a permission choice only when the person makes one
 
 **Status** Accepted.
@@ -13482,6 +13526,24 @@ names the fallback and the reason. Only the resolved mode goes into the start re
 
 A saved start keeps its original mode when retried (ADR-062). An existing thread takes its mode
 from the computer's summary. Neither follows later changes to the default.
+
+## ADR-175: Choosing a model leaves the picker open
+
+**Status:** Accepted (2026-12-16).
+
+Choosing a model used to close the picker just as its reasoning levels and speed became
+available. Changing either meant opening the same panel again and finding the right controls.
+
+A click, tap or Enter now chooses the model and keeps the search and list in place. The search
+field tracks the active option for keyboard navigation. A tap can focus the row directly to
+avoid bringing up the phone keyboard. The check marks the chosen model even while the person
+browses another row. Escape dismisses the picker in one press even with a filter. An outside
+press, another press on the trigger or dismissing the phone sheet also closes it.
+
+The composer still asks before moving a thread to a different harness (ADR-048). The header
+and command palette initially show other harnesses. After a switch they keep the new harness
+in the list so its selected model stays visible. Another choice on that harness changes only
+the model and leaves the session handoff alone.
 
 ## ADR-177: A full context window can hand the same turn to a fresh session
 

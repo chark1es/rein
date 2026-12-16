@@ -44,10 +44,6 @@ export type McpState = {
   errorAction: McpAction | null;
   /** Wall-clock time of the last authoritative list or status event. */
   checkedAt: number | null;
-  /** `server` -> tools from the last `ListTools` call. */
-  tools: Record<string, McpToolInfo[]>;
-  /** Last diagnostic call per server. */
-  calls: Record<string, McpTestCallResult>;
   /** Recent live tool calls, newest first. */
   activity: McpToolActivity[];
   /** In-flight mutations, keyed by `name:kind`. */
@@ -82,8 +78,6 @@ const initialState: McpState = {
   error: null,
   errorAction: null,
   checkedAt: null,
-  tools: {},
-  calls: {},
   activity: [],
   pending: {},
   approvals: [],
@@ -634,15 +628,13 @@ export async function unshareMcpServer(name: string, machine: HostId): Promise<b
 
 /** Lists the tools one server exposes, starting it when needed. */
 export async function loadMcpTools(name: string): Promise<McpToolInfo[]> {
-  const key = `${name}:tools`;
-  set({ pending: { ...state.pending, [key]: true } });
   try {
     const response = await send({ type: "list_tools", name });
     if (response.type !== "mcp_tools") {
       // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
       throw new Error(`The daemon answered \`${response.type}\`, not the tool list.`);
     }
-    set({ tools: { ...state.tools, [name]: response.tools }, checkedAt: Date.now() });
+    set({ checkedAt: Date.now() });
     return response.tools;
   } catch (error) {
     const proto = toProtoError(error);
@@ -652,10 +644,6 @@ export async function loadMcpTools(name: string): Promise<McpToolInfo[]> {
       variant: "error",
     });
     return [];
-  } finally {
-    const pending = { ...state.pending };
-    delete pending[key];
-    set({ pending });
   }
 }
 
@@ -665,15 +653,13 @@ export async function testMcpTool(
   tool: string,
   args: unknown,
 ): Promise<McpTestCallResult | null> {
-  const key = `${name}:call:${tool}`;
-  set({ pending: { ...state.pending, [key]: true } });
   try {
     const response = await send({ type: "test_call", name, tool, arguments: args });
     if (response.type !== "mcp_call") {
       // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
       throw new Error(`The daemon answered \`${response.type}\`, not a call result.`);
     }
-    set({ calls: { ...state.calls, [name]: response.result }, checkedAt: Date.now() });
+    set({ checkedAt: Date.now() });
     return response.result;
   } catch (error) {
     const proto = toProtoError(error);
@@ -683,10 +669,6 @@ export async function testMcpTool(
       variant: "error",
     });
     return null;
-  } finally {
-    const pending = { ...state.pending };
-    delete pending[key];
-    set({ pending });
   }
 }
 
