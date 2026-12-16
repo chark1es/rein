@@ -64,15 +64,15 @@ export function RenameComputerDialog({
 
   // Seed once per opening: a name arriving from another device while this is
   // open must not replace what is being typed.
-  const openedFor = useRef<string | null>(null);
+  const openedFor = useRef<{ id: string } | null>(null);
   useEffect(() => {
     if (!target) {
       openedFor.current = null;
       return;
     }
     const id = `${target.key ?? ""}|${target.machineId ?? ""}`;
-    if (openedFor.current === id) return;
-    openedFor.current = id;
+    if (openedFor.current?.id === id) return;
+    openedFor.current = { id };
     // A computer nobody named shows an empty field over its host name.
     setValue(hostName !== null && target.name === hostName ? "" : target.name);
     setSaving(false);
@@ -92,10 +92,17 @@ export function RenameComputerDialog({
       onClose();
       return;
     }
+    const opening = openedFor.current;
     setSaving(true);
     const ok = await renameComputer(target, value, current);
+    // Closing and reopening while the request travels starts a new edit.
+    if (opening !== openedFor.current) return;
     setSaving(false);
     if (ok) onClose();
+    else {
+      setValue(current);
+      input.current?.select();
+    }
   };
 
   // What happens to the name, by why it goes where it goes.
