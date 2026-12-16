@@ -27,12 +27,17 @@ import type {
   TitleModelMode,
 } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
+import { errorWords } from "@/lib/client/errors";
 import { HARNESS_LABELS, machineSeed } from "@/lib/entities";
 import { formatList } from "@/lib/i18n";
 import { getState } from "@/lib/store/appStore";
-import { ModePicker } from "./TextGenerationSettings";
 import {
-  createTextGenerationStore,
+  ModePicker,
+  TestResult,
+  TextGenerationStoreProvider,
+  textGenerationStoreFor,
+} from "./TextGenerationSettings";
+import {
   frontTextGenerationStore,
   installedTitleAgents,
   type TextGenerationStore,
@@ -67,8 +72,9 @@ export const textGenerationSettingsResource: ScopedResource<TextGenerationSettin
 
 type Field = "title" | "source_control";
 type Shared = { mode: TitleModelMode; harness: HarnessKind | null; instructions: string | null };
-/** One computer's generator and model, as picked here. */
+/** One computer's generator and model. */
 type Pick = { generator_id: TextGeneratorId | null; model: string | null };
+type Setting = TextGenerationSettings[Field];
 
 const FOLLOW_THREAD = "thread";
 
@@ -81,40 +87,44 @@ function harnessStoreOf(computer: ScopeComputer): HarnessStore {
       );
 }
 
-/** A computer's own text generators (the store its Providers section uses). */
-function textGenerationStoreOf(computer: ScopeComputer): TextGenerationStore {
-  return storeForComputer("text-generation", computer.key, (client) =>
-    createTextGenerationStore(client as () => ReinClient),
-  );
-}
+/** How a target's list stands: still on its way, failed, or read. */
+type ListState<T> = { state: "pending" } | { state: "failed" } | { state: "read"; items: T };
 
 /** What one target has: the agents that can write, and its generators. */
 type Facts = {
-  /** `null` until its harness list is read. */
-  agents: HarnessKind[] | null;
-  /** `null` until its generators are read. */
-  generators: TextGenerator[] | null;
+  agents: ListState<HarnessKind[]>;
+  generators: ListState<TextGenerator[]>;
 };
+
+const PENDING: Facts = { agents: { state: "pending" }, generators: { state: "pending" } };
 
 /**
  * Each target's installed agents and generators, read through that
  * computer's own stores, so a choice never offers one computer's agent or
- * generator to another (ADR-159).
+ * generator to another (ADR-159). A list still on its way or one that failed
+ * says so: neither is ever read as "installed" or "none".
  */
 function useTargetFacts(targets: readonly ScopeComputer[]): Record<string, Facts> {
+  const keys = targets
+    .map((computer) => `${computer.key}\u0001${computer.front ? 1 : 0}`)
+    .join("\u0000");
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the joined keys name the targets; a new array of the same computers is the same set.
   const stores = useMemo(
     () =>
       targets.map((computer) => ({
         computer,
         harness: harnessStoreOf(computer),
-        textGen: textGenerationStoreOf(computer),
+        textGen: textGenerationStoreFor(computer) as TextGenerationStore,
       })),
-    [targets],
+    [keys],
   );
   useEffect(() => {
     for (const { harness, textGen } of stores) {
-      if (!harness.getHarnessState().loaded) void harness.loadHarnessVersions();
-      if (!textGen.getTextGenerationState().loaded) void textGen.loadTextGenerators();
+      // Once per list: a read on its way is not asked again.
+      const harnesses = harness.getHarnessState();
+      if (!harnesses.loaded && !harnesses.loading) void harness.loadHarnessVersions();
+      const generators = textGen.getTextGenerationState();
+      if (!generators.loaded && !generators.loading) void textGen.loadTextGenerators();
     }
   }, [stores]);
   const snapshot = useSyncExternalStore(
@@ -132,38 +142,41 @@ function useTargetFacts(targets: readonly ScopeComputer[]): Record<string, Facts
         stores.map(({ computer, harness, textGen }) => {
           const harnesses = harness.getHarnessState();
           const generators = textGen.getTextGenerationState();
-          return [
-            computer.key,
-            harnesses.loaded
-              ? installedTitleAgents(harnesses.rows).map((agent) => agent.harness)
-              : null,
-            generators.loaded
-              ? generators.generators.map(({ id, name, model }) => ({ id, name, model }))
-              : null,
-          ];
+          const agents: ListState<HarnessKind[]> = harnesses.loaded
+            ? harnesses.error && harnesses.rows.length === 0
+              ? { state: "failed" }
+              : {
+                  state: "read",
+                  items: installedTitleAgents(harnesses.rows).map((agent) => agent.harness),
+                }
+            : harnesses.error && !harnesses.loading
+              ? { state: "failed" }
+              : { state: "pending" };
+          const listed: ListState<TextGenerator[]> = generators.loaded
+            ? generators.error
+              ? { state: "failed" }
+              : {
+                  state: "read",
+                  items: generators.generators.map(({ id, name, model }) => ({
+                    id,
+                    name,
+                    model,
+                  })) as TextGenerator[],
+                }
+            : { state: "pending" };
+          return [computer.key, { agents, generators: listed }];
         }),
       ),
   );
-  return useMemo(() => {
-    const facts: Record<string, Facts> = {};
-    for (const [key, agents, generators] of JSON.parse(snapshot) as [
-      string,
-      HarnessKind[] | null,
-      TextGenerator[] | null,
-    ][]) {
-      facts[key] = { agents, generators };
-    }
-    return facts;
-  }, [snapshot]);
+  return useMemo(() => Object.fromEntries(JSON.parse(snapshot) as [string, Facts][]), [snapshot]);
 }
 
 /**
  * Who writes titles or commit messages, and with which instructions, on every
- * computer in scope, Mixed where they differ. Saving sends only the fields
- * changed here, each merged into that computer's own setting. A generator is
- * a computer's own, so with Text generator chosen each computer picks its
- * own here, and the mode is saved together with it (the daemon refuses the
- * mode without one).
+ * computer in scope, Mixed where they differ (ADR-159). Each computer's own
+ * mode, or the one chosen here, decides whether it shows a generator picker:
+ * a generator is that computer's own. Saving merges only what was changed
+ * here into each computer's setting as it stores it now.
  */
 export function SharedModelChoice({
   field,
@@ -206,6 +219,27 @@ function SharedModelForm({
   if (scoped.writable.length === 0) return null;
   const saved = scoped.value?.[field] ?? null;
   if (!saved) {
+    if (scoped.error) {
+      // No computer answered: the section stays, with why and a way to ask again.
+      return (
+        <div className="q-group">
+          <h2>{heading}</h2>
+          <p className="desc">{hint}</p>
+          <OutdatedNote computers={scoped.outdated} unreadable={scoped.unreadable} />
+          <div className="q-empty">
+            <p className="m-0">{errorWords(scoped.error).message}</p>
+            <button
+              type="button"
+              className="q-btn secondary"
+              style={{ marginTop: 12 }}
+              onClick={scoped.reload}
+            >
+              {t("common:tryAgain")}
+            </button>
+          </div>
+        </div>
+      );
+    }
     if (!scoped.loading) return null;
     // The group's own shape while the computers answer: heading, summary, fields.
     return (
@@ -231,17 +265,21 @@ function SharedModelForm({
   const pickerMode = differs("mode") ? ("" as TitleModelMode) : shown.mode;
 
   /** A target's own setting for this field, as it stores it now. */
-  const own = (computer: ScopeComputer) =>
+  const own = (computer: ScopeComputer): Setting | null =>
     scopedValue(textGenerationSettingsResource, computer.key)?.[field] ?? null;
-  /** The mode a target ends up with: the draft's, else its own. */
+  /** The mode a target ends up with: the one chosen here, else its own. */
   const modeOf = (computer: ScopeComputer) => draft.mode ?? own(computer)?.mode ?? saved.mode;
-  /** A target's generator and model: what was picked here, else what it stores. */
+  const generatorsOf = (computer: ScopeComputer): TextGenerator[] | null => {
+    const listed = facts[computer.key]?.generators ?? PENDING.generators;
+    return listed.state === "read" ? listed.items : null;
+  };
+  /** Its generator and model: what was picked here, else what it stores (if still listed). */
   const pickOf = (computer: ScopeComputer): Pick => {
     const picked = picks[computer.key] ?? {};
     const stored = own(computer);
-    const generators = facts[computer.key]?.generators ?? [];
     const storedId =
-      stored?.generator_id && generators.some((entry) => entry.id === stored.generator_id)
+      stored?.generator_id &&
+      (generatorsOf(computer) ?? []).some((entry) => entry.id === stored.generator_id)
         ? stored.generator_id
         : null;
     return {
@@ -250,55 +288,84 @@ function SharedModelForm({
     };
   };
 
-  // Every agent any target has, and which targets have each one.
-  const agentHomes = new Map<HarnessKind, ScopeComputer[]>();
-  for (const computer of targets) {
-    for (const agent of facts[computer.key]?.agents ?? []) {
-      agentHomes.set(agent, [...(agentHomes.get(agent) ?? []), computer]);
-    }
-  }
-  const agentChosen = draft.harness ?? null;
-  // A specific agent goes only where it is installed; the rest keep their
-  // own agent and take the rest of the change.
-  const lacksAgent = (computer: ScopeComputer) =>
-    agentChosen !== null &&
-    facts[computer.key]?.agents != null &&
-    !facts[computer.key]?.agents?.includes(agentChosen);
-  const withoutAgent = draft.harness !== undefined ? targets.filter(lacksAgent) : [];
-
-  const generatorMode = shown.mode === "text_generator";
-  // A target with no generator cannot take Text generator: it keeps its own.
-  const withoutGenerator = targets.filter(
-    (computer) =>
-      modeOf(computer) === "text_generator" && facts[computer.key]?.generators?.length === 0,
+  // Every computer that writes with a generator, by its own mode or the one
+  // chosen here, picks its generator: whatever the computer in front uses.
+  const onGenerator = targets.filter((computer) => modeOf(computer) === "text_generator");
+  const generatorsPending = onGenerator.some(
+    (computer) => (facts[computer.key] ?? PENDING).generators.state === "pending",
   );
-  // One with generators needs one picked, and a model when that generator
-  // names none (the daemon refuses either gap).
-  const unpicked = targets.filter((computer) => {
-    const generators = facts[computer.key]?.generators ?? [];
-    if (modeOf(computer) !== "text_generator" || generators.length === 0) return false;
+  // A computer with generators needs one picked, and a model when that
+  // generator names none (the daemon refuses either gap).
+  const unpicked = onGenerator.filter((computer) => {
+    const generators = generatorsOf(computer);
+    if (!generators || generators.length === 0) return false;
     const pick = pickOf(computer);
     const generator = generators.find((entry) => entry.id === pick.generator_id);
     return !generator || (!generator.model.trim() && !pick.model?.trim());
   });
-  const generatorsLoading =
-    generatorMode && targets.some((computer) => facts[computer.key]?.generators == null);
+  /** Whether a target can take Text generator now: its list read, with one picked. */
+  const generatorReady = (computer: ScopeComputer) =>
+    (generatorsOf(computer)?.length ?? 0) > 0 && !unpicked.includes(computer);
+
+  // Every agent any target has confirmed, and which targets have each one.
+  const agentHomes = new Map<HarnessKind, ScopeComputer[]>();
+  for (const computer of targets) {
+    const agents = (facts[computer.key] ?? PENDING).agents;
+    if (agents.state !== "read") continue;
+    for (const agent of agents.items) {
+      agentHomes.set(agent, [...(agentHomes.get(agent) ?? []), computer]);
+    }
+  }
+  const agentChosen = draft.harness ?? null;
+  const agentState = (computer: ScopeComputer) => (facts[computer.key] ?? PENDING).agents.state;
+  // A specific agent goes only where a read list confirms it. A list still
+  // on its way holds Save; one that failed is named and keeps its own.
+  const agentPending =
+    agentChosen !== null && targets.some((computer) => agentState(computer) === "pending");
+  const agentUnread =
+    agentChosen !== null ? targets.filter((computer) => agentState(computer) === "failed") : [];
+  const withoutAgent =
+    agentChosen !== null
+      ? targets.filter(
+          (computer) =>
+            agentState(computer) === "read" &&
+            !(agentHomes.get(agentChosen) ?? []).includes(computer),
+        )
+      : [];
+  const takesAgent = (computer: ScopeComputer) =>
+    agentChosen === null || (agentHomes.get(agentChosen) ?? []).includes(computer);
 
   const edited = Object.keys(draft).length > 0 || Object.keys(picks).length > 0;
   const save = () =>
     void scoped
       .save((current, computer) => {
+        const touched = Object.keys(draft).length > 0 || picks[computer.key] !== undefined;
+        if (!touched) return null;
+        // Only what was changed here, on top of what the computer stores now.
         const mine = current[field];
-        const next = { ...mine, ...draft } as TextGenerationSettings[Field];
-        if (draft.harness !== undefined && lacksAgent(computer)) next.harness = mine.harness;
-        if (next.mode === "text_generator") {
-          const pick = pickOf(computer);
-          // No generator on it: it keeps its own choice (named above).
-          if (!pick.generator_id) return null;
-          next.generator_id = pick.generator_id;
-          next.model = pick.model?.trim() ? pick.model.trim() : null;
+        const next: Setting = { ...mine };
+        if (draft.mode !== undefined) next.mode = draft.mode;
+        if (draft.instructions !== undefined && "instructions" in next) {
+          (next as { instructions: string | null }).instructions = draft.instructions;
         }
-        // Nothing of this computer's would change: nothing is sent.
+        if (draft.harness !== undefined && takesAgent(computer)) next.harness = draft.harness;
+        if (next.mode === "text_generator") {
+          const picked = picks[computer.key] ?? {};
+          if (picked.generator_id !== undefined) next.generator_id = picked.generator_id;
+          if (picked.model !== undefined)
+            next.model = picked.model?.trim() ? picked.model.trim() : null;
+          // Turned to Text generator here with no pick: the one shown for it.
+          if (mine.mode !== "text_generator" && picked.generator_id === undefined) {
+            next.generator_id = pickOf(computer).generator_id;
+          }
+          // No generator it can use: it keeps its own choice (named above).
+          if (!generatorReady(computer)) return null;
+        } else {
+          // A generator stays only while it writes: one kept under another
+          // mode would turn this choice off when that generator is removed.
+          next.generator_id = null;
+          next.model = null;
+        }
         if (JSON.stringify(next) === JSON.stringify(mine)) return null;
         return { [field]: next } as Partial<TextGenerationSettings>;
       })
@@ -314,7 +381,9 @@ function SharedModelForm({
       <OutdatedNote computers={scoped.outdated} unreadable={scoped.unreadable} />
       <div className="q-field">
         <div className="lab">
-          <div className="t">{t("sourceControl.whoWrites")}</div>
+          <div className="t">
+            {field === "title" ? t("textGeneration.whoWrites") : t("sourceControl.whoWrites")}
+          </div>
         </div>
         <div className="ctl">
           {differs("mode") ? <MixedLabel /> : null}
@@ -376,7 +445,12 @@ function SharedModelForm({
           </div>
         </div>
       ) : null}
-      {withoutAgent.length > 0 && agentChosen ? (
+      {agentChosen && agentPending ? (
+        <p className="q-field-note" role="status">
+          {t("sourceControl.agentChecking", { agent: HARNESS_LABELS[agentChosen] })}
+        </p>
+      ) : null}
+      {agentChosen && withoutAgent.length > 0 ? (
         <p className="q-field-note" role="status">
           {t("sourceControl.agentMissing", {
             computers: formatList(withoutAgent.map((computer) => computer.name)),
@@ -385,22 +459,39 @@ function SharedModelForm({
           })}
         </p>
       ) : null}
-      {generatorMode ? (
+      {agentChosen && agentUnread.length > 0 ? (
+        <p className="q-field-note" role="status">
+          {t("sourceControl.agentUnread", {
+            computers: formatList(agentUnread.map((computer) => computer.name)),
+            agent: HARNESS_LABELS[agentChosen],
+            count: agentUnread.length,
+          })}
+        </p>
+      ) : null}
+      {onGenerator.length > 0 ? (
         <>
-          {targets.length > 1 ? (
+          {onGenerator.length > 1 ? (
             <p className="q-field-note">{t("sourceControl.pickGenerator")}</p>
           ) : null}
-          {targets.map((computer) => (
+          {onGenerator.map((computer) => (
             <GeneratorPick
               key={computer.key}
               computer={computer}
-              generators={facts[computer.key]?.generators ?? null}
+              field={field}
+              generators={(facts[computer.key] ?? PENDING).generators}
               pick={pickOf(computer)}
               onPick={(next) =>
                 setPicks({ ...picks, [computer.key]: { ...picks[computer.key], ...next } })
               }
             />
           ))}
+          {unpicked.length > 0 && edited ? (
+            <p className="q-field-note" role="status">
+              {t("sourceControl.pickBeforeSave", {
+                computers: formatList(unpicked.map((computer) => computer.name)),
+              })}
+            </p>
+          ) : null}
         </>
       ) : null}
       {withInstructions && shown.mode !== "off" ? (
@@ -440,9 +531,10 @@ function SharedModelForm({
           disabled={
             !edited ||
             scoped.saving ||
-            generatorsLoading ||
+            generatorsPending ||
+            agentPending ||
             unpicked.length > 0 ||
-            (generatorMode && withoutGenerator.length === targets.length)
+            (draft.mode === "text_generator" && !targets.some(generatorReady))
           }
           onClick={save}
         >
@@ -453,20 +545,25 @@ function SharedModelForm({
   );
 }
 
-/** One computer's generator and model, under Text generator. */
+/** One computer's generator and model, under Text generator, with a test for titles. */
 function GeneratorPick({
   computer,
+  field,
   generators,
   pick,
   onPick,
 }: {
   computer: ScopeComputer;
-  generators: TextGenerator[] | null;
+  field: Field;
+  generators: ListState<TextGenerator[]>;
   pick: Pick;
   onPick: (next: Partial<Pick>) => void;
 }) {
   const { t } = useTranslation("settings");
-  const generator = generators?.find((entry) => entry.id === pick.generator_id);
+  const store = textGenerationStoreFor(computer) as TextGenerationStore;
+  const testing = store.useTextGeneration((state) =>
+    pick.generator_id ? state.testing[pick.generator_id] === true : false,
+  );
   const face = (
     <EntityAvatar
       seed={machineSeed(computer.seed)}
@@ -475,14 +572,22 @@ function GeneratorPick({
       size={14}
     />
   );
-  if (generators === null) {
+  if (generators.state === "pending") {
     return (
       <LoadingState label={t("sourceControl.readingSetting")}>
         <SkeletonFields rows={1} />
       </LoadingState>
     );
   }
-  if (generators.length === 0) {
+  if (generators.state === "failed") {
+    return (
+      <p className="q-field-note q-scope-pick-note">
+        {face}
+        <span>{t("sourceControl.generatorsUnread", { computer: computer.name })}</span>
+      </p>
+    );
+  }
+  if (generators.items.length === 0) {
     return (
       <p className="q-field-note q-scope-pick-note">
         {face}
@@ -490,34 +595,59 @@ function GeneratorPick({
       </p>
     );
   }
+  const generator = generators.items.find((entry) => entry.id === pick.generator_id);
+  const model = pick.model ?? generator?.model ?? "";
   return (
-    <div className="q-field">
-      <div className="lab">
-        <div className="t q-scope-pick-note">
-          {face}
-          <span>{t("sourceControl.generatorOn", { computer: computer.name })}</span>
+    <TextGenerationStoreProvider store={store}>
+      <div className="q-field">
+        <div className="lab">
+          <div className="t q-scope-pick-note">
+            {face}
+            <span>{t("sourceControl.generatorOn", { computer: computer.name })}</span>
+          </div>
+          <div className="s">{t("textGeneration.manageUnderProviders")}</div>
         </div>
-        <div className="s">{t("textGeneration.manageUnderProviders")}</div>
+        <div className="ctl">
+          <ChipSelect<TextGeneratorId>
+            label={t("sourceControl.generatorOn", { computer: computer.name })}
+            value={pick.generator_id ?? ""}
+            options={generators.items.map((entry) => ({
+              value: entry.id,
+              label: entry.name,
+              hint: entry.model,
+            }))}
+            onChange={(id) => onPick({ generator_id: id, model: null })}
+          />
+          <input
+            className="q-input q-mono"
+            aria-label={t("sourceControl.modelOn", { computer: computer.name })}
+            placeholder={generator?.model ?? t("sourceControl.modelPlaceholder")}
+            value={pick.model ?? ""}
+            onChange={(event) => onPick({ model: event.target.value || null })}
+          />
+          {field === "title" ? (
+            // Tries the drafted model through this computer's own generator.
+            <button
+              type="button"
+              className="q-btn secondary"
+              disabled={!pick.generator_id || testing || !model.trim()}
+              onClick={() => {
+                if (pick.generator_id) void store.testTextGenerator(pick.generator_id, model);
+              }}
+            >
+              {testing ? t("textGeneration.testing") : t("textGeneration.test")}
+            </button>
+          ) : null}
+        </div>
       </div>
-      <div className="ctl">
-        <ChipSelect<TextGeneratorId>
-          label={t("sourceControl.generatorOn", { computer: computer.name })}
-          value={pick.generator_id ?? ""}
-          options={generators.map((entry) => ({
-            value: entry.id,
-            label: entry.name,
-            hint: entry.model,
-          }))}
-          onChange={(id) => onPick({ generator_id: id, model: null })}
-        />
-        <input
-          className="q-input q-mono"
-          aria-label={t("sourceControl.modelOn", { computer: computer.name })}
-          placeholder={generator?.model ?? t("sourceControl.modelPlaceholder")}
-          value={pick.model ?? ""}
-          onChange={(event) => onPick({ model: event.target.value || null })}
-        />
-      </div>
-    </div>
+      {field === "title" && pick.generator_id ? (
+        <div className="q-field" style={{ alignItems: "flex-start" }}>
+          <div className="lab" />
+          <div className="ctl" style={{ display: "block" }}>
+            <TestResult generatorId={pick.generator_id} />
+          </div>
+        </div>
+      ) : null}
+    </TextGenerationStoreProvider>
   );
 }

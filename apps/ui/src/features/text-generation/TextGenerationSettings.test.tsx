@@ -57,7 +57,7 @@ import {
   TextGenerationScope,
   ThreadSettings,
 } from "./TextGenerationSettings";
-import { resetTextGenerationForTests } from "./textGenerationStore";
+import { getTextGenerationState, resetTextGenerationForTests } from "./textGenerationStore";
 
 await ensureNamespaces(["settings"]);
 
@@ -291,5 +291,39 @@ describe("the add-generator form", () => {
     expect(keyInput().value).toBe("");
     expect((screen.getByLabelText("Generator name") as HTMLInputElement).value).toBe("");
     expect((screen.getByLabelText("Generator base URL") as HTMLInputElement).value).toBe("");
+  });
+
+  it("adds a generator in the front computer's section to the list Voice reads", async () => {
+    // Voice had already read the (empty) list before Providers was opened.
+    resetTextGenerationForTests({ loaded: true, generators: [] });
+    mocks.request.mockResolvedValue({
+      type: "text_generator",
+      generator: {
+        id: "tg_new",
+        name: "Local",
+        kind: "open_ai_compatible",
+        base_url: "https://example.com/v1",
+        model: "tiny-model",
+        has_api_key: true,
+      },
+    });
+    render(
+      <TextGenerationScope
+        part={{
+          computer: { key: "local", name: "atlas", seed: "atlas", online: true, front: true },
+          client: client as never,
+          slice: () => undefined,
+        }}
+      >
+        <AddGenerator />
+      </TextGenerationScope>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Add generator/ }));
+    fill("Local", "https://example.com/v1", "tiny-model", ["not", "a", "real", "key"].join("-"));
+    fireEvent.click(screen.getByRole("button", { name: "Save generator" }));
+    // The app's own list (Voice, the composer) has it, with no reload needed.
+    await waitFor(() =>
+      expect(getTextGenerationState().generators.map((entry) => entry.id)).toEqual(["tg_new"]),
+    );
   });
 });

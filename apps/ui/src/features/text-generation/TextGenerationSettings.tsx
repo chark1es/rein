@@ -31,6 +31,37 @@ export function useTextGenerationStore(): TextGenerationStore {
 }
 
 /**
+ * A computer's generators and title model. The computer in front's are the
+ * app's own (Voice and the composer read them), so a generator added or
+ * removed in Settings shows there at once; another computer has its own.
+ */
+export function textGenerationStoreFor(computer: {
+  key: string;
+  front: boolean;
+}): TextGenerationStore {
+  return computer.front
+    ? frontTextGenerationStore
+    : storeForComputer("text-generation", computer.key, (client) =>
+        createTextGenerationStore(client as () => ReinClient),
+      );
+}
+
+/** Lets a part of Settings show one computer's generator state (a test's result, say). */
+export function TextGenerationStoreProvider({
+  store,
+  children,
+}: {
+  store: TextGenerationStore;
+  children: ReactNode;
+}) {
+  return (
+    <TextGenerationStoreContext.Provider value={store}>
+      {children}
+    </TextGenerationStoreContext.Provider>
+  );
+}
+
+/**
  * The coding-agent picker has one value the protocol does not: `thread`
  * follows each thread's own agent (a `null` harness).
  */
@@ -55,7 +86,7 @@ function kindHint(kind: TextGeneratorKind): string {
   return i18n.t(`settings:textGeneration.kinds.${kind}.hint`);
 }
 
-function TestResult({ generatorId }: { generatorId: TextGeneratorId }) {
+export function TestResult({ generatorId }: { generatorId: TextGeneratorId }) {
   const textGen = useTextGenerationStore();
   const report = textGen.useTextGeneration((state) => state.reports[generatorId]);
   const error = textGen.useTextGeneration((state) => state.testErrors[generatorId]);
@@ -456,7 +487,6 @@ export function ThreadSettings({ children }: { children?: ReactNode }) {
   );
 }
 
-/** Gives a computer's section its own text-generation store. */
 /** The name of the computer a text-generation section is for. */
 const TextGenerationHostContext = createContext<string | null>(null);
 
@@ -467,9 +497,7 @@ export function TextGenerationScope({
   part: SettingsComputer;
   children: ReactNode;
 }) {
-  const store = storeForComputer("text-generation", part.computer.key, (client) =>
-    createTextGenerationStore(client as () => ReinClient),
-  );
+  const store = textGenerationStoreFor(part.computer);
   return (
     <TextGenerationStoreContext.Provider value={store}>
       <TextGenerationHostContext.Provider value={part.computer.name}>
