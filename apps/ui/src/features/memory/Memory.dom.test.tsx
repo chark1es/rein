@@ -193,6 +193,17 @@ describe("the Memory page on a phone", () => {
     });
   });
 
+  it("keeps the back control while its settings are still loading", async () => {
+    setMemoryRequesterForTests(() => new Promise<ResponseBody>(() => {}));
+    render(<MemoryPage path="/memory" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Memory settings" }));
+    expect(navigate).toHaveBeenCalledWith({
+      kind: "placeholder",
+      surface: "settings",
+      path: "/settings/memory",
+    });
+  });
+
   it("goes back to Settings itself on a daemon without memory", async () => {
     setMemoryRequesterForTests(() =>
       Promise.reject(new ReinRequestError(clientProto("unsupported", "memoryUnsupported"))),

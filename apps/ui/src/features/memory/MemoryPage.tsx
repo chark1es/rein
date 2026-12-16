@@ -209,6 +209,16 @@ function MemoryList() {
 /** The loading frame before settings say whether memory is on. */
 function MemoryListShell({ loading }: { loading: boolean }) {
   const { t } = useTranslation("memory");
+  const isPhone = useIsPhone();
+  if (isPhone) {
+    // Opened cold from a link on the phone, it is still the pushed screen.
+    return (
+      <main className="q-main" aria-label={t("title")}>
+        <PhoneLargeTitle title={t("title")} back={<MemorySettingsBack />} />
+        <div className="q-ph-body">{loading ? <RowsSkeleton /> : null}</div>
+      </main>
+    );
+  }
   return (
     <main className="q-main" aria-label={t("title")}>
       <header className="q-page-head q-mem-head">
