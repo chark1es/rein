@@ -13390,12 +13390,10 @@ already queued or running, or started by the app, keeps its machines until it en
 checked for reach and permission before its turn: a machine with an install running or queued is
 pinned (connected, its queue kept) until its queue drains and every install has finished, and a run
 holds its machines until its summary is read. Every other per-computer store (`storeForComputer`: worktrees, access,
-schedules) is bound to its computer's client the same way. A control only some computers use (the
-coding agent under Coding agent, instructions unless Off, memory settings while memory is on, the
-budgets while automatic retrieval is on) shows while any target uses it, counting a mode chosen in
-the form, is written only to those (`FieldSpec.uses`), and names the rest. Its value, Mixed and choices come from
-those computers alone (an agent none of them has installed is not offered), and a save that would
-change no computer is not offered and says why. A refused save keeps
+schedules) is bound to its computer's client the same way. A control only some computers use (memory
+settings while memory is on, the budgets while automatic retrieval is on) shows while any target
+uses it, is written only to those (`FieldSpec.uses`), takes its value and Mixed from them, and
+names the rest. A refused save keeps
 what was typed, with Save usable; a stored one clears only what nobody changed since. A value that is a path
 on a computer (a worktree location, a clone folder) or a secret is only ever saved on its own
 computer. Switching the app's computer is never how another computer's settings are edited: the
@@ -13405,7 +13403,7 @@ computer. Switching the app's computer is never how another computer's settings 
 
 | Page | Edited together (Mixed, written to every computer) | Each computer's own (a section per computer) |
 | --- | --- | --- |
-| Threads | auto-settle, restarts, suggestions, snooze options, who writes titles and which coding agent | under Text generator, each computer's own generator and model, picked in the same form |
+| Threads | auto-settle, restarts, suggestions, snooze options | the title model: one section per computer (who writes, its own agent, generator and model) |
 | Auto-resume | policy, account-limit checks | — |
 | Worktrees | branch prefix | location (a path), clone folder (a path), the worktrees |
 | Projects | submodule default for every project | the projects, their `rein.json`, approvals and overrides |
@@ -13413,7 +13411,7 @@ computer. Switching the app's computer is never how another computer's settings 
 | Memory | retrieval, budgets, review, retention | project exclusions, storage, export, delete all |
 | Harnesses | — ("Update all harnesses" across computers is All computers' own action) | CLI versions and updates, configured ACP agents |
 | Providers | — | CLIProxyAPI profiles and keys, text generators |
-| Source control | who writes messages, the coding agent, instructions | under Text generator, each computer's own generator and model, picked in the same form; Linear link (its own projects) |
+| Source control | — | the message model: one section per computer (who writes, its own agent, generator and model, instructions); Linear link (its own projects) |
 | Scheduled tasks, Forges, Secrets | — | everything on the page |
 | General, Appearance, Notifications, Chat, Voice, Capture, Shortcuts, Account, Labs, Hosts & devices | this device's own: no picker | |
 
@@ -13425,17 +13423,17 @@ targets support (settle-on-merge, restarts) is written only to those, and the re
 Project configuration entries are keyed by computer as well as host and folder, and a review of
 a `rein.json` opened from a computer's section names that computer.
 
-**Who writes titles and messages.** The coding-agent choices are every agent any target's own
-harness list confirms; one some targets lack says where it is, is written only where a read list
-confirms it, and Save waits while a list is on its way. A computer whose list failed, or that
-lacks the agent, keeps its own agent and is named. Each computer's own mode, or the one chosen
-here, decides whether it shows a generator picker, whatever the computer in front uses; the mode
-is saved together with that computer's generator in one request (the daemon refuses the mode
-without one), a computer with no generator keeps its own choice and is named, and leaving Text
-generator clears the generator and model (the daemon turns a setting off when the generator it
-names is removed, whatever the mode). A save merges only what was changed here into each
-computer's setting as it stores it then; a computer nothing was changed for is not written. A
-title override can be tested through that computer's own generator. The computer in front's
+**Who writes titles and messages: one section per computer.** The title model (Threads) and the
+commit/PR message model (Source control) are never edited together: under All computers each
+computer has its own section, like Providers, read and written through its own client and its
+own harness and generator stores. A section offers that computer's confirmed-installed agents (a
+failed list is named, and only the thread's agent is offered), its own generators with a model,
+and for messages its instructions. Text generator is saved with its generator in one request (the
+daemon refuses the mode without one); leaving it clears the generator and model on that computer
+(the daemon turns a setting off when the generator it names is removed, whatever the mode). A save
+is built on a fresh read of that computer, is offered only while it would change something there,
+and a refused one keeps the edit. A failed read shows that computer's error with Try again in its
+own section. A title override can be tested through that computer's own generator. The computer in front's
 generators are the app's own list, so one added under Providers shows in Voice at once. A
 scheduled task's model field on another computer takes its status, count and Refresh from that
 computer's list. The Harnesses watcher starts with

@@ -77,29 +77,6 @@ export function useComputerClient(key: MachineKey): object | null {
   return useApp(() => currentClient(key));
 }
 
-const clientIds = new WeakMap<object, number>();
-let nextClientId = 1;
-
-function clientId(client: object | null): number {
-  if (client === null) return 0;
-  let id = clientIds.get(client);
-  if (id === undefined) {
-    id = nextClientId++;
-    clientIds.set(client, id);
-  }
-  return id;
-}
-
-/**
- * One string naming each computer's current client, re-rendering when any is
- * replaced: a page that holds several computers' stores keys on it.
- */
-export function useComputerClients(keys: readonly MachineKey[]): string {
-  return useApp(() =>
-    keys.map((key) => `${key}\u0001${clientId(currentClient(key))}`).join("\u0000"),
-  );
-}
-
 const storeGenerations = new WeakMap<object, number>();
 let nextGeneration = 1;
 

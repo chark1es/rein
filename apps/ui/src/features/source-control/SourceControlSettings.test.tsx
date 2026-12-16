@@ -52,6 +52,7 @@ vi.mock("@/features/harnesses/harnessStore", () => {
     frontHarnessStore: one,
     createHarnessStore: () => one,
     harnessStoreOf: () => one,
+    useHarnessStoreOf: () => one,
   };
 });
 

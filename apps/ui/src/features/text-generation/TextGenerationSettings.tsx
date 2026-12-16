@@ -5,16 +5,15 @@ import { ChipSelect } from "@/components/common/ChipSelect";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { storeGeneration } from "@/features/settingsScope/perComputer";
-import type { SettingsComputer } from "@/features/settingsScope/ScopedPage";
+import { EachComputer, type SettingsComputer } from "@/features/settingsScope/ScopedPage";
 import type { TextGeneratorDraft, TextGeneratorId, TextGeneratorKind, TitleModelMode } from "@/gen";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { useApp } from "@/lib/store/appStore";
-import { SharedModelChoice } from "./SharedModelChoice";
+import { ComputerModelChoice } from "./ComputerModelChoice";
 
 import {
   frontTextGenerationStore,
   type TextGenerationStore,
-  textGenerationStoreOf,
   useTextGenerationStoreOf,
   validateGeneratorDraft,
 } from "./textGenerationStore";
@@ -29,15 +28,6 @@ const TextGenerationStoreContext = createContext<TextGenerationStore | null>(nul
 
 export function useTextGenerationStore(): TextGenerationStore {
   return useContext(TextGenerationStoreContext) ?? frontTextGenerationStore;
-}
-
-/**
- * A computer's generators and title model. The computer in front's are the
- * app's own (Voice and the composer read them), so a generator added or
- * removed in Settings shows there at once; another computer has its own.
- */
-export function textGenerationStoreFor(computer: { key: string }): TextGenerationStore {
-  return textGenerationStoreOf(computer.key);
 }
 
 /** Lets a part of Settings show one computer's generator state (a test's result, say). */
@@ -468,8 +458,8 @@ export function ModePicker({
 }
 
 /**
- * Settings → Threads. Who writes titles is edited together; under Text
- * generator each computer picks its own generator in the same form (ADR-159).
+ * Settings → Threads. Who writes titles is each computer's own: one section
+ * per computer, each read and written through that computer (ADR-159).
  */
 export function ThreadSettings({ children }: { children?: ReactNode }) {
   const { t } = useTranslation(["settings", "common"]);
@@ -478,11 +468,16 @@ export function ThreadSettings({ children }: { children?: ReactNode }) {
       <h1>{t("threads.title")}</h1>
       <p className="lead">{t("threads.lead")}</p>
       {children}
-      <SharedModelChoice
-        field="title"
-        heading={t("textGeneration.titleModel")}
-        hint={t("textGeneration.titleModelHint")}
-      />
+      <EachComputer>
+        {(part) => (
+          <ComputerModelChoice
+            computer={part.computer}
+            field="title"
+            heading={t("textGeneration.titleModel")}
+            hint={t("textGeneration.titleModelHint")}
+          />
+        )}
+      </EachComputer>
     </div>
   );
 }

@@ -91,7 +91,8 @@ T3 Code (ADR-159). Under **All computers**, the default:
   saved on every connected computer at once, so they stay the same. One your computers disagree
   on reads **Mixed** until you change it.
 - What each computer keeps for itself (its harnesses and agents, projects, scheduled tasks,
-  secrets, forge accounts, CLIProxyAPI profiles, text generators, worktrees, outside agents) is
+  secrets, forge accounts, CLIProxyAPI profiles, text generators, who writes its thread titles and
+  commit messages, worktrees, outside agents) is
   listed in one section per computer, under its face and name, and each section changes only that
   computer. A path (where worktrees or clones go) or a secret is only ever saved on its own
   computer.

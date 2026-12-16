@@ -2,7 +2,7 @@ import { useTranslation } from "react-i18next";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LinearSettings } from "@/features/issues/LinearSettings";
 import { EachComputer, type SettingsComputer } from "@/features/settingsScope/ScopedPage";
-import { SharedModelChoice } from "@/features/text-generation/SharedModelChoice";
+import { ComputerModelChoice } from "@/features/text-generation/ComputerModelChoice";
 import type { SourceControlModelMode, SourceControlModelSetting } from "@/gen";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { i18n } from "@/lib/i18n";
@@ -62,26 +62,29 @@ export function SourceControlSettings() {
     <div className="q-form">
       <h1>{t("sourceControl.title")}</h1>
       <p className="lead">{t("sourceControl.lead")}</p>
-      {/* Who writes and the instructions are the same choice everywhere, each
-          computer's generator is picked in the same form, and the Linear link
-          is each computer's own (ADR-159). */}
-      <SharedModelChoice
-        field="source_control"
-        heading={t("sourceControl.messages")}
-        hint={t("sourceControl.whoWritesHint")}
-      />
+      {/* Who writes messages and the Linear link are each computer's own:
+          one section per computer (ADR-159). */}
       <EachComputer>{(part) => <ComputerSourceControl part={part} />}</EachComputer>
     </div>
   );
 }
 
-/** One computer's Linear link. */
+/** One computer's message model and Linear link. */
 function ComputerSourceControl({ part }: { part: SettingsComputer }) {
+  const { t } = useTranslation(["settings", "common"]);
   return (
-    <LinearSettings
-      request={(body) => part.client.request(body)}
-      machine={part.computer.front ? null : part.computer.key}
-      computer={part.computer.name}
-    />
+    <>
+      <ComputerModelChoice
+        computer={part.computer}
+        field="source_control"
+        heading={t("sourceControl.messages")}
+        hint={t("sourceControl.whoWritesHint")}
+      />
+      <LinearSettings
+        request={(body) => part.client.request(body)}
+        machine={part.computer.front ? null : part.computer.key}
+        computer={part.computer.name}
+      />
+    </>
   );
 }

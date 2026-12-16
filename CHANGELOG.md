@@ -12,7 +12,8 @@ All notable changes to rein are recorded here. The format follows
   the worktree branch prefix, memory, rein's tools per harness, the preview tunnel, the submodule
   default) is saved on every connected computer at once and reads Mixed where they differ. What
   each computer keeps for itself (harnesses, projects, scheduled tasks, secrets, forges,
-  CLIProxyAPI, text generators, worktrees) is listed in a section per computer. Pick one computer in
+  CLIProxyAPI, text generators, who writes thread titles and commit messages, worktrees) is listed
+  in a section per computer. Pick one computer in
   the same menu to change only its settings without switching the computer the app uses; a computer
   that is offline, out of date, unreadable or refuses a change is named. The phone's Settings list
   has the same menu.

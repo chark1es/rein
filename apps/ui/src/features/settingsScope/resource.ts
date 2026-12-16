@@ -532,8 +532,12 @@ export function useComputerSetting<T extends object>(
 ): {
   value: T | null;
   error: ProtoError | null;
+  /** A read is on its way. */
+  loading: boolean;
   saving: boolean;
   save: (change: ScopedChange<T>) => Promise<boolean>;
+  /** Reads the computer's value again (Try again). */
+  reload: () => void;
 } {
   const store = storeOf(resource);
   const entry = useSyncExternalStore(
@@ -556,7 +560,9 @@ export function useComputerSetting<T extends object>(
   return {
     value: shownValue(entry),
     error: entry.error,
+    loading: entry.loading,
     saving: entry.pending.length > 0,
     save: (change) => saveScoped(resource, [computer], change),
+    reload: () => void loadScoped(resource, computer.key),
   };
 }
