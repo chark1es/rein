@@ -3,6 +3,15 @@
 All notable changes to rein are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses semantic versioning.
 
+## Unreleased
+
+### Changed
+
+- **Memory lives in Settings.** Memory (Labs) no longer has a button in the sidebar footer or a tab
+  on the phone. Open it from Settings → Memory → Open Memory, or ⌘K → Memory; the Settings
+  sidebar stays beside it with Memory marked, and on a phone it opens from the Settings tab with a
+  way back to Memory settings. Links from threads and notifications work as before.
+
 ## 2.7.0 — 2026-12-15
 
 The right panel gets a real browser and a device viewer, and you can add another computer over
