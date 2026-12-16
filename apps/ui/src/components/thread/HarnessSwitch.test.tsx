@@ -14,6 +14,7 @@ await ensureNamespaces(["commands", "composer", "dialogs", "settings"]);
 
 const mock = vi.hoisted(() => ({
   switchThreadHarness: vi.fn(async (): Promise<SwitchHarnessResult> => ({ ok: true, dropped: [] })),
+  setThreadModel: vi.fn(async () => true),
   pushToast: vi.fn(),
   phone: false,
   rows: [
@@ -37,6 +38,7 @@ const mock = vi.hoisted(() => ({
 
 vi.mock("@/lib/store/appStore", () => ({
   switchThreadHarness: mock.switchThreadHarness,
+  setThreadModel: mock.setThreadModel,
   pushToast: mock.pushToast,
   useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
   // The real palette's actions and state reads.
@@ -193,6 +195,9 @@ describe("HarnessSwitch", () => {
     expect(selected.hasAttribute("data-current")).toBe(true);
     expect(screen.getByRole("combobox").getAttribute("aria-activedescendant")).toBe(selected.id);
     fireEvent.click(selected);
+    expect(mock.setThreadModel).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("option", { name: /Model D/ }));
+    expect(mock.setThreadModel).toHaveBeenCalledWith("th_1", "model-d");
     expect(mock.switchThreadHarness).toHaveBeenCalledTimes(1);
   });
 

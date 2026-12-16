@@ -17,7 +17,7 @@ import { useIsPhone } from "@/hooks/use-media-query";
 import { harnessLabel, threadHarnessLabel } from "@/lib/entities";
 import { formatList, i18n } from "@/lib/i18n";
 import { HARNESS_DEFAULT_MODEL } from "@/lib/models";
-import { pushToast, switchThreadHarness, useApp } from "@/lib/store/appStore";
+import { pushToast, setThreadModel, switchThreadHarness, useApp } from "@/lib/store/appStore";
 import { activeThread } from "@/lib/thread-selection";
 import { modeLabel, threadModelChoices } from "@/lib/threadControls";
 import { cn } from "@/lib/utils";
@@ -59,13 +59,13 @@ export function reportedModels(
 
 /** Everything a switch panel needs from one thread. */
 function targetsFor(
-  summary: ThreadSummary,
+  excluded: string | null,
   rows: { harness: HarnessKind; installed: string | null }[],
   agents: { id: string; name: string; installed: boolean }[],
 ): SwitchTarget[] {
   const found: SwitchTarget[] = [];
   for (const row of rows) {
-    if (!row.installed || row.harness === summary.harness) continue;
+    if (!row.installed || row.harness === excluded) continue;
     found.push({
       key: row.harness,
       harness: row.harness,
@@ -75,7 +75,7 @@ function targetsFor(
   }
   for (const agent of agents) {
     if (!agent.installed) continue;
-    if (summary.harness === "acp" && summary.agent_id === agent.id) continue;
+    if (excluded === `acp:${agent.id}`) continue;
     found.push({
       key: `acp:${agent.id}`,
       harness: "acp",
@@ -107,7 +107,12 @@ function SwitchPanel({ summary, onClose }: { summary: ThreadSummary; onClose: ()
   const threadValues = useMemo(() => Object.values(threads), [threads]);
   const [error, setError] = useState<string | null>(null);
 
-  const targets = useMemo(() => targetsFor(summary, rows, agents), [rows, agents, summary]);
+  // Initially offer only other harnesses. Once the thread moves, keep its
+  // new group mounted (including on a switch back) for the next choice.
+  const current = summary.harness === "acp" ? `acp:${summary.agent_id}` : summary.harness;
+  const [excluded, setExcluded] = useState<string | null>(current);
+  if (excluded !== null && excluded !== current) setExcluded(null);
+  const targets = useMemo(() => targetsFor(excluded, rows, agents), [rows, agents, excluded]);
 
   // Each target lists what its harness (or configured agent) detected, then
   // what this host's threads on it reported, then proxy models. rein never
@@ -119,7 +124,7 @@ function SwitchPanel({ summary, onClose }: { summary: ThreadSummary; onClose: ()
       : undefined;
     const ids = threadModelChoices(
       target.harness,
-      "",
+      target.key === current ? summary.model : "",
       agent?.models.map((model) => model.id) ?? [],
       target.agentId ? [] : proxyModelsFor(target.harness).map((model) => model.id),
       // A host's reported models belong to whichever agent ran there. An ACP
@@ -150,6 +155,10 @@ function SwitchPanel({ summary, onClose }: { summary: ThreadSummary; onClose: ()
     const target = targets.find((candidate) => candidate.key === key);
     if (!target || !model.trim()) return false;
     setError(null);
+    if (key === current) {
+      // Another model on the same harness needs no new handoff.
+      return model === summary.model || setThreadModel(summary.thread_id, model);
+    }
     const result = await switchThreadHarness(
       summary.thread_id,
       target.harness,
@@ -160,7 +169,6 @@ function SwitchPanel({ summary, onClose }: { summary: ThreadSummary; onClose: ()
       setError(result.hint ? `${result.message} ${result.hint}` : result.message);
       return false;
     }
-    onClose();
     if (result.dropped.length > 0) {
       pushToast({
         variant: "success",
@@ -184,8 +192,10 @@ function SwitchPanel({ summary, onClose }: { summary: ThreadSummary; onClose: ()
     <div className="flex min-h-0 flex-col whitespace-normal">
       <ModelPickerList
         groups={groups}
-        value=""
+        value={excluded === null ? summary.model : ""}
+        selectedGroup={current}
         onPick={pick}
+        onEscape={onClose}
         label={t("harnessSwitch.modelLabel")}
       />
       {targets
@@ -202,6 +212,7 @@ function SwitchPanel({ summary, onClose }: { summary: ThreadSummary; onClose: ()
               type="button"
               size="sm"
               variant="secondary"
+              aria-pressed={target.key === current}
               onClick={() => void pick(HARNESS_DEFAULT_MODEL, target.key)}
             >
               {t("composer:picker.useProvider", { provider: target.label })}
@@ -243,6 +254,7 @@ export function HarnessSwitch({ summary }: { summary: ThreadSummary }) {
   const { t } = useTranslation("thread");
   const isPhone = useIsPhone();
   const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const trigger = (
     <>
       <span className="sr-only">{t("harnessSwitch.trigger")}</span>
@@ -265,6 +277,7 @@ export function HarnessSwitch({ summary }: { summary: ThreadSummary }) {
       <>
         <button
           type="button"
+          ref={triggerRef}
           className="q-harness-switch"
           aria-haspopup="dialog"
           aria-expanded={open}
@@ -272,13 +285,21 @@ export function HarnessSwitch({ summary }: { summary: ThreadSummary }) {
         >
           {trigger}
         </button>
-        {open ? <HarnessSwitchSheet summary={summary} onClose={() => setOpen(false)} /> : null}
+        {open ? (
+          <HarnessSwitchSheet
+            summary={summary}
+            onClose={() => {
+              setOpen(false);
+              triggerRef.current?.focus({ preventScroll: true });
+            }}
+          />
+        ) : null}
       </>
     );
   }
 
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover open={open} onOpenChange={setOpen} modal="trap-focus">
       <PopoverTrigger className="q-harness-switch">{trigger}</PopoverTrigger>
       <PopoverContent
         side="bottom"
@@ -288,7 +309,7 @@ export function HarnessSwitch({ summary }: { summary: ThreadSummary }) {
         <PopoverTitle className="flex h-8 shrink-0 items-center border-b border-border px-2.5 text-xs font-medium text-muted-foreground">
           {t("harnessSwitch.title")}
         </PopoverTitle>
-        <SwitchPanel summary={summary} onClose={() => setOpen(false)} />
+        <SwitchPanel key={summary.thread_id} summary={summary} onClose={() => setOpen(false)} />
       </PopoverContent>
     </Popover>
   );
@@ -351,7 +372,7 @@ export function HarnessSwitchSheet({
             {t("common:done")}
           </button>
         </div>
-        <SwitchPanel summary={summary} onClose={onClose} />
+        <SwitchPanel key={summary.thread_id} summary={summary} onClose={onClose} />
       </div>
     </>
   );
