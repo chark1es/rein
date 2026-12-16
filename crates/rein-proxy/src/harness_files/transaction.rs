@@ -1,5 +1,6 @@
 //! Prepare the complete edit before changing anything. The original files
-//! outlive the metadata commit, including a crash halfway through a restore.
+//! stay active until their files have been restored. Retiring is reversible
+//! until metadata commits. Only an inert marker can survive failed cleanup.
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -7,6 +8,8 @@ use std::path::{Component, Path, PathBuf};
 use super::failure;
 use crate::ProxyError;
 use rein_protocol::HarnessKind;
+
+pub(super) const RETIRED: &str = r#"{"retired":true}"#;
 
 type Restrict = fn(&Path) -> io::Result<()>;
 
@@ -51,10 +54,13 @@ impl Changes {
         before: Option<String>,
         restrict: Restrict,
     ) {
+        // Replace the original atomically before committing the toggle. If
+        // metadata fails, reverse-order rollback reactivates it first.
+        self.push(kind, path, before, Some(RETIRED.into()), restrict);
         self.retired.push(Change {
             kind,
             path: path.into(),
-            before,
+            before: Some(RETIRED.into()),
             after: None,
             restrict,
         });
@@ -88,7 +94,7 @@ impl Changes {
             if backup.replace(&backup.before, &None).is_err() {
                 tracing::warn!(
                     harness = backup.kind.slug(),
-                    "could not retire the sign-in backup"
+                    "could not clean up the retired backup marker"
                 );
             }
         }

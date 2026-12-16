@@ -75,7 +75,11 @@ fn check(home: &Path, name: &str) {
     let settings = &config["providers"]["rein-cliproxy"]["settings"];
     assert!(settings["apiKey"] == key);
     assert_eq!(settings["baseURL"], format!("{root}/v1"));
-    for path in FILES {
+    for path in FILES.into_iter().chain([
+        "proxy/codex-original.json",
+        "proxy/claude-code-original.json",
+        "proxy/opencode-original.json",
+    ]) {
         assert!(!read(home, path).contains(&profile(name).management_key.unwrap()));
         #[cfg(unix)]
         {
@@ -617,4 +621,151 @@ async fn opencode_refuses_jsonc_without_changing_either_file() {
         assert_eq!(read(home, path), contents);
         assert!(!home.join(OPEN_AUTH).exists());
     }
+}
+
+#[tokio::test]
+async fn retirement_failure_rolls_back_and_cannot_replay_over_a_new_sign_in() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static FAIL: AtomicBool = AtomicBool::new(false);
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let files = HarnessFiles::new(
+        home,
+        |_| None,
+        |path| {
+            if path.parent().unwrap().ends_with("proxy") && FAIL.swap(false, Ordering::SeqCst) {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        },
+    );
+    let service = ProxyService::open_with_files(
+        home.join("proxy"),
+        secrets.clone(),
+        DEFAULT_CAPABILITY_TTL,
+        files,
+    )
+    .unwrap();
+    let id = service.add_profile(profile("local")).await.unwrap().id;
+    let kind = HarnessKind::Codex;
+    write(home, CODEX_AUTH, r#"{"tokens":{"account_id":"old"}}"#);
+    service
+        .set_harness_override(&id, kind, true, None)
+        .await
+        .unwrap();
+    let routed = FILES[..2]
+        .iter()
+        .map(|file| read(home, file))
+        .collect::<Vec<_>>();
+    FAIL.store(true, Ordering::SeqCst);
+    assert!(
+        service
+            .set_harness_override(&id, kind, false, None)
+            .await
+            .is_err()
+    );
+    assert!(service.routed(kind).is_some());
+    assert!(
+        routed
+            == FILES[..2]
+                .iter()
+                .map(|file| read(home, file))
+                .collect::<Vec<_>>()
+    );
+    let fresh = r#"{"tokens":{"account_id":"new"},"auth_mode":"chatgpt"}"#;
+    write(home, CODEX_AUTH, fresh);
+    drop(service);
+    let service = open(home, &secrets);
+    assert!(read(home, CODEX_AUTH) == fresh);
+    service
+        .set_harness_override(&id, kind, false, None)
+        .await
+        .unwrap();
+    drop(service);
+    let _service = open(home, &secrets);
+    assert!(json_file(home, CODEX_AUTH)["tokens"]["account_id"] == "new");
+}
+
+#[tokio::test]
+async fn disabling_after_a_home_change_retires_without_writing_either_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let service = open(home, &secrets);
+    let id = service.add_profile(profile("local")).await.unwrap().id;
+    let kind = HarnessKind::Codex;
+    write(home, CODEX_AUTH, r#"{"tokens":{}}"#);
+    service
+        .set_harness_override(&id, kind, true, None)
+        .await
+        .unwrap();
+    let routed = read(home, CODEX_AUTH);
+    drop(service);
+    let moved = home.join("new");
+    write(&moved, CODEX_AUTH, "{}");
+    let service = ProxyService::open_with_files(
+        home.join("proxy"),
+        secrets.clone(),
+        DEFAULT_CAPABILITY_TTL,
+        HarnessFiles::at(&moved),
+    )
+    .unwrap();
+    service
+        .set_harness_override(&id, kind, false, None)
+        .await
+        .unwrap();
+    assert!(read(home, CODEX_AUTH) == routed);
+    assert!(read(&moved, CODEX_AUTH) == "{}");
+    drop(service);
+    let _service = open(home, &secrets);
+    assert!(read(home, CODEX_AUTH) == routed);
+}
+
+#[tokio::test]
+async fn metadata_failure_after_file_edits_rolls_back_the_route_and_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let files = HarnessFiles::new(
+        home,
+        |_| None,
+        |path| {
+            // Fail the real metadata write only once the routed auth file is visible.
+            let home = path.parent().unwrap().parent().unwrap();
+            if home.join(CODEX_AUTH).is_file() && read(home, CODEX_AUTH).contains("apikey") {
+                fs::create_dir_all(home.join("proxy/proxy-profiles.json.tmp"))?;
+            }
+            Ok(())
+        },
+    );
+    let service = ProxyService::open_with_files(
+        home.join("proxy"),
+        secrets.clone(),
+        DEFAULT_CAPABILITY_TTL,
+        files,
+    )
+    .unwrap();
+    let id = service.add_profile(profile("local")).await.unwrap().id;
+    write(home, CODEX_AUTH, r#"{"tokens":{}}"#);
+    let kind = HarnessKind::Codex;
+    assert!(
+        service
+            .set_harness_override(&id, kind, true, None)
+            .await
+            .is_err()
+    );
+    assert!(home.join("proxy/proxy-profiles.json.tmp").is_dir());
+    assert!(read(home, CODEX_AUTH) == r#"{"tokens":{}}"#);
+    assert!(!home.join(CODEX_CONFIG).exists());
+    assert!(!home.join("proxy/codex-original.json").exists());
+    assert!(service.routed(kind).is_none());
+    drop(service);
+    fs::rename(
+        home.join("proxy/proxy-profiles.json.tmp"),
+        home.join("blocker"),
+    )
+    .unwrap();
+    let service = open(home, &secrets);
+    assert!(service.routed(kind).is_none());
 }

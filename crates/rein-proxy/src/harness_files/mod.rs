@@ -176,10 +176,45 @@ impl HarnessFiles {
         let backup_path = dir.join(format!("{}-original.json", kind.slug()));
         let saved =
             read(&backup_path).map_err(|_| failure(kind, "cannot read the sign-in backup"))?;
-        if target.is_none() && saved.is_none() {
+        let paths: Vec<_> = files.iter().map(|(_, path)| path.clone()).collect();
+        let active = saved
+            .as_deref()
+            .filter(|text| *text != transaction::RETIRED);
+        let previous = active
+            .map(serde_json::from_str::<Backup>)
+            .transpose()
+            .map_err(|_| failure(kind, "cannot read the sign-in backup"))?;
+        if target.is_none() && previous.is_none() {
             return Ok(());
         }
-        let paths: Vec<_> = files.iter().map(|(_, path)| path.clone()).collect();
+        if let Some(backup) = &previous {
+            if backup.paths != paths {
+                if target.is_some() {
+                    return Err(failure(kind, "cannot use a backup from a different harness folder")
+                        .with_hint("Restore the previous folder setting or turn routing off to set the backup aside."));
+                }
+                // Keep an owner-only recovery copy. This destination depends
+                // only on daemon data and the digest, never on a stored path.
+                use sha2::{Digest, Sha256};
+                let digest = hex::encode(Sha256::digest(active.expect("parsed backup")));
+                let retired = dir.join(format!("{}-retired-{digest}.json", kind.slug()));
+                let before =
+                    read(&retired).map_err(|_| failure(kind, "cannot read a retired backup"))?;
+                changes.push(kind, &retired, before, saved.clone(), self.restrict);
+                changes.retire(kind, &backup_path, saved, self.restrict);
+                tracing::warn!(
+                    harness = kind.slug(),
+                    "Harness folder changed. Setting the original sign-in aside in a retired backup without editing either folder."
+                );
+                return Ok(());
+            }
+            if backup.originals.len() != files.len()
+                || backup.last.len() != files.len()
+                || backup.last.iter().any(edit::Prints::is_empty)
+            {
+                return Err(failure(kind, "cannot read the sign-in backup"));
+            }
+        }
         let mut current: Vec<_> = files
             .iter()
             .map(|(file, path)| {
@@ -192,27 +227,11 @@ impl HarnessFiles {
                 })
             })
             .collect::<Result<_, _>>()?;
-        let mut backup = if let Some(saved) = &saved {
-            let backup: Backup = serde_json::from_str(saved)
-                .map_err(|_| failure(kind, "cannot read the sign-in backup"))?;
-            if backup.paths != paths
-                || backup.originals.len() != files.len()
-                || backup.last.len() != files.len()
-                || backup.last.iter().any(edit::Prints::is_empty)
-            {
-                return Err(failure(
-                    kind,
-                    "cannot use a backup from a different harness folder",
-                ));
-            }
-            backup
-        } else {
-            Backup {
-                paths,
-                originals: current.clone(),
-                last: vec![edit::Prints::new(); files.len()],
-            }
-        };
+        let mut backup = previous.unwrap_or_else(|| Backup {
+            paths,
+            originals: current.clone(),
+            last: vec![edit::Prints::new(); files.len()],
+        });
         if kind == HarnessKind::Opencode {
             check_plain_json(&files[1].1)?;
         }
