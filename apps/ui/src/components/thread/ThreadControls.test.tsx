@@ -213,7 +213,9 @@ describe("ThreadControls", () => {
     expect(speedRow()).toBeNull();
   });
 
-  it("changes the level and turns Fast on from the panel", () => {
+  it("sends a setting immediately on the confirmed model and serializes the next one", async () => {
+    const effort = Promise.withResolvers<boolean>();
+    mock.actions.setThreadReasoningEffort.mockReturnValueOnce(effort.promise);
     render(
       <ThreadControls
         summary={summary({ harness: "codex", model: "gpt-a", fast_available: true })}
@@ -222,11 +224,77 @@ describe("ThreadControls", () => {
     const panel = openModelPanel();
     fireEvent.click(level("Low"));
     expect(mock.actions.setThreadReasoningEffort).toHaveBeenCalledWith("th_1", "low");
-    // A level applies at once and leaves the panel open for the speed.
+    expect(mock.actions.setThreadModel).not.toHaveBeenCalled();
     expect(panel.isConnected).toBe(true);
     fireEvent.click(fastOption());
+    expect(mock.actions.setThreadFast).not.toHaveBeenCalled();
+    expect(fastOption().getAttribute("aria-checked")).toBe("true");
+    await act(async () => effort.resolve(true));
     expect(mock.actions.setThreadFast).toHaveBeenCalledWith("th_1", true);
   });
+
+  const codex = summary({
+    harness: "codex",
+    model: "gpt-a",
+    models: ["gpt-a", "gpt-b", "gpt-c"],
+    fast_available: false,
+    fast_models: { "gpt-b": false, "gpt-c": true },
+    reasoning_effort: "low",
+  });
+
+  it("waits for both model replies before sending Fast and effort in order", async () => {
+    const first = Promise.withResolvers<boolean>();
+    const second = Promise.withResolvers<boolean>();
+    const fast = Promise.withResolvers<boolean>();
+    mock.actions.setThreadModel
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    mock.actions.setThreadFast.mockReturnValueOnce(fast.promise);
+    const { rerender } = render(<ThreadControls summary={codex} />);
+    openModelPanel();
+    fireEvent.click(screen.getByRole("option", { name: /gpt-b/ }));
+    fireEvent.click(screen.getByRole("option", { name: /gpt-c/ }));
+    fireEvent.click(fastOption());
+    fireEvent.click(level("High"));
+    expect(mock.actions.setThreadModel.mock.calls).toEqual([["th_1", "gpt-b"]]);
+    expect(mock.actions.setThreadFast).not.toHaveBeenCalled();
+    expect(mock.actions.setThreadReasoningEffort).not.toHaveBeenCalled();
+    expect(fastOption().getAttribute("aria-checked")).toBe("true");
+    expect(level("High").getAttribute("aria-pressed")).toBe("true");
+
+    await act(async () => first.resolve(true));
+    expect(mock.actions.setThreadModel).toHaveBeenLastCalledWith("th_1", "gpt-c");
+    rerender(<ThreadControls summary={{ ...codex, model: "gpt-b" }} />);
+    expect(mock.actions.setThreadFast).not.toHaveBeenCalled();
+    expect(mock.actions.setThreadReasoningEffort).not.toHaveBeenCalled();
+    expect(fastOption().getAttribute("aria-checked")).toBe("true");
+    await act(async () => second.resolve(true));
+    expect(mock.actions.setThreadFast).toHaveBeenCalledWith("th_1", true);
+    expect(mock.actions.setThreadReasoningEffort).not.toHaveBeenCalled();
+    await act(async () => fast.resolve(true));
+    expect(mock.actions.setThreadReasoningEffort).toHaveBeenCalledWith("th_1", "high");
+  });
+
+  it.each(["refused", "replaced"])(
+    "drops both settings when the pending model is %s",
+    async (outcome) => {
+      const pick = Promise.withResolvers<boolean>();
+      mock.actions.setThreadModel.mockReturnValueOnce(pick.promise);
+      render(<ThreadControls summary={codex} />);
+      openModelPanel();
+      fireEvent.click(screen.getByRole("option", { name: /gpt-c/ }));
+      fireEvent.click(level("High"));
+      fireEvent.click(fastOption());
+      if (outcome === "replaced") fireEvent.click(screen.getByRole("option", { name: /gpt-b/ }));
+      await act(async () => pick.resolve(outcome === "replaced"));
+      expect(mock.actions.setThreadFast).not.toHaveBeenCalled();
+      expect(mock.actions.setThreadReasoningEffort).not.toHaveBeenCalled();
+      expect(level("Low").getAttribute("aria-pressed")).toBe("true");
+      expect(speedRow()).toBeNull();
+      if (outcome === "replaced")
+        expect(mock.actions.setThreadModel).toHaveBeenLastCalledWith("th_1", "gpt-b");
+    },
+  );
 
   it("hides the Fast row when the model's tier is unknown", () => {
     // Nothing has described this model (an older daemon, or a model this
