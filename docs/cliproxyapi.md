@@ -54,27 +54,39 @@ working directory. Windows and each WSL computer use their own home and settings
 Home and harness directories may be links. The files themselves must be regular files.
 OpenCode needs plain JSON in `opencode.json`. rein cannot safely rewrite comments, trailing
 commas or `opencode.jsonc`, so it leaves those files alone and reports the problem.
+If you add `opencode.jsonc` later, turning off routing still restores the plain JSON file
+and leaves the new file alone.
 
 **To undo it**, turn off the harness on every profile that routes it. Removing a profile
-also works. If another profile still routes that harness, its key and endpoint take over.
-Otherwise rein restores the fields it changed. A file rein created goes away if it has no
-other settings. A file you removed stays absent. Unrelated edits, including a timeout in
-the OpenCode provider’s `settings`, stay in place.
+also works. Turning off a fallback leaves the active profile’s files alone. Turning off
+the active profile normally switches the files to the next enabled profile’s key and endpoint.
+With no remaining route, rein restores the fields it changed. A file rein created goes
+away if it has no other settings. A file you removed stays absent. Unrelated edits,
+including a timeout in the OpenCode provider’s `settings`, stay in place.
 
 If you sign in again in a terminal or edit a routing field, rein leaves the harness files
 alone on restart. Trying to reapply that route reports which harness changed outside rein.
-Turn routing off to keep your edits and restore just the fields that still match rein’s last
-write. When a sign-in has changed, rein clears its remaining proxy credentials without
-mixing parts of the previous sign-in into the new one. You can then turn routing on again.
-rein also preserves external edits to the OpenCode model list. A failed file refresh does
-not stop other tools in rein from reading the catalogue.
+Turn routing off to keep your edits. For Codex and Claude Code, rein restores the sign-in
+and endpoint together. If you changed either one, rein removes its remaining proxy settings
+and leaves the previous sign-in in a retired backup for manual recovery. For example, if
+you changed just the gateway, rein keeps that gateway and leaves the old key out of the
+file. The toggle response and daemon log say why rein skipped the restore.
+
+If your edits prevent a fallback from taking over, that profile still routes sessions inside
+rein. File updates stay paused across restarts to protect your edits. Turn off routing for
+that harness on every profile, then enable the one you want to use. rein also preserves
+external edits to the OpenCode model list. A failed file refresh does not stop other tools
+in rein from reading the catalogue.
 
 Each original is kept in an owner-only `<data-dir>/proxy/<harness>-original.json` backup
-until restoration succeeds. Treat backups as credentials. If a harness folder changes,
-switch back to the old folder before turning routing off to restore the original there.
-If you turn it off with the new folder selected, rein leaves both folders alone, logs a
-warning and saves the original for manual recovery in `<harness>-retired-<digest>.json`
-in the same backup directory. The old folder may still contain the proxy key.
+until restoration succeeds. Retired copies live beside it in `<harness>-retired-<digest>.json`.
+They contain the original files in `originals`, in the same order as `paths`, and the reason
+for retirement in `retired_reason`. Treat backups as credentials. To recover manually, turn
+routing off and check the saved endpoint and sign-in together before restoring them.
+If a harness folder changes, switch back to the old folder before turning routing off to
+restore the original there. If you turn it off with the new folder selected, rein leaves
+both folders alone, logs a warning and retires the original for manual recovery. The old
+folder may still contain the proxy key.
 
 If a file is unreadable, malformed or a link, the change fails and names the harness.
 Fix the file or its permissions and try again. A settings change affecting several harnesses

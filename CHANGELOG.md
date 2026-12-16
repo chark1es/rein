@@ -42,8 +42,9 @@ All notable changes to rein are recorded here. The format follows
   A choice you make for one draft stays with its text, even in the prompt stash.
 - **CLIProxyAPI works outside rein.** Routing Codex, Claude Code or OpenCode with an access key
   updates the files other tools on that computer read, so they can use the proxy without asking
-  you to sign in again. Turning routing off restores your previous sign-in and keeps any
-  newer sign-in or settings you changed outside rein.
+  you to sign in again. Turning routing off restores your previous sign-in. If you changed
+  the endpoint or signed in elsewhere, rein keeps your edits and saves the old sign-in in
+  a private backup.
 - **Computer names stick after a refresh or reconnect.** The hosts menu and Settings keep the
   name you saved while rein-connect catches up. You can also clear a computer's name in
   Settings → Devices to use its host name again.

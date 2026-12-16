@@ -13495,7 +13495,17 @@ A test or embedded service must explicitly supply a home to opt into file writes
   On reapply, refuse any changed field. On disable, restore only matching fields and leave
   deleted files absent. Use original bytes when possible. OpenCode ownership stops at
   the auth type and key, provider name and package, endpoint, key and model map. Keep other
-  nested settings. Refuse JSONC so a rewrite cannot silently strip comments.
+  nested settings. Refuse JSONC so a rewrite cannot silently strip comments. A sibling
+  JSONC file blocks applying a route but does not block restoring the plain JSON file.
+- Check the endpoint and sign-in together before restoring Claude Code or either Codex
+  file. On an outside edit to either side, clear matching proxy fields and keep the edit.
+  Save the original in an inactive recovery copy and report the reason in the toggle
+  response and daemon log. OpenCode uses a dedicated provider with no prior login.
+- Disabling a nonwinning profile does not reapply the winner. If outside edits prevent
+  a handoff, remove the proxy fields and keep the fallback for rein sessions. A marker
+  pauses file updates across restarts until the last keyed route is off.
+- On Windows the first adoption stages a restricted replacement even for matching bytes.
+  On Unix check the file mode before skipping an unchanged file.
 - Retire the backup by atomically replacing it with an inactive marker before committing
   metadata. A failed commit restores the active backup. A leftover marker is inert.
   Only the daemon’s resolved roots and fixed filenames direct writes. Disable after a
