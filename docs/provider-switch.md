@@ -91,12 +91,14 @@ turns. A command can include its status and a short tail of its output. Reasonin
 raw tool state and earlier attachments stay out. Your new message goes through
 in full with its attachments.
 
-When entries are missing, the handoff points to the first gap. An agent with
+The handoff lists every range it left out. An agent with
 [rein tools](outside-agents.md) enabled can use `rein__thread_read` to look up
-saved entries in this thread. If a constraint is critical, repeat it in the
+saved entries in this thread. The numbers count from one, including the
+request being retried if the first session accepted it. If a constraint is critical, repeat it in the
 new message. Codex receives the history as individual messages when supported.
 Other harnesses and older Codex versions get a block of text with the authors
-identified.
+identified. If Codex might have received the history but failed to start the
+turn, the next attempt uses a fresh session to avoid sending it twice.
 
 ## When the context is full
 
@@ -108,13 +110,17 @@ shorten the message, remove attachments or choose a model with a larger window.
 
 Terminals and delegated threads keep running. If replacing the session would
 stop work the harness still owns, rein leaves it running. Wait for that work to
-finish or stop it before trying again.
+finish or stop it before trying again. If a request is waiting for approval,
+answer or dismiss it first.
 
 rein uses the model's reported window when available and otherwise assumes
 128,000 tokens. It budgets one token per UTF-8 byte of text, 8,192 per image and
 4,096 per other attachment. For instructions, tools and work, it reserves the
 larger of 16,000 tokens and a quarter of the window, up to half of a small
-window. Only history shrinks to fit the remaining space.
+window. During recovery the history gets up to `REIN_HANDOFF_BYTES`
+(default 16,000 bytes) from the room left after the request and reserve.
+If nothing fits, rein uses a short note from the reserve to point to the
+saved entries.
 
 ## Settings that carry over
 

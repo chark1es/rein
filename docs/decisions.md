@@ -13561,21 +13561,32 @@ lost interrupted replies and the results that explain what the agent tried.
 The daemon folds visible deltas and completions by turn and item, applies
 rewind cuts and excludes undelivered messages. It passes only attributed text
 and short tool outcomes to one selector. Recent conversation takes precedence
-over bulk activity. The budget counts the request intact and also respects the
-model window (ADR-079). Missing entries point to a bounded, read-only
-`thread_read` on the session's own MCP scope (ADR-046). Redaction precedes
-pagination. A fork reads its own copy.
+over bulk activity. Codex keeps the end of long command output after
+redaction, and ACP records an optional command flag so a custom title can
+still carry a result. Recovery charges the request and attachments once
+against the model window (ADR-079), then caps the remaining history space
+at the configured allowance. When the work reserve leaves no space for
+history, only a retrieval note uses part of that reserve.
+
+The selector and the bounded, read-only `thread_read` number the same
+delivered entries from one before filtering or pagination. The selector
+leaves the current request out without renumbering later partial replies.
+Its note lists every missing range. The MCP scope limits reads to this
+thread (ADR-046). Redaction precedes pagination. A fork reads its own copy.
 
 Codex can take the selection via `thread/inject_items`. Only JSON-RPC method
 not found permits fallback to the attributed text used by the other harnesses.
-After a timeout the provider may already have injected the messages.
+After an ambiguous injection or a failed prompt write following injection,
+the daemon retires the session and clears its resume id before settlement.
+The next attempt cannot inject the same history into that conversation.
 
 A prompt refusal or failed turn with a context error can replace the session
 once. The running dispatch keeps its turn id, permission ceiling, grant, original
-request and attachments. The daemon clears the old resume id durably and sends
+request and attachments. The daemon claims the retry before clearing the old resume id durably and sends
 the history through normal delivery. A Stop, stale session, or second refusal
-cannot start another recovery. Session-owned background work prevents the
-replacement. Independent threads and terminals continue on their own.
+cannot start another recovery. A stream that closes before the failed
+completion still reports the refusal. Pending approvals and session-owned
+background work each prevent replacement and have separate guidance. Independent threads and terminals continue on their own.
 
 ### Consequences
 

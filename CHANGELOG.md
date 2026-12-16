@@ -25,7 +25,8 @@ All notable changes to rein are recorded here. The format follows
   selected with a reason even if you left Skills while the change was running.
 - **Full conversations can continue in a fresh session.** rein tries your request once more
   with recent history, including partial replies and command outcomes. After a handoff the agent
-  can look up missing messages in the same thread.
+  can look up every missing range in the same thread. If an approval blocks recovery, rein
+  asks you to answer or dismiss the request.
 
 ### Fixed
 
