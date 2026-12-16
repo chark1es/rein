@@ -9703,6 +9703,7 @@ impl ThreadManager {
         }
         let handle = self.inner.handle(thread_id).await?;
         let mut record = handle.lock().await;
+        record.check_move_open()?;
         record.meta.title = title.to_owned();
         record.meta.title_source = TitleSource::Renamed;
         // A regenerated title still being written lost to this name.
@@ -9731,6 +9732,7 @@ impl ThreadManager {
         let _rewind = self.inner.rewind_lock.lock().await;
         let handle = self.inner.handle(thread_id).await?;
         let mut record = handle.lock().await;
+        record.check_move_open()?;
         if record.closed {
             return Err(ManagerError::NotFound(format!(
                 "thread {thread_id} is closed"

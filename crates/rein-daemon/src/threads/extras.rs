@@ -126,6 +126,7 @@ impl ThreadManager {
         };
         let (epoch, workspace, harness) = {
             let mut record = handle.lock().await;
+            record.check_move_open()?;
             if record.closed {
                 return Err(ManagerError::NotFound(format!(
                     "thread {thread_id} is closed"

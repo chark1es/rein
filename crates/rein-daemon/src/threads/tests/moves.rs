@@ -152,5 +152,10 @@ async fn thread_move_restart_releases_preparation_but_never_an_uncertain_or_depa
             .is_err()
     );
     assert!(manager.cancel_move(&id, "b").await.is_err());
+    assert!(matches!(
+        manager.rewind_thread(&id, "first", false).await,
+        Err(ManagerError::Conflict(_))
+    ));
+    assert!(manager.rename_thread(&id, "changed").await.is_err());
     manager.shutdown().await;
 }

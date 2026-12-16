@@ -63,6 +63,8 @@ impl ThreadRecord {
 
     fn can_depart(&self) -> bool {
         self.active.is_none()
+            && self.meta.goal_controls.is_empty()
+            && !self.meta.goal.as_ref().is_some_and(|goal| goal.is_active())
             && self.meta.queued.is_empty()
             && self.meta.claimed.is_empty()
             && self.meta.parked.is_none()
@@ -83,11 +85,32 @@ impl ThreadManager {
         confirming: bool,
     ) -> Result<ThreadSummary, ManagerError> {
         let old = record.meta.moves.clone();
+        // A harness may wake up on its own after a turn (ADR-078). Stop
+        // its pump at the ownership boundary, and preserve the continuation
+        // if we need to release this checkout after a refusal.
+        let leaving = !record.move_closed()
+            && next
+                .as_ref()
+                .is_some_and(|m| m.phase == MovePhase::Departing);
+        let old_handoff = record.meta.handoff_pending;
+        let generation = record.live_generation().filter(|_| leaving);
+        if generation.is_some() {
+            record.owe_history_after_retiring();
+        }
         record.meta.moves.outgoing = next;
         record.meta.moves.confirming = confirming;
         match self.inner.emit(record, vec![], vec![]).await {
-            Ok((summary, _)) => Ok(summary),
+            Ok((summary, _)) => {
+                if let Some((session, done)) =
+                    generation.and_then(|g| record.retire_idle_session(g))
+                {
+                    self.inner
+                        .retire_in_background(record.meta.thread_id.clone(), session, done);
+                }
+                Ok(summary)
+            }
             Err(err) => {
+                record.meta.handoff_pending = old_handoff;
                 record.meta.moves = old;
                 Err(err)
             }
@@ -223,6 +246,13 @@ impl ThreadManager {
             .handle(id)
             .await
             .map_err(|_| MoveFailure::Interrupted)?;
+        let retiring = handle.lock().await.retiring.clone();
+        if let Some(mut session) = retiring {
+            tokio::time::timeout(RETIRING_SESSION_WAIT, session.wait_for(|done| *done))
+                .await
+                .map_err(|_| MoveFailure::Busy)?
+                .map_err(|_| MoveFailure::Interrupted)?;
+        }
         let record = handle.lock().await;
         if !record.can_depart() || !record.move_closed() {
             return Err(MoveFailure::Busy);

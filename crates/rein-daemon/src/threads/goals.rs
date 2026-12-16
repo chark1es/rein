@@ -51,6 +51,7 @@ impl ThreadManager {
         if command == GoalCommand::Show {
             return Ok(current);
         }
+        record.check_move_open()?;
         if !goals::takes_goals(&record.meta) {
             return Err(refused(
                 "Goals are for a thread you work in. Subagents and side chats answer to their thread.",
