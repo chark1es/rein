@@ -127,6 +127,7 @@ export function createAccessStore(clientOf: () => ReinClient) {
     return state;
   }
 
+  // biome-ignore lint/correctness/noComponentHookFactories: made once per computer's store (ADR-159), never per render
   function useAccess<T>(selector: (value: AccessState) => T): T {
     return useSyncExternalStore(
       (listener) => {

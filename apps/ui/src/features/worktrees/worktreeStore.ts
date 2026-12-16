@@ -336,6 +336,7 @@ export function createWorktreeStore(clientOf: () => ReinClient) {
     return state;
   }
 
+  // biome-ignore lint/correctness/noComponentHookFactories: made once per computer's store (ADR-159), never per render
   function useWorktrees<T>(selector: (value: WorktreeState) => T): T {
     return useSyncExternalStore(
       (listener) => {
@@ -583,6 +584,7 @@ export function createWorktreeStore(clientOf: () => ReinClient) {
    * Reads the list on mount, again each time the connection returns, and again
    * when the stored rows came from a client that has since been replaced.
    */
+  // biome-ignore lint/correctness/noComponentHookFactories: made once per computer's store (ADR-159), never per render
   function useWorktreeList(online: boolean): void {
     const current = useWorktrees((value) => worktreeClientCurrent(value.source));
     // Starts as `false`, so mounting while online is treated as a transition and
