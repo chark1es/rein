@@ -15,9 +15,9 @@ import { SuggestInput } from "@/components/ui/autocomplete";
 import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import {
-  loadAcpAgents,
-  loadHarnessVersions,
-  useHarnesses,
+  createHarnessStore,
+  frontHarnessStore,
+  type HarnessStore,
 } from "@/features/harnesses/harnessStore";
 import { ModelField } from "@/features/models/ModelField";
 import {
@@ -28,12 +28,21 @@ import {
 } from "@/features/models/modelChoice";
 import { catalogKey, useModels } from "@/features/models/modelStore";
 import { useProjects } from "@/features/projects/store";
+import { type ComputerModels, computerModels } from "@/features/subagents/remoteSubagents";
 import {
   EachComputer,
   type SettingsComputer,
   storeForComputer,
 } from "@/features/settingsScope/ScopedPage";
-import type { HarnessKind, ScheduleDraft, ScheduleRun, ScheduleTask, ScheduleTaskId } from "@/gen";
+import type {
+  HarnessKind,
+  HarnessModelCatalog,
+  Project,
+  ScheduleDraft,
+  ScheduleRun,
+  ScheduleTask,
+  ScheduleTaskId,
+} from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { frameMachine, onScheduleFrame } from "@/lib/client/frames";
 import { HARNESS_LABELS, harnessLabel } from "@/lib/entities";
@@ -76,6 +85,15 @@ import {
  * in front's.
  */
 const SchedulesStoreContext = createContext<SchedulesStore | null>(null);
+
+/** The computer a task editor writes to, with its own harness store. */
+const ScheduleComputerContext = createContext<{
+  key: MachineKey;
+  front: boolean;
+  harnesses: HarnessStore;
+} | null>(null);
+
+const NO_PROJECTS: Project[] = [];
 
 function useSchedulesStore(): SchedulesStore {
   return useContext(SchedulesStoreContext) ?? frontSchedulesStore;
@@ -407,10 +425,16 @@ function ScheduleEditor({
   const [errors, setErrors] = useState<ScheduleFormErrors>({});
   const saving = schedules.useSchedules((state) => state.saving);
   const saveError = schedules.useSchedules((state) => state.saveError);
-  const harnessesLoaded = useHarnesses((state) => state.loaded);
-  const harnessRows = useHarnesses((state) => state.rows);
-  const agents = useHarnesses((state) => state.agents);
-  const projects = useProjects((state) => state.projects);
+  // The section's own computer: its harnesses, agents, models and projects
+  // (ADR-159), never the computer in front's.
+  const on = useContext(ScheduleComputerContext);
+  const harnessStore = on?.harnesses ?? frontHarnessStore;
+  const harnessesLoaded = harnessStore.useHarnesses((state) => state.loaded);
+  const harnessRows = harnessStore.useHarnesses((state) => state.rows);
+  const agents = harnessStore.useHarnesses((state) => state.agents);
+  const projects = useProjects((state) =>
+    on && !on.front ? (state.byMachine[on.key]?.projects ?? NO_PROJECTS) : state.projects,
+  );
   // Only an installed harness (or a configured agent whose command was found)
   // can be chosen. Nothing counts as installed until detection answers.
   const harnesses = useMemo(
@@ -437,15 +461,35 @@ function ScheduleEditor({
   }, [task, harnessInstalled, firstInstalled]);
 
   useEffect(() => {
-    void loadHarnessVersions();
-    void loadAcpAgents();
-  }, []);
+    void harnessStore.loadHarnessVersions();
+    void harnessStore.loadAcpAgents();
+  }, [harnessStore]);
 
   const agentId = draft.harness === "acp" ? draft.agent_id : null;
+  // Another computer's model list, read from it; the front's is in the model store.
+  const remote = on && !on.front ? on.key : null;
+  const [remoteModels, setRemoteModels] = useState<ComputerModels | null>(null);
+  useEffect(() => {
+    if (remote === null) return;
+    let live = true;
+    setRemoteModels(null);
+    void computerModels(remote, draft.harness).then((answer) => {
+      if (live) setRemoteModels(answer);
+    });
+    return () => {
+      live = false;
+    };
+  }, [remote, draft.harness]);
   // A new task starts on the harness's (or agent's) own default as the daemon
   // detected it and follows that list until the person picks or types a
   // model; a stored task keeps its model while it keeps its harness.
-  const catalog = useModels((state) => state.catalogs[catalogKey(draft.harness, agentId)]);
+  const frontCatalog = useModels((state) => state.catalogs[catalogKey(draft.harness, agentId)]);
+  const catalog =
+    remote === null
+      ? frontCatalog
+      : remoteModels
+        ? ({ models: remoteModels.models, source: remoteModels.source } as HarnessModelCatalog)
+        : undefined;
   // The model a stored task keeps while it keeps its harness and agent.
   const stored =
     task && task.harness === draft.harness && task.agent_id === agentId ? task.model : null;
@@ -458,6 +502,7 @@ function ScheduleEditor({
     agentId,
     `${task?.task_id ?? "new"}|${draft.harness}|${agentId ?? ""}`,
     stored,
+    remote === null ? null : (remoteModels?.models ?? []),
   );
   // A configured agent that names no models picks its own, as on the
   // new-thread form: the task runs with no model.
@@ -667,6 +712,7 @@ function ScheduleEditor({
             ariaLabel={t("sourceControl.model")}
             {...(agentPicksModel ? { placeholder: t("dialogs:newThread.agent.agentPicks") } : {})}
             className="w-60"
+            listed={remote === null ? null : (remoteModels?.models ?? [])}
           />
         </div>
       </div>
@@ -907,9 +953,18 @@ function ComputerSchedules({ part }: { part: SettingsComputer }) {
   const store = storeForComputer("schedules", part.computer.key, (client) =>
     createSchedulesStore(client as () => ReinClient),
   );
+  const harnesses = part.computer.front
+    ? frontHarnessStore
+    : storeForComputer("harnesses", part.computer.key, (client) =>
+        createHarnessStore(client as () => ReinClient, false),
+      );
   return (
     <SchedulesStoreContext.Provider value={store}>
-      <ComputerTasks computer={part.computer.key} />
+      <ScheduleComputerContext.Provider
+        value={{ key: part.computer.key, front: part.computer.front, harnesses }}
+      >
+        <ComputerTasks computer={part.computer.key} />
+      </ScheduleComputerContext.Provider>
     </SchedulesStoreContext.Provider>
   );
 }

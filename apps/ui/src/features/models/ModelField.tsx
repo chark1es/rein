@@ -51,6 +51,7 @@ export function ModelField({
   ariaLabel,
   placeholder,
   className,
+  listed = null,
 }: {
   id?: string;
   harness: HarnessKind;
@@ -65,9 +66,12 @@ export function ModelField({
   /** The empty field's hint; "Choose a model" by default. */
   placeholder?: string;
   className?: string;
+  /** Another computer's list for this harness, when the model runs there. */
+  listed?: HarnessModel[] | null;
 }) {
   const { t } = useTranslation("common");
-  const models = useHarnessModels(harness, agentId);
+  const here = useHarnessModels(harness, agentId);
+  const models = listed ?? here;
   const ids = [...new Set([...models.map((model) => model.id), ...extra])];
   return (
     <div className={cn("flex min-w-0 flex-col gap-1.5", className)}>

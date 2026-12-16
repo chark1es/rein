@@ -64,6 +64,8 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
 const { ensureNamespaces } = await import("@/lib/i18n");
 await ensureNamespaces(["settings", "common", "shell", "secrets", "pullRequests"]);
 const { WorktreeSettings } = await import("@/features/worktrees/WorktreeSettings");
+const { SchedulesSettings } = await import("@/features/schedules/SchedulesSettings");
+const { setSchedulesRequesterForTests } = await import("@/features/schedules/store");
 const { ForgeSettings } = await import("@/features/forge/ForgeSettings");
 const { createHarnessStore } = await import("@/features/harnesses/harnessStore");
 const { resetComputerStoresForTests } = await import("./ScopedPage");
@@ -127,6 +129,24 @@ function daemon(key: string, settings: ThreadLifecycleSettings, hold = false) {
         case "set_worktree_settings":
           own.worktrees[key] = body.settings as (typeof own.worktrees)[string];
           return Promise.resolve({ type: "worktree_settings", settings: own.worktrees[key] });
+        case "list_harness_versions":
+          return Promise.resolve({
+            type: "harness_versions",
+            harnesses: [
+              {
+                harness: key === "orion" ? "opencode" : "claude_code",
+                installed: "1.0.0",
+                latest: null,
+                update_available: false,
+                method: null,
+                path: null,
+              },
+            ],
+          });
+        case "list_acp_agents":
+          return Promise.resolve({ type: "acp_agents", agents: [] });
+        case "list_harness_models":
+          return Promise.resolve({ type: "harness_models", catalogs: [] });
         case "list_worktrees":
           return Promise.resolve({ type: "worktrees", worktrees: [] });
         case "get_project_settings":
@@ -550,5 +570,23 @@ describe("a form of several fields under All computers", () => {
     await waitFor(() =>
       expect((screen.getByLabelText("Branch prefix") as HTMLInputElement).value).toBe("orion/"),
     );
+  });
+});
+
+describe("Settings → Scheduled tasks under the Settings scope", () => {
+  afterEach(() => setSchedulesRequesterForTests(null));
+
+  it("starts a task on the chosen computer's own harnesses, read through its client", async () => {
+    const atlas = daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    setSchedulesRequesterForTests(async () => ({ type: "schedules", tasks: [] }) as never);
+    act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
+    render(<SchedulesSettings />);
+    fireEvent.click(await screen.findByRole("button", { name: "New task" }));
+    // orion has OpenCode and atlas has Claude Code: the editor offers orion's.
+    expect(await screen.findByRole("combobox", { name: /OpenCode/ })).toBeTruthy();
+    expect(orion.sent.map((body) => body.type)).toContain("list_harness_versions");
+    expect(atlas.sent).toEqual([]);
+    expect(fake.getClient).not.toHaveBeenCalled();
   });
 });
