@@ -13348,7 +13348,10 @@ edit from the latest read; a refused save keeps its edits.
 
 **One target set per field.** A field's value, Mixed, loading, read errors, the computers too old
 for it and its writes all come from one set (`FieldSpec` in `resource.ts`): the writable computers
-whose hello says they have the field (`supports`) and whose answer carries it (`present`). Each
+whose hello says they have the field (`supports`), whose answer carries it (`present`), and that let
+this device change it (`editable`, e.g. admin scope for account-limit checks, the preview tunnel
+and memory settings). A computer that does not is named and never written; its value shows,
+disabled, only while no target can be changed. Each
 computer's read is pending, answered or failed; a failed one is named even when an older value is
 cached, and when the computer in front fails the field shows another that answered, or the error
 with Try again once none is left to answer. A computer still answering is written to, never
@@ -13398,12 +13401,20 @@ targets support (settle-on-merge, restarts) is written only to those, and the re
 Project configuration entries are keyed by computer as well as host and folder, and a review of
 a `rein.json` opened from a computer's section names that computer.
 
-**Who writes titles and messages.** The coding-agent choices are every agent any target has
-installed, read through each target's own harness list; one some targets lack says where it is,
-is written only where it is installed, and the rest keep their own agent and are named. Text
-generator shows each target's own generators in the same form; the mode is saved together with
-that computer's generator in one request (the daemon refuses the mode without one), and a
-computer with no generator keeps its own choice and is named. The Harnesses watcher starts with
+**Who writes titles and messages.** The coding-agent choices are every agent any target's own
+harness list confirms; one some targets lack says where it is, is written only where a read list
+confirms it, and Save waits while a list is on its way. A computer whose list failed, or that
+lacks the agent, keeps its own agent and is named. Each computer's own mode, or the one chosen
+here, decides whether it shows a generator picker, whatever the computer in front uses; the mode
+is saved together with that computer's generator in one request (the daemon refuses the mode
+without one), a computer with no generator keeps its own choice and is named, and leaving Text
+generator clears the generator and model (the daemon turns a setting off when the generator it
+names is removed, whatever the mode). A save merges only what was changed here into each
+computer's setting as it stores it then; a computer nothing was changed for is not written. A
+title override can be tested through that computer's own generator. The computer in front's
+generators are the app's own list, so one added under Providers shows in Voice at once. A
+scheduled task's model field on another computer takes its status, count and Refresh from that
+computer's list. The Harnesses watcher starts with
 the scope already in place, and the machines it runs controllers for are the ones it waits for
 and plans Update all on. Task
 frames now reach Settings from every computer and go to that computer's list.
