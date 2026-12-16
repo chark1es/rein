@@ -147,12 +147,12 @@ what it always did: SIGTERM to the shell's process group, a grace period for TER
 handle kill (a SIGHUP by pid on Unix) and SIGKILL for the group. The hangup uses the spawned
 child's pid rather than the foreground process group from `tcgetpgrp`, because a shell that starts a
 job while it boots puts that job in the foreground and it would receive the hangup instead. An
-interactive shell forwards SIGHUP to its jobs and skips `nohup`'d and `disown`'d ones, so background
-jobs end without special-casing `nohup`, and a job that called `setsid` has left the session and
-survives. Walking `ps` for session members is deliberately not done: `sess` is not portable and
-signalling every member reaches jobs the
-user detached. The two-second wait runs only when a hangup was actually delivered; Windows has no
-POSIX signals, so closing a terminal there does not pause.
+interactive shell forwards SIGHUP to its jobs. After the grace period, the workload
+guard ends the remaining managed tree, including jobs that ignored the hangup or
+changed their session. Hosts using process sampling take a snapshot before the
+hangup, but can miss a process that detached earlier. The two-second wait runs
+only when a hangup was actually delivered. Windows has no POSIX signals, so
+closing a terminal there does not pause for a hangup.
 
 A pid belongs to the shell only until the shell is reaped, and `wait` frees it for reuse the moment
 it returns. A close that signalled the pid after that could reach an unrelated process, and no

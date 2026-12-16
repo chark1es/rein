@@ -334,6 +334,7 @@ pub struct ViewerEntry {
 
 /// A PTY session.
 pub struct Session {
+    pub(super) workload: Mutex<Option<super::workload::Workload>>,
     id: TerminalId,
     stream_id: u32,
     thread_id: Option<ThreadId>,
@@ -459,6 +460,7 @@ impl Session {
         let killer = child.clone_killer();
         let (output, _) = broadcast::channel(OUTPUT_RING_CAPACITY);
         Self {
+            workload: Mutex::new(None),
             id,
             stream_id,
             thread_id,
@@ -825,6 +827,7 @@ impl Session {
         if self.exit_notified.swap(true, Ordering::SeqCst) {
             return;
         }
+        lock(&self.workload).take();
         self.exited.send_replace(Some(exit.clone()));
         let notice = TerminalExitNotice {
             terminal_id: self.id.clone(),
@@ -1103,6 +1106,12 @@ impl Session {
     /// SIGHUP/SIGTERM steps are no-ops there. Its handle kill owns a process
     /// handle rather than a bare pid, so it is untouched by this rule.
     pub async fn kill_with_grace(&self) {
+        // Own the guard before signalling. The shell's exit notification can
+        // arrive during either grace period and must not kill its jobs early.
+        let workload = lock(&self.workload).take();
+        if let Some(workload) = &workload {
+            workload.prepare_close();
+        }
         // Hang up first and wait, so the shell can run its hangup path and
         // its jobs hear SIGHUP; only then fall back to TERM and KILL for the
         // shell's group.
@@ -1122,6 +1131,7 @@ impl Session {
         // own pid on Unix, so the close never waits for the child lock the
         // reader thread may take inside `finish`'s reap.
         self.end_shell();
+        drop(workload);
         if let Some(pgid) = self.process_group {
             self.signals.group(pgid, Signal::Kill);
         }

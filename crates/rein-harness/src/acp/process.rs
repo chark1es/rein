@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use tokio::process::Child;
+use crate::agent_process::Child;
 
 /// The signal to deliver to an agent process group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,16 +97,7 @@ pub(crate) fn spawn_agent(
         command.env(key, value);
     }
 
-    // Its own process group, and the agent OOM score (ADR-140).
-    crate::agent_process::as_agent(&mut command);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
-    }
-
-    tokio::process::Command::from(command).spawn()
+    crate::agent_process::spawn(command)
 }
 
 const STDERR_RING_BYTES: usize = 8 * 1024;
@@ -209,10 +200,8 @@ pub(crate) fn spawn_stderr_reader(
     stderr: tokio::process::ChildStderr,
     ring: StderrRing,
 ) -> tokio::task::JoinHandle<()> {
-    use tokio::io::AsyncBufReadExt;
-
     tokio::spawn(async move {
-        let mut lines = tokio::io::BufReader::new(stderr).lines();
+        let mut lines = crate::worker_lines::Lines::stderr(stderr);
         loop {
             match lines.next_line().await {
                 Ok(Some(line)) => ring.push(&line),

@@ -14,6 +14,8 @@
 //! On other platforms this module is empty: a process group does the same.
 
 #[cfg(windows)]
+pub(crate) use imp::resume;
+#[cfg(windows)]
 pub use imp::{Job, spawn_in_job};
 
 #[cfg(windows)]
@@ -38,7 +40,7 @@ mod imp {
     ///
     /// With `kill_on_close`, closing the last handle (dropping this value, or
     /// the daemon exiting for any reason) ends every process still in it.
-    pub struct Job(HANDLE);
+    pub struct Job(pub(crate) HANDLE);
 
     // SAFETY: a job handle is a kernel handle, usable from any thread.
     unsafe impl Send for Job {}
@@ -79,7 +81,7 @@ mod imp {
             }
         }
 
-        fn assign(&self, process: RawHandle) -> bool {
+        pub(crate) fn assign(&self, process: RawHandle) -> bool {
             // SAFETY: a valid job handle and a live process handle.
             unsafe { AssignProcessToJobObject(self.0, process as HANDLE) != 0 }
         }
@@ -158,7 +160,7 @@ mod imp {
     /// Standard Rust does not hand out a child's main thread handle yet, so
     /// the thread is found by its owner in a snapshot. A process created
     /// suspended has exactly that one thread until it runs.
-    fn resume(pid: u32) -> io::Result<()> {
+    pub(crate) fn resume(pid: u32) -> io::Result<()> {
         // SAFETY: a thread snapshot read into a zeroed, sized entry; every
         // handle opened here is closed here.
         unsafe {

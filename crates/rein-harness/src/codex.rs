@@ -49,7 +49,7 @@ use rein_protocol::{
     AgentState, ApprovalDecision, HarnessKind, RewindMethod, RuntimeMode, SessionRewind, TurnStatus,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -238,18 +238,8 @@ impl Harness for CodexHarness {
             }
         }
 
-        // Its own process group, and the agent OOM score (ADR-140).
-        crate::agent_process::as_agent(&mut command);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            command.creation_flags(CREATE_NEW_PROCESS_GROUP);
-        }
-
-        let mut child = tokio::process::Command::from(command)
-            .spawn()
-            .map_err(|error| HarnessError::Spawn {
+        let mut child =
+            crate::agent_process::spawn(command).map_err(|error| HarnessError::Spawn {
                 harness: self.kind(),
                 message: format!("failed to spawn {}: {error}", install.path.display()),
             })?;
@@ -283,7 +273,7 @@ impl Harness for CodexHarness {
         });
 
         spawn_stdout_reader(
-            stdout,
+            crate::worker_lines::Lines::protocol(stdout, child.workload()),
             shared.clone(),
             pending.clone(),
             approvals.clone(),
@@ -1230,7 +1220,7 @@ fn spawn_prompt_sample(
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_stdout_reader(
-    stdout: tokio::process::ChildStdout,
+    mut lines: crate::worker_lines::Lines<tokio::process::ChildStdout>,
     shared: Arc<Mutex<SharedState>>,
     pending: Pending,
     approvals: Approvals,
@@ -1243,7 +1233,6 @@ fn spawn_stdout_reader(
         let mut parser = CodexParser::new();
         let mut subagents = subagents::CodexSubagentTracker::default();
         let mut samples: u64 = 0;
-        let mut lines = BufReader::new(stdout).lines();
         loop {
             let line = match lines.next_line().await {
                 Ok(Some(line)) => line,
@@ -1485,7 +1474,7 @@ fn spawn_stderr_reader(
     ring: crate::claude_code::process::StderrRing,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
+        let mut lines = crate::worker_lines::Lines::stderr(stderr);
         loop {
             match lines.next_line().await {
                 Ok(Some(line)) => ring.push(&line),
@@ -1529,7 +1518,7 @@ fn spawn_stdin_writer(
 }
 
 fn spawn_supervisor(
-    mut child: tokio::process::Child,
+    mut child: crate::agent_process::Child,
     stderr: crate::claude_code::process::StderrRing,
     shutting_down: Arc<AtomicBool>,
     events_tx: mpsc::Sender<HarnessEvent>,

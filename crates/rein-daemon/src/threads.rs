@@ -2245,6 +2245,23 @@ struct GoalControlTurn {
     wire: Vec<Event>,
 }
 
+/// Stop may promote a new prompt without changing the session generation.
+/// Each promoted turn gets its own full admission window.
+#[derive(Default)]
+struct AdmissionClock(Option<(TurnId, tokio::time::Instant)>);
+
+impl AdmissionClock {
+    fn elapsed(&mut self, turn: &TurnId, now: tokio::time::Instant) -> Duration {
+        if let Some((waiting, since)) = &self.0
+            && waiting == turn
+        {
+            return now.duration_since(*since);
+        }
+        self.0 = Some((turn.clone(), now));
+        Duration::ZERO
+    }
+}
+
 /// The thread's harness session, or the fact that one is being started.
 ///
 /// Every startup gets its own generation ([`ThreadRecord::session_gen`]). A
@@ -6400,6 +6417,17 @@ fn journaled_item_at(item: &crate::journal::JournaledItem) -> Option<DateTime<Ut
 }
 
 impl ThreadManager {
+    pub(crate) fn workload_family(&self, id: &ThreadId) -> ThreadId {
+        let parent = self
+            .inner
+            .family_parents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .cloned();
+        self.inner.family_root(id, parent.as_ref())
+    }
+
     /// Opens the manager and restores durable thread projections.
     pub async fn open(
         journal: Arc<dyn Journal>,
@@ -15785,7 +15813,12 @@ impl Inner {
         }
         let inner = Arc::clone(self);
         tokio::spawn(async move {
-            let result = service.thread_title(&prompt, &workspace, harness).await;
+            // Only top-level threads are eligible for a generated title.
+            let result = rein_harness::agent_process::in_family(
+                thread_id.to_string(),
+                service.thread_title(&prompt, &workspace, harness),
+            )
+            .await;
             match result {
                 Ok(title) => inner.apply_generated_title(&thread_id, title).await,
                 // Titles were turned off after the job started: still nothing
@@ -18423,14 +18456,20 @@ impl Inner {
     /// used.
     async fn start_native_fork(
         &self,
+        family: String,
         harness: Arc<dyn rein_harness::Harness>,
         spec: rein_harness::SessionSpec,
         snapshot: Option<rein_harness::InstanceSnapshot>,
         deadline: tokio::time::Instant,
     ) -> Result<Box<dyn rein_harness::HarnessSession>, StartFailure> {
         let kind = harness.kind();
-        let mut task =
-            tokio::spawn(async move { harness.start_session_with(spec, snapshot).await });
+        let mut task = tokio::spawn(async move {
+            rein_harness::agent_process::in_family(
+                family,
+                harness.start_session_with(spec, snapshot),
+            )
+            .await
+        });
         match tokio::time::timeout_at(deadline, &mut task).await {
             Ok(Ok(Ok(session))) => Ok(session),
             Ok(Ok(Err(error))) => Err(StartFailure::Failed(error)),
@@ -18633,6 +18672,58 @@ impl Inner {
         if let Some(mut retiring) = retiring {
             let _ =
                 tokio::time::timeout(RETIRING_SESSION_WAIT, retiring.wait_for(|done| *done)).await;
+        }
+        // Keep the durable turn in its startup slot under host pressure.
+        // No fork window, MCP token, session lock or process is held while
+        // waiting. A Stop, restart or shutdown still invalidates this claim.
+        use rein_harness::resources::{Admission, session_pressure};
+        if session_pressure().admission(Duration::ZERO) == Admission::Wait {
+            tracing::warn!(%thread_id, "waiting for workload CPU or memory capacity");
+            let mut clock = AdmissionClock::default();
+            loop {
+                // Read system counters outside the record lock. Only decide
+                // whether this turn timed out after rechecking its identity.
+                let pressure = session_pressure();
+                let mut record = handle.lock().await;
+                if record.closed
+                    || self.closed.load(Ordering::Relaxed)
+                    || !record.session.is_starting(generation)
+                {
+                    return;
+                }
+                let Some(turn_id) = record
+                    .active
+                    .as_ref()
+                    .map(|active| active.dispatch.turn_id.clone())
+                else {
+                    record.session = SessionSlot::None;
+                    return;
+                };
+                let waited = clock.elapsed(&turn_id, tokio::time::Instant::now());
+                match pressure.admission(waited) {
+                    Admission::Start => break,
+                    Admission::Wait => {
+                        drop(record);
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
+                    }
+                    Admission::LowMemory => {
+                        record.session = SessionSlot::None;
+                        let end = TurnEnd::failed(
+                            "Rein waited 15 seconds for memory. This turn did not start.".into(),
+                            Some(
+                                "Close other workloads or free memory, then retry the message."
+                                    .into(),
+                            ),
+                            true,
+                        );
+                        self.settle_turn_locked(&mut record, &turn_id, end).await;
+                        drop(record);
+                        self.spawn_advance(handle);
+                        return;
+                    }
+                }
+            }
         }
         // A fork's one native attempt is decided when the fork is made, and
         // re-checked here, at its first start: a native fork is a copy of the
@@ -18973,8 +19064,13 @@ impl Inner {
         // here, and the startup waits for it after writing the prompt.
         let mut fork_confirmation: Option<tokio::sync::watch::Sender<bool>> = None;
         let mut fork_confirmed: Option<tokio::sync::watch::Receiver<bool>> = None;
+        let family = {
+            let record = handle.lock().await;
+            self.family_root(&thread_id, record.meta.parent_thread_id.as_ref())
+                .to_string()
+        };
         let started = if native_attempt {
-            self.start_native_fork(harness, spec, snapshot, fork_copy_deadline)
+            self.start_native_fork(family, harness, spec, snapshot, fork_copy_deadline)
                 .await
                 .inspect(|_| {
                     let (confirm, confirmed) = tokio::sync::watch::channel(false);
@@ -18982,10 +19078,12 @@ impl Inner {
                     fork_confirmed = Some(confirmed);
                 })
         } else {
-            harness
-                .start_session_with(spec, snapshot)
-                .await
-                .map_err(StartFailure::Failed)
+            rein_harness::agent_process::in_family(
+                family,
+                harness.start_session_with(spec, snapshot),
+            )
+            .await
+            .map_err(StartFailure::Failed)
         };
         let mut native_memory = None;
         let session = match started {
@@ -26034,6 +26132,20 @@ mod tests {
     use crate::harnesses::StaticHarnessCatalog;
     use crate::journal::SqliteJournal;
     use crate::text_generation::{TextGeneration, TextGenerationError};
+
+    #[test]
+    fn a_promoted_turn_gets_its_own_admission_deadline() {
+        let mut clock = AdmissionClock::default();
+        let start = tokio::time::Instant::now();
+        let first = TurnId::new("first");
+        let next = TurnId::new("next");
+        assert_eq!(clock.elapsed(&first, start), Duration::ZERO);
+        let late = Duration::from_millis(14900);
+        assert_eq!(clock.elapsed(&first, start + late), late);
+        let promoted = start + Duration::from_secs(15);
+        assert_eq!(clock.elapsed(&next, promoted), Duration::ZERO);
+        assert_eq!(clock.elapsed(&next, promoted + late), late);
+    }
 
     /// Spawns `work` and returns when it is parked on the thread's record lock.
     ///

@@ -18,6 +18,8 @@
 pub mod audit;
 pub mod session;
 pub mod shells;
+mod workload;
+pub use workload::init_launcher;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -27,7 +29,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use futures::future::BoxFuture;
-use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use portable_pty::{PtySize, native_pty_system};
 use rein_protocol::{
     DeviceInfo, HostId, ProtoError, ProtoErrorCode, TerminalId, TerminalInfo, TerminalShell,
     ThreadId,
@@ -160,6 +162,7 @@ const TERMINAL_REAP_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Owns every PTY on this daemon.
 pub struct TerminalManager {
+    pub(crate) threads: std::sync::OnceLock<std::sync::Weak<crate::threads::ThreadManager>>,
     host: HostId,
     audit: Arc<dyn AuditSink>,
     sessions: Mutex<HashMap<TerminalId, Arc<Session>>>,
@@ -186,6 +189,7 @@ impl TerminalManager {
     /// Creates an empty manager for `host`, recording opens in `audit`.
     pub fn new(host: HostId, audit: Arc<dyn AuditSink>) -> Self {
         Self {
+            threads: Default::default(),
             host,
             audit,
             sessions: Mutex::new(HashMap::new()),
@@ -263,7 +267,17 @@ impl TerminalManager {
         let cols = clamp_cols(spec.cols);
         let rows = clamp_rows(spec.rows);
 
-        let spawned = spawn_shell(&shell, &spec.args, &spec.env, &cwd, cols, rows).await?;
+        let family = match spec.thread_id.as_ref() {
+            Some(id) => self
+                .threads
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .map(|threads| threads.workload_family(id))
+                .unwrap_or_else(|| id.clone())
+                .to_string(),
+            None => "unattached-terminals".to_owned(),
+        };
+        let spawned = spawn_shell(family, &shell, &spec.args, &spec.env, &cwd, cols, rows).await?;
         let stream_id = session::next_stream_id(&self.next_stream);
         let id = TerminalId::new_uuid_v7();
         let session = Arc::new(Session::new(
@@ -279,6 +293,7 @@ impl TerminalManager {
             spawned.child,
             spawned.writer,
         ));
+        *lock(&session.workload) = spawned.workload;
         session.start_reader(spawned.reader);
 
         {
@@ -600,6 +615,7 @@ impl TerminalManager {
 }
 
 struct SpawnedPty {
+    workload: Option<workload::Workload>,
     master: Box<dyn portable_pty::MasterPty + Send>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     reader: Box<dyn std::io::Read + Send>,
@@ -607,6 +623,7 @@ struct SpawnedPty {
 }
 
 async fn spawn_shell(
+    family: String,
     shell: &str,
     args: &[String],
     env: &[(String, String)],
@@ -629,7 +646,8 @@ async fn spawn_shell(
             .openpty(size)
             .map_err(|error| TerminalError::Spawn(error.to_string()))?;
 
-        let mut command = CommandBuilder::new(&shell);
+        let (mut command, workload) = workload::Workload::command(&family, &shell)
+            .map_err(|error| TerminalError::Spawn(error.to_string()))?;
         for arg in &args {
             command.arg(arg);
         }
@@ -640,10 +658,17 @@ async fn spawn_shell(
             command.env(key, value);
         }
 
-        let child = pair
+        let mut child = pair
             .slave
             .spawn_command(command)
             .map_err(|error| TerminalError::Spawn(error.to_string()))?;
+        if let Some(workload) = &workload
+            && let Err(error) = workload.release(child.as_ref())
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(TerminalError::Spawn(error.to_string()));
+        }
         // The slave handle must close in the parent so the master sees EOF
         // when the child exits.
         drop(pair.slave);
@@ -658,6 +683,7 @@ async fn spawn_shell(
             .map_err(|error| TerminalError::Spawn(error.to_string()))?;
 
         Ok(SpawnedPty {
+            workload,
             master: pair.master,
             child,
             reader,
