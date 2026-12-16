@@ -508,3 +508,71 @@ fn outcome(answer: Result<Answer, Failure>) -> Option<Result<ThreadId, Failure>>
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn thread_move_resolving_a_lost_reply_consumes_the_upload_before_a_late_publish() {
+        let data = tempfile::tempdir().unwrap();
+        let catalog: Arc<dyn crate::harnesses::HarnessCatalog> =
+            Arc::new(crate::harnesses::StaticHarnessCatalog::new());
+        let threads = Arc::new(
+            crate::threads::ThreadManager::open(
+                Arc::new(crate::journal::SqliteJournal::in_memory().await.unwrap()),
+                catalog.clone(),
+                HostId::new("studio"),
+                crate::threads::ThreadManagerOptions::default(),
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let manager = SubagentManager::in_memory(
+            threads.clone(),
+            catalog,
+            data.path().to_owned(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let peer = &manager.inner;
+        let id = uuid::Uuid::now_v7().to_string();
+        let key = format!("move:laptop:{id}");
+        let part = || STANDARD.encode(b"inert");
+        assert!(matches!(
+            peer.receive_chunk(key.clone(), 0, part()).await,
+            Err(Failure::Disabled)
+        ));
+        threads.set_thread_moves_enabled(true).await.unwrap();
+        assert!(matches!(
+            peer.receive_chunk(key.clone(), 0, part()).await,
+            Ok(Answer::Received)
+        ));
+        assert!(matches!(
+            peer.receive_chunk(key.clone(), 2, part()).await,
+            Err(Failure::Interrupted)
+        ));
+        assert!(matches!(
+            peer.receive_chunk(key.clone(), git::MAX_BYTES, part())
+                .await,
+            Err(Failure::Size)
+        ));
+        // A disconnect alone must never be interpreted as a negative receipt.
+        assert!(outcome(Err(Failure::Offline)).is_none());
+        let reply = peer
+            .publish_or_resolve(key.clone(), Request::Resolve { id: id.clone() })
+            .await
+            .unwrap();
+        assert_eq!(outcome(Ok(reply)), Some(Err(Failure::Interrupted)));
+        assert!(peer.moves.uploads.lock().await.is_empty());
+        let late = peer
+            .publish_or_resolve(key, Request::Publish { id, length: 5 })
+            .await
+            .unwrap();
+        assert_eq!(outcome(Ok(late)), Some(Err(Failure::Interrupted)));
+        manager.shutdown().await;
+        threads.shutdown().await;
+    }
+}
