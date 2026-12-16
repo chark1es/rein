@@ -9,18 +9,34 @@ import { ensureNamespaces } from "@/lib/i18n";
 
 const navigate = vi.fn();
 
+const client = vi.hoisted(() => ({
+  request: () => Promise.reject(new Error("unexpected request")),
+  onEvent: () => () => {},
+  onReady: () => () => {},
+}));
+
 vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({ request: vi.fn(), onEvent: () => () => {}, onReady: () => () => {} }),
-  getState: () => ({ connection: { status: "online" } }),
+  getClient: () => client,
+  getState: () => ({ connection: { status: "online" }, focus: "local", machines: {} }),
+  // One computer, in front: Settings reaches it through the scope (ADR-159).
+  clientFor: () => client,
+  connectedMachines: () => ["local"],
+  sliceFor: () => ({ connection: { status: "online" }, daemonMachineId: null }),
   onClientChange: () => () => {},
   pushToast: vi.fn(),
   navigate: (route: unknown) => navigate(route),
   useApp: (selector: (state: unknown) => unknown) =>
-    selector({ connection: { status: "online" }, ui: { route: { kind: "inbox" } } }),
+    selector({
+      connection: { status: "online" },
+      ui: { route: { kind: "inbox" } },
+      focus: "local",
+      machines: {},
+    }),
 }));
 
 vi.mock("@/hooks/use-media-query", () => ({ useIsPhone: () => false }));
 
+import { resetScopedResourcesForTests } from "@/features/settingsScope/resource";
 import { MemoryPage } from "./MemoryPage";
 import { MemoryLabsGroup, MemorySettingsForm } from "./MemorySettings";
 import {
@@ -64,6 +80,7 @@ async function turnOn(): Promise<void> {
 
 beforeEach(() => {
   resetMemoryStoreForTests();
+  resetScopedResourcesForTests();
   navigate.mockReset();
   useBackend();
 });

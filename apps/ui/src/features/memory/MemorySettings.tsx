@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ChipSelect } from "@/components/common/ChipSelect";
@@ -6,7 +6,21 @@ import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { Button } from "@/components/ui/button";
 import { SkeletonFields } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
-import type { MemorySettingsUpdate, MemorySettings as Settings } from "@/gen";
+import {
+  loadScoped,
+  useComputerSetting,
+  useScopedSettings,
+} from "@/features/settingsScope/resource";
+import { MixedLabel } from "@/features/settingsScope/ScopedControls";
+import { EachComputer, type SettingsComputer } from "@/features/settingsScope/ScopedPage";
+import type {
+  MemoryDeleteScope,
+  MemorySettingsUpdate,
+  MemoryStats,
+  ProtoError,
+  MemorySettings as Settings,
+} from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { formatDateTime, formatNumber } from "@/lib/i18n";
 import { settingsPath } from "@/lib/settings";
@@ -14,15 +28,12 @@ import { navigate, pushToast } from "@/lib/store/appStore";
 import { storageSize } from "./labels";
 import { openMemory } from "./routes";
 import {
-  deleteAllMemory,
-  exportMemory,
   loadMemorySettings,
-  loadMemoryStats,
-  saveMemorySettings,
+  memorySettingsResource,
+  type ScopedMemorySettings,
+  sendMemoryTo,
   setMemoryEnabled,
-  setProjectExcluded,
   useMemory,
-  useMemoryProjects,
 } from "./store";
 
 const CORE_BUDGETS = [400, 800, 1200, 2000];
@@ -74,55 +85,63 @@ export function MemoryLabsGroup() {
   );
 }
 
-/** Settings → Memory. */
+/**
+ * Settings → Memory (ADR-159). Retrieval, budgets, review and retention are
+ * settings every computer has, edited together under All computers; which
+ * projects use memory and what is stored are each computer's own.
+ */
 export function MemorySettingsForm() {
   const { t } = useTranslation(["memory", "common"]);
-  const supported = useMemory((state) => state.supported);
-  const view = useMemory((state) => state.settings);
-  const error = useMemory((state) => state.settingsError);
+  const scoped = useScopedSettings(memorySettingsResource);
+  const view = scoped.value;
 
-  useEffect(() => {
-    void loadMemorySettings();
-    void loadMemoryStats();
-  }, []);
-
-  if (supported === false) {
-    return (
-      <div className="q-form">
-        <h1>{t("settings.title")}</h1>
-        <p className="lead">{t("gate.unsupported.body")}</p>
-      </div>
-    );
-  }
   return (
     <div className="q-form">
       <h1>{t("settings.title")}</h1>
       <p className="lead">{t("settings.lead")}</p>
-      {error ? (
+      {scoped.error ? (
         <div className="q-banner err mb-4" role="alert">
-          {errorWords(error).message}
+          {errorWords(scoped.error).message}
         </div>
       ) : null}
-      {!view ? (
-        <div className="q-group">
-          <SkeletonFields rows={3} control="switch" />
-        </div>
+      {scoped.writable.length === 0 ? null : !view ? (
+        scoped.error ? null : (
+          <div className="q-group">
+            <SkeletonFields rows={3} control="switch" />
+          </div>
+        )
       ) : (
-        <Loaded settings={view.settings} editable={view.editable} />
+        <Loaded
+          settings={view}
+          editable={view.editable}
+          saving={scoped.saving}
+          mixed={scoped.mixed}
+          // The page only sends concrete values, never a null "leave as is".
+          save={(update) => void scoped.save(update as Partial<ScopedMemorySettings>)}
+        />
       )}
-      <Storage editable={view?.editable ?? false} />
+      <EachComputer>{(part) => <ComputerMemory part={part} />}</EachComputer>
     </div>
   );
 }
 
-function Loaded({ settings, editable }: { settings: Settings; editable: boolean }) {
+function Loaded({
+  settings,
+  editable,
+  saving,
+  mixed,
+  save,
+}: {
+  settings: Settings;
+  editable: boolean;
+  saving: boolean;
+  mixed: (pick: (value: ScopedMemorySettings) => unknown) => boolean;
+  save: (update: MemorySettingsUpdate) => void;
+}) {
   const { t } = useTranslation(["memory", "common"]);
-  const projects = useMemoryProjects();
-  const pending = useMemory((state) => state.pending);
-  const saving = Boolean(pending.settings);
-  const save = (update: MemorySettingsUpdate) => {
-    void saveMemorySettings(update);
-  };
+  /** "Mixed" before a control the computers in scope disagree on. */
+  const differs = (field: keyof Settings) =>
+    mixed((value) => value[field]) ? <MixedLabel /> : null;
 
   if (!settings.enabled) {
     return (
@@ -152,6 +171,7 @@ function Loaded({ settings, editable }: { settings: Settings; editable: boolean 
             <div className="s">{t("settings.automaticHint")}</div>
           </div>
           <div className="ctl">
+            {differs("automatic_retrieval")}
             <Switch
               checked={settings.automatic_retrieval}
               aria-label={t("settings.automatic")}
@@ -166,6 +186,7 @@ function Loaded({ settings, editable }: { settings: Settings; editable: boolean 
             <div className="s">{t("settings.coreHint")}</div>
           </div>
           <div className="ctl">
+            {differs("core_budget_tokens")}
             <ChipSelect
               className="q-mem-select"
               label={t("settings.core")}
@@ -185,6 +206,7 @@ function Loaded({ settings, editable }: { settings: Settings; editable: boolean 
             <div className="s">{t("settings.relevantHint")}</div>
           </div>
           <div className="ctl">
+            {differs("relevant_budget_tokens")}
             <ChipSelect
               className="q-mem-select"
               label={t("settings.relevant")}
@@ -211,6 +233,7 @@ function Loaded({ settings, editable }: { settings: Settings; editable: boolean 
             <div className="s">{t("settings.reviewHint")}</div>
           </div>
           <div className="ctl">
+            {differs("review_agent_project_memories")}
             <Switch
               checked={settings.review_agent_project_memories}
               aria-label={t("settings.review")}
@@ -225,34 +248,6 @@ function Loaded({ settings, editable }: { settings: Settings; editable: boolean 
       </div>
 
       <div className="q-group">
-        <h2>{t("settings.projects")}</h2>
-        <p className="desc">{t("settings.projectsHint")}</p>
-        {projects.length === 0 ? (
-          <p className="q-field-note">{t("settings.noProjects")}</p>
-        ) : (
-          projects.map((project) => (
-            <div className="q-field" key={project.key}>
-              <div className="lab">
-                <div className="t">{project.display_name}</div>
-                <div className="s q-mem-path">
-                  <span className="q-mono">{project.last_path}</span>
-                  <span>{t("settings.projectCount", { count: project.memory_count })}</span>
-                </div>
-              </div>
-              <div className="ctl">
-                <Switch
-                  checked={!project.excluded}
-                  aria-label={t("settings.useIn", { project: project.display_name })}
-                  disabled={!editable || Boolean(pending[`project:${project.key}`])}
-                  onCheckedChange={() => void setProjectExcluded(project.key, !project.excluded)}
-                />
-              </div>
-            </div>
-          ))
-        )}
-      </div>
-
-      <div className="q-group">
         <h2>{t("settings.retention")}</h2>
         <div className="q-field">
           <div className="lab">
@@ -260,6 +255,7 @@ function Loaded({ settings, editable }: { settings: Settings; editable: boolean 
             <div className="s">{t("settings.workingHint")}</div>
           </div>
           <div className="ctl">
+            {differs("working_retention_days")}
             <ChipSelect
               className="q-mem-select"
               label={t("settings.working")}
@@ -278,6 +274,7 @@ function Loaded({ settings, editable }: { settings: Settings; editable: boolean 
             <div className="s">{t("settings.archiveHint")}</div>
           </div>
           <div className="ctl">
+            {differs("archive_unused_after_days")}
             <ChipSelect
               className="q-mem-select"
               label={t("settings.archive")}
@@ -307,14 +304,115 @@ function Loaded({ settings, editable }: { settings: Settings; editable: boolean 
   );
 }
 
-function Storage({ editable }: { editable: boolean }) {
+/** One computer's memory: which of its projects use it, and what it stores. */
+function ComputerMemory({ part }: { part: SettingsComputer }) {
   const { t } = useTranslation(["memory", "common"]);
-  const stats = useMemory((state) => state.stats);
-  const statsError = useMemory((state) => state.statsError);
-  const deleting = useMemory((state) => Boolean(state.pending["delete-all"]));
-  const enabled = useMemory((state) => state.settings?.settings.enabled === true);
+  const { value } = useComputerSetting(memorySettingsResource, part.computer);
+  const [pending, setPending] = useState<Record<string, boolean>>({});
+  if (!value) return null;
+  const editable = value.editable;
+  const projects = value.projects;
+  const setProjectExcluded = async (key: string, excluded: boolean) => {
+    setPending((now) => ({ ...now, [`project:${key}`]: true }));
+    try {
+      await sendMemoryTo(part.client, { type: "set_project_excluded", key, excluded });
+      await loadScoped(memorySettingsResource, part.computer.key);
+    } catch (error) {
+      pushToast({ title: errorWords(toProtoError(error)).message, variant: "error" });
+    } finally {
+      setPending((now) => ({ ...now, [`project:${key}`]: false }));
+    }
+  };
+  return (
+    <>
+      <div className="q-group">
+        <h2>{t("settings.projects")}</h2>
+        <p className="desc">{t("settings.projectsHint")}</p>
+        {projects.length === 0 ? (
+          <p className="q-field-note">{t("settings.noProjects")}</p>
+        ) : (
+          projects.map((project) => (
+            <div className="q-field" key={project.key}>
+              <div className="lab">
+                <div className="t">{project.display_name}</div>
+                <div className="s q-mem-path">
+                  <span className="q-mono">{project.last_path}</span>
+                  <span>{t("settings.projectCount", { count: project.memory_count })}</span>
+                </div>
+              </div>
+              <div className="ctl">
+                <Switch
+                  checked={!project.excluded}
+                  aria-label={t("settings.useIn", { project: project.display_name })}
+                  disabled={!editable || Boolean(pending[`project:${project.key}`])}
+                  onCheckedChange={() => void setProjectExcluded(project.key, !project.excluded)}
+                />
+              </div>
+            </div>
+          ))
+        )}
+      </div>
+
+      <Storage
+        client={part.client}
+        editable={editable}
+        enabled={value.enabled}
+        computer={part.computer.key}
+      />
+    </>
+  );
+}
+
+function Storage({
+  client,
+  editable,
+  enabled,
+  computer,
+}: {
+  client: ReinClient;
+  editable: boolean;
+  enabled: boolean;
+  computer: string;
+}) {
+  const { t } = useTranslation(["memory", "common"]);
+  const [stats, setStats] = useState<MemoryStats | null>(null);
+  const [statsError, setStatsError] = useState<ProtoError | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const [confirm, setConfirm] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const loadStats = useCallback(async () => {
+    try {
+      const body = await sendMemoryTo(client, { type: "stats" });
+      if (body.type === "memory_stats") {
+        setStats(body.stats);
+        setStatsError(null);
+      }
+    } catch (error) {
+      setStatsError(toProtoError(error));
+    }
+  }, [client]);
+  useEffect(() => {
+    void loadStats();
+  }, [loadStats]);
+  const exportMemory = async () => {
+    const body = await sendMemoryTo(client, { type: "export" });
+    // i18n-ignore-next-line: a reply of the wrong type is a daemon bug
+    if (body.type !== "memory_export") throw new Error(body.type);
+    return body.export;
+  };
+  const deleteAllMemory = async (scope: MemoryDeleteScope) => {
+    setDeleting(true);
+    try {
+      const body = await sendMemoryTo(client, { type: "delete_all", scope });
+      // i18n-ignore-next-line: a reply of the wrong type is a daemon bug
+      if (body.type !== "memory_deleted") throw new Error(body.type);
+      void loadStats();
+      void loadScoped(memorySettingsResource, computer);
+      return body.count;
+    } finally {
+      setDeleting(false);
+    }
+  };
 
   const download = async () => {
     setExporting(true);
