@@ -6673,9 +6673,8 @@ dl.q-tool-io-in {
 .q-cfgpath {
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
   font-size: 12px;
 }
 .q-envprev {
