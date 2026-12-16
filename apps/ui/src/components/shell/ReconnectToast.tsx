@@ -81,10 +81,11 @@ function restart(): void {
 function watch(onChange: () => void): () => void {
   if (!listening && typeof window !== "undefined") {
     listening = true;
+    // Another computer gets its own fresh wait, even one already down a while.
     onClientChange(() => {
       memory.computer += 1;
       memory.closedFor = null;
-      for (const each of [...watchers]) each();
+      restart();
     });
     window.addEventListener(
       "visibilitychange",
@@ -157,8 +158,9 @@ export function PhoneReconnectToast(): null {
   if (quiet === null) firstSeen.current = null;
   else if (firstSeen.current === null) firstSeen.current = Date.now();
   const restartedAt = memory.restarted.computer === computer ? memory.restarted.at : 0;
-  const since =
-    quiet === null ? null : Math.max(quiet.downSince ?? firstSeen.current ?? 0, restartedAt);
+  // When this outage began; a closed toast is closed for all of it.
+  const start = quiet === null ? null : (quiet.downSince ?? firstSeen.current ?? 0);
+  const since = start === null ? null : Math.max(start, restartedAt);
   // `quiet` is always a problem rein is still retrying (one it stopped
   // retrying needs the person, and the bar says it with Retry now).
   const dueAt = since === null ? null : since + RECONNECT_TOAST_AFTER_MS;
@@ -199,9 +201,10 @@ export function PhoneReconnectToast(): null {
       if (quiet === null) memory.closedFor = null;
       return;
     }
-    // The person closed it: it stays closed until the next outage, a Retry,
-    // or another computer.
-    if (memory.closedFor === outage) return;
+    // The person closed it: it stays closed for the rest of this outage on
+    // this computer, through Retries and resumes.
+    const closedKey = `${computer}:${start}`;
+    if (memory.closedFor === closedKey) return;
     const { title, description } = toastWords(quiet, name, t);
     const action = problemAction(quiet);
     const label = action ? actionLabel(action, t) : null;
@@ -228,7 +231,7 @@ export function PhoneReconnectToast(): null {
         // Only the person closing it: one this replaced or took down is no longer `shown`.
         if (shown.current?.id !== id) return;
         shown.current = null;
-        memory.closedFor = outage;
+        memory.closedFor = closedKey;
       },
       ...(action && label
         ? {
@@ -242,7 +245,7 @@ export function PhoneReconnectToast(): null {
           }
         : {}),
     });
-  }, [quiet, due, since, computer, name, t, takeDown]);
+  }, [quiet, due, since, start, computer, name, t, takeDown]);
 
   // Leaving the phone layout takes it down (a closed one stays closed, in
   // `memory`); StrictMode's replay puts it back.

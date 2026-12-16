@@ -13325,7 +13325,8 @@ person's thumb.
   cause when that says more ("This device is offline", "Can't reach rein-connect", "atlas is
   offline · since 14:02") and ends "rein keeps trying". It carries Retry now wherever the banner would (not for a device with no network).
   It stays until the connection comes back, the person closes it (then it stays closed for that
-  outage, also across the phone turning past the phone layout and back), or a problem that needs
+  outage on that computer, through Retries, resumes and the phone turning past the phone layout
+  and back), or a problem that needs
   them replaces it. New words update it in place; a different action (Retry now appearing or going
   with the network) puts up a new toast instead, because Sonner merges an update into the old
   toast's fields and would keep a stale action.

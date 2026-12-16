@@ -338,4 +338,52 @@ describe("the phone's reconnect toast (ADR-160)", () => {
     await settle();
     expect(shown(TITLE)).not.toBeNull();
   });
+
+  it("stays closed through a resume in the same outage", async () => {
+    const view = render(shell());
+    const downSince = Date.now() - RECONNECT_TOAST_AFTER_MS - 1_000;
+    connection({ downSince });
+    view.rerender(shell());
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    await settle();
+
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+    });
+    connection({ downSince, attempt: 9 });
+    view.rerender(shell());
+    await act(() => vi.advanceTimersByTimeAsync(RECONNECT_TOAST_AFTER_MS + 1_000));
+    await settle();
+    expect(shown(TITLE)).toBeNull();
+  });
+
+  it("gives another computer in front its own wait, even one down a while", async () => {
+    const view = render(shell());
+    act(() => {
+      for (const listener of mock.clientListeners) listener();
+    });
+    connection({ downSince: Date.now() - 30_000 });
+    view.rerender(shell());
+    await settle();
+    expect(shown(TITLE)).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(RECONNECT_TOAST_AFTER_MS));
+    await settle();
+    expect(shown(TITLE)).not.toBeNull();
+  });
+
+  it("treats a wait timer that fires far too late as the device waking up", async () => {
+    const view = render(shell());
+    connection({ downSince: Date.now() - 1_000 });
+    view.rerender(shell());
+    await settle();
+    // The device sleeps for a minute: the wait's timer fires long after it was due.
+    vi.setSystemTime(Date.now() + 60_000);
+    await act(() => vi.advanceTimersByTimeAsync(RECONNECT_TOAST_AFTER_MS));
+    await settle();
+    expect(shown(TITLE)).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(RECONNECT_TOAST_AFTER_MS));
+    await settle();
+    expect(shown(TITLE)).not.toBeNull();
+  });
 });
