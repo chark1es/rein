@@ -173,7 +173,7 @@ impl File {
         if route.is_none() && doc == old {
             return Ok(original.map(str::to_owned));
         }
-        Ok(Some(pretty(&doc)?))
+        Ok(Some(pretty(current, doc)?))
     }
 }
 
@@ -192,11 +192,50 @@ pub(super) fn refresh(
     let field = doc.pointer_mut(MODELS).ok_or(EditError::Changed)?;
     *field = models;
     last.insert(MODELS.into(), fingerprint(Some(field)));
-    pretty(&doc)
+    pretty(Some(current), doc)
 }
 
-fn pretty(doc: &Value) -> Result<String, EditError> {
-    Ok(serde_json::to_string_pretty(doc).map_err(|_| EditError::Invalid)? + "\n")
+// serde_json's preserve_order feature changes Value throughout the daemon.
+// Keep insertion order local to these files, including objects inside arrays.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum Ordered {
+    Object(indexmap::IndexMap<String, Self>),
+    Array(Vec<Self>),
+    Leaf(Value),
+}
+
+impl Ordered {
+    fn update(&mut self, next: Value) {
+        match (self, next) {
+            (Self::Object(fields), Value::Object(mut values)) => {
+                fields.retain(|key, field| {
+                    if let Some(value) = values.remove(key) {
+                        field.update(value);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                fields.extend(
+                    values
+                        .into_iter()
+                        .map(|(key, value)| (key, Self::Leaf(value))),
+                );
+            }
+            // Arrays are never routing fields. Keep their complete original
+            // contents, including the order of keys within each element.
+            (Self::Array(_), Value::Array(_)) => {}
+            (field, next) => *field = Self::Leaf(next),
+        }
+    }
+}
+
+fn pretty(current: Option<&str>, doc: Value) -> Result<String, EditError> {
+    let mut ordered: Ordered =
+        serde_json::from_str(current.unwrap_or("{}")).map_err(|_| EditError::Invalid)?;
+    ordered.update(doc);
+    Ok(serde_json::to_string_pretty(&ordered).map_err(|_| EditError::Invalid)? + "\n")
 }
 
 /// Paths are fixed JSON pointers made of plain object keys. Prune only
@@ -213,12 +252,12 @@ fn set_field(
         let old = original.and_then(|v| v.get(key));
         set_field(child, old, rest, next)?;
         if old.is_none() && child.as_object().is_some_and(|obj| obj.is_empty()) {
-            map.shift_remove(key);
+            map.remove(key);
         }
     } else if let Some(value) = next {
         map.insert(path.into(), value);
     } else {
-        map.shift_remove(path);
+        map.remove(path);
     }
     Ok(())
 }

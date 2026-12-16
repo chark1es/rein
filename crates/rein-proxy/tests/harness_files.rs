@@ -589,7 +589,7 @@ async fn routing_preserves_json_key_order() {
     write(
         home,
         CLAUDE,
-        r#"{"zebra":1,"env":{"ANTHROPIC_API_KEY":"old","zulu":1,"alpha":2},"beta":2}"#,
+        r#"{"zebra":1,"env":{"ANTHROPIC_API_KEY":"old","zulu":1,"alpha":2},"beta":2,"array":[{"zulu2":1,"alpha2":2}]}"#,
     );
     service
         .set_harness_override(&id, HarnessKind::ClaudeCode, true, None)
@@ -598,6 +598,17 @@ async fn routing_preserves_json_key_order() {
     let routed = read(home, CLAUDE);
     assert!(routed.find("zebra") < routed.find("beta"));
     assert!(routed.find("zulu") < routed.find("alpha"));
+    assert!(routed.find("zulu2") < routed.find("alpha2"));
+    write(
+        home,
+        CLAUDE,
+        &routed.replace(r#""beta": 2"#, r#""beta": 3"#),
+    );
+    service.remove_profile(&id).await.unwrap();
+    let restored = read(home, CLAUDE);
+    assert!(restored.find("zebra") < restored.find("beta"));
+    assert!(restored.find("zulu") < restored.find("alpha"));
+    assert!(restored.find("zulu2") < restored.find("alpha2"));
 }
 
 #[tokio::test]
