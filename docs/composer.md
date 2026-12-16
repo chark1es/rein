@@ -28,7 +28,8 @@ ending at a line; the last message stays readable above it.
   right. In one row `⌘⇧A` still opens the permission menu straight away. The text alone decides
   which layout shows, never focus, and the box goes back to one row only when the text would fit
   it with room to spare, so it does not jump back and forth while you type. A change of width
-  (the screen turning, the microphone's timer coming and going) is weighed again the same way. After **Enhance prompt**, the two rows stay until your next edit so **Undo prompt
+  (the screen turning, the microphone's timer coming and going) is weighed again the same way.
+  After **Enhance prompt**, the two rows stay until your next edit so **Undo prompt
   enhancement** stays in reach. Enhance needs the second row: a one-line reply has no room for it.
 - **Send is always there**, a filled circle that stays faint until there is something to send.
   While a turn runs it queues or steers as the follow-up setting says, and shows which. Editing a
