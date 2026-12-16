@@ -44,7 +44,12 @@ vi.mock("@/features/harnesses/harnessStore", () => {
 });
 
 import type { TitleModelMode } from "@/gen";
-import { AddGenerator, ModePicker, ThreadSettings } from "./TextGenerationSettings";
+import {
+  AddGenerator,
+  ModePicker,
+  TextGenerationScope,
+  ThreadSettings,
+} from "./TextGenerationSettings";
 import { resetTextGenerationForTests } from "./textGenerationStore";
 
 await ensureNamespaces(["settings"]);
@@ -179,6 +184,23 @@ describe("the add-generator form", () => {
     resetComputerStoresForTests();
     mocks.request.mockReset();
     resetTextGenerationForTests();
+  });
+
+  it("names the section's own computer as where its key is stored", () => {
+    const orionClient = { request: vi.fn(() => new Promise(() => undefined)) };
+    render(
+      <TextGenerationScope
+        part={{
+          computer: { key: "orion", name: "orion", seed: "orion", online: true, front: false },
+          client: orionClient as never,
+          slice: () => undefined,
+        }}
+      >
+        <AddGenerator />
+      </TextGenerationScope>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Add generator/ }));
+    expect(screen.getByText(/on orion/)).toBeTruthy();
   });
 
   function fill(name: string, baseUrl: string, model: string, key: string) {

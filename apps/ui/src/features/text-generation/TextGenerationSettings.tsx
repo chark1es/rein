@@ -59,11 +59,13 @@ const FOLLOW_THREAD = "thread" as const;
 const KINDS: TextGeneratorKind[] = ["open_ai_compatible", "anthropic"];
 
 function useHostName(): string {
+  // A computer's section names that computer: a key is stored where it is sent.
+  const section = useContext(TextGenerationHostContext);
   const { t } = useTranslation(["settings", "common"]);
   const name = useApp((state) =>
     state.localHostId ? (state.hosts[state.localHostId]?.name ?? null) : null,
   );
-  return name ?? t("textGeneration.thisHost");
+  return section ?? name ?? t("textGeneration.thisHost");
 }
 
 function kindLabel(kind: TextGeneratorKind): string {
@@ -687,6 +689,9 @@ export function ThreadSettings({ children }: { children?: ReactNode }) {
 /** The harness store of the computer a text-generation section is for. */
 const TextGenerationHarnessContext = createContext<HarnessStore | null>(null);
 
+/** The name of the computer a text-generation section is for. */
+const TextGenerationHostContext = createContext<string | null>(null);
+
 export function TextGenerationScope({
   part,
   children,
@@ -705,7 +710,9 @@ export function TextGenerationScope({
   return (
     <TextGenerationStoreContext.Provider value={store}>
       <TextGenerationHarnessContext.Provider value={harnesses}>
-        {children}
+        <TextGenerationHostContext.Provider value={part.computer.name}>
+          {children}
+        </TextGenerationHostContext.Provider>
       </TextGenerationHarnessContext.Provider>
     </TextGenerationStoreContext.Provider>
   );
