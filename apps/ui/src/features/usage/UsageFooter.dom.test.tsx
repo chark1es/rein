@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Usage } from "@/gen";
@@ -225,5 +225,25 @@ describe("the usage footer", () => {
     const row = container.querySelector(".q-usage-foot");
     const parts = row?.querySelectorAll(":scope > :not([data-slot='tooltip-content'])") ?? [];
     expect(Array.from(parts, (node) => node.classList[0])).toEqual(["q-foot-stats", "q-ctxmeter"]);
+  });
+
+  it("opens every stat with a tap, for a touch screen that has no hover", async () => {
+    mock.threads.thread_1 = {
+      usage: usage({ input_tokens: 9_000, output_tokens: 3_400, cost_micros: 210_000, tps: 48 }),
+      ttft_ms: 640,
+    };
+
+    const { container } = render(<UsageFooter threadId="thread_1" />);
+    const stats = container.querySelector<HTMLButtonElement>("button.q-foot-stats");
+    expect(stats).not.toBeNull();
+    const tip = () => document.querySelector(".q-foot-tip");
+    expect(tip()).toBeNull();
+    // A tap is a press: it opens the list of every stat, a second one closes it.
+    fireEvent.click(stats as HTMLButtonElement);
+    await waitFor(() => expect(tip()).not.toBeNull());
+    const lines = Array.from(tip()?.children ?? [], (node) => node.textContent);
+    expect(lines).toEqual(["12.4K tokens", "$0.21 est.", "48 tok/s", "0s active", "TTFT 640ms"]);
+    fireEvent.click(stats as HTMLButtonElement);
+    await waitFor(() => expect(tip()).toBeNull());
   });
 });

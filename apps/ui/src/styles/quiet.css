@@ -3832,6 +3832,16 @@ dl.q-tool-io-in {
 .q-foot-stats {
   display: flex;
   flex: 1 1 auto;
+  min-width: 0;
+  appearance: none;
+  background: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  text-align: start;
+  white-space: nowrap;
+  cursor: default;
   color: var(--fg-3);
   border-radius: 4px;
   outline: none;

@@ -108,7 +108,8 @@ export function isMeaningfulEstimate(estimated: number, total: number): boolean 
  * not fit drops below the line, out of sight (quiet.css `.q-foot-stats`).
  * So the order here is the order they give way, from the end: first-token
  * time first, then active time, rate and cost; the tokens always stay. The
- * tooltip lists every stat, so one that gave way is a hover or a focus away.
+ * tooltip lists every stat, so one that gave way is a hover, a focus or (on
+ * a touch screen, which has no hover) a tap away.
  */
 export function UsageStats({ usage }: { usage: ThreadUsage }) {
   const { t } = useTranslation("usage");
@@ -146,16 +147,8 @@ export function UsageStats({ usage }: { usage: ThreadUsage }) {
     </span>
   );
   return (
-    <Tooltip type="description" onOpenChange={setOpen}>
-      <TooltipTrigger
-        render={
-          <span
-            className="q-foot-stats q-num"
-            // biome-ignore lint/a11y/noNoninteractiveTabindex: the stats that gave way need a keyboard path
-            tabIndex={0}
-          />
-        }
-      >
+    <Tooltip type="description" toggleable onOpenChange={setOpen}>
+      <TooltipTrigger render={<button type="button" className="q-foot-stats q-num" />}>
         <span data-stat="tokens">{tokens}</span>
         <span className="more">
           {rest.map((stat) => (
