@@ -32,6 +32,12 @@ import {
   sshComputers,
   startSshComputers,
 } from "@/features/ssh/sshComputers";
+import { createWslClient } from "@/features/wsl/wslClient";
+import {
+  connectableWslDistros,
+  onWslComputersChange,
+  startWslStore,
+} from "@/features/wsl/wslStore";
 import type { MachineSummary } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import {
@@ -60,6 +66,8 @@ import {
   machineKeyFor,
   sshIdOf,
   sshMachineKey,
+  wslDistroOf,
+  wslMachineKey,
 } from "@/lib/store/machines";
 import { readActiveRemote, rememberRemote, remoteDescriptor } from "./active";
 import { machineTrusted, type TrustInput } from "./machineReach";
@@ -79,6 +87,12 @@ export type WantedInput = TrustInput & {
    * the SSH computer (ADR-142).
    */
   overSsh?: ReadonlySet<string>;
+  /**
+   * Account machines the desktop already reaches directly over WSL loopback
+   * (ADR-164): the desktop keeps the fast direct path and skips dialing the
+   * same machine a second time through the relay.
+   */
+  overWsl?: ReadonlySet<string>;
 };
 
 /** The account's computers this device keeps connected. */
@@ -89,6 +103,7 @@ export function wantedAccountMachines(input: WantedInput): MachineSummary[] {
     if (input.removed.has(machine.id)) return false;
     if (input.ownMachineId !== null && machine.id === input.ownMachineId) return false;
     if (input.overSsh?.has(machine.id)) return false;
+    if (input.overWsl?.has(machine.id)) return false;
     return machineTrusted(input, machine);
   });
 }
@@ -173,6 +188,27 @@ function clientFactory(machine: MachineSummary): () => ReinClient {
 
 /** The daemon key each SSH computer's client was made for. */
 const sshDaemonKeys = new Map<MachineKey, string>();
+/** The loopback wsUrl+token each direct WSL client was made for (ADR-164). */
+const wslEndpoints = new Map<MachineKey, string>();
+
+/**
+ * The account machines this device also reaches directly over WSL loopback
+ * (ADR-164), by the machine id each WSL daemon said hello as.
+ */
+export function machinesOverWsl(state: AppState = getState()): Map<string, MachineKey> {
+  const ids = new Map<string, MachineKey>();
+  for (const key of connectedMachines(state)) {
+    if (wslDistroOf(key) === null) continue;
+    const reported =
+      key === state.focus ? state.daemonMachineId : state.elsewhere[key]?.daemonMachineId;
+    if (reported && !ids.has(reported)) ids.set(reported, key);
+  }
+  return ids;
+}
+
+function wslMachineIds(): Set<string> {
+  return new Set(machinesOverWsl().keys());
+}
 
 /**
  * The account machines each connected SSH computer's daemon says it is, from
@@ -243,6 +279,23 @@ export function syncMachines(): void {
     if (sshIdOf(key) !== null && !ssh.has(key)) releaseMachine(key);
   }
 
+  // Installed WSL distributions on Windows (ADR-164): each running non-primary
+  // distro gets a direct loopback connection on its own port.
+  const wsl = new Set<MachineKey>();
+  for (const distro of connectableWslDistros()) {
+    const key = wslMachineKey(distro.name);
+    wsl.add(key);
+    const sig = `${distro.wsUrl}\n${distro.token}`;
+    const known = wslEndpoints.get(key);
+    if (known !== undefined && known !== sig) releaseMachine(key);
+    wslEndpoints.set(key, sig);
+    keepMachine(key, { name: distro.name }, () => createWslClient(distro.wsUrl, distro.token));
+  }
+  for (const key of [...wslEndpoints.keys()]) if (!wsl.has(key)) wslEndpoints.delete(key);
+  for (const key of connectedMachines(getState())) {
+    if (wslDistroOf(key) !== null && !wsl.has(key)) releaseMachine(key);
+  }
+
   // The desktop's own daemon is on the account too. Until it names itself on
   // a first start, the account's machines wait a moment, so it is never
   // reached twice.
@@ -271,6 +324,7 @@ export function syncMachines(): void {
     removed,
     ownMachineId: own,
     overSsh: sshMachineIds(),
+    overWsl: wslMachineIds(),
     fixtures,
   });
 
@@ -296,7 +350,7 @@ export function syncMachines(): void {
       // The computer in front is also connected over SSH (ADR-142): that
       // connection, which already said hello, comes to the front, and the
       // account's goes, so the computer is never connected twice.
-      const twin = machinesOverSsh().get(machineId);
+      const twin = machinesOverSsh().get(machineId) ?? machinesOverWsl().get(machineId);
       if (twin !== undefined && focusMachine(twin)) {
         releaseMachine(key);
         continue;
@@ -378,6 +432,7 @@ export function startMachineSync(): void {
   let lastOwn: string | null = null;
   let lastKeys = "";
   let lastOverSsh = "";
+  let lastOverWsl = "";
   store.subscribe(() => {
     const state = getState();
     const own =
@@ -386,20 +441,27 @@ export function startMachineSync(): void {
         : (state.elsewhere[LOCAL_MACHINE]?.daemonMachineId ?? null);
     if (state.focus === lastFocus && state.elsewhere === lastElsewhere && own === lastOwn) return;
     const keys = Object.keys(state.elsewhere).join(",");
-    // An SSH computer's hello naming its account machine (ADR-142).
+    // An SSH or WSL computer's hello naming its account machine (ADR-142, ADR-164).
     const overSsh = [...sshMachineIds()].sort().join(",");
+    const overWsl = [...wslMachineIds()].sort().join(",");
     const changed =
-      state.focus !== lastFocus || own !== lastOwn || keys !== lastKeys || overSsh !== lastOverSsh;
+      state.focus !== lastFocus ||
+      own !== lastOwn ||
+      keys !== lastKeys ||
+      overSsh !== lastOverSsh ||
+      overWsl !== lastOverWsl;
     lastFocus = state.focus;
     lastElsewhere = state.elsewhere;
     lastOwn = own;
     lastKeys = keys;
     lastOverSsh = overSsh;
+    lastOverWsl = overWsl;
     // Only a background computer's threads moved: nothing to decide.
     if (changed) schedule();
   });
   onRemovedMachinesChange(schedule);
   onSshComputersChange(schedule);
+  onWslComputersChange(schedule);
   // A key Pair again replaced is revoked over the session of the key that
   // replaced it, on the first connect where that works (ADR-142).
   onMachineReady((key) => {
@@ -408,6 +470,7 @@ export function startMachineSync(): void {
     if (id !== null && client) void revokeRetiredSshKeys(id, client).catch(() => undefined);
   });
   startSshComputers();
+  startWslStore();
   schedule();
 }
 

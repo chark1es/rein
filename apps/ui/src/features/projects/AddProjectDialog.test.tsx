@@ -21,7 +21,7 @@ const appState: {
   elsewhere: Record<string, unknown>;
   machines: Record<string, { name: string }>;
   localHostId: string;
-  hosts: Record<string, { name: string }>;
+  hosts: Record<string, { name: string; platform?: string }>;
   connection: { status: string };
 } = {
   ui: { addProjectOpen: true },
@@ -699,5 +699,29 @@ describe("each computer's folders (ADR-134)", () => {
     // Nothing to add from until the studio answers, so Add cannot send a
     // Mac folder to the studio.
     expect(result.current.listing).toBeNull();
+  });
+
+  it("translates Windows paths before browsing a WSL host (ADR-164)", async () => {
+    appState.hosts = { host_box: { name: "Ubuntu", platform: "wsl:Ubuntu" } };
+    projectsStore.browseDirectories.mockImplementation(async (path) =>
+      listing(path ?? "/home/alice"),
+    );
+    render(<AddProjectDialog />);
+    const input = await screen.findByLabelText("Folder path");
+    await waitFor(() => expect((input as HTMLInputElement).value).toBe("~/code"));
+    fireEvent.change(input, { target: { value: "C:\\Users\\alice\\repo" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(projectsStore.browseDirectories).toHaveBeenCalledWith(
+        "/mnt/c/Users/alice/repo",
+        undefined,
+      ),
+    );
+    fireEvent.change(input, { target: { value: "\\\\wsl.localhost\\Ubuntu\\home\\alice\\app" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(projectsStore.browseDirectories).toHaveBeenCalledWith("/home/alice/app", undefined),
+    );
+    appState.hosts = { host_box: { name: "box" } };
   });
 });

@@ -2,7 +2,7 @@
 import { cleanup, createEvent, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { useFileDrop } from "./useFileDrop";
+import { extractDroppedPaths, fileUriToPath, useFileDrop } from "./useFileDrop";
 
 function Target({ addFiles }: { addFiles: (files: File[]) => void }) {
   const drop = useFileDrop(true, addFiles);
@@ -52,5 +52,22 @@ describe("useFileDrop", () => {
     expect(claimed("drop", target, text)).toBe(false);
     expect(target.textContent).toBe("idle");
     expect(addFiles).not.toHaveBeenCalled();
+  });
+
+  it("translates dropped Windows file URIs and folders when targeting a WSL computer", () => {
+    expect(fileUriToPath("file:///C:/Users/alice/my%20repo")).toBe("C:\\Users\\alice\\my repo");
+    expect(fileUriToPath("file://wsl.localhost/Debian/home/alice/app")).toBe(
+      "\\\\wsl.localhost\\Debian\\home\\alice\\app",
+    );
+    const paths = extractDroppedPaths(
+      {
+        getData: (type: string) =>
+          type === "text/uri-list"
+            ? "file:///C:/Users/alice/repo\r\nfile://wsl.localhost/Debian/home/alice/notes"
+            : "",
+      },
+      "Debian",
+    );
+    expect(paths).toEqual(["/mnt/c/Users/alice/repo", "/home/alice/notes"]);
   });
 });

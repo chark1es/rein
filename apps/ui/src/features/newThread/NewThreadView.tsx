@@ -74,6 +74,7 @@ import {
 } from "@/features/threads/groups";
 import { useThreadSettings } from "@/features/threads/settings";
 import { DictationButton } from "@/features/voice/DictationButton";
+import { wslDistroFromPlatform } from "@/features/wsl/wslPaths";
 import type { HarnessKind, HostId, ProtoError, RuntimeMode } from "@/gen";
 import { useIsPhone, useMediaQuery } from "@/hooks/use-media-query";
 import { draftPrompts } from "@/lib/composerHistory";
@@ -780,8 +781,16 @@ export function NewThreadView() {
     offline ? t("newThread.reconnectToAttach") : t("newThread.pickHostFirst"),
     { selection: preset, ready: captureReady },
   );
-  // Files dragged onto the draft attach, as in a thread's composer.
-  const fileDrop = useFileDrop(!offline && Boolean(boundHost), attachments.addFiles);
+  // Files dragged onto the draft attach, as in a thread's composer. Dropped
+  // folders/Windows paths translate to WSL paths when targeting a WSL host.
+  const boundHostWslDistro = wslDistroFromPlatform(selectedHost?.platform);
+  const fileDrop = useFileDrop(!offline && Boolean(boundHost), attachments.addFiles, {
+    wslDistro: boundHostWslDistro,
+    onDropPaths: (paths) => {
+      const joined = paths.join(" ");
+      showText(prompt ? `${prompt.trimEnd()} ${joined}` : joined);
+    },
+  });
 
   const rootRef = useRef<HTMLFieldSetElement | null>(null);
   const [hostPickerOpen, setHostPickerOpen] = useState(false);
