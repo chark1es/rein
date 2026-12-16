@@ -13465,3 +13465,43 @@ sidebar beside them.
 - A daemon without memory still hides Settings → Memory (ADR-085), so nothing new appears there.
 - Any later page that belongs to Settings joins `isSettingsRoute` rather than adding its own
   checks to the sidebar and the Esc handler.
+
+## ADR-177: A full context window can hand the same turn to a fresh session
+
+**Status** Accepted
+
+### Context
+
+A native session can run out of room even when the next message fits on its
+own. The import, switch, fork and rewind paths already share a portable history
+builder (ADR-045, ADR-048, ADR-049, ADR-050). Reading completed messages alone
+lost interrupted replies and the results that explain what the agent tried.
+
+### Decision
+
+The daemon folds visible deltas and completions by turn and item, applies
+rewind cuts and excludes undelivered messages. It passes only attributed text
+and short tool outcomes to one selector. Recent conversation takes precedence
+over bulk activity. The budget counts the request intact and also respects the
+model window (ADR-079). Missing entries point to a bounded, read-only
+`thread_read` on the session's own MCP scope (ADR-046). Redaction precedes
+pagination. A fork reads its own copy.
+
+Codex can take the selection via `thread/inject_items`. Only JSON-RPC method
+not found permits fallback to the attributed text used by the other harnesses.
+After a timeout the provider may already have injected the messages.
+
+A prompt refusal or failed turn with a context error can replace the session
+once. The running dispatch keeps its turn id, permission ceiling, grant, original
+request and attachments. The daemon clears the old resume id durably and sends
+the history through normal delivery. A Stop, stale session, or second refusal
+cannot start another recovery. Session-owned background work prevents the
+replacement. Independent threads and terminals continue on their own.
+
+### Consequences
+
+The transcript records one system message using the existing wire format.
+Older clients can read its English text. New clients localize the note and the
+advice for a request too large on its own or work still running. The estimate
+is conservative. If a second attempt runs out of context, the person sees the
+harness error.

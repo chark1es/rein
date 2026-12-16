@@ -16,6 +16,9 @@ All notable changes to rein are recorded here. The format follows
   on the phone. Open it from Settings → Memory → Open Memory, or ⌘K → Memory; the Settings
   sidebar stays beside it with Memory marked, and on a phone it opens from the Settings tab with a
   way back to Memory settings. Links from threads work as before.
+- **Full conversations can continue in a fresh session.** rein tries your request once more
+  with recent history, including partial replies and command outcomes. After a handoff the agent
+  can look up missing messages in the same thread.
 
 ### Fixed
 
