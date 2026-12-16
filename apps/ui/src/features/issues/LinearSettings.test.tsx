@@ -16,7 +16,7 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 
 vi.mock("@/features/projects/store", () => ({
-  useProjects: (selector: (state: never) => unknown) =>
+  useProjects: (selector: (state: Record<string, unknown>) => unknown) =>
     selector({
       projects: [
         {
