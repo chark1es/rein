@@ -153,6 +153,8 @@ describe("ModelSelector", () => {
       openPanel();
       const panel = await screen.findByRole("dialog", { name: "Model" });
       expect(panel.getAttribute("data-presentation")).toBe("sheet");
+      // A swipe on the header must reach the SDK's scroll-snap viewport.
+      expect(panel.classList.contains("data-[driver=scroll-snap]:overscroll-auto!")).toBe(true);
       const row = within(panel).getByRole("option", { name: /Model B/ });
       await act(async () => {
         fireEvent(row, new PointerEvent("click", { bubbles: true, pointerType: "touch" }));

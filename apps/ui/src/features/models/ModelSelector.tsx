@@ -386,7 +386,8 @@ export function ModelSelector({
         className={cn(
           "flex w-[38rem] flex-col overflow-hidden p-0 whitespace-normal",
           sheetSurface,
-          "data-[presentation=sheet]:px-0 data-[presentation=sheet]:pt-0",
+          // Override the SDK’s inline containment so a header swipe can scroll its snap viewport.
+          "data-[driver=scroll-snap]:overscroll-auto! data-[presentation=sheet]:px-0 data-[presentation=sheet]:pt-0",
         )}
         onKeyDown={onKeyDown}
         // Straight into the search, as T3 Code opens its picker.
