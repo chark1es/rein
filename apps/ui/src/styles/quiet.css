@@ -3744,9 +3744,14 @@ dl.q-tool-io-in {
 }
 /* Runs on the composer's content edges: its text column on the left and its
    send button's edge on the right. */
-/* Where the thread runs, under the composer: host and harness on the left,
-   branch on the right. The branch ellipsizes first, then the host. */
+/* The one row under the composer: where the
+   thread runs on the left, the stats in the free space after it, and the
+   memory chip, context meter and branch on the right. It never wraps: the
+   stats give way first (.q-foot-stats), then the meter's label, then the
+   computer's name, by the container queries below. Only then does the branch
+   ellipsize, then the computer's name. */
 .q-ctx-foot {
+  container: q-foot / inline-size;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -3774,8 +3779,9 @@ dl.q-tool-io-in {
   flex: 0 10 auto;
   min-width: 48px;
 }
+/* The harness gives way only after the branch and the computer's name. */
 .q-ctx-foot > .hn {
-  flex: 0 1 auto;
+  flex: 0 0.01 auto;
 }
 .q-ctx-foot > .grow {
   flex: 1 1 12px;
@@ -3785,20 +3791,94 @@ dl.q-tool-io-in {
   gap: 4px;
   min-width: 48px;
 }
+@container q-foot (max-width: 560px) {
+  .q-ctx-foot .q-ctxmeter > .lbl {
+    display: none;
+  }
+}
+@container q-foot (max-width: 520px) {
+  .q-ctx-foot > .hst {
+    min-width: 0;
+    flex: none;
+  }
+  .q-ctx-foot > .hst > .nm {
+    display: none;
+  }
+}
+/* The phone's footer: the stats, then the context meter at the far edge. */
 .q-usage-foot {
+  container: q-foot / inline-size;
   display: flex;
+  align-items: center;
   gap: 14px;
   white-space: nowrap;
   font-size: 12px;
+  line-height: 16px;
   color: var(--fg-3);
   padding: 0 10px 0 14px;
 }
-.q-usage-foot .grow {
-  flex: 1;
+@container q-foot (max-width: 300px) {
+  .q-usage-foot .q-ctxmeter > .lbl {
+    display: none;
+  }
+}
+/* The thread's stats take the row's free space and no more: the tokens
+   always show, and the rest sit on a line as tall as the text, where a stat
+   that does not fit wraps below, out of sight. The rest's own width never
+   asks the row for room (contain), so the stats only ever give way, from the
+   end of the list (UsageStats orders them); they never push the branch or
+   the computer's name to ellipsize. */
+.q-foot-stats {
+  display: flex;
+  flex: 1 1 auto;
+  color: var(--fg-3);
+  border-radius: 4px;
+  outline: none;
+}
+.q-foot-stats:focus-visible {
+  box-shadow: 0 0 0 2px var(--focus);
+}
+.q-foot-stats > [data-stat] {
+  flex: none;
+}
+.q-foot-stats > .more {
+  flex: 1 1 0;
+  min-width: 0;
+  contain: inline-size;
+  display: flex;
+  flex-wrap: wrap;
+  height: 16px;
+  overflow: hidden;
+}
+/* A margin, not a gap, so the line takes no room once every stat in it has
+   given way. */
+.q-foot-stats > .more > span {
+  margin-left: 12px;
+}
+/* The first item on a flex line never wraps: it would overflow and show
+   clipped. An empty first item holds the line, so every stat can give way. */
+.q-foot-stats > .more::before {
+  content: "";
+  width: 0;
+  height: 16px;
+}
+.q-ctx-foot > .q-foot-stats {
+  margin-left: 8px;
+}
+/* The stats tooltip: every stat on its own line, then the estimate's note. */
+.q-foot-tip {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.q-foot-tip > .hint {
+  margin-top: 4px;
+  color: var(--fg-3);
 }
 /* Context meter: label, a hairline that fills, tokens against the window. */
 .q-ctxmeter {
   --ctx-tone: var(--fg-3);
+  color: var(--fg-3);
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -3815,6 +3895,14 @@ dl.q-tool-io-in {
 }
 .q-ctxmeter:focus-visible {
   box-shadow: 0 0 0 2px var(--focus);
+}
+.q-ctx-foot > .q-mem-ind,
+.q-ctx-foot > .q-ctxmeter,
+.q-usage-foot > .q-ctxmeter {
+  flex: none;
+}
+.q-ctx-foot > .q-ctxmeter {
+  margin-left: 6px;
 }
 .q-ctxbar {
   position: relative;
@@ -7156,17 +7244,10 @@ dl.q-tool-io-in {
     border-radius: 12px;
     padding: 4px 10px 4px 12px;
   }
-  /* The stats read from the dock's edge, and the context meter sits on its
-     own line under them, aligned with them rather than centred. */
+  /* The stats read from the dock's edge; the context meter keeps the far
+     edge of the same line. */
   .q-usage-foot {
-    font-size: 12px;
-    justify-content: flex-start;
-    flex-wrap: wrap;
-    row-gap: 4px;
     padding: 0 4px;
-  }
-  .q-usage-foot > .q-ctxmeter {
-    flex-basis: 100%;
   }
   .q-dock .q-ph-ask,
   .q-dock .q-composer,

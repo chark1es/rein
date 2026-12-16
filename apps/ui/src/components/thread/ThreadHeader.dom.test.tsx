@@ -224,6 +224,39 @@ describe("ThreadContextBar", () => {
     render(<ThreadContextBar summary={summary} host={undefined} />);
     expect(document.querySelector(".q-ctx-foot .br")).toBeNull();
   });
+
+  it("is one row: where it runs, the stats, the context meter and the branch", () => {
+    // The desktop dock used to stack the usage stats in a second row under
+    // this one; now both live in this row and nowhere else.
+    const running: ThreadSummary = {
+      ...summary,
+      branch: "feat/footer",
+      usage: { ...summary.usage, input_tokens: 9_000, output_tokens: 3_400, tps: 42 },
+      ttft_ms: 640,
+      context_window: 200_000,
+      context_tokens: 80_000,
+    };
+    const before = getState().threads;
+    act(() =>
+      store.setState({ ...getState(), threads: { ...before, [running.thread_id]: running } }),
+    );
+    try {
+      render(<ThreadContextBar summary={running} host={undefined} />);
+      const rows = document.querySelectorAll(".q-ctx-foot");
+      expect(rows).toHaveLength(1);
+      const row = rows[0] as HTMLElement;
+      expect(
+        Array.from(
+          row.querySelectorAll(":scope > :not([data-slot='tooltip-content'], .q-sep)"),
+        ).map((child) => child.classList[0]),
+      ).toEqual(["hst", "hn", "q-foot-stats", "q-ctxmeter", "br"]);
+      expect(row.querySelector('[data-stat="tokens"]')?.textContent).toBe("12.4K tokens");
+      expect(row.querySelector(".q-ctxmeter")?.textContent).toContain("80K / 200K");
+      expect(document.querySelector(".q-usage-foot")).toBeNull();
+    } finally {
+      act(() => store.setState({ ...getState(), threads: before }));
+    }
+  });
 });
 
 describe("ViewCluster", () => {

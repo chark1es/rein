@@ -3,6 +3,16 @@
 All notable changes to rein are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses semantic versioning.
 
+## Unreleased
+
+### Changed
+
+- **One row under the composer.** A thread's computer, harness, stats, context meter and branch now
+  share one line under the composer instead of two. When the thread pane is narrow, the stats give
+  way one at a time (time to first token first, the token total last), then the meter's label and
+  the computer's name; hover or focus the stats to see all of them. The phone's footer is one line
+  too, with the context meter at its end.
+
 ## 2.7.0 — 2026-12-15
 
 The right panel gets a real browser and a device viewer, and you can add another computer over

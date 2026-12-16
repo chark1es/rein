@@ -201,4 +201,29 @@ describe("the usage footer", () => {
     expect(screen.getByText("12.3K")).toBeTruthy();
     expect(container.querySelector(".q-ctxbar")).toBeNull();
   });
+
+  it("puts the stats in the order they give way, the tokens kept apart", () => {
+    // The row never wraps: stats past the free space drop out of sight from
+    // the end of the list, so first-token time goes first, then active time,
+    // rate and cost. The tokens sit outside that list and always show.
+    mock.threads.thread_1 = {
+      usage: usage({ input_tokens: 9_000, output_tokens: 3_400, cost_micros: 210_000, tps: 48 }),
+      ttft_ms: 640,
+      context_window: 200_000,
+      context_tokens: 80_000,
+    };
+
+    const { container } = render(<UsageFooter threadId="thread_1" />);
+    const stats = container.querySelector(".q-foot-stats");
+    expect(stats?.firstElementChild?.getAttribute("data-stat")).toBe("tokens");
+    expect(
+      Array.from(stats?.querySelectorAll(".more > [data-stat]") ?? [], (node) =>
+        node.getAttribute("data-stat"),
+      ),
+    ).toEqual(["cost", "rate", "active", "ttft"]);
+    // One line on the phone too: the meter follows the stats in the same row.
+    const row = container.querySelector(".q-usage-foot");
+    const parts = row?.querySelectorAll(":scope > :not([data-slot='tooltip-content'])") ?? [];
+    expect(Array.from(parts, (node) => node.classList[0])).toEqual(["q-foot-stats", "q-ctxmeter"]);
+  });
 });
