@@ -334,6 +334,7 @@ pub struct ViewerEntry {
 
 /// A PTY session.
 pub struct Session {
+    pub(super) workload: Mutex<Option<super::workload::Workload>>,
     id: TerminalId,
     stream_id: u32,
     thread_id: Option<ThreadId>,
@@ -459,6 +460,7 @@ impl Session {
         let killer = child.clone_killer();
         let (output, _) = broadcast::channel(OUTPUT_RING_CAPACITY);
         Self {
+            workload: Mutex::new(None),
             id,
             stream_id,
             thread_id,
@@ -825,6 +827,7 @@ impl Session {
         if self.exit_notified.swap(true, Ordering::SeqCst) {
             return;
         }
+        lock(&self.workload).take();
         self.exited.send_replace(Some(exit.clone()));
         let notice = TerminalExitNotice {
             terminal_id: self.id.clone(),
@@ -1122,6 +1125,7 @@ impl Session {
         // own pid on Unix, so the close never waits for the child lock the
         // reader thread may take inside `finish`'s reap.
         self.end_shell();
+        lock(&self.workload).take();
         if let Some(pgid) = self.process_group {
             self.signals.group(pgid, Signal::Kill);
         }

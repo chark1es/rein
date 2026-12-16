@@ -6400,6 +6400,17 @@ fn journaled_item_at(item: &crate::journal::JournaledItem) -> Option<DateTime<Ut
 }
 
 impl ThreadManager {
+    pub(crate) fn workload_family(&self, id: &ThreadId) -> ThreadId {
+        let parent = self
+            .inner
+            .family_parents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .cloned();
+        self.inner.family_root(id, parent.as_ref())
+    }
+
     /// Opens the manager and restores durable thread projections.
     pub async fn open(
         journal: Arc<dyn Journal>,
@@ -18423,14 +18434,20 @@ impl Inner {
     /// used.
     async fn start_native_fork(
         &self,
+        family: String,
         harness: Arc<dyn rein_harness::Harness>,
         spec: rein_harness::SessionSpec,
         snapshot: Option<rein_harness::InstanceSnapshot>,
         deadline: tokio::time::Instant,
     ) -> Result<Box<dyn rein_harness::HarnessSession>, StartFailure> {
         let kind = harness.kind();
-        let mut task =
-            tokio::spawn(async move { harness.start_session_with(spec, snapshot).await });
+        let mut task = tokio::spawn(async move {
+            rein_harness::agent_process::in_family(
+                family,
+                harness.start_session_with(spec, snapshot),
+            )
+            .await
+        });
         match tokio::time::timeout_at(deadline, &mut task).await {
             Ok(Ok(Ok(session))) => Ok(session),
             Ok(Ok(Err(error))) => Err(StartFailure::Failed(error)),
@@ -18633,6 +18650,26 @@ impl Inner {
         if let Some(mut retiring) = retiring {
             let _ =
                 tokio::time::timeout(RETIRING_SESSION_WAIT, retiring.wait_for(|done| *done)).await;
+        }
+        // Keep the durable turn in its startup slot under host pressure.
+        // No fork window, MCP token, session lock or process is held while
+        // waiting. A Stop, restart or shutdown still invalidates this claim.
+        if rein_harness::resources::under_pressure() {
+            tracing::warn!(%thread_id, "waiting for workload CPU or memory capacity");
+            while rein_harness::resources::under_pressure() {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let mut record = handle.lock().await;
+                if record.closed
+                    || self.closed.load(Ordering::Relaxed)
+                    || !record.session.is_starting(generation)
+                {
+                    return;
+                }
+                if record.active.is_none() {
+                    record.session = SessionSlot::None;
+                    return;
+                }
+            }
         }
         // A fork's one native attempt is decided when the fork is made, and
         // re-checked here, at its first start: a native fork is a copy of the
@@ -18973,8 +19010,13 @@ impl Inner {
         // here, and the startup waits for it after writing the prompt.
         let mut fork_confirmation: Option<tokio::sync::watch::Sender<bool>> = None;
         let mut fork_confirmed: Option<tokio::sync::watch::Receiver<bool>> = None;
+        let family = {
+            let record = handle.lock().await;
+            self.family_root(&thread_id, record.meta.parent_thread_id.as_ref())
+                .to_string()
+        };
         let started = if native_attempt {
-            self.start_native_fork(harness, spec, snapshot, fork_copy_deadline)
+            self.start_native_fork(family, harness, spec, snapshot, fork_copy_deadline)
                 .await
                 .inspect(|_| {
                     let (confirm, confirmed) = tokio::sync::watch::channel(false);
@@ -18982,10 +19024,12 @@ impl Inner {
                     fork_confirmed = Some(confirmed);
                 })
         } else {
-            harness
-                .start_session_with(spec, snapshot)
-                .await
-                .map_err(StartFailure::Failed)
+            rein_harness::agent_process::in_family(
+                family,
+                harness.start_session_with(spec, snapshot),
+            )
+            .await
+            .map_err(StartFailure::Failed)
         };
         let mut native_memory = None;
         let session = match started {

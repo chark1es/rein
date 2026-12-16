@@ -5,6 +5,101 @@ memory, fill its disk or keep every CPU busy. When that happens, turns slow down
 Linux the kernel may kill a process to free memory. rein watches each of your computers for this
 and says so before it gets that far (ADR-140).
 
+## Workload budgets
+
+The daemon sets two budgets on each computer. They apply even when you hide the load notice.
+
+| Scope | CPU time | Memory |
+| --- | ---: | ---: |
+| All managed work on this daemon | 80% | 80% |
+| One thread, including its subagents and terminals | 50% | 40% |
+
+For example, on an eight-core computer with 16 GiB of RAM, one thread gets up to four
+cores' worth of CPU time and 6.4 GiB. All running threads together get up to 6.4 cores'
+worth of CPU time and 12.8 GiB. The remaining 20% leaves room for the OS, the desktop,
+the daemon and other apps.
+These are ceilings. Other programs can still use that room and more. CPU limits apply
+over scheduling intervals, so brief spikes are possible.
+
+The same budget follows a harness's commands, builds, test runners, browser workers such
+as Playwright, and their descendants. A delegated agent running as a separate session on
+the same host shares its top-level thread's budget. Each launch has its own lifetime.
+Closing a terminal or retiring a session ends its managed tree without closing sibling
+terminals. A normal turn interrupt still asks the agent to cancel and can keep its
+session alive. Work that stays alive stays charged. Terminals without a thread share
+one budget. Project actions use the same terminal path. Shell steps in a standalone
+workflow share a budget per run and count toward the same daemon ceiling.
+
+Under memory pressure a new session waits in its startup slot. Stop still works. A
+launch that cannot get its limits can fail with a retry message. CPU throttling
+usually just makes work slower. At the memory ceiling an allocation may fail or the
+system may end a worker. Rein records detected memory failures on the owning thread,
+including when the harness survived. Review the command output and changed files before
+retrying. Rein keeps the conversation and workspace and does not automatically rerun
+a failed command. An interrupted program can leave partial output or lose unsaved state.
+
+### Enforcement and coverage
+
+- **Windows** starts the agent suspended and joins [nested Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/nested-jobs)
+  before resuming it. A waiting helper does the same for terminal commands. Jobs cap
+  committed memory and [CPU time](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_cpu_rate_control_information).
+  Commit differs from a process's resident working set. A restrictive outer job or an
+  unsupported CPU controller can prevent assignment. The affected launch fails closed.
+  Closing the last job handle, including on daemon exit, ends remaining job members.
+- **Linux** uses [cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html) in a private
+  delegated unit with CPU, memory and `cgroup.kill`. The packaged systemd user unit
+  requests `Delegate=cpu memory`. Existing installations need the updated unit and
+  a service restart. The daemon stays in a separate control group. Rein respects
+  inherited quotas, sets `cpu.max` and `memory.max`, starts reclaim at 90% of each
+  memory budget and disables workload swap where supported. File cache can count.
+  A session restart kills its old workload group. The service manager cleans up the
+  unit after a crash.
+- **macOS and Linux without delegation** use a best-effort fallback. Rein lowers
+  scheduling priority, samples process ancestry, CPU and resident bytes once a second,
+  delays new sessions under pressure and stops the largest contributing launch on a
+  memory overrun. Linux also restricts inherited CPU affinity to overlapping subsets
+  of a shared pool. macOS has no hard CPU cap here. Sampling can miss bursts and
+  processes that detach before observation. Shared pages can count more than once.
+  A crash can leave descendants on these hosts. The fallback cannot provide the
+  same guarantees as a kernel group.
+- Harnesses get default Cargo, Rayon and Rust test worker counts based on available
+  CPU and RAM when these settings are unset. A separate browser opened by the desktop,
+  shared services such as external build daemons, processes launched on another
+  computer, and unrelated applications are outside the tree. The shared ceiling is
+  per daemon. Independent daemon instances do not coordinate.
+
+### Checking memory growth
+
+At info level, `rein_daemon::resources` logs the backend and budgets at startup,
+then daemon and live workload samples every 30 seconds and detected limit events.
+CPU budgets are thousandths of a logical CPU and memory is in bytes. Compare like
+workloads and repeat the measurement after closing terminals and retiring idle agents.
+Windows samples include system commit and its limit, available physical memory,
+daemon and worker private bytes and handle counts, job peak commit and CPU time.
+Linux cgroup samples include current and peak usage, throttling and memory events.
+A peak is a high-water mark and does not decrease when a worker exits.
+
+The saved [Memory](memory.md) feature retrieves context from stored data. A retrieval
+warning alone says nothing about process RAM or commit pressure. To investigate a leak,
+look for a rising idle baseline over repeated cycles and separate daemon growth from
+worker growth. The daemon reads diagnostic output in bounded chunks and rejects
+oversized protocol frames before decoding them.
+
+### Bounded verification
+
+Run `cargo test --locked -p rein-resources --lib` for the current host. On Windows
+this includes concurrent sleeping process trees, cancellation, configured CPU rates
+and a 32 MiB allocation request inside a 24 MiB job. On Linux with a systemd user
+manager, this also exercises kernel enforcement in a disposable scope. Only the test
+binary runs in the scope. The CPU worker spins for 300 ms under a 5% single-core
+quota. The memory worker attempts 16 MiB under an 8 MiB limit.
+
+```sh
+REIN_TEST_REQUIRE_CGROUP=1 cargo test --locked -p rein-resources --lib \
+  --config 'target."cfg(target_os = \"linux\")".runner = ["systemd-run","--user","--scope","--quiet","-p","Delegate=yes","-p","CPUQuota=100%","-p","MemoryMax=512M","--"]' \
+  -- --test-threads=1 --nocapture
+```
+
 ## What you see
 
 While a computer is short of something, a quiet notice sits at the bottom of the sidebar, above
@@ -60,8 +155,8 @@ A hide is kept on this device only, for that computer and that problem. It shows
 
 ## How it is measured
 
-Each computer's daemon reads its own machine every 5 seconds. A calm machine costs a few small
-file reads; the list of processes is read only while memory is short or the CPU is overloaded.
+Each computer's daemon reads its own machine every 5 seconds. The load notice reads the process list only while memory is short or the CPU is overloaded.
+The fallback workload sampler above runs separately while processes are active.
 
 | | Low | Almost out / badly | Clears above |
 | --- | --- | --- | --- |

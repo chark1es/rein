@@ -138,7 +138,15 @@ pub fn run_blocking(job: &ShellJob, cancel: &AtomicBool) -> ShellEnd {
         } else {
             Stdio::null()
         });
-    let mut tree = match ChildTree::spawn(&mut command, |command| command.spawn()) {
+    let run = job
+        .env
+        .get("REIN_RUN_ID")
+        .map_or("standalone", String::as_str);
+    let workload = match rein_harness::resources::Tree::prepare(&format!("workflow:{run}")) {
+        Ok(workload) => workload,
+        Err(error) => return ShellEnd::Failed(error.to_string()),
+    };
+    let mut tree = match ChildTree::spawn_workload(&mut command, &workload) {
         Ok(tree) => tree,
         Err(error) => {
             return ShellEnd::Failed(format!("The command could not start: {error}"));
@@ -207,6 +215,8 @@ pub fn run_blocking(job: &ShellJob, cancel: &AtomicBool) -> ShellEnd {
             }
         }
     };
+    let failure = workload.failure();
+    workload.end();
     // A background process the command left behind can hold the pipes open:
     // it can keep stdin open without reading it, or keep writing output. Give
     // the writer and the readers a moment, then report what arrived; a thread
@@ -225,6 +235,9 @@ pub fn run_blocking(job: &ShellJob, cancel: &AtomicBool) -> ShellEnd {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .text();
     match ending {
+        Ending::Exit(_) if let Some(reason) = failure => {
+            ShellEnd::Failed(format!("{reason}\n{output}"))
+        }
         Ending::Exit(status) => ShellEnd::Exited {
             code: status.code().unwrap_or(-1),
             output,

@@ -49,6 +49,8 @@ async fn boot() -> TestDaemon {
 }
 
 async fn boot_with(configure: impl FnOnce(DaemonBuilder) -> DaemonBuilder) -> TestDaemon {
+    // Exercise the same gated shell launch as the packaged daemon.
+    rein_daemon::terminal::init_launcher(env!("CARGO_BIN_EXE_reind").into()).unwrap();
     let dir = tempfile::tempdir().expect("tempdir");
     let config = Config {
         data_dir: dir.path().to_path_buf(),

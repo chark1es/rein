@@ -42,7 +42,8 @@ mod homes;
 pub mod models;
 pub mod native_transcript;
 mod opencode;
-pub mod process_job;
+pub use rein_resources as resources;
+pub use rein_resources::process_job;
 pub mod prompt_suggestions;
 pub mod registry;
 pub mod setup;
@@ -51,6 +52,7 @@ pub mod stats;
 mod test_scripts;
 mod tool_summary;
 pub mod versions;
+mod worker_lines;
 
 pub use controls::{
     CLAUDE_EFFORTS, CODEX_EFFORTS, SessionControls, ThreadControls, runtime_mode_for_acp_mode_id,
