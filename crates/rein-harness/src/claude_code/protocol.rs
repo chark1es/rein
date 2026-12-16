@@ -849,6 +849,7 @@ impl ClaudeStreamParser {
                                 started_at,
                                 completed_at: None,
                                 stats: None,
+                                is_command: None,
                                 mcp_app: None,
                             },
                         });
@@ -1009,6 +1010,7 @@ impl ClaudeStreamParser {
                             started_at,
                             completed_at: None,
                             stats: None,
+                            is_command: None,
                             mcp_app: None,
                         },
                     });
@@ -1175,6 +1177,7 @@ impl ClaudeStreamParser {
                     started_at: meta.started_at,
                     completed_at: Some(completed_at),
                     stats,
+                    is_command: None,
                     mcp_app: None,
                 },
             });

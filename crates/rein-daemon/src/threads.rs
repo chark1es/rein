@@ -29,8 +29,8 @@ use rein_core::{
     LifecycleSettings, ThreadEvent, ThreadState, apply_all, is_snoozed, needs_attention, tab_for,
 };
 use rein_harness::{
-    AttachmentRef, HarnessEvent, HarnessInstall, HarnessSession, SessionSpec,
-    TransportCloseKind, UserInput, merge_transport_detail, most_specific_detail,
+    AttachmentRef, HarnessEvent, HarnessInstall, HarnessSession, SessionSpec, TransportCloseKind,
+    UserInput, merge_transport_detail, most_specific_detail,
 };
 use rein_meter::{LimitHit, MeterHub, TurnContext, TurnMeter};
 use rein_protocol::{
@@ -28314,6 +28314,7 @@ mod tests {
             started_at,
             completed_at: None,
             stats: None,
+            is_command: None,
             mcp_app: None,
         };
         let harness = FakeHarness::with_session_scripts(vec![vec![
@@ -33141,6 +33142,7 @@ mod tests {
             started_at,
             completed_at: None,
             stats: None,
+            is_command: None,
             mcp_app: None,
         };
         harness_events.emit(HarnessEvent::ToolCall {
@@ -41914,6 +41916,7 @@ mod tests {
                     started_at,
                     completed_at: None,
                     stats: None,
+                    is_command: None,
                     mcp_app: None,
                 },
             },
@@ -42226,6 +42229,7 @@ mod tests {
                         started_at,
                         completed_at: None,
                         stats: None,
+                        is_command: None,
                         mcp_app: None,
                     },
                 })
@@ -42851,6 +42855,7 @@ mod tests {
             started_at,
             completed_at: None,
             stats: None,
+            is_command: None,
             mcp_app: None,
         };
         injector.emit(HarnessEvent::ToolCall {
@@ -45851,6 +45856,7 @@ mod tests {
                 started_at,
                 completed_at: None,
                 stats: None,
+                is_command: None,
                 mcp_app: None,
             },
         };
@@ -45935,6 +45941,7 @@ mod tests {
                 started_at,
                 completed_at: None,
                 stats: None,
+                is_command: None,
                 mcp_app: None,
             },
         };
@@ -46167,6 +46174,7 @@ mod tests {
                 started_at: chrono::Utc::now(),
                 completed_at: (status != ToolCallStatus::Running).then(chrono::Utc::now),
                 stats: None,
+                is_command: None,
                 mcp_app: None,
             };
             // The turn never completes, so the summary is read mid-turn.
@@ -46253,6 +46261,7 @@ mod tests {
             started_at: chrono::Utc::now(),
             completed_at: (status != ToolCallStatus::Running).then(chrono::Utc::now),
             stats: None,
+            is_command: None,
             mcp_app: None,
         };
         let harness = FakeHarness::with_events(vec![
@@ -52875,6 +52884,7 @@ mod tests {
                 started_at: manager.now(),
                 completed_at: None,
                 stats: None,
+                is_command: None,
                 mcp_app: None,
             },
         };
@@ -54163,6 +54173,7 @@ mod tests {
             started_at: chrono::Utc::now(),
             completed_at: Some(chrono::Utc::now()),
             stats: None,
+            is_command: None,
             mcp_app: None,
         };
         let plan = vec![rein_protocol::PlanStep {

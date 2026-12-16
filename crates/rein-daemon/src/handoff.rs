@@ -197,10 +197,12 @@ pub(crate) fn activity(
     let name = clean(&call.name);
     let name = prefix(&name, 60);
     let mut line = format!("{name} {status}");
-    let command = matches!(
-        name.to_ascii_lowercase().as_str(),
-        "bash" | "command" | "shell" | "exec_command" | "terminal"
-    );
+    let command = call.is_command.unwrap_or_else(|| {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "bash" | "command" | "shell" | "exec_command" | "terminal"
+        )
+    });
     let file_change = matches!(call.stats, Some(rein_protocol::ToolStats::Diff { .. }))
         || matches!(
             name.to_ascii_lowercase().as_str(),
@@ -619,5 +621,15 @@ mod tests {
         assert!(block.contains("[redacted] VERDICT: failed"), "{block}");
         assert!(!block.contains(&token));
         assert!(outcome.len() <= 300);
+    }
+
+    #[test]
+    fn acp_handoff_includes_command_output_for_custom_titles_only_when_marked() {
+        let mut row = serde_json::json!({"tool_call_id":"cmd","name":"run it","status":"completed","summary":"tests","output":"42 passed","started_at":"2026-12-01T00:00:00Z"});
+        let ordinary = serde_json::from_value(row.clone()).unwrap();
+        assert!(!activity(&ordinary, None).unwrap().contains("42 passed"));
+        row["is_command"] = true.into();
+        let command = serde_json::from_value(row).unwrap();
+        assert!(activity(&command, None).unwrap().contains("42 passed"));
     }
 }

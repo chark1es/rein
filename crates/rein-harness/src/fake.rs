@@ -3023,6 +3023,7 @@ impl HarnessSession for FakeSession {
                     started_at: now,
                     completed_at: None,
                     stats: None,
+                    is_command: None,
                     mcp_app: None,
                 },
             });
@@ -3052,6 +3053,7 @@ impl HarnessSession for FakeSession {
                                 started_at: now,
                                 completed_at: Some(chrono::Utc::now()),
                                 stats: Some(stats),
+                                is_command: None,
                                 mcp_app: None,
                             },
                         },

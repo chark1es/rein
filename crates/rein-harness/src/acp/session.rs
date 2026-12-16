@@ -1779,6 +1779,11 @@ fn tool_event(call: &AcpToolCall, shared: &Arc<Mutex<AcpShared>>) -> HarnessEven
             started_at,
             completed_at,
             stats: call.stats(),
+            is_command: match kind {
+                AcpToolKind::Execute => Some(true),
+                AcpToolKind::Other(_) => None,
+                _ => Some(false),
+            },
             mcp_app: None,
         },
     }
@@ -4657,6 +4662,23 @@ mod tests {
         assert_eq!(mapped.output_tokens, 2);
         assert_eq!(mapped.cached_input_tokens, 3);
         assert_eq!(mapped.duration_ms, 1200);
+    }
+
+    #[test]
+    fn a_custom_command_title_keeps_its_execute_kind_on_completion() {
+        let shared = Arc::new(Mutex::new(AcpShared::new()));
+        let start = AcpToolCall::from_value(
+            &json!({"toolCallId":"c","kind":"execute","title":"run it","status":"in_progress"}),
+        );
+        tool_event(&start, &shared);
+        let update = AcpToolCall::from_value(
+            &json!({"toolCallId":"c","status":"completed","rawOutput":"tests passed"}),
+        );
+        let HarnessEvent::ToolCall { tool_call } = tool_event(&update, &shared) else {
+            panic!("missing command")
+        };
+        assert_eq!(tool_call.name, "run it");
+        assert_eq!(serde_json::to_value(tool_call).unwrap()["is_command"], true);
     }
 
     #[test]
