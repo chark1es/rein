@@ -3760,6 +3760,77 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
     expect(pill(view).hasAttribute("data-expanded")).toBe(true);
   });
 
+  describe("when the box's width changes without its text", () => {
+    /** 8 px a character; the one-row slot is `slot` wide, wrapped text 180 px more. */
+    let slot = 200;
+    let observed: ((entries: { contentRect: { width: number } }[]) => void) | null = null;
+    const boxWidth = (box: HTMLTextAreaElement) =>
+      box.closest(".q-ph-pill")?.hasAttribute("data-expanded") ? slot + 180 : slot;
+    /** The observer reports the box's width as a browser would after layout. */
+    const reportWidth = () =>
+      act(() => observed?.([{ contentRect: { width: boxWidth(textarea()) } }]));
+
+    beforeEach(() => {
+      slot = 200;
+      observed = null;
+      vi.stubGlobal(
+        "ResizeObserver",
+        class {
+          constructor(callback: typeof observed) {
+            observed = callback;
+          }
+          observe() {}
+          disconnect() {}
+        },
+      );
+      vi.spyOn(HTMLTextAreaElement.prototype, "clientWidth", "get").mockImplementation(function (
+        this: HTMLTextAreaElement,
+      ) {
+        return boxWidth(this);
+      });
+      vi.spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get").mockImplementation(function (
+        this: HTMLTextAreaElement,
+      ) {
+        return Math.max(1, Math.ceil((this.value.length * 8) / boxWidth(this))) * 22;
+      });
+      vi.spyOn(HTMLTextAreaElement.prototype, "scrollWidth", "get").mockImplementation(function (
+        this: HTMLTextAreaElement,
+      ) {
+        return this.style.whiteSpace === "pre" ? this.value.length * 8 : boxWidth(this);
+      });
+    });
+
+    it("expands once a narrower screen wraps the line", () => {
+      const view = renderComposer();
+      reportWidth();
+      // 19 characters, 152 px: one line in a 200 px slot.
+      fireEvent.change(textarea(), { target: { value: "Run the tests again" } });
+      expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+      slot = 120;
+      reportWidth();
+      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+      // The switch's own width change is only noted: no flip back.
+      reportWidth();
+      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+    });
+
+    it("goes back to one row once a wider screen fits the line", () => {
+      slot = 120;
+      const view = renderComposer();
+      reportWidth();
+      fireEvent.change(textarea(), { target: { value: "Run the tests again" } });
+      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+      // Still too wide for the 120 px slot: the row keeps its layout.
+      reportWidth();
+      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+      slot = 200;
+      reportWidth();
+      expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+      reportWidth();
+      expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+    });
+  });
+
   it("stays one row for an empty box", () => {
     const view = renderComposer();
     fireEvent.change(textarea(), { target: { value: "a\nb" } });

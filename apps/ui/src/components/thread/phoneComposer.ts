@@ -52,6 +52,28 @@ export function phoneRowExpanded(measure: PhoneRowMeasure): boolean {
   );
 }
 
+/** The box's width in one of the two layouts. */
+export type PhoneBoxWidth = { width: number; expanded: boolean };
+
+/**
+ * What a change in the box's width means for the one-row slot's measured
+ * width: `null` when nothing needs measuring again (no change, or the layout
+ * itself switched, which measures on its own), and otherwise the slot's
+ * width to measure with. Under wrapped text the slot is out of sight, but
+ * the one-row controls keep their size, so the slot grows and shrinks with
+ * the row by the same amount; in the one row it is measured afresh.
+ */
+export function resizedCompactWidth(
+  previous: PhoneBoxWidth | null,
+  current: PhoneBoxWidth,
+  compactWidth: number,
+): number | null {
+  if (!previous || previous.expanded !== current.expanded) return null;
+  if (Math.abs(previous.width - current.width) < 0.5) return null;
+  if (!current.expanded || compactWidth <= 0) return compactWidth;
+  return Math.max(0, compactWidth + current.width - previous.width);
+}
+
 /** A computed style's pixel length, or `fallback` when it has none (jsdom). */
 function px(value: string, fallback = 0): number {
   const parsed = Number.parseFloat(value);

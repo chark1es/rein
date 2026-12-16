@@ -3,6 +3,7 @@ import {
   COLLAPSE_SLACK,
   type PhoneRowMeasure,
   phoneRowExpanded,
+  resizedCompactWidth,
   unwrappedWidth,
 } from "./phoneComposer";
 
@@ -73,5 +74,36 @@ describe("measuring the phone box's unwrapped width", () => {
     expect(unwrappedWidth(box)).toBe(240);
     expect(scrollTop).toBe(110);
     expect(style).toEqual({ whiteSpace: "", width: "120px", minWidth: "", paddingInline: "" });
+  });
+});
+
+describe("the one-row slot after the box's width changes", () => {
+  it("does nothing on the first look, an unchanged width or a layout switch", () => {
+    expect(resizedCompactWidth(null, { width: 300, expanded: false }, 170)).toBeNull();
+    expect(
+      resizedCompactWidth({ width: 300, expanded: true }, { width: 300, expanded: true }, 170),
+    ).toBeNull();
+    // Switching layouts changes the box's width; that switch measured already.
+    expect(
+      resizedCompactWidth({ width: 170, expanded: false }, { width: 330, expanded: true }, 170),
+    ).toBeNull();
+  });
+
+  it("moves the hidden slot with the row under wrapped text", () => {
+    expect(
+      resizedCompactWidth({ width: 330, expanded: true }, { width: 260, expanded: true }, 170),
+    ).toBe(100);
+    expect(
+      resizedCompactWidth({ width: 260, expanded: true }, { width: 400, expanded: true }, 100),
+    ).toBe(240);
+    expect(
+      resizedCompactWidth({ width: 330, expanded: true }, { width: 100, expanded: true }, 170),
+    ).toBe(0);
+  });
+
+  it("measures again in the one row, where the slot is on screen", () => {
+    expect(
+      resizedCompactWidth({ width: 170, expanded: false }, { width: 120, expanded: false }, 170),
+    ).toBe(170);
   });
 });

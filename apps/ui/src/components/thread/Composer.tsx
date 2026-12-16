@@ -101,8 +101,10 @@ import { cn } from "@/lib/utils";
 import { composerMessage } from "./composerMessage";
 import {
   boxMetrics,
+  type PhoneBoxWidth,
   phoneBoxCap,
   phoneRowExpanded,
+  resizedCompactWidth,
   unwrappedWidth,
   wrapsByHeight,
 } from "./phoneComposer";
@@ -510,6 +512,33 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   useLayoutEffect(() => {
     if (isPhone) autosize();
   }, [isPhone, text, phoneExpanded]);
+
+  // The box's width changes without its text too: the screen turns, a window
+  // is resized, the mic widens while it listens. The layout is decided again
+  // at the new width, from measurements made for it. A width change that the
+  // layout's own switch caused is only noted, so the two never chase each
+  // other.
+  const autosizeRef = useRef(autosize);
+  autosizeRef.current = autosize;
+  useEffect(() => {
+    const element = ref.current;
+    if (!isPhone || !element || typeof ResizeObserver === "undefined") return;
+    let last: PhoneBoxWidth | null = null;
+    const observer = new ResizeObserver((entries) => {
+      const width = entries[entries.length - 1]?.contentRect.width ?? element.clientWidth;
+      const current = { width, expanded: phoneExpandedRef.current };
+      const resized = resizedCompactWidth(last, current, compactWidth.current);
+      last = current;
+      if (resized === null) return;
+      compactWidth.current = resized;
+      // A new width is a new decision: the text that expanded the row may
+      // fit the wider one now.
+      expandedFor.current = null;
+      autosizeRef.current();
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [isPhone]);
 
   // The harness's prediction of the next message (ADR-143), offered only in an
   // empty box with nothing in the way: no running turn, no queued message open
