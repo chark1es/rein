@@ -11,6 +11,7 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
+import { PhoneBackButton } from "@/components/shell/PhoneNav";
 import { Button } from "@/components/ui/button";
 import { LoadingState, Skeleton, SkeletonText } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
@@ -77,7 +78,12 @@ export function MemoryDetail({ id }: { id: string }) {
   return (
     <main className="q-main" aria-label={memory?.title ?? t("title")}>
       {isPhone ? (
-        <div className="q-ph-nav q-mem-ph-nav">{back}</div>
+        // A pushed screen's back control, like the list's own (ADR-160).
+        <div className="q-ph-nav">
+          <PhoneBackButton label={t("title")} onClick={() => openMemory()} />
+          <span className="ttl" />
+          <span />
+        </div>
       ) : (
         <header className="q-page-head q-mem-head q-mem-head-detail">
           {back}

@@ -677,9 +677,6 @@
 .q-ph-group .q-mem-empty {
   padding: 24px 16px;
 }
-.q-mem-ph-nav {
-  padding-inline: 8px;
-}
 .q-mem-ph-actions {
   display: flex;
   flex-wrap: wrap;
