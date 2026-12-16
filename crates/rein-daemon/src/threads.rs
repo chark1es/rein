@@ -639,6 +639,7 @@ impl Drop for WorktreeRollback {
     }
 }
 
+mod context;
 mod extras;
 mod goals;
 mod groups;
@@ -2617,6 +2618,8 @@ struct TurnDispatch {
     /// appends the block twice. Its accepted prompt is what clears the thread's
     /// durable `handoff_pending` flag.
     handoff_applied: AtomicBool,
+    /// Shared by direct write refusals and asynchronous failed turns.
+    recovered: AtomicBool,
     /// The one memory deadline this turn has (ADR-087), set by whichever
     /// retrieval runs first: a fresh session's native instructions or the
     /// prompt's block. The other uses what is left of it, never a new one.
@@ -3099,6 +3102,7 @@ impl TurnDispatch {
             durable_attempt: AtomicU64::new(0),
             write_settled: tokio::sync::Notify::new(),
             handoff_applied: AtomicBool::new(false),
+            recovered: AtomicBool::new(false),
             memory_deadline: std::sync::OnceLock::new(),
             prompt_item_id: std::sync::Mutex::new(prompt_item_id),
             #[cfg(test)]
@@ -4530,6 +4534,7 @@ impl ThreadRecord {
     fn handoff_block(
         &self,
         input: &UserInput,
+        recovery: bool,
         history: &[&crate::journal::ImportedMessage],
     ) -> Option<crate::handoff::History> {
         let rewound = matches!(
@@ -4539,7 +4544,9 @@ impl ThreadRecord {
         if !self.needs_history_handoff() {
             return None;
         }
-        let kind = if rewound {
+        let kind = if recovery {
+            crate::handoff::HandoffKind::Recovery
+        } else if rewound {
             crate::handoff::HandoffKind::Rewound
         } else {
             self.handoff_kind()
@@ -19380,6 +19387,10 @@ impl Inner {
             if let Some(window) = learned.or(context_window) {
                 record.context_window = Some(window);
             }
+            if turn.recovered.load(Ordering::SeqCst) && record.dispatch_for(&turn.turn_id).is_some()
+            {
+                self.note_context_recovery(&mut record, &turn).await;
+            }
             let inner = Arc::clone(self);
             let pump_handle = handle.clone();
             let pump_session = Arc::clone(&session);
@@ -20843,6 +20854,34 @@ impl Inner {
                 }
             }
             Err(error) => {
+                if let rein_harness::HarnessError::Protocol { message, .. } = &error
+                    && rein_harness::is_context_overflow(message)
+                {
+                    let mut record = handle.lock().await;
+                    match self
+                        .recover_context(&mut record, generation, &dispatch)
+                        .await
+                    {
+                        Ok(true) => {
+                            drop(record);
+                            dispatch.note_write_settled();
+                            let _ = session.lock().await.shutdown().await;
+                            self.spawn_session(handle);
+                            return;
+                        }
+                        Err(reason) => {
+                            let end = TurnEnd::failed(reason.into(), None, false);
+                            let settled = self.settle_turn_locked(&mut record, &turn_id, end).await;
+                            drop(record);
+                            dispatch.note_write_settled();
+                            if settled {
+                                self.spawn_advance(handle);
+                            }
+                            return;
+                        }
+                        Ok(false) => {}
+                    }
+                }
                 // Only a definite pre-write refusal means the prompt never
                 // reached the adapter; a timeout or a dead transport after the
                 // write keeps `sending`, so a restart shows the text as
@@ -21062,13 +21101,17 @@ impl Inner {
         if let Some(item_id) = dispatch.prompt_item_id() {
             excluded.insert(item_id);
         }
+        let recovery = dispatch.recovered.load(Ordering::SeqCst);
         let messages: Vec<&crate::journal::ImportedMessage> = history
             .iter()
-            .filter(|entry| entry.turn_id != dispatch.turn_id && !excluded.contains(&entry.item_id))
+            .filter(|entry| {
+                (recovery || entry.turn_id != dispatch.turn_id)
+                    && !excluded.contains(&entry.item_id)
+            })
             .map(|entry| &entry.message)
             .collect();
         *dispatch.history.lock().unwrap_or_else(|e| e.into_inner()) =
-            record.handoff_block(&input, &messages);
+            record.handoff_block(&input, recovery, &messages);
     }
 
     /// Records the acceptance of `attempt`'s prompt, and the handoff clear that
@@ -21462,6 +21505,9 @@ impl Inner {
         // The stream ended inside a text window; the merged text is applied
         // first, then the end.
         let mut ended = false;
+        // A provider may retry an error itself. Only its failed completion
+        // confirms an overflow, after any final usage and background reports.
+        let mut overflow: Option<(Arc<TurnDispatch>, String, bool)> = None;
         let mut closing = self.closing.subscribe();
         loop {
             // Text gathered in this iteration, applied even when the manager
@@ -22687,6 +22733,42 @@ impl Inner {
                     .await;
                 }
                 HarnessEvent::TurnCompleted { status, usage } => {
+                    if let Some((dispatch, message, retryable)) = overflow.take()
+                        && status == TurnStatus::Failed
+                        && record
+                            .active
+                            .as_ref()
+                            .is_some_and(|active| Arc::ptr_eq(&active.dispatch, &dispatch))
+                    {
+                        let (message, retryable) = match self
+                            .recover_context(&mut record, generation, &dispatch)
+                            .await
+                        {
+                            Ok(true) => {
+                                drop(record);
+                                let _ = session.lock().await.shutdown().await;
+                                self.spawn_session(handle);
+                                return;
+                            }
+                            Ok(false) => (message, retryable),
+                            Err(reason) => (reason.into(), false),
+                        };
+                        if let Some(active) = record.active.as_mut() {
+                            active.failed = true;
+                        }
+                        self.emit(
+                            &mut record,
+                            vec![ThreadEvent::FailureRaised { at: now }],
+                            vec![Event::Error {
+                                thread_id: Some(thread_id.clone()),
+                                message,
+                                hint: None,
+                                retryable,
+                            }],
+                        )
+                        .await
+                        .ok();
+                    }
                     if record.active.is_none() {
                         // Another path already settled this turn (a Stop, a
                         // failed write, a dead session). A late harness
@@ -22957,6 +23039,16 @@ impl Inner {
                     }
                 }
                 HarnessEvent::Error { message, retryable } => {
+                    if record.session.is_live(&session)
+                        && let Some(active) = record.active.as_ref()
+                        && active.dispatch.is_on_the_wire()
+                        && !active.provider
+                        && !active.provider_inside
+                        && rein_harness::is_context_overflow(&message)
+                    {
+                        overflow = Some((Arc::clone(&active.dispatch), message, retryable));
+                        continue;
+                    }
                     // Every harness error is its own row. Only the tagged
                     // writer death below shares a row with the daemon's failed
                     // prompt write, so a buffered diagnostic can never take
@@ -26197,6 +26289,7 @@ mod restore_probe_tests {
 
 #[cfg(test)]
 mod tests {
+    mod context;
     mod extras;
     mod goals;
     mod groups;

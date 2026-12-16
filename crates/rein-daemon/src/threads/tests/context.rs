@@ -1,0 +1,139 @@
+use super::*;
+
+fn completion(status: TurnStatus) -> HarnessEvent {
+    HarnessEvent::TurnCompleted {
+        status,
+        usage: Usage::default(),
+    }
+}
+
+fn overflow() -> Vec<HarnessEvent> {
+    vec![
+        HarnessEvent::Error {
+            message: "Prompt is too long".into(),
+            retryable: true,
+        },
+        completion(TurnStatus::Failed),
+    ]
+}
+
+#[tokio::test]
+async fn context_overflow_retries_the_same_turn_once_with_history() {
+    for second_fails in [false, true] {
+        let host = HostId::new("host_context");
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = vec![HarnessEvent::TextDelta {
+            text: "partial work".into(),
+        }];
+        first.extend(overflow());
+        let second = if second_fails {
+            overflow()
+        } else {
+            vec![completion(TurnStatus::Completed)]
+        };
+        let (harness, starts) =
+            FakeHarness::with_session_scripts(vec![first, second]).with_session_starts();
+        let (harness, prompts) = harness.with_sent_prompts();
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mut events = manager.subscribe();
+        manager
+            .create_thread(new_thread(host, dir.path(), "my request"))
+            .await
+            .unwrap();
+        let mut notes = 0;
+        let mut errors = Vec::new();
+        let mut turns = 0;
+        loop {
+            match next_event(&mut events).await.event {
+                Event::TurnStarted { .. } => turns += 1,
+                Event::ItemCompleted {
+                    item:
+                        Item::Message {
+                            role: MessageRole::System,
+                            text,
+                            ..
+                        },
+                    ..
+                } => {
+                    assert_eq!(text, super::super::context::NOTE);
+                    notes += 1;
+                }
+                Event::Error { message, .. } => errors.push(message),
+                Event::TurnCompleted { status, .. } => {
+                    assert_eq!(
+                        status,
+                        if second_fails {
+                            TurnStatus::Failed
+                        } else {
+                            TurnStatus::Completed
+                        }
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!((notes, turns), (1, 1));
+        assert_eq!(errors.len(), usize::from(second_fails));
+        assert_eq!(starts.get().len(), 2);
+        assert!(starts.get()[1].resume_id.is_none());
+        let prompts = prompts.get();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].contains("partial work"), "{prompts:?}");
+        assert!(prompts[1].ends_with("my request"));
+        assert_eq!(prompts[1].matches("my request").count(), 1);
+        manager.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn context_overflow_respects_capacity_and_background_tasks() {
+    for busy in [true, false] {
+        let host = HostId::new("host_context");
+        let dir = tempfile::tempdir().unwrap();
+        let mut script = if busy {
+            vec![HarnessEvent::BackgroundWork {
+                tasks: Vec::new(),
+                wakeup_at: Some(Utc::now() + chrono::Duration::hours(1)),
+            }]
+        } else {
+            vec![HarnessEvent::ContextUsage {
+                used_tokens: 8,
+                window: Some(8),
+                source: rein_harness::ContextSource::Request,
+            }]
+        };
+        script.extend(overflow());
+        let (harness, starts) =
+            FakeHarness::with_session_scripts(vec![script]).with_session_starts();
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, dir.path(), "my request"))
+            .await
+            .unwrap();
+        let message = next_error(&mut events).await;
+        assert_eq!(
+            message,
+            if busy {
+                super::super::context::BUSY
+            } else {
+                super::super::context::TOO_LARGE
+            }
+        );
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Failed);
+        assert_eq!(starts.get().len(), 1);
+        let handle = manager.inner.handle(&created.thread_id).await.unwrap();
+        let record = handle.lock().await;
+        assert!(record.live_session().is_some());
+        if busy {
+            assert!(
+                record
+                    .waits
+                    .holds_session(record.session.generation().unwrap())
+            );
+        }
+        drop(record);
+        manager.shutdown().await;
+    }
+}
