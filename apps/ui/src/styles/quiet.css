@@ -3749,8 +3749,9 @@ dl.q-tool-io-in {
    thread runs on the left, the stats in the free space after it, and the
    memory chip, context meter and branch on the right. It never wraps: the
    stats give way first (.q-foot-stats), then the meter's label, then the
-   computer's name, by the container queries below. Only then does the branch
-   ellipsize, then the computer's name. */
+   computer's name, then the memory chip's word and part of the meter's
+   hairline, by the container queries below. Only then does the branch
+   ellipsize, then the computer's name, and the harness last. */
 .q-ctx-foot {
   container: q-foot / inline-size;
   display: flex;
@@ -3804,6 +3805,17 @@ dl.q-tool-io-in {
   }
   .q-ctx-foot > .hst > .nm {
     display: none;
+  }
+}
+/* Then the memory chip keeps only its icon (and count; its name stays in
+   its label) and the meter's hairline shortens, so the harness keeps its
+   name in a narrow window beside a wide sidebar, in any language. */
+@container q-foot (max-width: 480px) {
+  .q-ctx-foot > .q-mem-ind > .lbl {
+    display: none;
+  }
+  .q-ctx-foot .q-ctxbar {
+    width: 20px;
   }
 }
 /* The phone's footer: the stats, then the context meter at the far edge. */
