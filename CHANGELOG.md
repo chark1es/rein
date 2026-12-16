@@ -24,6 +24,9 @@ All notable changes to rein are recorded here. The format follows
   so the thread keeps showing that it is working instead of turning red as Failed (and counting
   as needing you) until the turn ends. The tool's row still says it failed, quietly, with a faint
   tint on its icon. Only an error of the turn itself shows the thread as failed.
+- **Computer names stick after a refresh or reconnect.** The hosts menu and Settings keep the
+  name you saved while rein-connect catches up. You can also clear a computer's name in
+  Settings → Devices to use its host name again.
 
 ## 2.7.0 — 2026-12-15
 
