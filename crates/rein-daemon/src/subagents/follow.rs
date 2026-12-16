@@ -1409,8 +1409,8 @@ async fn session(
         tokio::select! {
             call = calls.recv() => {
                 let Some(call) = call else { break "the daemon is stopping".to_owned() };
-                if call.method == "thread_move" && call.params["computer"].as_str()!=peer.machine_id.as_deref(){
-                    let _=call.reply.send(Err(CallError::NotSent("the computer changed".into())));
+                if call.method == "thread_move" && call.params["computer"].as_str() != peer.machine_id.as_deref() {
+                    let _ = call.reply.send(Err(CallError::NotSent("the computer changed".into())));
                     continue;
                 }
                 let frame = wire::request(next_id, call.method, call.params);

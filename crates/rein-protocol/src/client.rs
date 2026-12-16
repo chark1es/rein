@@ -3056,7 +3056,10 @@ impl ClientRequest {
             | Self::PinGroupMember { .. }
             | Self::RegenerateThreadTitle { .. }
             | Self::MoveThreadToProject { .. }
-            | Self::ThreadMoveOptions { .. } | Self::MoveThreadToComputer { .. } | Self::CancelThreadMove { .. } | Self::SetThreadMovesEnabled { .. }
+            | Self::ThreadMoveOptions { .. }
+            | Self::MoveThreadToComputer { .. }
+            | Self::CancelThreadMove { .. }
+            | Self::SetThreadMovesEnabled { .. }
             | Self::StartSideChat { .. }
             | Self::RenameProject { .. }
             | Self::RemoveProject { .. }

@@ -134,7 +134,10 @@ pub(super) async fn handle(
         ClientRequest::GetThreadLifecycleSettings => Ok(ResponseBody::ThreadLifecycleSettings {
             settings: manager.thread_lifecycle_settings().await,
         }),
-        ClientRequest::SetThreadLifecycleSettings { settings } => {
+        ClientRequest::SetThreadLifecycleSettings { mut settings } => {
+            // Only the dedicated Labs request may change this opt-in.
+            // A stale general settings form must not turn transfers back on.
+            settings.thread_moves = None;
             let settings = manager
                 .set_thread_lifecycle_settings(settings)
                 .await
