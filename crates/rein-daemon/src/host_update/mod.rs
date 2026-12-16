@@ -126,22 +126,32 @@ pub trait ActiveTurns: Send + Sync {
         false
     }
 
-    /// Harness installs running or waiting on this machine (ADR-138). A
-    /// restart kills an install's whole process tree mid-write, which can
-    /// leave a global package half-written, so they always count, even where
-    /// turns continue after a restart.
+    /// Harness installs and updates running or waiting on this machine
+    /// (ADR-138). A restart kills an install's whole process tree mid-write,
+    /// which can leave a global package half-written, so they always count,
+    /// even where turns continue after a restart.
     async fn running_installs(&self) -> usize {
         0
     }
+
+    /// Closes this machine to new installs and updates for a restart, in
+    /// the same step as their count (ADR-161): `Err` with the count when
+    /// some run or wait and `force` (the person agreed) is false.
+    fn close_installs(&self, _force: bool) -> Result<(), usize> {
+        Ok(())
+    }
+
+    /// Opens it again after a restart that did not happen.
+    fn reopen_installs(&self) {}
 }
 
 /// The work a restart of this machine would stop: the turns, and the harness
-/// installs (ADR-138).
+/// installs and updates (ADR-138, ADR-161).
 pub struct RestartWork {
     /// The running turns, and whether they continue after a restart.
     pub turns: Arc<dyn ActiveTurns>,
-    /// The harness installs running or waiting.
-    pub installs: Arc<crate::harness_versions::HarnessVersionService>,
+    /// The harness installs and updates running or waiting.
+    pub installs: Arc<crate::harness_versions::MachineInstalls>,
 }
 
 #[async_trait]
@@ -155,7 +165,15 @@ impl ActiveTurns for RestartWork {
     }
 
     async fn running_installs(&self) -> usize {
-        self.installs.installs_in_flight().await
+        self.installs.in_flight()
+    }
+
+    fn close_installs(&self, force: bool) -> Result<(), usize> {
+        self.installs.close_for_restart(force)
+    }
+
+    fn reopen_installs(&self) {
+        self.installs.reopen();
     }
 }
 
@@ -452,35 +470,50 @@ impl HostUpdateService {
         // continues threads after restarts (ADR-117): nothing to agree to. A
         // harness install never continues, so it is asked about like a turn
         // that would stop (ADR-138).
+        let refuse = |count: usize| {
+            Some(HostUpdateFailure::ActiveTurns {
+                count: u32::try_from(count).unwrap_or(u32::MAX),
+            })
+        };
         if !stop_running_turns {
             let turns = if self.turns.continue_after_restart().await {
                 0
             } else {
                 self.turns.active_turns().await
             };
-            let count = turns + self.turns.running_installs().await;
-            if count > 0 {
-                return Some(HostUpdateFailure::ActiveTurns {
-                    count: u32::try_from(count).unwrap_or(u32::MAX),
-                });
+            if turns > 0 {
+                return refuse(turns + self.turns.running_installs().await);
             }
+        }
+        // From here no new install or update starts on this machine: the
+        // count and the closing are one step (ADR-161).
+        if let Err(installs) = self.turns.close_installs(stop_running_turns) {
+            return refuse(installs);
         }
         {
             let mut inner = self.lock();
             // Claimed under the lock: a cancel or a second commit meanwhile
             // wins or loses here, never both.
-            match &inner.flight {
+            let refusal = match &inner.flight {
                 Flight::Prepared {
                     request_id: prepared,
                     target_version,
                     expires,
                 } if *prepared == request_id
                     && *target_version == target
-                    && *expires > Instant::now() => {}
-                Flight::Committing { .. } | Flight::Preparing { .. } => {
-                    return Some(HostUpdateFailure::Busy);
+                    && *expires > Instant::now() =>
+                {
+                    None
                 }
-                _ => return Some(HostUpdateFailure::NotPrepared),
+                Flight::Committing { .. } | Flight::Preparing { .. } => {
+                    Some(HostUpdateFailure::Busy)
+                }
+                _ => Some(HostUpdateFailure::NotPrepared),
+            };
+            if let Some(refusal) = refusal {
+                drop(inner);
+                self.turns.reopen_installs();
+                return Some(refusal);
             }
             inner.flight = Flight::Committing {
                 request_id: request_id.clone(),
@@ -505,6 +538,8 @@ impl HostUpdateService {
                 // by reconnecting.
                 Ok(_) => {}
                 Err((failure, detail)) => {
+                    // Nothing restarts: installs and updates may start again.
+                    service.turns.reopen_installs();
                     {
                         let mut inner = service.lock();
                         if matches!(
@@ -959,6 +994,14 @@ mod tests {
 
         async fn running_installs(&self) -> usize {
             self.installs
+        }
+
+        fn close_installs(&self, force: bool) -> Result<(), usize> {
+            if self.installs > 0 && !force {
+                Err(self.installs)
+            } else {
+                Ok(())
+            }
         }
     }
 

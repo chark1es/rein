@@ -65,6 +65,107 @@ impl TurnBusy for ThreadManager {
     }
 }
 
+/// One machine's package-manager and installer work (ADR-161).
+///
+/// Harness updates ([`HarnessVersionService`]) and vendor installs
+/// ([`crate::harness_setup::HarnessSetupService`]) share it: one runs at a
+/// time, in the order they were admitted (two global npm operations at once
+/// can corrupt the prefix, and an installer may run npm), and each counts as
+/// work a restart of rein would cut off. A restart that goes ahead closes
+/// admission in the same step it counts, so nothing new starts after the
+/// count and before the daemon stops.
+pub struct MachineInstalls {
+    /// One at a time; Tokio's mutex is fair, so waiting work runs in order.
+    slot: Arc<Mutex<()>>,
+    state: std::sync::Mutex<Admission>,
+}
+
+#[derive(Default)]
+struct Admission {
+    /// Admitted and not finished: running, or waiting for the slot.
+    in_flight: usize,
+    /// A restart of rein is under way.
+    closed: bool,
+}
+
+/// One admitted install or update; dropping it ends its count.
+pub struct InstallTicket {
+    installs: Arc<MachineInstalls>,
+}
+
+impl MachineInstalls {
+    /// An open machine with nothing running.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            slot: Arc::new(Mutex::new(())),
+            state: std::sync::Mutex::new(Admission::default()),
+        })
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, Admission> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Admits one install or update, unless rein is restarting.
+    pub fn admit(self: &Arc<Self>) -> Result<InstallTicket, ProtoError> {
+        let mut state = self.state();
+        if state.closed {
+            return Err(ProtoError::new(
+                ProtoErrorCode::Conflict,
+                "rein on this machine is restarting to update.",
+                "Try again once it is back.",
+            ));
+        }
+        state.in_flight += 1;
+        Ok(InstallTicket {
+            installs: Arc::clone(self),
+        })
+    }
+
+    /// Installs and updates running or waiting.
+    pub fn in_flight(&self) -> usize {
+        self.state().in_flight
+    }
+
+    /// Closes admission for a restart, in the same step as the count: `Err`
+    /// with the count when work is running or waiting and the person has not
+    /// agreed to stop it (`force`).
+    pub fn close_for_restart(&self, force: bool) -> Result<(), usize> {
+        let mut state = self.state();
+        if state.in_flight > 0 && !force {
+            return Err(state.in_flight);
+        }
+        state.closed = true;
+        Ok(())
+    }
+
+    /// Opens admission again after a restart that did not happen.
+    pub fn reopen(&self) {
+        self.state().closed = false;
+    }
+}
+
+impl InstallTicket {
+    /// The machine's slot at once, when it is free.
+    pub fn try_slot(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        Arc::clone(&self.installs.slot).try_lock_owned().ok()
+    }
+
+    /// Waits for the machine's slot.
+    pub async fn slot(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.installs.slot).lock_owned().await
+    }
+}
+
+impl Drop for InstallTicket {
+    fn drop(&mut self) {
+        let mut state = self.installs.state();
+        state.in_flight = state.in_flight.saturating_sub(1);
+    }
+}
+
 struct CachedListing {
     harnesses: Vec<HarnessVersionInfo>,
     /// The harnesses whose `--version` did not answer in time.
@@ -95,13 +196,11 @@ pub struct HarnessVersionService {
     generation: AtomicU64,
     refresh: Mutex<()>,
     updates: broadcast::Sender<HarnessUpdateEvent>,
-    /// Harnesses with an update running or waiting for [`Self::install_slot`].
+    /// Harnesses with an update running or waiting for the machine's slot.
     running: Mutex<HashSet<HarnessKind>>,
     /// One package-manager install at a time on this machine, whichever
-    /// device asked (ADR-138): two installs writing the same global prefix at
-    /// once can corrupt it. Tokio's mutex is fair, so waiting updates run in
-    /// the order they were asked for.
-    install_slot: Arc<Mutex<()>>,
+    /// device asked (ADR-138), shared with vendor installs (ADR-161).
+    installs: Arc<MachineInstalls>,
     /// How long one install may run ([`INSTALL_TIMEOUT`]).
     install_timeout: Duration,
     /// The vendor installer `InstallHarness` runs for a missing harness,
@@ -140,7 +239,7 @@ impl HarnessVersionService {
             refresh: Mutex::new(()),
             updates,
             running: Mutex::new(HashSet::new()),
-            install_slot: Arc::new(Mutex::new(())),
+            installs: MachineInstalls::new(),
             install_timeout: INSTALL_TIMEOUT,
             installers: platform_installers(),
         }
@@ -153,11 +252,10 @@ impl HarnessVersionService {
         self
     }
 
-    /// Harness installs running or waiting for this machine's install slot.
-    /// A restart would cut them off, so rein's own update counts them like
-    /// running turns (ADR-138).
-    pub async fn installs_in_flight(&self) -> usize {
-        self.running.lock().await.len()
+    /// This machine's install admission, shared with vendor installs
+    /// (ADR-161).
+    pub fn machine_installs(&self) -> Arc<MachineInstalls> {
+        Arc::clone(&self.installs)
     }
 
     /// The same service with a shorter install limit, for tests.
@@ -411,6 +509,7 @@ impl HarnessVersionService {
             return Err(manual_or_unknown(kind, &method));
         };
 
+        let ticket = self.installs.admit()?;
         {
             let mut running = self.running.lock().await;
             if !running.insert(kind) {
@@ -418,7 +517,7 @@ impl HarnessVersionService {
                 return Ok(());
             }
         }
-        self.spawn_update(kind, install.version, method, latest, command);
+        self.spawn_update(kind, install.version, method, latest, command, ticket);
         Ok(())
     }
 
@@ -470,14 +569,15 @@ impl HarnessVersionService {
         method: HarnessUpdateMethod,
         latest: Option<String>,
         command: UpdateCommand,
+        ticket: InstallTicket,
     ) {
         let service = Arc::clone(self);
         let output = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         tokio::spawn(async move {
             let sender = service.updates.clone();
-            let slot = match Arc::clone(&service.install_slot).try_lock_owned() {
-                Ok(slot) => slot,
-                Err(_) => {
+            let slot = match ticket.try_slot() {
+                Some(slot) => slot,
+                None => {
                     let _ = sender.send(HarnessUpdateEvent::Output {
                         harness: kind,
                         stream: rein_protocol::HarnessOutputStream::Stdout,
@@ -486,7 +586,7 @@ impl HarnessVersionService {
                             display_name(kind)
                         ),
                     });
-                    Arc::clone(&service.install_slot).lock_owned().await
+                    ticket.slot().await
                 }
             };
 
@@ -569,6 +669,7 @@ impl HarnessVersionService {
                 to_version,
             });
             drop(slot);
+            drop(ticket);
         });
     }
 }
@@ -1587,7 +1688,7 @@ mod tests {
         let (service, runner, _, mut events) = two_harnesses();
         let work = crate::host_update::RestartWork {
             turns: Arc::new(NoTurns),
-            installs: Arc::clone(&service),
+            installs: service.machine_installs(),
         };
         assert_eq!(work.running_installs().await, 0);
         service
@@ -1603,6 +1704,170 @@ mod tests {
         next_finish(&mut events).await;
         next_finish(&mut events).await;
         assert_eq!(work.running_installs().await, 0);
+    }
+
+    /// rein's own update, ready to install whenever asked.
+    struct ReadyBackend;
+
+    #[async_trait]
+    impl crate::host_update::Backend for ReadyBackend {
+        fn capability(&self) -> crate::host_update::Capability {
+            crate::host_update::Capability {
+                method: rein_protocol::SelfUpdateMethod::Daemon,
+                blocked: None,
+                not_applied_version: None,
+            }
+        }
+
+        async fn prepare(
+            &self,
+            _request_id: &str,
+            _progress: crate::host_update::Progress,
+        ) -> rein_protocol::HostUpdateStage {
+            rein_protocol::HostUpdateStage::ReadyToInstall {
+                target_version: "9.9.9".into(),
+            }
+        }
+
+        async fn commit(
+            &self,
+            _request_id: &str,
+            _progress: crate::host_update::Progress,
+        ) -> Result<String, crate::host_update::Failure> {
+            Ok("9.9.9".into())
+        }
+
+        async fn cancel(&self, _request_id: &str) {}
+    }
+
+    async fn setup_finished(
+        events: &mut broadcast::Receiver<crate::harness_setup::SetupBroadcast>,
+    ) -> rein_protocol::HarnessSetupOutcome {
+        loop {
+            if let rein_protocol::HarnessSetupEvent::Finished { outcome, .. } =
+                events.recv().await.expect("setup event").event
+            {
+                return outcome;
+            }
+        }
+    }
+
+    /// ADR-161: an install from Settings and a harness update share this
+    /// machine. The install waits for the running update (two global npm
+    /// operations never overlap), both count when rein is asked to restart
+    /// without the person's yes, and once a restart goes ahead nothing new
+    /// is admitted.
+    #[tokio::test]
+    async fn vendor_installs_and_updates_share_one_slot_and_close_for_a_restart() {
+        use crate::host_update::{HostUpdateService, RestartSignal, RestartWork};
+        let (versions, runner, _, mut updates) = two_harnesses();
+        let installs = versions.machine_installs();
+        let (setup, setup_runner, mut setup_events) =
+            crate::harness_setup::tests::setup_sharing(Arc::clone(&installs), false);
+        let host = HostUpdateService::new(
+            Arc::new(ReadyBackend),
+            Arc::new(RestartWork {
+                turns: Arc::new(NoTurns),
+                installs: Arc::clone(&installs),
+            }),
+            Arc::new(RestartSignal::default()),
+        );
+        let mut host_events = host.subscribe();
+        assert_eq!(host.prepare("r1".into()), None);
+        while !matches!(
+            host_events.recv().await.expect("host event").state,
+            rein_protocol::HostUpdateStage::ReadyToInstall { .. }
+        ) {}
+
+        versions
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("codex starts");
+        until(|| runner.started().len() == 1).await;
+        setup
+            .start_install(
+                HarnessKind::ClaudeCode,
+                &crate::harness_setup::tests::admin(),
+            )
+            .await
+            .expect("the install is accepted");
+        loop {
+            if let rein_protocol::HarnessSetupEvent::Output { line, .. } =
+                setup_events.recv().await.expect("setup event").event
+                && line.starts_with("Waiting for another install or update")
+            {
+                break;
+            }
+        }
+        assert!(setup_runner.commands().is_empty(), "it waits its turn");
+        assert_eq!(installs.in_flight(), 2);
+
+        assert_eq!(
+            host.commit("r1".into(), false).await,
+            Some(rein_protocol::HostUpdateFailure::ActiveTurns { count: 2 })
+        );
+
+        runner.gate.add_permits(1);
+        assert_eq!(next_finish(&mut updates).await, (HarnessKind::Codex, true));
+        assert_eq!(
+            setup_finished(&mut setup_events).await,
+            rein_protocol::HarnessSetupOutcome::Done
+        );
+        assert_eq!(setup_runner.commands().len(), 1);
+        until(|| installs.in_flight() == 0).await;
+
+        // Nothing runs now: the restart goes ahead and closes the machine.
+        assert_eq!(host.commit("r1".into(), false).await, None);
+        let refused = versions
+            .start_update(HarnessKind::ClaudeCode)
+            .await
+            .expect_err("no update starts while rein restarts");
+        assert_eq!(refused.code, ProtoErrorCode::Conflict);
+        assert!(installs.admit().is_err(), "nor any install");
+    }
+
+    /// A cancelled install that was waiting for the slot stops counting.
+    #[tokio::test]
+    async fn a_cancelled_waiting_install_stops_counting() {
+        let (versions, runner, _, _updates) = two_harnesses();
+        let installs = versions.machine_installs();
+        let (setup, setup_runner, mut setup_events) =
+            crate::harness_setup::tests::setup_sharing(Arc::clone(&installs), false);
+        versions
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("codex starts");
+        until(|| runner.started().len() == 1).await;
+        setup
+            .start_install(
+                HarnessKind::ClaudeCode,
+                &crate::harness_setup::tests::admin(),
+            )
+            .await
+            .expect("accepted");
+        assert_eq!(installs.in_flight(), 2);
+        setup.cancel(HarnessKind::ClaudeCode).expect("cancel");
+        assert_eq!(
+            setup_finished(&mut setup_events).await,
+            rein_protocol::HarnessSetupOutcome::Cancelled
+        );
+        until(|| installs.in_flight() == 1).await;
+        assert!(setup_runner.commands().is_empty());
+        runner.gate.add_permits(1);
+    }
+
+    /// A restart that does not happen opens the machine again.
+    #[test]
+    fn a_restart_that_did_not_happen_reopens_the_machine() {
+        let installs = MachineInstalls::new();
+        let ticket = installs.admit().expect("open");
+        assert_eq!(installs.close_for_restart(false), Err(1));
+        assert!(installs.admit().is_ok(), "a refused restart closes nothing");
+        assert_eq!(installs.close_for_restart(true), Ok(()));
+        assert!(installs.admit().is_err());
+        drop(ticket);
+        installs.reopen();
+        assert!(installs.admit().is_ok());
     }
 
     #[tokio::test]
@@ -1738,7 +2003,8 @@ mod tests {
         // The run was dropped (the real runner kills its tree then), and
         // the slot and the harness are free for the next request.
         assert!(dropped.load(Ordering::SeqCst));
-        assert!(service.install_slot.try_lock().is_ok());
+        assert!(service.installs.slot.try_lock().is_ok());
+        assert_eq!(service.installs.in_flight(), 0);
         assert!(!service.running.lock().await.contains(&HarnessKind::Codex));
     }
 

@@ -1155,15 +1155,20 @@ impl DaemonBuilder {
                 .as_deref(),
         ));
         // Installing and signing in harnesses from the Welcome page (ADR-116).
-        let harness_setup = Arc::new(crate::harness_setup::HarnessSetupService::new(
-            Arc::clone(&catalog),
-            Arc::new(crate::harness_setup::ProcessSetupRunner),
-            Arc::new(crate::harness_setup::DaemonSetupChanged {
-                versions: Arc::clone(&harness_versions),
-                models: Arc::clone(&harness_models),
-                hosts: Arc::clone(&hosts),
-            }),
-        ));
+        // Its installs share the machine's slot and restart count with
+        // harness updates (ADR-161).
+        let harness_setup = Arc::new(
+            crate::harness_setup::HarnessSetupService::new(
+                Arc::clone(&catalog),
+                Arc::new(crate::harness_setup::ProcessSetupRunner),
+                Arc::new(crate::harness_setup::DaemonSetupChanged {
+                    versions: Arc::clone(&harness_versions),
+                    models: Arc::clone(&harness_models),
+                    hosts: Arc::clone(&hosts),
+                }),
+            )
+            .with_machine_installs(harness_versions.machine_installs()),
+        );
         let account_limits = crate::account_limits::AccountLimitService::new(
             Arc::clone(&catalog),
             Arc::clone(&hosts),
@@ -1187,7 +1192,7 @@ impl DaemonBuilder {
             &self.config.data_dir,
             Arc::new(crate::host_update::RestartWork {
                 turns: Arc::clone(&manager) as Arc<dyn crate::host_update::ActiveTurns>,
-                installs: Arc::clone(&harness_versions),
+                installs: harness_versions.machine_installs(),
             }),
         )
         .await;
