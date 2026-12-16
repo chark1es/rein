@@ -63,6 +63,32 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn provider_frames_keep_the_context_signal_and_ignore_reasoning() {
+        let mut codex = crate::CodexParser::new();
+        assert!(
+            codex
+                .push_value(
+                    &json!({"method":"item/reasoning/textDelta","params":{"delta":"private"}})
+                )
+                .is_empty()
+        );
+        let error = json!({"codexErrorInfo":"contextWindowExceeded","message":"bad input"});
+        assert!(
+            codex
+                .push_value(&json!({"method":"error","params":{"error":error,"willRetry":true}}))
+                .is_empty()
+        );
+        for events in [
+            codex.push_value(&json!({"method":"turn/completed","params":{"turn":{"status":"failed","error":error}}})),
+            crate::ClaudeStreamParser::new().push_line(r#"{"type":"result","is_error":true,"subtype":"error_during_execution","result":"Prompt is too long"}"#),
+            crate::OpenCodeParser::new().push_value(&json!({"type":"session.execution.failed","data":{"error":{"type":"ContextOverflowError","message":"bad request"}}})),
+        ] {
+            assert!(events.iter().any(|event|matches!(event,crate::HarnessEvent::Error {message,..} if is_context_overflow(message))),"{events:?}");
+            assert!(events.iter().any(|event|matches!(event,crate::HarnessEvent::TurnCompleted {status:rein_protocol::TurnStatus::Failed,..})), "{events:?}");
+        }
+    }
+
+    #[test]
     fn recognises_provider_context_failures_only() {
         for error in [
             json!({"message":"Prompt is too long: 200010 tokens > 200000 maximum"}),
