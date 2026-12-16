@@ -2795,6 +2795,10 @@ class MockDaemon {
           keep_pull_requests: true,
         };
         this.resumePolicy = { ...this.resumePolicy, failover: false };
+        // Its own worktree folder (a path there) and branch prefix, and its
+        // own submodule default, so Worktrees and Projects show Mixed too.
+        this.worktreeSettings = { location: "/srv/worktrees", branch_prefix: "orion/" };
+        this.projectConfig.setDefaults({ submodules: "top_level" });
       }
     }
     // Demo colours for the dev account's computers (ADR-150), so the sidebar

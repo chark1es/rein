@@ -66,7 +66,8 @@ function hostOf(key: string): string {
  */
 export const projectDefaultsResource: ScopedResource<ProjectConfigDefaults> = {
   id: "project-config-defaults",
-  supported: (_slice, client) => client?.projectConfig === true,
+  // Asked once its hello named its host: the requests name it.
+  supported: (slice, client) => client?.projectConfig === true && slice.localHostId !== null,
   read: async (client, key) =>
     (await client.request({ type: "get_project_config_defaults", host: hostOf(key) })).defaults,
   write: async (client, next, _patch, key) => {

@@ -1462,23 +1462,23 @@ function ComputerProxy() {
 
   return (
     <div>
-      <div className="q-group-head">
-        <div className="flex-1">
+      <div className="q-group">
+        <div className="q-group-head">
           <h2>{selected?.name ?? "CLIProxyAPI"}</h2>
-          <p className="desc">{t("proxy.lead", { host })}</p>
+          {profiles.length > 1 ? (
+            <ChipSelect
+              label={t("proxy.profile")}
+              value={selected?.id ?? ""}
+              options={profiles.map((profile) => ({
+                value: profile.id,
+                label: profile.name,
+                hint: profile.base_url,
+              }))}
+              onChange={(id) => proxy.selectProxyProfile(id as ProxyProfileId)}
+            />
+          ) : null}
         </div>
-        {profiles.length > 1 ? (
-          <ChipSelect
-            label={t("proxy.profile")}
-            value={selected?.id ?? ""}
-            options={profiles.map((profile) => ({
-              value: profile.id,
-              label: profile.name,
-              hint: profile.base_url,
-            }))}
-            onChange={(id) => proxy.selectProxyProfile(id as ProxyProfileId)}
-          />
-        ) : null}
+        <p className="desc">{t("proxy.lead", { host })}</p>
       </div>
 
       {profiles.length === 0 ? (

@@ -247,7 +247,10 @@ export function useScopedSettings<T extends object>(
   useEffect(() => {
     for (const computer of writable) {
       const entry = entryOf(store, computer.key);
-      if (!entry.loading && (entry.source === null || entry.source !== clientFor(computer.key))) {
+      if (
+        !entry.loading &&
+        (entry.source === null || entry.source !== clientFor(computer.key) || entry.error !== null)
+      ) {
         void loadScoped(resource, computer.key);
       }
     }
@@ -327,12 +330,22 @@ export function useComputerSetting<T extends object>(
     () => entryOf(store, computer.key),
     () => entryOf(store, computer.key),
   );
+  // Read once the computer can answer (its hello named its host, say), and
+  // again after a failed read once it can.
+  const ready = useApp((state) => {
+    const slice = sliceFor(computer.key, state);
+    return slice ? resource.supported(slice, clientFor(computer.key)) : false;
+  });
   useEffect(() => {
+    if (!ready) return;
     const now = entryOf(store, computer.key);
-    if (!now.loading && (now.source === null || now.source !== clientFor(computer.key))) {
+    if (
+      !now.loading &&
+      (now.source === null || now.source !== clientFor(computer.key) || now.error !== null)
+    ) {
       void loadScoped(resource, computer.key);
     }
-  }, [store, resource, computer.key]);
+  }, [store, resource, computer.key, ready]);
   return {
     value: shownValue(entry),
     error: entry.error,

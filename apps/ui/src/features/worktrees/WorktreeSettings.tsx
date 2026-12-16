@@ -154,7 +154,8 @@ function BranchPrefixSetting() {
           </span>
         ) : (
           <span className="note" role="status">
-            {dirty ? t("common:unsavedChanges") : saved !== null ? t("worktrees.saved") : ""}
+            {/* Saved on every computer in scope, so no "this machine". */}
+            {dirty ? t("common:unsavedChanges") : ""}
           </span>
         )}
         <button
