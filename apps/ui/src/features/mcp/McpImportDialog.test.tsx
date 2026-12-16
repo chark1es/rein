@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HarnessKind, McpImportCandidate, McpImportConflict } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
@@ -87,11 +87,8 @@ const boxes = (name: string) =>
     name: new RegExp(`^Import ${name} from`),
   }) as HTMLInputElement[];
 
-/** Opens a ChipSelect's menu; Radix listens for the pointer down, not the click. */
-async function pick(trigger: HTMLElement, option: string) {
-  fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false, pointerType: "mouse" });
-  fireEvent.click(trigger);
-  fireEvent.click(await screen.findByRole("option", { name: option }));
+async function pick(group: HTMLElement, option: string) {
+  fireEvent.click(within(group).getByRole("radio", { name: option }));
 }
 
 beforeAll(() => {
@@ -154,7 +151,8 @@ describe("MCP import", () => {
     ]);
     mcp.applyMcpImport.mockImplementation(appliesAll);
     const onClose = vi.fn();
-    render(<McpImportDialog open onClose={onClose} />);
+    const onImported = vi.fn();
+    render(<McpImportDialog open onClose={onClose} onImported={onImported} />);
     await screen.findByText("figma");
     const figma = boxes("figma")[0];
     if (figma) fireEvent.click(figma);
@@ -163,6 +161,7 @@ describe("MCP import", () => {
     await waitFor(() => expect(onClose).toHaveBeenCalled());
     expect(mcp.applyMcpImport).toHaveBeenCalledWith("claude_code", null, ["github"]);
     expect(mcp.applyMcpImport).toHaveBeenCalledWith("codex", null, ["linear"]);
+    expect(onImported).toHaveBeenCalledWith("github");
   });
 
   it("imports one name at a time from a daemon that ignores names", async () => {
@@ -194,7 +193,8 @@ describe("MCP import", () => {
       .mockResolvedValueOnce([scan("codex", [], [conflict("playwright", "npx-b")])]);
     mcp.resolveMcpConflict.mockResolvedValue(true);
     const onClose = vi.fn();
-    render(<McpImportDialog open onClose={onClose} />);
+    const onImported = vi.fn();
+    render(<McpImportDialog open onClose={onClose} onImported={onImported} />);
     await screen.findByText("No new servers found.");
 
     const folder = screen.getByLabelText("Also scan a project folder");
@@ -204,7 +204,7 @@ describe("MCP import", () => {
     fireEvent.change(folder, { target: { value: "~/edited" } });
 
     await pick(
-      screen.getByRole("combobox", { name: /^Resolution for playwright from Codex/ }),
+      screen.getByRole("group", { name: /^Resolution for playwright from Codex/ }),
       "Rename theirs",
     );
     const rename = screen.getByLabelText("New name for playwright from Codex") as HTMLInputElement;
@@ -227,6 +227,7 @@ describe("MCP import", () => {
       { action: "rename", name: "playwright-b" },
       "~/p",
     );
+    expect(onImported).toHaveBeenCalledWith("playwright-b");
   });
 
   it("never merges configs that hold secrets, which may be different accounts'", async () => {
@@ -308,17 +309,20 @@ describe("MCP import", () => {
     });
     render(<McpImportDialog open onClose={() => undefined} />);
     await pick(
-      await screen.findByRole("combobox", { name: /^Resolution for a from/ }),
+      await screen.findByRole("group", { name: /^Resolution for a from/ }),
       "Rename theirs",
     );
-    await pick(screen.getByRole("combobox", { name: /^Resolution for b from/ }), "Use theirs");
+    await pick(screen.getByRole("group", { name: /^Resolution for b from/ }), "Use theirs");
     fireEvent.click(screen.getByRole("button", { name: "Import 2 servers" }));
 
     expect(await screen.findByText("Some servers were not imported.")).toBeTruthy();
     // The rename to a-2 worked, so it is not offered again as a taken name.
     expect(screen.queryByText("That name is taken")).toBeNull();
     expect(
-      screen.getByRole("combobox", { name: /^Resolution for a from Claude Code: Keep mine/ }),
+      within(screen.getByRole("group", { name: /^Resolution for a from Claude Code/ })).getByRole(
+        "radio",
+        { name: "Keep mine", checked: true },
+      ),
     ).toBeTruthy();
     expect(screen.getByRole("button", { name: "Import 1 server" })).toHaveProperty(
       "disabled",

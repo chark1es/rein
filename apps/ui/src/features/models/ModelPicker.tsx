@@ -1,11 +1,21 @@
 import {
+  type CommandActionDetails,
   CommandGroupLabel,
   CommandGroup as CommandGroupPrimitive,
   CommandInput as CommandInputPrimitive,
   Command as CommandPrimitive,
+  createCommandController,
 } from "@ui-sdk/react/command";
 import { CheckIcon, SearchIcon, TextCursorInputIcon } from "lucide-react";
-import { type ReactNode, type Ref, useState } from "react";
+import {
+  type ReactNode,
+  type Ref,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 
 import { CommandEmpty, CommandItem, CommandList, CommandSeparator } from "@/components/ui/command";
@@ -40,6 +50,10 @@ const CUSTOM = "\u001ecustom";
 
 function itemValue(group: string, id: string): string {
   return `${group}${SEP}${id}`;
+}
+
+function optionRow(target: EventTarget | null | undefined) {
+  return target instanceof Element ? target.closest<HTMLElement>('[role="option"]') : null;
 }
 
 /**
@@ -78,6 +92,7 @@ export function ModelPickerList({
   extra,
   hideIds = false,
   inputRef,
+  onEscape,
 }: {
   groups: readonly ModelPickerGroup[];
   /** The chosen model id; "" when none. */
@@ -96,9 +111,24 @@ export function ModelPickerList({
   /** Leave out the raw id next to a named model. */
   hideIds?: boolean;
   inputRef?: Ref<HTMLInputElement>;
+  onEscape?: () => void;
 }) {
   const { t } = useTranslation("common");
+  const [command] = useState(createCommandController);
   const [query, setQuery] = useState("");
+  const selectedOwner = groups.find(
+    (group) =>
+      (selectedGroup === undefined || group.key === selectedGroup) &&
+      group.options.some((option) => option.id === value),
+  );
+  const selectedItem = selectedOwner ? itemValue(selectedOwner.key, value) : null;
+
+  // A favorite shortcut can pick without pressing a row. Follow that choice
+  // unless a filter is in charge of the highlight.
+  useEffect(() => {
+    if (selectedItem && !command.getQuery()) command.setValue(selectedItem);
+  }, [command, selectedItem]);
+
   const typed = query.trim();
   const exact = groups.some((group) => group.options.some((option) => option.id === typed));
   // A placeholder (`default`) is no model id, so it is never offered as one.
@@ -110,7 +140,41 @@ export function ModelPickerList({
       : [];
   const total = groups.reduce((count, group) => count + group.options.length, 0);
 
-  const pick = (item: string) => {
+  const touched = useRef<HTMLElement | null>(null);
+  const selectedRow = useRef<HTMLDivElement>(null);
+  const followCustom = useRef(false);
+  // A confirmed alias moves from "Use …" into the catalogue. Only transfer
+  // real focus if it was still on the disappearing row at unmount.
+  const trackCustomRow = useCallback((row: HTMLDivElement | null) => {
+    if (!row) return;
+    return () => {
+      if (document.activeElement === row) followCustom.current = true;
+    };
+  }, []);
+  useLayoutEffect(() => {
+    if (!followCustom.current) return;
+    followCustom.current = false;
+    if (selectedItem && typed === value) {
+      command.setValue(selectedItem);
+      // Command initially hides a new row until it has applied the filter.
+      const row = selectedRow.current;
+      queueMicrotask(() => {
+        if (row?.isConnected && document.activeElement === document.body) {
+          row.focus({ preventScroll: true });
+        }
+      });
+    }
+  }, [command, selectedItem, typed, value]);
+
+  const pick = (item: string, { event }: CommandActionDetails) => {
+    // A tap (or assistive click) need not hover first. Keep the chosen row
+    // active through aria-activedescendant so arrows and typing still work.
+    command.setValue(item);
+    // WebKit can send a plain MouseEvent for the click after a tap.
+    const row = optionRow(event?.target);
+    if (row && touched.current === row) row.focus({ preventScroll: true });
+    else command.focus();
+    touched.current = null;
     if (item.startsWith(CUSTOM)) return onPick(typed, item.slice(CUSTOM.length + SEP.length));
     const at = item.indexOf(SEP);
     return onPick(item.slice(at + SEP.length), item.slice(0, at));
@@ -120,8 +184,14 @@ export function ModelPickerList({
     <CommandPrimitive
       className={cn("flex min-h-0 flex-col", className)}
       query={query}
-      onQueryChange={setQuery}
-      defaultValue={value ? itemValue(selectedGroup ?? groupOf(groups, value), value) : null}
+      controller={command}
+      onQueryChange={(next, details) => {
+        // Command consumes Escape to clear a filter. In a picker one Escape
+        // should dismiss the whole panel even with a search in progress.
+        if (details.reason === "escape-key" && onEscape) onEscape();
+        else setQuery(next);
+      }}
+      defaultValue={selectedItem}
       onAction={pick}
     >
       <div className="flex h-9 shrink-0 items-center gap-2 border-b border-border px-2.5 phone:h-11">
@@ -135,7 +205,34 @@ export function ModelPickerList({
           autoComplete="off"
         />
       </div>
-      <CommandList className="max-h-72 p-1 phone:max-h-[50dvh]">
+      <CommandList
+        className="max-h-72 p-1 phone:max-h-[50dvh]"
+        onPointerDown={(event) => {
+          touched.current = event.pointerType === "touch" ? optionRow(event.target) : null;
+        }}
+        onPointerCancel={() => {
+          touched.current = null;
+        }}
+        onKeyDown={(event) => {
+          // An attached keyboard can take over after touch moved real focus
+          // into the list. Let Command handle navigation in its search field.
+          if (!(event.target instanceof HTMLElement) || event.target.role !== "option") return;
+          if (event.key === "Enter") {
+            event.preventDefault();
+            event.target.click();
+          } else if (event.key.length === 1 && !event.metaKey && !event.ctrlKey && !event.altKey) {
+            // Let the browser insert this very keystroke in the search.
+            command.focus();
+          } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+            event.preventDefault();
+            command.focus();
+            if (document.activeElement instanceof HTMLInputElement)
+              document.activeElement.dispatchEvent(
+                new KeyboardEvent("keydown", { key: event.key, bubbles: true, cancelable: true }),
+              );
+          }
+        }}
+      >
         {groups.map((group, index) =>
           group.options.length > 0 ? (
             <CommandGroupPrimitive
@@ -161,10 +258,13 @@ export function ModelPickerList({
                 return (
                   <CommandItem
                     key={option.id}
+                    ref={selected ? selectedRow : undefined}
+                    tabIndex={-1}
                     value={itemValue(group.key, option.id)}
                     label={twin ? `${option.label} (${option.id})` : (option.label ?? option.id)}
                     keywords={[option.id, group.label]}
                     data-current={selected ? "" : undefined}
+                    aria-checked={selected}
                     disabled={option.disabled === true}
                     className="group/row h-7 gap-2 rounded-sm px-2"
                     icon={option.icon}
@@ -199,26 +299,34 @@ export function ModelPickerList({
         {customs.length > 0 ? (
           <>
             {total > 0 ? <CommandSeparator /> : null}
-            {customs.map((group) => (
-              <CommandItem
-                key={`custom-${group.key}`}
-                value={`${CUSTOM}${SEP}${group.key}`}
-                label={typed}
-                icon={<TextCursorInputIcon />}
-                className="h-7 gap-2 rounded-sm px-2"
-                trailing={customs.length > 1 ? group.label : undefined}
-              >
-                {t("models.useTyped", { model: typed })}
-              </CommandItem>
-            ))}
+            {customs.map((group) => {
+              const selected = typed === value && group.key === (selectedGroup ?? customs[0]?.key);
+              return (
+                <CommandItem
+                  key={`custom-${group.key}`}
+                  ref={trackCustomRow}
+                  tabIndex={-1}
+                  value={`${CUSTOM}${SEP}${group.key}`}
+                  label={typed}
+                  data-current={selected ? "" : undefined}
+                  aria-checked={selected}
+                  icon={<TextCursorInputIcon />}
+                  className="h-7 gap-2 rounded-sm px-2"
+                  trailing={
+                    <span className="inline-flex items-center gap-1.5">
+                      {customs.length > 1 ? group.label : null}
+                      {selected ? <CheckIcon className="size-3.5" aria-hidden /> : null}
+                    </span>
+                  }
+                >
+                  {t("models.useTyped", { model: typed })}
+                </CommandItem>
+              );
+            })}
           </>
         ) : null}
       </CommandList>
       <CommandEmpty className="py-5 text-xs">{t("models.noMatch")}</CommandEmpty>
     </CommandPrimitive>
   );
-}
-
-function groupOf(groups: readonly ModelPickerGroup[], id: string): string {
-  return groups.find((group) => group.options.some((option) => option.id === id))?.key ?? "";
 }

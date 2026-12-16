@@ -132,6 +132,10 @@ describe("MCP sync on the MCP page (ADR-136)", () => {
     // A server that does not run here cannot be edited or tested yet.
     expect(screen.queryByRole("button", { name: /Edit/ })).toBeNull();
 
+    fireEvent.click(screen.getByRole("button", { name: "Keep both versions of github" }));
+    expect(main.contains(screen.getByDisplayValue("github-2"))).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByDisplayValue("github-2")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Use the synced one" }));
     await act(async () => undefined);
     expect(sent).toContainEqual({

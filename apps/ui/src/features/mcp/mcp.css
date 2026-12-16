@@ -1,0 +1,186 @@
+/* The settings column can be narrow even with a desktop sidebar. */
+.mcp-servers {
+  container-type: inline-size;
+  overflow-wrap: anywhere;
+  border-top: 1px solid var(--line);
+}
+.mcp-server {
+  border-bottom: 1px solid var(--line);
+}
+.mcp-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding-inline: 4px;
+}
+.mcp-row:has(.mcp-summary:hover) {
+  background: var(--hover);
+}
+.mcp-summary {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) minmax(0, 1.7fr) minmax(104px, 0.8fr) 112px;
+  gap: 10px;
+  align-items: center;
+  min-height: 42px;
+  padding-block: 6px;
+  text-align: start;
+}
+.mcp-name,
+.mcp-field dt {
+  font-weight: 500;
+}
+.mcp-summary[aria-expanded="true"] .mcp-name {
+  font-weight: 600;
+}
+.mcp-summary .q-health {
+  white-space: normal;
+}
+.mcp-transport,
+.mcp-count,
+.mcp-source {
+  font-size: 12px;
+}
+.mcp-source {
+  margin: -4px 0 8px 28px;
+}
+.mcp-count {
+  text-align: end;
+}
+.mcp-details {
+  padding: 0 4px 12px 28px;
+}
+.mcp-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 2px 0 16px;
+}
+.mcp-field,
+.mcp-target {
+  display: grid;
+  grid-template-columns: minmax(92px, 17%) minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  padding-block: 9px;
+}
+.mcp-field {
+  border-top: 1px solid var(--line);
+}
+.mcp-field dd {
+  color: var(--fg-2);
+  font-size: 12px;
+}
+.mcp-harnesses {
+  display: grid;
+  gap: 6px;
+  grid-template-columns: repeat(auto-fit, minmax(min(132px, 100%), 1fr));
+}
+.mcp-harness {
+  text-align: start;
+  border-radius: 6px;
+  padding: 5px 8px;
+  background: var(--fill);
+  font-size: 12px;
+}
+.mcp-harness[aria-checked="false"] {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--line-2);
+  color: var(--fg-2);
+}
+.mcp-harness:enabled:hover {
+  background: var(--fill-2);
+}
+.mcp-harness:disabled {
+  opacity: 0.6;
+}
+.mcp-harness > span:first-child {
+  font-weight: 500;
+}
+.mcp-harness .q-icon {
+  color: var(--accent-tx);
+}
+.mcp-harnesses[data-off] .mcp-harness,
+.mcp-harnesses[data-off] .mcp-harness .q-icon {
+  color: var(--fg-3);
+}
+.mcp-harnesses[data-off] .mcp-harness[aria-checked="true"]:not(:hover) {
+  background: var(--bg-sunk);
+}
+@container (max-width: 670px) {
+  .mcp-summary {
+    grid-template-columns: 14px minmax(0, 1fr) auto;
+    grid-template-areas: "arrow name health" "arrow transport count";
+    gap: 2px 8px;
+    min-height: 58px;
+  }
+  .mcp-summary > svg {
+    grid-area: arrow;
+  }
+  .mcp-name {
+    grid-area: name;
+  }
+  .mcp-transport {
+    grid-area: transport;
+  }
+  .mcp-summary .q-health {
+    grid-area: health;
+    max-width: 124px;
+    justify-self: end;
+    text-align: end;
+  }
+  .mcp-count {
+    grid-area: count;
+  }
+  .mcp-row {
+    padding-inline-end: 6px;
+    gap: 12px;
+  }
+  .mcp-details {
+    padding: 2px 6px 12px 4px;
+  }
+  .mcp-target {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  .mcp-field {
+    grid-template-columns: minmax(0, 30%) minmax(0, 1fr);
+  }
+}
+@container (max-width: 450px) {
+  .mcp-harnesses {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .mcp-harness,
+  .mcp-field dd,
+  .mcp-summary .q-health,
+  .mcp-count,
+  .mcp-transport {
+    font-size: 13px;
+  }
+  .mcp-actions {
+    gap: 4px;
+  }
+  .mcp-actions button {
+    padding-inline: 8px;
+  }
+  .mcp-actions svg {
+    display: none;
+  }
+  .mcp-summary {
+    min-height: 62px;
+  }
+  .mcp-name {
+    font-size: 15px;
+  }
+}
+.mcp-summary .q-health.q-warn {
+  color: var(--warn);
+}
+.mcp-summary .q-health.q-danger {
+  color: var(--danger);
+}
+.mcp-summary .q-health.q-ok svg {
+  color: var(--ok);
+}

@@ -270,7 +270,8 @@ export function threadModelChoices(
       : harness === "acp"
         ? [...detectedModels, ...agentModels]
         : [...detectedModels, ...proxyModels];
-  // No placeholder is offered: an older daemon's `default` alias, or the
-  // one a thread made by an older client still carries.
-  return [...new Set([current, ...known])].filter((model) => !isModelPlaceholder(model));
+  // Keep catalogue rows under the pointer and in arrow-key order as the
+  // selection changes. Only an unlisted current model needs an extra row.
+  if (!known.includes(current)) known.unshift(current);
+  return [...new Set(known)].filter((model) => !isModelPlaceholder(model));
 }

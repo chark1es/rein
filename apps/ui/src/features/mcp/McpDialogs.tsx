@@ -1,7 +1,6 @@
 import { PlusIcon, Trash2Icon, UploadIcon } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ChipSelect } from "@/components/common/ChipSelect";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -65,8 +64,6 @@ function FieldLabel({
   );
 }
 
-const NO_TOOLS: McpToolInfo[] = [];
-
 /** Example values for the placeholders: code, so the same in every language. */
 const EXAMPLE_ARGS = "-y\n@modelcontextprotocol/server-github";
 const EXAMPLE_ALLOWED_TOOLS = "search, read_file";
@@ -102,11 +99,13 @@ export function McpServerDialog({
   open,
   server,
   onClose,
+  onSaved,
   onImport,
 }: {
   open: boolean;
   server: McpServerView | null;
   onClose: () => void;
+  onSaved?: (name: string) => void;
   /** Offered when adding: switches to importing what the harnesses already have. */
   onImport?: () => void;
 }) {
@@ -188,8 +187,10 @@ export function McpServerDialog({
     setSaving(true);
     const saved = await upsertMcpServer(input);
     setSaving(false);
-    if (saved) onClose();
-    else setProblem("refused");
+    if (saved) {
+      onClose();
+      onSaved?.(saved.name);
+    } else setProblem("refused");
   };
 
   return (
@@ -202,10 +203,9 @@ export function McpServerDialog({
           <DialogDescription>{t("mcp.server.description")}</DialogDescription>
         </DialogHeader>
         <DialogBody>
-          {/* Always here when adding: on desktop it is the way into import once
-              rein has a server, including for conflicts and project folders. */}
+          {/* Keep import within reach even after starting a manual setup. */}
           {onImport && !server ? (
-            <div className="q-banner" style={{ margin: 0 }}>
+            <div className="q-banner wrap" style={{ margin: 0 }}>
               <span className="ic">
                 <UploadIcon className="q-icon s14" aria-hidden />
               </span>
@@ -477,7 +477,15 @@ function suggestedRename(conflict: McpImportConflict): string {
 }
 
 /** Lists the servers every harness already has, read as soon as it opens. */
-export function McpImportDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+export function McpImportDialog({
+  open,
+  onClose,
+  onImported,
+}: {
+  open: boolean;
+  onClose: () => void;
+  onImported?: (name: string) => void;
+}) {
   const hosts = useApp((state) => state.hosts);
   const localHostId = useApp((state) => state.localHostId);
   const known = useMcp((state) => state.servers);
@@ -658,6 +666,14 @@ export function McpImportDialog({ open, onClose }: { open: boolean; onClose: () 
     if (ok) {
       setPhase("idle");
       onClose();
+      // Only one row can open. Follow the first chosen server, including a
+      // conflict imported under a new name, after the whole import succeeds.
+      const first = settling[0];
+      const name =
+        picked[0]?.name ??
+        (first &&
+          (choiceOf(first.key) === "rename" ? renameTarget(first.key) : first.conflict.name));
+      if (name) onImported?.(name.toLowerCase());
       return;
     }
     // Read again so the list holds only what is still left to import, keeping
@@ -743,39 +759,49 @@ export function McpImportDialog({ open, onClose }: { open: boolean; onClose: () 
                 const why = renaming ? renameProblem(row.key) : null;
                 const whyId = `mcp-import-why-${row.key}`;
                 return (
-                  <div key={row.key} className={renaming ? "q-li flex-wrap" : "q-li"}>
-                    <div className="grow min-w-0">
-                      <div className="t truncate">{name}</div>
+                  <div key={row.key} className="q-li flex-wrap">
+                    <div className="min-w-0 flex-[1_1_14rem] wrap-anywhere">
+                      <div className="t">{name}</div>
                       {/* A rejected new name says why in place of the subtitle. */}
                       {why ? (
-                        <div className="s truncate">
+                        <div className="s">
                           <span id={whyId} style={{ color: "var(--danger)" }}>
                             {t(`mcp.import.${why}`)}
                           </span>{" "}
                           · {sources(row.harnesses)}
                         </div>
                       ) : (
-                        <div className="s truncate">
+                        <div className="s">
                           {t("mcp.import.conflict", { harnesses: sources(row.harnesses) })} ·{" "}
                           <span className="q-mono">{origin(row.conflict.incoming)}</span>
                         </div>
                       )}
                     </div>
-                    <ChipSelect
-                      label={t("mcp.import.resolutionFor", {
-                        name,
-                        harnesses: sources(row.harnesses),
-                      })}
-                      className="w-36"
-                      value={choiceOf(row.key)}
-                      disabled={busy}
-                      options={[
-                        { value: "keep_mine", label: t("mcp.import.keepMine") },
-                        { value: "use_theirs", label: t("mcp.import.useTheirs") },
-                        { value: "rename", label: t("mcp.import.renameTheirs") },
-                      ]}
-                      onChange={(value) => choose(row, value)}
-                    />
+                    <fieldset className="flex min-w-0 flex-wrap gap-x-3 gap-y-1" disabled={busy}>
+                      <legend className="sr-only">
+                        {t("mcp.import.resolutionFor", { name, harnesses: sources(row.harnesses) })}
+                      </legend>
+                      {(["keep_mine", "use_theirs", "rename"] as const).map((value) => (
+                        <label
+                          key={value}
+                          className="inline-flex min-h-7 items-center gap-1.5 phone:min-h-9"
+                        >
+                          <input
+                            type="radio"
+                            name={`resolution-${row.key}`}
+                            checked={choiceOf(row.key) === value}
+                            onChange={() => choose(row, value)}
+                          />
+                          {t(
+                            value === "keep_mine"
+                              ? "mcp.import.keepMine"
+                              : value === "use_theirs"
+                                ? "mcp.import.useTheirs"
+                                : "mcp.import.renameTheirs",
+                          )}
+                        </label>
+                      ))}
+                    </fieldset>
                     {/* On its own line, so a phone still shows the name and why. */}
                     {renaming ? (
                       <Input
@@ -919,18 +945,27 @@ export function McpShareDialog({
         </DialogHeader>
         <DialogBody>
           <div className="grid gap-3">
-            <div className="flex flex-col gap-1">
-              <FieldLabel htmlFor="mcp-share-machine">{t("mcp.share.machine")}</FieldLabel>
-              <ChipSelect
-                id="mcp-share-machine"
-                block
-                label={t("mcp.share.machine")}
-                placeholder={t("mcp.share.noMachine")}
-                value={machine}
-                options={choices.map((host) => ({ value: host.host_id, label: host.name }))}
-                onChange={setMachine}
-              />
-            </div>
+            <fieldset className="flex flex-wrap gap-x-4 gap-y-1" disabled={busy}>
+              <legend className="text-xs q-faint">{t("mcp.share.machine")}</legend>
+              {choices.length === 0 ? (
+                <span className="q-muted">{t("mcp.share.noMachine")}</span>
+              ) : (
+                choices.map((host) => (
+                  <label
+                    key={host.host_id}
+                    className="inline-flex min-h-7 min-w-0 items-center gap-1.5 phone:min-h-9"
+                  >
+                    <input
+                      type="radio"
+                      name="mcp-share-machine"
+                      checked={machine === host.host_id}
+                      onChange={() => setMachine(host.host_id)}
+                    />
+                    <span className="wrap-anywhere">{host.name}</span>
+                  </label>
+                ))
+              )}
+            </fieldset>
             <div className="flex flex-col gap-1">
               <FieldLabel htmlFor="mcp-share-allowed" hint={t("mcp.share.allowedHint")}>
                 {t("mcp.share.allowed")}
@@ -986,17 +1021,19 @@ export function McpShareDialog({
 // Tools and test call
 // ---------------------------------------------------------------------------
 
-export function McpToolsDialog({
-  open,
-  server,
-  onClose,
+/** Discovery may start a server. Only mount after Test or View tools. */
+export function McpTools({
+  name,
+  testing,
+  onTest,
 }: {
-  open: boolean;
-  server: McpServerView | null;
-  onClose: () => void;
+  name: string;
+  testing: boolean;
+  onTest: () => void;
 }) {
-  const toolMap = useMcp((state) => state.tools);
-  const tools = server ? (toolMap[server.name] ?? NO_TOOLS) : NO_TOOLS;
+  // Discovery and test results belong only to this opening. A late reply
+  // from a previous configuration must never populate the new panel.
+  const [tools, setTools] = useState<McpToolInfo[] | null>(null);
   const [tool, setTool] = useState("");
   const [args, setArgs] = useState("{}");
   const { t } = useTranslation(["dialogs", "common"]);
@@ -1005,16 +1042,11 @@ export function McpToolsDialog({
   const [problem, setProblem] = useState<"badJson" | "failed" | null>(null);
 
   useEffect(() => {
-    if (!open || !server) return;
-    setTool("");
-    setArgs("{}");
-    setResult(null);
-    setProblem(null);
-    void loadMcpTools(server.name);
-  }, [open, server]);
+    void loadMcpTools(name).then(setTools);
+  }, [name]);
 
   const call = async () => {
-    if (!server || !tool) return;
+    if (!tool) return;
     let parsed: unknown;
     try {
       parsed = JSON.parse(args || "{}");
@@ -1024,98 +1056,98 @@ export function McpToolsDialog({
     }
     setBusy(true);
     setProblem(null);
-    const outcome = await testMcpTool(server.name, tool, parsed);
+    const outcome = await testMcpTool(name, tool, parsed);
     setBusy(false);
     if (outcome) setResult(outcome);
     else setProblem("failed");
   };
 
   return (
-    <Dialog open={open} onOpenChange={(value) => (value ? undefined : onClose())}>
-      <DialogContent size="lg">
-        <DialogHeader>
-          <DialogTitle>
-            {server ? t("mcp.tools.title", { name: server.name }) : t("mcp.tools.titleFallback")}
-          </DialogTitle>
-          <DialogDescription>{t("mcp.tools.description")}</DialogDescription>
-        </DialogHeader>
-        <DialogBody>
-          <div className="grid gap-2">
-            <div className="q-sec-h">
-              <h2>{t("mcp.tools.heading")}</h2>
-              <span className="aside">{t("mcp.tools.available", { count: tools.length })}</span>
-            </div>
-            <div className="q-list" style={{ maxHeight: 220, overflow: "auto" }}>
-              {tools.length === 0 ? (
-                <div className="q-li">
-                  <span className="q-faint">{t("mcp.tools.none")}</span>
-                </div>
-              ) : (
-                tools.map((entry) => (
-                  <button
-                    key={entry.name}
-                    type="button"
-                    className="q-li"
-                    style={{ textAlign: "left" }}
-                    aria-pressed={tool === entry.tool}
-                    onClick={() => setTool(entry.tool)}
-                  >
-                    <span className="q-mono" style={{ fontSize: 12 }}>
-                      {entry.tool}
-                    </span>
-                    <div className="grow">
-                      <div className="s">{entry.description ?? t("mcp.tools.noDescription")}</div>
-                    </div>
-                    {entry.read_only ? (
-                      <span className="q-badge ok">{t("mcp.tools.readOnly")}</span>
-                    ) : null}
-                  </button>
-                ))
-              )}
-            </div>
-
-            <div className="flex flex-col gap-1">
-              <FieldLabel htmlFor="mcp-call-args" hint={t("mcp.tools.argsHint")}>
-                {t("fields.arguments")}
-              </FieldLabel>
-              <Textarea
-                id="mcp-call-args"
-                value={args}
-                onChange={(event) => setArgs(event.target.value)}
-                spellCheck={false}
-                className="min-h-[72px] font-mono text-xs"
-              />
-            </div>
-
-            {result ? (
-              <div
-                className="q-code"
-                style={{ padding: 10, whiteSpace: "pre-wrap", maxHeight: 200 }}
-              >
-                <span className={result.is_error ? "q-danger" : "q-ok"}>
-                  {result.is_error ? t("mcp.tools.toolError") : t("mcp.tools.ok")} ·{" "}
-                  {formatNumber(Number(result.duration_ms), { style: "unit", unit: "millisecond" })}
-                  {result.truncated ? ` · ${t("mcp.tools.truncated")}` : null}
-                </span>
-                {"\n"}
-                {result.content || t("mcp.tools.noContent")}
-              </div>
-            ) : null}
-            {problem ? (
-              <div className="q-banner err">{t(`mcp.tools.problems.${problem}`)}</div>
-            ) : null}
+    <section className="grid min-w-0 gap-2 py-2" aria-label={t("mcp.tools.title", { name })}>
+      <div className="q-sec-h">
+        <h2>{t("mcp.tools.heading")}</h2>
+        <span className="aside">{t("mcp.tools.available", { count: tools?.length ?? 0 })}</span>
+      </div>
+      <p className="q-muted text-xs">{t("mcp.tools.description")}</p>
+      <div className="q-list" style={{ maxHeight: 220, overflow: "auto" }}>
+        {tools === null ? (
+          <div role="status">{t("common:loading")}</div>
+        ) : tools.length === 0 ? (
+          <div className="q-li">
+            <span className="q-faint">{t("mcp.tools.none")}</span>
           </div>
-        </DialogBody>
-        <DialogFooter>
-          <Button variant="ghost" onClick={onClose}>
-            {t("common:close")}
-          </Button>
-          <Button onClick={() => void call()} disabled={busy || !tool}>
-            {busy ? t("mcp.tools.calling") : t("mcp.tools.testCall")}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+        ) : (
+          tools.map((entry) => (
+            <button
+              key={entry.name}
+              type="button"
+              className="q-li w-full flex-wrap text-left hover:bg-hover aria-pressed:bg-sel"
+              aria-pressed={tool === entry.tool}
+              disabled={busy}
+              onClick={() => {
+                if (tool !== entry.tool) {
+                  setArgs("{}");
+                  setResult(null);
+                  setProblem(null);
+                }
+                setTool(entry.tool);
+                onTest();
+              }}
+            >
+              <span className="q-mono" style={{ fontSize: 12 }}>
+                {entry.tool}
+              </span>
+              <div className="grow">
+                <div className="s">{entry.description ?? t("mcp.tools.noDescription")}</div>
+              </div>
+              {entry.read_only ? (
+                <span className="q-badge ok">{t("mcp.tools.readOnly")}</span>
+              ) : null}
+            </button>
+          ))
+        )}
+      </div>
+
+      {testing ? (
+        <>
+          <div className="flex flex-col gap-1">
+            <FieldLabel htmlFor="mcp-call-args" hint={t("mcp.tools.argsHint")}>
+              {t("fields.arguments")}
+            </FieldLabel>
+            <Textarea
+              id="mcp-call-args"
+              value={args}
+              onChange={(event) => setArgs(event.target.value)}
+              spellCheck={false}
+              className="min-h-[72px] font-mono text-xs"
+            />
+          </div>
+
+          {result ? (
+            <div className="q-code" style={{ padding: 10, whiteSpace: "pre-wrap", maxHeight: 200 }}>
+              <span className={result.is_error ? "q-danger" : "q-ok"}>
+                {result.is_error ? t("mcp.tools.toolError") : t("mcp.tools.ok")} ·{" "}
+                {formatNumber(Number(result.duration_ms), { style: "unit", unit: "millisecond" })}
+                {result.truncated ? ` · ${t("mcp.tools.truncated")}` : null}
+              </span>
+              {"\n"}
+              {result.content || t("mcp.tools.noContent")}
+            </div>
+          ) : null}
+          {problem ? (
+            <div className="q-banner err">{t(`mcp.tools.problems.${problem}`)}</div>
+          ) : null}
+          <div className="flex justify-end">
+            <Button
+              onClick={() => void call()}
+              disabled={busy || !tool || !tools?.some((entry) => entry.tool === tool)}
+            >
+              {busy ? t("mcp.tools.calling") : t("mcp.tools.testCall")}
+            </Button>
+          </div>
+        </>
+      ) : null}
+    </section>
   );
 }
 

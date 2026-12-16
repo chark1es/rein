@@ -61,6 +61,7 @@ import { vouchedForByAccount } from "./accountTrust";
 import { ConnectSignIn, SignOutButton } from "./ConnectSignIn";
 import {
   COMPUTER_NAME_MAX,
+  COMPUTER_NAME_MAX_WIDE,
   checkComputerName,
   connectedKeyFor,
   renameComputer,
@@ -822,7 +823,7 @@ export function DeviceRow({
   now,
   onRename,
   onRevoke,
-  nameLimit,
+  computer = false,
 }: {
   device: ConnectDevice;
   /**
@@ -837,8 +838,8 @@ export function DeviceRow({
   now: number;
   onRename: (name: string) => Promise<boolean>;
   onRevoke: () => Promise<boolean>;
-  /** A computer's name is counted in characters, at most this many (ADR-141). */
-  nameLimit?: number | undefined;
+  /** Only the current daemon's row can reset the computer's name (ADR-141). */
+  computer?: boolean;
 }) {
   const withApp = apps.length > 0;
   const { t } = useTranslation(["settings", "common"]);
@@ -853,23 +854,16 @@ export function DeviceRow({
   const renameButton = useRef<HTMLButtonElement>(null);
   const [saving, setSaving] = useState(false);
   const trimmed = draft.trim();
-  // The relay stores at most 120 bytes of UTF-8; say so instead of cutting.
-  const tooLong =
-    nameLimit !== undefined
-      ? [...trimmed].length > nameLimit || checkComputerName(trimmed).ok === false
-      : new TextEncoder().encode(trimmed).length > DEVICE_NAME_MAX_BYTES;
-  const canSave = trimmed.length > 0 && trimmed !== device.name && !tooLong && !saving;
-  const errorId = `device-name-error-${device.id}`;
-
-  // A new name from elsewhere refreshes the field only while it is closed.
-  // While editing, the store's optimistic rename and its rollback on failure
-  // also change `device.name`; the field must keep what was typed, and Save
-  // decides when it closes.
-  const editingRef = useRef(editing);
-  editingRef.current = editing;
-  useEffect(() => {
-    if (!editingRef.current) setDraft(device.name);
-  }, [device.name]);
+  const check = computer ? checkComputerName(trimmed) : null;
+  const error =
+    check && !check.ok
+      ? t(`hosts.rename.${check.reason}`, { max: COMPUTER_NAME_MAX, wide: COMPUTER_NAME_MAX_WIDE })
+      : !computer && new TextEncoder().encode(trimmed).length > DEVICE_NAME_MAX_BYTES
+        ? t("devices.nameTooLong")
+        : null;
+  const reset = computer && !trimmed;
+  const canSave = (reset || (trimmed !== "" && trimmed !== device.name)) && !error && !saving;
+  const hintId = `device-name-hint-${device.id}`;
 
   useEffect(() => {
     if (editing) {
@@ -889,6 +883,7 @@ export function DeviceRow({
     void onRename(draft)
       .then((ok) => {
         if (!ok) {
+          if (computer) setDraft(device.name);
           requestAnimationFrame(() => nameInput.current?.focus());
           return;
         }
@@ -913,8 +908,8 @@ export function DeviceRow({
                   className="q-input q-tbl-input"
                   value={draft}
                   aria-label={t("devices.rename", { name: device.name })}
-                  aria-invalid={tooLong || undefined}
-                  aria-describedby={tooLong ? errorId : undefined}
+                  aria-invalid={error ? true : undefined}
+                  aria-describedby={error || reset ? hintId : undefined}
                   aria-busy={saving || undefined}
                   readOnly={saving}
                   ref={nameInput}
@@ -943,9 +938,13 @@ export function DeviceRow({
                   {saving ? t("common:saving") : t("common:save")}
                 </button>
               </span>
-              {tooLong ? (
-                <span id={errorId} className="q-tbl-edit-error" role="alert">
-                  {t("devices.nameTooLong")}
+              {error ? (
+                <span id={hintId} className="q-tbl-edit-error" role="alert">
+                  {error}
+                </span>
+              ) : reset ? (
+                <span id={hintId} className="q-muted text-xs">
+                  {t("hosts.rename.hintNoHost")}
                 </span>
               ) : null}
             </span>
@@ -982,7 +981,11 @@ export function DeviceRow({
                 className="q-ibtn"
                 ref={renameButton}
                 aria-label={t("devices.rename", { name: device.name })}
-                onClick={() => setEditing(true)}
+                onClick={() => {
+                  // A reset or a rename elsewhere may have changed the saved name.
+                  setDraft(device.name);
+                  setEditing(true);
+                }}
               >
                 <PencilIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
               </button>
@@ -1460,7 +1463,7 @@ function PairedDevicesGroup() {
                       )
                     : renameDevice(entry.device.id, name)
                 }
-                nameLimit={computer ? COMPUTER_NAME_MAX : undefined}
+                computer={computer !== null}
                 // On the computer itself the row signs this app out and keeps
                 // the computer reachable (ADR-096); elsewhere it removes the
                 // computer, and the relay takes its app with it.

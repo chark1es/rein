@@ -16,9 +16,21 @@ All notable changes to rein are recorded here. The format follows
   on the phone. Open it from Settings → Memory → Open Memory, or ⌘K → Memory; the Settings
   sidebar stays beside it with Memory marked, and on a phone it opens from the Settings tab with a
   way back to Memory settings. Links from threads work as before.
+- **Manage MCP servers in one list.** Add or import a server in Settings → MCP servers. Search
+  by name when you have more than eight, then expand a row to see its tools, change which
+  harnesses use it or share it with another computer. New servers open in the list, and
+  shared servers show which computer runs them.
+- **Change several skills at once.** In Settings → Skills, filter the list and select skills to
+  enable, disable or remove together. On a phone, tap Select. If a change fails, the skill stays
+  selected with a reason even if you left Skills while the change was running.
 
 ### Fixed
 
+- **The model picker stays open after you choose a model.** You can adjust reasoning or speed
+  right away, or try another model. If you choose several in quick succession, rein keeps your
+  last choice and waits for the computer to accept it before applying your reasoning or speed
+  changes. Press Escape, click outside or click the model control again to close it.
+  On a phone, tap Done or swipe down.
 - **A failed tool call no longer marks the thread failed, like T3 Code.** When a command exits
   non-zero, a search finds nothing or a call is denied, the agent reads the result and carries on,
   so the thread keeps showing that it is working instead of turning red as Failed (and counting
@@ -32,6 +44,9 @@ All notable changes to rein are recorded here. The format follows
   updates the files other tools on that computer read, so they can use the proxy without asking
   you to sign in again. Turning routing off restores your previous sign-in and keeps any
   newer sign-in or settings you changed outside rein.
+- **Computer names stick after a refresh or reconnect.** The hosts menu and Settings keep the
+  name you saved while rein-connect catches up. You can also clear a computer's name in
+  Settings → Devices to use its host name again.
 
 ## 2.7.0 — 2026-12-15
 

@@ -2634,6 +2634,7 @@ class MockDaemon {
   private readonly subagents: Map<string, SubagentView>;
   private readonly fs = createMockFs();
   private mcpServers: McpServerView[];
+  private readonly mcpTools = { ...MOCK_MCP_TOOLS };
   private skillInventory: SkillInventory;
   /** Settings → Labs → Rewind files with Edit from here, off by default. */
   private rewindFilesEnabled = false;
@@ -2818,6 +2819,75 @@ class MockDaemon {
     }
     this.holdLists = scenario === "loading";
     if (scenario === "load") this.hostLoad = mockHostLoad();
+    // A large registry without the default demo's pending sync decisions.
+    if (scenario === "mcp-many") {
+      this.mcpSyncAsks = [];
+      this.mcpSyncConflicts = [];
+      const names = [
+        "airtable",
+        "asana",
+        "aws-docs",
+        "buildkite",
+        "calendar",
+        "cloudflare",
+        "confluence",
+        "context7",
+        "datadog",
+        "docker",
+        "figma",
+        "filesystem",
+        "gitlab",
+        "grafana",
+        "jira",
+        "kubernetes",
+        "maps",
+        "neon",
+        "npm",
+        "obsidian",
+        "redis",
+        "slack",
+        "sqlite",
+        "stripe",
+        "supabase",
+        "vercel",
+      ];
+      for (const [index, name] of names.entries()) {
+        const stopped = index % 4 === 2;
+        const tools = [
+          tool(name, "search", "Search records by keyword.", true),
+          tool(name, "get", "Read a record by ID.", true),
+          tool(name, "list", "List recent records.", true),
+          tool(name, "get_status", "Check the service status.", true),
+          tool(name, "create", "Create a record.", false),
+          tool(name, "update", "Change an existing record.", false),
+        ].slice(0, 2 + (index % 5));
+        this.mcpTools[name] = tools;
+        this.mcpServers.push(
+          mcpServer({
+            name,
+            transport:
+              index % 3 === 1
+                ? { type: "stdio", command: "uvx", args: [`mcp-${name}`], cwd: null, env_keys: [] }
+                : {
+                    type: "http",
+                    url: `https://mcp.${name}.test/mcp`,
+                    header_keys: ["Authorization"],
+                  },
+            tags: [],
+            enabled: {
+              by_harness: index % 3 === 0 ? [{ harness: "opencode", enabled: false }] : [],
+              by_machine: stopped ? [{ machine: "atlas", enabled: false }] : [],
+            },
+            status: stopped ? "stopped" : "ready",
+            tool_count: stopped ? 0 : tools.length,
+            last_error: null,
+            runs_on: null,
+            shared_to: [],
+            imported_from: null,
+          }),
+        );
+      }
+    }
     // A computer just signed in that nobody confirmed for MCP secrets yet
     // (ADR-136): its synced servers wait and it asks about nobody.
     if (scenario === "mcp-new-computer") {
@@ -5801,7 +5871,7 @@ class MockDaemon {
           view,
         ].sort((left, right) => left.name.localeCompare(right.name));
         this.ok(id, { type: "mcp_server", server: view });
-        const tools = MOCK_MCP_TOOLS[input.name] ?? [];
+        const tools = this.mcpTools[input.name] ?? [];
         this.later(450, () => {
           if (this.disposed) return;
           const index = this.mcpServers.findIndex((server) => server.name === input.name);
@@ -5966,7 +6036,7 @@ class MockDaemon {
         return;
       }
       case "list_tools": {
-        const tools = MOCK_MCP_TOOLS[request.name] ?? [];
+        const tools = this.mcpTools[request.name] ?? [];
         this.ok(id, { type: "mcp_tools", server: request.name, tools });
         return;
       }
