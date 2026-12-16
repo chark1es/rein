@@ -741,6 +741,7 @@
     "installing": "Installing {{harness}}…",
     "several": "Updating agents…",
     "updated": "{{harness}} updated",
+    "upToDate": "{{harness}} is up to date",
     "installed": "{{harness}} installed",
     "updateFailed": "{{harness}} update failed",
     "installFailed": "{{harness}} install failed",

@@ -722,6 +722,7 @@
     "installing": "正在安装 {{harness}}…",
     "several": "正在更新智能体…",
     "updated": "{{harness}} 已更新",
+    "upToDate": "{{harness}} 已是最新",
     "installed": "{{harness}} 已安装",
     "updateFailed": "{{harness}} 更新失败",
     "installFailed": "{{harness}} 安装失败",

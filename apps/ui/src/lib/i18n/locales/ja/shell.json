@@ -722,6 +722,7 @@
     "installing": "{{harness}} をインストール中…",
     "several": "エージェントをアップデート中…",
     "updated": "{{harness}} をアップデートしました",
+    "upToDate": "{{harness}} は最新です",
     "installed": "{{harness}} をインストールしました",
     "updateFailed": "{{harness}} のアップデートに失敗しました",
     "installFailed": "{{harness}} のインストールに失敗しました",

@@ -760,6 +760,7 @@
     "installing": "Instalando {{harness}}…",
     "several": "Actualizando agentes…",
     "updated": "{{harness}} actualizado",
+    "upToDate": "{{harness}} está al día",
     "installed": "{{harness}} instalado",
     "updateFailed": "La actualización de {{harness}} falló",
     "installFailed": "La instalación de {{harness}} falló",

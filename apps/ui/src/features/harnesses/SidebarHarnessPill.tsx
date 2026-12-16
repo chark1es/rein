@@ -17,6 +17,7 @@ type PillKey =
   | "harnessPill.updating"
   | "harnessPill.installed"
   | "harnessPill.updated"
+  | "harnessPill.upToDate"
   | "harnessPill.installFailed"
   | "harnessPill.updateFailed"
   | "harnessPill.stillOutdated"
@@ -37,6 +38,7 @@ export function harnessPill(
   if (!last) return null;
   const harness = HARNESS_LABELS[last.harness];
   if (last.ok) {
+    if (last.end === "current") return { key: "harnessPill.upToDate", harness, tone: "done" };
     const key = last.kind === "install" ? "harnessPill.installed" : "harnessPill.updated";
     return { key, harness, tone: "done" };
   }

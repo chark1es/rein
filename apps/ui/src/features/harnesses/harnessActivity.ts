@@ -29,7 +29,7 @@ import { logFinished, logLine, logStarted } from "./harnessLogs";
 export type HarnessRunKind = "update" | "install";
 
 /** How a run ended, as the pill words it. */
-export type HarnessRunEnd = "done" | "failed" | "outdated" | "lost";
+export type HarnessRunEnd = "done" | "current" | "failed" | "outdated" | "lost";
 
 export type HarnessActivity = {
   /** Harnesses with an update or install running, in the order they started. */
@@ -104,7 +104,8 @@ function ended(harness: HarnessKind, kind: HarnessRunKind, ok: boolean, end: Har
 }
 
 function updateEnd(ok: boolean, outcome: HarnessUpdateOutcome | undefined): HarnessRunEnd {
-  if (ok) return "done";
+  // Nothing was installed: the pill says it is up to date, not "updated".
+  if (ok) return outcome === "already_current" ? "current" : "done";
   return outcome === "still_outdated" ? "outdated" : "failed";
 }
 

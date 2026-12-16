@@ -19,7 +19,7 @@ import {
 import { clearHarnessLogs, harnessLog } from "./harnessLogs";
 import { harnessPill } from "./SidebarHarnessPill";
 
-await ensureNamespaces(["shell"]);
+await ensureNamespaces(["shell", "settings"]);
 
 const text = (activity: HarnessActivity) => {
   const pill = harnessPill(activity);
@@ -131,6 +131,21 @@ describe("the sidebar's harness pill (ADR-161)", () => {
     expect(text(getHarnessActivity())).toBe("Codex still needs an update");
   });
 
+  /** Opus r2 nit: nothing was installed, so the pill does not say "updated". */
+  it("says an update that found it current is up to date", () => {
+    applyUpdateFrame({ type: "output", harness: "codex", stream: "stdout", line: "x" });
+    applyUpdateFrame({
+      type: "finished",
+      harness: "codex",
+      ok: true,
+      message: "Codex is already up to date at 1.",
+      from_version: "1",
+      to_version: "1",
+      outcome: "already_current",
+    });
+    expect(text(getHarnessActivity())).toBe("Codex is up to date");
+  });
+
   /** A finish lost while the connection was down does not spin for ever. */
   it("settles a run when the same connection comes back", () => {
     const readies = new Set<(info: ReadyInfo) => void>();
@@ -184,5 +199,22 @@ describe("the sidebar's harness pill (ADR-161)", () => {
     const log = harnessLog("m-front", "codex");
     expect(log?.lines).toEqual(["npm error EACCES"]);
     expect(log?.result).toMatchObject({ ok: false, reason: "permission_denied" });
+  });
+});
+
+describe("how a run ended, in words (ADR-161)", () => {
+  /** Opus r2 nit: a newer daemon's reason this app has no words for. */
+  it("shows the daemon's own sentence for a reason it does not know", async () => {
+    const { harnessResultDetail, harnessResultText } = await import("./harnessText");
+    const result = {
+      ok: false,
+      message: "The update command exited with code 9. Something new happened.",
+      outcome: "failed" as const,
+      reason: "something_new" as never,
+    };
+    const line = harnessResultText(result);
+    expect(line).toContain("Something new happened.");
+    expect(line).not.toContain("something_new");
+    expect(harnessResultDetail(result)).toBeNull();
   });
 });

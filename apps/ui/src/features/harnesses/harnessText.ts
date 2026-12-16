@@ -9,8 +9,12 @@ import { i18n } from "@/lib/i18n";
 
 import type { HarnessResult } from "./harnessStore";
 
-/** One reason, in words. */
-export function harnessReasonText(reason: HarnessUpdateReason): string {
+/**
+ * One reason, in words; `null` for a code this app does not know (a newer
+ * daemon's), so the daemon's own sentence is shown instead.
+ */
+export function harnessReasonText(reason: HarnessUpdateReason): string | null {
+  if (!i18n.exists(`settings:harnesses.reason.${reason}`)) return null;
   return i18n.t(`settings:harnesses.reason.${reason}`);
 }
 
@@ -45,5 +49,7 @@ export function harnessResultText(result: HarnessResult): string {
  */
 export function harnessResultDetail(result: HarnessResult): string | null {
   if (result.ok || result.interrupted || !result.reason) return null;
+  // Already the main line when the reason has no words here.
+  if (!harnessReasonText(result.reason)) return null;
   return i18n.t("settings:harnesses.daemonSaid", { message: result.message });
 }
