@@ -4524,7 +4524,7 @@ impl ThreadRecord {
         &self,
         input: &UserInput,
         recovery: bool,
-        history: &[&crate::journal::ImportedMessage],
+        history: &[(usize, &crate::journal::ImportedMessage)],
     ) -> Option<crate::handoff::History> {
         let rewound = matches!(
             self.meta.pending_rewind,
@@ -4540,11 +4540,16 @@ impl ThreadRecord {
         } else {
             self.handoff_kind()
         };
-        let messages: Vec<crate::handoff::HandoffMessage<'_>> = history
+        let messages: Vec<_> = history
             .iter()
-            .map(|message| crate::handoff::HandoffMessage {
-                role: message.role,
-                text: &message.text,
+            .map(|&(position, message)| {
+                (
+                    position,
+                    crate::handoff::HandoffMessage {
+                        role: message.role,
+                        text: &message.text,
+                    },
+                )
             })
             .collect();
         let room = crate::handoff::room(
@@ -4553,8 +4558,15 @@ impl ThreadRecord {
             input.attachments.iter().map(|a| &a.media_type),
         )
         .ok()?;
-        let budget = crate::handoff::budget_from_env().saturating_sub(input.text.len());
-        crate::handoff::select(
+        let budget = crate::handoff::budget_from_env();
+        // Recovery's allowance is for history alone. room already charged
+        // the intact request and its attachments against the model window.
+        let budget = if recovery {
+            budget
+        } else {
+            budget.saturating_sub(input.text.len())
+        };
+        crate::handoff::select_numbered(
             kind,
             &messages,
             room.min(budget),
@@ -21099,13 +21111,12 @@ impl Inner {
             excluded.insert(item_id);
         }
         let recovery = dispatch.recovered.load(Ordering::SeqCst);
-        let messages: Vec<&crate::journal::ImportedMessage> = history
-            .iter()
-            .filter(|entry| {
+        let messages: Vec<_> = crate::handoff::numbered(&history)
+            .filter(|(_, entry)| {
                 (recovery || entry.turn_id != dispatch.turn_id)
                     && !excluded.contains(&entry.item_id)
             })
-            .map(|entry| &entry.message)
+            .map(|(position, entry)| (position, &entry.message))
             .collect();
         *dispatch.history.lock().unwrap_or_else(|e| e.into_inner()) =
             record.handoff_block(&dispatch.input, recovery, &messages);

@@ -313,9 +313,10 @@ impl HistoryRange {
         let mut offset = self.offset.unwrap_or_default();
         let mut entries = Vec::new();
         let mut next = Value::Null;
-        for (i, entry) in history.iter().enumerate().skip(self.start.unwrap_or(1) - 1) {
+        for (position, entry) in crate::handoff::numbered(history).skip(self.start.unwrap_or(1) - 1)
+        {
             if remaining == 0 || entries.len() == self.count.unwrap_or(10) {
-                next = json!({"start":i+1});
+                next = json!({"start":position});
                 break;
             }
             let clean = redactor.redact(&entry.text);
@@ -328,9 +329,9 @@ impl HistoryRange {
                 rein_protocol::MessageRole::User => "user",
                 rein_protocol::MessageRole::Assistant => "assistant",
             };
-            entries.push(json!({"index":i+1,"role":role,"text":text}));
+            entries.push(json!({"index":position,"role":role,"text":text}));
             if chars.next().is_some() {
-                next = json!({"start":i+1,"offset":offset+used});
+                next = json!({"start":position,"offset":offset+used});
                 break;
             }
             remaining -= used;

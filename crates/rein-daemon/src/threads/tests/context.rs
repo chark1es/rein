@@ -193,3 +193,86 @@ async fn context_overflow_on_write_reuses_earlier_turns_and_ignores_transport_te
         manager.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn context_overflow_numbers_disjoint_gaps_in_the_readable_transcript() {
+    let host = HostId::new("host_gaps");
+    let dir = tempfile::tempdir().unwrap();
+    let (fake, injector) = FakeHarness::with_events(vec![]).with_event_injector();
+    let (fake, prompts) = fake.with_sent_prompts();
+    let manager = open_test_manager(fake, host.clone()).await;
+    let mut events = manager.subscribe();
+    let big = "x".repeat(70_000);
+    let created = manager
+        .create_thread(new_thread(host, dir.path(), &big))
+        .await
+        .unwrap();
+    assert!(wait_until(|| prompts.get().len() == 1).await);
+    injector.emit(HarnessEvent::TextDelta {
+        text: "prior reply".into(),
+    });
+    injector.emit(completion(TurnStatus::Completed));
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    manager
+        .send_message(&created.thread_id, "continue".into(), vec![])
+        .await
+        .unwrap();
+    assert!(wait_until(|| prompts.get().len() == 2).await);
+    injector.emit(HarnessEvent::TextDelta {
+        text: format!("partial {big}"),
+    });
+    for event in overflow() {
+        injector.emit(event);
+    }
+    assert!(wait_until(|| prompts.get().len() == 3).await);
+    let history = manager.readable_history(&created.thread_id).await.unwrap();
+    assert_eq!(history[0].text, big);
+    assert_eq!(history[2].text, "continue");
+    assert!(history[3].text.starts_with("partial"));
+    let prompt = &prompts.get()[2];
+    assert!(prompt.contains("prior reply"));
+    assert!(prompt.contains("omitted: 1, 4."), "{prompt}");
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn context_overflow_keeps_history_at_the_prompt_cap_and_a_pointer_without_room() {
+    for window in [128_000, 32_000] {
+        let host = HostId::new("host_budget");
+        let dir = tempfile::tempdir().unwrap();
+        let (fake, injector) = FakeHarness::with_events(vec![]).with_event_injector();
+        let (fake, prompts) = fake.with_sent_prompts();
+        let manager = open_test_manager(fake, host.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, dir.path(), "initial brief"))
+            .await
+            .unwrap();
+        assert!(wait_until(|| prompts.get().len() == 1).await);
+        injector.emit(HarnessEvent::TextDelta {
+            text: "prior reply".into(),
+        });
+        injector.emit(completion(TurnStatus::Completed));
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let request = "x".repeat(16_000);
+        manager
+            .send_message(&created.thread_id, request.clone(), vec![])
+            .await
+            .unwrap();
+        assert!(wait_until(|| prompts.get().len() == 2).await);
+        injector.emit(HarnessEvent::ContextUsage {
+            used_tokens: window,
+            window: Some(window),
+            source: rein_harness::ContextSource::Request,
+        });
+        for event in overflow() {
+            injector.emit(event);
+        }
+        assert!(wait_until(|| prompts.get().len() == 3).await);
+        let prompt = &prompts.get()[2];
+        assert!(prompt.ends_with(&request));
+        assert_eq!(prompt.contains("prior reply"), window == 128_000);
+        assert_eq!(prompt.contains("rein__thread_read"), window == 32_000);
+        manager.shutdown().await;
+    }
+}

@@ -224,11 +224,29 @@ pub(crate) fn activity(
     Some(line)
 }
 
+/// Both thread_read and handoff selection number the delivered view here,
+/// before applying any per-request exclusions or pagination.
+pub(crate) fn numbered<T>(entries: &[T]) -> impl Iterator<Item = (usize, &T)> {
+    entries.iter().enumerate().map(|(i, entry)| (i + 1, entry))
+}
+
 /// Select intact entries by priority, then return them in delivery order.
 /// System is reserved for the compact activity lines from the journal fold.
 pub(crate) fn select(
     kind: HandoffKind,
     messages: &[HandoffMessage<'_>],
+    budget: usize,
+    native: bool,
+) -> Option<History> {
+    let numbered: Vec<_> = numbered(messages).map(|(i, &m)| (i, m)).collect();
+    select_numbered(kind, &numbered, budget, native)
+}
+
+/// Positions come from the delivered journal, before excluding the request
+/// being retried. They are the same one-based positions thread_read accepts.
+pub(crate) fn select_numbered(
+    kind: HandoffKind,
+    messages: &[(usize, HandoffMessage<'_>)],
     budget: usize,
     native: bool,
 ) -> Option<History> {
@@ -263,38 +281,40 @@ pub(crate) fn select(
         }
     };
     let mut header = format!("{}\n{HISTORY_GUIDANCE}", kind.header().trim_end());
-    let mut remaining = budget.checked_sub(header_cost(&header))?;
+    let base_cost = header_cost(&header);
+    let mut remaining = budget.saturating_sub(base_cost);
     let all_fit = messages.len() <= MAX_HANDOFF_MESSAGES
-        && messages.iter().map(|m| cost(*m)).sum::<usize>() <= remaining;
+        && messages.iter().map(|(_, m)| cost(*m)).sum::<usize>() <= remaining;
     let mut selected = std::collections::BTreeSet::new();
     if !all_fit {
-        let note = |first| {
-            format!(
-                "\nHistory omitted. Read missing entries if needed with rein__thread_read({{\"start\":{first}}}) and follow next."
-            )
-        };
-        remaining =
-            budget.checked_sub(header_cost(&format!("{header}{}", note(messages.len()))))?;
+        let mut priority = Vec::new();
         let mut add = |index: usize| {
             if selected.len() == MAX_HANDOFF_MESSAGES || selected.contains(&index) {
                 return;
             }
-            let size = cost(messages[index]);
+            let size = cost(messages[index].1);
             if size <= remaining {
                 remaining -= size;
                 selected.insert(index);
+                priority.push(index);
             }
         };
         for index in [
-            messages.iter().rposition(|m| m.role == MessageRole::User),
             messages
                 .iter()
-                .rposition(|m| m.role == MessageRole::Assistant),
-            messages.iter().position(|m| m.role == MessageRole::User),
-            messages.iter().rposition(|m| m.role == MessageRole::System),
+                .rposition(|(_, m)| m.role == MessageRole::User),
             messages
                 .iter()
-                .rposition(|m| m.role == MessageRole::System && m.text.starts_with(FILE_CHANGE)),
+                .rposition(|(_, m)| m.role == MessageRole::Assistant),
+            messages
+                .iter()
+                .position(|(_, m)| m.role == MessageRole::User),
+            messages
+                .iter()
+                .rposition(|(_, m)| m.role == MessageRole::System),
+            messages.iter().rposition(|(_, m)| {
+                m.role == MessageRole::System && m.text.starts_with(FILE_CHANGE)
+            }),
         ]
         .into_iter()
         .flatten()
@@ -302,20 +322,67 @@ pub(crate) fn select(
             add(index);
         }
         for activity in [false, true] {
-            for (i, message) in messages.iter().enumerate().rev() {
+            for (i, (_, message)) in messages.iter().enumerate().rev() {
                 if (message.role == MessageRole::System) == activity {
                     add(i);
                 }
             }
         }
-        let first = (0..messages.len()).find(|i| !selected.contains(i))?;
-        header.push_str(&note(first + 1));
+        // Charge the exact ranges, including gaps between selected entries.
+        // Give back the lowest-priority entries until the note also fits.
+        loop {
+            let mut gaps: Vec<(usize, usize)> = Vec::new();
+            for (index, &(position, _)) in messages.iter().enumerate() {
+                if selected.contains(&index) {
+                    continue;
+                }
+                if let Some((_, end)) = gaps.last_mut()
+                    && *end + 1 == position
+                {
+                    *end = position;
+                } else {
+                    gaps.push((position, position));
+                }
+            }
+            let first = gaps.first()?.0;
+            let ranges = gaps
+                .into_iter()
+                .map(|(start, end)| {
+                    if start == end {
+                        start.to_string()
+                    } else {
+                        format!("{start}-{end}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let note = format!(
+                "History omitted: {ranges}. Read each range with rein__thread_read({{\"start\":{first}}}) and follow next."
+            );
+            let full = format!("{header}\n{note}");
+            if header_cost(&full) <= budget.min(remaining + base_cost) {
+                header = full;
+                break;
+            }
+            if let Some(index) = priority.pop() {
+                selected.remove(&index);
+                remaining += cost(messages[index].1);
+            } else {
+                // With no history allowance, borrow only a pointer from the
+                // recovery reserve. Other callers have a hard envelope cap.
+                if kind != HandoffKind::Recovery {
+                    return None;
+                }
+                header = note;
+                break;
+            }
+        }
     } else {
         selected.extend(0..messages.len());
     }
     let mut items = vec![(MessageRole::User, header)];
     for index in selected {
-        let m = messages[index];
+        let m = messages[index].1;
         items.push((m.role, format!("{}{}", label(m.role), m.text.trim_end())));
     }
     Some(History(items))
