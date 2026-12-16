@@ -24,7 +24,9 @@ const fake = vi.hoisted(() => {
   const clients: Record<string, { sent: Sent[]; request: (body: Sent) => Promise<unknown> }> = {};
   const getClient = vi.fn(() => clients.atlas);
   const noThreads = {};
-  return { state, listeners, clients, getClient, noThreads };
+  /** Each computer's thread-settings version; 4 settles on a merged pull request. */
+  const lifecycle: Record<string, number> = {};
+  return { state, listeners, clients, getClient, noThreads, lifecycle };
 });
 
 vi.mock("@/lib/store/appStore", async (importOriginal) => {
@@ -34,7 +36,7 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
     key in fake.state.online
       ? {
           connection: { status: fake.state.online[key] ? "online" : "offline" },
-          threadLifecycle: 4,
+          threadLifecycle: fake.lifecycle[key] ?? 4,
           continueAfterRestart: true,
           daemonMachineId: null,
           localHostId: `host-${key}`,
@@ -210,6 +212,7 @@ beforeEach(() => {
     orion: { location: "/srv/worktrees", branch_prefix: "orion/" },
   };
   own.accounts = { atlas: ["ada"], orion: ["orion-bot"] };
+  for (const key of Object.keys(fake.lifecycle)) delete fake.lifecycle[key];
   const title = { mode: "coding_agent", harness: null, generator_id: null, model: null };
   own.textGeneration = {
     atlas: {
@@ -642,5 +645,24 @@ describe("Settings → Source control under the Settings scope", () => {
     expect(sets(atlas, "set_text_generation_settings")[0]?.settings).toMatchObject({
       source_control: { mode: "off", generator_id: null },
     });
+  });
+});
+
+describe("a thread setting only some computers can take", () => {
+  it("writes settle-on-merge only where it works and names the computer too old for it", async () => {
+    const atlas = daemon("atlas", lifecycle({ settle_on_merge: false }));
+    const orion = daemon("orion", lifecycle({ settle_on_merge: false }));
+    fake.lifecycle.orion = 3;
+    render(<AutoSettleSettings />);
+    const merged = await screen.findByRole("switch", {
+      name: "Settle threads whose pull request merged",
+    });
+    expect(screen.getByText(/orion needs an update/)).toBeTruthy();
+    fireEvent.click(merged);
+    await waitFor(() => expect(sets(atlas, "set_thread_lifecycle_settings")).toHaveLength(1));
+    expect(sets(atlas, "set_thread_lifecycle_settings")[0]?.settings).toMatchObject({
+      settle_on_merge: true,
+    });
+    expect(sets(orion, "set_thread_lifecycle_settings")).toHaveLength(0);
   });
 });

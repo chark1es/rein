@@ -332,27 +332,6 @@ export function useScopedSettings<T extends object>(
 }
 
 /**
- * What the representative computer's connection says (its daemon's version
- * gates, say), so a page shows what the computer whose values it shows can do.
- */
-export function useRepresentativeSlice<R>(
-  settings: Pick<ScopedSettings<object>, "scope" | "writable">,
-  select: (slice: MachineSlice) => R,
-  fallback: R,
-): R {
-  const key =
-    settings.writable.find((computer) => computer.key === settings.scope.representative?.key)
-      ?.key ??
-    settings.writable[0]?.key ??
-    null;
-  return useApp((state) => {
-    if (key === null) return fallback;
-    const slice = sliceFor(key, state);
-    return slice ? select(slice) : fallback;
-  });
-}
-
-/**
  * One computer's value of a scoped setting, for a field that is that
  * computer's alone (a path on it): read through its own client, saved on it
  * alone, never written to the others.
@@ -390,4 +369,29 @@ export function useComputerSetting<T extends object>(
     saving: entry.pending.length > 0,
     save: (change) => saveScoped(resource, [computer], change),
   };
+}
+
+/**
+ * Which writable computers take one field (a daemon too old for it does not),
+ * so the field is written only where it works and the rest are named.
+ */
+export function useFieldTargets(
+  scoped: Pick<ScopedSettings<object>, "writable">,
+  supports: (slice: MachineSlice) => boolean,
+): { targets: ScopeComputer[]; skipped: ScopeComputer[] } {
+  const signature = useApp((state) =>
+    scoped.writable
+      .map((computer) => {
+        const slice = sliceFor(computer.key, state);
+        return slice && supports(slice) ? "1" : "0";
+      })
+      .join(""),
+  );
+  return useMemo(
+    () => ({
+      targets: scoped.writable.filter((_, index) => signature[index] === "1"),
+      skipped: scoped.writable.filter((_, index) => signature[index] !== "1"),
+    }),
+    [scoped.writable, signature],
+  );
 }

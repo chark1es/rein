@@ -3,7 +3,12 @@ import { useTranslation } from "react-i18next";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
-import { useRepresentativeSlice, useScopedSettings } from "@/features/settingsScope/resource";
+import {
+  saveScoped,
+  scopedValue,
+  useFieldTargets,
+  useScopedSettings,
+} from "@/features/settingsScope/resource";
 import { MixedLabel, OutdatedNote, ScopedSwitch } from "@/features/settingsScope/ScopedControls";
 import {
   AUTO_SETTLE_DEFAULT_DAYS,
@@ -129,11 +134,10 @@ function AutoSettleDays({
 export function AutoSettleSettings() {
   const { t } = useTranslation(["settings", "common"]);
   const scoped = useScopedSettings(lifecycleResource);
-  const settlesFromPullRequests = useRepresentativeSlice(
-    scoped,
-    (slice) => slice.threadLifecycle >= 4,
-    false,
-  );
+  // Settling on a merge needs a newer daemon: written only where it works,
+  // the others named (ADR-159).
+  const merge = useFieldTargets(scoped, (slice) => slice.threadLifecycle >= 4);
+  const settlesFromPullRequests = merge.targets.length > 0;
   const { value: settings, loading, saving, error, mixed, save } = scoped;
 
   if (scoped.writable.length === 0) {
@@ -247,10 +251,13 @@ export function AutoSettleSettings() {
             mixed={settlesFromPullRequests && mixed((value) => value.settle_on_merge)}
             label={t("threads.autoSettle.merged")}
             disabled={!settlesFromPullRequests || saving}
-            onChange={(next) => void save({ settle_on_merge: next })}
+            onChange={(next) =>
+              void saveScoped(lifecycleResource, merge.targets, { settle_on_merge: next })
+            }
           />
         </div>
       </div>
+      {settlesFromPullRequests ? <OutdatedNote computers={merge.skipped} /> : null}
       <p className="q-field-note">{t("threads.autoSettle.note")}</p>
     </div>
   );
@@ -264,12 +271,9 @@ export function AutoSettleSettings() {
 export function RestartSettings() {
   const { t } = useTranslation("settings");
   const scoped = useScopedSettings(lifecycleResource);
-  const supported = useRepresentativeSlice(
-    scoped,
-    (slice) => slice.continueAfterRestart !== null,
-    false,
-  );
-  const { value: settings, saving, mixed, save } = scoped;
+  const restart = useFieldTargets(scoped, (slice) => slice.continueAfterRestart !== null);
+  const supported = restart.targets.length > 0;
+  const { value: settings, saving, mixed } = scoped;
   if (scoped.writable.length === 0) return null;
   if (!supported) {
     return (
@@ -297,10 +301,13 @@ export function RestartSettings() {
             mixed={mixed((value) => value.continue_after_restart !== false)}
             label={t("threads.restarts.continue")}
             disabled={saving}
-            onChange={(next) => void save({ continue_after_restart: next })}
+            onChange={(next) =>
+              void saveScoped(lifecycleResource, restart.targets, { continue_after_restart: next })
+            }
           />
         </div>
       </div>
+      <OutdatedNote computers={restart.skipped} />
     </div>
   );
 }
@@ -313,11 +320,18 @@ export function RestartSettings() {
  */
 export function SuggestionSettings() {
   const { t } = useTranslation("settings");
-  const { value: settings, saving, mixed, save, writable } = useScopedSettings(lifecycleResource);
+  const { value: settings, saving, mixed, writable } = useScopedSettings(lifecycleResource);
+  // A daemon that predates suggestions sends no value: it is named and left
+  // out of the write.
+  const answered = writable.filter((computer) => scopedValue(lifecycleResource, computer.key));
+  const targets = answered.filter(
+    (computer) => scopedValue(lifecycleResource, computer.key)?.suggest_next_prompt !== undefined,
+  );
+  const skipped = answered.filter((computer) => !targets.includes(computer));
   // The auto-settle group above loads the settings both groups share and
   // shows their loading and error states.
   if (writable.length === 0 || !settings) return null;
-  if (settings.suggest_next_prompt === undefined) {
+  if (targets.length === 0) {
     return (
       <div className="q-group">
         <h2>{t("threads.suggestions.title")}</h2>
@@ -325,7 +339,9 @@ export function SuggestionSettings() {
       </div>
     );
   }
-  const enabled = settings.suggest_next_prompt;
+  const enabled =
+    settings.suggest_next_prompt ??
+    scopedValue(lifecycleResource, targets[0]?.key ?? "")?.suggest_next_prompt === true;
   return (
     <div className="q-group">
       <h2>{t("threads.suggestions.title")}</h2>
@@ -340,10 +356,13 @@ export function SuggestionSettings() {
             mixed={mixed((value) => value.suggest_next_prompt === true)}
             label={t("threads.suggestions.suggest")}
             disabled={saving}
-            onChange={(next) => void save({ suggest_next_prompt: next })}
+            onChange={(next) =>
+              void saveScoped(lifecycleResource, targets, { suggest_next_prompt: next })
+            }
           />
         </div>
       </div>
+      <OutdatedNote computers={skipped} />
     </div>
   );
 }
