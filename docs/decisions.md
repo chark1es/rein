@@ -13507,6 +13507,24 @@ names the fallback and the reason. Only the resolved mode goes into the start re
 A saved start keeps its original mode when retried (ADR-062). An existing thread takes its mode
 from the computer's summary. Neither follows later changes to the default.
 
+## ADR-175: Choosing a model leaves the picker open
+
+**Status:** Accepted (2026-12-16).
+
+Choosing a model used to close the picker just as its reasoning levels and speed became
+available. Changing either meant opening the same panel again and finding the right controls.
+
+A click, tap or Enter now chooses the model and keeps the search and list in place. The search
+field tracks the active option for keyboard navigation. A tap can focus the row directly to
+avoid bringing up the phone keyboard. The check marks the chosen model even while the person
+browses another row. Escape dismisses the picker in one press even with a filter. An outside
+press, another press on the trigger or dismissing the phone sheet also closes it.
+
+The composer still asks before moving a thread to a different harness (ADR-048). The header
+and command palette initially show other harnesses. After a switch they keep the new harness
+in the list so its selected model stays visible. Another choice on that harness changes only
+the model and leaves the session handoff alone.
+
 ## ADR-176: A computer move transfers one thread over the account peer route
 
 **Status:** Accepted (2026-12-16).
