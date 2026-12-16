@@ -260,7 +260,7 @@ const DEFAULT_LAYOUT: LayoutState = {
   view: "thread",
   terminalOpen: false,
   closedProjects: { "orion\u0000/home/you/code/infra": true },
-  librarySelected: "playwright",
+  librarySelected: "",
 };
 
 function readLayout(): LayoutState {

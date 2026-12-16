@@ -485,14 +485,16 @@ async function main() {
       .getByRole("button", { name: /^MCP servers/ })
       .first()
       .click();
-    const addButton = page.getByRole("button", { name: /^Add( server)?$/ }).first();
+    const addButton = page.getByRole("button", { name: /^Add( MCP)?( server)?$/ }).first();
     await addButton.waitFor({ timeout: 15_000 });
     await addButton.click();
     const addServer = page.getByRole("dialog");
     await addServer.locator("#mcp-name").fill("e2e-fixture");
     await addServer.locator("#mcp-command").fill(fixtureBin);
     await addServer.getByRole("button", { name: "Add server" }).click();
-    await page.getByRole("heading", { name: "e2e-fixture" }).waitFor({ timeout: 20_000 });
+    await page
+      .getByRole("button", { name: /^e2e-fixture/, expanded: false })
+      .click({ timeout: 20_000 });
 
     const codexSwitch = page.getByRole("switch", { name: /for Codex/ });
     if ((await codexSwitch.getAttribute("aria-checked")) !== "true") {
@@ -521,7 +523,9 @@ async function main() {
       .getByRole("button", { name: /^MCP servers/ })
       .first()
       .click();
-    await page.getByRole("heading", { name: "e2e-fixture" }).waitFor({ timeout: 20_000 });
+    await page
+      .getByRole("button", { name: /^e2e-fixture/, expanded: false })
+      .click({ timeout: 20_000 });
     const restoredCodex = page.getByRole("switch", { name: /for Codex/ });
     if ((await restoredCodex.getAttribute("aria-checked")) !== "false") {
       throw new Error("the per-harness MCP switch did not persist");

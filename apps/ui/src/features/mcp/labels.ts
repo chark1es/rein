@@ -51,6 +51,10 @@ export function isRemote(server: McpServerView): boolean {
   return Boolean(server.runs_on);
 }
 
+export function machineEnabled(server: McpServerView, machine: string | null): boolean {
+  return server.enabled.by_machine.find((entry) => entry.machine === machine)?.enabled ?? true;
+}
+
 export function enabledFor(
   server: McpServerView,
   harness: HarnessKind,
@@ -58,9 +62,7 @@ export function enabledFor(
 ): boolean {
   const byHarness = server.enabled.by_harness.find((entry) => entry.harness === harness);
   const harnessOn = byHarness?.enabled ?? true;
-  if (!machine) return harnessOn;
-  const byMachine = server.enabled.by_machine.find((entry) => entry.machine === machine);
-  return harnessOn && (byMachine?.enabled ?? true);
+  return harnessOn && machineEnabled(server, machine);
 }
 
 /** Who asked for a tool call, in words rather than protocol variants. */
