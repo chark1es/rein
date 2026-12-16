@@ -464,6 +464,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const [phoneExpanded, setPhoneExpanded] = useState(false);
   /** Names the current default in the phone's Queue / Steer menu. */
   const choiceDefaultId = useId();
+  /** Tells a screen reader that holding the phone's Send offers the choice. */
+  const choiceHoldId = useId();
   const phoneExpandedRef = useRef(false);
   /** The text's width in the one-row slot, measured while the row is one. */
   const compactWidth = useRef(0);
@@ -1171,11 +1173,16 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       ? t("goal.send.stopsTurn", { action: goalAction.label })
       : t("goal.send.plain", { action: goalAction.label })
     : null;
+  // On a phone a long press (or the context-menu key) on Send offers the
+  // other of queue and steer, the way the opposite chord does on a keyboard.
+  const offersChoice =
+    isPhone && running && canSteer && writable && canSend && !editing && goalAction === null;
   const sendButton = (
     <button
       type="button"
       className={cn("q-send", canSend && "ready")}
       disabled={!canSend}
+      aria-describedby={offersChoice ? choiceHoldId : undefined}
       onClick={() => void (editing ? saveEdit() : submit())}
       title={
         editing
@@ -1243,10 +1250,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const hasContent =
       text.trim().length > 0 || attachments.tasks.length > 0 || references.length > 0;
     const showStop = !hasContent && !editing && canStopTurn(summary, { stale, hostOnline });
-    // A long press (or the context-menu key) on Send offers the other of
-    // queue and steer, the way the opposite chord does on a keyboard.
-    const offersChoice =
-      running && canSteer && writable && canSend && !editing && goalAction === null;
     const sendSlot = showStop ? (
       <button
         type="button"
@@ -1260,8 +1263,11 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       </button>
     ) : offersChoice ? (
       <Menu>
-        <MenuContextTrigger className="q-ph-send-hold" aria-label={t("send.choice")}>
+        <MenuContextTrigger className="q-ph-send-hold">
           {sendButton}
+          <span id={choiceHoldId} hidden>
+            {t("send.choiceHold")}
+          </span>
         </MenuContextTrigger>
         <MenuContent side="top" align="end" aria-label={t("send.choice")}>
           {/* The check is for the eye; the current default is named in each

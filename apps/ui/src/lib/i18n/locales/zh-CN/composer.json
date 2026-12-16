@@ -30,7 +30,8 @@
     "queueHint": "在当前回合之后运行",
     "steer": "引导",
     "steerHint": "立即进入正在运行的回合",
-    "choiceDefault": "当前默认"
+    "choiceDefault": "当前默认",
+    "choiceHold": "长按可选择排队或引导"
   },
   "edit": {
     "title": "正在编辑排队的消息",

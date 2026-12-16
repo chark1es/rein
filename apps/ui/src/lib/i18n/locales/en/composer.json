@@ -30,7 +30,8 @@
     "queueHint": "Runs after the current turn",
     "steer": "Steer",
     "steerHint": "Goes into the running turn now",
-    "choiceDefault": "Current default"
+    "choiceDefault": "Current default",
+    "choiceHold": "Hold for Queue or Steer"
   },
   "edit": {
     "title": "Editing a queued message",

@@ -4049,6 +4049,7 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
     const between = renderComposer(idle);
     fireEvent.change(textarea(), { target: { value: "words" } });
     expect(between.container.querySelector(".q-ph-send-hold")).toBeNull();
+    expect(sendSlot(between).hasAttribute("aria-describedby")).toBe(false);
     cleanup();
     const noSteer = renderComposer({ ...runningTurn, steer: false });
     fireEvent.change(textarea(), { target: { value: "words" } });
@@ -4070,6 +4071,10 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
     fireEvent.change(textarea(), { target: { value: "steer this way" } });
     const hold = view.container.querySelector(".q-ph-send-hold");
     expect(hold).toBeTruthy();
+    // A role-less wrapper carries no name; Send itself says it can be held.
+    expect(hold?.hasAttribute("aria-label")).toBe(false);
+    const holdHint = sendSlot(view).getAttribute("aria-describedby") ?? "";
+    expect(document.getElementById(holdHint)?.textContent).toBe("Hold for Queue or Steer");
     // A plain tap still queues, the default.
     expect(sendSlot(view).getAttribute("data-action")).toBe("queue");
     await act(async () => {
