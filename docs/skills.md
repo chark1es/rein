@@ -10,6 +10,31 @@ syncs the same content-addressed versions between machines through
 [ADR-130](decisions.md#adr-130-one-switch-per-skill-placed-once-per-harness-next-to-npx-skills)
 and [ADR-135](decisions.md#adr-135-skills-sync-reaches-every-machine-within-seconds-onoff-included-behind-one-account-switch).
 
+## Change several skills at once
+
+Open **Settings → Tools → Skills**. Type part of a name or description in
+**Filter skills** to narrow the list. On a phone, tap **Select**.
+
+- Check the skills you want. On desktop, Shift-click another checkbox to
+  select a range. On a phone, you can also tap the row.
+- The checkbox above the list selects every matching skill, including those
+  below the screen. A dash means only some are selected. Check it again when
+  all are selected to clear the checks.
+- Choose **Enable** or **Disable** to change every harness for the selected
+  skills. To change one harness, open the skill's details instead.
+- **Remove** shows the count and up to five names before you confirm. It
+  follows the same [removal rules](#how-removal-works) as removing one skill.
+
+Each action runs on the connected computer. If you have
+[account sync](#sync-through-connect) on, the changes reach your other
+computers too. If some changes fail, rein names each skill and gives the
+reason. Only failed skills stay selected so you can try again. You can leave
+Skills while the changes run. When you return to that computer, rein still
+shows any failures and selects those skills for you.
+
+Use **Clear selection** or press Escape to start over. Changing the filter
+also clears the selection. Each computer keeps its own failure report.
+
 ## The bundle model
 
 `SKILL.md` must exist. Its flat YAML frontmatter supplies `name` and

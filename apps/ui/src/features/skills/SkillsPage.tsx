@@ -17,16 +17,7 @@ import { LibraryErrorBanner } from "@/components/pages/LibraryErrorBanner";
 import { PhoneLargeTitle, PhoneNavButton, PhoneSettingsBack } from "@/components/shell/PhoneNav";
 import { Button } from "@/components/ui/button";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
-import { Switch } from "@/components/ui/switch";
-import { TruncatedText } from "@/components/ui/tooltip";
-import type {
-  SkillConflict,
-  SkillDuplicate,
-  SkillInventory,
-  SkillPlace,
-  SkillSummary,
-  SkillTwin,
-} from "@/gen";
+import type { SkillConflict, SkillDuplicate, SkillInventory, SkillPlace, SkillTwin } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useNow } from "@/hooks/use-now";
 import { HARNESS_LABELS } from "@/lib/entities";
@@ -34,17 +25,15 @@ import { formatList, formatRelativeTime } from "@/lib/i18n";
 import { navigate, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { useRemote } from "../remote/remoteStore";
-import { homePath, placeLabel, rowSource, shortVersion } from "./labels";
+import { InstalledSkills } from "./InstalledSkills";
+import { homePath, placeLabel, shortVersion } from "./labels";
 import { DisabledSkills, ManagedMode } from "./ManagedSkills";
 import { SkillAddDialog, SkillDetailsDialog, SkillImportDialog } from "./SkillDialogs";
 import {
   ensureSkillEvents,
-  isSkillOn,
   loadSkills,
   resolveSkillConflict,
   resolveSkillDuplicate,
-  setSkillOn,
-  skillNeedsAttention,
   useSkills,
 } from "./store";
 
@@ -346,50 +335,6 @@ function Duplicates({ duplicates, twins }: { duplicates: SkillDuplicate[]; twins
   );
 }
 
-function SkillRow({
-  skill,
-  isPhone,
-  onOpen,
-}: {
-  skill: SkillSummary;
-  isPhone: boolean;
-  onOpen: () => void;
-}) {
-  const { t } = useTranslation(["library", "common"]);
-  const inventory = useSkills((state) => state.inventory);
-  const pending = useSkills((state) => Boolean(state.pending[`${skill.id}:on`]));
-  const on = isSkillOn(skill);
-  const attention = skillNeedsAttention(skill, inventory);
-  return (
-    <div className={cn("q-li q-skill-row", !on && "q-li-off")}>
-      <button type="button" className="grow min-w-0 text-left" onClick={onOpen}>
-        <div className="t flex min-w-0 items-center gap-2">
-          <span className="truncate">{skill.name}</span>
-          {attention ? (
-            <span
-              className="q-skill-drift"
-              role="img"
-              aria-label={t("skills.row.attention")}
-              title={t("skills.row.attention")}
-            />
-          ) : null}
-        </div>
-        {skill.description ? (
-          <TruncatedText className="q-skill-desc">{skill.description}</TruncatedText>
-        ) : null}
-        <div className="q-skill-src">{rowSource(skill, t)}</div>
-      </button>
-      <Switch
-        checked={on}
-        disabled={pending}
-        aria-label={t("skills.row.toggle", { name: skill.name })}
-        onCheckedChange={(next) => void setSkillOn(skill.id, next)}
-      />
-      {isPhone ? null : <ChevronRightIcon className="q-icon s14 q-faint q-li-chev" aria-hidden />}
-    </div>
-  );
-}
-
 function SkeletonList({ label }: { label: string }) {
   return (
     <LoadingState label={label} bodyClassName="q-list">
@@ -468,7 +413,8 @@ function Folders({ inventory }: { inventory: SkillInventory }) {
 export function SkillsPage() {
   const isPhone = useIsPhone();
   const localHost = useApp((state) => state.localHostId);
-  const inventory = useSkills((state) => state.inventory);
+  const inventory = useSkills((state) => (state.host === localHost ? state.inventory : null));
+  const report = useSkills((state) => (localHost ? state.bulkReports.get(localHost) : undefined));
   const loading = useSkills((state) => state.loading);
   const error = useSkills((state) => state.error);
   const errorAction = useSkills((state) => state.errorAction);
@@ -491,6 +437,7 @@ export function SkillsPage() {
   }, [localHost]);
 
   const skills = inventory?.skills ?? [];
+  const empty = skills.length === 0 && !report;
   const detected = (inventory?.harnesses ?? [])
     .filter((entry) => entry.detected)
     .map((entry) => HARNESS_LABELS[entry.harness]);
@@ -560,13 +507,14 @@ export function SkillsPage() {
             <Duplicates duplicates={inventory?.duplicates ?? []} twins={inventory?.twins ?? []} />
 
             <div className="q-sec">
-              <div className="q-sec-h">
-                <h2>{t("skills.installed.title")}</h2>
-                {isPhone ? null : <span className="aside">{t("skills.installed.aside")}</span>}
-              </div>
+              {empty ? (
+                <div className="q-sec-h">
+                  <h2>{t("skills.installed.title")}</h2>
+                </div>
+              ) : null}
               {loading && !inventory ? (
                 <SkeletonList label={t("skills.loading")} />
-              ) : skills.length === 0 ? (
+              ) : empty ? (
                 <div className="q-empty">
                   <h3>{t("skills.installed.emptyTitle")}</h3>
                   <p>{t("skills.installed.emptyBody")}</p>
@@ -578,16 +526,13 @@ export function SkillsPage() {
                   </div>
                 </div>
               ) : (
-                <div className="q-list">
-                  {skills.map((skill) => (
-                    <SkillRow
-                      key={skill.id}
-                      skill={skill}
-                      isPhone={isPhone}
-                      onOpen={() => setDetailsId(skill.id)}
-                    />
-                  ))}
-                </div>
+                <InstalledSkills
+                  key={localHost}
+                  skills={skills}
+                  report={report}
+                  isPhone={isPhone}
+                  onOpen={setDetailsId}
+                />
               )}
             </div>
 
