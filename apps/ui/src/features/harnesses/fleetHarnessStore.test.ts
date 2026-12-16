@@ -884,6 +884,41 @@ describe("the Settings scope (ADR-159)", () => {
     expect(desk.updates().sort()).toEqual(["codex", "opencode"]);
   });
 
+  // GPT's reproduction with each computer in front: desk has Codex running
+  // and OpenCode queued when Settings narrows to orion. desk keeps its side
+  // connection (or the app's, in front), both run, and the summary lists both.
+  for (const front of ["desk", "orion", "atlas"]) {
+    it(`finishes desk's queued update after Settings narrows to orion, ${front} in front`, async () => {
+      const desk = new FakeHost([row("codex"), row("opencode")]);
+      const orion = new FakeHost([row("claude_code", false)]);
+      const atlas = new FakeHost([row("claude_code", false)]);
+      account(front, [
+        [summary("desk"), desk],
+        [summary("orion"), orion],
+        [summary("atlas"), atlas],
+      ]);
+      release = watchProviders();
+      await ready("desk", "orion", "atlas");
+      const run = updateEverywhere();
+      await until(() => desk.updates().length === 1);
+      expect(machine("desk")?.queued.opencode).toBe(true);
+      setProviderScope(new Set(["orion"]));
+      // desk is still connected and still has OpenCode waiting.
+      expect(desk.closed).toBe(false);
+      expect(machine("desk")?.queued.opencode).toBe(true);
+      desk.finish(desk.updates()[0] as HarnessKind);
+      await until(() => desk.updates().length === 2);
+      expect(desk.closed).toBe(false);
+      desk.finish(desk.updates()[1] as HarnessKind);
+      const result = await run;
+      expect(desk.updates().sort()).toEqual(["codex", "opencode"]);
+      const reported = result.machines.find((entry) => entry.key === "desk");
+      expect(Object.keys(reported?.results ?? {}).sort()).toEqual(["codex", "opencode"]);
+      // Done working, outside the scope: desk's side connection goes.
+      if (front !== "desk") await until(() => desk.closed);
+    });
+  }
+
   it("lets an app-wide Update all reach a computer outside Settings' scope", async () => {
     const atlas = new FakeHost([row("opencode")]);
     const orion = new FakeHost([row("codex")]);

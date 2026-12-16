@@ -260,8 +260,14 @@ export function setProviderScope(ids: ReadonlySet<string> | null): void {
  */
 const pinned = new Map<string, number>();
 
+/** Whether Settings' scope names `key`: what a Settings page plans and starts. */
+function inSettingsScope(key: string): boolean {
+  return scopeIds === null || scopeIds.has(key);
+}
+
+/** Whether `key` should be connected: in Settings' scope, or pinned by work. */
 function inScope(key: string): boolean {
-  return scopeIds === null || scopeIds.has(key) || pinned.has(key);
+  return inSettingsScope(key) || pinned.has(key);
 }
 
 /** Keeps `keys` reachable for a run started outside Settings; returns the release. */
@@ -281,13 +287,26 @@ function pinForRun(keys: readonly string[]): () => void {
   };
 }
 
-/** What kind of connection a machine's controller should have now, if any. */
-function wantedKind(key: string): "borrowed" | "side" | null {
-  if (!inScope(key)) return null;
+/**
+ * What kind of connection a machine can have now, by reach and permission
+ * alone: the machine in front over the app's client, or one the eligibility
+ * rule lets this device reach (on the account, enabled, not removed here).
+ */
+function reachableKind(key: string): "borrowed" | "side" | null {
   if (key === frontKey()) return "borrowed";
   const machine = getRemoteState().machines.find((candidate) => candidate.id === key);
   if (!machine || providersSkip(machine) !== null) return null;
   return "side";
+}
+
+/**
+ * What kind of connection a machine's controller should have now, if any:
+ * one it can have, within Settings' scope or pinned by work it has running
+ * or queued.
+ */
+function wantedKind(key: string): "borrowed" | "side" | null {
+  if (!inScope(key)) return null;
+  return reachableKind(key);
 }
 
 /**
@@ -308,7 +327,7 @@ function takesWork(key: string): boolean {
     const machine = getRemoteState().machines.find((candidate) => candidate.id === key);
     return frontSkip(machine) === null;
   }
-  return wantedKind(key) !== null;
+  return reachableKind(key) === "side";
 }
 
 // ---------------------------------------------------------------------------
@@ -562,6 +581,28 @@ class Controller {
   private patch(next: Partial<MachineProviders>): void {
     const entry = this.entry();
     if (entry) setEntry(this.key, { ...entry, ...next });
+    this.holdWhileBusy();
+  }
+
+  /**
+   * The pin this machine holds while it has an install running or queued:
+   * it stays wanted and connected, whatever Settings' scope and whoever
+   * started the run, until its queue drains and every install it sent has
+   * finished (`letGo`).
+   */
+  private held: (() => void) | null = null;
+
+  private holdWhileBusy(): void {
+    if (this.held || this.closed || !this.busy()) return;
+    this.held = pinForRun([this.key]);
+  }
+
+  /** Lets go of the pin once nothing is running or queued here. */
+  letGo(): void {
+    if (!this.held || this.busy()) return;
+    const release = this.held;
+    this.held = null;
+    release();
   }
 
   busy(): boolean {
@@ -1325,6 +1366,8 @@ class Controller {
     if (this.closed) return;
     this.run += 1;
     this.queue.splice(0);
+    const held = this.held;
+    this.held = null;
     if (this.checkTimer) clearTimeout(this.checkTimer);
     for (const timer of this.installWaits.values()) clearTimeout(timer);
     this.installWaits.clear();
@@ -1334,6 +1377,8 @@ class Controller {
     this.session.close();
     if (controllers.get(this.key) === this) controllers.delete(this.key);
     this.closed = true;
+    // Let go after the sync that ended it, never inside it.
+    if (held) queueMicrotask(held);
   }
 
   /** Whether this controller is the one its machine wants now. */
@@ -1354,6 +1399,10 @@ class Controller {
  * The page then opens the right one.
  */
 function releaseIfIdle(controller: Controller, options: { resync?: boolean } = {}): void {
+  if (controllers.get(controller.key) !== controller) return;
+  // Done working: the pin its work held goes (and with it, outside the
+  // scope, the controller itself, below or through the resync it causes).
+  controller.letGo();
   if (controllers.get(controller.key) !== controller) return;
   if (controller.busy() || controller.wanted()) return;
   retire(controller);
@@ -1602,8 +1651,8 @@ export function everywherePlan(): { count: number; machineIds: string[]; checkin
   const machineIds: string[] = [];
   let count = 0;
   for (const [key, entry] of Object.entries(state.machines)) {
-    // The page plans only within its scope.
-    if (!inScope(key) || !controllers.get(key)?.takesWork()) continue;
+    // The page plans only within its scope, a pinned machine's work aside.
+    if (!inSettingsScope(key) || !controllers.get(key)?.takesWork()) continue;
     const updatable = updatableOn(entry);
     if (updatable.length === 0) continue;
     count += updatable.length;
@@ -1687,6 +1736,9 @@ export async function updateEverywhere(only?: ReadonlySet<string>): Promise<Ever
   const token = Symbol("everywhere");
   everywhere.add(token);
   patch({ everywhere: true });
+  // The run holds its machines until its summary is read: one outside
+  // Settings' scope keeps its connection and its results until then.
+  let unpin: (() => void) | null = null;
   try {
     // Planned and sent by the same rule: a machine turned off or gone offline
     // since the page drew gets nothing new.
@@ -1695,9 +1747,10 @@ export async function updateEverywhere(only?: ReadonlySet<string>): Promise<Ever
     const eligible = [...controllers.values()].filter(
       (controller) =>
         controller.takesWork() &&
-        (only === undefined ? inScope(controller.key) : only.has(controller.key)) &&
+        (only === undefined ? inSettingsScope(controller.key) : only.has(controller.key)) &&
         controller.entry()?.phase === "ready",
     );
+    unpin = pinForRun(eligible.map((controller) => controller.key));
     const asked = new Map(eligible.map((controller) => [controller.key, controller.updatable()]));
     // Which machines had not answered, as of now: one that answers while
     // the others update is still named, not dropped from the report.
@@ -1720,6 +1773,7 @@ export async function updateEverywhere(only?: ReadonlySet<string>): Promise<Ever
     });
     return { machines, unresolved };
   } finally {
+    unpin?.();
     everywhere.delete(token);
     if (everywhere.size === 0) patch({ everywhere: false });
   }
