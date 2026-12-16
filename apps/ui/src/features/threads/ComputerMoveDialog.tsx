@@ -29,9 +29,9 @@ export function ComputerMoveDialog({ id }: { id: string }) {
     JSON.stringify(reachableMachines(state).map((entry) => entry.id)),
   );
   const connected = new Set<string>(JSON.parse(online));
-  const source = useApp((state) => {
+  const sourceOnline = useApp((state) => {
     const { key, client } = threadTarget(id, state);
-    return reachableMachines(state).some((entry) => entry.key === key) ? client : null;
+    return !!client && reachableMachines(state).some((entry) => entry.key === key);
   });
   const sourceName = useApp(
     (state) => state.machines[threadTarget(id, state).key ?? ""]?.name ?? "",
@@ -66,11 +66,12 @@ export function ComputerMoveDialog({ id }: { id: string }) {
       : chosen?.projects.find((p) => p.id === project);
   const close = () => showComputerMove(null);
   const submit = async () => {
-    if (!chosen || !path || busy || !source) return;
+    if (!chosen || !path || busy || !sourceOnline) return;
+    const { client, threadId } = threadTarget(id);
+    if (!client) return;
     setBusy(true);
-    const { threadId } = threadTarget(id);
     try {
-      await source.request({
+      await client.request({
         type: "move_thread_to_computer",
         thread_id: threadId,
         computer: chosen.computer,
@@ -140,7 +141,7 @@ export function ComputerMoveDialog({ id }: { id: string }) {
                 {t("computerMove.offline")}
               </p>
             ) : null}
-            {options && (!source || !eligible.length) && !failed ? (
+            {options && (!sourceOnline || !eligible.length) && !failed ? (
               <p className="q-field-note m-0">
                 {options.reason
                   ? t(`computerMove.${options.reason}`, { computer: sourceName })
@@ -163,7 +164,7 @@ export function ComputerMoveDialog({ id }: { id: string }) {
             <Button type="button" variant="secondary" onClick={close}>
               {t("common:cancel")}
             </Button>
-            <Button type="submit" disabled={!path || !source || busy}>
+            <Button type="submit" disabled={!path || !sourceOnline || busy}>
               {t("computerMove.submit")}
             </Button>
           </DialogFooter>
