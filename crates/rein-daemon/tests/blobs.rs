@@ -277,6 +277,7 @@ impl Client {
                 | ServerFrame::DeviceStreamEnded { .. }
                 | ServerFrame::DevicesEnabled { .. }
                 | ServerFrame::ThreadGroupsChanged { .. }
+                | ServerFrame::ThreadMovesChanged { .. }
                 | ServerFrame::Watermark { .. } => {}
             }
         }
