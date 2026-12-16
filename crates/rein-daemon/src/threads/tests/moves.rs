@@ -15,10 +15,8 @@ fn attempt(id: &str) -> ComputerMove {
 async fn thread_move_waits_can_be_cancelled_and_yields_to_a_message() {
     let workspace = tempfile::tempdir().unwrap();
     let host = HostId::new("laptop");
-    let (harness, injector) = FakeHarness::with_events(vec![HarnessEvent::TextDelta {
-        text: "working".into(),
-    }])
-    .with_event_injector();
+    let (harness, injector) =
+        FakeHarness::with_session_scripts(vec![running_script()]).with_event_injector();
     let manager = open_test_manager(harness, host.clone()).await;
     let mut events = manager.subscribe();
     let id = manager
