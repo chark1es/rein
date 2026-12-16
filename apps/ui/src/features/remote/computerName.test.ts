@@ -18,9 +18,20 @@ import {
   renameComputer,
   renameRoute,
 } from "./computerName";
-import { applyComputerName, refresh, refreshMachines, remoteStore } from "./remoteStore";
+import {
+  applyComputerName,
+  initializeRemote,
+  refresh,
+  refreshMachines,
+  remoteStore,
+} from "./remoteStore";
 
 await ensureNamespaces(["settings"]);
+
+// Install the real onComputerNamed listener and let the initial account read
+// settle before setting up any signed-in fixtures.
+initializeRemote();
+await vi.waitFor(() => expect(remoteStore.getState().phase).toBe("signed_out"));
 
 const initial = remoteStore.getState();
 const initialApp = store.getState();
@@ -232,7 +243,14 @@ describe("a computer's name (ADR-141)", () => {
       const stale = daemonRow("d_old", "m1", "Previous install");
       const devices = [stale, daemonRow("d1", "m1", "atlas"), self];
       const user = { id: "u1", email: null, display_name: null, avatar_url: null };
-      remoteStore.setState({ ...initial, phase: "signed_in", user, machines: [old], devices });
+      remoteStore.setState({
+        ...initial,
+        phase: "signed_in",
+        user,
+        machines: [old],
+        linkedMachines: [old],
+        devices,
+      });
       store.setState({
         ...initialApp,
         focus: key,
@@ -276,14 +294,22 @@ describe("a computer's name (ADR-141)", () => {
       };
       expect(await renameComputer({ key, machineId: "m1" }, " Studio ", "atlas", route)).toBe(true);
       expect(request).toHaveBeenCalledWith({ type: "set_computer_name", name: "Studio" });
-      // The name broadcast has reached the account lists. The relay's own
-      // copy can lag even a read that starts *after* the daemon answered.
-      applyComputerName("m1", "Studio");
+      const expectSavedName = () => {
+        const state = remoteStore.getState();
+        expect(state.machines[0]?.name).toBe("Studio");
+        expect(state.linkedMachines[0]?.name).toBe("Studio");
+        expect(state.devices.map((row) => row.name)).toEqual([
+          "Previous install",
+          "Studio",
+          "Phone",
+        ]);
+        if (key !== "local") expect(readActiveRemote()?.machineName).toBe("Studio");
+      };
+      // The daemon's answer updates the account lists before any refresh.
+      expectSavedName();
+      // The relay's copy can lag even a read started after the daemon answered.
       expect(await refresh()).toBe(true);
-      const state = remoteStore.getState();
-      expect(state.machines[0]?.name).toBe("Studio");
-      expect(state.linkedMachines[0]?.name).toBe("Studio");
-      expect(state.devices.map((row) => row.name)).toEqual(["Previous install", "Studio", "Phone"]);
+      expectSavedName();
       expect(await refreshMachines()).toBe(true);
       expect(remoteStore.getState().machines[0]?.name).toBe("Studio");
       if (key !== "local") expect(readActiveRemote()?.machineName).toBe("Studio");
