@@ -291,9 +291,6 @@ impl HarnessFiles {
             originals: current.clone(),
             last: vec![edit::Prints::new(); files.len()],
         });
-        if kind == HarnessKind::Opencode {
-            check_plain_json(&files[1].1)?;
-        }
         let mut pause = false;
         let mut recovery = None;
         if target.is_none() || (fallback && active.is_some()) {
@@ -317,6 +314,18 @@ impl HarnessFiles {
                     pause = true;
                 }
             }
+        }
+        // A sibling can shadow a new route. It has no bearing on undoing
+        // edits to the plain JSON file, which render still validates.
+        if target.is_some()
+            && !pause
+            && kind == HarnessKind::Opencode
+            && let Err(error) = check_plain_json(&files[1].1)
+        {
+            if !fallback || active.is_none() {
+                return Err(error);
+            }
+            pause = true;
         }
         let route = if let Some((id, base, key)) = target.filter(|_| !pause) {
             let secret = secret(id, &key)?;

@@ -1144,3 +1144,34 @@ async fn disabling_fallback_after_outside_login_leaves_winning_route_alone() {
 async fn disabling_winner_after_outside_login_keeps_fallback_out_of_files_across_restart() {
     disable_after_outside_login(true).await;
 }
+
+#[tokio::test]
+async fn a_new_jsonc_sibling_does_not_block_opencode_disable_or_removal() {
+    for remove in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let service = open(home, &Arc::new(MemorySecretStore::new()));
+        let id = service.add_profile(profile("local")).await.unwrap().id;
+        let kind = HarnessKind::Opencode;
+        let original = r#"{"theme":"own"}"#;
+        write(home, OPEN_CONFIG, original);
+        service
+            .set_harness_override(&id, kind, true, None)
+            .await
+            .unwrap();
+        let sibling = ".config/opencode/opencode.jsonc";
+        let comment = "{// untouched\n}";
+        write(home, sibling, comment);
+        if remove {
+            service.remove_profile(&id).await.unwrap();
+        } else {
+            service
+                .set_harness_override(&id, kind, false, None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(read(home, OPEN_CONFIG), original);
+        assert_eq!(read(home, sibling), comment);
+        assert!(!home.join(OPEN_AUTH).exists());
+    }
+}
