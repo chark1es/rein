@@ -430,6 +430,14 @@ fn lock_phase(phase: &Mutex<Phase>) -> std::sync::MutexGuard<'_, Phase> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// `Err` when this process was told to stop while the commit ran.
+fn stopped_meanwhile(restart: &RestartSignal) -> anyhow::Result<()> {
+    if restart.stopping() {
+        anyhow::bail!("rein was stopped during the update");
+    }
+    Ok(())
+}
+
 fn failed(failure: HostUpdateFailure, error: impl std::fmt::Display) -> HostUpdateStage {
     HostUpdateStage::Failed {
         failure,
@@ -557,10 +565,13 @@ impl Backend for StandaloneBackend {
             // alone), and the watcher that puts the old one back if it never
             // serves must say it watches. Either failing swaps the old binary
             // back, and this daemon keeps serving.
+            // A stop that came meanwhile (the person, the unit) wins: nothing
+            // more starts, and the install is undone before this returns.
             if result.is_ok() && mode == RestartMode::InPlace {
                 let checked = installer
                     .verify(&current, &prepared.version)
                     .context("the new reind did not start")
+                    .and_then(|()| stopped_meanwhile(&restart))
                     .and_then(|()| {
                         installer
                             .watch(&handoff)
@@ -578,17 +589,21 @@ impl Backend for StandaloneBackend {
                     }
                 }
             }
-            drop(lock);
-            if let Err(error) = result {
+            let fail = |error: anyhow::Error| -> Result<String, Failure> {
                 let _ = std::fs::remove_file(&path);
                 tracing::warn!(error = %format!("{error:#}"), "remote update install failed");
-                return Err((HostUpdateFailure::InstallFailed, Some(format!("{error:#}"))));
+                Err((HostUpdateFailure::InstallFailed, Some(format!("{error:#}"))))
+            };
+            if let Err(error) = result {
+                drop(lock);
+                return fail(error);
             }
             progress(HostUpdateStage::Restarting {
                 target_version: prepared.version.clone(),
             });
             match mode {
                 RestartMode::Service => {
+                    drop(lock);
                     tracing::info!(
                         version = %prepared.version,
                         "installed reind {}; restarting through the service",
@@ -602,7 +617,22 @@ impl Backend for StandaloneBackend {
                         "installed reind {}; restarting in place",
                         prepared.version
                     );
-                    restart.request_in_place(handoff);
+                    // Still under the update lock: a stop that came after
+                    // the watcher said it watches undoes the install here,
+                    // and the watcher gets the stop note and starts nothing.
+                    if let Err(handoff) = restart.request_in_place(handoff) {
+                        let undone = installer.rollback(&current);
+                        in_place::stand_down(&handoff);
+                        drop(lock);
+                        let error = anyhow::anyhow!("rein was stopped during the update");
+                        return fail(match undone {
+                            Ok(()) => error.context("the previous version was put back"),
+                            Err(rollback) => error.context(format!(
+                                "the previous version could not be put back: {rollback:#}"
+                            )),
+                        });
+                    }
+                    drop(lock);
                 }
             }
             Ok(prepared.version)
@@ -900,6 +930,23 @@ mod tests {
         verify: Result<(), String>,
         watch: Result<Option<u32>, String>,
         log: Arc<Mutex<Vec<String>>>,
+        gate: Option<Gate>,
+    }
+
+    /// Holds one step of the commit until the test lets it go.
+    struct Gate {
+        step: &'static str,
+        reached: std::sync::mpsc::Sender<()>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl InPlace {
+        fn pause(&self, step: &str) {
+            if let Some(gate) = self.gate.as_ref().filter(|gate| gate.step == step) {
+                let _ = gate.reached.send(());
+                let _ = gate.release.lock().unwrap().recv();
+            }
+        }
     }
 
     impl Installer for InPlace {
@@ -918,6 +965,7 @@ mod tests {
 
         fn verify(&self, _current: &Path, version: &str) -> anyhow::Result<()> {
             self.log.lock().unwrap().push(format!("verify {version}"));
+            self.pause("verify");
             self.verify.clone().map_err(anyhow::Error::msg)
         }
 
@@ -931,6 +979,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("watch {}", handoff.target_version));
+            self.pause("watch");
             self.watch.clone().map_err(anyhow::Error::msg)
         }
     }
@@ -955,6 +1004,19 @@ mod tests {
         Arc<RestartSignal>,
         Arc<Mutex<Vec<String>>>,
     ) {
+        gated_backend(dir, verify, watch, None)
+    }
+
+    fn gated_backend(
+        dir: &Path,
+        verify: Result<(), String>,
+        watch: Result<Option<u32>, String>,
+        gate: Option<Gate>,
+    ) -> (
+        StandaloneBackend,
+        Arc<RestartSignal>,
+        Arc<Mutex<Vec<String>>>,
+    ) {
         let restart = Arc::new(RestartSignal::default());
         let log = Arc::new(Mutex::new(Vec::new()));
         let backend = StandaloneBackend::new(
@@ -970,6 +1032,7 @@ mod tests {
                 verify,
                 watch,
                 log: Arc::clone(&log),
+                gate,
             }),
             Arc::clone(&restart),
         );
@@ -1060,6 +1123,63 @@ mod tests {
         );
         assert!(!restart.requested(), "the old daemon keeps serving");
         assert!(!dir.path().join(RECORD_FILE).exists());
+    }
+
+    /// GPT r3 P2-1: a stop that `serve` saw while the commit was still
+    /// checking the new binary (or starting its watcher) wins once the check
+    /// ends: the install is undone, no restart is asked for, and a watcher
+    /// that already said it watches gets the stop note, so it starts nothing.
+    #[tokio::test]
+    async fn a_stop_during_the_check_undoes_the_install_and_asks_no_restart() {
+        for step in ["verify", "watch"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (reached, reached_rx) = std::sync::mpsc::channel();
+            let (release, release_rx) = std::sync::mpsc::channel();
+            let (backend, restart, log) = gated_backend(
+                dir.path(),
+                Ok(()),
+                Ok(Some(4242)),
+                Some(Gate {
+                    step,
+                    reached,
+                    release: Mutex::new(release_rx),
+                }),
+            );
+            backend.prepare("r1", quiet()).await;
+            let stopper = {
+                let restart = Arc::clone(&restart);
+                tokio::task::spawn_blocking(move || {
+                    reached_rx.recv().unwrap();
+                    // `serve` shuts down for the stop before the check ends.
+                    restart.stop();
+                    release.send(()).unwrap();
+                })
+            };
+            let (failure, detail) = backend.commit("r1", quiet()).await.unwrap_err();
+            stopper.await.unwrap();
+            assert_eq!(failure, HostUpdateFailure::InstallFailed, "{step}");
+            let detail = detail.unwrap();
+            assert!(detail.contains("stopped during the update"), "{detail}");
+            assert!(detail.contains("put back"), "{detail}");
+            let mut expected = vec!["replace".to_string(), format!("verify {}", newer())];
+            if step == "watch" {
+                expected.push(format!("watch {}", newer()));
+            }
+            expected.push("rollback".to_string());
+            assert_eq!(*log.lock().unwrap(), expected, "{step}");
+            assert!(!restart.requested(), "nothing restarts ({step})");
+            assert_eq!(restart.in_place(), None);
+            assert!(!dir.path().join(RECORD_FILE).exists());
+            #[cfg(unix)]
+            if step == "watch" {
+                let note: in_place::HandoverNote = serde_json::from_slice(
+                    &std::fs::read(dir.path().join(in_place::HANDOVER_FILE)).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(note.kind, in_place::HandoverKind::Stop);
+                assert_eq!(note.pid, std::process::id());
+            }
+        }
     }
 
     /// A service that restarts this daemon keeps the restart exit, with no

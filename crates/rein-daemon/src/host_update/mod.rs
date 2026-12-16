@@ -192,14 +192,38 @@ impl ActiveTurns for crate::threads::ThreadManager {
 
 /// Asks `serve` to stop and exit with the restart code, or to restart in
 /// place on the binary it names (ADR-161).
+///
+/// It also keeps whether this process was told to stop, for good: a stop
+/// wins over a restart in place whenever it arrives. The stop, publishing a
+/// restart in place and the handover note are taken under one lock, so a
+/// commit that finishes after a stop never hands over, and a stop after the
+/// handover is published always leaves the watcher a stop note.
 #[derive(Default)]
 pub struct RestartSignal {
     requested: AtomicBool,
+    stopping: AtomicBool,
     in_place: Mutex<Option<in_place::Handoff>>,
     notify: Notify,
 }
 
+/// Whether [`RestartSignal::hand_over`] wrote the handover note.
+#[derive(Debug)]
+pub enum HandedOver {
+    /// The `exec` note is written: `exec` now.
+    Written,
+    /// A stop came first: the stop note stands, exit.
+    Stopped,
+    /// The note could not be written.
+    Failed(std::io::Error),
+}
+
 impl RestartSignal {
+    fn handoff_slot(&self) -> MutexGuard<'_, Option<in_place::Handoff>> {
+        self.in_place
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Asks for the restart. The permit is kept, so a `wait` that starts
     /// later still returns.
     pub fn request(&self) {
@@ -208,21 +232,55 @@ impl RestartSignal {
     }
 
     /// Asks for a restart in place on the binary `handoff` names
-    /// ([`in_place::restart`]).
-    pub fn request_in_place(&self, handoff: in_place::Handoff) {
-        *self
-            .in_place
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handoff);
+    /// ([`in_place::restart`]). `Err` gives it back when this process was
+    /// already told to stop: nothing is asked, and the caller undoes the
+    /// install.
+    pub fn request_in_place(
+        &self,
+        handoff: in_place::Handoff,
+    ) -> Result<(), Box<in_place::Handoff>> {
+        let mut slot = self.handoff_slot();
+        if self.stopping() {
+            return Err(Box::new(handoff));
+        }
+        *slot = Some(handoff);
+        drop(slot);
         self.request();
+        Ok(())
     }
 
     /// The restart in place asked for, if one was.
     pub fn in_place(&self) -> Option<in_place::Handoff> {
-        self.in_place
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.handoff_slot().clone()
+    }
+
+    /// This process was told to stop (a stop signal): it stays stopping. A
+    /// restart in place already asked for leaves its watcher the stop note
+    /// ([`in_place::stand_down`]), even after the `exec` note.
+    pub fn stop(&self) {
+        let slot = self.handoff_slot();
+        self.stopping.store(true, Ordering::SeqCst);
+        if let Some(handoff) = slot.as_ref() {
+            in_place::stand_down(handoff);
+        }
+    }
+
+    /// Whether this process was told to stop.
+    pub fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
+    /// Writes the `exec` handover note with `write`, unless a stop came
+    /// first; a stop after it overwrites it ([`Self::stop`]).
+    pub fn hand_over(&self, write: impl FnOnce() -> std::io::Result<()>) -> HandedOver {
+        let _slot = self.handoff_slot();
+        if self.stopping() {
+            return HandedOver::Stopped;
+        }
+        match write() {
+            Ok(()) => HandedOver::Written,
+            Err(error) => HandedOver::Failed(error),
+        }
     }
 
     /// Whether a restart was asked for.
@@ -1201,5 +1259,67 @@ mod tests {
             .await
             .expect("returns at once");
         assert!(signal.requested());
+    }
+
+    /// GPT r3 P2-1: a stop stays. A restart in place asked for after it is
+    /// refused (the commit undoes its install), and a handover after it is
+    /// never written.
+    #[test]
+    fn a_stop_wins_over_a_later_restart_in_place_and_handover() {
+        let dir = tempfile::tempdir().unwrap();
+        let handoff = in_place::Handoff::new(
+            dir.path().join("reind"),
+            "2.0.0".into(),
+            "1.0.0".into(),
+            "ab".into(),
+            dir.path().join(standalone::RECORD_FILE),
+        );
+        let signal = RestartSignal::default();
+        signal.stop();
+        assert!(signal.stopping());
+        assert!(signal.request_in_place(handoff.clone()).is_err());
+        assert!(!signal.requested());
+        assert_eq!(signal.in_place(), None);
+        assert!(matches!(
+            signal.hand_over(|| panic!("never written after a stop")),
+            HandedOver::Stopped
+        ));
+    }
+
+    /// A stop after the restart in place was asked for, even after the
+    /// `exec` note, leaves the watcher the stop note.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_after_the_handover_leaves_the_stop_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let handoff = in_place::Handoff::new(
+            dir.path().join("reind"),
+            "2.0.0".into(),
+            "1.0.0".into(),
+            "ab".into(),
+            dir.path().join(standalone::RECORD_FILE),
+        );
+        let signal = RestartSignal::default();
+        signal.request_in_place(handoff.clone()).unwrap();
+        let note = || {
+            serde_json::from_slice::<in_place::HandoverNote>(
+                &std::fs::read(&handoff.handover).unwrap(),
+            )
+            .unwrap()
+        };
+        assert!(matches!(
+            signal.hand_over(|| in_place::write_note(
+                &handoff.handover,
+                &in_place::HandoverNote {
+                    pid: std::process::id(),
+                    kind: in_place::HandoverKind::Exec,
+                }
+            )),
+            HandedOver::Written
+        ));
+        assert_eq!(note().kind, in_place::HandoverKind::Exec);
+        signal.stop();
+        assert_eq!(note().kind, in_place::HandoverKind::Stop);
+        assert_eq!(note().pid, std::process::id());
     }
 }

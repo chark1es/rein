@@ -41,10 +41,15 @@ struct Install {
 
 impl Install {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let update =
+        Self::with_update(
             b"#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'reind 99.0.0'; exit 0; fi\nexit 3\n"
-                .to_vec();
+                .to_vec(),
+        )
+    }
+
+    /// An install whose update is `update`.
+    fn with_update(update: Vec<u8>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
         let previous = format!(
             "#!/bin/sh\necho \"$@\" > '{}'\n",
             dir.path().join("relaunched").display()
@@ -253,4 +258,123 @@ fn a_watcher_that_ends_before_it_watches_fails_its_launcher() {
     let _ = daemon.wait();
     assert_eq!(install.relaunched(), None);
     assert!(install.installed() == install.update, "nothing was touched");
+}
+
+/// The stop the old daemon took after its handover note: a "daemon" that
+/// writes the `exec` note, then the stop note over it (a stop that landed
+/// between the two), and `exec`s an update that would serve. The watcher
+/// stops it, puts the previous version back and starts nothing.
+#[test]
+fn a_stop_note_after_the_exec_note_stops_the_update() {
+    let install = Install::with_update(
+        b"#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'reind 99.0.0'; exit 0; fi\nexec sleep 600\n"
+            .to_vec(),
+    );
+    let handover = install.path("host-update-handover.json");
+    let script = format!(
+        "sleep 0.5\n\
+         printf '{{\"pid\":%s,\"kind\":\"exec\"}}' $$ > '{handover}'\n\
+         sleep 0.5\n\
+         printf '{{\"pid\":%s,\"kind\":\"stop\"}}' $$ > '{handover}'\n\
+         exec '{current}' --data-dir /srv/rein serve",
+        handover = handover.display(),
+        current = install.path("reind").display(),
+    );
+    let mut daemon = Command::new("sh").arg("-c").arg(script).spawn().unwrap();
+    let status = install.watcher(daemon.id()).status().unwrap();
+    assert!(status.success(), "{status}");
+    let watcher = install.watcher_pid();
+    let _ = daemon.wait();
+    install.wait_for("the watcher to end", || !alive(watcher));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(install.relaunched(), None, "nothing started after the stop");
+    assert!(
+        install.installed() == install.previous,
+        "the update went back"
+    );
+}
+
+/// Whether `pid` catches `signal` (Linux reports it in its status).
+#[cfg(target_os = "linux")]
+fn catches(pid: u32, signal: i32) -> bool {
+    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return false;
+    };
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("SigCgt:"))
+        .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+        .is_some_and(|mask| mask & (1 << (signal - 1)) != 0)
+}
+
+/// Opus r3 P2-2: the updated reind is told to stop while it still waits
+/// for its data folder (a long first start), and only it is (`kill <pid>`).
+/// It says it stopped, and the watcher takes that as a stop: the previous
+/// version goes back and nothing is started on the newer data folder.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stop_sent_only_to_the_update_before_it_serves_starts_nothing() {
+    use std::os::unix::io::AsRawFd as _;
+    // The real reind, through a script that `exec`s it (its process id stays).
+    let install = Install::with_update(
+        format!("#!/bin/sh\nexec '{}' \"$@\"\n", env!("CARGO_BIN_EXE_reind")).into_bytes(),
+    );
+    let data = install.path("data");
+    std::fs::create_dir_all(&data).unwrap();
+    // Held here, so the update waits for it as a handed-over start does.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(data.join(".h4rn-daemon.lock"))
+        .unwrap();
+    // SAFETY: an advisory lock on a file this test opened.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let script = format!(
+        "printf '{{\"pid\":%s,\"kind\":\"exec\"}}' $$ > '{handover}'\n\
+         REIN_RESTART_READY='{ready}' REIN_RESTART_HANDOFF=1 HOME='{home}' \
+         exec '{current}' --data-dir '{data}' serve",
+        handover = install.path("host-update-handover.json").display(),
+        ready = install.path("host-update-ready.json").display(),
+        home = install.path("home").display(),
+        current = install.path("reind").display(),
+        data = data.display(),
+    );
+    let mut daemon = Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .env("REIN_LOG", "warn")
+        .spawn()
+        .unwrap();
+    // The watcher has its own process group: only the update gets the stop.
+    let status = install
+        .watcher(daemon.id())
+        .process_group(0)
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status}");
+    let watcher = install.watcher_pid();
+    install.wait_for("the update to listen for a stop", || {
+        catches(daemon.id(), libc::SIGTERM)
+    });
+    // SAFETY: a signal to the test's own child.
+    assert_eq!(
+        unsafe { libc::kill(i32::try_from(daemon.id()).unwrap(), libc::SIGTERM) },
+        0
+    );
+    let status = daemon.wait().unwrap();
+    assert_eq!(status.code(), Some(0), "it stopped, it did not fail");
+    let note: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(install.path("host-update-ready.json")).unwrap())
+            .unwrap();
+    assert_eq!(note["stage"], "stopped");
+    install.wait_for("the watcher to end", || !alive(watcher));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(install.relaunched(), None, "nothing started after the stop");
+    assert!(
+        install.installed() == install.previous,
+        "the update went back"
+    );
+    drop(lock);
 }

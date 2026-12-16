@@ -188,6 +188,9 @@ pub enum Stage {
     /// Its listeners are bound.
     #[default]
     Serving,
+    /// It was told to stop before it served, and exits: a stop, not a
+    /// failed start.
+    Stopped,
 }
 
 /// What a restarted daemon writes to [`READY_ENV`]'s file.
@@ -241,6 +244,13 @@ pub fn announce_ready() {
     announce(Stage::Serving);
 }
 
+/// Says that this daemon was told to stop before it served, when it was
+/// started to take over from a restart in place: its watcher takes it as a
+/// stop and starts nothing.
+pub fn announce_stopped() {
+    announce(Stage::Stopped);
+}
+
 fn announce(stage: Stage) {
     let Some(path) = super::launch_env().ready_file else {
         return;
@@ -279,6 +289,8 @@ pub trait Watched {
     fn exited(&mut self) -> bool;
     /// Ends it, and waits briefly for it to go.
     fn end(&mut self);
+    /// Asks it to stop gracefully (a stop it may not have got itself).
+    fn ask_to_stop(&mut self) {}
     /// Gives it `grace` to end by itself (a stop it got too), then ends it.
     fn end_within(&mut self, grace: Duration) {
         let deadline = Instant::now() + grace;
@@ -345,6 +357,10 @@ fn after_exit(stopped: &dyn Fn() -> bool, note: &dyn Fn() -> Option<Verdict>) ->
 }
 
 /// Waits for the watched process to say it serves. A stop wins over its end.
+///
+/// A stop note from the old daemon (it was told to stop after its handover,
+/// before its `exec` took effect) or a "stopped" note from the update itself
+/// (told to stop before it served) is a stop too.
 pub fn await_ready(
     handoff: &Handoff,
     watched: &mut dyn Watched,
@@ -357,16 +373,23 @@ pub fn await_ready(
         read_note::<ReadyNote>(&handoff.ready)
             .filter(|note| note.pid == pid && handoff.expects(&note.version))
     };
-    let serving = || {
-        note()
-            .filter(|note| note.stage == Stage::Serving)
-            .map(|note| Verdict::Ready {
+    let decided = || {
+        let stop_note = read_note::<HandoverNote>(&handoff.handover)
+            .is_some_and(|note| note.pid == pid && note.kind == HandoverKind::Stop);
+        if stop_note {
+            return Some(Verdict::Stopped);
+        }
+        note().and_then(|note| match note.stage {
+            Stage::Serving => Some(Verdict::Ready {
                 version: note.version,
-            })
+            }),
+            Stage::Stopped => Some(Verdict::Stopped),
+            Stage::Started => None,
+        })
     };
     let mut started = false;
     loop {
-        if let Some(verdict) = serving() {
+        if let Some(verdict) = decided() {
             return verdict;
         }
         if stopped() {
@@ -374,7 +397,7 @@ pub fn await_ready(
         }
         started = started || note().is_some();
         if watched.exited() {
-            return after_exit(stopped, &serving);
+            return after_exit(stopped, &decided);
         }
         let limit = if started {
             limits.started
@@ -547,7 +570,8 @@ pub fn follow(
             None
         }
         Verdict::Stopped => {
-            // It got the stop too: let it end on its own first.
+            // It may have got the stop too: let it end on its own first.
+            watched.ask_to_stop();
             watched.end_within(STOP_GRACE);
             Some(recover(handoff, args, &|| false))
         }
@@ -661,6 +685,16 @@ impl Watched for PidWatched {
         false
     }
 
+    fn ask_to_stop(&mut self) {
+        let Ok(pid) = libc::pid_t::try_from(self.0) else {
+            return;
+        };
+        if !self.exited() {
+            // SAFETY: plain signal to a process id.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
+    }
+
     fn end(&mut self) {
         let Ok(pid) = libc::pid_t::try_from(self.0) else {
             return;
@@ -698,22 +732,58 @@ pub fn stand_down(handoff: &Handoff) {
     }
 }
 
+/// What a restart in place does next (Unix).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Hand over and `exec` the update.
+    Exec,
+    /// Put the previous binary back and become it.
+    Previous,
+    /// Stop: start nothing.
+    Stop,
+}
+
+/// The next step of a restart in place: a stop wins over everything, and only
+/// an update something watches is started.
+pub fn next_step(stopped: bool, watcher_alive: bool) -> Step {
+    if stopped {
+        Step::Stop
+    } else if watcher_alive {
+        Step::Exec
+    } else {
+        Step::Previous
+    }
+}
+
 /// Restarts this process on the binary the commit installed. Never returns.
 ///
 /// Called by `serve` after its shutdown, unless a stop signal arrived
-/// meanwhile; `stopped` is asked again right before the handover, and a stop
-/// then ends the process instead ([`stand_down`]).
-pub fn restart(handoff: &Handoff, stopped: &dyn Fn() -> bool) -> ! {
+/// meanwhile. `signal`'s stop is read again before every step ([`next_step`])
+/// and taken with the handover note, and a stop then ends the process instead
+/// ([`stand_down`]).
+pub fn restart(handoff: &Handoff, signal: &super::RestartSignal) -> ! {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let _ = std::fs::remove_file(&handoff.ready);
+    let stop = || -> ! {
+        stand_down(handoff);
+        std::process::exit(0);
+    };
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
         let previous = |why: &str| -> ! {
             // Put the previous binary back and become it. Its ready note
-            // (its own version) tells a watcher to stand down.
+            // (its own version) tells a watcher to stand down. A stop that
+            // came meanwhile still wins: nothing is started.
             tracing::error!("{why}; putting the previous reind back");
-            if give_back(handoff).is_ok() {
+            if next_step(signal.stopping(), false) == Step::Stop {
+                stop();
+            }
+            let gave_back = give_back(handoff);
+            if next_step(signal.stopping(), false) == Step::Stop {
+                stop();
+            }
+            if gave_back.is_ok() {
                 let error = std::process::Command::new(&handoff.current)
                     .args(&args)
                     .env(READY_ENV, &handoff.ready)
@@ -725,24 +795,24 @@ pub fn restart(handoff: &Handoff, stopped: &dyn Fn() -> bool) -> ! {
         // Only a watched update is started: the watcher said it watches at
         // the commit, and must still be there.
         let watched = handoff.watcher.is_some_and(|pid| !PidWatched(pid).exited());
-        if !watched {
-            previous("the restart watcher is gone");
+        match next_step(signal.stopping(), watched) {
+            Step::Stop => stop(),
+            Step::Previous => previous("the restart watcher is gone"),
+            Step::Exec => {}
         }
-        if stopped() {
-            stand_down(handoff);
-            std::process::exit(0);
-        }
-        if let Err(error) = write_note(
-            &handoff.handover,
-            &HandoverNote {
-                pid: std::process::id(),
-                kind: HandoverKind::Exec,
-            },
-        ) {
-            previous(&format!(
+        let note = HandoverNote {
+            pid: std::process::id(),
+            kind: HandoverKind::Exec,
+        };
+        match signal.hand_over(|| write_note(&handoff.handover, &note)) {
+            super::HandedOver::Written => {}
+            super::HandedOver::Stopped => stop(),
+            super::HandedOver::Failed(error) => previous(&format!(
                 "could not hand over to the restart watcher: {error}"
-            ));
+            )),
         }
+        // A stop from here on leaves the stop note over this one, and the
+        // watcher stops the update before it serves.
         let error = std::process::Command::new(&handoff.current)
             .args(&args)
             .env(READY_ENV, &handoff.ready)
@@ -751,14 +821,14 @@ pub fn restart(handoff: &Handoff, stopped: &dyn Fn() -> bool) -> ! {
     }
     #[cfg(not(unix))]
     {
+        let stopped = || signal.stopping();
         if stopped() {
-            tracing::info!("stopped during an update; the next start runs the installed reind");
-            std::process::exit(0);
+            stop();
         }
         let code = match start_detached(&handoff.current, &args, Some(&handoff.ready), true) {
             Ok(child) => {
                 let mut watched = ChildWatched(child);
-                match follow(handoff, &mut watched, &args, Limits::DEFAULT, stopped) {
+                match follow(handoff, &mut watched, &args, Limits::DEFAULT, &stopped) {
                     None => 0,
                     Some(recovery) => recovery_exit(recovery),
                 }
@@ -1641,6 +1711,80 @@ mod tests {
         let error = start(5_000).unwrap_err();
         assert!(error.contains("did not say it watches"), "{error}");
         assert!(!handoff.ack.exists(), "no acknowledgement is left behind");
+    }
+
+    /// Opus r3 P2-1: a stop wins over a missing watcher, so the previous
+    /// daemon is not `exec`ed after Ctrl+C; only a watched update is started.
+    #[test]
+    fn a_stop_wins_over_a_missing_watcher_and_only_a_watched_update_starts() {
+        assert_eq!(next_step(true, false), Step::Stop, "watcher gone, stopped");
+        assert_eq!(next_step(true, true), Step::Stop);
+        assert_eq!(next_step(false, false), Step::Previous);
+        assert_eq!(next_step(false, true), Step::Exec);
+    }
+
+    /// GPT r3 P2-1 / Opus r3 P2-2: after the handover, a stop note the old
+    /// daemon wrote over its `exec` note, or a "stopped" note from the update
+    /// itself, is a stop: the update is asked to stop, and nothing starts.
+    #[test]
+    fn a_late_stop_note_or_a_stopped_update_is_a_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let handoff = handoff_in(dir.path());
+        let mut alive = Seen {
+            pid: 77,
+            exited: false,
+            ends: 0,
+        };
+        let handover = |kind| {
+            write_note(&handoff.handover, &HandoverNote { pid: 77, kind }).unwrap();
+        };
+        handover(HandoverKind::Exec);
+        assert_eq!(
+            await_ready(&handoff, &mut alive, within(300), &|| false),
+            Verdict::TimedOut,
+            "the exec note alone decides nothing"
+        );
+        handover(HandoverKind::Stop);
+        // Even a serving note does not keep an update the old daemon was
+        // told to stop before its `exec`.
+        write_note(
+            &handoff.ready,
+            &ReadyNote {
+                pid: 77,
+                version: "2.0.0".into(),
+                stage: Stage::Serving,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            await_ready(&handoff, &mut alive, within(10_000), &|| false),
+            Verdict::Stopped
+        );
+        handover(HandoverKind::Exec);
+        write_note(
+            &handoff.ready,
+            &ReadyNote {
+                pid: 77,
+                version: "2.0.0".into(),
+                stage: Stage::Stopped,
+            },
+        )
+        .unwrap();
+        let mut gone = Seen {
+            pid: 77,
+            exited: true,
+            ends: 0,
+        };
+        assert_eq!(
+            await_ready(&handoff, &mut gone, within(10_000), &|| false),
+            Verdict::Stopped,
+            "it ended after saying it stopped: not a failed start"
+        );
+        assert_eq!(
+            follow(&handoff, &mut gone, &[], within(10_000), &|| false),
+            Some(Recovery::Failed),
+            "nothing started"
+        );
     }
 
     /// The smoke test reads the version the binary prints.

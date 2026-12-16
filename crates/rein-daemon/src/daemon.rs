@@ -2466,6 +2466,16 @@ async fn watch_direct_pairing(
 /// adapter lands; this function deliberately contains no fake adapter.
 pub async fn serve(config: Config) -> anyhow::Result<()> {
     rein_harness::resources::initialize();
+    // A daemon taking over from a restart in place listens for a stop from
+    // its first moments, before its data folder and any migration: a stop
+    // then is a stop its watcher honours, not a failed start that brings the
+    // previous version back (ADR-161). Any other start listens once bound.
+    let stops = Arc::new(Stops::default());
+    if crate::host_update::launch_env().ready_file.is_some() {
+        stops
+            .listen(crate::supervisor::ShutdownSignal::install())
+            .await;
+    }
     // The one place a daemon manages the person's own skill folders.
     let mut builder = DaemonBuilder::new(config).with_skills_home(SkillsHome::User);
     builder.proxy_files = dirs::home_dir().map(|home| {
@@ -2516,6 +2526,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     });
     let models = daemon.harness_models();
     let restart = daemon.host_updates().restart_signal();
+    let _ = stops.restart.set(Arc::clone(&restart));
     let bound = daemon.bind().await?;
     // Detect every harness's models as soon as the daemon is up, so the
     // first picker opens on a fresh list. Reads are answered from the cache
@@ -2523,26 +2534,21 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     models.start();
     // Listening for SIGTERM before saying it is ready: from that line on, a
     // stop is graceful (a signal before the listener would kill it outright).
-    let shutdown = crate::supervisor::ShutdownSignal::install();
+    if !stops.listening() {
+        stops
+            .listen(crate::supervisor::ShutdownSignal::install())
+            .await;
+    }
     tracing::info!(addr = %bound.local_addr(), "reind ready");
     // A restart in place hands over only once this daemon serves (ADR-161).
-    crate::host_update::in_place::announce_ready();
+    stops.serving();
     let stop = Arc::clone(&restart);
     // A stop signal, even one that arrives while an update's restart is
     // already shutting the daemon down, means stop: never start the new
     // binary after it (ADR-161). One listener, for the rest of the process:
-    // the flag is read again right before a restart in place hands over.
-    let signalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop_seen = Arc::new(tokio::sync::Notify::new());
-    {
-        let seen = Arc::clone(&signalled);
-        let stop_seen = Arc::clone(&stop_seen);
-        tokio::spawn(async move {
-            shutdown.recv().await;
-            seen.store(true, std::sync::atomic::Ordering::SeqCst);
-            stop_seen.notify_one();
-        });
-    }
+    // the stop stays in the restart signal, which a commit finishing later
+    // and the restart itself read again.
+    let stop_seen = Arc::clone(&stops.seen);
     bound
         .serve(async move {
             tokio::select! {
@@ -2553,17 +2559,10 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
             }
         })
         .await?;
-    let exit = after_serve(
-        restart.requested(),
-        signalled.load(std::sync::atomic::Ordering::SeqCst),
-    );
+    let exit = after_serve(restart.requested(), restart.stopping());
     if exit == AfterServe::Exit && restart.requested() {
-        match restart.in_place() {
-            Some(handoff) => crate::host_update::in_place::stand_down(&handoff),
-            None => {
-                tracing::info!("stopped during an update; the next start runs the installed reind");
-            }
-        }
+        // The stop left a restart in place's watcher its note.
+        tracing::info!("stopped during an update; nothing is started");
     }
     if exit == AfterServe::Restart {
         rein_harness::resources::shutdown();
@@ -2580,14 +2579,75 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
                 path = %handoff.current.display(),
                 "restarting in place on the updated reind"
             );
-            crate::host_update::in_place::restart(&handoff, &|| {
-                signalled.load(std::sync::atomic::Ordering::SeqCst)
-            });
+            crate::host_update::in_place::restart(&handoff, &restart);
         }
         // A failure code, so the service starts the new binary (ADR-095).
         std::process::exit(crate::service::RESTART_EXIT_CODE);
     }
     Ok(())
+}
+
+/// The stop signal as `serve` follows it, from before the daemon serves.
+#[derive(Default)]
+struct Stops {
+    /// Set once the daemon serves, under the lock a stop before then takes.
+    serving: std::sync::Mutex<bool>,
+    /// A listener is installed.
+    listening: std::sync::atomic::AtomicBool,
+    /// Where a stop goes once the daemon serves.
+    restart: std::sync::OnceLock<Arc<crate::host_update::RestartSignal>>,
+    /// Told when a stop came after the daemon served.
+    seen: Arc<tokio::sync::Notify>,
+}
+
+impl Stops {
+    fn listening(&self) -> bool {
+        self.listening.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Follows `shutdown` for the rest of the process. A stop before the
+    /// daemon serves ends it at once, with a "stopped" note for a restart
+    /// in place's watcher; after, it goes to the restart signal and `serve`.
+    ///
+    /// Returns once the listener runs: a task only spawned could wait behind
+    /// a worker that blocks next (the data-folder lock's wait, a migration).
+    async fn listen(self: &Arc<Self>, shutdown: crate::supervisor::ShutdownSignal) {
+        self.listening
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let stops = Arc::clone(self);
+        let (running, started) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _ = running.send(());
+            shutdown.recv().await;
+            {
+                let serving = stops
+                    .serving
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !*serving {
+                    crate::host_update::in_place::announce_stopped();
+                    tracing::info!("stopped before serving");
+                    std::process::exit(0);
+                }
+            }
+            if let Some(restart) = stops.restart.get() {
+                restart.stop();
+            }
+            stops.seen.notify_one();
+        });
+        let _ = started.await;
+    }
+
+    /// The daemon serves: says so to a restart in place's watcher, under the
+    /// lock a stop before serving takes, so the two never cross.
+    fn serving(&self) {
+        let mut serving = self
+            .serving
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::host_update::in_place::announce_ready();
+        *serving = true;
+    }
 }
 
 /// What `serve` does once its shutdown is over.
