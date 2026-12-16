@@ -13431,8 +13431,13 @@ failed list is named, and only the thread's agent is offered), its own generator
 and for messages its instructions. Text generator is saved with its generator in one request (the
 daemon refuses the mode without one); leaving it clears the generator and model on that computer
 (the daemon turns a setting off when the generator it names is removed, whatever the mode). A save
-is built on a fresh read of that computer, is offered only while it would change something there,
-and a refused one keeps the edit. A failed read shows that computer's error with Try again in its
+merges only the fields edited there into a fresh read of that computer (an untouched generator or
+model always comes from that read), is offered only while it would change something there, and a
+refused one keeps the edit. Entering Text generator, or changing its generator, needs one picked
+from that computer's read list; a failed list neither dirties the form nor blocks other edits, and
+is asked again when the section opens. Leaving Coding agent drops the title's agent, and an agent
+the computer stores but no longer has shows as not installed and is never sent again unless picked.
+A failed read is named with Try again even while the values last read still show. A failed read shows that computer's error with Try again in its
 own section. A title override can be tested through that computer's own generator. The computer in front's
 generators are the app's own list, so one added under Providers shows in Voice at once. A
 scheduled task's model field on another computer takes its status, count and Refresh from that
