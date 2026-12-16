@@ -25,10 +25,13 @@ const NO_PROJECTS: Project[] = [];
 export function LinearSettings({
   request,
   machine = null,
+  computer,
 }: {
   request?: IssueRequest;
   /** The computer whose projects are listed (Settings, ADR-159); the one in front otherwise. */
   machine?: MachineKey | null;
+  /** That computer's name: the key is kept there. */
+  computer?: string;
 } = {}) {
   const { t } = useTranslation(["settings", "common"]);
   const projects = useProjects((state) =>
@@ -179,7 +182,7 @@ export function LinearSettings({
           failed={error !== null || Object.keys(teamErrors).length > 0}
         />
       </div>
-      <p className="desc">{t("linear.hint")}</p>
+      <p className="desc">{t("linear.hint", { computer: computer ?? t("linear.thisComputer") })}</p>
       {error ? (
         <p className="q-warn" role="alert">
           {error}
