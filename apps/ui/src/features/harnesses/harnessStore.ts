@@ -2,6 +2,7 @@ import { useEffect, useSyncExternalStore } from "react";
 import {
   frontComputerKey,
   perComputer,
+  useComputerClient,
   useFrontComputerKey,
 } from "@/features/settingsScope/perComputer";
 import type {
@@ -503,9 +504,20 @@ const stores = perComputer((key, clientOf) => {
   return store;
 });
 
-/** A computer's own harness store. */
+/** A computer's own harness store, for its current client. */
 export function harnessStoreOf(key: MachineKey): HarnessStore {
   return stores.of(key);
+}
+
+/** A computer's own harness store, re-rendering onto a new one when its client is replaced. */
+export function useHarnessStoreOf(key: MachineKey): HarnessStore {
+  useComputerClient(key);
+  return stores.of(key);
+}
+
+/** The computer in front's own store, following a new front and a new client. */
+function useFrontStore(): HarnessStore {
+  return useHarnessStoreOf(useFrontComputerKey());
 }
 
 const frontListeners = new Set<Listener>();
@@ -551,7 +563,7 @@ export const frontHarnessStore: HarnessStore = {
     frontFinishFollowed = check;
   },
   useHarnesses: <T>(selector: (value: HarnessState) => T): T =>
-    stores.of(useFrontComputerKey()).useHarnesses(selector),
+    useFrontStore().useHarnesses(selector),
   applyHarnessEvent: (event) => stores.front().applyHarnessEvent(event),
   ensureHarnessEvents: ensureFrontEvents,
   loadHarnessVersions: () => {
@@ -559,24 +571,22 @@ export const frontHarnessStore: HarnessStore = {
     return stores.front().loadHarnessVersions();
   },
   useHarnessVersions: () => {
-    const key = useFrontComputerKey();
+    const store = useFrontStore();
     useEffect(() => {
       ensureFrontEvents();
       versionsWanted = true;
-      const store = stores.of(key);
       const state = store.getHarnessState();
       if (!state.loaded && !state.loading) void store.loadHarnessVersions();
-    }, [key]);
+    }, [store]);
   },
   useAcpAgents: () => {
-    const key = useFrontComputerKey();
+    const store = useFrontStore();
     useEffect(() => {
       ensureFrontEvents();
       agentsWanted = true;
-      const store = stores.of(key);
       const state = store.getHarnessState();
       if (!state.agentsLoaded && !state.agentsLoading) void store.loadAcpAgents();
-    }, [key]);
+    }, [store]);
   },
   loadAcpAgents: () => {
     agentsWanted = true;

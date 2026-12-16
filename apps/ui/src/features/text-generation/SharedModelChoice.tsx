@@ -5,6 +5,7 @@ import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
 import { type HarnessStore, harnessStoreOf } from "@/features/harnesses/harnessStore";
+import { useComputerClients } from "@/features/settingsScope/perComputer";
 import {
   type ScopedResource,
   type ScopedSettings,
@@ -95,10 +96,10 @@ const PENDING: Facts = { agents: { state: "pending" }, generators: { state: "pen
  * says so: neither is ever read as "installed" or "none".
  */
 function useTargetFacts(targets: readonly ScopeComputer[]): Record<string, Facts> {
-  const keys = targets
-    .map((computer) => `${computer.key}\u0001${computer.front ? 1 : 0}`)
-    .join("\u0000");
-  // biome-ignore lint/correctness/useExhaustiveDependencies: the joined keys name the targets; a new array of the same computers is the same set.
+  // Each target with its current client: a new client is a new store, read
+  // afresh, and a new array of the same computers is the same set.
+  const keys = useComputerClients(targets.map((computer) => computer.key));
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the keys name the targets and their clients.
   const stores = useMemo(
     () =>
       targets.map((computer) => ({

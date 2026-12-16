@@ -17,7 +17,7 @@ import { Switch } from "@/components/ui/switch";
 import {
   frontHarnessStore,
   type HarnessStore,
-  harnessStoreOf,
+  useHarnessStoreOf,
 } from "@/features/harnesses/harnessStore";
 import { ModelField, type RemoteModels } from "@/features/models/ModelField";
 import {
@@ -1002,7 +1002,7 @@ function ComputerSchedules({ part }: { part: SettingsComputer }) {
   const store = storeForComputer("schedules", part.computer.key, (client) =>
     createSchedulesStore(client as () => ReinClient),
   );
-  const harnesses = harnessStoreOf(part.computer.key);
+  const harnesses = useHarnessStoreOf(part.computer.key);
   return (
     <SchedulesStoreContext.Provider value={store}>
       <ScheduleComputerContext.Provider

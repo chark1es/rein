@@ -2,6 +2,7 @@ import { useEffect, useSyncExternalStore } from "react";
 import {
   frontComputerKey,
   perComputer,
+  useComputerClient,
   useFrontComputerKey,
 } from "@/features/settingsScope/perComputer";
 import type {
@@ -389,8 +390,14 @@ const stores = perComputer((key, clientOf) => {
   return store;
 });
 
-/** A computer's own generator store. */
+/** A computer's own generator store, for its current client. */
 export function textGenerationStoreOf(key: MachineKey): TextGenerationStore {
+  return stores.of(key);
+}
+
+/** A computer's own generator store, re-rendering onto a new one when its client is replaced. */
+export function useTextGenerationStoreOf(key: MachineKey): TextGenerationStore {
+  useComputerClient(key);
   return stores.of(key);
 }
 
@@ -408,7 +415,7 @@ export const frontTextGenerationStore: TextGenerationStore = {
     return () => frontListeners.delete(listener);
   },
   useTextGeneration: <T>(selector: (value: TextGenerationState) => T): T =>
-    stores.of(useFrontComputerKey()).useTextGeneration(selector),
+    useTextGenerationStoreOf(useFrontComputerKey()).useTextGeneration(selector),
   resetTextGenerationForTests: (next) => {
     stores.forget();
     stores.front().resetTextGenerationForTests(next);
@@ -416,13 +423,13 @@ export const frontTextGenerationStore: TextGenerationStore = {
   loadTextGenerators: () => stores.front().loadTextGenerators(),
   loadTitleModel: () => stores.front().loadTitleModel(),
   useTextGenerationData: (options = {}) => {
-    const key = useFrontComputerKey();
+    const store = useTextGenerationStoreOf(useFrontComputerKey());
     const connection = useApp((app) => app.connection.status);
-    // biome-ignore lint/correctness/useExhaustiveDependencies: a computer coming to the front reads its own list.
+    // biome-ignore lint/correctness/useExhaustiveDependencies: a new front, or a new client, reads its own list.
     useEffect(() => {
       if (connection !== "online") return;
-      stores.of(key).ensureTextGenerationData(options);
-    }, [connection, options.settings, key]);
+      store.ensureTextGenerationData(options);
+    }, [connection, options.settings, store]);
   },
   ensureTextGenerationData: (options) => stores.front().ensureTextGenerationData(options),
   generatorsCurrent: () => stores.front().generatorsCurrent(),

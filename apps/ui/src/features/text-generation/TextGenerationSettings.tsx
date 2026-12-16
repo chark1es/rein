@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
+import { storeGeneration } from "@/features/settingsScope/perComputer";
 import type { SettingsComputer } from "@/features/settingsScope/ScopedPage";
 import type { TextGeneratorDraft, TextGeneratorId, TextGeneratorKind, TitleModelMode } from "@/gen";
 import { formatNumber, i18n } from "@/lib/i18n";
@@ -14,6 +15,7 @@ import {
   frontTextGenerationStore,
   type TextGenerationStore,
   textGenerationStoreOf,
+  useTextGenerationStoreOf,
   validateGeneratorDraft,
 } from "./textGenerationStore";
 
@@ -495,9 +497,10 @@ export function TextGenerationScope({
   part: SettingsComputer;
   children: ReactNode;
 }) {
-  const store = textGenerationStoreFor(part.computer);
+  // A new client (switched off and on) is a new store, built on afresh.
+  const store = useTextGenerationStoreOf(part.computer.key);
   return (
-    <TextGenerationStoreContext.Provider value={store}>
+    <TextGenerationStoreContext.Provider value={store} key={storeGeneration(store)}>
       <TextGenerationHostContext.Provider value={part.computer.name}>
         {children}
       </TextGenerationHostContext.Provider>

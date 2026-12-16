@@ -93,6 +93,7 @@ const { AutoSettleSettings, SuggestionSettings } = await import(
 const { AutoResumeSettings } = await import("@/features/usage/AutoResumeSettings");
 const { PreviewTunnelSetting } = await import("@/features/access/AccessSettings");
 const { ProxySettings } = await import("@/features/proxy/ProxySettings");
+const { HarnessSettings } = await import("@/features/harnesses/HarnessSettings");
 const { resetScopedResourcesForTests } = await import("./resource");
 const { resetSettingsScope, setSettingsScope } = await import("./scope");
 const { SettingsScopeBar } = await import("./SettingsScopeBar");
@@ -116,6 +117,8 @@ const POLICY: AutoResumePolicy = {
 /** A computer's daemon: answers reads from `stored` and stores what it is sent. */
 /** What each computer keeps for the other pages: its worktree settings and forge accounts. */
 const own = {
+  /** Each computer's configured ACP agents. */
+  acpAgents: {} as Record<string, unknown[]>,
   /** Computers that answer "this device may not change it" (no admin scope). */
   readOnly: new Set<string>(),
   textGeneration: {} as Record<string, unknown>,
@@ -194,7 +197,12 @@ function daemon(key: string, settings: ThreadLifecycleSettings, hold = false) {
             ],
           });
         case "list_acp_agents":
-          return Promise.resolve({ type: "acp_agents", agents: [] });
+          return Promise.resolve({ type: "acp_agents", agents: own.acpAgents[key] ?? [] });
+        case "probe_acp_agent":
+          return Promise.resolve({
+            type: "acp_agent_probe",
+            probe: { id: body.id, installed: true, models: [], modes: [] },
+          });
         case "list_harness_models":
           // orion lists two OpenCode models; atlas lists none.
           return Promise.resolve({
@@ -322,6 +330,7 @@ beforeEach(() => {
   own.accounts = { atlas: ["ada"], orion: ["orion-bot"] };
   own.generators = {};
   own.readOnly = new Set();
+  own.acpAgents = {};
   for (const key of Object.keys(fake.lifecycle)) delete fake.lifecycle[key];
   const title = { mode: "coding_agent", harness: null, generator_id: null, model: null };
   own.textGeneration = {
@@ -1060,6 +1069,51 @@ function bringToFront(key: string) {
     notify();
   });
 }
+
+describe("a computer switched off and on again", () => {
+  it("drops the old connection's harness store: a new one reads and acts through the new client", async () => {
+    own.acpAgents = {
+      orion: [
+        {
+          id: "agent_o",
+          name: "Orion agent",
+          command: "agent",
+          env: {},
+          working_dir: { kind: "thread_workspace" },
+          installed: true,
+          models: [],
+          modes: [],
+          efforts: [],
+        },
+      ],
+    };
+    daemon("atlas", lifecycle({}));
+    const before = daemon("orion", lifecycle({}));
+    const first = render(<HarnessSettings />);
+    const section = await screen.findByRole("region", { name: "orion" });
+    expect(await within(section).findByText("Orion agent")).toBeTruthy();
+    first.unmount();
+    // orion is switched off, then on: a new connection, a new client.
+    act(() => {
+      fake.state.online.orion = false;
+      notify();
+    });
+    const after = daemon("orion", lifecycle({}));
+    act(() => {
+      fake.state.online.orion = true;
+      notify();
+    });
+    const sentBefore = before.sent.length;
+    render(<HarnessSettings />);
+    const reopened = await screen.findByRole("region", { name: "orion" });
+    expect(await within(reopened).findByText("Orion agent")).toBeTruthy();
+    fireEvent.click(within(reopened).getByRole("button", { name: "Check" }));
+    await waitFor(() => expect(sets(after, "probe_acp_agent")).toHaveLength(1));
+    expect(sets(after, "list_acp_agents").length).toBeGreaterThan(0);
+    // The stopped client is sent nothing more.
+    expect(before.sent.slice(sentBefore)).toEqual([]);
+  });
+});
 
 describe("the lists behind who writes, across a change of the computer in front", () => {
   beforeEach(() => installPopupStubs());

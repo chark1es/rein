@@ -119,4 +119,30 @@ describe("one store per computer, kept across changes of the computer in front",
       expect.objectContaining({ type: "add_text_generator" }),
     );
   });
+
+  it("gives a computer whose client is replaced a new, empty generator store, and the old one sends nothing", async () => {
+    bringToFront("orion");
+    await addTextGenerator({
+      name: "Orion new",
+      kind: "open_ai_compatible",
+      base_url: "https://example.com/v1",
+      model: "o-new",
+      api_key: null,
+    } as never);
+    const old = textGenerationStoreOf("orion");
+    const before = app.clients.orion;
+    // orion is switched off and on: a new connection, a new client.
+    app.clients.orion = client("orion", "codex");
+    const fresh = textGenerationStoreOf("orion");
+    expect(fresh).not.toBe(old);
+    expect(fresh.getTextGenerationState().generators).toEqual([]);
+    expect(fresh.getTextGenerationState().loaded).toBe(false);
+    // The old store's actions never reach the stopped client.
+    const sent = before?.request.mock.calls.length ?? 0;
+    await old.loadTextGenerators();
+    expect(before?.request.mock.calls.length).toBe(sent);
+    // The new store asks the new client.
+    await fresh.loadTextGenerators().catch(() => undefined);
+    expect(app.clients.orion?.request).toHaveBeenCalledWith({ type: "list_text_generators" });
+  });
 });

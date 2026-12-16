@@ -43,6 +43,7 @@ import {
 import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
 import { frontSkip, useReachInputs } from "@/features/remote/machineReach";
 import { useRemote } from "@/features/remote/remoteStore";
+import { storeGeneration } from "@/features/settingsScope/perComputer";
 import { EachComputer, type SettingsComputer } from "@/features/settingsScope/ScopedPage";
 import { useResolvedSettingsScope } from "@/features/settingsScope/scope";
 import type { AcpAgent, HarnessKind, HarnessVersionInfo, MachineSummary } from "@/gen";
@@ -84,8 +85,8 @@ import {
   type HarnessStore,
   harnessInstallOffer,
   harnessRunnable,
-  harnessStoreOf,
   harnessUpdatable,
+  useHarnessStoreOf,
 } from "./harnessStore";
 import { harnessResultBad, harnessResultDetail, harnessResultText } from "./harnessText";
 
@@ -1221,14 +1222,15 @@ function ComputerHarnesses({
   machines: ReturnType<typeof useOtherMachines>;
 }) {
   // The computer's one store, the same the app's own screens use for it
-  // while it is in front.
-  const store = harnessStoreOf(part.computer.key);
+  // while it is in front; a new client (switched off and on) is a new store.
+  const store = useHarnessStoreOf(part.computer.key);
   const accountId = machineIdOf(part.computer.key);
   const machine = part.computer.front
     ? null
     : (machines.others.find((candidate) => candidate.id === accountId) ?? null);
   return (
-    <HarnessStoreContext.Provider value={store}>
+    // Built afresh on a new store, so its reads go through the new client.
+    <HarnessStoreContext.Provider value={store} key={storeGeneration(store)}>
       {part.computer.front ? (
         <FrontVersions active={machines.active} frontKey={machines.key} />
       ) : machine ? (

@@ -125,6 +125,10 @@ vi.mock("./harnessStore", async (original) => {
       asked.push(key);
       return one;
     },
+    useHarnessStoreOf: (key: string) => {
+      asked.push(key);
+      return one;
+    },
   };
 });
 
