@@ -250,7 +250,7 @@ import {
 } from "@/features/capture/target";
 import { applyCatalog, resetModelStoreForTests } from "@/features/models/modelStore";
 import { savePromptInstructions, savePromptModel } from "@/features/text-generation/promptModel";
-import { setDefaultPermissionMode } from "@/features/threads/settings";
+import { getThreadSettings, reloadThreadSettings, setDefaultPermissionMode } from "@/features/threads/settings";
 import { setMultilineEnter } from "@/lib/chatSettings";
 import { requestComposerPicker } from "@/lib/composerPickers";
 import {
@@ -1077,6 +1077,112 @@ describe("NewThreadView drafts", () => {
     // The picker shows a skeleton, not words, while the harnesses are read.
     expect(document.querySelector("[data-model-selector-loading]")).not.toBeNull();
     expect(modelTrigger().textContent).not.toContain("Detecting");
+  });
+
+  describe("draft permissions", () => {
+    const agent = (ids: string[]) => ({
+      id: "demo",
+      name: "Demo agent",
+      working_dir: { kind: "thread_workspace" },
+      installed: true,
+      models: [{ id: "demo-model", name: "Demo" }],
+      modes: ids.map((id) => ({ id, name: id })),
+    });
+    const shown = () => screen.getByRole("button", { name: /^Permissions:/ }).getAttribute("aria-label");
+    const pickApproval = async () => {
+      fireEvent.pointerDown(screen.getByRole("button", { name: /^Permissions:/ }), {
+        button: 0, ctrlKey: false, pointerType: "mouse",
+      });
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: "Approval required" }));
+      expect(shown()).toBe("Permissions: Approval required");
+    };
+
+    beforeEach(() => {
+      mock.state.hosts = { host_a: host("host_a", "atlas") };
+      mock.state.localHostId = "host_a";
+      mock.createThread.mockResolvedValue(true);
+      setDefaultPermissionMode("full_access");
+    });
+
+    it("restores Full access on the home draft when the only agent reports its modes late", async () => {
+      mock.state.ui.route = { kind: "inbox" };
+      mock.state.ui.newThreadPreset = { host: "host_a", chat: true, auto: true };
+      reloadThreadSettings();
+      mock.harness.rows = [];
+      mock.harness.agents = [agent([])];
+      mock.harness.probing = { demo: true };
+      applyCatalog(native("acp", [listed("demo-model", "Demo", true)], "demo"));
+      const view = render(<NewThreadView />);
+      await waitFor(() => expect(providerShown()).toBe("Demo agent"));
+      fireEvent.change(textarea(), { target: { value: "work on it" } });
+      mock.harness.probing = {};
+      mock.harness.probes = { demo: agent(["ask", "bypassPermissions"]) };
+      view.rerender(<NewThreadView />);
+      expect(shown()).toBe("Permissions: Full access");
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({ runtimeMode: "full_access" });
+    });
+
+    it("waits before sending a fallback while a fresh mode list is on the way", async () => {
+      mock.harness.agents = [agent(["ask"])];
+      mock.harness.probing = { demo: true };
+      const view = render(<NewThreadView />);
+      await chooseModel("demo-model", "Demo agent");
+      fireEvent.change(textarea(), { target: { value: "work on it" } });
+      expect((screen.getByRole("button", { name: "Start" }) as HTMLButtonElement).disabled).toBe(true);
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      await act(async () => {});
+      expect(mock.createThread).not.toHaveBeenCalled();
+      mock.harness.probing = {};
+      mock.harness.probeErrors = { demo: "Probe refused" };
+      view.rerender(<NewThreadView />);
+      expect(screen.getByText(/doesn’t offer Full access/)).toBeTruthy();
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({ runtimeMode: "approval_required" });
+      expect(getThreadSettings().defaultPermissionMode).toBe("full_access");
+    });
+
+    it("returns to Full access after a phone draft switches away from an unsupported agent", async () => {
+      mock.phone = true;
+      mock.harness.agents = [agent(["ask"])];
+      mock.harness.probes = { demo: agent(["ask"]) };
+      render(<NewThreadView />);
+      await chooseModel("demo-model", "Demo agent");
+      expect(shown()).toBe("Permissions: Approval required");
+      await chooseModel("model-r", "Claude Code");
+      expect(shown()).toBe("Permissions: Full access");
+      expect(screen.queryByText(/doesn’t offer Full access/)).toBeNull();
+    });
+
+    it("keeps an explicit choice with its saved draft across settings changes, projects and reload", async () => {
+      const view = render(<NewThreadView />);
+      fireEvent.change(textarea(), { target: { value: "review first" } });
+      await pickApproval();
+      act(() => setDefaultPermissionMode("plan"));
+      expect(shown()).toBe("Permissions: Approval required");
+      act(() => setDefaultPermissionMode("full_access"));
+      mock.state.ui.newThreadPreset = { host: "host_a", workspace: "/other" };
+      view.rerender(<NewThreadView />);
+      expect(shown()).toBe("Permissions: Full access");
+      flushDrafts();
+      view.unmount();
+      mock.state.ui.newThreadPreset = { host: "host_a", workspace: DEFAULT_NEW_THREAD_WORKSPACE };
+      render(<NewThreadView />);
+      expect(textarea().value).toBe("review first");
+      expect(shown()).toBe("Permissions: Approval required");
+    });
+
+    it("starts the next draft on the default after a background start", async () => {
+      render(<NewThreadView />);
+      await pickApproval();
+      fireEvent.change(textarea(), { target: { value: "first task" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({ runtimeMode: "approval_required" });
+      expect(shown()).toBe("Permissions: Full access");
+    });
   });
 
   it("offers Plan at creation and keeps a Plan default", async () => {
