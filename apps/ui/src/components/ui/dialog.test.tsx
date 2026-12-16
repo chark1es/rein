@@ -92,7 +92,7 @@ describe("Dialog", () => {
     for (const entry of readdirSync(root, { recursive: true, encoding: "utf8" })) {
       if (!/\.tsx$/.test(entry) || /\.test\.tsx$/.test(entry)) continue;
       const source = readFileSync(join(root, entry), "utf8");
-      for (const tag of source.matchAll(/<(?:DialogBody|SheetBody)\b[^>]*>/g)) {
+      for (const tag of source.matchAll(/<(?:DialogBody|SheetBody)\b(?:=>|[^>])*>/g)) {
         if (/\bflex-1\b/.test(tag[0])) offenders.push(entry);
       }
     }
