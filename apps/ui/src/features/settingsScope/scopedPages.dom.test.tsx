@@ -1155,6 +1155,62 @@ describe("controls only some computers use, under All computers", () => {
   }
 });
 
+/** Makes `client` refuse its next `type` request. */
+function refuseNext(
+  client: { request: (body: Sent) => Promise<unknown>; sent: Sent[] },
+  type: string,
+) {
+  const request = client.request;
+  let refused = false;
+  client.request = (body) => {
+    if (body.type !== type || refused) return request(body);
+    refused = true;
+    client.sent.push(body);
+    return Promise.reject(new Error("refused"));
+  };
+}
+
+describe("a worktree setting a computer refuses", () => {
+  it("keeps the branch prefix typed when one computer refuses, with Save still usable", async () => {
+    const atlas = daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    refuseNext(orion, "set_worktree_settings");
+    render(<WorktreeSettings />);
+    const prefix = (await screen.findByLabelText("Branch prefix")) as HTMLInputElement;
+    fireEvent.change(prefix, { target: { value: "team/" } });
+    const save = within(prefix.closest(".q-group") as HTMLElement).getByRole("button", {
+      name: "Save",
+    });
+    fireEvent.click(save);
+    await waitFor(() => expect(sets(atlas, "set_worktree_settings")).toHaveLength(1));
+    await waitFor(() => expect(sets(orion, "set_worktree_settings")).toHaveLength(1));
+    await waitFor(() => expect(save.hasAttribute("disabled")).toBe(false));
+    expect(prefix.value).toBe("team/");
+    // Trying again stores it on orion too.
+    fireEvent.click(save);
+    await waitFor(() => expect(sets(orion, "set_worktree_settings")).toHaveLength(2));
+    await waitFor(() => expect(save.hasAttribute("disabled")).toBe(true));
+  });
+
+  it("keeps a location typed for orion when orion refuses it", async () => {
+    daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    refuseNext(orion, "set_worktree_settings");
+    render(<WorktreeSettings />);
+    const section = screen.getByRole("region", { name: "orion" });
+    const field = (await within(section).findByLabelText("Location")) as HTMLInputElement;
+    await waitFor(() => expect(field.value).toBe("/srv/worktrees"));
+    fireEvent.change(field, { target: { value: "/data/wt" } });
+    const save = within(field.closest(".q-group") as HTMLElement).getByRole("button", {
+      name: "Save",
+    });
+    fireEvent.click(save);
+    await waitFor(() => expect(sets(orion, "set_worktree_settings")).toHaveLength(1));
+    await waitFor(() => expect(save.hasAttribute("disabled")).toBe(false));
+    expect(field.value).toBe("/data/wt");
+  });
+});
+
 describe("a computer switched off and on again", () => {
   it("drops the old connection's harness store: a new one reads and acts through the new client", async () => {
     own.acpAgents = {

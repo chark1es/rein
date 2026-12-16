@@ -179,7 +179,12 @@ function BranchPrefixForm({ scoped }: { scoped: ScopedSettings<WorktreeSettingsV
           disabled={saved === null || scoped.saving || !dirty}
           onClick={() => {
             if (draft === null) return;
-            void scoped.save({ branch_prefix: draft }).then(() => setDraft(null));
+            const sent = draft;
+            // A refused save keeps the prefix to try again; a stored one is
+            // cleared unless it was typed over meanwhile.
+            void scoped.save({ branch_prefix: sent }).then((stored) => {
+              if (stored) setDraft((now) => (now === sent ? null : now));
+            });
           }}
         >
           {scoped.saving ? t("common:saving") : t("common:save")}
@@ -194,9 +199,16 @@ function WorktreeLocation({ computer }: { computer: ScopeComputer }) {
   const { t } = useTranslation(["settings", "common"]);
   const { value, error, saving, save } = useComputerSetting(worktreeSettingsResource, computer);
   const saved = value?.location ?? "";
-  const [location, setLocation] = useState(saved);
-  useEffect(() => setLocation(saved), [saved]);
-  const dirty = value !== null && location.trim() !== saved;
+  // `null` until typed in: a refused save keeps what was typed to try again.
+  const [typed, setTyped] = useState<string | null>(null);
+  const location = typed ?? saved;
+  const dirty = value !== null && typed !== null && typed.trim() !== saved;
+  const saveLocation = () => {
+    const sent = typed;
+    void save({ location: location.trim() === "" ? null : location.trim() }).then((stored) => {
+      if (stored) setTyped((now) => (now === sent ? null : now));
+    });
+  };
   const id = `worktree-location-${computer.key}`;
   return (
     <div className="q-group">
@@ -221,7 +233,7 @@ function WorktreeLocation({ computer }: { computer: ScopeComputer }) {
             disabled={value === null || saving}
             placeholder="~/worktrees"
             spellCheck={false}
-            onChange={(event) => setLocation(event.target.value)}
+            onChange={(event) => setTyped(event.target.value)}
           />
         </div>
       </div>
@@ -244,7 +256,7 @@ function WorktreeLocation({ computer }: { computer: ScopeComputer }) {
           type="button"
           className="q-btn primary"
           disabled={value === null || saving || !dirty}
-          onClick={() => void save({ location: location.trim() === "" ? null : location.trim() })}
+          onClick={saveLocation}
         >
           {saving ? t("common:saving") : t("common:save")}
         </button>

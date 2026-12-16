@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useId, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 
 import { type ScopedResource, useComputerSetting } from "@/features/settingsScope/resource";
@@ -59,19 +59,22 @@ export function ManagedFolderSettings({ computer }: { computer: ScopeComputer })
   // `~` is the computer in front's home; another computer's paths stay whole.
   const frontHome = useProjects((state) => state.home);
   const home = computer.front ? frontHome : null;
-  const [draft, setDraft] = useState("");
+  // `null` until typed in: a refused save keeps what was typed to try again.
+  const [typed, setTyped] = useState<string | null>(null);
   // One field per computer under All computers: each needs its own id.
   const inputId = useId();
-  const saveManagedRoot = (root: string | null) =>
-    save({ managed_root: root?.trim() ? root.trim() : "" });
+  const saveManagedRoot = (root: string | null) => {
+    const sent = typed;
+    void save({ managed_root: root?.trim() ? root.trim() : "" }).then((stored) => {
+      if (stored) setTyped((now) => (now === sent ? null : now));
+    });
+  };
 
   const isDefault = settings !== null && settings.managed_root === settings.default_managed_root;
   const saved = settings === null || isDefault ? "" : shortPath(settings.managed_root, home);
-  useEffect(() => {
-    setDraft(saved);
-  }, [saved]);
+  const draft = typed ?? saved;
 
-  const dirty = settings !== null && draft.trim() !== saved;
+  const dirty = settings !== null && typed !== null && typed.trim() !== saved;
   const disabled = !online || settings === null || loading || saving;
   const fallback = settings ? shortPath(settings.default_managed_root, home) : "~/rein";
 
@@ -104,9 +107,9 @@ export function ManagedFolderSettings({ computer }: { computer: ScopeComputer })
             placeholder={fallback}
             spellCheck={false}
             autoComplete="off"
-            onChange={(event) => setDraft(event.target.value)}
+            onChange={(event) => setTyped(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && dirty) void saveManagedRoot(draft);
+              if (event.key === "Enter" && dirty) saveManagedRoot(draft);
             }}
           />
         </div>
@@ -130,7 +133,7 @@ export function ManagedFolderSettings({ computer }: { computer: ScopeComputer })
             type="button"
             className="q-btn secondary"
             disabled={disabled}
-            onClick={() => void saveManagedRoot(null)}
+            onClick={() => saveManagedRoot(null)}
           >
             {t("clonedRepos.reset")}
           </button>
@@ -139,7 +142,7 @@ export function ManagedFolderSettings({ computer }: { computer: ScopeComputer })
           type="button"
           className="q-btn primary"
           disabled={disabled || !dirty}
-          onClick={() => void saveManagedRoot(draft)}
+          onClick={() => saveManagedRoot(draft)}
         >
           {saving ? t("common:saving") : t("common:save")}
         </button>
