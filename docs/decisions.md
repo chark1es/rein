@@ -13375,7 +13375,13 @@ reads and writes through its own computer's client: a store that held one comput
 a factory (`createWorktreeStore`, `createAccessStore`, `createSchedulesStore`,
 `createHarnessStore`, `createTextGenerationStore`, `createProxyStore`), and Settings makes one
 instance per computer (`storeForComputer`). The module's own exports stay the instance for the
-computer in front, so the composer, thread views and PR pages are unchanged. A value that is a path
+computer in front, so the composer, thread views and PR pages are unchanged. The harness and
+text-generator stores go further (`perComputer.ts`): one store per computer, kept across changes of
+the computer in front, and the module's own exports are a view of the entry for the computer in
+front now. So Settings' section for a computer, Voice and the composer read the same list for it;
+an add, edit or removal, or an update finished while it was in front, is in every view of it; and
+no list is ever shown under a computer other than the one it was read from. A failed read shows
+its failure, and a generator can be tested only from a successful read of its own computer. A value that is a path
 on a computer (a worktree location, a clone folder) or a secret is only ever saved on its own
 computer. Switching the app's computer is never how another computer's settings are edited: the
 "use it for the app" notice of the first pass is gone.
