@@ -4,11 +4,11 @@ import { CircleAlertIcon, CircleCheckIcon, ExternalLinkIcon } from "lucide-react
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
+import { useScopeComputer } from "@/features/settingsScope/scope";
 import type { OnePasswordStatus, SecretReferenceCheck, SecretsStatus } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { errorWords, ReinRequestError } from "@/lib/client/errors";
 import { openExternalUrl } from "@/lib/platform/openExternal";
-import { useScopeComputer } from "@/features/settingsScope/scope";
-import type { ReinClient } from "@/lib/client/client";
 
 const CLI_INSTALL_URL = "https://developer.1password.com/docs/cli/get-started/";
 /** Reference syntax, the same in every language. */
