@@ -316,6 +316,12 @@ mod tests {
                 worker("child").status().unwrap();
             }
             Ok("child") => std::thread::sleep(Duration::from_secs(8)),
+            Ok("cpu") => {
+                let until = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < until {
+                    std::hint::spin_loop();
+                }
+            }
             Ok("allocation") => {
                 // Request more commit than the entire test job permits.
                 // Never touch the pages, even if a broken cap allows it.
@@ -324,6 +330,60 @@ mod tests {
             }
             _ => {}
         }
+    }
+
+    #[test]
+    fn nested_cpu_rate_limits_measured_worker_time() {
+        // Scale down to a 0.4-core parent. The same 6250 child rate used
+        // in production should deliver 0.25 cores. An absolute 62.5% rate
+        // would leave only the parent binding, even on a single-core host.
+        let host = capacity().unwrap();
+        let parent = Limits {
+            cpu: 400,
+            bytes: 128 * super::super::MIB,
+        };
+        let outer = Group::limited(parent, host).unwrap();
+        let family = Group::limited(
+            Limits {
+                cpu: 250,
+                bytes: 96 * super::super::MIB,
+            },
+            parent,
+        )
+        .unwrap();
+        let leaf = family.leaf().unwrap();
+        let mut child = worker("cpu")
+            .creation_flags(CREATE_SUSPENDED)
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        if ![&outer, &family, &leaf]
+            .iter()
+            .all(|g| g.job.assign(child.as_raw_handle()))
+            || resume(child.id()).is_err()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("failed to launch CPU worker inside nested jobs");
+        }
+        assert!(child.wait().unwrap().success());
+        let elapsed = start.elapsed();
+        let accounting = query::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>(
+            &family.job,
+            JobObjectBasicAccountingInformation,
+        )
+        .unwrap();
+        // Job time is in 100 ns units. Allow room for scheduling intervals
+        // and shared CI runner contention without accepting the parent rate.
+        let seconds = (accounting.TotalKernelTime + accounting.TotalUserTime) as f64 / 10_000_000.0;
+        let cores = seconds / elapsed.as_secs_f64();
+        eprintln!(
+            "Nested Windows CPU cap: {seconds:.3} CPU seconds in {elapsed:?} ({cores:.3} cores)"
+        );
+        assert!(
+            (0.05..0.34).contains(&cores),
+            "expected a quarter core, measured {cores:.3}"
+        );
     }
 
     #[test]
