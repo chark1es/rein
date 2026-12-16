@@ -299,7 +299,6 @@
     "title": "对话",
     "lead": "对话如何开始、去往何处：新对话的权限模式、空闲对话何时了结、侧边栏的分区，以及 rein 如何命名对话。",
     "titles": "标题",
-    "connectForTitles": "连接到守护进程后才能读取标题模型。",
     "autoSettle": {
       "title": "自动了结",
       "inactive": "了结不活跃的对话",
@@ -543,16 +542,17 @@
     "whoWrites": "由谁撰写信息",
     "whoWritesHint": "关闭时字段留空，不会启动任何东西。编码智能体会在无工具的情况下运行一次；文本生成器是你在“提供方”中配置的模型。",
     "codingAgentHint": "“跟随对话的智能体”会为 Claude Code 对话运行 Claude Code。其他对话需要文本生成器；没有的话，“生成”会留空字段且不运行任何东西。",
-    "noClaudeCode": "此主机尚未安装 Claude Code。",
     "codingAgentLabel": "用于撰写信息的编码智能体",
     "followThread": "跟随对话的智能体",
     "followThreadHint": "Claude Code 对话使用其自身",
-    "generatorHint": "提供方在“提供方”中配置。",
     "model": "模型",
-    "modelHint": "留空则使用生成器自身的模型。",
-    "modelLabel": "用于提交和拉取请求信息的模型",
     "modelPlaceholder": "模型名称",
-    "noGenerator": "尚未配置文本生成器。请在“提供方”中添加。",
+    "generatorOn": "{{computer}} 上的文本生成器",
+    "modelOn": "{{computer}} 上的模型",
+    "noGeneratorOn": "{{computer}} 上还没有文本生成器。请在“提供方”中添加；在此之前它保留自己的选择。",
+    "generatorsUnread": "无法读取 {{computer}} 上的文本生成器；保留它自己的选择。",
+    "agentsUnread": "无法读取 {{computer}} 上的 harness，因此只提供“跟随线程的智能体”。",
+    "agentNotInstalled": "{{computer}} 上未安装",
     "instructions": "自定义指令",
     "instructionsHint": "可选。附加在每条提交信息和拉取请求的受信任指令之后，绝不会拼接进仓库文本。",
     "instructionsLabel": "提交和拉取请求信息的自定义指令",
@@ -568,7 +568,8 @@
     }
   },
   "linear": {
-    "hint": "使用个人 API 密钥连接。密钥保存在此主机上，绝不会返回给客户端，只用于读取团队的议题和发表评论。",
+    "hint": "使用个人 API 密钥连接。密钥保存在 {{computer}} 上，绝不会返回给客户端，只用于读取团队的议题和发表评论。",
+    "thisComputer": "这台电脑",
     "table": {
       "workspace": "工作区",
       "account": "账户",
@@ -957,12 +958,11 @@
     "timedOut": "17 分钟内未收到这次更新的消息。请重新检查以查看结果。",
     "timedOutRest": "未开始：前一个更新未能按时完成。检查后请再次更新。",
     "machines": {
-      "connected": "已连接",
       "connectedMachine": "当前连接的机器",
-      "every": "所有机器",
-      "checking": "正在检查每台机器…",
+      "every": "所有电脑",
+      "checking": "正在检查每台电脑…",
       "everyUpdates_other": "{{machines}} 上有 {{count, number}} 个 Harness 更新。",
-      "everyCurrent": "rein 能连接的机器上没有可更新的内容。",
+      "everyCurrent": "rein 能连接的电脑上没有可更新的内容。",
       "updateEverywhere": "更新所有 Harness",
       "unreachable": "无法连接这台机器。",
       "needsAdmin": "此设备可以读取 {{name}} 上的版本，但无法更新。更新需要那台机器的管理员权限。",
@@ -977,7 +977,6 @@
     },
     "acp": {
       "title": "本地 ACP 智能体",
-      "titleOn": "{{name}} 上的本地 ACP 智能体",
       "addButton": "添加 ACP 智能体",
       "hint": "任何通过 stdio 使用 Agent Client Protocol 的命令。rein 会按你填写的参数原样启动它，不经过 shell。它以这台电脑的权限运行；安装、登录和更新需由你自己完成。",
       "empty": "还没有本地 ACP 智能体。",
@@ -1074,19 +1073,19 @@
     "hint": "通过 URL 克隆的仓库都放在这台机器上的同一个文件夹中，每个仓库一个以仓库名命名的文件夹。新的聊天在其中的 chats 文件夹里各有自己的文件夹。已有的项目和聊天保持原位。",
     "location": "文件夹",
     "locationHint": "绝对路径，或以 <code>~/</code> 开头的路径。留空则使用 <code>{{path}}</code>。",
-    "saved": "已保存在这台机器上。",
+    "saved": "已保存在 {{computer}} 上。",
     "reset": "使用默认值"
   },
   "worktrees": {
     "title": "Worktree",
     "lead": "rein 为对话和子智能体创建的 Git worktree，以及你的对话及其子智能体工作过的 worktree。清除会从磁盘删除检出目录。",
     "newWorktrees": "新 worktree",
-    "newWorktreesHint": "这台机器放置新 worktree 检出目录的位置，以及分支的命名方式。已有的 worktree 保持原位。",
+    "newWorktreesHint": "每台电脑为新 worktree 的分支命名的方式。已有的 worktree 保留原来的分支名。",
     "location": "位置",
     "locationHint": "绝对路径，或以 <code>~/</code> 开头的路径。留空则使用 rein 数据目录。",
     "branchPrefix": "分支前缀",
     "branchPrefixHint": "守护进程生成的分支名以此开头。无效字符会变为连字符；末尾斜杠可省略。",
-    "saved": "已保存在这台机器上。",
+    "saved": "已保存在 {{computer}} 上。",
     "inUse": "使用中",
     "settled": "已了结",
     "offline": "离线",
@@ -1127,16 +1126,15 @@
       "kept_other": "保留 {{count}} 个对话工作区；请逐个移除。"
     },
     "otherConnection": {
-      "list": "此列表属于另一个连接。请先刷新。",
-      "settings": "这些设置属于另一个连接。请先重新加载。"
+      "list": "此列表属于另一个连接。请先刷新。"
     }
   },
   "proxy": {
     "lead": "将 {{host}} 上的 harness 通过一个端点、使用多个凭据进行路由。密钥保存在 {{host}} 上；此应用只知道密钥是否存在。",
-    "onHost": "（位于 {{host}}）",
     "profile": "配置",
     "noProfile": "还没有配置",
     "noProfileHint": "添加 CLIProxyAPI 实例的基础 URL 和它所需的密钥。rein 会在路由前先探测它。",
+    "staleProfiles": "无法再次读取 CLIProxyAPI 配置。这里显示的是上次读取的内容；探测和应用会等到重新读取成功后再进行。",
     "startDaemon": "请在能访问该代理的主机上启动守护进程。",
     "connection": "连接",
     "managementKey": "管理密钥",
@@ -1288,7 +1286,8 @@
       "failed": "失败",
       "cooldown": "冷却",
       "ready": "就绪"
-    }
+    },
+    "pageLead": "每台电脑的 harness 从哪里获取凭据：一个 CLIProxyAPI 端点，以及用于标题和提交信息的文本生成器。"
   },
   "textGeneration": {
     "title": "文本生成器",
@@ -1336,12 +1335,7 @@
     "whoWrites": "由谁撰写标题",
     "codingAgentHint": "Claude Code 会在一个空文件夹中无工具运行一次，然后退出。“跟随对话的智能体”会为 Claude Code 对话使用 Claude Code；Codex 对话保留首行标题或使用文本生成器。",
     "codingAgentLabel": "用于撰写标题的编码智能体",
-    "followThreadHint": "Claude Code 对话使用其自身；其他对话保留首行",
-    "generator": "生成器",
-    "generatorLabel": "用于撰写标题的文本生成器",
     "manageUnderProviders": "在“提供方”中添加或移除生成器。",
-    "addUnderProviders": "请先在“提供方”中添加生成器。",
-    "titleModelDefault": "默认使用生成器的模型",
     "summary": {
       "off": "标题为第一条提示词的第一行。",
       "claudeCode": "标题由 Claude Code 撰写一次。",
@@ -1549,7 +1543,6 @@
   },
   "access": {
     "title": "共享与访问",
-    "offlineLead": "外部智能体会连接到这台机器。重新连接后可查看谁已连接并复制 MCP URL。",
     "lead": "让不是你启动的智能体与 rein 协作，并决定 rein 自身的工具在它运行的智能体中能做什么。",
     "outsideAgents": "外部智能体",
     "outsideAgentsHint": "将此 URL 添加到 Claude Code、Codex 或其他支持 OAuth 的 MCP 客户端。客户端登录一次；你在 rein 中为它选择级别。",
@@ -1740,9 +1733,8 @@
   "projectConfig": {
     "title": "项目",
     "lead": "仓库可以提交一个 rein.json，包含操作、工作树设置和图标。每项设置使用找到的第一个值：此项目、此电脑、rein.json，然后是 rein 的默认值。",
-    "offline": "连接后即可查看此电脑的项目。",
     "unsupported": "请在 {{computer}} 上更新 rein 以使用 rein.json。",
-    "computer": "在 {{computer}} 上",
+    "computerDefaults": "所有项目",
     "computerHint": "适用于此电脑上的所有项目，除非项目单独设置。",
     "computerInherit": "使用各项目的 rein.json",
     "empty": "此电脑上还没有项目。",
@@ -1849,5 +1841,22 @@
       "appText": "应用文本是应用提供给辅助功能工具的内容：标签、按钮、输入框，以及文档中显示在屏幕上的部分。它可能包含图片中看不到的文本，例如页面上屏幕外的链接。密码字段永远不会被读取。",
       "wayland": "图片显示什么由桌面的选择器决定：一个窗口、一个区域或整个屏幕。GNOME 还会在你的“图片”文件夹中保留每张截图的副本。"
     }
+  },
+  "scope": {
+    "label": "设置对象",
+    "all": "所有电脑",
+    "together": "一起",
+    "oneComputer": "一台电脑",
+    "inUse": "使用中",
+    "offline": "离线",
+    "mixed": "不一致",
+    "skipped_other": "{{computers}} 未连接，保留各自的设置。",
+    "unreachable": "无法连接 {{computer}}。在它重新连接前，无法读取或更改它的设置。",
+    "outdated_other": "{{computers}} 需要更新才能使用这些设置，因此保留各自的设置。",
+    "notSaved_other": "未能在 {{computers}} 上保存",
+    "notReached": "当前未连接。",
+    "unreadable_other": "无法读取 {{computers}} 上的这些设置。更改仍会在那里尝试，失败时会指明。",
+    "readOnly_other": "{{computers}} 不允许此设备更改，因此保留自己的设置。",
+    "unused_other": "{{computers}} 不使用此项，因此保留自己的设置。"
   }
 }

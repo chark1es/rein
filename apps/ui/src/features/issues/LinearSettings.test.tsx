@@ -16,7 +16,7 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 
 vi.mock("@/features/projects/store", () => ({
-  useProjects: (selector: (state: { projects: unknown[] }) => unknown) =>
+  useProjects: (selector: (state: Record<string, unknown>) => unknown) =>
     selector({
       projects: [
         {
@@ -28,6 +28,21 @@ vi.mock("@/features/projects/store", () => ({
           git: true,
         },
       ],
+      // Another computer's own projects (Settings, ADR-159).
+      byMachine: {
+        orion: {
+          projects: [
+            {
+              id: "proj_orion",
+              host: "host_orion",
+              path: "/srv/gadget",
+              name: "gadget",
+              created_at: "2026-01-01T00:00:00Z",
+              git: true,
+            },
+          ],
+        },
+      },
     }),
 }));
 
@@ -78,5 +93,20 @@ describe("Linear settings", () => {
     expect(
       await screen.findByText("Acme: Linear is rate limiting requests: try again later"),
     ).toBeTruthy();
+  });
+
+  it("lists the projects of the computer whose section it is in", async () => {
+    render(
+      <LinearSettings
+        machine="orion"
+        request={request({
+          linear_list_accounts: () => ({ type: "linear_accounts", accounts: [account] }),
+          linear_project_teams: () => ({ type: "linear_project_teams", teams: [] }),
+          linear_list_teams: () => ({ type: "linear_teams", account_id: "lin_1", teams: [] }),
+        })}
+      />,
+    );
+    expect(await screen.findByText("gadget")).toBeTruthy();
+    expect(screen.queryByText("widget")).toBeNull();
   });
 });

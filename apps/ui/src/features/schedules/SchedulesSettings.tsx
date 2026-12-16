@@ -6,7 +6,7 @@ import {
   RotateCwIcon,
   Trash2Icon,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
@@ -15,11 +15,11 @@ import { SuggestInput } from "@/components/ui/autocomplete";
 import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import {
-  loadAcpAgents,
-  loadHarnessVersions,
-  useHarnesses,
+  frontHarnessStore,
+  type HarnessStore,
+  useHarnessStoreOf,
 } from "@/features/harnesses/harnessStore";
-import { ModelField } from "@/features/models/ModelField";
+import { ModelField, type RemoteModels } from "@/features/models/ModelField";
 import {
   agentNamesNoModels,
   isNativeList,
@@ -28,18 +28,32 @@ import {
 } from "@/features/models/modelChoice";
 import { catalogKey, useModels } from "@/features/models/modelStore";
 import { useProjects } from "@/features/projects/store";
-import type { HarnessKind, ScheduleDraft, ScheduleRun, ScheduleTask, ScheduleTaskId } from "@/gen";
-import { onScheduleFrame } from "@/lib/client/frames";
+import {
+  EachComputer,
+  type SettingsComputer,
+  storeForComputer,
+} from "@/features/settingsScope/ScopedPage";
+import { type ComputerModels, computerModels } from "@/features/subagents/remoteSubagents";
+import type {
+  HarnessKind,
+  HarnessModelCatalog,
+  Project,
+  ScheduleDraft,
+  ScheduleRun,
+  ScheduleTask,
+  ScheduleTaskId,
+} from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
+import { frameMachine, onScheduleFrame } from "@/lib/client/frames";
 import { HARNESS_LABELS, harnessLabel } from "@/lib/entities";
 import { i18n } from "@/lib/i18n";
 import { HARNESS_DEFAULT_MODEL } from "@/lib/models";
-import { openThread, pushToast, useApp } from "@/lib/store/appStore";
+import { getState, openThread, pushToast, sliceFor, useApp } from "@/lib/store/appStore";
+import { type MachineKey, scopedThreadId } from "@/lib/store/machines";
 import { MODE_CHOICES } from "@/lib/threadControls";
 import {
-  applyScheduleEvent,
-  createSchedule,
+  createSchedulesStore,
   DESTINATIONS,
-  deleteSchedule,
   describeDestination,
   describeRun,
   describeSchedule,
@@ -47,30 +61,43 @@ import {
   draftOf,
   emptyDraft,
   formatDateTime,
-  getSchedulesState,
-  loadScheduleRuns,
-  loadSchedules,
-  loadScheduleWebhookUrl,
+  frontSchedulesStore,
   localTimezone,
   nextRunText,
   outcomeWord,
   placeholderHint,
-  rotateScheduleWebhook,
-  runScheduleNow,
   SCHEDULE_KINDS,
   type ScheduleFormErrors,
   type ScheduleKind,
+  type SchedulesStore,
   scheduleKindLabel,
-  setScheduleEnabled,
   unitLabel,
-  updateSchedule,
-  useSchedules,
   validateDraft,
   WEBHOOK_PLACEHOLDERS,
   WEEKDAYS,
   weekdayName,
   withKind,
 } from "./index";
+
+/**
+ * The computer whose tasks this part of the page shows (ADR-159): each
+ * computer's section provides its own store; outside one it is the computer
+ * in front's.
+ */
+const SchedulesStoreContext = createContext<SchedulesStore | null>(null);
+
+/** The computer a task editor writes to, with its own harness store. */
+const ScheduleComputerContext = createContext<{
+  key: MachineKey;
+  front: boolean;
+  harnesses: HarnessStore;
+} | null>(null);
+
+const NO_PROJECTS: Project[] = [];
+
+function useSchedulesStore(): SchedulesStore {
+  return useContext(SchedulesStoreContext) ?? frontSchedulesStore;
+}
 
 /** A row's error line under a field. */
 function FieldError({ message }: { message?: string | undefined }) {
@@ -261,15 +288,18 @@ function ScheduleFields({
 
 /** The webhook URL, copy and rotate controls. */
 function WebhookPanel({ task }: { task: ScheduleTask | null }) {
+  const schedules = useSchedulesStore();
   const { t } = useTranslation(["settings", "common"]);
-  const live = useSchedules((state) =>
+  const live = schedules.useSchedules((state) =>
     task ? (state.tasks.find((entry) => entry.task_id === task.task_id) ?? task) : null,
   );
-  const path = useSchedules((state) => (task ? (state.webhookPaths[task.task_id] ?? null) : null));
-  const loading = useSchedules((state) =>
+  const path = schedules.useSchedules((state) =>
+    task ? (state.webhookPaths[task.task_id] ?? null) : null,
+  );
+  const loading = schedules.useSchedules((state) =>
     task ? state.webhookPathLoading === task.task_id : false,
   );
-  const revealError = useSchedules((state) =>
+  const revealError = schedules.useSchedules((state) =>
     task && state.webhookPathError?.task_id === task.task_id
       ? state.webhookPathError.message
       : null,
@@ -281,8 +311,8 @@ function WebhookPanel({ task }: { task: ScheduleTask | null }) {
   const taskId = task?.task_id ?? null;
   useEffect(() => {
     if (!taskId) return;
-    void loadScheduleWebhookUrl(taskId);
-  }, [taskId]);
+    void schedules.loadScheduleWebhookUrl(taskId);
+  }, [taskId, schedules]);
 
   const copy = async () => {
     if (!path) return;
@@ -341,7 +371,7 @@ function WebhookPanel({ task }: { task: ScheduleTask | null }) {
             onClick={() => {
               if (!live) return;
               setRotating(true);
-              void rotateScheduleWebhook(live.task_id).finally(() => setRotating(false));
+              void schedules.rotateScheduleWebhook(live.task_id).finally(() => setRotating(false));
             }}
           >
             <RotateCwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
@@ -387,17 +417,24 @@ function ScheduleEditor({
   timezone: string;
   onClose: () => void;
 }) {
+  const schedules = useSchedulesStore();
   const { t } = useTranslation(["settings", "common", "dialogs"]);
   const [draft, setDraft] = useState<ScheduleDraft>(() =>
     task ? draftOf(task) : emptyDraft(host, timezone),
   );
   const [errors, setErrors] = useState<ScheduleFormErrors>({});
-  const saving = useSchedules((state) => state.saving);
-  const saveError = useSchedules((state) => state.saveError);
-  const harnessesLoaded = useHarnesses((state) => state.loaded);
-  const harnessRows = useHarnesses((state) => state.rows);
-  const agents = useHarnesses((state) => state.agents);
-  const projects = useProjects((state) => state.projects);
+  const saving = schedules.useSchedules((state) => state.saving);
+  const saveError = schedules.useSchedules((state) => state.saveError);
+  // The section's own computer: its harnesses, agents, models and projects
+  // (ADR-159), never the computer in front's.
+  const on = useContext(ScheduleComputerContext);
+  const harnessStore = on?.harnesses ?? frontHarnessStore;
+  const harnessesLoaded = harnessStore.useHarnesses((state) => state.loaded);
+  const harnessRows = harnessStore.useHarnesses((state) => state.rows);
+  const agents = harnessStore.useHarnesses((state) => state.agents);
+  const projects = useProjects((state) =>
+    on && !on.front ? (state.byMachine[on.key]?.projects ?? NO_PROJECTS) : state.projects,
+  );
   // Only an installed harness (or a configured agent whose command was found)
   // can be chosen. Nothing counts as installed until detection answers.
   const harnesses = useMemo(
@@ -424,15 +461,77 @@ function ScheduleEditor({
   }, [task, harnessInstalled, firstInstalled]);
 
   useEffect(() => {
-    void loadHarnessVersions();
-    void loadAcpAgents();
-  }, []);
+    void harnessStore.loadHarnessVersions();
+    void harnessStore.loadAcpAgents();
+  }, [harnessStore]);
 
   const agentId = draft.harness === "acp" ? draft.agent_id : null;
+  // Another computer's model list, read from it; the front's is in the model store.
+  const remote = on && !on.front ? on.key : null;
+  // `undefined` while it is read, `null` when the read failed.
+  const [remoteModels, setRemoteModels] = useState<ComputerModels | null | undefined>(undefined);
+  // Each read of that computer's list, Refresh's included, bumps this.
+  const [remoteRead, setRemoteRead] = useState<{ n: number; refresh: boolean }>({
+    n: 0,
+    refresh: false,
+  });
+  useEffect(() => {
+    if (remote === null) return;
+    let live = true;
+    if (!remoteRead.refresh) setRemoteModels(undefined);
+    // A configured ACP agent has its own list: switching agents reads again.
+    void computerModels(remote, draft.harness, agentId, { refresh: remoteRead.refresh }).then(
+      (answer) => {
+        if (live) setRemoteModels(answer);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [remote, draft.harness, agentId, remoteRead]);
+  // That computer's detection events reach only its own app: while its list
+  // is still being detected, it is read again here.
+  const remoteDetecting =
+    remoteModels?.catalog?.status === "detecting" || remoteModels?.catalog?.refreshing === true;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each answer still detecting schedules the next read.
+  useEffect(() => {
+    if (!remoteDetecting) return;
+    const timer = setTimeout(
+      () => setRemoteRead((read) => ({ n: read.n + 1, refresh: false })),
+      2000,
+    );
+    return () => clearTimeout(timer);
+  }, [remoteDetecting, remoteModels]);
+  const remoteList: RemoteModels | null =
+    remote === null
+      ? null
+      : {
+          computer: remote,
+          // A computer whose reply has no list for it lists no models.
+          catalog: remoteModels
+            ? (remoteModels.catalog ??
+              ({
+                harness: draft.harness,
+                status: "ready",
+                models: remoteModels.models,
+                source: remoteModels.source,
+                fetched_at: null,
+              } as HarnessModelCatalog))
+            : undefined,
+          failed: remoteModels === null,
+          refresh: () => setRemoteRead((read) => ({ n: read.n + 1, refresh: true })),
+        };
   // A new task starts on the harness's (or agent's) own default as the daemon
   // detected it and follows that list until the person picks or types a
   // model; a stored task keeps its model while it keeps its harness.
-  const catalog = useModels((state) => state.catalogs[catalogKey(draft.harness, agentId)]);
+  const frontCatalog = useModels((state) => state.catalogs[catalogKey(draft.harness, agentId)]);
+  const catalog =
+    remote === null
+      ? frontCatalog
+      : remoteModels
+        ? (remoteModels.catalog ??
+          ({ models: remoteModels.models, source: remoteModels.source } as HarnessModelCatalog))
+        : undefined;
   // The model a stored task keeps while it keeps its harness and agent.
   const stored =
     task && task.harness === draft.harness && task.agent_id === agentId ? task.model : null;
@@ -445,6 +544,7 @@ function ScheduleEditor({
     agentId,
     `${task?.task_id ?? "new"}|${draft.harness}|${agentId ?? ""}`,
     stored,
+    remote === null ? null : (remoteModels?.models ?? []),
   );
   // A configured agent that names no models picks its own, as on the
   // new-thread form: the task runs with no model.
@@ -479,8 +579,8 @@ function ScheduleEditor({
     setErrors(found);
     if (Object.keys(found).length > 0) return;
     const saved = task
-      ? await updateSchedule(task.task_id, current)
-      : await createSchedule(current);
+      ? await schedules.updateSchedule(task.task_id, current)
+      : await schedules.createSchedule(current);
     if (saved) onClose();
   };
 
@@ -654,6 +754,7 @@ function ScheduleEditor({
             ariaLabel={t("sourceControl.model")}
             {...(agentPicksModel ? { placeholder: t("dialogs:newThread.agent.agentPicks") } : {})}
             className="w-60"
+            remote={remoteList}
           />
         </div>
       </div>
@@ -746,7 +847,15 @@ function timezoneOptions(preferred: string): string[] {
 /** One run in the history list. */
 function RunRow({ run }: { run: ScheduleRun }) {
   const { t } = useTranslation(["settings", "common"]);
+  const on = useContext(ScheduleComputerContext);
   const at = new Date(run.started_at);
+  // A run's thread is on the schedule's own computer: one behind the computer
+  // in front is opened by its scoped id, never looked for on the front.
+  const threadId = run.thread_id
+    ? on && !on.front
+      ? scopedThreadId(on.key, run.thread_id)
+      : run.thread_id
+    : null;
   return (
     <div className="q-field">
       <div className="lab" style={{ width: "auto", flex: 1, minWidth: 0 }}>
@@ -764,7 +873,7 @@ function RunRow({ run }: { run: ScheduleRun }) {
           <button
             type="button"
             className="q-btn ghost"
-            onClick={() => run.thread_id && openThread(run.thread_id)}
+            onClick={() => threadId && openThread(threadId)}
           >
             {t("schedules.run.openThread")}
           </button>
@@ -786,20 +895,21 @@ function TaskRow({
   onHistory: () => void;
   onDelete: () => void;
 }) {
+  const schedules = useSchedulesStore();
   const { t } = useTranslation(["settings", "common"]);
-  const busy = useSchedules((state) => state.saving);
+  const busy = schedules.useSchedules((state) => state.saving);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const toggle = async () => {
     setError(null);
-    const ok = await setScheduleEnabled(task.task_id, !task.enabled);
-    if (!ok) setError(getSchedulesState().saveError ?? t("schedules.task.toggleFailed"));
+    const ok = await schedules.setScheduleEnabled(task.task_id, !task.enabled);
+    if (!ok) setError(schedules.getSchedulesState().saveError ?? t("schedules.task.toggleFailed"));
   };
   const run = async () => {
     setRunning(true);
     setError(null);
-    const ok = await runScheduleNow(task.task_id);
-    if (!ok) setError(getSchedulesState().saveError ?? t("schedules.task.runFailed"));
+    const ok = await schedules.runScheduleNow(task.task_id);
+    if (!ok) setError(schedules.getSchedulesState().saveError ?? t("schedules.task.runFailed"));
     setRunning(false);
   };
   return (
@@ -873,50 +983,91 @@ function TaskRow({
   );
 }
 
-/** Settings → Scheduled tasks. */
+/**
+ * Settings → Scheduled tasks (ADR-159): each computer runs its own tasks, so
+ * each connected computer has its own section, read and changed through its
+ * own client.
+ */
 export function SchedulesSettings() {
   const { t } = useTranslation(["settings", "common"]);
-  const online = useApp((state) => state.connection.status) === "online";
-  const host = useApp((state) => state.localHostId);
-  const daemonTimezone = useApp((state) => state.daemonTimezone);
+  return (
+    <div className="q-form">
+      <h1>{t("schedules.title")}</h1>
+      <p className="lead">{t("schedules.lead")}</p>
+      <EachComputer>{(part) => <ComputerSchedules part={part} />}</EachComputer>
+    </div>
+  );
+}
+
+function ComputerSchedules({ part }: { part: SettingsComputer }) {
+  const store = storeForComputer("schedules", part.computer.key, (client) =>
+    createSchedulesStore(client as () => ReinClient),
+  );
+  const harnesses = useHarnessStoreOf(part.computer.key);
+  return (
+    <SchedulesStoreContext.Provider value={store}>
+      <ScheduleComputerContext.Provider
+        value={{ key: part.computer.key, front: part.computer.front, harnesses }}
+      >
+        <ComputerTasks computer={part.computer.key} />
+      </ScheduleComputerContext.Provider>
+    </SchedulesStoreContext.Provider>
+  );
+}
+
+/** One computer's tasks, their editor and their runs. */
+function ComputerTasks({ computer }: { computer: MachineKey }) {
+  const schedules = useSchedulesStore();
+  const { t } = useTranslation(["settings", "common"]);
+  // A computer's section exists only while it is online.
+  const online = true;
+  const host = useApp((state) => sliceFor(computer, state)?.localHostId ?? null);
+  const daemonTimezone = useApp((state) => sliceFor(computer, state)?.daemonTimezone ?? null);
   const timezone = daemonTimezone || localTimezone();
-  const tasks = useSchedules((state) => state.tasks);
-  const loaded = useSchedules((state) => state.loaded);
-  const loading = useSchedules((state) => state.loading);
-  const error = useSchedules((state) => state.error);
-  const saveError = useSchedules((state) => state.saveError);
-  const runsLoading = useSchedules((state) => state.runsLoading);
-  const runsError = useSchedules((state) => state.runsError);
-  const runs = useSchedules((state) => state.runs);
+  const tasks = schedules.useSchedules((state) => state.tasks);
+  const loaded = schedules.useSchedules((state) => state.loaded);
+  const loading = schedules.useSchedules((state) => state.loading);
+  const error = schedules.useSchedules((state) => state.error);
+  const saveError = schedules.useSchedules((state) => state.saveError);
+  const runsLoading = schedules.useSchedules((state) => state.runsLoading);
+  const runsError = schedules.useSchedules((state) => state.runsError);
+  const runs = schedules.useSchedules((state) => state.runs);
 
   const [editing, setEditing] = useState<ScheduleTask | "new" | null>(null);
   const [historyFor, setHistoryFor] = useState<ScheduleTaskId | null>(null);
   const [removing, setRemoving] = useState<ScheduleTask | null>(null);
 
-  const focus = useApp((state) => state.focus);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: another computer coming to the front (ADR-115) stays online, and its own tasks are read then too.
   useEffect(() => {
-    if (online) void loadSchedules();
-  }, [online, focus]);
-  useEffect(() => onScheduleFrame(applyScheduleEvent), []);
+    void schedules.loadSchedules();
+  }, [schedules]);
+  // Every computer's task frames arrive; each list takes its own computer's.
+  useEffect(
+    () =>
+      onScheduleFrame((event, source) => {
+        if (frameMachine(source, getState().focus ?? "") === computer) {
+          schedules.applyScheduleEvent(event);
+        }
+      }),
+    [schedules, computer],
+  );
 
   const historyTask = historyFor
     ? (tasks.find((task) => task.task_id === historyFor) ?? null)
     : null;
   const openHistory = (taskId: ScheduleTaskId) => {
     setHistoryFor(taskId);
-    void loadScheduleRuns(taskId);
+    void schedules.loadScheduleRuns(taskId);
   };
 
   return (
-    <div className="q-form">
-      <div className="q-form-head">
-        <div>
-          <h1>{t("schedules.title")}</h1>
-          <p className="lead">{t("schedules.lead")}</p>
-        </div>
+    <>
+      <div className="q-scope-actions">
         <div style={{ display: "flex", gap: 8 }}>
-          <RefreshButton variant="ghost" disabled={loading || !online} onRefresh={loadSchedules} />
+          <RefreshButton
+            variant="ghost"
+            disabled={loading || !online}
+            onRefresh={schedules.loadSchedules}
+          />
           <button
             type="button"
             className="q-btn primary"
@@ -951,9 +1102,6 @@ export function SchedulesSettings() {
       ) : null}
 
       <div className="q-group">
-        <div className="q-group-head">
-          <h2>{t("schedules.tasks")}</h2>
-        </div>
         {!loaded && online ? (
           <LoadingState label={t("common:loading")}>
             <SkeletonFields rows={3} />
@@ -1009,10 +1157,10 @@ export function SchedulesSettings() {
           if (!open) setRemoving(null);
         }}
         onConfirm={() => {
-          if (removing) void deleteSchedule(removing.task_id);
+          if (removing) void schedules.deleteSchedule(removing.task_id);
           setRemoving(null);
         }}
       />
-    </div>
+    </>
   );
 }

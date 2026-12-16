@@ -1,5 +1,5 @@
 import { useEffect, useRef, useSyncExternalStore } from "react";
-
+import type { ScopedResource } from "@/features/settingsScope/resource";
 import type {
   ProtoError,
   SkippedWorktree,
@@ -40,13 +40,6 @@ export type WorktreeState = {
   outcomeSource: ReinClient | null;
   /** Set when a clear request itself failed, as opposed to skipping entries. */
   clearError: string | null;
-  /** This machine's defaults for new worktrees, once read. */
-  settings: WorktreeSettings | null;
-  /** The client that produced `settings`; null until loaded. */
-  settingsSource: ReinClient | null;
-  settingsLoading: boolean;
-  settingsSaving: boolean;
-  settingsError: ProtoError | null;
 };
 
 const initialState: WorktreeState = {
@@ -59,63 +52,9 @@ const initialState: WorktreeState = {
   outcome: null,
   outcomeSource: null,
   clearError: null,
-  settings: null,
-  settingsSource: null,
-  settingsLoading: false,
-  settingsSaving: false,
-  settingsError: null,
 };
 
 type Listener = () => void;
-
-let state = initialState;
-const listeners = new Set<Listener>();
-
-function patch(next: Partial<WorktreeState>): void {
-  state = { ...state, ...next };
-  for (const listener of listeners) listener();
-}
-
-export function getWorktreeState(): WorktreeState {
-  return state;
-}
-
-export function useWorktrees<T>(selector: (value: WorktreeState) => T): T {
-  return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    () => selector(state),
-    () => selector(state),
-  );
-}
-
-/**
- * Captures the machine and the paths a confirmation will act on.
- *
- * Taken when the dialog opens, so a refresh behind it cannot change what
- * Confirm removes, and a machine switch makes Confirm refuse instead.
- */
-export function captureClear(paths: string[], bulk = false): ClearConfirmation {
-  return { client: getClient(), paths: [...paths], bulk };
-}
-
-/** The last clear's result, only while it came from the client in use now. */
-export function worktreeOutcomeForClient(state: WorktreeState): ClearOutcome | null {
-  return state.outcomeSource !== null && state.outcomeSource === getClient() ? state.outcome : null;
-}
-
-/**
- * Whether the loaded rows came from the client this session is talking to now.
- *
- * `restartConnection` throws the old client away (a machine switch, sign-in or
- * pairing), so rows loaded through it describe another host. Clearing through
- * them would remove checkouts on the wrong machine.
- */
-export function worktreeClientCurrent(source: ReinClient | null): boolean {
-  return source !== null && source === getClient();
-}
 
 /** Worktrees something is using right now. */
 export function inUseWorktrees(rows: TrackedWorktree[]): TrackedWorktree[] {
@@ -305,207 +244,6 @@ export function worktreePage(
   };
 }
 
-/** Reloads the rows; resolves whether this machine's rows were refreshed. */
-export async function loadWorktrees(): Promise<boolean> {
-  const client = getClient();
-  patch({ loading: true, error: null });
-  try {
-    const response = await client.request({ type: "list_worktrees" }, { timeoutMs: 60_000 });
-    // A machine switch rebuilt the client while the request was in flight.
-    // These rows are another host's.
-    if (getClient() !== client) {
-      patch({ loading: false });
-      return false;
-    }
-    if (response.type !== "worktrees") {
-      // Rows loaded from another machine must never be shown as this one's.
-      patch({
-        loaded: true,
-        loading: false,
-        source: client,
-        ...(state.source === client ? {} : { rows: [] }),
-      });
-      return false;
-    }
-    patch({
-      rows: response.worktrees,
-      loaded: true,
-      loading: false,
-      error: null,
-      source: client,
-    });
-    return true;
-  } catch (error) {
-    if (getClient() !== client) {
-      patch({ loading: false });
-      return false;
-    }
-    // A failed first read on a new machine keeps no rows from the old one.
-    patch({
-      loaded: true,
-      loading: false,
-      error: toProtoError(error),
-      source: client,
-      ...(state.source === client ? {} : { rows: [] }),
-    });
-    return false;
-  }
-}
-
-/**
- * Clears the given explicit paths. Entries the daemon leaves in place come back
- * in `outcome.skipped` so the page can offer a forced retry.
- *
- * `expectedClient` comes from a confirmation captured when its dialog opened:
- * if the machine changed since, the paths describe another host and the clear
- * is refused rather than sent. `bulk` marks a Clear all (or the forced retry
- * of its skips): the daemon applies the Clear all exclusions to the paths, so
- * a row that became a thread workspace behind the dialog is left alone.
- */
-export async function clearWorktrees(
-  paths: string[],
-  force = false,
-  expectedClient?: ReinClient,
-  bulk = false,
-): Promise<void> {
-  if (state.clearing) return;
-  const client = getClient();
-  if (
-    state.source === null ||
-    state.source !== client ||
-    (expectedClient !== undefined && client !== expectedClient)
-  ) {
-    patch({ clearError: i18n.t("settings:worktrees.otherConnection.list") });
-    return;
-  }
-  patch({ clearing: true, clearError: null, outcome: null, outcomeSource: null });
-  try {
-    const response = await client.request(
-      // Per-git-call bound is 30 s; a clear of several entries can take longer
-      // than the 60 s listing timeout, so it gets a 10x budget.
-      { type: "clear_worktrees", paths, force, bulk },
-      { timeoutMs: 600_000 },
-    );
-    if (getClient() !== client) {
-      patch({ clearing: false });
-      return;
-    }
-    if (response.type !== "worktrees_cleared") {
-      patch({ clearing: false });
-      return;
-    }
-    patch({
-      rows: response.worktrees,
-      loaded: true,
-      clearing: false,
-      error: null,
-      outcome: { removed: response.removed.length, skipped: response.skipped, bulk },
-      outcomeSource: client,
-    });
-  } catch (error) {
-    if (getClient() !== client) {
-      patch({ clearing: false });
-      return;
-    }
-    const proto = toProtoError(error);
-    patch({
-      clearing: false,
-      clearError: proto.hint ? `${proto.message} ${proto.hint}` : proto.message,
-    });
-  }
-}
-
-export function dismissWorktreeOutcome(): void {
-  patch({ outcome: null, outcomeSource: null, clearError: null });
-}
-
-/** Reads this machine's defaults for new thread worktrees. */
-export async function loadWorktreeSettings(): Promise<void> {
-  const client = getClient();
-  patch({ settingsLoading: true, settingsError: null });
-  try {
-    const response = await client.request({ type: "get_worktree_settings" }, { timeoutMs: 15_000 });
-    // A machine switch rebuilt the client; these settings describe another
-    // host.
-    if (getClient() !== client) {
-      patch({ settingsLoading: false });
-      return;
-    }
-    if (response.type !== "worktree_settings") {
-      patch({
-        settingsLoading: false,
-        ...(state.settingsSource === client ? {} : { settings: null }),
-      });
-      return;
-    }
-    patch({
-      settings: response.settings,
-      settingsSource: client,
-      settingsLoading: false,
-      settingsError: null,
-    });
-  } catch (error) {
-    if (getClient() !== client) {
-      patch({ settingsLoading: false });
-      return;
-    }
-    patch({
-      settingsLoading: false,
-      settingsError: toProtoError(error),
-      ...(state.settingsSource === client ? {} : { settings: null }),
-    });
-  }
-}
-
-/**
- * Saves this machine's defaults. Returns whether the daemon accepted them;
- * a rejection is kept in `settingsError` so the page can word it.
- */
-export async function saveWorktreeSettings(
-  settings: WorktreeSettings,
-  expectedClient?: ReinClient,
-): Promise<boolean> {
-  const client = getClient();
-  if (
-    state.settingsSource === null ||
-    state.settingsSource !== client ||
-    (expectedClient !== undefined && expectedClient !== client)
-  ) {
-    patch({
-      settingsError: {
-        code: "conflict",
-        message: i18n.t("settings:worktrees.otherConnection.settings"),
-        hint: null,
-      },
-    });
-    return false;
-  }
-  patch({ settingsSaving: true, settingsError: null });
-  try {
-    const response = await client.request(
-      { type: "set_worktree_settings", settings },
-      { timeoutMs: 15_000 },
-    );
-    if (getClient() !== client) {
-      patch({ settingsSaving: false });
-      return false;
-    }
-    if (response.type !== "worktree_settings") {
-      patch({ settingsSaving: false });
-      return false;
-    }
-    patch({ settings: response.settings, settingsSaving: false, settingsError: null });
-    return true;
-  } catch (error) {
-    if (getClient() !== client) {
-      patch({ settingsSaving: false });
-      return false;
-    }
-    patch({ settingsSaving: false, settingsError: toProtoError(error) });
-    return false;
-  }
-}
-
 /**
  * Whether this effect run should refetch: the connection just came back (its
  * rows may be hours old) or the stored rows came from a replaced client.
@@ -516,27 +254,6 @@ export function shouldReloadWorktrees(
   current: boolean,
 ): boolean {
   return online && (!wasOnline || !current);
-}
-
-/**
- * Reads the list on mount, again each time the connection returns, and again
- * when the stored rows came from a client that has since been replaced.
- */
-export function useWorktreeList(online: boolean): void {
-  const current = useWorktrees((value) => worktreeClientCurrent(value.source));
-  // Starts as `false`, so mounting while online is treated as a transition and
-  // always reloads; cached rows keep rendering until the fresh list lands.
-  const wasOnline = useRef(false);
-  useEffect(() => {
-    const reconnect = shouldReloadWorktrees(online, wasOnline.current, current);
-    wasOnline.current = online;
-    if (reconnect) void loadWorktrees();
-  }, [online, current]);
-}
-
-export function resetWorktreeStoreForTests(): void {
-  state = initialState;
-  for (const listener of listeners) listener();
 }
 
 /**
@@ -565,3 +282,251 @@ export function splitMiddlePath(shown: string): [string, string] {
   if (cut < floor) return [shown, ""];
   return [shown.slice(0, cut), shown.slice(cut)];
 }
+
+/**
+ * A computer's defaults for new worktrees, as Settings edits them (ADR-159):
+ * the branch prefix together on every computer in scope, the location (a
+ * path on that computer) on its own computer only.
+ */
+export const worktreeSettingsResource: ScopedResource<WorktreeSettings> = {
+  id: "worktree-settings",
+  supported: () => true,
+  read: async (client) => {
+    const response = await client.request({ type: "get_worktree_settings" }, { timeoutMs: 15_000 });
+    if (response.type !== "worktree_settings") throw new Error(response.type);
+    return response.settings;
+  },
+  write: async (client, next) => {
+    const response = await client.request(
+      { type: "set_worktree_settings", settings: next },
+      { timeoutMs: 15_000 },
+    );
+    if (response.type !== "worktree_settings") throw new Error(response.type);
+    return response.settings;
+  },
+};
+
+/**
+ * The store for one computer (ADR-159): Settings makes one per connected
+ * computer through `storeForComputer`; the module's own exports below are the
+ * instance for the computer in front.
+ */
+export function createWorktreeStore(clientOf: () => ReinClient) {
+  let state = initialState;
+  const listeners = new Set<Listener>();
+
+  function patch(next: Partial<WorktreeState>): void {
+    state = { ...state, ...next };
+    for (const listener of listeners) listener();
+  }
+
+  function getWorktreeState(): WorktreeState {
+    return state;
+  }
+
+  // biome-ignore lint/correctness/noComponentHookFactories: made once per computer's store (ADR-159), never per render
+  function useWorktrees<T>(selector: (value: WorktreeState) => T): T {
+    return useSyncExternalStore(
+      (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      () => selector(state),
+      () => selector(state),
+    );
+  }
+
+  /**
+   * Captures the machine and the paths a confirmation will act on.
+   *
+   * Taken when the dialog opens, so a refresh behind it cannot change what
+   * Confirm removes, and a machine switch makes Confirm refuse instead.
+   */
+  function captureClear(paths: string[], bulk = false): ClearConfirmation {
+    return { client: clientOf(), paths: [...paths], bulk };
+  }
+
+  /** The last clear's result, only while it came from the client in use now. */
+  function worktreeOutcomeForClient(state: WorktreeState): ClearOutcome | null {
+    return state.outcomeSource !== null && state.outcomeSource === clientOf()
+      ? state.outcome
+      : null;
+  }
+
+  /**
+   * Whether the loaded rows came from the client this session is talking to now.
+   *
+   * `restartConnection` throws the old client away (a machine switch, sign-in or
+   * pairing), so rows loaded through it describe another host. Clearing through
+   * them would remove checkouts on the wrong machine.
+   */
+  function worktreeClientCurrent(source: ReinClient | null): boolean {
+    return source !== null && source === clientOf();
+  }
+
+  /** Reloads the rows; resolves whether this machine's rows were refreshed. */
+  async function loadWorktrees(): Promise<boolean> {
+    const client = clientOf();
+    patch({ loading: true, error: null });
+    try {
+      const response = await client.request({ type: "list_worktrees" }, { timeoutMs: 60_000 });
+      // A machine switch rebuilt the client while the request was in flight.
+      // These rows are another host's.
+      if (clientOf() !== client) {
+        patch({ loading: false });
+        return false;
+      }
+      if (response.type !== "worktrees") {
+        // Rows loaded from another machine must never be shown as this one's.
+        patch({
+          loaded: true,
+          loading: false,
+          source: client,
+          ...(state.source === client ? {} : { rows: [] }),
+        });
+        return false;
+      }
+      patch({
+        rows: response.worktrees,
+        loaded: true,
+        loading: false,
+        error: null,
+        source: client,
+      });
+      return true;
+    } catch (error) {
+      if (clientOf() !== client) {
+        patch({ loading: false });
+        return false;
+      }
+      // A failed first read on a new machine keeps no rows from the old one.
+      patch({
+        loaded: true,
+        loading: false,
+        error: toProtoError(error),
+        source: client,
+        ...(state.source === client ? {} : { rows: [] }),
+      });
+      return false;
+    }
+  }
+
+  /**
+   * Clears the given explicit paths. Entries the daemon leaves in place come back
+   * in `outcome.skipped` so the page can offer a forced retry.
+   *
+   * `expectedClient` comes from a confirmation captured when its dialog opened:
+   * if the machine changed since, the paths describe another host and the clear
+   * is refused rather than sent. `bulk` marks a Clear all (or the forced retry
+   * of its skips): the daemon applies the Clear all exclusions to the paths, so
+   * a row that became a thread workspace behind the dialog is left alone.
+   */
+  async function clearWorktrees(
+    paths: string[],
+    force = false,
+    expectedClient?: ReinClient,
+    bulk = false,
+  ): Promise<void> {
+    if (state.clearing) return;
+    const client = clientOf();
+    if (
+      state.source === null ||
+      state.source !== client ||
+      (expectedClient !== undefined && client !== expectedClient)
+    ) {
+      patch({ clearError: i18n.t("settings:worktrees.otherConnection.list") });
+      return;
+    }
+    patch({ clearing: true, clearError: null, outcome: null, outcomeSource: null });
+    try {
+      const response = await client.request(
+        // Per-git-call bound is 30 s; a clear of several entries can take longer
+        // than the 60 s listing timeout, so it gets a 10x budget.
+        { type: "clear_worktrees", paths, force, bulk },
+        { timeoutMs: 600_000 },
+      );
+      if (clientOf() !== client) {
+        patch({ clearing: false });
+        return;
+      }
+      if (response.type !== "worktrees_cleared") {
+        patch({ clearing: false });
+        return;
+      }
+      patch({
+        rows: response.worktrees,
+        loaded: true,
+        clearing: false,
+        error: null,
+        outcome: { removed: response.removed.length, skipped: response.skipped, bulk },
+        outcomeSource: client,
+      });
+    } catch (error) {
+      if (clientOf() !== client) {
+        patch({ clearing: false });
+        return;
+      }
+      const proto = toProtoError(error);
+      patch({
+        clearing: false,
+        clearError: proto.hint ? `${proto.message} ${proto.hint}` : proto.message,
+      });
+    }
+  }
+
+  function dismissWorktreeOutcome(): void {
+    patch({ outcome: null, outcomeSource: null, clearError: null });
+  }
+
+  /**
+   * Reads the list on mount, again each time the connection returns, and again
+   * when the stored rows came from a client that has since been replaced.
+   */
+  // biome-ignore lint/correctness/noComponentHookFactories: made once per computer's store (ADR-159), never per render
+  function useWorktreeList(online: boolean): void {
+    const current = useWorktrees((value) => worktreeClientCurrent(value.source));
+    // Starts as `false`, so mounting while online is treated as a transition and
+    // always reloads; cached rows keep rendering until the fresh list lands.
+    const wasOnline = useRef(false);
+    useEffect(() => {
+      const reconnect = shouldReloadWorktrees(online, wasOnline.current, current);
+      wasOnline.current = online;
+      if (reconnect) void loadWorktrees();
+    }, [online, current]);
+  }
+
+  function resetWorktreeStoreForTests(): void {
+    state = initialState;
+    for (const listener of listeners) listener();
+  }
+
+  return {
+    getWorktreeState,
+    useWorktrees,
+    captureClear,
+    worktreeOutcomeForClient,
+    worktreeClientCurrent,
+    loadWorktrees,
+    clearWorktrees,
+    dismissWorktreeOutcome,
+    useWorktreeList,
+    resetWorktreeStoreForTests,
+  };
+}
+
+export type WorktreeStore = ReturnType<typeof createWorktreeStore>;
+
+const frontStore = createWorktreeStore(() => getClient());
+
+export const {
+  getWorktreeState,
+  useWorktrees,
+  captureClear,
+  worktreeOutcomeForClient,
+  worktreeClientCurrent,
+  loadWorktrees,
+  clearWorktrees,
+  dismissWorktreeOutcome,
+  useWorktreeList,
+  resetWorktreeStoreForTests,
+} = frontStore;

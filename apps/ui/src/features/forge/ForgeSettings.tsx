@@ -1,11 +1,20 @@
 import { KeyRoundIcon, PlusIcon, RefreshCwIcon } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { RefreshButton } from "@/components/common/RefreshButton";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { type ForgeAccounts, ForgeApi, forgeLabel } from "@/features/forge/store";
+import { EachComputer } from "@/features/settingsScope/ScopedPage";
 import type {
   ForgeAccount,
   ForgeCredentialSource,
@@ -13,11 +22,26 @@ import type {
   ForgeKind,
   ForgeRemote,
   ForgeRepoRef,
+  ThreadSummary,
 } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { formatList, formatRelativeTime, i18n } from "@/lib/i18n";
-import { getClient, pushToast, useApp } from "@/lib/store/appStore";
+import { getClient, pushToast, sliceFor, useApp } from "@/lib/store/appStore";
 
-const api = () => new ForgeApi((request) => getClient().request(request));
+const NO_THREADS: Record<string, ThreadSummary> = {};
+
+const api = (client: ReinClient) => new ForgeApi((request) => client.request(request));
+
+/**
+ * The computer whose forge accounts this part of the page shows (ADR-159):
+ * credentials stay on the computer that uses them, so each computer has its
+ * own section. Outside one it is the computer in front.
+ */
+const ForgeClientContext = createContext<ReinClient | null>(null);
+
+function useForgeClient(): ReinClient {
+  return useContext(ForgeClientContext) ?? getClient();
+}
 
 const FORGES: ForgeKind[] = ["github", "gitlab", "gitea", "forgejo", "bitbucket", "azure_devops"];
 
@@ -192,6 +216,7 @@ function AddAccountForm({
   onAdded: () => void;
   repositories: ForgeRemote[];
 }) {
+  const forgeClient = useForgeClient();
   const { t } = useTranslation(["settings", "common"]);
   const [forge, setForge] = useState<ForgeKind>("github");
   const [baseUrl, setBaseUrl] = useState(DEFAULT_BASE.github);
@@ -245,7 +270,7 @@ function AddAccountForm({
     }
     setBusy(true);
     try {
-      const account = await api().addAccount(
+      const account = await api(forgeClient).addAccount(
         forge,
         normalizedBase,
         token.trim(),
@@ -396,6 +421,7 @@ function AddAccountForm({
 }
 
 function DeviceFlow({ baseUrl, onComplete }: { baseUrl: string; onComplete: () => void }) {
+  const forgeClient = useForgeClient();
   const { t } = useTranslation(["settings", "common"]);
   const [flow, setFlow] = useState<ForgeDeviceFlow | null>(null);
   const [busy, setBusy] = useState(false);
@@ -415,7 +441,7 @@ function DeviceFlow({ baseUrl, onComplete }: { baseUrl: string; onComplete: () =
     setBusy(true);
     setStatus(null);
     try {
-      setFlow(await api().startDeviceFlow(baseUrl));
+      setFlow(await api(forgeClient).startDeviceFlow(baseUrl));
     } catch (cause) {
       pushToast({
         title: t("forges.device.startFailed"),
@@ -435,7 +461,7 @@ function DeviceFlow({ baseUrl, onComplete }: { baseUrl: string; onComplete: () =
     const poll = async () => {
       if (cancelled.current) return;
       try {
-        const result = await api().pollDeviceFlow(flow.flow_id);
+        const result = await api(forgeClient).pollDeviceFlow(flow.flow_id);
         if (cancelled.current) return;
         switch (result.state) {
           case "pending":
@@ -477,7 +503,7 @@ function DeviceFlow({ baseUrl, onComplete }: { baseUrl: string; onComplete: () =
     return () => {
       if (timer.current) clearTimeout(timer.current);
     };
-  }, [flow, onComplete]);
+  }, [flow, onComplete, forgeClient]);
 
   return (
     <div className="q-group">
@@ -536,7 +562,27 @@ function DeviceFlow({ baseUrl, onComplete }: { baseUrl: string; onComplete: () =
 
 export function ForgeSettings() {
   const { t } = useTranslation(["settings", "common"]);
-  const threads = useApp((state) => state.threads);
+  return (
+    <div className="q-form wide">
+      <h1>{t("forges.title")}</h1>
+      <p className="lead">{t("forges.lead")}</p>
+      <EachComputer>
+        {(part) => (
+          <ForgeClientContext.Provider value={part.client}>
+            <ComputerForges computer={part.computer.key} />
+          </ForgeClientContext.Provider>
+        )}
+      </EachComputer>
+    </div>
+  );
+}
+
+/** One computer's forge accounts, read and changed through its own client. */
+function ComputerForges({ computer }: { computer: string }) {
+  const forgeClient = useForgeClient();
+  const { t } = useTranslation(["settings", "common"]);
+  // This computer's own threads say which repositories it works in.
+  const threads = useApp((state) => sliceFor(computer, state)?.threads ?? NO_THREADS);
   const [repositories, setRepositories] = useState<ForgeRemote[]>([]);
   const [data, setData] = useState<ForgeAccounts>({
     accounts: [],
@@ -578,7 +624,7 @@ export function ForgeSettings() {
       const found: ForgeRemote[] = [];
       for (const workspace of workspaceKey.split("\n")) {
         try {
-          found.push(...(await api().detectRepo(workspace)));
+          found.push(...(await api(forgeClient).detectRepo(workspace)));
         } catch {
           // A workspace without a forge remote is not an error.
         }
@@ -596,13 +642,13 @@ export function ForgeSettings() {
     return () => {
       cancelled = true;
     };
-  }, [workspaceKey]);
+  }, [workspaceKey, forgeClient]);
 
   useEffect(() => {
     void reload;
     let cancelled = false;
     setLoading(true);
-    api()
+    api(forgeClient)
       .accounts()
       .then((result) => {
         if (cancelled) return;
@@ -618,11 +664,11 @@ export function ForgeSettings() {
     return () => {
       cancelled = true;
     };
-  }, [reload]);
+  }, [reload, forgeClient]);
 
   const remove = async (account: ForgeAccount) => {
     try {
-      await api().removeAccount(account.account_id);
+      await api(forgeClient).removeAccount(account.account_id);
       pushToast({
         title: t("forges.toast.removed", {
           name: account.display_name ?? account.username ?? forgeLabel(account.forge),
@@ -642,7 +688,7 @@ export function ForgeSettings() {
   const importCli = async (forge: ForgeKind) => {
     setImporting(true);
     try {
-      const account = await api().importCli(forge, null);
+      const account = await api(forgeClient).importCli(forge, null);
       pushToast({
         title: t("forges.toast.imported", {
           forge: forgeLabel(forge),
@@ -665,12 +711,8 @@ export function ForgeSettings() {
   const deviceFlow = supportsDeviceFlow(data, DEFAULT_BASE.github);
 
   return (
-    <div className="q-form wide">
-      <div className="q-form-head">
-        <div className="flex-1">
-          <h1>{t("forges.title")}</h1>
-          <p className="lead">{t("forges.lead")}</p>
-        </div>
+    <>
+      <div className="q-scope-actions">
         <RefreshButton onRefresh={load} disabled={loading} busy={loading} failed={error !== null} />
       </div>
 
@@ -760,6 +802,6 @@ export function ForgeSettings() {
           setImportForge(null);
         }}
       />
-    </div>
+    </>
   );
 }

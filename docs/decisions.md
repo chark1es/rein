@@ -13302,6 +13302,164 @@ origin, never the app's) and has no top-navigation grant.
 - The `browser` work builds on these pieces: the scanner, the tunnel, the forward crate and the
   forward plumbing in the view.
 
+## ADR-159: Settings edits all connected computers at once, or one, like T3 Code's settings scope
+
+**Status:** Accepted (2026-12-15). Builds on ADR-115 (every computer at once) and ADR-057 (enabled
+hosts).
+
+**Problem.** "Similar to T3 Code, make it so there are also settings per enabled host", then "All
+computers should be the default. Any changes made should auto sync." Every connected computer
+already had its own client (`clientFor`) and connection fields (`sliceFor`), but each Settings page
+read and wrote only the computer in front through `getClient()`. Changing another computer's
+settings meant making it the computer in front for the whole app.
+
+### Decision
+
+**One scope for Settings, as T3 Code's "Applying settings for …".** A line at the top of every
+computer-backed page reads "Settings for [All computers ▾]". The menu lists **All computers** (the
+default), then each connected computer by face and name, marking the one in use and listing an
+offline one disabled. The menu shows only while two or more computers are known (or one was
+chosen); with one there is nothing to choose, but the line naming a computer a change will not
+reach shows on its own, so a lone offline computer explains the empty page. The phone's Settings
+list carries the same line above its groups, and a pick there holds for the pages it opens. The
+scope lives in
+`features/settingsScope/scope.ts`, not in the URL: it is kept while moving between Settings pages
+and goes back to All computers when Settings is left (the page unmounts). Choosing a computer
+never changes the computer in front.
+
+**Resolution never widens.** Under All computers, the targets are the connected computers that
+are online; the others are named in one line ("buildbox is not connected and keeps its own
+settings") and keep their values, as in T3. A computer seen during this Settings visit that goes
+away (switched off on Hosts, say) stays named in that line until Settings is left. A chosen computer that disconnects or is switched off
+resolves to *unreachable*: no targets, a line saying it cannot be read or changed until it
+reconnects, and no form drawn, so there is no control left that could write to another computer.
+
+**Settings edited together** (`resource.ts`). A computer setting with a `get_…`/`set_…` pair is a
+`ScopedResource`: read per computer through that computer's own client and cached per computer,
+so switching the scope never shows one computer's values under another's name. The page shows
+the representative's values (the computer in front when it is a target, else the first target);
+a control the targets disagree on reads **Mixed** (a switch reads off, and turning it on writes on
+to all; a day count reads empty; a picker keeps the representative's choice beside the word). A
+change is written to every target in parallel, each on top of a fresh read of that computer's own
+value (a resource whose request carries only the changed fields, `partial`, skips the read), so a
+change to one field never copies the others across, nor brings back a value another device changed
+meanwhile. A page re-reads every target each time it opens and on every reconnect, and an answer
+overtaken by a newer read is dropped. A target whose value cannot be read, or that has no client,
+is never written blind: it counts as failed and is named, and the page names targets it could not
+read. A form of several fields sends only the fields edited, and shows every field it did not
+edit from the latest read; a refused save keeps its edits.
+
+**One target set per field.** A field's value, Mixed, loading, read errors, the computers too old
+for it and its writes all come from one set (`FieldSpec` in `resource.ts`): the writable computers
+whose hello says they have the field (`supports`), whose answer carries it (`present`), and that let
+this device change it (`editable`, e.g. admin scope for account-limit checks, the preview tunnel
+and memory settings). A computer that does not is named and never written; its value shows,
+disabled, only while no target can be changed. Each
+computer's read is pending, answered or failed; a failed one is named even when an older value is
+cached, and when the computer in front fails the field shows another that answered, or the error
+with Try again once none is left to answer. A computer still answering is written to, never
+silently left out; one whose answer turns out to lack the field is skipped and named. A write
+change may differ per computer (`ScopedChange`), and answering `null` leaves that computer out. A
+write shows at once and stays shown until
+its computer answers; the answer replaces it, a refusal drops it on that computer only, and one
+notice names the computers that refused while the others keep the change. An answer always lands
+on the computer the write was sent to. A target whose daemon is too old for the requests is left
+out and named, and the page's existing "update rein on this computer" text shows when none can.
+
+**A computer's own contents, grouped by computer.** What each computer keeps for itself (its
+harnesses and configured agents, projects, scheduled tasks, secrets, forge accounts, CLIProxyAPI
+profiles, text generators, worktrees, outside agents, memory projects and storage) is listed under
+All computers in one section per connected computer, headed by its face and name
+(`EachComputer` in `ScopedPage.tsx`); with one computer chosen, just that computer's. Each section
+reads and writes through its own computer's client: a store that held one computer's state is now
+a factory (`createWorktreeStore`, `createAccessStore`, `createSchedulesStore`,
+`createHarnessStore`, `createTextGenerationStore`, `createProxyStore`), and Settings makes one
+instance per computer (`storeForComputer`). The module's own exports stay the instance for the
+computer in front, so the composer, thread views and PR pages are unchanged. The harness,
+text-generator and CLIProxyAPI stores go further (`perComputer.ts`): one store per computer, kept across changes of
+the computer in front, and the module's own exports are a view of the entry for the computer in
+front now. So Settings' section for a computer, Voice and the composer read the same list for it;
+an add, edit or removal, or an update finished while it was in front, is in every view of it; and
+no list is ever shown under a computer other than the one it was read from. A failed read shows
+its failure, and a generator can be tested only from a successful read of its own computer. A store
+belongs to one client of its computer: the client stays with the computer as it comes to the
+front and goes behind, but a new connection (switched off and on, reconnected, paired again) gives
+the computer a new, empty store bound to the new client, and the last store sends nothing more.
+Settings' scope decides what a Settings page reads, waits for, plans and starts; an Update all
+already queued or running, or started by the app, keeps its machines until it ends, each still
+checked for reach and permission before its turn: a machine with an install running or queued is
+pinned (connected, its queue kept) until its queue drains and every install has finished, and a run
+holds its machines until its summary is read. Every other per-computer store (`storeForComputer`: worktrees, access,
+schedules) is bound to its computer's client the same way. A control only some computers use (memory
+settings while memory is on, the budgets while automatic retrieval is on) shows while any target
+uses it, is written only to those (`FieldSpec.uses`), takes its value and Mixed from them, and
+names the rest. A refused save keeps
+what was typed, with Save usable; a stored one clears only what nobody changed since. A value that is a path
+on a computer (a worktree location, a clone folder) or a secret is only ever saved on its own
+computer. Switching the app's computer is never how another computer's settings are edited: the
+"use it for the app" notice of the first pass is gone.
+
+**Page classification** (`SCOPED_SECTIONS` in `SettingsPage.tsx`, pinned by a test):
+
+| Page | Edited together (Mixed, written to every computer) | Each computer's own (a section per computer) |
+| --- | --- | --- |
+| Threads | auto-settle, restarts, suggestions, snooze options | the title model: one section per computer (who writes, its own agent, generator and model) |
+| Auto-resume | policy, account-limit checks | — |
+| Worktrees | branch prefix | location (a path), clone folder (a path), the worktrees |
+| Projects | submodule default for every project | the projects, their `rein.json`, approvals and overrides |
+| Sharing & access | rein's tools per harness, preview tunnel | outside agents, sign-ins, MCP URL (copyable only for this desktop's own daemon as `useOwnDaemon` proves it; any other, a direct pairing included, is named as working only there) |
+| Memory | retrieval, budgets, review, retention | project exclusions, storage, export, delete all |
+| Harnesses | — ("Update all harnesses" across computers is All computers' own action) | CLI versions and updates, configured ACP agents |
+| Providers | — | CLIProxyAPI profiles and keys, text generators |
+| Source control | — | the message model: one section per computer (who writes, its own agent, generator and model, instructions); Linear link (its own projects) |
+| Scheduled tasks, Forges, Secrets | — | everything on the page |
+| General, Appearance, Notifications, Chat, Voice, Capture, Shortcuts, Account, Labs, Hosts & devices | this device's own: no picker | |
+
+Harnesses no longer lists account machines that are not connected: a computer that is switched
+off, removed on this device or not paired has no section, and the scope's line names it. Its CLI
+version watcher asks only the computers in scope, and a computer off the account (SSH, this
+device's own daemon) reads its versions through its own client. A thread setting only some
+targets support (settle-on-merge, restarts) is written only to those, and the rest are named.
+Project configuration entries are keyed by computer as well as host and folder, and a review of
+a `rein.json` opened from a computer's section names that computer.
+
+**Who writes titles and messages: one section per computer.** The title model (Threads) and the
+commit/PR message model (Source control) are never edited together: under All computers each
+computer has its own section, like Providers, read and written through its own client and its
+own harness and generator stores. A section offers that computer's confirmed-installed agents (a
+failed list is named, and only the thread's agent is offered), its own generators with a model,
+and for messages its instructions. Text generator is saved with its generator in one request (the
+daemon refuses the mode without one); leaving it clears the generator and model on that computer
+(the daemon turns a setting off when the generator it names is removed, whatever the mode). A save
+merges only the fields edited there into a fresh read of that computer (an untouched generator or
+model always comes from that read), is offered only while it would change something there, and a
+refused one keeps the edit. Entering Text generator, or changing its generator, needs one picked
+from that computer's read list; a failed list neither dirties the form nor blocks other edits, and
+is asked again when the section opens. Leaving Coding agent drops the title's agent, and an agent
+the computer stores but no longer has shows as not installed and is never sent again unless picked.
+A failed read is named with Try again even while the values last read still show. A failed read shows that computer's error with Try again in its
+own section. A title override can be tested through that computer's own generator. The computer in front's
+generators are the app's own list, so one added under Providers shows in Voice at once. A
+scheduled task's model field on another computer takes its status, count and Refresh from that
+computer's list. The Harnesses watcher starts with
+the scope already in place, and the machines it runs controllers for are the ones it waits for
+and plans Update all on. Task
+frames now reach Settings from every computer and go to that computer's list.
+
+**No protocol change.** Every request already exists per computer; the client picks which
+computer's client sends it. A computer older than a page's requests answers as it does today, and
+the page names it as needing an update.
+
+### Consequences
+
+- The menus' snooze options and the app's own thread-settings copy still come from the computer
+  in front; a scoped write that lands there also updates that copy.
+- Follow-ups: a harness's enable switch and default model have no settings page yet, so there is
+  nothing to bulk-edit for them. Settings reads a non-front computer's memory, schedules and harness lists on open
+  and on its own changes; live update frames reach only the computer in front's lists, except task
+  frames.
+- Phone and the hosted web app use the same line and menu; the menu opens as a sheet on the phone.
+
 ## ADR-160: The phone says a dropped connection with a toast once reconnecting fails, not a bar
 
 **Status:** Accepted (2026-12-15). Amends ADR-092 on the phone; the desktop banner is unchanged.

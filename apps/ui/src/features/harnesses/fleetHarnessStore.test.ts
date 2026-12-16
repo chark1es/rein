@@ -202,6 +202,7 @@ import {
   providersSkip,
   resetFleetProvidersForTests,
   retryMachine,
+  setProviderScope,
   syncProviderSessions,
   THIS_MACHINE,
   UPDATE_STEP_MS,
@@ -819,6 +820,143 @@ describe("which machines are asked", () => {
     orion.silent = false;
     expect(await loadMachine("orion")).toBe(false);
     await ready("orion");
+  });
+});
+
+describe("the Settings scope (ADR-159)", () => {
+  it("asks only the computer Settings picked, from the first controller on", async () => {
+    const atlas = new FakeHost([row("opencode")]);
+    const orion = new FakeHost([row("codex")]);
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("orion"), orion],
+    ]);
+    // Settings installs its scope before it starts watching.
+    setProviderScope(new Set(["orion"]));
+    release = watchProviders();
+    await ready("orion");
+    expect(opened).toEqual(["orion:providers"]);
+    // The computer in front is never read for this page.
+    expect(local.reads).toBe(0);
+    expect(machine("atlas")).toBeUndefined();
+    expect(everywherePlan()).toEqual({ count: 1, machineIds: ["orion"], checking: false });
+  });
+
+  it("plans no new work for a front still busy from an update started before the scope narrowed", async () => {
+    const atlas = new FakeHost([row("opencode"), row("codex")]);
+    const orion = new FakeHost([row("codex")]);
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("orion"), orion],
+    ]);
+    release = watchProviders();
+    await ready("atlas", "orion");
+    // Under All computers, an update starts on atlas and is still running...
+    void updateMachineHarness("atlas", "opencode");
+    await until(() => atlas.updates().length === 1);
+    // ...when Settings narrows to orion: atlas's busy controller stays, but
+    // takes no part in Update all.
+    setProviderScope(new Set(["orion"]));
+    expect(everywherePlan().machineIds).toEqual(["orion"]);
+    atlas.finish("opencode");
+  });
+
+  it("finishes an Update all started under All computers after Settings narrows to orion", async () => {
+    // desk is in front, with Codex and OpenCode to update.
+    const desk = new FakeHost([row("codex"), row("opencode")]);
+    const orion = new FakeHost([row("claude_code", false)]);
+    account("desk", [
+      [summary("desk"), desk],
+      [summary("orion"), orion],
+    ]);
+    release = watchProviders();
+    await ready("desk", "orion");
+    const run = updateEverywhere();
+    // Codex runs on desk, OpenCode waits behind it...
+    await until(() => desk.updates().length === 1);
+    expect(machine("desk")?.queued.opencode).toBe(true);
+    // ...when Settings narrows to orion: the run keeps its machines.
+    setProviderScope(new Set(["orion"]));
+    desk.finish(desk.updates()[0] as HarnessKind);
+    await until(() => desk.updates().length === 2);
+    desk.finish(desk.updates()[1] as HarnessKind);
+    await run;
+    expect(desk.updates().sort()).toEqual(["codex", "opencode"]);
+  });
+
+  // GPT's reproduction with each computer in front: desk has Codex running
+  // and OpenCode queued when Settings narrows to orion. desk keeps its side
+  // connection (or the app's, in front), both run, and the summary lists both.
+  for (const front of ["desk", "orion", "atlas"]) {
+    it(`finishes desk's queued update after Settings narrows to orion, ${front} in front`, async () => {
+      const desk = new FakeHost([row("codex"), row("opencode")]);
+      const orion = new FakeHost([row("claude_code", false)]);
+      const atlas = new FakeHost([row("claude_code", false)]);
+      account(front, [
+        [summary("desk"), desk],
+        [summary("orion"), orion],
+        [summary("atlas"), atlas],
+      ]);
+      release = watchProviders();
+      await ready("desk", "orion", "atlas");
+      const run = updateEverywhere();
+      await until(() => desk.updates().length === 1);
+      expect(machine("desk")?.queued.opencode).toBe(true);
+      setProviderScope(new Set(["orion"]));
+      // desk is still connected and still has OpenCode waiting.
+      expect(desk.closed).toBe(false);
+      expect(machine("desk")?.queued.opencode).toBe(true);
+      desk.finish(desk.updates()[0] as HarnessKind);
+      await until(() => desk.updates().length === 2);
+      expect(desk.closed).toBe(false);
+      desk.finish(desk.updates()[1] as HarnessKind);
+      const result = await run;
+      expect(desk.updates().sort()).toEqual(["codex", "opencode"]);
+      const reported = result.machines.find((entry) => entry.key === "desk");
+      expect(Object.keys(reported?.results ?? {}).sort()).toEqual(["codex", "opencode"]);
+      // Done working, outside the scope: desk's side connection goes.
+      if (front !== "desk") await until(() => desk.closed);
+    });
+  }
+
+  it("lets an app-wide Update all reach a computer outside Settings' scope", async () => {
+    const atlas = new FakeHost([row("opencode")]);
+    const orion = new FakeHost([row("codex")]);
+    account(null, [
+      [summary("atlas"), atlas],
+      [summary("orion"), orion],
+    ]);
+    // Settings is open, narrowed to orion: atlas has no session for the page.
+    setProviderScope(new Set(["orion"]));
+    release = watchProviders();
+    await ready("orion");
+    expect(machine("atlas")).toBeUndefined();
+    // The app's own Update all names atlas.
+    const run = updateHarnessesEverywhere(new Set(["atlas"]));
+    await vi.waitFor(() => expect(atlas.updates()).toHaveLength(1), { timeout: 5000 });
+    atlas.finish("opencode");
+    await run;
+    expect(atlas.updates()).toEqual(["opencode"]);
+    expect(orion.updates()).toEqual([]);
+  });
+
+  it("does not wait for a computer in front that is out of scope (offline), so Update all can run", async () => {
+    const atlas = new FakeHost([row("opencode")]);
+    const orion = new FakeHost([row("codex")]);
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("orion"), orion],
+    ]);
+    // Under All computers the offline front is not a target: only orion is.
+    setProviderScope(new Set(["orion"]));
+    release = watchProviders();
+    await ready("orion");
+    expect(everywherePlan().checking).toBe(false);
+    const run = updateEverywhere();
+    await until(() => orion.updates().length === 1);
+    orion.finish("codex");
+    await run;
+    expect(atlas.updates()).toEqual([]);
   });
 });
 

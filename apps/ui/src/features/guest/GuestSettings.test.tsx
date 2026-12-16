@@ -29,6 +29,9 @@ vi.mock("@/lib/store/appStore", () => ({
   onClientChange: () => () => undefined,
   getState: () => ({ localHostId: "atlas" }),
   pushToast: vi.fn(),
+  // Labs → Memory names the computer in front only while more than one is
+  // connected (ADR-159); this page has one.
+  connectedMachines: () => ["atlas"],
   useApp: (selector: (state: unknown) => unknown) =>
     selector({ connection: { status: "online" }, localHostId: "atlas" }),
 }));

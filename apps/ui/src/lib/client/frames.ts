@@ -88,7 +88,9 @@ const accountLimits = frameChannel<AccountLimitsReport>();
 const proxy = frameChannel<ProxyEvent>();
 const harness = frameChannel<HarnessUpdateEvent>();
 const harnessSetup = frameChannel<HarnessSetupEvent>();
-const schedule = frameChannel<ScheduleEvent>();
+// Settings lists every computer's tasks (ADR-159): each frame goes to its own
+// computer's list.
+const schedule = frameChannel<ScheduleEvent>({ everyComputer: true });
 // An import or a clone ends on the computer it ran on, in front or not: its
 // projects join that computer's list and its toast names it (ADR-134).
 const importRun = frameChannel<ImportEvent>({ everyComputer: true });

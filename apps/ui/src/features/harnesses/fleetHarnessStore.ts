@@ -241,12 +241,72 @@ export function providersSignature(machines: ReadonlyArray<MachineSummary>): str
   return [`front=${frontKey()}`, ...others].join(";");
 }
 
-/** What kind of connection a machine's controller should have now, if any. */
-function wantedKind(key: string): "borrowed" | "side" | null {
+/**
+ * The machines Settings' scope names (ADR-159): only they get a controller,
+ * so one chosen computer is the only one asked. `null` leaves every reachable
+ * machine wanted (the phone's providers list, outside Settings).
+ */
+let scopeIds: ReadonlySet<string> | null = null;
+
+/** Limits controllers to the machines the Settings scope names, or lifts the limit. */
+export function setProviderScope(ids: ReadonlySet<string> | null): void {
+  scopeIds = ids;
+  syncProviderSessions();
+}
+
+/**
+ * Machines an app-wide "Update all" is running on, by how many runs: they
+ * keep their sessions whatever Settings' scope is until the run ends.
+ */
+const pinned = new Map<string, number>();
+
+/** Whether Settings' scope names `key`: what a Settings page plans and starts. */
+function inSettingsScope(key: string): boolean {
+  return scopeIds === null || scopeIds.has(key);
+}
+
+/** Whether `key` should be connected: in Settings' scope, or pinned by work. */
+function inScope(key: string): boolean {
+  return inSettingsScope(key) || pinned.has(key);
+}
+
+/** Keeps `keys` reachable for a run started outside Settings; returns the release. */
+function pinForRun(keys: readonly string[]): () => void {
+  for (const key of keys) pinned.set(key, (pinned.get(key) ?? 0) + 1);
+  syncProviderSessions();
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    for (const key of keys) {
+      const count = (pinned.get(key) ?? 1) - 1;
+      if (count > 0) pinned.set(key, count);
+      else pinned.delete(key);
+    }
+    syncProviderSessions();
+  };
+}
+
+/**
+ * What kind of connection a machine can have now, by reach and permission
+ * alone: the machine in front over the app's client, or one the eligibility
+ * rule lets this device reach (on the account, enabled, not removed here).
+ */
+function reachableKind(key: string): "borrowed" | "side" | null {
   if (key === frontKey()) return "borrowed";
   const machine = getRemoteState().machines.find((candidate) => candidate.id === key);
   if (!machine || providersSkip(machine) !== null) return null;
   return "side";
+}
+
+/**
+ * What kind of connection a machine's controller should have now, if any:
+ * one it can have, within Settings' scope or pinned by work it has running
+ * or queued.
+ */
+function wantedKind(key: string): "borrowed" | "side" | null {
+  if (!inScope(key)) return null;
+  return reachableKind(key);
 }
 
 /**
@@ -256,6 +316,9 @@ function wantedKind(key: string): "borrowed" | "side" | null {
  * is still followed.
  */
 function takesWork(key: string): boolean {
+  // Reach and permission only: the Settings scope decides what a Settings
+  // page plans and starts (`everywherePlan`, `updateEverywhere`), never what
+  // a run already queued or running goes on to do.
   if (key === frontKey()) {
     // `machine` is undefined for a front on no account: the desktop's own
     // daemon over loopback before its hello named its machine, a direct
@@ -264,7 +327,7 @@ function takesWork(key: string): boolean {
     const machine = getRemoteState().machines.find((candidate) => candidate.id === key);
     return frontSkip(machine) === null;
   }
-  return wantedKind(key) !== null;
+  return reachableKind(key) === "side";
 }
 
 // ---------------------------------------------------------------------------
@@ -518,6 +581,28 @@ class Controller {
   private patch(next: Partial<MachineProviders>): void {
     const entry = this.entry();
     if (entry) setEntry(this.key, { ...entry, ...next });
+    this.holdWhileBusy();
+  }
+
+  /**
+   * The pin this machine holds while it has an install running or queued:
+   * it stays wanted and connected, whatever Settings' scope and whoever
+   * started the run, until its queue drains and every install it sent has
+   * finished (`letGo`).
+   */
+  private held: (() => void) | null = null;
+
+  private holdWhileBusy(): void {
+    if (this.held || this.closed || !this.busy()) return;
+    this.held = pinForRun([this.key]);
+  }
+
+  /** Lets go of the pin once nothing is running or queued here. */
+  letGo(): void {
+    if (!this.held || this.busy()) return;
+    const release = this.held;
+    this.held = null;
+    release();
   }
 
   busy(): boolean {
@@ -1281,6 +1366,8 @@ class Controller {
     if (this.closed) return;
     this.run += 1;
     this.queue.splice(0);
+    const held = this.held;
+    this.held = null;
     if (this.checkTimer) clearTimeout(this.checkTimer);
     for (const timer of this.installWaits.values()) clearTimeout(timer);
     this.installWaits.clear();
@@ -1290,6 +1377,8 @@ class Controller {
     this.session.close();
     if (controllers.get(this.key) === this) controllers.delete(this.key);
     this.closed = true;
+    // Let go after the sync that ended it, never inside it.
+    if (held) queueMicrotask(held);
   }
 
   /** Whether this controller is the one its machine wants now. */
@@ -1310,6 +1399,10 @@ class Controller {
  * The page then opens the right one.
  */
 function releaseIfIdle(controller: Controller, options: { resync?: boolean } = {}): void {
+  if (controllers.get(controller.key) !== controller) return;
+  // Done working: the pin its work held goes (and with it, outside the
+  // scope, the controller itself, below or through the resync it causes).
+  controller.letGo();
   if (controllers.get(controller.key) !== controller) return;
   if (controller.busy() || controller.wanted()) return;
   retire(controller);
@@ -1384,6 +1477,21 @@ function sideFailed(key: string): boolean {
 }
 
 /**
+ * The machines this page asks, and how: the machine in front over the app's
+ * own client, and every reachable other one, within the Settings scope. One
+ * set for which controllers run, which the page waits for, and what Update
+ * all plans (ADR-159).
+ */
+function wantedMachines(): Map<string, "borrowed" | "side"> {
+  const wanted = new Map<string, "borrowed" | "side">();
+  if (machineRef() && inScope(frontKey())) wanted.set(frontKey(), "borrowed");
+  for (const machine of otherMachines(getRemoteState().machines)) {
+    if (providersSkip(machine) === null && inScope(machine.id)) wanted.set(machine.id, "side");
+  }
+  return wanted;
+}
+
+/**
  * Starts a controller for the machine in front and every reachable other
  * machine, and ends the idle ones nobody needs. A busy controller always
  * runs to its end, whatever changed meanwhile. Does nothing while no page
@@ -1391,11 +1499,7 @@ function sideFailed(key: string): boolean {
  */
 export function syncProviderSessions(): void {
   if (watchers === 0) return;
-  const wanted = new Map<string, "borrowed" | "side">();
-  if (machineRef()) wanted.set(frontKey(), "borrowed");
-  for (const machine of otherMachines(getRemoteState().machines)) {
-    if (providersSkip(machine) === null) wanted.set(machine.id, "side");
-  }
+  const wanted = wantedMachines();
   for (const controller of [...controllers.values()]) {
     if (!controller.busy() && !controller.wanted()) retire(controller);
   }
@@ -1534,12 +1638,9 @@ export function updatableOn(entry: MachineProviders | undefined): HarnessKind[] 
  * first list is not in, and it has neither failed nor run out of time.
  */
 export function fleetChecking(): boolean {
-  // The machine in front counts once there is a connection to it to read.
-  const keys = machineRef() ? [frontKey()] : [];
-  for (const machine of otherMachines(getRemoteState().machines)) {
-    if (providersSkip(machine) === null) keys.push(machine.id);
-  }
-  return keys.some((key) => {
+  // The machines asked, and no other: one outside the Settings scope, or the
+  // machine in front with no connection to read, is never waited for.
+  return [...wantedMachines().keys()].some((key) => {
     const entry = state.machines[key];
     return !entry || entry.phase === "connecting";
   });
@@ -1550,7 +1651,8 @@ export function everywherePlan(): { count: number; machineIds: string[]; checkin
   const machineIds: string[] = [];
   let count = 0;
   for (const [key, entry] of Object.entries(state.machines)) {
-    if (!controllers.get(key)?.takesWork()) continue;
+    // The page plans only within its scope, a pinned machine's work aside.
+    if (!inSettingsScope(key) || !controllers.get(key)?.takesWork()) continue;
     const updatable = updatableOn(entry);
     if (updatable.length === 0) continue;
     count += updatable.length;
@@ -1634,15 +1736,21 @@ export async function updateEverywhere(only?: ReadonlySet<string>): Promise<Ever
   const token = Symbol("everywhere");
   everywhere.add(token);
   patch({ everywhere: true });
+  // The run holds its machines until its summary is read: one outside
+  // Settings' scope keeps its connection and its results until then.
+  let unpin: (() => void) | null = null;
   try {
     // Planned and sent by the same rule: a machine turned off or gone offline
     // since the page drew gets nothing new.
+    // The Settings page's own button starts work only within its scope; a
+    // run named by the app (`only`) keeps its own machines.
     const eligible = [...controllers.values()].filter(
       (controller) =>
         controller.takesWork() &&
-        (only === undefined || only.has(controller.key)) &&
+        (only === undefined ? inSettingsScope(controller.key) : only.has(controller.key)) &&
         controller.entry()?.phase === "ready",
     );
+    unpin = pinForRun(eligible.map((controller) => controller.key));
     const asked = new Map(eligible.map((controller) => [controller.key, controller.updatable()]));
     // Which machines had not answered, as of now: one that answers while
     // the others update is still named, not dropped from the report.
@@ -1665,6 +1773,7 @@ export async function updateEverywhere(only?: ReadonlySet<string>): Promise<Ever
     });
     return { machines, unresolved };
   } finally {
+    unpin?.();
     everywhere.delete(token);
     if (everywhere.size === 0) patch({ everywhere: false });
   }
@@ -1691,8 +1800,10 @@ export async function updateHarnessesEverywhere(
   localKey?: string | null,
 ): Promise<EverywhereResult> {
   const release = watchProviders();
+  const keys = only ? [...only] : eligibleHarnessMachines();
+  // Settings' scope never takes a machine out of this run.
+  const unpin = pinForRun(keys);
   try {
-    const keys = only ? [...only] : eligibleHarnessMachines();
     const deadline = Date.now() + CHECK_LIMIT_MS;
     while (
       keys.some((key) => {
@@ -1718,12 +1829,15 @@ export async function updateHarnessesEverywhere(
     const localBusy = local ? await local.installsRunning() : null;
     return { ...result, stillRunning, localBusy };
   } finally {
+    unpin();
     release();
   }
 }
 
 /** Test hook. */
 export function resetFleetProvidersForTests(): void {
+  scopeIds = null;
+  pinned.clear();
   for (const controller of [...controllers.values()]) controller.dispose();
   controllers.clear();
   clearHarnessLogs();

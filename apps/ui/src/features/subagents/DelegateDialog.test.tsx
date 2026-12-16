@@ -17,7 +17,17 @@ const mock = vi.hoisted(() => {
   };
   const projects: { byMachine: Record<string, unknown> } = { byMachine: {} };
   const request = vi.fn();
-  return { state, subagents, projects, closeDelegate: vi.fn(), spawnSubagent: vi.fn(), request };
+  // One client per computer, as the app keeps it: a store belongs to its client.
+  const clients = new Map<string, { request: typeof request }>();
+  return {
+    state,
+    subagents,
+    projects,
+    closeDelegate: vi.fn(),
+    spawnSubagent: vi.fn(),
+    request,
+    clients,
+  };
 });
 
 vi.mock("@/features/projects/store", () => ({
@@ -25,7 +35,10 @@ vi.mock("@/features/projects/store", () => ({
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
-  clientFor: () => ({ request: mock.request }),
+  clientFor: (key: string) => {
+    if (!mock.clients.has(key)) mock.clients.set(key, { request: mock.request });
+    return mock.clients.get(key);
+  },
   onClientChange: () => () => undefined,
   useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
 }));

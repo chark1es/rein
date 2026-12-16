@@ -498,8 +498,8 @@ export function ThreadPane({ threadId }: { threadId: string }) {
                 <GuestRequestCard threadId={threadId} />
                 <ApprovalCard threadId={threadId} />
                 {composer}
+                {/* One row: where it runs, the stats and the branch. */}
                 {!moveReason ? <ThreadContextBar summary={summary} host={host} /> : null}
-                <UsageFooter threadId={threadId} />
               </>
             )}
           </div>

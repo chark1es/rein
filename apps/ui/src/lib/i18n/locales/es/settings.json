@@ -299,7 +299,6 @@
     "title": "Hilos",
     "lead": "Cómo empiezan los hilos y adónde van: el modo de permisos de un hilo nuevo, cuándo se resuelven los hilos inactivos, las secciones de la barra lateral y cómo nombra rein los hilos.",
     "titles": "Títulos",
-    "connectForTitles": "Conéctate al daemon para leer el modelo de títulos.",
     "autoSettle": {
       "title": "Resolución automática",
       "inactive": "Resolver hilos inactivos",
@@ -557,16 +556,17 @@
     "whoWrites": "Quién escribe los mensajes",
     "whoWritesHint": "Desactivado deja los campos vacíos y no inicia nada. Un agente de código se ejecuta una vez sin herramientas; un generador de texto es el modelo que configuraste en Proveedores.",
     "codingAgentHint": "Seguir al agente del hilo ejecuta Claude Code en los hilos de Claude Code. Los demás hilos necesitan un generador de texto; sin uno, Generar deja los campos vacíos y no se ejecuta nada.",
-    "noClaudeCode": "Aún no hay Claude Code instalado en este host.",
     "codingAgentLabel": "Agente de código para los mensajes",
     "followThread": "Seguir al agente del hilo",
     "followThreadHint": "Los hilos de Claude Code usan el suyo",
-    "generatorHint": "El proveedor se configura en Proveedores.",
     "model": "Modelo",
-    "modelHint": "Déjalo vacío para usar el modelo del generador.",
-    "modelLabel": "Modelo para los mensajes de commit y de pull request",
     "modelPlaceholder": "nombre del modelo",
-    "noGenerator": "Aún no hay ningún generador de texto. Añade uno en Proveedores.",
+    "generatorOn": "Generador en {{computer}}",
+    "modelOn": "Modelo en {{computer}}",
+    "noGeneratorOn": "Aún no hay ningún generador de texto en {{computer}}. Añade uno en Proveedores; mientras tanto conserva su elección.",
+    "generatorsUnread": "No se pudieron leer los generadores de {{computer}}; conserva su elección.",
+    "agentsUnread": "No se pudieron leer los harnesses de {{computer}}, así que solo se ofrece seguir el agente del hilo.",
+    "agentNotInstalled": "No está instalado en {{computer}}",
     "instructions": "Instrucciones personalizadas",
     "instructionsHint": "Opcional. Se añaden a la instrucción de confianza de cada mensaje de commit y pull request. Nunca se mezclan con el texto del repositorio.",
     "instructionsLabel": "Instrucciones personalizadas para los mensajes de commit y de pull request",
@@ -582,7 +582,8 @@
     }
   },
   "linear": {
-    "hint": "Conéctate con una clave de API personal. La clave se queda en este host, nunca se devuelve a un cliente y solo se usa para leer las incidencias de tu equipo y publicar comentarios.",
+    "hint": "Conéctate con una clave de API personal. La clave se queda en {{computer}}, nunca se devuelve a un cliente y solo se usa para leer las incidencias de tu equipo y publicar comentarios.",
+    "thisComputer": "este ordenador",
     "table": {
       "workspace": "Espacio de trabajo",
       "account": "Cuenta",
@@ -973,14 +974,13 @@
     "timedOut": "No hay noticias de esta actualización en 17 minutos. Vuelve a comprobar para ver cómo terminó.",
     "timedOutRest": "No se inició: la actualización anterior no terminó a tiempo. Vuelve a actualizarlo después de comprobar.",
     "machines": {
-      "connected": "Conectada",
       "connectedMachine": "la máquina conectada",
-      "every": "Todas las máquinas",
-      "checking": "Comprobando cada máquina…",
+      "every": "Todos los ordenadores",
+      "checking": "Comprobando cada ordenador…",
       "everyUpdates_one": "{{count, number}} actualización de harness en {{machines}}.",
       "everyUpdates_many": "{{count, number}} actualizaciones de harnesses en {{machines}}.",
       "everyUpdates_other": "{{count, number}} actualizaciones de harnesses en {{machines}}.",
-      "everyCurrent": "No hay nada que rein pueda actualizar en las máquinas a las que llega.",
+      "everyCurrent": "No hay nada que rein pueda actualizar en los ordenadores a los que llega.",
       "updateEverywhere": "Actualizar todos los harnesses",
       "unreachable": "No se pudo conectar con esta máquina.",
       "needsAdmin": "Este dispositivo puede leer las versiones de {{name}}, pero no actualizarlas. Para actualizar se necesita acceso de administrador allí.",
@@ -995,7 +995,6 @@
     },
     "acp": {
       "title": "Agentes ACP locales",
-      "titleOn": "Agentes ACP locales en {{name}}",
       "addButton": "Añadir agente ACP",
       "hint": "Cualquier comando que hable Agent Client Protocol por stdio. rein lo lanza con los argumentos que escribas, literalmente y sin shell. Se ejecuta con los privilegios de este equipo; instálalo, inicia sesión y actualízalo tú.",
       "empty": "Aún no hay agentes ACP locales.",
@@ -1094,19 +1093,19 @@
     "hint": "Los repositorios que clonas por URL van a una sola carpeta en esta máquina, cada uno en una carpeta con el nombre del repositorio. Los chats nuevos tienen su propia carpeta dentro de su carpeta chats. Los proyectos y chats que ya existen se quedan donde están.",
     "location": "Carpeta",
     "locationHint": "Una ruta absoluta o que empiece por <code>~/</code>. Si se deja vacía se usa <code>{{path}}</code>.",
-    "saved": "Guardado en esta máquina.",
+    "saved": "Guardado en {{computer}}.",
     "reset": "Usar predeterminada"
   },
   "worktrees": {
     "title": "Worktrees",
     "lead": "Los worktrees de Git que rein creó para hilos y subagentes, y aquellos en los que trabajaron tus hilos y sus subagentes. Limpiar elimina la copia del disco.",
     "newWorktrees": "Worktrees nuevos",
-    "newWorktreesHint": "Dónde coloca esta máquina las copias de los worktrees nuevos y cómo nombra sus ramas. Los worktrees existentes se quedan donde están.",
+    "newWorktreesHint": "Cómo nombra cada ordenador las ramas de los worktrees nuevos. Los worktrees existentes conservan las suyas.",
     "location": "Ubicación",
     "locationHint": "Una ruta absoluta o que empiece por <code>~/</code>. Si está vacía, se usa la carpeta de datos de rein.",
     "branchPrefix": "Prefijo de rama",
     "branchPrefixHint": "Inicia los nombres de rama que genera el daemon. Los caracteres no válidos se convierten en guiones; la barra final es opcional.",
-    "saved": "Guardado en esta máquina.",
+    "saved": "Guardado en {{computer}}.",
     "inUse": "En uso",
     "settled": "Resueltos",
     "offline": "Sin conexión",
@@ -1157,16 +1156,15 @@
       "kept_other": "Se conservan {{count}} espacios de trabajo de hilo; quítalos uno a uno."
     },
     "otherConnection": {
-      "list": "Esta lista pertenece a otra conexión. Actualízala primero.",
-      "settings": "Estos ajustes pertenecen a otra conexión. Vuelve a cargarlos primero."
+      "list": "Esta lista pertenece a otra conexión. Actualízala primero."
     }
   },
   "proxy": {
     "lead": "Enruta los harnesses de {{host}} a través de un único endpoint con varias credenciales. Las claves se quedan en {{host}}; esta app solo ve si existen.",
-    "onHost": "en {{host}}",
     "profile": "Perfil",
     "noProfile": "Aún no hay perfiles",
     "noProfileHint": "Añade la URL base de la instancia de CLIProxyAPI y las claves que espera. rein la sondea antes de enrutar nada.",
+    "staleProfiles": "No se pudieron volver a leer los perfiles de CLIProxyAPI. Estos son los últimos leídos; Probar y Aplicar esperan a una lectura nueva.",
     "startDaemon": "Inicia el daemon en un host que pueda acceder al proxy.",
     "connection": "Conexión",
     "managementKey": "Clave de administración",
@@ -1326,7 +1324,8 @@
       "failed": "Fallidas",
       "cooldown": "Enfriamiento",
       "ready": "Lista"
-    }
+    },
+    "pageLead": "De dónde sacan las credenciales los harnesses de cada ordenador: un endpoint de CLIProxyAPI y generadores de texto para títulos y mensajes de commit."
   },
   "textGeneration": {
     "title": "Generadores de texto",
@@ -1374,12 +1373,7 @@
     "whoWrites": "Quién escribe los títulos",
     "codingAgentHint": "Claude Code se ejecuta una vez en una carpeta vacía sin herramientas y luego termina. Seguir al agente del hilo usa Claude Code en los hilos de Claude Code; los hilos de Codex conservan el título de la primera línea o usan un generador de texto.",
     "codingAgentLabel": "Agente de código para los títulos",
-    "followThreadHint": "Los hilos de Claude Code usan el suyo; los demás conservan la primera línea",
-    "generator": "Generador",
-    "generatorLabel": "Generador de texto para los títulos",
     "manageUnderProviders": "Añade o quita generadores en Proveedores.",
-    "addUnderProviders": "Primero añade un generador en Proveedores.",
-    "titleModelDefault": "Usa el modelo del generador de forma predeterminada",
     "summary": {
       "off": "Los títulos son la primera línea del primer prompt.",
       "claudeCode": "Claude Code escribe los títulos una vez.",
@@ -1591,7 +1585,6 @@
   },
   "access": {
     "title": "Compartir y acceso",
-    "offlineLead": "Los agentes externos se conectan a esta máquina. Vuelve a conectarte para ver quién está conectado y copiar la URL de MCP.",
     "lead": "Deja que un agente que no iniciaste trabaje con rein y decide qué pueden hacer las herramientas propias de rein dentro de los agentes que ejecuta.",
     "outsideAgents": "Agentes externos",
     "outsideAgentsHint": "Añade esta URL a Claude Code, Codex u otro cliente MCP compatible con OAuth. El cliente inicia sesión una vez; tú eliges su nivel aquí, en rein.",
@@ -1788,9 +1781,8 @@
   "projectConfig": {
     "title": "Proyectos",
     "lead": "Un repositorio puede incluir un rein.json con acciones, ajustes de worktree y un icono. Cada ajuste usa el primer valor que encuentra: este proyecto, esta computadora, rein.json y, por último, el valor predeterminado de rein.",
-    "offline": "Conéctate para ver los proyectos de esta computadora.",
     "unsupported": "Actualiza rein en {{computer}} para usar rein.json.",
-    "computer": "En {{computer}}",
+    "computerDefaults": "Para todos los proyectos",
     "computerHint": "Se aplica a todos los proyectos de esta computadora salvo que el proyecto tenga el suyo.",
     "computerInherit": "Usar el rein.json de cada proyecto",
     "empty": "Aún no hay proyectos en esta computadora.",
@@ -1899,5 +1891,34 @@
       "appText": "El texto de la app es lo que la app comparte con las herramientas de accesibilidad: etiquetas, botones, campos y la parte de un documento que está en pantalla. Puede incluir texto que la imagen no muestra, como enlaces de una página fuera de la pantalla. Los campos de contraseña nunca se leen.",
       "wayland": "El selector de tu escritorio decide qué muestra la imagen: una ventana, un área o toda la pantalla. GNOME además guarda su propia copia de cada captura en tu carpeta Imágenes."
     }
+  },
+  "scope": {
+    "label": "Ajustes de",
+    "all": "Todos los ordenadores",
+    "together": "Juntos",
+    "oneComputer": "Un ordenador",
+    "inUse": "en uso",
+    "offline": "sin conexión",
+    "mixed": "Mixto",
+    "skipped_one": "{{computers}} no está conectado y conserva sus propios ajustes.",
+    "skipped_other": "{{computers}} no están conectados y conservan sus propios ajustes.",
+    "skipped_many": "{{computers}} no están conectados y conservan sus propios ajustes.",
+    "unreachable": "No se puede contactar con {{computer}}. Sus ajustes no se pueden leer ni cambiar hasta que vuelva a conectarse.",
+    "outdated_one": "{{computers}} necesita una actualización para estos ajustes, así que conserva los suyos.",
+    "outdated_other": "{{computers}} necesitan una actualización para estos ajustes, así que conservan los suyos.",
+    "outdated_many": "{{computers}} necesitan una actualización para estos ajustes, así que conservan los suyos.",
+    "notSaved_one": "No se guardó en {{computers}}",
+    "notSaved_other": "No se guardó en {{computers}}",
+    "notSaved_many": "No se guardó en {{computers}}",
+    "notReached": "Ahora mismo no está conectado.",
+    "unreadable_one": "No se pudieron leer estos ajustes en {{computers}}. Un cambio se intenta igualmente allí y se indica si falla.",
+    "unreadable_many": "No se pudieron leer estos ajustes en {{computers}}. Un cambio se intenta igualmente allí y se indica si falla.",
+    "unreadable_other": "No se pudieron leer estos ajustes en {{computers}}. Un cambio se intenta igualmente allí y se indica si falla.",
+    "readOnly_one": "{{computers}} no permite que este dispositivo lo cambie, así que conserva el suyo.",
+    "readOnly_many": "{{computers}} no permiten que este dispositivo lo cambie, así que conservan el suyo.",
+    "readOnly_other": "{{computers}} no permiten que este dispositivo lo cambie, así que conservan el suyo.",
+    "unused_one": "{{computers}} no usa esto, así que conserva el suyo.",
+    "unused_many": "{{computers}} no usan esto, así que conservan el suyo.",
+    "unused_other": "{{computers}} no usan esto, así que conservan el suyo."
   }
 }

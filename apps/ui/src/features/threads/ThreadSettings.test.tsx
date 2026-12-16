@@ -12,8 +12,20 @@ const mock = vi.hoisted(() => ({
   noted: [] as Array<boolean | undefined>,
 }));
 
+const client = vi.hoisted(() => ({ request: (body: unknown) => mock.request(body) }));
+
 vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({ request: mock.request }),
+  getClient: () => client,
+  // One computer, in front: Settings reaches it through the scope (ADR-159).
+  clientFor: () => client,
+  connectedMachines: () => ["local"],
+  sliceFor: () => ({
+    connection: { status: "online" },
+    threadLifecycle: mock.lifecycle,
+    continueAfterRestart: mock.continueAfterRestart,
+    daemonMachineId: null,
+  }),
+  getState: () => ({ focus: "local" }),
   pushToast: vi.fn(),
   noteContinueAfterRestart: (enabled: boolean | undefined) => mock.noted.push(enabled),
   restartContinueSupported: (state: { continueAfterRestart: boolean | null }) =>
@@ -26,9 +38,12 @@ vi.mock("@/lib/store/appStore", () => ({
       connection: { status: "online" },
       threadLifecycle: mock.lifecycle,
       continueAfterRestart: mock.continueAfterRestart,
+      focus: "local",
+      machines: {},
     }),
 }));
 
+import { resetScopedResourcesForTests } from "@/features/settingsScope/resource";
 import {
   clampAutoSettleDays,
   resetLifecycleSettingsForTests,
@@ -49,6 +64,7 @@ let stored: ThreadLifecycleSettings;
 beforeEach(() => {
   window.localStorage.clear();
   resetLifecycleSettingsForTests();
+  resetScopedResourcesForTests();
   mock.lifecycle = 2;
   mock.continueAfterRestart = null;
   mock.noted = [];

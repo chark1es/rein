@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
+import type { ScopedResource } from "@/features/settingsScope/resource";
 import type {
-  AccountLimitsInterval,
   AccountLimitsReport,
   AccountLimitsSettings,
   AutoResumePolicy,
@@ -87,16 +87,6 @@ export type UsageState = {
   accountLimitsError: ProtoError | null;
   /** When `accountLimits` arrived, by this client's clock. */
   accountLimitsLoadedAt: number | null;
-  /** How often the daemon reads every account in the background; `null` until loaded. */
-  accountLimitsSettings: AccountLimitsSettings | null;
-  accountLimitsSettingsSaving: boolean;
-  accountLimitsSettingsError: ProtoError | null;
-  /**
-   * Whether this connection may change the settings (it holds admin scope).
-   * An older daemon does not say: the picker is offered and goes back if the
-   * daemon refuses.
-   */
-  accountLimitsSettingsEditable: boolean;
   /** The daemon predates account limits (`hello.account_limits`); nothing is asked. */
   accountLimitsUnsupported: boolean;
   live: Record<ThreadId, LiveUsage>;
@@ -117,8 +107,6 @@ export type UsageState = {
   /** What each limit-hit thread could fail over to, as the daemon last said. */
   failover: Record<ThreadId, FailoverOptions | undefined>;
   actionError: ProtoError | null;
-  policySaving: boolean;
-  policyError: ProtoError | null;
   lastLoadedAt: number | null;
 };
 
@@ -165,10 +153,6 @@ function initialState(): UsageState {
     accountLimitsLoading: false,
     accountLimitsError: null,
     accountLimitsLoadedAt: null,
-    accountLimitsSettings: null,
-    accountLimitsSettingsSaving: false,
-    accountLimitsSettingsError: null,
-    accountLimitsSettingsEditable: true,
     accountLimitsUnsupported: false,
     live: {},
     prices: null,
@@ -180,8 +164,6 @@ function initialState(): UsageState {
     pending: {},
     failover: {},
     actionError: null,
-    policySaving: false,
-    policyError: null,
     lastLoadedAt: null,
   };
 }
@@ -280,10 +262,6 @@ function forgetAccountLimits(): void {
     accountLimitsLoading: false,
     accountLimitsError: null,
     accountLimitsLoadedAt: null,
-    accountLimitsSettings: null,
-    accountLimitsSettingsSaving: false,
-    accountLimitsSettingsError: null,
-    accountLimitsSettingsEditable: true,
     accountLimitsUnsupported: false,
     // Prices belong to the machine, so another one's are read afresh too.
     prices: null,
@@ -372,7 +350,7 @@ const ACCOUNT_LIMITS_FRESH_MS = 60_000;
 export const ACCOUNT_LIMITS_TIMEOUT_MS = 50_000;
 
 /** Whether `error` is the client refusing a request an older daemon cannot parse. */
-function isUnsupported(error: unknown): boolean {
+export function isUnsupported(error: unknown): boolean {
   const proto = toProtoError(error);
   return clientSource(proto)?.kind === "accountLimitsUnsupported";
 }
@@ -1047,65 +1025,6 @@ export async function loadAccountLimits(refresh = false): Promise<void> {
   }
 }
 
-/** Reads how often the daemon checks every account. */
-export async function loadAccountLimitsSettings(): Promise<void> {
-  const generation = clientGeneration;
-  try {
-    const response = await getClient().request({ type: "get_account_limits_settings" });
-    if (generation !== clientGeneration) return;
-    if (response.type !== "account_limits_settings") return;
-    patch({
-      accountLimitsSettings: response.settings,
-      accountLimitsSettingsError: null,
-      accountLimitsSettingsEditable: response.editable ?? true,
-      accountLimitsUnsupported: false,
-    });
-  } catch (error) {
-    if (generation !== clientGeneration) return;
-    if (isUnsupported(error)) {
-      patch({ accountLimitsSettingsError: null, accountLimitsUnsupported: true });
-      return;
-    }
-    patch({ accountLimitsSettingsError: toProtoError(error) });
-  }
-}
-
-/**
- * Changes how often the daemon checks every account. The choice shows at
- * once and goes back to the daemon's value if it refuses (a device without
- * admin scope, for one).
- */
-export async function setAccountLimitsInterval(interval: AccountLimitsInterval): Promise<boolean> {
-  const previous = state.accountLimitsSettings;
-  const generation = clientGeneration;
-  patch({
-    accountLimitsSettings: { ...(previous ?? {}), refresh_interval: interval },
-    accountLimitsSettingsSaving: true,
-    accountLimitsSettingsError: null,
-  });
-  try {
-    const response = await getClient().request({
-      type: "set_account_limits_settings",
-      settings: { ...(previous ?? {}), refresh_interval: interval },
-    });
-    if (generation !== clientGeneration) return false;
-    if (response.type === "account_limits_settings") {
-      patch({ accountLimitsSettings: response.settings, accountLimitsSettingsSaving: false });
-      return response.settings.refresh_interval === interval;
-    }
-    patch({ accountLimitsSettingsSaving: false });
-    return false;
-  } catch (error) {
-    if (generation !== clientGeneration) return false;
-    patch({
-      accountLimitsSettings: previous,
-      accountLimitsSettingsSaving: false,
-      accountLimitsSettingsError: toProtoError(error),
-    });
-    return false;
-  }
-}
-
 /** The Limits view's refresh: a fresh read of every account, plus the limit hits below it. */
 export function refreshAccountLimits(): void {
   void loadAccountLimits(true);
@@ -1246,20 +1165,6 @@ export async function failOver(
   }
 }
 
-export async function setAutoResumePolicy(policy: AutoResumePolicy): Promise<boolean> {
-  patch({ policySaving: true, policyError: null });
-  try {
-    await getClient().request({ type: "set_auto_resume_policy", policy });
-    await loadLimits();
-    return true;
-  } catch (error) {
-    patch({ policyError: toProtoError(error) });
-    return false;
-  } finally {
-    patch({ policySaving: false });
-  }
-}
-
 let watching = false;
 let unbindReady: (() => void) | null = null;
 
@@ -1390,3 +1295,61 @@ export function resetUsageStoreForTests(): void {
   reconnectedSinceReport = false;
   for (const listener of listeners) listener();
 }
+
+/**
+ * The auto-resume policy as Settings edits it (ADR-159): on every computer in
+ * the Settings scope. The daemon answers a save with nothing, so a stored
+ * policy is the one sent.
+ */
+export type ScopedAutoResumePolicy = AutoResumePolicy & {
+  /** How many limits the computer has seen; read with the policy, never sent. */
+  observed: number;
+};
+
+export const autoResumePolicyResource: ScopedResource<ScopedAutoResumePolicy> = {
+  id: "auto-resume-policy",
+  supported: () => true,
+  read: async (client) => {
+    const response = await client.request({ type: "get_limits" });
+    if (response.type !== "limits") throw new Error(response.type);
+    return { ...response.report.policy, observed: response.report.limits.length };
+  },
+  write: async (client, next) => {
+    const { observed, ...policy } = next;
+    await client.request({ type: "set_auto_resume_policy", policy });
+    return next;
+  },
+  saved: (key) => {
+    if (key === getAppState().focus) void loadLimits({ quiet: true });
+  },
+};
+
+/** How often a computer reads every account, with whether this device may change it. */
+export type ScopedAccountLimitsSettings = AccountLimitsSettings & {
+  editable: boolean;
+  /** The daemon is older than account limits: there is nothing to set. */
+  unsupported: boolean;
+};
+
+export const accountLimitsSettingsResource: ScopedResource<ScopedAccountLimitsSettings> = {
+  id: "account-limits-settings",
+  // Sends only the changed fields: no fresh read needed first.
+  partial: true,
+  supported: () => true,
+  read: async (client) => {
+    try {
+      const response = await client.request({ type: "get_account_limits_settings" });
+      if (response.type !== "account_limits_settings") throw new Error(response.type);
+      return { ...response.settings, editable: response.editable ?? true, unsupported: false };
+    } catch (error) {
+      if (!isUnsupported(error)) throw error;
+      return { refresh_interval: "off", editable: false, unsupported: true };
+    }
+  },
+  write: async (client, next) => {
+    const { editable, unsupported, ...settings } = next;
+    const response = await client.request({ type: "set_account_limits_settings", settings });
+    if (response.type !== "account_limits_settings") throw new Error(response.type);
+    return { ...response.settings, editable, unsupported };
+  },
+};

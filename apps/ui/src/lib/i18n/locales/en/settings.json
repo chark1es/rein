@@ -299,7 +299,6 @@
     "title": "Threads",
     "lead": "How threads start and where they go: the permission mode a new thread starts in, when idle threads settle, the sidebar’s sections, and how rein names threads.",
     "titles": "Titles",
-    "connectForTitles": "Connect to the daemon to read the title model.",
     "autoSettle": {
       "title": "Auto-settle",
       "inactive": "Settle inactive threads",
@@ -550,16 +549,17 @@
     "whoWrites": "Who writes messages",
     "whoWritesHint": "Off leaves the fields empty and starts nothing. A coding agent runs once with no tools; a text generator is the model you configured under Providers.",
     "codingAgentHint": "Follow the thread's agent runs Claude Code for Claude Code threads. Other threads need a text generator; without one, Generate leaves the fields empty and nothing runs.",
-    "noClaudeCode": "No Claude Code is installed on this host yet.",
     "codingAgentLabel": "Coding agent for messages",
     "followThread": "Follow the thread's agent",
     "followThreadHint": "Claude Code threads use their own",
-    "generatorHint": "The provider is configured under Providers.",
     "model": "Model",
-    "modelHint": "Leave empty to use the generator's own model.",
-    "modelLabel": "Model for commit and pull request messages",
     "modelPlaceholder": "model name",
-    "noGenerator": "No text generator is configured yet. Add one under Providers.",
+    "generatorOn": "Generator on {{computer}}",
+    "modelOn": "Model on {{computer}}",
+    "noGeneratorOn": "No text generator on {{computer}} yet. Add one under Providers; until then it keeps its own choice.",
+    "generatorsUnread": "Couldn’t read the generators on {{computer}}; it keeps its own choice.",
+    "agentsUnread": "Couldn’t read the harnesses on {{computer}}, so only following the thread’s agent is offered.",
+    "agentNotInstalled": "Not installed on {{computer}}",
     "instructions": "Custom instructions",
     "instructionsHint": "Optional. Appended to the trusted instruction for every commit message and pull request. Never spliced into the repository text.",
     "instructionsLabel": "Custom instructions for commit and pull request messages",
@@ -575,7 +575,8 @@
     }
   },
   "linear": {
-    "hint": "Connect with a personal API key. The key stays on this host, is never returned to a client, and is only used to read your team's issues and post comments.",
+    "hint": "Connect with a personal API key. The key stays on {{computer}}, is never returned to a client, and is only used to read your team's issues and post comments.",
+    "thisComputer": "this computer",
     "table": {
       "workspace": "Workspace",
       "account": "Account",
@@ -965,13 +966,12 @@
     "timedOut": "No word from this update in 17 minutes. Check again to see how it went.",
     "timedOutRest": "Not started: the update before it didn’t finish in time. Update it again after you check.",
     "machines": {
-      "connected": "Connected",
       "connectedMachine": "the connected machine",
-      "every": "All machines",
-      "checking": "Checking each machine…",
+      "every": "All computers",
+      "checking": "Checking each computer…",
       "everyUpdates_one": "{{count, number}} harness update on {{machines}}.",
       "everyUpdates_other": "{{count, number}} harness updates on {{machines}}.",
-      "everyCurrent": "Nothing rein can update on the machines it reaches.",
+      "everyCurrent": "Nothing rein can update on the computers it reaches.",
       "updateEverywhere": "Update all harnesses",
       "unreachable": "Couldn’t reach this machine.",
       "needsAdmin": "This device can read versions on {{name}} but not update them. Updating needs admin access there.",
@@ -986,7 +986,6 @@
     },
     "acp": {
       "title": "Local ACP agents",
-      "titleOn": "Local ACP agents on {{name}}",
       "addButton": "Add ACP agent",
       "hint": "Any command that speaks the Agent Client Protocol over stdio. rein launches it with the arguments you write, literally, and no shell. It runs with this computer's privileges; install, sign in and update it yourself.",
       "empty": "No local ACP agents yet.",
@@ -1084,19 +1083,19 @@
     "hint": "Repositories you clone by URL go into one folder on this machine, each in a folder named after the repository. New chats get their own folders in its chats folder. Projects and chats already there stay where they are.",
     "location": "Folder",
     "locationHint": "An absolute path or one starting with <code>~/</code>. Empty uses <code>{{path}}</code>.",
-    "saved": "Saved on this machine.",
+    "saved": "Saved on {{computer}}.",
     "reset": "Use default"
   },
   "worktrees": {
     "title": "Worktrees",
     "lead": "Git worktrees rein created for threads and subagents, and the ones your threads and their subagents worked in. Clearing removes the checkout from disk.",
     "newWorktrees": "New worktrees",
-    "newWorktreesHint": "Where this machine puts new worktree checkouts, and how it names their branches. Existing worktrees stay where they are.",
+    "newWorktreesHint": "How each computer names the branches of new worktrees. Existing worktrees keep theirs.",
     "location": "Location",
     "locationHint": "An absolute path or one starting with <code>~/</code>. Empty uses the rein data folder.",
     "branchPrefix": "Branch prefix",
     "branchPrefixHint": "Starts daemon-generated branch names. Invalid characters become hyphens; the trailing slash is optional.",
-    "saved": "Saved on this machine.",
+    "saved": "Saved on {{computer}}.",
     "inUse": "In use",
     "settled": "Settled",
     "offline": "Offline",
@@ -1142,16 +1141,15 @@
       "kept_other": "{{count}} thread workspaces are kept; remove them one at a time."
     },
     "otherConnection": {
-      "list": "This list belongs to another connection. Refresh it first.",
-      "settings": "These settings belong to another connection. Reload them first."
+      "list": "This list belongs to another connection. Refresh it first."
     }
   },
   "proxy": {
     "lead": "Routes harnesses on {{host}} through one endpoint with several credentials. Keys stay on {{host}}; this app only sees whether they exist.",
-    "onHost": "on {{host}}",
     "profile": "Profile",
     "noProfile": "No profile yet",
     "noProfileHint": "Add the base URL of the CLIProxyAPI instance and the keys it expects. rein probes it before routing anything.",
+    "staleProfiles": "Couldn’t read the CLIProxyAPI profiles again. These are the ones last read; Probe and Apply wait for a fresh read.",
     "startDaemon": "Start the daemon on a host that can reach the proxy.",
     "connection": "Connection",
     "managementKey": "Management key",
@@ -1307,7 +1305,8 @@
       "failed": "Failed",
       "cooldown": "Cooldown",
       "ready": "Ready"
-    }
+    },
+    "pageLead": "Where each computer's harnesses get their credentials: a CLIProxyAPI endpoint, and text generators for titles and commit messages."
   },
   "textGeneration": {
     "title": "Text generators",
@@ -1355,12 +1354,7 @@
     "whoWrites": "Who writes titles",
     "codingAgentHint": "Claude Code runs once in an empty folder with no tools, then exits. Follow the thread's agent uses Claude Code for Claude Code threads; Codex threads keep the first-line title or use a text generator.",
     "codingAgentLabel": "Coding agent for titles",
-    "followThreadHint": "Claude Code threads use their own; others keep the first line",
-    "generator": "Generator",
-    "generatorLabel": "Text generator for titles",
     "manageUnderProviders": "Add or remove generators under Providers.",
-    "addUnderProviders": "Add a generator under Providers first.",
-    "titleModelDefault": "Defaults to the generator's model",
     "summary": {
       "off": "Titles are the first line of the first prompt.",
       "claudeCode": "Titles are written once by Claude Code.",
@@ -1570,7 +1564,6 @@
   },
   "access": {
     "title": "Sharing & access",
-    "offlineLead": "Outside agents connect to this machine. Reconnect to see who is connected and copy the MCP URL.",
     "lead": "Let an agent you did not start work with rein, and decide what rein's own tools may do inside the agents rein runs.",
     "outsideAgents": "Outside agents",
     "outsideAgentsHint": "Add this URL to Claude Code, Codex or another MCP client that supports OAuth. The client signs in once; you choose its level here, in rein.",
@@ -1764,9 +1757,8 @@
   "projectConfig": {
     "title": "Projects",
     "lead": "A repository can check in a rein.json with actions, worktree settings and an icon. Each setting uses the first value it finds: this project, this computer, rein.json, then rein's default.",
-    "offline": "Connect to see this computer's projects.",
     "unsupported": "Update rein on {{computer}} to use rein.json.",
-    "computer": "On {{computer}}",
+    "computerDefaults": "For every project",
     "computerHint": "Applies to every project on this computer unless the project sets its own.",
     "computerInherit": "Use each project's rein.json",
     "empty": "No projects on this computer yet.",
@@ -1874,5 +1866,28 @@
       "appText": "App text is what the app shares with accessibility tools: labels, buttons, fields and the part of a document that's on screen. It can include text the picture doesn't show, such as a page's off-screen links. Password fields are never read.",
       "wayland": "Your desktop's picker decides what the picture shows: a window, an area or the whole screen. GNOME also keeps its own copy of each screenshot in your Pictures folder."
     }
+  },
+  "scope": {
+    "label": "Settings for",
+    "all": "All computers",
+    "together": "Together",
+    "oneComputer": "One computer",
+    "inUse": "in use",
+    "offline": "offline",
+    "mixed": "Mixed",
+    "skipped_one": "{{computers}} is not connected and keeps its own settings.",
+    "skipped_other": "{{computers}} are not connected and keep their own settings.",
+    "unreachable": "{{computer}} is not reachable. Its settings can't be read or changed until it reconnects.",
+    "outdated_one": "{{computers}} needs an update for these settings, so it keeps its own.",
+    "outdated_other": "{{computers}} need an update for these settings, so they keep their own.",
+    "notSaved_one": "Not saved on {{computers}}",
+    "notSaved_other": "Not saved on {{computers}}",
+    "notReached": "Not connected right now.",
+    "unreadable_one": "Couldn't read these settings on {{computers}}. A change is still tried there, and named if it fails.",
+    "unreadable_other": "Couldn't read these settings on {{computers}}. A change is still tried there, and named if it fails.",
+    "readOnly_one": "{{computers}} doesn’t let this device change this, so it keeps its own.",
+    "readOnly_other": "{{computers}} don’t let this device change this, so they keep their own.",
+    "unused_one": "{{computers}} doesn’t use this, so it keeps its own.",
+    "unused_other": "{{computers}} don’t use this, so they keep their own."
   }
 }

@@ -1,33 +1,80 @@
-import { useEffect, useState } from "react";
+import { useId, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 
-import { useApp } from "@/lib/store/appStore";
-import { cloneErrorText, loadProjectSettings, saveManagedRoot, useClones } from "./cloneStore";
+import { type ScopedResource, useComputerSetting } from "@/features/settingsScope/resource";
+import type { ScopeComputer } from "@/features/settingsScope/scope";
+import type { ProjectSettings, ResponseBody } from "@/gen";
+import { sliceFor } from "@/lib/store/appStore";
+import { cloneErrorText } from "./cloneStore";
 import { shortPath, useProjects } from "./store";
 
-/** Where repositories cloned by URL go on this machine (`~/rein` by default). */
-export function ManagedFolderSettings() {
-  const { t } = useTranslation(["settings", "common"]);
-  const online = useApp((state) => state.connection.status === "online");
-  const localHostId = useApp((state) => state.localHostId);
-  const settings = useClones((state) => state.settings);
-  const loading = useClones((state) => state.settingsLoading);
-  const saving = useClones((state) => state.settingsSaving);
-  const error = useClones((state) => state.settingsError);
-  const home = useProjects((state) => state.home);
-  const [draft, setDraft] = useState("");
+/** The computer's own daemon host, which the project settings requests name. */
+function hostOf(key: string): string {
+  const host = sliceFor(key)?.localHostId;
+  // i18n-ignore-next-line: a computer with no host yet has not said hello, a bug if reached
+  if (!host) throw new Error("This computer has not said which host it is yet.");
+  return host;
+}
 
-  useEffect(() => {
-    if (online && localHostId) void loadProjectSettings();
-  }, [online, localHostId]);
+/**
+ * Where a computer clones repositories (ADR-159): a path on that computer, so
+ * Settings reads and saves it on each computer alone, never across them.
+ */
+export const managedFolderResource: ScopedResource<ProjectSettings> = {
+  id: "project-settings",
+  // Sends only the changed fields: no fresh read needed first.
+  partial: true,
+  supported: (slice) => slice.localHostId !== null,
+  read: async (client, key) => {
+    // Typed loosely on the client, as the clone store sends it.
+    const response = (await client.request({
+      type: "get_project_settings",
+      host: hostOf(key),
+    } as never)) as unknown as ResponseBody;
+    if (response.type !== "project_settings") throw new Error(response.type);
+    return response.settings;
+  },
+  write: async (client, next, _patch, key) => {
+    const response = (await client.request({
+      type: "set_project_settings",
+      host: hostOf(key),
+      managed_root: next.managed_root.trim() ? next.managed_root.trim() : null,
+    } as never)) as unknown as ResponseBody;
+    if (response.type !== "project_settings") throw new Error(response.type);
+    return response.settings;
+  },
+};
+
+/** Where repositories cloned by URL go on one computer (`~/rein` by default). */
+export function ManagedFolderSettings({ computer }: { computer: ScopeComputer }) {
+  const { t } = useTranslation(["settings", "common"]);
+  const online = computer.online;
+  const {
+    value: settings,
+    error,
+    saving,
+    save,
+  } = useComputerSetting(managedFolderResource, computer);
+  const loading = settings === null && error === null;
+  // `~` is the computer in front's home; another computer's paths stay whole.
+  const frontHome = useProjects((state) => state.home);
+  const home = computer.front ? frontHome : null;
+  // `null` until typed in: a refused save keeps what was typed to try again.
+  const [typed, setTyped] = useState<string | null>(null);
+  // One field per computer under All computers: each needs its own id.
+  const inputId = useId();
+  const saveManagedRoot = (root: string | null) => {
+    const sent = typed;
+    void save({ managed_root: root?.trim() ? root.trim() : "" }).then((stored) => {
+      if (stored) setTyped((now) => (now === sent ? null : now));
+    });
+  };
 
   const isDefault = settings !== null && settings.managed_root === settings.default_managed_root;
   const saved = settings === null || isDefault ? "" : shortPath(settings.managed_root, home);
-  useEffect(() => {
-    setDraft(saved);
-  }, [saved]);
+  const draft = typed ?? saved;
 
-  const dirty = settings !== null && draft.trim() !== saved;
+  const dirty = settings !== null && typed !== null && typed.trim() !== saved;
   const disabled = !online || settings === null || loading || saving;
   const fallback = settings ? shortPath(settings.default_managed_root, home) : "~/rein";
 
@@ -39,7 +86,7 @@ export function ManagedFolderSettings() {
       <p className="desc">{t("clonedRepos.hint")}</p>
       <div className="q-field">
         <div className="lab">
-          <label className="t" htmlFor="managed-clone-root">
+          <label className="t" htmlFor={inputId}>
             {t("clonedRepos.location")}
           </label>
           <div className="s">
@@ -53,16 +100,16 @@ export function ManagedFolderSettings() {
         </div>
         <div className="ctl">
           <input
-            id="managed-clone-root"
+            id={inputId}
             className="q-input q-mono"
             value={draft}
             disabled={disabled}
             placeholder={fallback}
             spellCheck={false}
             autoComplete="off"
-            onChange={(event) => setDraft(event.target.value)}
+            onChange={(event) => setTyped(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && dirty) void saveManagedRoot(draft);
+              if (event.key === "Enter" && dirty) saveManagedRoot(draft);
             }}
           />
         </div>
@@ -74,7 +121,11 @@ export function ManagedFolderSettings() {
           </span>
         ) : (
           <span className="note" role="status">
-            {dirty ? t("common:unsavedChanges") : settings !== null ? t("clonedRepos.saved") : ""}
+            {dirty
+              ? t("common:unsavedChanges")
+              : settings !== null
+                ? t("clonedRepos.saved", { computer: computer.name })
+                : ""}
           </span>
         )}
         {!isDefault && settings !== null ? (
@@ -82,7 +133,7 @@ export function ManagedFolderSettings() {
             type="button"
             className="q-btn secondary"
             disabled={disabled}
-            onClick={() => void saveManagedRoot(null)}
+            onClick={() => saveManagedRoot(null)}
           >
             {t("clonedRepos.reset")}
           </button>
@@ -91,7 +142,7 @@ export function ManagedFolderSettings() {
           type="button"
           className="q-btn primary"
           disabled={disabled || !dirty}
-          onClick={() => void saveManagedRoot(draft)}
+          onClick={() => saveManagedRoot(draft)}
         >
           {saving ? t("common:saving") : t("common:save")}
         </button>

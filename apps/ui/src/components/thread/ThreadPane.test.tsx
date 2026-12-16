@@ -126,8 +126,10 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => ({
   getClient: () => paneClient,
 }));
 
+const layout = vi.hoisted(() => ({ phone: true }));
+
 vi.mock("@/hooks/use-media-query", () => ({
-  useIsPhone: () => true,
+  useIsPhone: () => layout.phone,
 }));
 
 vi.mock("@/features/attachments/use-attachments", () => ({
@@ -204,7 +206,10 @@ vi.mock("./PhoneApproval", () => ({
 }));
 vi.mock("@/features/terminal/TerminalPanel", () => ({ TerminalPanel: () => null }));
 vi.mock("@/features/usage/AutoResumeCard", () => ({ AutoResumeCards: () => null }));
-vi.mock("@/features/usage/UsageFooter", () => ({ UsageFooter: () => null }));
+vi.mock("@/features/usage/UsageFooter", () => ({
+  UsageFooter: () => <div className="q-usage-foot" />,
+}));
+vi.mock("./ThreadContextBar", () => ({ ThreadContextBar: () => <div className="q-ctx-foot" /> }));
 
 import { ThreadPane } from "./ThreadPane";
 
@@ -338,5 +343,26 @@ describe("ThreadPane before the thread is known", () => {
     expect(main.getAttribute("aria-busy")).toBeNull();
     expect(main.textContent).not.toMatch(/Connecting/);
     expect(main.querySelector(".q-th-state.q-skel-wait [data-slot='skeleton']")).not.toBeNull();
+  });
+});
+
+describe("ThreadPane footer under the composer", () => {
+  afterEach(() => {
+    layout.phone = true;
+  });
+
+  it("is one row on the desktop, the stats inside the where-it-runs row", () => {
+    // The desktop dock used to add the usage stats as a second row under the
+    // context bar; ThreadContextBar now carries both.
+    layout.phone = false;
+    const { container } = render(<ThreadPane threadId="thread_ui" />);
+    expect(container.querySelectorAll(".q-dock .q-ctx-foot")).toHaveLength(1);
+    expect(container.querySelector(".q-dock .q-usage-foot")).toBeNull();
+  });
+
+  it("is the one usage row on the phone", () => {
+    const { container } = render(<ThreadPane threadId="thread_ui" />);
+    expect(container.querySelectorAll(".q-dock .q-usage-foot")).toHaveLength(1);
+    expect(container.querySelector(".q-dock .q-ctx-foot")).toBeNull();
   });
 });

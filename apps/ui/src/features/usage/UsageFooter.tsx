@@ -1,8 +1,7 @@
-import type { CSSProperties } from "react";
+import { type CSSProperties, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { Tip } from "@/components/ui/tooltip";
-import { useIsPhone } from "@/hooks/use-media-query";
+import { Tip, Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { formatCost, formatTokens } from "@/lib/format";
 import { formatNumber } from "@/lib/i18n";
 import { useApp } from "@/lib/store/appStore";
@@ -18,9 +17,23 @@ import {
 } from "./presentation";
 import { useUsage } from "./usageStore";
 
+/** What the footer under the composer shows for one thread. */
+export type ThreadUsage = {
+  total: number;
+  /** Tokens counted from the streamed reply, worth a "~" on the total. */
+  estimatedTokens: number;
+  estimated: boolean;
+  cost: number;
+  /** "—" when nothing has measured a rate yet. */
+  rate: string;
+  /** "—" when the running turn has no first token yet. */
+  firstTokenTime: string;
+  active: number;
+  context: ContextFill | null;
+};
+
 /**
- * The quiet footer under the composer: the thread's totals so far, and how
- * full its context is.
+ * The thread's totals so far, and how full its context is.
  *
  * The summary holds every finished turn; a live tick holds only the turn
  * running now. While a turn runs the two are added, so the numbers move
@@ -31,15 +44,11 @@ import { useUsage } from "./usageStore";
  * Antigravity for the whole turn) has its streamed text counted meanwhile;
  * the tick says how many tokens that is, and the exact counters replace them
  * as they arrive. The total reads "~" only while the estimate is a share of
- * it worth flagging; a few estimated tokens on a long thread are not. A stat
- * with nothing measured yet is left out rather than shown as a dash.
+ * it worth flagging; a few estimated tokens on a long thread are not.
  */
-export function UsageFooter({ threadId }: { threadId: string }) {
+export function useThreadUsage(threadId: string): ThreadUsage | null {
   const summary = useApp((state) => state.threads[threadId]);
   const tick = useUsage((state) => state.live[threadId]);
-  const isPhone = useIsPhone();
-  const { t } = useTranslation("usage");
-
   if (!summary) return null;
   const done = summary.usage;
   const running = summary.active_turn_id;
@@ -48,47 +57,37 @@ export function UsageFooter({ threadId }: { threadId: string }) {
 
   const total =
     done.input_tokens + done.output_tokens + (turn ? turn.input_tokens + turn.output_tokens : 0);
-  const cost = done.cost_micros + (turn?.cost_micros ?? 0);
   // A running turn shows its own rate and first-token time, never the last
   // turn's: before its first token there is none to show yet.
   const tps = running ? live?.tps : done.tps;
   const ttft = running ? live?.ttft_ms : summary.ttft_ms;
-  const active = done.duration_ms + (live?.elapsed_ms ?? 0);
   const estimatedTokens = live?.estimated_tokens ?? 0;
-  const estimated = isMeaningfulEstimate(estimatedTokens, total);
-  const context = contextFill(
-    live?.context_tokens ?? summary.context_tokens,
-    live?.context_window ?? summary.context_window,
-  );
-  const rate = formatRate(tps);
-  const firstTokenTime = firstToken(ttft ?? 0);
+  return {
+    total,
+    estimatedTokens,
+    estimated: isMeaningfulEstimate(estimatedTokens, total),
+    cost: done.cost_micros + (turn?.cost_micros ?? 0),
+    rate: formatRate(tps),
+    firstTokenTime: firstToken(ttft ?? 0),
+    active: done.duration_ms + (live?.elapsed_ms ?? 0),
+    context: contextFill(
+      live?.context_tokens ?? summary.context_tokens,
+      live?.context_window ?? summary.context_window,
+    ),
+  };
+}
 
+/**
+ * The phone's footer under the composer: the stats, then the context meter
+ * at the far edge, on one line.
+ */
+export function UsageFooter({ threadId }: { threadId: string }) {
+  const usage = useThreadUsage(threadId);
+  if (!usage) return null;
   return (
     <div className="q-usage-foot q-num">
-      {estimated ? (
-        <Tip
-          label={t("footer.estimatedHint", { tokens: formatTokens(estimatedTokens) })}
-          type="description"
-          side="top"
-        >
-          <span
-            // biome-ignore lint/a11y/noNoninteractiveTabindex: the hint needs a keyboard path
-            tabIndex={0}
-          >
-            {t("footer.tokensEstimated", { tokens: formatTokens(total) })}
-          </span>
-        </Tip>
-      ) : (
-        <span>{t("footer.tokens", { tokens: formatTokens(total) })}</span>
-      )}
-      {cost > 0 ? <span>{t("footer.cost", { cost: formatCost(cost) })}</span> : null}
-      {rate !== "—" ? <span>{t("footer.rate", { rate })}</span> : null}
-      {!isPhone && firstTokenTime !== "—" ? (
-        <span>{t("footer.ttft", { time: firstTokenTime })}</span>
-      ) : null}
-      {isPhone ? null : <span>{t("footer.active", { duration: formatSpan(active) })}</span>}
-      {isPhone ? null : <span className="grow" />}
-      {context ? <ContextMeter context={context} /> : null}
+      <UsageStats usage={usage} />
+      {usage.context ? <ContextMeter context={usage.context} /> : null}
     </div>
   );
 }
@@ -101,11 +100,79 @@ export function isMeaningfulEstimate(estimated: number, total: number): boolean 
 }
 
 /**
+ * The stats on one line: tokens, cost, rate, active time and time to first
+ * token. A stat with nothing measured yet is left out rather than shown as a
+ * dash.
+ *
+ * The stats take only the row's free space and never wrap: a stat that does
+ * not fit drops below the line, out of sight (quiet.css `.q-foot-stats`).
+ * So the order here is the order they give way, from the end: first-token
+ * time first, then active time, rate and cost; the tokens always stay. The
+ * tooltip lists every stat, so one that gave way is a hover, a focus or (on
+ * a touch screen, which has no hover) a tap away.
+ */
+export function UsageStats({ usage }: { usage: ThreadUsage }) {
+  const { t } = useTranslation("usage");
+  // Mounted only while open: the stats are already on the page, once.
+  const [open, setOpen] = useState(false);
+  const tokens = usage.estimated
+    ? t("footer.tokensEstimated", { tokens: formatTokens(usage.total) })
+    : t("footer.tokens", { tokens: formatTokens(usage.total) });
+  // The rest, in the order they stay: the last gives way first.
+  const rest: { key: string; text: string }[] = [];
+  if (usage.cost > 0) {
+    rest.push({ key: "cost", text: t("footer.cost", { cost: formatCost(usage.cost) }) });
+  }
+  if (usage.rate !== "—") {
+    rest.push({ key: "rate", text: t("footer.rate", { rate: usage.rate }) });
+  }
+  rest.push({
+    key: "active",
+    text: t("footer.active", { duration: formatSpan(usage.active) }),
+  });
+  if (usage.firstTokenTime !== "—") {
+    rest.push({ key: "ttft", text: t("footer.ttft", { time: usage.firstTokenTime }) });
+  }
+  const detail = (
+    <span className="q-foot-tip">
+      <span>{tokens}</span>
+      {rest.map((stat) => (
+        <span key={stat.key}>{stat.text}</span>
+      ))}
+      {usage.estimated ? (
+        <span className="hint">
+          {t("footer.estimatedHint", { tokens: formatTokens(usage.estimatedTokens) })}
+        </span>
+      ) : null}
+    </span>
+  );
+  return (
+    <Tooltip type="description" toggleable onOpenChange={setOpen}>
+      <TooltipTrigger render={<button type="button" className="q-foot-stats q-num" />}>
+        <span data-stat="tokens">{tokens}</span>
+        <span className="more">
+          {rest.map((stat) => (
+            <span key={stat.key} data-stat={stat.key}>
+              {stat.text}
+            </span>
+          ))}
+        </span>
+      </TooltipTrigger>
+      {open ? (
+        <TooltipContent side="top" align="start">
+          {detail}
+        </TooltipContent>
+      ) : null}
+    </Tooltip>
+  );
+}
+
+/**
  * The context meter, as T3 Code draws it: a label, a hairline that fills,
  * and the tokens held against the window. Without a window it shows only
  * the tokens. The tooltip spells out the exact counts.
  */
-function ContextMeter({ context }: { context: ContextFill }) {
+export function ContextMeter({ context }: { context: ContextFill }) {
   const { t } = useTranslation("usage");
   const tone = contextTone(context.percent);
   const used = formatTokens(context.used);
@@ -124,7 +191,7 @@ function ContextMeter({ context }: { context: ContextFill }) {
   return (
     <Tip label={detail} type="description" side="top">
       <span
-        className="q-ctxmeter"
+        className="q-ctxmeter q-num"
         data-tone={tone || undefined}
         data-percent={context.percent ?? undefined}
         // biome-ignore lint/a11y/noNoninteractiveTabindex: the exact counts need a keyboard path
@@ -136,7 +203,17 @@ function ContextMeter({ context }: { context: ContextFill }) {
             <i style={{ "--ctx-fill": `${context.percent}%` } as CSSProperties} />
           </span>
         ) : null}
-        <span>{value}</span>
+        {/* A narrow footer keeps the hairline and the tokens held, and leaves
+            the window to the tooltip: only one of the two is ever displayed.
+            With no window the count is already short, and always shows. */}
+        {context.window !== null ? (
+          <>
+            <span className="full">{value}</span>
+            <span className="short">{used}</span>
+          </>
+        ) : (
+          <span>{value}</span>
+        )}
       </span>
     </Tip>
   );

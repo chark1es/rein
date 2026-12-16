@@ -5,9 +5,10 @@ import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { RefreshButton } from "@/components/common/RefreshButton";
 import { useProjects } from "@/features/projects/store";
-import type { LinearAccount, LinearProjectTeam, LinearTeam } from "@/gen";
+import type { LinearAccount, LinearProjectTeam, LinearTeam, Project } from "@/gen";
 import { formatRelativeTime } from "@/lib/i18n";
 import { getClient, pushToast } from "@/lib/store/appStore";
+import type { MachineKey } from "@/lib/store/machines";
 
 import { IssueApi, type IssueRequest } from "./store";
 
@@ -19,9 +20,23 @@ const api = (request: IssueRequest = (value) => getClient().request(value)) =>
  * team. The key is validated by the daemon before it is stored and is never
  * shown again.
  */
-export function LinearSettings({ request }: { request?: IssueRequest } = {}) {
+const NO_PROJECTS: Project[] = [];
+
+export function LinearSettings({
+  request,
+  machine = null,
+  computer,
+}: {
+  request?: IssueRequest;
+  /** The computer whose projects are listed (Settings, ADR-159); the one in front otherwise. */
+  machine?: MachineKey | null;
+  /** That computer's name: the key is kept there. */
+  computer?: string;
+} = {}) {
   const { t } = useTranslation(["settings", "common"]);
-  const projects = useProjects((state) => state.projects);
+  const projects = useProjects((state) =>
+    machine === null ? state.projects : (state.byMachine[machine]?.projects ?? NO_PROJECTS),
+  );
   const [accounts, setAccounts] = useState<LinearAccount[]>([]);
   const [teams, setTeams] = useState<Record<string, LinearTeam[]>>({});
   const [mappings, setMappings] = useState<LinearProjectTeam[]>([]);
@@ -167,7 +182,7 @@ export function LinearSettings({ request }: { request?: IssueRequest } = {}) {
           failed={error !== null || Object.keys(teamErrors).length > 0}
         />
       </div>
-      <p className="desc">{t("linear.hint")}</p>
+      <p className="desc">{t("linear.hint", { computer: computer ?? t("linear.thisComputer") })}</p>
       {error ? (
         <p className="q-warn" role="alert">
           {error}

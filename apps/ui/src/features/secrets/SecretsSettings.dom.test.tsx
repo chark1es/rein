@@ -12,26 +12,31 @@ const daemon = vi.hoisted(() => ({
 
 vi.mock("@/lib/store/appStore", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/store/appStore")>();
+  const client = {
+    request: async (body: ClientRequest, options: { timeoutMs?: number } = {}) => {
+      daemon.requests.push(body);
+      daemon.timeouts.push(options.timeoutMs);
+      if (body.type === "get_secrets_status") {
+        return { type: "secrets_status", status: daemon.status };
+      }
+      if (body.type === "check_secret_reference") {
+        return body.reference.endsWith("/field")
+          ? { type: "secret_reference_checked", check: { ok: true } }
+          : {
+              type: "secret_reference_checked",
+              check: { ok: false, problem: `1Password could not read ${body.reference}` },
+            };
+      }
+      throw new Error(`unexpected ${body.type}`);
+    },
+  };
   return {
     ...actual,
-    getClient: () => ({
-      request: async (body: ClientRequest, options: { timeoutMs?: number } = {}) => {
-        daemon.requests.push(body);
-        daemon.timeouts.push(options.timeoutMs);
-        if (body.type === "get_secrets_status") {
-          return { type: "secrets_status", status: daemon.status };
-        }
-        if (body.type === "check_secret_reference") {
-          return body.reference.endsWith("/field")
-            ? { type: "secret_reference_checked", check: { ok: true } }
-            : {
-                type: "secret_reference_checked",
-                check: { ok: false, problem: `1Password could not read ${body.reference}` },
-              };
-        }
-        throw new Error(`unexpected ${body.type}`);
-      },
-    }),
+    getClient: () => client,
+    // One computer, in front: Settings reaches it through the scope (ADR-159).
+    clientFor: () => client,
+    connectedMachines: () => ["local"],
+    sliceFor: () => ({ connection: { status: "online" }, daemonMachineId: null }),
   };
 });
 

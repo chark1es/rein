@@ -252,7 +252,8 @@
     "switch": "Cross-harness memory",
     "hint": "rein keeps short notes from your agents' work and hands the relevant ones to the next turn, whichever harness runs it.",
     "offNote": "Off: agents get no memories, the memory tools are hidden and the Memory page is closed. Saved memories stay until you delete them in Settings → Memory.",
-    "onNote": "On: settings, projects and storage are in Settings → Memory."
+    "onNote": "On: settings, projects and storage are in Settings → Memory.",
+    "onComputer": "Applies to {{computer}}, the computer in use."
   },
   "settings": {
     "title": "Memory",
@@ -306,6 +307,7 @@
     "deleteAllBody": "Every memory on this machine is removed, with its history. Agents cannot save the same notes again unless you write them. Thread history is not touched.",
     "deleted_one": "Deleted {{count, number}} memory.",
     "deleted_other": "Deleted {{count, number}} memories.",
-    "lastError": "Last problem: {{error}} ({{when}})"
+    "lastError": "Last problem: {{error}} ({{when}})",
+    "openHintOn": "Read, edit and review the memories of {{computer}}, the computer in use"
   }
 }
