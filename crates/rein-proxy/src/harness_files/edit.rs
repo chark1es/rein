@@ -4,7 +4,7 @@ use super::Route;
 use serde_json::{Map, Value, json};
 use toml_edit::{DocumentMut, value};
 
-const PROVIDER: &str = "rein-cliproxy";
+pub(super) const PROVIDER: &str = "rein-cliproxy";
 
 pub(super) enum File {
     Claude,
@@ -96,14 +96,15 @@ impl File {
                     } else {
                         // OpenCode 2's standalone server may ignore auth.json.
                         // It reads settings.apiKey on the custom provider.
-                        let models: Map<_, _> = route
-                            .models
-                            .iter()
-                            .map(|model| (model.clone(), json!({})))
-                            .collect();
-                        json!({"name":"CLIProxyAPI","package":"@ai-sdk/openai-compatible",
-                            "settings":{"baseURL":crate::openai_base(&base),"apiKey":route.secret},
-                            "models":models})
+                        json!({
+                            "name": "CLIProxyAPI",
+                            "package": "@ai-sdk/openai-compatible",
+                            "settings": {
+                                "baseURL": crate::openai_base(&base),
+                                "apiKey": route.secret,
+                            },
+                            "models": route.models,
+                        })
                     };
                     dest.insert(PROVIDER.into(), entry);
                 }

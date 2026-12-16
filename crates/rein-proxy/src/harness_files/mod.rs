@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::{ProxyError, ProxyErrorKind, service::CatalogState};
 use edit::File;
-use rein_protocol::HarnessKind;
+use rein_protocol::{HarnessKind, ProxyModelCatalog};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 pub(crate) use transaction::Changes;
 use transaction::read;
 
@@ -47,7 +48,15 @@ struct Backup {
 struct Route<'a> {
     base: &'a str,
     secret: String,
-    models: Vec<String>,
+    models: Map<String, Value>,
+}
+
+fn model_entries(catalog: &ProxyModelCatalog) -> Map<String, Value> {
+    catalog
+        .models
+        .iter()
+        .map(|model| (model.id.clone(), json!({})))
+        .collect()
 }
 
 impl HarnessFiles {
@@ -77,6 +86,46 @@ impl HarnessFiles {
             catalogs: Arc::default(),
             restrict,
         }
+    }
+
+    pub(crate) fn refresh_models(
+        &self,
+        dir: &Path,
+        catalog: &ProxyModelCatalog,
+    ) -> Result<(), ProxyError> {
+        let kind = HarnessKind::Opencode;
+        let path = self.config.join("opencode.json");
+        let unavailable = || failure(kind, File::OpenConfig.error());
+        let Some(saved) = read(&dir.join("opencode-original.json")).map_err(|_| unavailable())?
+        else {
+            return Ok(());
+        };
+        let backup: Backup = serde_json::from_str(&saved).map_err(|_| unavailable())?;
+        if backup.paths.last() != Some(&path) {
+            return Ok(());
+        }
+        let Some(current) = read(&path).map_err(|_| unavailable())? else {
+            return Ok(());
+        };
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&current).map_err(|_| unavailable())?;
+        let Some(provider) = doc
+            .get_mut("providers")
+            .and_then(|p| p.get_mut(edit::PROVIDER))
+            .and_then(|p| p.as_object_mut())
+        else {
+            return Ok(());
+        };
+        provider.insert("models".into(), Value::Object(model_entries(catalog)));
+        let mut changes = Changes::default();
+        changes.push(
+            kind,
+            &path,
+            Some(current),
+            Some(serde_json::to_string_pretty(&doc).map_err(|_| unavailable())? + "\n"),
+            self.restrict,
+        );
+        changes.apply(|| Ok(()))
     }
 
     pub(crate) fn plan(
@@ -136,16 +185,10 @@ impl HarnessFiles {
                     .unwrap_or_else(|e| e.into_inner())
                     .catalogs
                     .get(&(id.to_owned(), Some(key)))
-                    .map(|catalog| {
-                        catalog
-                            .models
-                            .iter()
-                            .map(|model| model.id.clone())
-                            .collect()
-                    })
+                    .map(model_entries)
                     .unwrap_or_default()
             } else {
-                Vec::new()
+                Map::new()
             };
             Route {
                 base,

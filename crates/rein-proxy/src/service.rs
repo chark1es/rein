@@ -565,10 +565,7 @@ impl ProxyService {
                 }
                 // A custom OpenCode provider lists its models explicitly.
                 // Refresh under the store's gate, after dropping the cache lock.
-                if self.store.files.is_some()
-                    && self.routed_profile(HarnessKind::Opencode).as_ref() == Some(id)
-                    && let Err(error) = self.store.sync_files(HarnessKind::Opencode)
-                {
+                if let Err(error) = self.store.refresh_opencode_models(&catalog) {
                     return Read::Current(Err(error));
                 }
                 let _ = self.events.send(ProxyEvent::ModelsChanged {

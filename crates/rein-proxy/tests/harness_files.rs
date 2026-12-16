@@ -348,7 +348,11 @@ async fn opencode_gets_the_selected_keys_catalogue_even_after_enable() {
         .set_harness_override(&id, HarnessKind::Opencode, true, None)
         .await
         .unwrap();
+    // A view-only catalogue refresh may update the managed models but
+    // cannot undo a sign-in made by another tool.
+    write(home, OPEN_AUTH, r#"{"later":{"type":"api"}}"#);
     service.models(&id, None).await.unwrap();
+    assert!(json_file(home, OPEN_AUTH).get("rein-cliproxy").is_none());
     assert_eq!(
         json_file(home, OPEN_CONFIG)["providers"]["rein-cliproxy"]["models"],
         json!({"test-model":{}})
@@ -433,5 +437,29 @@ async fn only_explicit_absolute_harness_directories_are_accepted() {
     assert!(home.join("data/opencode/auth.json").is_file());
     for file in FILES {
         assert!(!home.join(file).exists());
+    }
+}
+
+#[test]
+fn only_administrators_can_change_the_shared_sign_in() {
+    use rein_protocol::{ClientRequest, PairScope, ProxyProfileId};
+    let profile_id = ProxyProfileId::new("profile");
+    for request in [
+        ClientRequest::SetProxyHarnessOverride {
+            profile_id: profile_id.clone(),
+            harness: HarnessKind::Codex,
+            enabled: true,
+            access_key: None,
+        },
+        ClientRequest::UpdateProxyProfile {
+            profile_id: profile_id.clone(),
+            patch: ProxyProfilePatch::empty(),
+        },
+        ClientRequest::AddProxyProfile {
+            profile: profile("local"),
+        },
+        ClientRequest::RemoveProxyProfile { profile_id },
+    ] {
+        assert_eq!(request.required_scope(), PairScope::Admin);
     }
 }

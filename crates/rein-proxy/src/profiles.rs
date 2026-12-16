@@ -794,6 +794,25 @@ impl ProfileStore {
         changes.apply(|| Ok(()))
     }
 
+    // ListProxyModels needs only View. It must never apply a route or
+    // rewrite credentials, even if someone signed in outside rein.
+    pub(crate) fn refresh_opencode_models(
+        &self,
+        catalog: &rein_protocol::ProxyModelCatalog,
+    ) -> Result<(), ProxyError> {
+        let Some(files) = &self.files else {
+            return Ok(());
+        };
+        let state = self.write();
+        let Some((id, _, key)) = file_route(&state, HarnessKind::Opencode) else {
+            return Ok(());
+        };
+        if catalog.profile_id.as_str() != id || catalog.access_key.as_ref() != Some(&key) {
+            return Ok(());
+        }
+        files.refresh_models(self.path.parent().expect("profile directory"), catalog)
+    }
+
     fn save_routes(
         &self,
         old: &StoredState,
