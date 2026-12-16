@@ -72,6 +72,7 @@ import {
   providersSignature,
   providersSkip,
   retryMachine,
+  setProviderScope,
   syncProviderSessions,
   THIS_MACHINE,
   updatableOn,
@@ -1069,6 +1070,16 @@ export function HarnessSettings() {
   const scope = useResolvedSettingsScope();
   const machines = useOtherMachines();
   const many = scope.computers.length > 1;
+  // Only the computers in scope are asked for their versions (ADR-159): one
+  // chosen computer is the only one read.
+  const scopeIds = scope.targets
+    .map((computer) => (computer.front ? machines.key : machineIdOf(computer.key)))
+    .filter((id): id is string => id !== null)
+    .join("\u0000");
+  useEffect(() => {
+    setProviderScope(new Set(scopeIds === "" ? [] : scopeIds.split("\u0000")));
+    return () => setProviderScope(null);
+  }, [scopeIds]);
   return (
     <div className="q-form">
       <h1>{t("harnesses.title")}</h1>
@@ -1093,7 +1104,6 @@ function ComputerHarnesses({
   part: SettingsComputer;
   machines: ReturnType<typeof useOtherMachines>;
 }) {
-  const { t } = useTranslation(["settings", "common"]);
   // The computer in front reads through the app's own store.
   const store = part.computer.front
     ? frontHarnessStore
@@ -1111,13 +1121,61 @@ function ComputerHarnesses({
       ) : machine ? (
         <OtherMachineGroup machine={machine} titled={false} />
       ) : (
-        <section className="q-group">
-          <h2>{t("harnesses.cliVersions")}</h2>
-          <p className="q-muted">{t("harnesses.machines.notOnAccount")}</p>
-        </section>
+        // On no account (an SSH computer, a directly paired one): its own
+        // client reads its versions.
+        <ClientVersions computer={part.computer.key} />
       )}
       <AcpAgents computer={part.computer.key} />
     </HarnessStoreContext.Provider>
+  );
+}
+
+/**
+ * A computer on no account, read through its own client: its versions and
+ * the command to update each, with Check again. Updates from here run only
+ * through an account computer's controller.
+ */
+function ClientVersions({ computer }: { computer: string }) {
+  const { t } = useTranslation(["settings", "common"]);
+  const harnesses = useHarnessStore();
+  const rows = harnesses.useHarnesses((state) => state.rows);
+  const loaded = harnesses.useHarnesses((state) => state.loaded);
+  const loading = harnesses.useHarnesses((state) => state.loading);
+  const error = harnesses.useHarnesses((state) => state.error);
+  useEffect(() => {
+    void harnesses.loadHarnessVersions();
+  }, [harnesses]);
+  const source: RowSource = {
+    updating: false,
+    output: undefined,
+    result: undefined,
+    allowed: false,
+    online: true,
+    update: () => undefined,
+  };
+  return (
+    <section className="q-group" data-computer={computer}>
+      <div className="q-group-head">
+        <h2>{t("harnesses.cliVersions")}</h2>
+        <div className="q-harness-head">
+          <RefreshButton
+            variant="ghost"
+            label={t("harnesses.checkAgain")}
+            disabled={loading}
+            onRefresh={() => harnesses.loadHarnessVersions()}
+          />
+        </div>
+      </div>
+      {!loaded ? (
+        <LoadingState label={t("common:loading")}>
+          <SkeletonFields rows={4} />
+        </LoadingState>
+      ) : error ? (
+        <p className="q-muted">{error.message}</p>
+      ) : (
+        rows.map((row) => <HarnessRow key={row.harness} row={row} source={source} />)
+      )}
+    </section>
   );
 }
 

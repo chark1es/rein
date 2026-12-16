@@ -975,8 +975,7 @@
         "turnedOff": "Desactivada en esta cuenta.",
         "offline": "Sin conexión. Sus harnesses aparecerán aquí cuando vuelva.",
         "notPaired": "Este dispositivo no está emparejado con esta máquina, así que no puede leer sus harnesses."
-      },
-      "notOnAccount": "Este ordenador no está en tu cuenta de rein-connect, así que sus versiones de CLI solo se muestran cuando es el ordenador en uso."
+      }
     },
     "acp": {
       "title": "Agentes ACP locales",

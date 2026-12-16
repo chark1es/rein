@@ -957,8 +957,7 @@
         "turnedOff": "已在此账户中关闭。",
         "offline": "离线。它重新上线后，Harness 会显示在这里。",
         "notPaired": "此设备未与这台机器配对，因此无法读取它的 Harness。"
-      },
-      "notOnAccount": "这台电脑不在你的 rein-connect 账户中，因此只有它是正在使用的电脑时才会显示其 CLI 版本。"
+      }
     },
     "acp": {
       "title": "本地 ACP 智能体",

@@ -21,7 +21,7 @@ const app = vi.hoisted(() => ({
  * removed here or not paired is not connected, so Settings has no section
  * for it (ADR-159); the scope's line names it instead.
  */
-const connected = vi.hoisted(() => ({ keys: (): string[] => [] }));
+const connected = vi.hoisted(() => ({ keys: (): string[] => [], extra: [] as string[] }));
 vi.mock("@/lib/store/appStore", () => {
   // One client per computer, so a test can tell whose a store reads through.
   const clients = new Map<string, { key: string; request: () => Promise<never> }>();
@@ -46,6 +46,8 @@ vi.mock("@/lib/store/appStore", () => {
           { name: machine.name },
         ]),
       ),
+      // An SSH computer on no account, named by the app.
+      ...Object.fromEntries(connected.extra.map((key) => [key, { name: key.slice(4) }])),
       // This desktop's own daemon is named as the account names it.
       ...(app.state.daemonMachineId
         ? {
@@ -153,6 +155,7 @@ const fleet = vi.hoisted(() => ({
   updateEverywhere: vi.fn(() => Promise.resolve()),
   retryMachine: vi.fn(),
   loadMachine: vi.fn((_key: string) => Promise.resolve(true)),
+  scopes: [] as Array<ReadonlySet<string> | null>,
 }));
 vi.mock("./fleetHarnessStore", async (original) => {
   const real = await original<typeof import("./fleetHarnessStore")>();
@@ -172,6 +175,7 @@ vi.mock("./fleetHarnessStore", async (original) => {
     updateAllOnMachine: fleet.updateAllOnMachine,
     updateEverywhere: fleet.updateEverywhere,
     retryMachine: fleet.retryMachine,
+    setProviderScope: (ids: ReadonlySet<string> | null) => fleet.scopes.push(ids),
   };
 });
 
@@ -181,6 +185,7 @@ import {
   removeMachineHere,
 } from "@/features/remote/removedMachines";
 import { resetComputerStoresForTests } from "@/features/settingsScope/ScopedPage";
+import { resetSettingsScope, setSettingsScope } from "@/features/settingsScope/scope";
 import type { HarnessVersionInfo, MachineSummary } from "@/gen";
 import { providersSkip, THIS_MACHINE } from "./fleetHarnessStore";
 import { HarnessSettings, statusText } from "./HarnessSettings";
@@ -196,7 +201,7 @@ connected.keys = () => {
     .filter((machine) => `machine:${machine.id}` !== front)
     .filter((machine) => providersSkip(machine) === null)
     .map((machine) => `machine:${machine.id}`);
-  return [front, ...others];
+  return [front, ...others, ...connected.extra];
 };
 
 /** One machine's controller entry, ready and answering. */
@@ -817,5 +822,36 @@ describe("harnesses on every machine (ADR-138)", () => {
     // The front reads through the app's own store; orion gets one of its own.
     expect(created.map((clientOf) => clientOf()?.key)).toContain("machine:orion");
     expect(created.map((clientOf) => clientOf()?.key)).not.toContain("machine:atlas");
+  });
+
+  it("asks only the computer chosen in the scope for its versions", () => {
+    remote.state = { machines: [machine("atlas"), machine("orion")], activeMachineId: "atlas" };
+    fleet.state = { machines: { atlas: entry(), orion: other() }, everywhere: false };
+    fleet.scopes.length = 0;
+    act(() => setSettingsScope({ kind: "computer", key: "machine:orion", name: "orion" }));
+    try {
+      const { unmount } = render(<HarnessSettings />);
+      expect([...(fleet.scopes.at(-1) ?? [])]).toEqual(["orion"]);
+      unmount();
+      // Leaving the page lifts the limit for the rest of the app.
+      expect(fleet.scopes.at(-1)).toBeNull();
+    } finally {
+      act(() => resetSettingsScope());
+    }
+  });
+
+  it("reads an SSH computer's versions through its own client", () => {
+    remote.state = { machines: [machine("atlas")], activeMachineId: "atlas" };
+    fleet.state = { machines: { atlas: entry() }, everywhere: false };
+    connected.extra = ["ssh:box"];
+    store.state = { ...store.base, rows: [codex] };
+    try {
+      render(<HarnessSettings />);
+      const box = screen.getByRole("region", { name: "box" });
+      expect(within(box).getByRole("heading", { name: "CLI versions" })).toBeTruthy();
+      expect(within(box).getByText("Update available · 0.173.0")).toBeTruthy();
+    } finally {
+      connected.extra = [];
+    }
   });
 });

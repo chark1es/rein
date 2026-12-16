@@ -224,8 +224,26 @@ export function providersSignature(machines: ReadonlyArray<MachineSummary>): str
   return [`front=${frontKey()}`, ...others].join(";");
 }
 
+/**
+ * The machines Settings' scope names (ADR-159): only they get a controller,
+ * so one chosen computer is the only one asked. `null` leaves every reachable
+ * machine wanted (the phone's providers list, outside Settings).
+ */
+let scopeIds: ReadonlySet<string> | null = null;
+
+/** Limits controllers to the machines the Settings scope names, or lifts the limit. */
+export function setProviderScope(ids: ReadonlySet<string> | null): void {
+  scopeIds = ids;
+  syncProviderSessions();
+}
+
+function inScope(key: string): boolean {
+  return scopeIds === null || scopeIds.has(key);
+}
+
 /** What kind of connection a machine's controller should have now, if any. */
 function wantedKind(key: string): "borrowed" | "side" | null {
+  if (!inScope(key)) return null;
   if (key === frontKey()) return "borrowed";
   const machine = getRemoteState().machines.find((candidate) => candidate.id === key);
   if (!machine || providersSkip(machine) !== null) return null;
@@ -958,9 +976,9 @@ function sideFailed(key: string): boolean {
 export function syncProviderSessions(): void {
   if (watchers === 0) return;
   const wanted = new Map<string, "borrowed" | "side">();
-  if (machineRef()) wanted.set(frontKey(), "borrowed");
+  if (machineRef() && inScope(frontKey())) wanted.set(frontKey(), "borrowed");
   for (const machine of otherMachines(getRemoteState().machines)) {
-    if (providersSkip(machine) === null) wanted.set(machine.id, "side");
+    if (providersSkip(machine) === null && inScope(machine.id)) wanted.set(machine.id, "side");
   }
   for (const controller of [...controllers.values()]) {
     if (!controller.busy() && !controller.wanted()) retire(controller);
@@ -1131,6 +1149,7 @@ export async function updateEverywhere(): Promise<void> {
 
 /** Test hook. */
 export function resetFleetProvidersForTests(): void {
+  scopeIds = null;
   for (const controller of [...controllers.values()]) controller.dispose();
   controllers.clear();
   starting.clear();
