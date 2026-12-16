@@ -509,7 +509,7 @@ function AgentForm({
     return () => {
       cancelled = true;
     };
-  }, [agent]);
+  }, [agent, harnesses]);
 
   const patch = (next: Partial<AcpAgentForm>) =>
     setForm((current) => (current ? { ...current, ...next } : current));
