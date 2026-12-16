@@ -503,6 +503,11 @@
     "savedFromLine": "Showing saved threads from {{time}}",
     "retrying": "retrying",
     "lineBreak": ", ",
+    "toast": {
+      "title": "Can't reconnect to {{name}}",
+      "titleUnnamed": "Can't reconnect to your computer",
+      "stillTrying": "rein keeps trying"
+    },
     "actions": {
       "retry": "Retry now",
       "signIn": "Sign in",

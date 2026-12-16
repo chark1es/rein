@@ -13298,3 +13298,51 @@ origin, never the app's) and has no top-navigation grant.
   or page.
 - The `browser` work builds on these pieces: the scanner, the tunnel, the forward crate and the
   forward plumbing in the view.
+
+## ADR-160: The phone says a dropped connection with a toast once reconnecting fails, not a bar
+
+**Status:** Accepted (2026-12-15). Amends ADR-092 on the phone; the desktop banner is unchanged.
+
+**Problem.** On a phone the connection comes and goes all the time: the app is backgrounded, the
+network hands over from Wi-Fi to cellular, the relay restarts. The phone said each of these at
+once: "Connecting to atlas" in the nav bar from the first moment, then, a second after any drop,
+a bar under the title with the reason, Retry now and Details. Almost every one of those heals by
+itself within a few seconds, so the bar flashed for nothing and moved the screen under the
+person's thumb.
+
+### Decision
+
+- **While rein reconnects on its own, the phone shows nothing.** The nav bar no longer says
+  "Connecting to {name}"; it still says when the threads on screen are this phone's saved copy
+  (ADR-094). The bar under the title and the banner over phone pages show only a problem that
+  waits on the person (`problemNeedsPerson`): a blocked reason (signed out, a refused device, a
+  switched-off computer, an unsupported version), a device the computer has not let in yet, or a
+  client that stopped retrying (only Retry now brings that one back, so it must not be something
+  the person can close away).
+- **A toast says when it can't reconnect.** `PhoneReconnectToast` raises one error toast, "Can't
+  reconnect to {name}", once a problem rein is still retrying has lasted 10 s
+  (`RECONNECT_TOAST_AFTER_MS`, counted from when the link went down). Its description names the
+  cause when that says more ("This device is offline", "Can't reach rein-connect", "atlas is
+  offline · since 14:02") and ends "rein keeps trying". It carries Retry now wherever the banner would (not for a device with no network).
+  It stays until the connection comes back, the person closes it (then it stays closed for that
+  outage on that computer, through Retries, resumes and the phone turning past the phone layout
+  and back), or a problem that needs
+  them replaces it. New words update it in place; a different action (Retry now appearing or going
+  with the network) puts up a new toast instead, because Sonner merges an update into the old
+  toast's fields and would keep a stale action.
+- **The 10 s starts over** after a Retry (on the toast, or on the bar for a client that had
+  stopped), when another computer comes to the front, and when the app comes back to the
+  foreground, resumes or gets its network back: the link usually went down before the phone slept,
+  and the client gets its own fresh try first. Those listeners run in the capture phase on
+  `window`, ahead of the client's, and a wait timer that fires far later than planned counts as a
+  resume too, so a phone opened after minutes asleep never flashes the toast.
+- The toast also runs `useConnectionProblem`'s effects (presence re-reads while a rein-connect
+  computer is down, and an immediate retry when it comes back), which the phone's bar used to run.
+
+### Consequences
+
+- A blip, a resume from the background or a relay restart is silent on the phone. For these
+  problems the phone has no Details (hops, facts, Copy details): the toast has the words and the
+  one action. A problem that needs the person keeps its bar with Details, as before.
+- A phone-width window of the desktop app behaves like the phone; a tablet-width phone app keeps
+  the desktop banner.
