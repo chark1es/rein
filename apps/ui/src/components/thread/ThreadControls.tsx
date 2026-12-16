@@ -92,7 +92,21 @@ function providerGroups(
  * thread's current model: a model with no tier, or one nothing has described,
  * hides the row unless Fast is already on, so it can be turned off.
  */
-export function ThreadControls({ summary }: { summary: ThreadSummary }) {
+export function ThreadControls({
+  summary,
+  compact = false,
+  permission = "full",
+}: {
+  summary: ThreadSummary;
+  /** The model shows as its harness's logo only (the phone's one row, ADR-160). */
+  compact?: boolean;
+  /**
+   * The permission picker beside the model: with its mode's name when it
+   * differs from the default (`full`), as its glyph alone (`icon`, the
+   * phone's toolbar row), or not at all (`none`, the phone's one row).
+   */
+  permission?: "full" | "icon" | "none";
+}) {
   const { t } = useTranslation(["composer", "common", "thread", "dialogs"]);
   useProxyCatalog();
   useHarnessVersions();
@@ -313,6 +327,7 @@ export function ThreadControls({ summary }: { summary: ThreadSummary }) {
         // The thread's picker answers the chords unless a new-thread draft
         // is open over it.
         chordActive={!newThreadOpen}
+        iconOnly={compact}
         label={t("controls.model")}
         providers={providers}
         provider={providerKey}
@@ -363,15 +378,17 @@ export function ThreadControls({ summary }: { summary: ThreadSummary }) {
               : t("controls.unknownFastTier"),
         }}
       />
-      <PermissionPicker
-        modes={modes}
-        value={mode}
-        // Quiet unless it differs from the mode new threads start in.
-        showLabel={mode !== threadSettings.defaultPermissionMode}
-        open={permissionsOpen}
-        onOpenChange={setPermissionsOpen}
-        onChange={(next) => void setThreadRuntimeMode(summary.thread_id, next)}
-      />
+      {permission !== "none" ? (
+        <PermissionPicker
+          modes={modes}
+          value={mode}
+          // Quiet unless it differs from the mode new threads start in.
+          showLabel={permission === "full" && mode !== threadSettings.defaultPermissionMode}
+          open={permissionsOpen}
+          onOpenChange={setPermissionsOpen}
+          onChange={(next) => void setThreadRuntimeMode(summary.thread_id, next)}
+        />
+      ) : null}
       <ConfirmDialog
         open={shownPending !== null}
         tone="default"

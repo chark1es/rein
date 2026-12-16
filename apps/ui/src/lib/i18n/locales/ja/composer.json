@@ -24,7 +24,12 @@
     "saveTitle": "キュー内のメッセージを保存",
     "steerTitle": "実行中のターンへステア（Enter）",
     "queueTitle": "次のターンのキューに追加（Enter）",
-    "sendTitle": "送信（Enter）"
+    "sendTitle": "送信（Enter）",
+    "choice": "送信方法を選択",
+    "queue": "キュー",
+    "queueHint": "現在のターンの後に実行",
+    "steer": "ステア",
+    "steerHint": "実行中のターンに今すぐ送る"
   },
   "edit": {
     "title": "キュー内のメッセージを編集中",
@@ -260,7 +265,7 @@
     "use": "候補を使う",
     "useTitle": "候補のプロンプトを使う（Tab）",
     "announce": "次のプロンプトの候補：{{text}}。Tab で使用、Escape で閉じます。",
-    "announcePhone": "次のプロンプトの候補：{{text}}。「候補を使う」をタップすると入力されます。"
+    "announcePhone": "次のプロンプトの候補：{{text}}。「候補を使う」をタップするか、スペースを入力すると入力されます。"
   },
   "goal": {
     "label": "ゴール",

@@ -93,6 +93,7 @@ export function ModelSelector({
   side = "top",
   align = "end",
   chordActive = false,
+  iconOnly = false,
 }: {
   providers: readonly ModelProvider[];
   /** The chosen provider's key. */
@@ -125,6 +126,11 @@ export function ModelSelector({
    * that holds this picker is the one on screen (ADR-119).
    */
   chordActive?: boolean;
+  /**
+   * Shows only the harness logo and the chevron, as the phone composer's one
+   * row does (ADR-160); the model's name stays the trigger's accessible name.
+   */
+  iconOnly?: boolean;
 }) {
   const { t } = useTranslation(["composer", "common"]);
   const favorites = useModelFavorites();
@@ -325,9 +331,9 @@ export function ModelSelector({
         data-model-picker-trigger=""
         data-value={value}
       >
-        <span className="sr-only">{`${label}: `}</span>
+        <span className="sr-only">{iconOnly ? `${label}: ${modelName}` : `${label}: `}</span>
         {current ? <HarnessIcon harness={current.harness} className="size-3.5" /> : null}
-        {loading && !(value && current) ? (
+        {iconOnly ? null : loading && !(value && current) ? (
           // A bar in the label's place, after the same 180 ms wait as every
           // placeholder; the wait sits on a wrapper so the bar keeps its pulse.
           <span className="q-skel-wait block" data-model-selector-loading="">
@@ -338,10 +344,10 @@ export function ModelSelector({
             {modelName}
           </span>
         )}
-        {effort !== null ? (
+        {effort !== null && !iconOnly ? (
           <span className="shrink-0 font-normal text-fg-3">{effortLabel(effort)}</span>
         ) : null}
-        {fast?.value ? (
+        {fast?.value && !iconOnly ? (
           <ZapIcon
             className="q-icon s14 shrink-0 fill-current"
             strokeWidth={1.5}

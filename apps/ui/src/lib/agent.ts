@@ -119,10 +119,7 @@ export function canStopTurn(
     summary.agent_state === "error" ||
     (working && !reach.hostOnline);
   return (
-    working &&
-    !reach.stale &&
-    !unreachable &&
-    (!isWaiting(summary) || canStopWaiting(summary))
+    working && !reach.stale && !unreachable && (!isWaiting(summary) || canStopWaiting(summary))
   );
 }
 
