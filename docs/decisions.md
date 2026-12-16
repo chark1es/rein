@@ -13375,8 +13375,8 @@ reads and writes through its own computer's client: a store that held one comput
 a factory (`createWorktreeStore`, `createAccessStore`, `createSchedulesStore`,
 `createHarnessStore`, `createTextGenerationStore`, `createProxyStore`), and Settings makes one
 instance per computer (`storeForComputer`). The module's own exports stay the instance for the
-computer in front, so the composer, thread views and PR pages are unchanged. The harness and
-text-generator stores go further (`perComputer.ts`): one store per computer, kept across changes of
+computer in front, so the composer, thread views and PR pages are unchanged. The harness,
+text-generator and CLIProxyAPI stores go further (`perComputer.ts`): one store per computer, kept across changes of
 the computer in front, and the module's own exports are a view of the entry for the computer in
 front now. So Settings' section for a computer, Voice and the composer read the same list for it;
 an add, edit or removal, or an update finished while it was in front, is in every view of it; and
@@ -13389,7 +13389,12 @@ Settings' scope decides what a Settings page reads, waits for, plans and starts;
 already queued or running, or started by the app, keeps its machines until it ends, each still
 checked for reach and permission before its turn: a machine with an install running or queued is
 pinned (connected, its queue kept) until its queue drains and every install has finished, and a run
-holds its machines until its summary is read. A value that is a path
+holds its machines until its summary is read. Every other per-computer store (`storeForComputer`: worktrees, access,
+schedules) is bound to its computer's client the same way. A control only some computers use (the
+coding agent under Coding agent, instructions unless Off, memory settings while memory is on, the
+budgets while automatic retrieval is on) shows while any target uses it, counting a mode chosen in
+the form, is written only to those (`FieldSpec.uses`), and names the rest. A refused save keeps
+what was typed, with Save usable; a stored one clears only what nobody changed since. A value that is a path
 on a computer (a worktree location, a clone folder) or a secret is only ever saved on its own
 computer. Switching the app's computer is never how another computer's settings are edited: the
 "use it for the app" notice of the first pass is gone.
