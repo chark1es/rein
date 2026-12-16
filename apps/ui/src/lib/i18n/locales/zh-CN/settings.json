@@ -1145,6 +1145,7 @@
     "profile": "配置",
     "noProfile": "还没有配置",
     "noProfileHint": "添加 CLIProxyAPI 实例的基础 URL 和它所需的密钥。rein 会在路由前先探测它。",
+    "staleProfiles": "无法再次读取 CLIProxyAPI 配置。这里显示的是上次读取的内容；探测和应用会等到重新读取成功后再进行。",
     "startDaemon": "请在能访问该代理的主机上启动守护进程。",
     "connection": "连接",
     "managementKey": "管理密钥",

@@ -1145,6 +1145,7 @@
     "profile": "プロファイル",
     "noProfile": "プロファイルはまだありません",
     "noProfileHint": "CLIProxyAPI インスタンスのベース URL と、それが求めるキーを追加してください。rein は何かをルーティングする前に調査します。",
+    "staleProfiles": "CLIProxyAPI のプロファイルを再度読み込めませんでした。表示しているのは前回読み込んだものです。プローブと適用は新しく読み込めるまで待ちます。",
     "startDaemon": "プロキシに接続できるホストでデーモンを起動してください。",
     "connection": "接続",
     "managementKey": "管理キー",

@@ -1179,6 +1179,7 @@
     "profile": "Perfil",
     "noProfile": "Aún no hay perfiles",
     "noProfileHint": "Añade la URL base de la instancia de CLIProxyAPI y las claves que espera. rein la sondea antes de enrutar nada.",
+    "staleProfiles": "No se pudieron volver a leer los perfiles de CLIProxyAPI. Estos son los últimos leídos; Probar y Aplicar esperan a una lectura nueva.",
     "startDaemon": "Inicia el daemon en un host que pueda acceder al proxy.",
     "connection": "Conexión",
     "managementKey": "Clave de administración",

@@ -1162,6 +1162,7 @@
     "profile": "Profile",
     "noProfile": "No profile yet",
     "noProfileHint": "Add the base URL of the CLIProxyAPI instance and the keys it expects. rein probes it before routing anything.",
+    "staleProfiles": "Couldn’t read the CLIProxyAPI profiles again. These are the ones last read; Probe and Apply wait for a fresh read.",
     "startDaemon": "Start the daemon on a host that can reach the proxy.",
     "connection": "Connection",
     "managementKey": "Management key",

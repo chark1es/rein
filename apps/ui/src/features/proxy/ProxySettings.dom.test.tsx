@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { ensureNamespaces } from "@/lib/i18n";
@@ -8,8 +8,13 @@ import { resetProxyStoreForTests } from "./proxyStore";
 
 // One computer, in front: Settings → Providers draws a section per computer
 // (ADR-159). Its reads never answer, so the profiles below stay as set.
+const answers = vi.hoisted(() => ({
+  /** What the computer answers; by default nothing, so the state set stays. */
+  reply: (_body: { type: string }): Promise<unknown> => new Promise(() => undefined),
+}));
+
 const client = vi.hoisted(() => ({
-  request: () => new Promise(() => undefined),
+  request: (body: { type: string }) => answers.reply(body),
   onReady: () => () => undefined,
   onStatus: () => () => undefined,
 }));
@@ -37,6 +42,7 @@ vi.mock("@/lib/store/appStore", () => {
 afterEach(() => {
   cleanup();
   resetProxyStoreForTests();
+  answers.reply = () => new Promise(() => undefined);
 });
 
 it("explains shared sign-ins and announces which harness file prevented a save", async () => {
@@ -130,4 +136,59 @@ it("keeps Probe and Apply off until this computer's own profiles are read", asyn
   expect(screen.getByRole("button", { name: "Apply and restart" }).hasAttribute("disabled")).toBe(
     false,
   );
+});
+
+it("says the cached profiles' latest read failed, and a retry brings Probe and Apply back", async () => {
+  await ensureNamespaces(["settings", "common"]);
+  const home = {
+    id: "proxy_a",
+    name: "Home",
+    base_url: "https://proxy.example",
+    default: true,
+    has_management_key: false,
+    has_api_key: true,
+    access_keys: [],
+    harnesses: [
+      {
+        harness: "codex" as const,
+        config_path: "~/.codex/config.toml",
+        enabled: true,
+        verified: true,
+        note: null,
+        preview: [],
+      },
+    ],
+    capabilities: null,
+  };
+  // An override waits to be applied; the latest profile read failed.
+  resetProxyStoreForTests({
+    profiles: [home],
+    loaded: true,
+    error: { code: "internal", message: "proxy unreadable", hint: null },
+    overridesDirty: { proxy_a: true },
+  });
+  // Opening Providers reads the profiles again, and that read fails too.
+  answers.reply = (body) =>
+    body.type === "list_proxy_profiles"
+      ? Promise.reject(new Error("proxy unreadable"))
+      : new Promise(() => undefined);
+  render(<ProxySettings />);
+  expect(await screen.findByText(/Couldn.t read the CLIProxyAPI profiles again/)).toBeTruthy();
+  expect(screen.getByText(/proxy unreadable/)).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Apply and restart" }).hasAttribute("disabled")).toBe(
+    true,
+  );
+  // The read works this time.
+  answers.reply = (body) =>
+    body.type === "list_proxy_profiles"
+      ? Promise.resolve({ type: "proxy_profiles", profiles: [home] })
+      : new Promise(() => undefined);
+  fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Probe" }).hasAttribute("disabled")).toBe(false),
+  );
+  expect(screen.getByRole("button", { name: "Apply and restart" }).hasAttribute("disabled")).toBe(
+    false,
+  );
+  expect(screen.queryByText(/Couldn.t read the CLIProxyAPI profiles again/)).toBeNull();
 });

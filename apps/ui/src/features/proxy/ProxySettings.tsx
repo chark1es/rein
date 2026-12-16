@@ -1510,6 +1510,24 @@ function ComputerProxy() {
           ) : null}
         </div>
         <p className="desc">{t("proxy.lead", { host })}</p>
+        {error && !loading && profiles.length > 0 ? (
+          // The profiles shown are the last read: say why they are not new,
+          // and offer the read again (Probe and Apply wait for it).
+          <div className="q-banner err mt-2" role="alert">
+            <p className="m-0">{t("proxy.staleProfiles")}</p>
+            <p className="m-0 q-faint">
+              {error.message}
+              {error.hint ? ` ${error.hint}` : ""}
+            </p>
+            <button
+              type="button"
+              className="q-btn secondary mt-2"
+              onClick={() => void proxy.loadProxyProfiles()}
+            >
+              {t("common:tryAgain")}
+            </button>
+          </div>
+        ) : null}
       </div>
 
       {profiles.length === 0 ? (
