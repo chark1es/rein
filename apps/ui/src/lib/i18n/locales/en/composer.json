@@ -29,7 +29,8 @@
     "queue": "Queue",
     "queueHint": "Runs after the current turn",
     "steer": "Steer",
-    "steerHint": "Goes into the running turn now"
+    "steerHint": "Goes into the running turn now",
+    "choiceDefault": "Current default"
   },
   "edit": {
     "title": "Editing a queued message",

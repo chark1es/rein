@@ -29,7 +29,8 @@
     "queue": "キュー",
     "queueHint": "現在のターンの後に実行",
     "steer": "ステア",
-    "steerHint": "実行中のターンに今すぐ送る"
+    "steerHint": "実行中のターンに今すぐ送る",
+    "choiceDefault": "現在の既定"
   },
   "edit": {
     "title": "キュー内のメッセージを編集中",

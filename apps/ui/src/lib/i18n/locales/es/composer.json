@@ -29,7 +29,8 @@
     "queue": "En cola",
     "queueHint": "Se ejecuta después del turno en curso",
     "steer": "Dirigir",
-    "steerHint": "Entra ahora en el turno en curso"
+    "steerHint": "Entra ahora en el turno en curso",
+    "choiceDefault": "Opción predeterminada actual"
   },
   "edit": {
     "title": "Editando un mensaje en cola",

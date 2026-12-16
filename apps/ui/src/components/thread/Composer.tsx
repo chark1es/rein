@@ -14,6 +14,7 @@ import {
 import {
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -461,6 +462,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
    * state re-renders.
    */
   const [phoneExpanded, setPhoneExpanded] = useState(false);
+  /** Names the current default in the phone's Queue / Steer menu. */
+  const choiceDefaultId = useId();
   const phoneExpandedRef = useRef(false);
   /** The text's width in the one-row slot, measured while the row is one. */
   const compactWidth = useRef(0);
@@ -1261,9 +1264,15 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           {sendButton}
         </MenuContextTrigger>
         <MenuContent side="top" align="end" aria-label={t("send.choice")}>
+          {/* The check is for the eye; the current default is named in each
+              row's description for a screen reader. */}
+          <span id={choiceDefaultId} hidden>
+            {t("send.choiceDefault")}
+          </span>
           {(["queue", "steer"] as const).map((action) => (
             <MenuItem
               key={action}
+              aria-describedby={action === defaultAction ? choiceDefaultId : undefined}
               icon={
                 action === "steer" ? (
                   <CornerDownRightIcon strokeWidth={1.5} aria-hidden />

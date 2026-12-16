@@ -4076,6 +4076,17 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
       fireEvent.contextMenu(sendSlot(view), { clientX: 300, clientY: 700 });
     });
     expect(screen.getByRole("menuitem", { name: /Queue/ })).toBeTruthy();
+    // The default is said, not only drawn as a check.
+    const described = (name: RegExp) => {
+      const ids = screen.getByRole("menuitem", { name }).getAttribute("aria-describedby") ?? "";
+      return ids
+        .split(/\s+/)
+        .filter(Boolean)
+        .map((id) => document.getElementById(id)?.textContent ?? "")
+        .join(" ");
+    };
+    expect(described(/Queue/)).toContain("Current default");
+    expect(described(/Steer/)).not.toContain("Current default");
     await act(async () => {
       fireEvent.click(screen.getByRole("menuitem", { name: /Steer/ }));
     });
