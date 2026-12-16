@@ -5,6 +5,8 @@ import type {
   AcpAgentProbe,
   AcpAgentSpec,
   HarnessUpdateEvent,
+  HarnessUpdateOutcome,
+  HarnessUpdateReason,
   HarnessVersionInfo,
   ProtoError,
 } from "@/gen";
@@ -16,9 +18,14 @@ import { ensureHarnessActivity } from "./harnessActivity";
 
 export type HarnessResult = {
   ok: boolean;
+  /** rein's own sentence (the daemon's, in English); the log keeps it under the translated words. */
   message: string;
   /** This app lost track of the update (its connection dropped); not a failure. */
   interrupted?: boolean;
+  /** How an update ended, from a daemon that says (ADR-161). */
+  outcome?: HarnessUpdateOutcome;
+  /** Why it did not update, as a code this app words itself (ADR-161). */
+  reason?: HarnessUpdateReason;
 };
 
 export type HarnessState = {

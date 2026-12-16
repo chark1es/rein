@@ -1052,7 +1052,29 @@
     },
     "installUnknown": "Not installed · rein has no installer for it on this machine",
     "installNeedsNewer": "This machine's rein is too old to install agents from here. Update rein on it first.",
-    "installNeedsAdmin": "Installing needs admin access on this machine."
+    "installNeedsAdmin": "Installing needs admin access on this machine.",
+    "installedVersion": "Installed {{harness}} {{version}}.",
+    "installedPlain": "Installed {{harness}}.",
+    "daemonSaid": "rein on that machine said: {{message}}",
+    "outcome": {
+      "stillOutdated": "Still needs an update",
+      "notFound": "Not found after the update"
+    },
+    "reason": {
+      "permission_denied": "The package manager couldn't write to its global folder (permission denied). It likely belongs to another user, such as root, and rein never uses sudo. Give your user that folder, or reinstall it without sudo.",
+      "password_prompt": "The update asked for an administrator password, and rein never uses sudo. Reinstall it so that your own user owns it.",
+      "homebrew_as_root": "Homebrew won't run as root, which is how rein runs on that machine. Run rein as your own user to update it from here.",
+      "homebrew_behind": "Homebrew doesn't have the newer version yet; it often follows npm by a few days.",
+      "yarn_berry": "That machine's yarn is Yarn 2 or later, which has no global installs. Put Yarn 1 on rein's PATH, or reinstall it with npm.",
+      "pnpm_no_global_bin": "pnpm has no global bin folder for rein there. Run pnpm setup once as the user rein runs as, then try again.",
+      "pnpm_bin_not_on_path": "pnpm 11 keeps global commands in PNPM_HOME/bin, which isn't on the PATH rein runs with there. Run pnpm setup once as the user rein runs as, then restart rein.",
+      "pnpm_release_age": "pnpm installs a release only once it's older than its minimumReleaseAge, and this one is newer. Try again later.",
+      "registry_unreachable": "The package registry couldn't be reached. Check that machine's network, then try again.",
+      "timed_out": "The update ran too long, so rein stopped it. Check again, then try once more.",
+      "turn_running": "A turn started on it while the update waited. Finish or stop the turn, then try again.",
+      "not_runnable": "rein can't update it on that machine."
+    },
+    "updateToLabel": "Update {{harness}} to {{version}}"
   },
   "clonedRepos": {
     "heading": "Cloned repositories",
@@ -1677,7 +1699,14 @@
     "confirmMachineUnknown": "{{name}}",
     "confirmAction": "Update and restart",
     "confirmTitleContinue": "Update and restart?",
-    "confirmBodyContinue": "Updating restarts rein on {{machines}}. Running turns pause, and any harness install still running stops. When it’s back, most continue on their own; the rest wait for you to press Continue."
+    "confirmBodyContinue": "Updating restarts rein on {{machines}}. Running turns pause, and any harness install still running stops. When it’s back, most continue on their own; the rest wait for you to press Continue.",
+    "harnessRun": {
+      "title": "Agents after Update all",
+      "problem": "{{harness}} on {{machine}}: {{why}}",
+      "unresolved": "Didn't hear from {{machines}} in time, so their agents weren't updated.",
+      "thisMachine": "this computer",
+      "dismiss": "Dismiss"
+    }
   },
   "threadRows": {
     "title": "Thread rows",

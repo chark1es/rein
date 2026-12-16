@@ -10,9 +10,20 @@
  */
 
 import { useSyncExternalStore } from "react";
-import { updateHarnessesEverywhere } from "@/features/harnesses/fleetHarnessStore";
+import {
+  type EverywhereResult,
+  eligibleHarnessMachines,
+  THIS_MACHINE,
+  updateHarnessesEverywhere,
+} from "@/features/harnesses/fleetHarnessStore";
+import type { HarnessResult } from "@/features/harnesses/harnessStore";
 import { machineSkip, machineTrustedNow } from "@/features/remote/machineReach";
-import { getRemoteState, remoteUsesFixtures, shellKind } from "@/features/remote/remoteStore";
+import {
+  getRemoteState,
+  onAccountTeardown,
+  remoteUsesFixtures,
+  shellKind,
+} from "@/features/remote/remoteStore";
 import { isRemovedHere } from "@/features/remote/removedMachines";
 import { readyVersion } from "@/features/updates/appUpdateLogic";
 import {
@@ -20,7 +31,7 @@ import {
   holdAppRestart,
   requestAppRestart,
 } from "@/features/updates/appUpdateStore";
-import type { MachineSummary, SelfUpdate } from "@/gen";
+import type { HarnessKind, MachineSummary, SelfUpdate } from "@/gen";
 import { CLIENT_VERSION, ReinClient } from "@/lib/client/client";
 import { DEFAULT_WS_URL, readBootConfig } from "@/lib/client/config";
 import { machineEnabled } from "@/lib/host-switch";
@@ -90,6 +101,12 @@ export type HostUpdatesState = {
   confirm: ConfirmRequest | null;
   /** "Update all" runs. */
   batch: boolean;
+  /**
+   * How the harness part of the last "Update all" went (ADR-161): the runs
+   * that did not update, and the machines that had not answered, so the
+   * machines table says so. `null` until one ran, and once dismissed.
+   */
+  harnessRun: HarnessRunSummary | null;
   /** This desktop app's own machine, as its loopback daemon said. */
   localMachine: string | null;
 };
@@ -102,8 +119,59 @@ const initial: HostUpdatesState = {
   runs: {},
   confirm: null,
   batch: false,
+  harnessRun: null,
   localMachine: null,
 };
+
+/** One harness that an "Update all" did not update. */
+export type HarnessRunProblem = {
+  /** The machine's id, or `THIS_MACHINE` for one on no account. */
+  machineId: string;
+  /** Its name, or `null` for this app's own machine off the account. */
+  name: string | null;
+  harness: HarnessKind;
+  result: HarnessResult;
+};
+
+/** The harness part of an "Update all". */
+export type HarnessRunSummary = {
+  problems: HarnessRunProblem[];
+  /** Names of machines that had not answered, so nothing was sent to them. */
+  unresolved: Array<string | null>;
+};
+
+/** The machine's name for a fleet key. */
+function machineName(key: string): string | null {
+  if (key === THIS_MACHINE) return null;
+  return getRemoteState().machines.find((machine) => machine.id === key)?.name ?? key;
+}
+
+/** What the machines table says about an "Update all"'s harnesses. */
+export function summarizeHarnessRun(result: EverywhereResult): HarnessRunSummary {
+  const problems: HarnessRunProblem[] = [];
+  for (const machine of result.machines) {
+    for (const [harness, run] of Object.entries(machine.results) as Array<
+      [HarnessKind, HarnessResult]
+    >) {
+      if (run.ok) continue;
+      problems.push({
+        machineId: machine.key,
+        name: machineName(machine.key),
+        harness,
+        result: run,
+      });
+    }
+  }
+  return { problems, unresolved: result.unresolved.map(machineName) };
+}
+
+/**
+ * Bumped when the account is left: an "Update all" that started on it stops
+ * before its harness part and before restarting this app.
+ */
+let accountGeneration = 0;
+/** The "Update all" running now, which a second click joins. */
+let batchRun: Promise<BatchOutcome> | null = null;
 
 let state = initial;
 const listeners = new Set<() => void>();
@@ -816,9 +884,20 @@ export function updateAllPlan(): {
  * meanwhile, so no click restarts it first. A "no" to stopping running work
  * cancels all of it, this app's restart included.
  */
-export async function updateAll(): Promise<BatchOutcome> {
-  if (state.batch) return "done";
-  patch({ batch: true });
+export function updateAll(): Promise<BatchOutcome> {
+  // A second click, or "Update all" from another view, joins the one running.
+  if (batchRun) return batchRun;
+  const run = runUpdateAll().finally(() => {
+    if (batchRun === run) batchRun = null;
+  });
+  batchRun = run;
+  return run;
+}
+
+async function runUpdateAll(): Promise<BatchOutcome> {
+  const generation = accountGeneration;
+  const current = () => generation === accountGeneration;
+  patch({ batch: true, harnessRun: null });
   // The person's own "Restart to update" waits too, so this app is last
   // whoever clicks what.
   const release = holdAppRestart();
@@ -826,16 +905,35 @@ export async function updateAll(): Promise<BatchOutcome> {
   try {
     // Known before the targets, so this app's machine is never one.
     await resolveThisAppsMachine();
+    // The machines whose harnesses this run updates, fixed now: a machine
+    // added, or another account signed in meanwhile, gets nothing.
+    const harnessMachines = new Set(eligibleHarnessMachines());
     outcome = await updateMachines(updateAllPlan().targets);
-    if (outcome !== "cancelled") await updateHarnessesEverywhere();
+    if (outcome !== "cancelled" && current()) {
+      const harnesses = await updateHarnessesEverywhere(harnessMachines, current);
+      if (current()) patch({ harnessRun: summarizeHarnessRun(harnesses) });
+    }
   } finally {
-    patch({ batch: false });
+    if (current()) patch({ batch: false });
     release();
   }
-  if (outcome === "cancelled") return outcome;
+  if (outcome === "cancelled" || !current()) return "cancelled";
   if (updateAllPlan().localReady) await requestAppRestart();
   return outcome;
 }
+
+/** The machines table closed the harness summary. */
+export function dismissHarnessRun(): void {
+  if (state.harnessRun) patch({ harnessRun: null });
+}
+
+// Leaving the account: an "Update all" on it sends nothing more and does
+// not restart this app.
+onAccountTeardown(() => {
+  accountGeneration += 1;
+  batchRun = null;
+  if (state.batch || state.harnessRun) patch({ batch: false, harnessRun: null });
+});
 
 /** Clears a finished run's row so the machine shows its version again. */
 export function dismissRun(machineId: string): void {
@@ -858,6 +956,7 @@ export function setLoopbackForTests(next: (() => Promise<LoopbackHello | null>) 
 
 export function resetHostUpdatesForTests(): void {
   state = initial;
+  batchRun = null;
   answerConfirm = null;
   confirmQueue = Promise.resolve();
   asking = null;

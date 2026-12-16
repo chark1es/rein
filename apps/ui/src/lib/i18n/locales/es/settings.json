@@ -1062,7 +1062,29 @@
     },
     "installUnknown": "No instalado · rein no tiene un instalador para él en esta máquina",
     "installNeedsNewer": "El rein de esta máquina es demasiado antiguo para instalar agentes desde aquí. Actualiza primero su rein.",
-    "installNeedsAdmin": "Instalar requiere acceso de administrador en esta máquina."
+    "installNeedsAdmin": "Instalar requiere acceso de administrador en esta máquina.",
+    "installedVersion": "{{harness}} {{version}} instalado.",
+    "installedPlain": "{{harness}} instalado.",
+    "daemonSaid": "rein en esa máquina dijo: {{message}}",
+    "outcome": {
+      "stillOutdated": "Todavía necesita una actualización",
+      "notFound": "No se encontró después de la actualización"
+    },
+    "reason": {
+      "permission_denied": "El gestor de paquetes no pudo escribir en su carpeta global (permiso denegado). Probablemente pertenece a otro usuario, como root, y rein nunca usa sudo. Da esa carpeta a tu usuario o reinstálalo sin sudo.",
+      "password_prompt": "La actualización pidió una contraseña de administrador y rein nunca usa sudo. Reinstálalo para que sea de tu propio usuario.",
+      "homebrew_as_root": "Homebrew no se ejecuta como root, y así es como se ejecuta rein en esa máquina. Ejecuta rein con tu propio usuario para actualizarlo desde aquí.",
+      "homebrew_behind": "Homebrew aún no tiene la versión nueva; suele ir unos días por detrás de npm.",
+      "yarn_berry": "El yarn de esa máquina es Yarn 2 o posterior, que no tiene instalaciones globales. Pon Yarn 1 en el PATH de rein o reinstálalo con npm.",
+      "pnpm_no_global_bin": "pnpm no tiene carpeta global de binarios para rein allí. Ejecuta pnpm setup una vez como el usuario con el que se ejecuta rein y vuelve a intentarlo.",
+      "pnpm_bin_not_on_path": "pnpm 11 guarda los comandos globales en PNPM_HOME/bin, que no está en el PATH con el que se ejecuta rein allí. Ejecuta pnpm setup una vez como ese usuario y reinicia rein.",
+      "pnpm_release_age": "pnpm instala una versión solo cuando es más antigua que su minimumReleaseAge, y esta es más reciente. Vuelve a intentarlo más tarde.",
+      "registry_unreachable": "No se pudo acceder al registro de paquetes. Revisa la red de esa máquina y vuelve a intentarlo.",
+      "timed_out": "La actualización tardó demasiado y rein la detuvo. Vuelve a comprobar e inténtalo otra vez.",
+      "turn_running": "Empezó un turno mientras la actualización esperaba. Termina o detén el turno y vuelve a intentarlo.",
+      "not_runnable": "rein no puede actualizarlo en esa máquina."
+    },
+    "updateToLabel": "Actualizar {{harness}} a {{version}}"
   },
   "clonedRepos": {
     "heading": "Repositorios clonados",
@@ -1701,7 +1723,14 @@
     "confirmMachineUnknown": "{{name}}",
     "confirmAction": "Actualizar y reiniciar",
     "confirmTitleContinue": "¿Actualizar y reiniciar?",
-    "confirmBodyContinue": "Al actualizar se reinicia rein en {{machines}}. Los turnos en ejecución se pausan y las instalaciones de harnesses en curso se detienen. Cuando vuelva, la mayoría continúa sola; el resto espera a que pulses Continuar."
+    "confirmBodyContinue": "Al actualizar se reinicia rein en {{machines}}. Los turnos en ejecución se pausan y las instalaciones de harnesses en curso se detienen. Cuando vuelva, la mayoría continúa sola; el resto espera a que pulses Continuar.",
+    "harnessRun": {
+      "title": "Agentes después de Actualizar todo",
+      "problem": "{{harness}} en {{machine}}: {{why}}",
+      "unresolved": "{{machines}} no respondió a tiempo, así que sus agentes no se actualizaron.",
+      "thisMachine": "este ordenador",
+      "dismiss": "Descartar"
+    }
   },
   "threadRows": {
     "title": "Filas de hilos",

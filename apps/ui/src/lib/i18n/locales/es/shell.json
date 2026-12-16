@@ -763,6 +763,8 @@
     "installed": "{{harness}} instalado",
     "updateFailed": "La actualización de {{harness}} falló",
     "installFailed": "La instalación de {{harness}} falló",
-    "open": "Abrir Ajustes → Harnesses"
+    "open": "Abrir Ajustes → Harnesses",
+    "stillOutdated": "{{harness}} todavía necesita una actualización",
+    "lost": "Se perdió el seguimiento de {{harness}}"
   }
 }

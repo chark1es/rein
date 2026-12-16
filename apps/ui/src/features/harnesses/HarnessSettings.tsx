@@ -80,6 +80,7 @@ import {
   useHarnesses,
   useHarnessVersions,
 } from "./harnessStore";
+import { harnessResultBad, harnessResultDetail, harnessResultText } from "./harnessText";
 
 /** One sentence naming where the row stands; the version numbers sit beside it. */
 export function statusText(row: HarnessVersionInfo): string {
@@ -260,20 +261,23 @@ function UpdateLogDialog({
               : t("harnesses.logTitle", { harness: name })}
           </DialogTitle>
           <DialogDescription
-            className={cn(result && !result.ok && !result.interrupted && "text-destructive")}
+            className={cn(result && harnessResultBad(result) && "text-destructive")}
           >
             {updating
               ? installing
                 ? t("harnesses.installing")
                 : t("harnesses.updating")
               : result
-                ? result.ok || result.interrupted
-                  ? result.message
-                  : `${t("harnesses.failed")} · ${result.message}`
+                ? harnessResultText(result)
                 : install
                   ? t("harnesses.installLogLead")
                   : t("harnesses.logLead")}
           </DialogDescription>
+          {!updating && result && harnessResultDetail(result) ? (
+            <p className="q-muted" style={{ fontSize: 12 }}>
+              {harnessResultDetail(result)}
+            </p>
+          ) : null}
         </DialogHeader>
         <DialogBody>
           <section
@@ -344,7 +348,7 @@ function RowStatus({ row, source }: { row: HarnessVersionInfo; source: RowSource
     return (
       <div className={result.ok ? "s" : "s bad"} role="status">
         {result.ok ? null : <span className="q-harness-dot" aria-hidden />}
-        {result.ok ? result.message : `${t("harnesses.failed")} · ${result.message}`}
+        {harnessResultText(result)}
       </div>
     );
   }
@@ -377,6 +381,10 @@ export function HarnessRow({ row, source }: { row: HarnessVersionInfo; source: R
   // A missing harness gets one Install button. Older daemons cannot be
   // asked; their status line says to update rein there first.
   const canInstall = offer === "available" && source.install !== undefined;
+  // One labelled Update, as T3 Code's provider rows have; the arrow and its
+  // details stay for an update rein cannot run here.
+  const canUpdate = row.update_available && harnessUpdatable(row) && source.allowed;
+  const updating = source.updating;
 
   return (
     <div className="q-harness-row">
@@ -385,11 +393,13 @@ export function HarnessRow({ row, source }: { row: HarnessVersionInfo; source: R
           <div className="t q-harness-name">
             <span>{name}</span>
             {row.installed ? <code className="q-mono q-muted">{row.installed}</code> : null}
-            {row.update_available ? <UpdateAdvisory row={row} source={source} /> : null}
+            {row.update_available && !canUpdate ? (
+              <UpdateAdvisory row={row} source={source} />
+            ) : null}
           </div>
           <RowStatus row={row} source={source} />
         </div>
-        {hasLog || source.updating || installing || canInstall ? (
+        {hasLog || updating || installing || canInstall || canUpdate ? (
           <div className="ctl q-harness-ctl">
             {hasLog || source.updating || installing ? (
               <button
@@ -404,6 +414,26 @@ export function HarnessRow({ row, source }: { row: HarnessVersionInfo; source: R
               >
                 <ScrollTextIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                 {t("harnesses.viewLog")}
+              </button>
+            ) : null}
+            {canUpdate ? (
+              <button
+                type="button"
+                className="q-btn secondary"
+                aria-label={
+                  row.latest
+                    ? t("harnesses.updateToLabel", { harness: name, version: row.latest })
+                    : t("harnesses.updateLabel", { harness: name })
+                }
+                disabled={updating || !source.online}
+                onClick={source.update}
+              >
+                {updating ? (
+                  <LoaderCircleIcon className="q-icon s14 q-spin" strokeWidth={1.5} aria-hidden />
+                ) : (
+                  <DownloadIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+                )}
+                {updating ? t("harnesses.updating") : t("harnesses.update")}
               </button>
             ) : null}
             {canInstall ? (

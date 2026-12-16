@@ -725,6 +725,8 @@
     "installed": "{{harness}} をインストールしました",
     "updateFailed": "{{harness}} のアップデートに失敗しました",
     "installFailed": "{{harness}} のインストールに失敗しました",
-    "open": "設定 → Harness を開く"
+    "open": "設定 → Harness を開く",
+    "stillOutdated": "{{harness}} はまだアップデートが必要です",
+    "lost": "{{harness}} の状況がわからなくなりました"
   }
 }

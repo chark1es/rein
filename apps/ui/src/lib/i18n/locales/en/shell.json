@@ -744,6 +744,8 @@
     "installed": "{{harness}} installed",
     "updateFailed": "{{harness}} update failed",
     "installFailed": "{{harness}} install failed",
-    "open": "Open Settings → Harnesses"
+    "open": "Open Settings → Harnesses",
+    "stillOutdated": "{{harness}} still needs an update",
+    "lost": "Lost track of {{harness}}"
   }
 }

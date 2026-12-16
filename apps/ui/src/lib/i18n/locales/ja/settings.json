@@ -1042,7 +1042,29 @@
     },
     "installUnknown": "未インストール · このマシンでは rein にインストーラーがありません",
     "installNeedsNewer": "このマシンの rein は古いため、ここからエージェントをインストールできません。先に rein をアップデートしてください。",
-    "installNeedsAdmin": "インストールにはこのマシンの管理者アクセスが必要です。"
+    "installNeedsAdmin": "インストールにはこのマシンの管理者アクセスが必要です。",
+    "installedVersion": "{{harness}} {{version}} をインストールしました。",
+    "installedPlain": "{{harness}} をインストールしました。",
+    "daemonSaid": "そのマシンの rein の応答: {{message}}",
+    "outcome": {
+      "stillOutdated": "まだアップデートが必要です",
+      "notFound": "アップデート後に見つかりません"
+    },
+    "reason": {
+      "permission_denied": "パッケージマネージャーがグローバルフォルダーに書き込めませんでした（権限がありません）。root など別のユーザーのものと思われます。rein は sudo を使いません。そのフォルダーを自分のユーザーのものにするか、sudo なしで再インストールしてください。",
+      "password_prompt": "アップデートが管理者パスワードを求めましたが、rein は sudo を使いません。自分のユーザーが所有するように再インストールしてください。",
+      "homebrew_as_root": "Homebrew は root では動きませんが、そのマシンの rein は root で動いています。ここからアップデートするには、rein を自分のユーザーで実行してください。",
+      "homebrew_behind": "Homebrew にはまだ新しいバージョンがありません。npm より数日遅れることがよくあります。",
+      "yarn_berry": "そのマシンの yarn は Yarn 2 以降で、グローバルインストールがありません。rein の PATH に Yarn 1 を置くか、npm で再インストールしてください。",
+      "pnpm_no_global_bin": "そのマシンには rein 用の pnpm グローバル bin フォルダーがありません。rein を実行するユーザーで pnpm setup を一度実行してから、もう一度お試しください。",
+      "pnpm_bin_not_on_path": "pnpm 11 はグローバルコマンドを PNPM_HOME/bin に置きますが、そこは rein の PATH にありません。rein を実行するユーザーで pnpm setup を一度実行し、rein を再起動してください。",
+      "pnpm_release_age": "pnpm は minimumReleaseAge より古いリリースだけをインストールしますが、このリリースはそれより新しいものです。後でもう一度お試しください。",
+      "registry_unreachable": "パッケージレジストリに接続できませんでした。そのマシンのネットワークを確認して、もう一度お試しください。",
+      "timed_out": "アップデートに時間がかかりすぎたため、rein が停止しました。もう一度確認してから再試行してください。",
+      "turn_running": "アップデートの待機中にターンが始まりました。ターンを終えるか停止してから、もう一度お試しください。",
+      "not_runnable": "rein はそのマシンではアップデートできません。"
+    },
+    "updateToLabel": "{{harness}} を {{version}} にアップデート"
   },
   "clonedRepos": {
     "heading": "クローンしたリポジトリ",
@@ -1653,7 +1675,14 @@
     "confirmMachineUnknown": "{{name}}",
     "confirmAction": "アップデートして再起動",
     "confirmTitleContinue": "アップデートして再起動しますか？",
-    "confirmBodyContinue": "アップデートすると {{machines}} の rein が再起動します。実行中のターンは一時停止し、実行中の Harness のインストールは停止します。戻ったあと、ほとんどは自動で続行し、残りは「続行」を押すまで待機します。"
+    "confirmBodyContinue": "アップデートすると {{machines}} の rein が再起動します。実行中のターンは一時停止し、実行中の Harness のインストールは停止します。戻ったあと、ほとんどは自動で続行し、残りは「続行」を押すまで待機します。",
+    "harnessRun": {
+      "title": "すべて更新後のエージェント",
+      "problem": "{{machine}} の {{harness}}: {{why}}",
+      "unresolved": "{{machines}} から時間内に応答がなかったため、そのエージェントは更新されていません。",
+      "thisMachine": "このコンピューター",
+      "dismiss": "閉じる"
+    }
   },
   "threadRows": {
     "title": "スレッドの行",

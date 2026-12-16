@@ -255,27 +255,56 @@ describe("harness rows, as T3 Code lists providers", () => {
     fleet.updateAllOnMachine.mockClear();
   });
 
-  it("puts the version beside the name and the update behind its arrow", async () => {
+  it("puts the version beside the name and one labelled Update in the row, like T3 Code", () => {
     store.state = { ...store.base, rows: [codex, claude] };
     front();
     render(<HarnessSettings />);
 
     expect(screen.getByText("0.172.0")).toBeTruthy();
     expect(screen.getByText("Update available · 0.173.0")).toBeTruthy();
-    // No Update button sits in the row; it lives in the arrow's popover.
-    expect(screen.queryByRole("button", { name: "Update now" })).toBeNull();
-
-    fireEvent.click(screen.getByRole("button", { name: "Codex: Update available, view details" }));
-    expect(await screen.findByText("Install Codex 0.173.0.")).toBeTruthy();
-    // ADR-161: one action, no "or, update manually" command to copy.
+    // ADR-161: one labelled button, no arrow to open first and no
+    // "or, update manually" command to copy.
+    expect(screen.queryByRole("button", { name: /Codex: .*view details/ })).toBeNull();
     expect(screen.queryByText("npm i -g @openai/codex@latest")).toBeNull();
     expect(screen.queryByText("or, update manually using")).toBeNull();
     expect(screen.queryByRole("button", { name: "Copy command" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Update now" }));
+    const update = screen.getByRole("button", { name: "Update Codex to 0.173.0" });
+    expect(update.textContent).toBe("Update");
+    fireEvent.click(update);
     expect(fleet.updateMachineHarness).toHaveBeenCalledWith(THIS_MACHINE, "codex");
 
-    // Claude Code is current: a version, no arrow.
+    // Claude Code is current: a version, nothing to click.
+    expect(screen.queryByRole("button", { name: /Update Claude Code/ })).toBeNull();
     expect(screen.queryByRole("button", { name: /Claude Code: .*view details/ })).toBeNull();
+  });
+
+  /** ADR-161: the daemon's reason code is worded here, its sentence kept under it. */
+  it("words why an update did not update in this app's language", async () => {
+    store.state = { ...store.base, rows: [codex] };
+    front({
+      results: {
+        codex: {
+          ok: false,
+          message: "Codex is still at 0.172.0; 0.173.0 did not install.",
+          outcome: "still_outdated",
+          reason: "homebrew_behind",
+        },
+      },
+      output: { codex: ["==> Upgrading 0 outdated packages"] },
+      lastRun: { codex: "update" },
+    });
+    render(<HarnessSettings />);
+    expect(
+      screen.getByText(
+        "Still needs an update · Homebrew doesn't have the newer version yet; it often follows npm by a few days.",
+      ),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "View the Codex update log" }));
+    expect(
+      await screen.findByText(
+        "rein on that machine said: Codex is still at 0.172.0; 0.173.0 did not install.",
+      ),
+    ).toBeTruthy();
   });
 
   it("says why it cannot update an install, with the command as a detail", async () => {
@@ -298,10 +327,7 @@ describe("harness rows, as T3 Code lists providers", () => {
     store.state = { ...store.base, rows: [pnpm, brew] };
     front();
     render(<HarnessSettings />);
-    fireEvent.click(
-      screen.getByRole("button", { name: "OpenCode: Update available, view details" }),
-    );
-    fireEvent.click(await screen.findByRole("button", { name: "Update now" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Update OpenCode to / }));
     expect(fleet.updateMachineHarness).toHaveBeenCalledWith(THIS_MACHINE, "opencode");
     expect(screen.queryByText("brew upgrade opencode")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Update all" }));
@@ -381,8 +407,7 @@ describe("harness rows, as T3 Code lists providers", () => {
     store.state = { ...store.base, rows: [codex] };
     front({ online: false });
     render(<HarnessSettings />);
-    fireEvent.click(screen.getByRole("button", { name: "Codex: Update available, view details" }));
-    const update = await screen.findByRole("button", { name: "Update now" });
+    const update = screen.getByRole("button", { name: "Update Codex to 0.173.0" });
     expect((update as HTMLButtonElement).disabled).toBe(true);
     expect(screen.queryByRole("button", { name: "Update all" })).toBeNull();
   });
@@ -467,8 +492,8 @@ describe("harness rows, as T3 Code lists providers", () => {
     front({ queued: { codex: true } });
     render(<HarnessSettings />);
     expect(screen.getByText("Waiting for the update before it to finish.")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Codex: Updating…, view details" }));
-    const update = await screen.findByRole("button", { name: "Updating…" });
+    const update = screen.getByRole("button", { name: "Update Codex to 0.173.0" });
+    expect(update.textContent).toBe("Updating…");
     expect((update as HTMLButtonElement).disabled).toBe(true);
   });
 });
@@ -530,10 +555,7 @@ describe("harnesses on every machine (ADR-138)", () => {
     const orion = screen.getByRole("region", { name: "orion" });
     fireEvent.click(within(orion).getByRole("button", { name: "Update all" }));
     expect(fleet.updateAllOnMachine).toHaveBeenCalledWith("orion");
-    fireEvent.click(
-      within(orion).getByRole("button", { name: "Codex: Update available, view details" }),
-    );
-    fireEvent.click(await screen.findByRole("button", { name: "Update now" }));
+    fireEvent.click(within(orion).getByRole("button", { name: "Update Codex to 0.173.0" }));
     expect(fleet.updateMachineHarness).toHaveBeenCalledWith("orion", "codex");
     // The connected machine keeps its ACP agents, named for it.
     expect(screen.getByRole("heading", { name: "Local ACP agents on atlas" })).toBeTruthy();
@@ -705,10 +727,7 @@ describe("harnesses on every machine (ADR-138)", () => {
     };
     render(<HarnessSettings />);
     const orion = screen.getByRole("region", { name: "orion" });
-    fireEvent.click(
-      within(orion).getByRole("button", { name: "Codex: Update available, view details" }),
-    );
-    const update = await screen.findByRole("button", { name: "Update now" });
+    const update = within(orion).getByRole("button", { name: "Update Codex to 0.173.0" });
     expect((update as HTMLButtonElement).disabled).toBe(true);
   });
 

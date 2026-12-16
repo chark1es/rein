@@ -153,6 +153,7 @@ import {
   DAEMON_INSTALL_LIMIT_MS,
   everywherePlan,
   getFleetProviders,
+  INSTALL_STEP_MS,
   installMachineHarness,
   loadMachine,
   providersSkip,
@@ -163,9 +164,11 @@ import {
   UPDATE_STEP_MS,
   updateAllOnMachine,
   updateEverywhere,
+  updateHarnessesEverywhere,
   updateMachineHarness,
   watchProviders,
 } from "./fleetHarnessStore";
+import { harnessLog } from "./harnessLogs";
 
 await ensureNamespaces(["settings"]);
 
@@ -297,8 +300,25 @@ class FakeHost implements HostSession {
       this.installing.add(body.harness);
       return { type: "ack" };
     }
+    if (body.type === "get_harness_setup") {
+      if (this.noSetup) throw new Error("no answer");
+      return {
+        type: "harness_setup",
+        harnesses: this.rows.map((row) => ({
+          harness: row.harness,
+          installed: row.installed !== null,
+          ...(row.installed ? { version: row.installed } : {}),
+          sign_in: "none",
+          ...(this.setupRunning.has(row.harness) ? { running: "install" } : {}),
+        })),
+      };
+    }
     throw new Error(body.type);
   }
+  /** Installs the daemon's setup state reports running. */
+  setupRunning = new Set<HarnessKind>();
+  /** `get_harness_setup` does not answer. */
+  noSetup = false;
   onHostUpdate() {
     return () => {};
   }
@@ -354,6 +374,23 @@ class FakeHost implements HostSession {
   output(harness: HarnessKind, line: string) {
     for (const listener of [...this.events]) {
       listener({ type: "output", harness, stream: "stdout", line });
+    }
+  }
+  /** The update of `harness` ends with a failure the daemon explains. */
+  fail(harness: HarnessKind) {
+    this.installing.delete(harness);
+    this.output(harness, "npm error code EACCES");
+    for (const listener of [...this.events]) {
+      listener({
+        type: "finished",
+        harness,
+        ok: false,
+        message: "The update command exited with code 243.",
+        from_version: "1.0.0",
+        to_version: "1.0.0",
+        outcome: "failed",
+        reason: "permission_denied",
+      });
     }
   }
   finish(harness: HarnessKind) {
@@ -414,6 +451,14 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 async function until(check: () => boolean) {
   for (let index = 0; index < 50 && !check(); index += 1) await tick();
+  expect(check()).toBe(true);
+}
+
+/** Like `until`, over real time: Update all polls each machine every 250 ms. */
+async function eventually(check: () => boolean) {
+  for (let index = 0; index < 150 && !check(); index += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
   expect(check()).toBe(true);
 }
 
@@ -880,12 +925,79 @@ describe("installing on a machine (ADR-161)", () => {
     await until(() => orion.installs().length === 1);
     orion.setStatus("degraded");
     orion.reconnect();
+    // The machine is asked where the install is: not running, not installed.
+    await until(() => machine("orion")?.installing.antigravity === false);
     const entry = machine("orion");
-    expect(entry?.installing.antigravity).toBeFalsy();
     expect(entry?.results.antigravity).toMatchObject({ ok: false, interrupted: true });
     expect(entry?.results.antigravity?.message).toBe(
       i18n.t("settings:harnesses.installInterrupted"),
     );
+  });
+
+  /** `missing()` once its installer ran. */
+  const installedNow = (version: string): HarnessVersionInfo => {
+    const { install: _offer, ...row } = missing();
+    return { ...row, installed: version };
+  };
+
+  it("keeps showing an install the machine still runs after the same session reconnects", async () => {
+    const orion = new FakeHost([missing()]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    void installMachineHarness("orion", "antigravity");
+    await until(() => orion.installs().length === 1);
+    orion.setupRunning.add("antigravity");
+    orion.setStatus("degraded");
+    orion.reconnect();
+    await until(() => orion.sent.some((body) => body.type === "get_harness_setup"));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(machine("orion")?.installing.antigravity).toBe(true);
+    // Its finish then arrives on the new connection.
+    orion.setupRunning.clear();
+    orion.rows = [installedNow("1.0.0")];
+    orion.setup({
+      type: "finished",
+      harness: "antigravity",
+      step: "install",
+      outcome: "done",
+      message: "Installed Antigravity 1.0.0.",
+    });
+    expect(machine("orion")?.results.antigravity).toMatchObject({ ok: true });
+  });
+
+  /** A finish frame dropped on a live connection must not leave Installing for ever. */
+  it("settles a dropped install finish from the machine's setup state after a bounded wait", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const orion = new FakeHost([missing()]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    await installMachineHarness("orion", "antigravity");
+    expect(machine("orion")?.installing.antigravity).toBe(true);
+    // The installer ran to the end; its `finished` never arrived.
+    orion.rows = [installedNow("1.2.3")];
+    await vi.advanceTimersByTimeAsync(INSTALL_STEP_MS);
+    await until(() => machine("orion")?.installing.antigravity === false);
+    expect(machine("orion")?.results.antigravity).toMatchObject({
+      ok: true,
+      message: i18n.t("settings:harnesses.installedVersion", {
+        harness: "Antigravity",
+        version: "1.2.3",
+      }),
+    });
+  });
+
+  it("settles a lost install finish when Check again reads the harness installed", async () => {
+    const orion = new FakeHost([missing()]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    await installMachineHarness("orion", "antigravity");
+    orion.rows = [installedNow("1.2.3")];
+    await loadMachine("orion");
+    await until(() => machine("orion")?.installing.antigravity === false);
+    expect(machine("orion")?.results.antigravity).toMatchObject({ ok: true });
   });
 });
 
@@ -1649,6 +1761,108 @@ describe("a request whose answer is lost", () => {
     await until(() => orion.updates().length === 2);
     expect(orion.updates()).toEqual(["codex", "opencode"]);
     await run;
+  });
+});
+
+describe("Update all harnesses, as one joined run (ADR-161)", () => {
+  it("joins a running Update all instead of returning at once", async () => {
+    const atlas = new FakeHost([row("codex")]);
+    account("atlas", [[summary("atlas"), atlas]]);
+    release = watchProviders();
+    await ready("atlas");
+    let firstDone = false;
+    const first = updateEverywhere().then(() => {
+      firstDone = true;
+    });
+    await until(() => atlas.updates().length === 1);
+    let secondDone = false;
+    const second = updateHarnessesEverywhere(new Set(["atlas"])).then(() => {
+      secondDone = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(secondDone).toBe(false);
+    expect(atlas.updates()).toEqual(["codex"]);
+    atlas.finish("codex");
+    await Promise.all([first, second]);
+    expect(firstDone && secondDone).toBe(true);
+  });
+
+  it("runs the machines that answered by the deadline and names the rest", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const atlas = new FakeHost([row("codex")]);
+    const slow = new FakeHost([row("opencode")]);
+    slow.hold = true;
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("slow"), slow],
+    ]);
+    const run = updateHarnessesEverywhere(new Set(["atlas", "slow"]));
+    await vi.advanceTimersByTimeAsync(CHECK_LIMIT_MS + 500);
+    await until(() => atlas.updates().length === 1);
+    atlas.finish("codex");
+    const result = await run;
+    expect(result.machines.map((machine) => machine.key)).toEqual(["atlas"]);
+    expect(result.unresolved).toEqual(["slow"]);
+    expect(slow.updates()).toEqual([]);
+  });
+
+  it("waits for every harness run on its machines, one started elsewhere included", async () => {
+    const atlas = new FakeHost([row("codex"), row("opencode")]);
+    account("atlas", [[summary("atlas"), atlas]]);
+    release = watchProviders();
+    await ready("atlas");
+    // Update now on the Harnesses page, then Update all in Machines.
+    void updateMachineHarness("atlas", "codex");
+    await until(() => atlas.updates().length === 1);
+    let done = false;
+    const run = updateHarnessesEverywhere(new Set(["atlas"])).then(() => {
+      done = true;
+    });
+    atlas.finish("codex");
+    await until(() => atlas.updates().length === 2);
+    expect(done).toBe(false);
+    atlas.finish("opencode");
+    await run;
+    expect(done).toBe(true);
+  });
+
+  it("returns another machine's failure, and keeps its log after the page is gone", async () => {
+    const atlas = new FakeHost([]);
+    const orion = new FakeHost([row("codex")]);
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("orion"), orion],
+    ]);
+    // No page is open: Update all opens the controllers for its run.
+    const run = updateHarnessesEverywhere(new Set(["atlas", "orion"]));
+    await eventually(() => orion.updates().length === 1);
+    orion.fail("codex");
+    const result = await run;
+    const orionRun = result.machines.find((machine) => machine.key === "orion");
+    expect(orionRun?.results.codex).toMatchObject({
+      ok: false,
+      outcome: "failed",
+      reason: "permission_denied",
+    });
+    // The run's controllers closed with it; its log stays.
+    expect(getFleetProviders().machines.orion).toBeUndefined();
+    expect(harnessLog("orion", "codex")?.lines).toContain("npm error code EACCES");
+    // A page opened later (from the pill) shows it.
+    release = watchProviders();
+    await ready("atlas", "orion");
+    expect(machine("orion")?.results.codex).toMatchObject({ reason: "permission_denied" });
+    expect(machine("orion")?.output.codex).toContain("npm error code EACCES");
+  });
+
+  it("sends nothing once the account it started on was left", async () => {
+    const atlas = new FakeHost([row("codex")]);
+    account("atlas", [[summary("atlas"), atlas]]);
+    let current = true;
+    const run = updateHarnessesEverywhere(new Set(["atlas"]), () => current);
+    current = false;
+    const result = await run;
+    expect(result.machines).toEqual([]);
+    expect(atlas.updates()).toEqual([]);
   });
 });
 

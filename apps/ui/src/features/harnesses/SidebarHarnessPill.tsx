@@ -18,7 +18,9 @@ type PillKey =
   | "harnessPill.installed"
   | "harnessPill.updated"
   | "harnessPill.installFailed"
-  | "harnessPill.updateFailed";
+  | "harnessPill.updateFailed"
+  | "harnessPill.stillOutdated"
+  | "harnessPill.lost";
 
 /** The pill's one line (a `shell` key and its harness), or `null` when there is nothing to show. */
 export function harnessPill(
@@ -38,6 +40,8 @@ export function harnessPill(
     const key = last.kind === "install" ? "harnessPill.installed" : "harnessPill.updated";
     return { key, harness, tone: "done" };
   }
+  if (last.end === "outdated") return { key: "harnessPill.stillOutdated", harness, tone: "failed" };
+  if (last.end === "lost") return { key: "harnessPill.lost", harness, tone: "failed" };
   const key = last.kind === "install" ? "harnessPill.installFailed" : "harnessPill.updateFailed";
   return { key, harness, tone: "failed" };
 }

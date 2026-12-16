@@ -1042,7 +1042,29 @@
     },
     "installUnknown": "未安装 · rein 在这台机器上没有它的安装程序",
     "installNeedsNewer": "这台机器上的 rein 版本太旧，无法从这里安装智能体。请先更新它的 rein。",
-    "installNeedsAdmin": "安装需要这台机器的管理员权限。"
+    "installNeedsAdmin": "安装需要这台机器的管理员权限。",
+    "installedVersion": "已安装 {{harness}} {{version}}。",
+    "installedPlain": "已安装 {{harness}}。",
+    "daemonSaid": "那台机器上的 rein 返回：{{message}}",
+    "outcome": {
+      "stillOutdated": "仍需要更新",
+      "notFound": "更新后找不到它"
+    },
+    "reason": {
+      "permission_denied": "包管理器无法写入它的全局文件夹（权限被拒绝）。该文件夹可能属于其他用户（例如 root），而 rein 从不使用 sudo。请把该文件夹交给你的用户，或不用 sudo 重新安装。",
+      "password_prompt": "更新要求输入管理员密码，而 rein 从不使用 sudo。请重新安装，使其归你自己的用户所有。",
+      "homebrew_as_root": "Homebrew 不能以 root 运行，而那台机器上的 rein 正是以 root 运行。请用你自己的用户运行 rein，再从这里更新。",
+      "homebrew_behind": "Homebrew 还没有新版本；它通常比 npm 晚几天。",
+      "yarn_berry": "那台机器上的 yarn 是 Yarn 2 或更高版本，不支持全局安装。请把 Yarn 1 放到 rein 的 PATH 中，或改用 npm 重新安装。",
+      "pnpm_no_global_bin": "那台机器上的 pnpm 没有供 rein 使用的全局 bin 文件夹。请以运行 rein 的用户执行一次 pnpm setup，然后重试。",
+      "pnpm_bin_not_on_path": "pnpm 11 把全局命令放在 PNPM_HOME/bin，而它不在 rein 运行时的 PATH 中。请以运行 rein 的用户执行一次 pnpm setup，然后重启 rein。",
+      "pnpm_release_age": "pnpm 只安装早于 minimumReleaseAge 的版本，而这个版本太新。请稍后再试。",
+      "registry_unreachable": "无法连接软件包仓库。请检查那台机器的网络，然后重试。",
+      "timed_out": "更新运行时间过长，rein 已将其停止。请重新检查后再试一次。",
+      "turn_running": "更新等待期间有轮次开始了。请完成或停止该轮次，然后重试。",
+      "not_runnable": "rein 无法在那台机器上更新它。"
+    },
+    "updateToLabel": "将 {{harness}} 更新到 {{version}}"
   },
   "clonedRepos": {
     "heading": "克隆的仓库",
@@ -1653,7 +1675,14 @@
     "confirmMachineUnknown": "{{name}}",
     "confirmAction": "更新并重启",
     "confirmTitleContinue": "更新并重启？",
-    "confirmBodyContinue": "更新会重启 {{machines}} 上的 rein。正在运行的轮次会暂停，正在进行的 Harness 安装会停止。恢复后，大多数会自动继续，其余的会等你点按“继续”。"
+    "confirmBodyContinue": "更新会重启 {{machines}} 上的 rein。正在运行的轮次会暂停，正在进行的 Harness 安装会停止。恢复后，大多数会自动继续，其余的会等你点按“继续”。",
+    "harnessRun": {
+      "title": "全部更新后的智能体",
+      "problem": "{{machine}} 上的 {{harness}}：{{why}}",
+      "unresolved": "没有及时收到 {{machines}} 的回应，因此它们的智能体未更新。",
+      "thisMachine": "这台电脑",
+      "dismiss": "关闭"
+    }
   },
   "threadRows": {
     "title": "会话行",

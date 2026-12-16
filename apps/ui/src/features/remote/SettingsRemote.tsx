@@ -22,6 +22,7 @@ import { LoadingAnnouncement, Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Tip } from "@/components/ui/tooltip";
 import {
+  HarnessRunNotice,
   HostUpdateConfirm,
   HostVersionAction,
   HostVersionCell,
@@ -437,6 +438,7 @@ export function MachineRows({
           })}
         </tbody>
       </table>
+      <HarnessRunNotice />
       <ConfirmDialog
         open={confirming !== null}
         title={t("hosts.switch.confirmTitle", { name: confirming?.name ?? "" })}

@@ -8,7 +8,9 @@ import { ensureNamespaces, setLocalePreference } from "@/lib/i18n";
 
 // "Update all" also updates every machine's harnesses (ADR-161); not under test here.
 vi.mock("@/features/harnesses/fleetHarnessStore", () => ({
-  updateHarnessesEverywhere: async () => undefined,
+  THIS_MACHINE: "@this",
+  eligibleHarnessMachines: () => [],
+  updateHarnessesEverywhere: async () => ({ machines: [], unresolved: [] }),
 }));
 vi.mock("@/lib/store/appStore", () => ({
   getState: () => ({ connection: { status: "offline" }, serverVersion: null, selfUpdate: null }),

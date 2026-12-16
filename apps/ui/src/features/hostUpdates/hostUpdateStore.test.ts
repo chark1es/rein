@@ -36,10 +36,19 @@ const app = vi.hoisted(() => ({
   available: null as string | null,
   /** When the page's own connection last said what it offers (hello or push). */
   selfUpdateAt: null as number | null,
+  /** The machines the last harness phase was kept to. */
+  harnessOnly: null as ReadonlySet<string> | null,
+  /** What the harness phase returns. */
+  harnessResult: null as unknown,
+  /** Leaving the account. */
+  teardowns: [] as Array<() => void>,
 }));
 
 vi.mock("@/features/remote/remoteStore", () => ({
-  onAccountTeardown: () => () => undefined,
+  onAccountTeardown: (teardown: () => void) => {
+    app.teardowns.push(teardown);
+    return () => undefined;
+  },
   getRemoteState: () => ({
     ...remote,
     verified: remote.verified ?? {
@@ -78,8 +87,13 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 // "Update all" runs every machine's harness updates after rein (ADR-161).
 vi.mock("@/features/harnesses/fleetHarnessStore", () => ({
-  updateHarnessesEverywhere: async () => {
+  THIS_MACHINE: "@this",
+  eligibleHarnessMachines: () => ["@this", ...remote.machines.map((machine) => machine.id)],
+  updateHarnessesEverywhere: async (only: ReadonlySet<string>, current: () => boolean) => {
+    if (!current()) return { machines: [], unresolved: [] };
     app.order.push("harnesses");
+    app.harnessOnly = only;
+    return app.harnessResult ?? { machines: [], unresolved: [] };
   },
 }));
 vi.mock("@/features/updates/appUpdateStore", () => ({
@@ -286,6 +300,8 @@ beforeEach(() => {
   app.serverVersion = null;
   app.available = null;
   app.selfUpdateAt = null;
+  app.harnessOnly = null;
+  app.harnessResult = null;
   remote.machines = [];
   remote.activeMachineId = null;
   remote.unlinked = new Set();
@@ -582,6 +598,78 @@ describe("updating machines", () => {
     expect(app.order.slice(2)).toEqual(["harnesses", "local"]);
     expect(app.held).toBe(0);
     expect(current.sent.some((body) => body.type === "prepare_host_update")).toBe(false);
+  });
+
+  /** ADR-161: a second Update all joins the first instead of returning at once. */
+  it("joins a running Update all", async () => {
+    const orion = new FakeMachine("orion", "2.1.0");
+    fleetOf(orion);
+    await probeMachines(true);
+    const first = updateAll();
+    const second = updateAll();
+    expect(second).toBe(first);
+    await until(() => orion.sent.some((body) => body.type === "prepare_host_update"));
+    orion.emit({ stage: "ready_to_install", target_version: "2.2.0" });
+    await until(() => orion.commits().length === 1);
+    orion.restart("2.2.0");
+    await first;
+    expect(app.order.filter((step) => step === "harnesses")).toHaveLength(1);
+    // Kept to the machines eligible when it started.
+    expect([...(app.harnessOnly ?? [])].sort()).toEqual(["@this", "m-orion"]);
+  });
+
+  /** ADR-161: leaving the account mid-run sends nothing more and restarts nothing. */
+  it("stops before the harnesses and this app's restart when the account is left", async () => {
+    downloaded("2.2.0");
+    const orion = new FakeMachine("orion", "2.1.0");
+    fleetOf(orion);
+    await probeMachines(true);
+    const all = updateAll();
+    await until(() => orion.sent.some((body) => body.type === "prepare_host_update"));
+    for (const teardown of app.teardowns) teardown();
+    orion.emit({ stage: "ready_to_install", target_version: "2.2.0" });
+    await until(() => orion.commits().length === 1);
+    orion.restart("2.2.0");
+    expect(await all).toBe("cancelled");
+    expect(app.order).not.toContain("harnesses");
+    expect(app.order).not.toContain("local");
+    expect(app.held).toBe(0);
+  });
+
+  /** ADR-161: what the harness phase did not update stays on the machines table. */
+  it("keeps the harnesses Update all did not update, and the machines it did not hear", async () => {
+    const orion = new FakeMachine("orion", "2.1.0");
+    fleetOf(orion);
+    await probeMachines(true);
+    app.harnessResult = {
+      machines: [
+        {
+          key: "m-orion",
+          results: {
+            codex: { ok: false, message: "x", outcome: "failed", reason: "permission_denied" },
+            opencode: { ok: true, message: "Updated." },
+          },
+        },
+      ],
+      unresolved: ["@this"],
+    };
+    const all = updateAll();
+    await until(() => orion.sent.some((body) => body.type === "prepare_host_update"));
+    orion.emit({ stage: "ready_to_install", target_version: "2.2.0" });
+    await until(() => orion.commits().length === 1);
+    orion.restart("2.2.0");
+    await all;
+    expect(getHostUpdates().harnessRun).toEqual({
+      problems: [
+        {
+          machineId: "m-orion",
+          name: "orion",
+          harness: "codex",
+          result: { ok: false, message: "x", outcome: "failed", reason: "permission_denied" },
+        },
+      ],
+      unresolved: [null],
+    });
   });
 
   it("stops turns only on the machines the person agreed about", async () => {

@@ -725,6 +725,8 @@
     "installed": "{{harness}} 已安装",
     "updateFailed": "{{harness}} 更新失败",
     "installFailed": "{{harness}} 安装失败",
-    "open": "打开 设置 → Harness"
+    "open": "打开 设置 → Harness",
+    "stillOutdated": "{{harness}} 仍需要更新",
+    "lost": "已无法跟踪 {{harness}}"
   }
 }

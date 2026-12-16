@@ -1,17 +1,28 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("@/lib/store/appStore", () => ({ onClientChange: () => () => undefined }));
+const readyListeners = new Set<() => void>();
+vi.mock("@/lib/store/appStore", () => ({
+  onClientChange: () => () => undefined,
+  onConnectionReady: (listener: () => void) => {
+    readyListeners.add(listener);
+    return () => readyListeners.delete(listener);
+  },
+}));
 
 import { ensureNamespaces, i18n } from "@/lib/i18n";
 import {
   applySetupFrame,
   applyUpdateFrame,
   dismissHarnessActivity,
+  ensureHarnessActivity,
   FINISHED_VISIBLE_MS,
   getHarnessActivity,
   type HarnessActivity,
+  RUN_UNHEARD_MS,
   resetHarnessActivityForTests,
+  setActivityMachine,
 } from "./harnessActivity";
+import { clearHarnessLogs, harnessLog } from "./harnessLogs";
 import { harnessPill } from "./SidebarHarnessPill";
 
 await ensureNamespaces(["shell"]);
@@ -43,12 +54,21 @@ describe("the sidebar's harness pill (ADR-161)", () => {
         last: null,
       }),
     ).toBe("Updating agents…");
-    expect(text({ running: [], last: { harness: "codex", kind: "update", ok: true } })).toBe(
-      "Codex updated",
-    );
     expect(
-      text({ running: [], last: { harness: "antigravity", kind: "install", ok: false } }),
+      text({ running: [], last: { harness: "codex", kind: "update", ok: true, end: "done" } }),
+    ).toBe("Codex updated");
+    expect(
+      text({
+        running: [],
+        last: { harness: "antigravity", kind: "install", ok: false, end: "failed" },
+      }),
     ).toBe("Antigravity install failed");
+    expect(
+      text({ running: [], last: { harness: "codex", kind: "update", ok: false, end: "outdated" } }),
+    ).toBe("Codex still needs an update");
+    expect(
+      text({ running: [], last: { harness: "codex", kind: "update", ok: false, end: "lost" } }),
+    ).toBe("Lost track of Codex");
     expect(text({ running: [], last: null })).toBeNull();
   });
 
@@ -69,6 +89,7 @@ describe("the sidebar's harness pill (ADR-161)", () => {
       harness: "antigravity",
       kind: "install",
       ok: false,
+      end: "failed",
     });
     // A failure stays until it is opened.
     vi.advanceTimersByTime(FINISHED_VISIBLE_MS * 2);
@@ -88,8 +109,76 @@ describe("the sidebar's harness pill (ADR-161)", () => {
       from_version: "1",
       to_version: "2",
     });
-    expect(getHarnessActivity().last).toEqual({ harness: "codex", kind: "update", ok: true });
+    expect(getHarnessActivity().last).toEqual({
+      harness: "codex",
+      kind: "update",
+      ok: true,
+      end: "done",
+    });
     vi.advanceTimersByTime(FINISHED_VISIBLE_MS);
     expect(getHarnessActivity().last).toBeNull();
+  });
+
+  /** ADR-161: an update that changed nothing is never shown as updated. */
+  it("says an update that changed nothing still needs doing, and keeps saying it", () => {
+    applyUpdateFrame({ type: "output", harness: "codex", stream: "stdout", line: "x" });
+    applyUpdateFrame({
+      type: "finished",
+      harness: "codex",
+      ok: false,
+      message: "Codex is still at 1.",
+      from_version: "1",
+      to_version: "1",
+      outcome: "still_outdated",
+      reason: "homebrew_behind",
+    });
+    expect(text(getHarnessActivity())).toBe("Codex still needs an update");
+    vi.advanceTimersByTime(FINISHED_VISIBLE_MS * 2);
+    expect(text(getHarnessActivity())).toBe("Codex still needs an update");
+  });
+
+  /** A finish lost while the connection was down does not spin for ever. */
+  it("settles a run when the same connection comes back", () => {
+    ensureHarnessActivity();
+    applySetupFrame({ type: "started", harness: "antigravity", step: "install", command: "x" });
+    expect(text(getHarnessActivity())).toBe("Installing Antigravity…");
+    for (const listener of [...readyListeners]) listener();
+    expect(getHarnessActivity().running).toEqual([]);
+    expect(text(getHarnessActivity())).toBe("Lost track of Antigravity");
+  });
+
+  /** A finish dropped on a live connection: the pill settles past the daemon's limit. */
+  it("settles a run whose end never comes", () => {
+    applyUpdateFrame({ type: "output", harness: "codex", stream: "stdout", line: "x" });
+    vi.advanceTimersByTime(RUN_UNHEARD_MS - 1);
+    expect(getHarnessActivity().running).toHaveLength(1);
+    vi.advanceTimersByTime(1);
+    expect(getHarnessActivity().running).toEqual([]);
+    expect(text(getHarnessActivity())).toBe("Lost track of Codex");
+  });
+
+  /** The pill can open a run's log after the page that streamed it is gone. */
+  it("keeps the front machine's logs apart from any page", () => {
+    clearHarnessLogs();
+    setActivityMachine(() => "m-front");
+    applyUpdateFrame({
+      type: "output",
+      harness: "codex",
+      stream: "stdout",
+      line: "npm error EACCES",
+    });
+    applyUpdateFrame({
+      type: "finished",
+      harness: "codex",
+      ok: false,
+      message: "exited with code 243",
+      from_version: "1",
+      to_version: "1",
+      outcome: "failed",
+      reason: "permission_denied",
+    });
+    const log = harnessLog("m-front", "codex");
+    expect(log?.lines).toEqual(["npm error EACCES"]);
+    expect(log?.result).toMatchObject({ ok: false, reason: "permission_denied" });
   });
 });
