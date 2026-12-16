@@ -34,6 +34,8 @@ const TTL: Duration = Duration::from_secs(180);
 enum Request {
     Options {
         repo: String,
+        #[serde(default)]
+        harness: Option<rein_protocol::HarnessKind>,
     },
     Chunk {
         id: String,
@@ -89,6 +91,7 @@ impl SubagentManager {
         if meta.agent_id.is_some() {
             return Err(Failure::Harness);
         }
+        let harness = meta.harness;
         let repo =
             tokio::task::spawn_blocking(move || git::repository(Path::new(&meta.workspace_path)))
                 .await
@@ -106,7 +109,13 @@ impl SubagentManager {
                 async move {
                     let (projects, reason) = match self
                         .inner
-                        .move_call(&computer, Request::Options { repo })
+                        .move_call(
+                            &computer,
+                            Request::Options {
+                                repo,
+                                harness: Some(harness),
+                            },
+                        )
                         .await
                     {
                         Ok(Answer::Projects(projects)) if projects.is_empty() => return None,
@@ -233,7 +242,13 @@ impl Inner {
         .await
         .map_err(|_| Failure::Git)??;
         match self
-            .move_call(&attempt.computer, Request::Options { repo: repo.clone() })
+            .move_call(
+                &attempt.computer,
+                Request::Options {
+                    repo: repo.clone(),
+                    harness: Some(conversation.harness),
+                },
+            )
             .await?
         {
             Answer::Projects(projects) if projects.iter().any(|p| p.id == project) => {}
@@ -399,11 +414,19 @@ impl Inner {
         let request: Request =
             serde_json::from_value(params["request"].clone()).map_err(|_| unknown())?;
         let answer = match request {
-            Request::Options { repo } => self
-                .matching(&repo)
-                .await
-                .map(Answer::Projects)
-                .unwrap_or_else(Answer::Refused),
+            Request::Options { repo, harness } => match self.matching(&repo).await {
+                Err(reason) => Answer::Refused(reason),
+                Ok(projects) => {
+                    if !projects.is_empty()
+                        && let Some(kind) = harness
+                        && let Err(reason) = self.threads.check_move_harness(kind).await
+                    {
+                        Answer::Refused(reason)
+                    } else {
+                        Answer::Projects(projects)
+                    }
+                }
+            },
             request => {
                 let id = match &request {
                     Request::Options { .. } => unreachable!(),

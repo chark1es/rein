@@ -242,3 +242,50 @@ async fn thread_move_forks_and_side_chats_inherit_the_project() {
     }
     manager.shutdown().await;
 }
+
+#[tokio::test]
+async fn thread_move_unconfirmed_harness_never_claims_the_thread() {
+    let workspace = tempfile::tempdir().unwrap();
+    let host = HostId::new("laptop");
+    let source = open_test_manager(FakeHarness::new(), host.clone()).await;
+    let mut events = source.subscribe();
+    let id = source
+        .create_thread(new_thread(host, workspace.path(), "start"))
+        .await
+        .unwrap()
+        .thread_id;
+    next_turn_status(&mut events).await;
+    source.set_thread_moves_enabled(true).await.unwrap();
+    let slow = FakeHarness::new();
+    slow.account_limits().time_out_detect(true);
+    for (adapter, reason) in [
+        (FakeHarness::undetected(), MoveFailure::HarnessMissing),
+        (slow, MoveFailure::HarnessTimeout),
+    ] {
+        let dest = open_test_manager(adapter, HostId::new("studio")).await;
+        dest.set_thread_moves_enabled(true).await.unwrap();
+        source.begin_move(&id, attempt("failed")).await.unwrap();
+        let (_, conversation) = source.export_move(&id).await.unwrap();
+        let snapshot = Default::default();
+        let result = dest
+            .accept_move("move:laptop:failed", "/project", snapshot, conversation)
+            .await;
+        assert_eq!(result, Err(reason));
+        assert!(
+            dest.move_receipt("move:laptop:failed")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        source
+            .set_departure(&id, "failed", Some(result))
+            .await
+            .unwrap();
+        dest.shutdown().await;
+    }
+    source
+        .send_message(&id, "stay".into(), vec![])
+        .await
+        .unwrap();
+    source.shutdown().await;
+}

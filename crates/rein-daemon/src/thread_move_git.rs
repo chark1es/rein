@@ -171,6 +171,7 @@ pub(crate) fn pack(dir: &Path, repo: &str) -> Result<(String, Vec<u8>), Failure>
     ))
 }
 
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct Snapshot {
     pub head: String,
     pub branch: String,

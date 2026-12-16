@@ -2298,6 +2298,7 @@ async fn a_follow_up_after_an_offline_stop_is_confirmed() {
 async fn thread_move_has_one_live_copy_across_two_noise_daemons() {
     use rein_protocol::MovePhase;
     let (harness, prompts) = FakeHarness::new().with_sent_prompts();
+    let detection = harness.account_limits();
     let (studio, laptop, _a, _b) = pair_with(vec![harness]).await;
     for (here, there) in [(&studio, &laptop), (&laptop, &studio)] {
         let mut peer = there.as_peer();
@@ -2358,6 +2359,14 @@ async fn thread_move_has_one_live_copy_across_two_noise_daemons() {
     std::fs::write(source.join("untracked"), [0, 255, 1]).unwrap();
     let id = create_parent(&laptop, source).await;
     laptop.manager.pin_thread(&id, None).await.unwrap();
+    detection.time_out_detect(true);
+    let unavailable = laptop.subagents.thread_move_options(&id).await.unwrap();
+    assert_eq!(
+        unavailable[0].reason,
+        Some(rein_protocol::MoveFailure::HarnessTimeout)
+    );
+    assert!(unavailable[0].projects.is_empty());
+    detection.time_out_detect(false);
     let options = laptop.subagents.thread_move_options(&id).await.unwrap();
     assert_eq!(options.len(), 1);
     let target = &options[0];

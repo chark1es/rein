@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 /// host-specific overrides, approvals, credentials, or pending prompts.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Conversation {
-    harness: HarnessKind,
+    pub(crate) harness: HarnessKind,
     model: String,
     title: String,
     created: DateTime<Utc>,
@@ -343,6 +343,22 @@ impl ThreadManager {
             .map_err(|err| ManagerError::Internal(err.to_string()))
     }
 
+    /// A registered adapter alone says nothing about the CLI on this computer.
+    pub(crate) async fn check_move_harness(&self, harness: HarnessKind) -> Result<(), MoveFailure> {
+        if harness == HarnessKind::Acp {
+            return Err(MoveFailure::Harness);
+        }
+        let catalog = self.inner.harnesses.clone();
+        match tokio::task::spawn_blocking(move || catalog.detect_install(harness))
+            .await
+            .map_err(|_| MoveFailure::Interrupted)?
+        {
+            rein_harness::Detection::Installed(_) => Ok(()),
+            rein_harness::Detection::Missing => Err(MoveFailure::HarnessMissing),
+            rein_harness::Detection::TimedOut => Err(MoveFailure::HarnessTimeout),
+        }
+    }
+
     pub(crate) async fn accept_move(
         &self,
         key: &str,
@@ -354,11 +370,7 @@ impl ThreadManager {
         if !self.thread_moves_enabled().await {
             return Err(MoveFailure::Disabled);
         }
-        if self.inner.harnesses.get(conversation.harness).is_none()
-            || conversation.harness == HarnessKind::Acp
-        {
-            return Err(MoveFailure::Harness);
-        }
+        self.check_move_harness(conversation.harness).await?;
         if let Some(group) = &conversation.group {
             group
                 .group()
