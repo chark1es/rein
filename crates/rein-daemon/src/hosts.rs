@@ -477,10 +477,27 @@ pub fn is_wsl() -> bool {
 /// How long `wsl.exe -l -q` may take.
 const WSL_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Whether a WSL distribution name belongs to an internal container or VM
+/// helper rather than a user Linux distribution (ADR-164).
+///
+/// Kept as one rule so Windows host discovery and the desktop shell skip the
+/// same non-user distributions (`docker-desktop`, `docker-desktop-data`,
+/// `rancher-desktop*`, `podman-machine*`).
+pub fn is_internal_wsl_distro(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "docker-desktop"
+        || lower.starts_with("docker-desktop-")
+        || lower == "rancher-desktop"
+        || lower.starts_with("rancher-desktop-")
+        || lower == "podman-machine"
+        || lower.starts_with("podman-machine-")
+}
+
 /// Lists installed WSL distributions via `wsl.exe -l -q` on Windows.
 ///
 /// `wsl.exe` writes UTF-16LE on most builds and UTF-8 on some, so the decoder
-/// sniffs NUL bytes instead of assuming either.
+/// sniffs NUL bytes instead of assuming either. Internal container helper
+/// distributions are filtered out.
 pub fn windows_wsl_distros() -> Vec<String> {
     if !cfg!(windows) {
         return Vec::new();
@@ -497,10 +514,17 @@ pub fn windows_wsl_distros() -> Vec<String> {
     let Ok(output) = output else {
         return Vec::new();
     };
-    let text = decode_wsl_output(&output.stdout);
+    parse_wsl_quiet_list(&output.stdout)
+}
+
+/// Parses `wsl.exe -l -q` output, skipping blank lines and internal helper
+/// distributions.
+pub fn parse_wsl_quiet_list(bytes: &[u8]) -> Vec<String> {
+    let text = decode_wsl_output(bytes);
     text.lines()
-        .map(|line| line.trim_matches(|c: char| c == '\0' || c.is_whitespace()))
+        .map(|line| line.trim_matches(|c: char| c == '\0' || c == '\u{feff}' || c.is_whitespace()))
         .filter(|line| !line.is_empty())
+        .filter(|line| !is_internal_wsl_distro(line))
         .map(str::to_owned)
         .collect()
 }
@@ -596,6 +620,43 @@ mod tests {
             .collect();
         assert_eq!(decode_wsl_output(&units), text);
         assert_eq!(decode_wsl_output(b"Ubuntu\n"), "Ubuntu\n");
+    }
+
+    #[test]
+    fn internal_wsl_distros_are_filtered_out() {
+        for internal in [
+            "docker-desktop",
+            "docker-desktop-data",
+            "Docker-Desktop",
+            "rancher-desktop",
+            "rancher-desktop-data",
+            "podman-machine-default",
+            "Podman-Machine-2",
+        ] {
+            assert!(
+                is_internal_wsl_distro(internal),
+                "expected internal: {internal}"
+            );
+        }
+        for user in [
+            "Ubuntu",
+            "Ubuntu-24.04",
+            "Debian",
+            "Arch",
+            "docker-dev",
+            "rein-test-1",
+        ] {
+            assert!(
+                !is_internal_wsl_distro(user),
+                "expected user distro: {user}"
+            );
+        }
+        let raw = "\u{feff}Debian\r\ndocker-desktop\r\ndocker-desktop-data\r\nUbuntu\r\nrancher-desktop\r\npodman-machine-default\r\n";
+        let utf16: Vec<u8> = raw
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        assert_eq!(parse_wsl_quiet_list(&utf16), vec!["Debian", "Ubuntu"]);
     }
 
     #[test]
