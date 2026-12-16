@@ -32,7 +32,11 @@ vi.mock("@/lib/store/appStore", () => ({
 
 import { Toaster } from "@/components/ui/sonner";
 import { clientProto } from "@/lib/client/errors";
-import { PhoneReconnectToast, RECONNECT_TOAST_AFTER_MS } from "./ReconnectToast";
+import {
+  forgetReconnectToast,
+  PhoneReconnectToast,
+  RECONNECT_TOAST_AFTER_MS,
+} from "./ReconnectToast";
 
 function connection(next: Partial<ConnectionSnapshot>): void {
   mock.state.connection = {
@@ -84,6 +88,7 @@ beforeEach(() => {
   vi.useFakeTimers({ shouldAdvanceTime: false });
   online();
   mock.reconnectNow.mockReset();
+  forgetReconnectToast();
 });
 
 afterEach(() => {
@@ -169,27 +174,79 @@ describe("the phone's reconnect toast (ADR-160)", () => {
     expect(shown(TITLE)).toBeNull();
   });
 
-  it("says Retry now once the phone's network is back and the computer still isn't", async () => {
+  it("follows the cause within one outage: Retry now comes and goes with the network", async () => {
     const onLine = vi.spyOn(window.navigator, "onLine", "get").mockReturnValue(false);
     try {
+      const downSince = Date.now() - RECONNECT_TOAST_AFTER_MS - 1_000;
       const view = render(shell());
-      connection({ downSince: Date.now() - RECONNECT_TOAST_AFTER_MS - 1_000 });
+      connection({ downSince });
       view.rerender(shell());
       await settle();
-      expect(screen.getByText("This device is offline · rein keeps trying")).toBeTruthy();
+      expect(shown(TITLE)?.textContent).toContain("This device is offline · rein keeps trying");
+      expect(shown(TITLE)?.querySelector("[data-action]")).toBeNull();
 
+      // The same outage: the network is back, the computer still isn't. The
+      // client gets a fresh try first, so the toast waits again.
       onLine.mockReturnValue(true);
-      window.dispatchEvent(new Event("online"));
-      connection({ downSince: Date.now() - RECONNECT_TOAST_AFTER_MS - 2_000, attempt: 4 });
+      act(() => {
+        window.dispatchEvent(new Event("online"));
+      });
+      connection({ downSince, attempt: 4 });
       view.rerender(shell());
       await settle();
-      const toast = shown(TITLE);
-      expect(toast?.textContent).not.toContain("This device is offline");
-      expect(toast?.textContent).toContain("rein keeps trying");
-      expect(toast?.querySelector("[data-action]")?.textContent).toBe("Retry now");
+      expect(shown(TITLE)).toBeNull();
+      await act(() => vi.advanceTimersByTimeAsync(RECONNECT_TOAST_AFTER_MS));
+      await settle();
+      expect(shown(TITLE)?.textContent).not.toContain("This device is offline");
+      expect(shown(TITLE)?.textContent).toContain("rein keeps trying");
+      expect(shown(TITLE)?.querySelector("[data-action]")?.textContent).toBe("Retry now");
+
+      // And the network goes again: Retry now goes with it.
+      onLine.mockReturnValue(false);
+      act(() => {
+        window.dispatchEvent(new Event("offline"));
+      });
+      connection({ downSince, attempt: 5 });
+      view.rerender(shell());
+      await settle();
+      expect(shown(TITLE)?.textContent).toContain("This device is offline");
+      expect(shown(TITLE)?.querySelector("[data-action]")).toBeNull();
     } finally {
       onLine.mockRestore();
     }
+  });
+
+  it("waits again after the bar's Retry sets a stopped client going", async () => {
+    const downSince = Date.now() - 3 * RECONNECT_TOAST_AFTER_MS;
+    const view = render(shell());
+    // Stopped retrying: the bar's, not the toast's.
+    connection({ status: "offline", downSince, error: clientProto("internal", "noAnswer") });
+    view.rerender(shell());
+    await settle();
+    expect(shown(TITLE)).toBeNull();
+
+    // Retry now on the bar: connecting again, down since long ago.
+    connection({ status: "connecting", attempt: 0, downSince });
+    view.rerender(shell());
+    await settle();
+    expect(shown(TITLE)).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(RECONNECT_TOAST_AFTER_MS));
+    await settle();
+    expect(shown(TITLE)).not.toBeNull();
+  });
+
+  it("keeps a closed toast closed when the phone layout comes back", async () => {
+    const downSince = Date.now() - RECONNECT_TOAST_AFTER_MS - 1_000;
+    connection({ downSince });
+    const first = render(shell());
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    await settle();
+    // Turned past the phone breakpoint and back.
+    first.unmount();
+    render(shell());
+    await settle();
+    expect(shown(TITLE)).toBeNull();
   });
 
   it("stays closed for this outage once the person closes it", async () => {
@@ -244,5 +301,41 @@ describe("the phone's reconnect toast (ADR-160)", () => {
     view.rerender(shell());
     await act(() => vi.advanceTimersByTimeAsync(RECONNECT_TOAST_AFTER_MS));
     expect(shown(TITLE)).toBeNull();
+  });
+
+  it("updates its words in place when only they change", async () => {
+    mock.state.localHostId = null;
+    try {
+      const view = render(shell());
+      connection({ downSince: Date.now() - RECONNECT_TOAST_AFTER_MS - 1_000 });
+      view.rerender(shell());
+      await settle();
+      const before = shown("Can't reconnect to your computer");
+      expect(before).not.toBeNull();
+
+      // The computer's name arrives: same outage, same action.
+      mock.state.localHostId = "host_atlas";
+      connection({ downSince: mock.state.connection.downSince as number, attempt: 3 });
+      view.rerender(shell());
+      await settle();
+      expect(shown(TITLE)).toBe(before);
+    } finally {
+      mock.state.localHostId = "host_atlas";
+    }
+  });
+
+  it("gives a resume from the background a fresh wait instead of flashing", async () => {
+    const view = render(shell());
+    connection({ downSince: Date.now() - 5 * 60_000 });
+    // The phone comes back to the foreground before anything renders the old outage.
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange", { bubbles: true }));
+    });
+    view.rerender(shell());
+    await settle();
+    expect(shown(TITLE)).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(RECONNECT_TOAST_AFTER_MS));
+    await settle();
+    expect(shown(TITLE)).not.toBeNull();
   });
 });

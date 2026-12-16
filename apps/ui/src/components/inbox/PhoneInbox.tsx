@@ -81,7 +81,7 @@ function HomeProblem() {
   const { t: shell } = useTranslation("shell");
   const status = useApp((state) => state.connection.status);
   const lastSyncAt = useApp((state) => state.lastSyncAt);
-  const { problem, name } = useConnectionProblem();
+  const { problem, name } = useConnectionProblem({ effects: false });
   const savedAt = useSavedAt();
   const [open, setOpen] = useState(false);
   const detailsId = useId();

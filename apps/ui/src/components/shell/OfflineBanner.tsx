@@ -36,7 +36,8 @@ export function OfflineBanner({
   beside?: "surface" | "threads";
   needsPersonOnly?: boolean;
 }) {
-  const { problem, name } = useConnectionProblem();
+  // On the phone the reconnect toast runs the hook's effects.
+  const { problem, name } = useConnectionProblem({ effects: !needsPersonOnly });
   // Saved threads are worth a word only where threads are on screen, not
   // above Settings, Usage or Pull requests.
   const cachedAt = useSavedAt();

@@ -13325,11 +13325,16 @@ person's thumb.
   cause when that says more ("This device is offline", "Can't reach rein-connect", "atlas is
   offline · since 14:02") and ends "rein keeps trying". It carries Retry now wherever the banner would (not for a device with no network).
   It stays until the connection comes back, the person closes it (then it stays closed for that
-  outage), or a problem that needs them replaces it. When its words change (the phone's network
-  came back but the computer still does not answer, so Retry helps) a new toast replaces
-  it: Sonner merges an update into the old toast's fields, which would keep a stale action, so
-  every toast has its own id. A Retry that does not reconnect starts the 10 s again, and another
-  computer coming to the front takes the toast down and starts over.
+  outage, also across the phone turning past the phone layout and back), or a problem that needs
+  them replaces it. New words update it in place; a different action (Retry now appearing or going
+  with the network) puts up a new toast instead, because Sonner merges an update into the old
+  toast's fields and would keep a stale action.
+- **The 10 s starts over** after a Retry (on the toast, or on the bar for a client that had
+  stopped), when another computer comes to the front, and when the app comes back to the
+  foreground, resumes or gets its network back: the link usually went down before the phone slept,
+  and the client gets its own fresh try first. Those listeners run in the capture phase on
+  `window`, ahead of the client's, and a wait timer that fires far later than planned counts as a
+  resume too, so a phone opened after minutes asleep never flashes the toast.
 - The toast also runs `useConnectionProblem`'s effects (presence re-reads while a rein-connect
   computer is down, and an immediate retry when it comes back), which the phone's bar used to run.
 
