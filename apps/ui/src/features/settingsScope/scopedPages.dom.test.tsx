@@ -66,6 +66,7 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
 const { ensureNamespaces } = await import("@/lib/i18n");
 await ensureNamespaces(["settings", "common", "shell", "secrets", "pullRequests", "memory"]);
 const { WorktreeSettings } = await import("@/features/worktrees/WorktreeSettings");
+const { ManagedFolderSettings } = await import("@/features/projects/ManagedFolderSettings");
 const { SchedulesSettings } = await import("@/features/schedules/SchedulesSettings");
 const { MemorySettingsForm } = await import("@/features/memory/MemorySettings");
 const { SourceControlSettings } = await import("@/features/source-control/SourceControlSettings");
@@ -526,6 +527,22 @@ describe("Settings → Worktrees under the Settings scope", () => {
     expect(atlas.sent).toEqual([]);
     expect(orion.sent.map((body) => body.type)).toContain("list_worktrees");
     expect(fake.getClient).not.toHaveBeenCalled();
+  });
+});
+
+describe("Settings → Projects, one clone folder per computer", () => {
+  it("gives each computer's folder field its own id, so each label names its own field", () => {
+    const computer = (key: string) => ({ key, name: key, seed: key, online: true, front: false });
+    render(
+      <>
+        <ManagedFolderSettings computer={computer("atlas")} />
+        <ManagedFolderSettings computer={computer("orion")} />
+      </>,
+    );
+    const fields = screen.getAllByLabelText("Folder");
+    expect(fields).toHaveLength(2);
+    expect(fields[0]).not.toBe(fields[1]);
+    expect(fields[0]?.id).not.toBe(fields[1]?.id);
   });
 });
 

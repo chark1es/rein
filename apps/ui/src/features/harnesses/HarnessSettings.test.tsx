@@ -549,7 +549,7 @@ describe("harnesses on every machine (ADR-138)", () => {
     expect(within(lost).getByText("Couldn’t reach this machine.")).toBeTruthy();
     fireEvent.click(within(lost).getByRole("button", { name: "Retry" }));
     expect(fleet.retryMachine).toHaveBeenCalledWith("lost");
-    expect(screen.getByText("Nothing rein can update on the machines it reaches.")).toBeTruthy();
+    expect(screen.getByText("Nothing rein can update on the computers it reaches.")).toBeTruthy();
   });
 
   it("drops a machine's section as soon as it is removed on this device, and lists it again on Add back", () => {
@@ -673,7 +673,7 @@ describe("harnesses on every machine (ADR-138)", () => {
     };
     fleet.plan = { count: 1, machineIds: ["atlas"], checking: true };
     render(<HarnessSettings />);
-    expect(screen.getByText("Checking each machine…")).toBeTruthy();
+    expect(screen.getByText("Checking each computer…")).toBeTruthy();
     const button = screen.getByRole("button", { name: "Update all harnesses" });
     expect((button as HTMLButtonElement).disabled).toBe(true);
   });
@@ -810,7 +810,7 @@ describe("harnesses on every machine (ADR-138)", () => {
     remote.state = { machines: [machine("atlas")], activeMachineId: "atlas" };
     render(<HarnessSettings />);
     expect(screen.getByRole("heading", { name: "CLI versions" })).toBeTruthy();
-    expect(screen.queryByText("All machines")).toBeNull();
+    expect(screen.queryByText("All computers")).toBeNull();
   });
 
   it("gives each computer's section a store that reads through that computer's own client", () => {

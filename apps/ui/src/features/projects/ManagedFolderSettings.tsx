@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 
 import { type ScopedResource, useComputerSetting } from "@/features/settingsScope/resource";
@@ -60,6 +60,8 @@ export function ManagedFolderSettings({ computer }: { computer: ScopeComputer })
   const frontHome = useProjects((state) => state.home);
   const home = computer.front ? frontHome : null;
   const [draft, setDraft] = useState("");
+  // One field per computer under All computers: each needs its own id.
+  const inputId = useId();
   const saveManagedRoot = (root: string | null) =>
     save({ managed_root: root?.trim() ? root.trim() : "" });
 
@@ -81,7 +83,7 @@ export function ManagedFolderSettings({ computer }: { computer: ScopeComputer })
       <p className="desc">{t("clonedRepos.hint")}</p>
       <div className="q-field">
         <div className="lab">
-          <label className="t" htmlFor="managed-clone-root">
+          <label className="t" htmlFor={inputId}>
             {t("clonedRepos.location")}
           </label>
           <div className="s">
@@ -95,7 +97,7 @@ export function ManagedFolderSettings({ computer }: { computer: ScopeComputer })
         </div>
         <div className="ctl">
           <input
-            id="managed-clone-root"
+            id={inputId}
             className="q-input q-mono"
             value={draft}
             disabled={disabled}
