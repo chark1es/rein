@@ -44,26 +44,36 @@ const SUPERVISION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// replaced after it ran out.
 pub const BEGIN_TIMEOUT: Duration = super::COMMIT_TIMEOUT;
 
-/// Whether `binary` is the daemon a desktop app bundles: inside a macOS
-/// `.app` bundle, or beside the app's own executable (`rein`, `rein.exe`) as
-/// Tauri places its sidecar in the Windows and Linux installs (ADR-161).
+/// Whether `binary` is the daemon a desktop app bundles, in the layouts
+/// Tauri installs it in (ADR-161): inside a macOS `.app` bundle, beside the
+/// app's `rein.exe` on Windows, and beside the app's `rein` in a `usr/bin`
+/// folder on Linux (the `.deb` installs to `/usr/bin`, an AppImage mounts
+/// its own `usr/bin`).
 ///
 /// Such a binary belongs to the app's installer and updater: replacing it in
 /// place would break the macOS bundle's signature ("rein is damaged") and
 /// leave the app and its daemon on different versions. It is refused whether
-/// or not the app started this daemon.
+/// or not the app started this daemon. A standalone `reind` in a folder that
+/// merely holds some other `rein` (`~/.local/bin`) still updates.
 pub fn desktop_bundle(binary: &Path) -> bool {
+    desktop_bundle_on(binary, cfg!(windows))
+}
+
+fn desktop_bundle_on(binary: &Path, windows: bool) -> bool {
     let in_app_bundle = binary
         .components()
         .map(|part| part.as_os_str().to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .windows(2)
         .any(|pair| pair[0].ends_with(".app") && pair[1] == "Contents");
-    let beside_the_app = binary.parent().is_some_and(|dir| {
-        ["rein", "rein.exe"]
-            .iter()
-            .any(|app| dir.join(app).is_file())
-    });
+    let Some(dir) = binary.parent() else {
+        return in_app_bundle;
+    };
+    let beside_the_app = if windows {
+        dir.join("rein.exe").is_file()
+    } else {
+        dir.ends_with("usr/bin") && dir.join("rein").is_file()
+    };
     in_app_bundle || beside_the_app
 }
 
@@ -648,17 +658,26 @@ mod tests {
         let windows = dir.path().join("Program Files/rein");
         std::fs::create_dir_all(&windows).unwrap();
         std::fs::write(windows.join("rein.exe"), b"app").unwrap();
-        assert!(desktop_bundle(&windows.join("reind.exe")));
+        assert!(desktop_bundle_on(&windows.join("reind.exe"), true));
 
-        let linux = dir.path().join("usr/bin");
-        std::fs::create_dir_all(&linux).unwrap();
-        std::fs::write(linux.join("rein"), b"app").unwrap();
-        assert!(desktop_bundle(&linux.join("reind")));
+        // The .deb, and an AppImage's own mount.
+        for linux in ["usr/bin", "tmp/.mount_rein1a2b/usr/bin"] {
+            let linux = dir.path().join(linux);
+            std::fs::create_dir_all(&linux).unwrap();
+            std::fs::write(linux.join("rein"), b"app").unwrap();
+            assert!(desktop_bundle_on(&linux.join("reind"), false), "{linux:?}");
+        }
 
         let standalone = dir.path().join("home/me/.local/bin");
         std::fs::create_dir_all(&standalone).unwrap();
         std::fs::write(standalone.join("rein-connect"), b"other").unwrap();
-        assert!(!desktop_bundle(&standalone.join("reind")));
+        assert!(!desktop_bundle_on(&standalone.join("reind"), false));
+        // Some other tool named `rein` beside a standalone reind does not
+        // make it the app's.
+        std::fs::write(standalone.join("rein"), b"other").unwrap();
+        assert!(!desktop_bundle_on(&standalone.join("reind"), false));
+        std::fs::write(standalone.join("rein.exe"), b"other").unwrap();
+        assert!(!desktop_bundle_on(&standalone.join("reind"), false));
         // A folder merely named like a bundle is not one.
         assert!(!desktop_bundle(Path::new("/opt/my.app/reind")));
     }
