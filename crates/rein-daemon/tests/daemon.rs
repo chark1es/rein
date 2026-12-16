@@ -75,8 +75,7 @@ struct RefusingRunner;
 impl rein_harness::UpdateRunner for RefusingRunner {
     async fn run(
         &self,
-        _program: &str,
-        _args: &[String],
+        _command: &rein_harness::UpdateCommand,
         _on_line: &(dyn Fn(rein_harness::UpdateLine) + Send + Sync),
     ) -> Result<i32, String> {
         Err("tests never run a real update".to_owned())

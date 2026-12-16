@@ -44,13 +44,55 @@ pub enum HarnessUpdateMethod {
         /// The command as a person would type it.
         command: String,
     },
-    /// rein will not run this; show the command to the person instead.
-    Manual {
+    /// Reinstall the package with pnpm, for a pnpm-global install.
+    ///
+    /// A daemon older than ADR-161 reports these installs as
+    /// [`Self::Manual`]; a view older than it shows this one's command.
+    Pnpm {
+        /// Registry package, for example `@openai/codex`.
+        package: String,
         /// The command as a person would type it.
         command: String,
     },
+    /// Reinstall the package with Yarn 1, for a `yarn global` install.
+    Yarn {
+        /// Registry package, for example `@openai/codex`.
+        package: String,
+        /// The command as a person would type it.
+        command: String,
+    },
+    /// Upgrade the Homebrew formula or cask that installed the CLI.
+    Homebrew {
+        /// Formula or cask name, for example `codex`.
+        name: String,
+        /// Whether it is a cask (`brew upgrade --cask`).
+        cask: bool,
+        /// The command as a person would type it.
+        command: String,
+    },
+    /// rein cannot run this here; `reason` says why, and the command is
+    /// what a person would run instead.
+    Manual {
+        /// The command as a person would type it.
+        command: String,
+        /// Why rein cannot run it. Absent from a daemon older than ADR-161.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        reason: Option<HarnessManualReason>,
+    },
     /// There is no known update source (for example Antigravity).
     Unavailable,
+}
+
+/// Why rein cannot update one harness CLI by itself (ADR-161).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessManualReason {
+    /// Nothing claims the install and the CLI has no updater of its own, and
+    /// this machine has no npm to reinstall it with.
+    NoPackageManager,
+    /// Homebrew owns it, and rein runs as root, which Homebrew refuses.
+    HomebrewAsRoot,
 }
 
 /// One harness installation and its available update.
@@ -74,6 +116,26 @@ pub struct HarnessVersionInfo {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub version_timed_out: bool,
+    /// For a harness that is not installed: whether `InstallHarness` can
+    /// install it here (ADR-161). Absent for an installed one, and from a
+    /// daemon older than ADR-161, which a client treats as "update rein on
+    /// that machine first".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub install: Option<HarnessInstallOffer>,
+}
+
+/// Whether rein can install a missing harness on this machine (ADR-161).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HarnessInstallOffer {
+    /// `InstallHarness` runs this vendor installer.
+    Available {
+        /// The installer, as a person would type it.
+        command: String,
+    },
+    /// rein knows no installer for this harness on this platform.
+    Unknown,
 }
 
 /// Which output stream one line came from.

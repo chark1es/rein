@@ -138,9 +138,9 @@ pub use guest::{
     GuestThreadView, guest_page_csp, guest_page_html, redact_guest_path,
 };
 pub use harness::{
-    HarnessCommand, HarnessCommandKind, HarnessModel, HarnessModelCatalog, HarnessModelSource,
-    HarnessModelStatus, HarnessOutputStream, HarnessUpdateEvent, HarnessUpdateMethod,
-    HarnessVersionInfo,
+    HarnessCommand, HarnessCommandKind, HarnessInstallOffer, HarnessManualReason, HarnessModel,
+    HarnessModelCatalog, HarnessModelSource, HarnessModelStatus, HarnessOutputStream,
+    HarnessUpdateEvent, HarnessUpdateMethod, HarnessVersionInfo,
 };
 pub use harness_setup::{
     HarnessSetupEvent, HarnessSetupInfo, HarnessSetupOutcome, HarnessSetupStep,

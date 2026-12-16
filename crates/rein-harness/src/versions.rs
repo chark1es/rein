@@ -3,20 +3,22 @@
 //! The four harness CLIs are npm-distributed tools with three different update
 //! paths, so the daemon needs three facts per installation: the version the CLI
 //! reports, the version the registry publishes, and *how* the copy on this host
-//! was installed. Detection is deliberately conservative — anything that looks
-//! like Homebrew or a system package is reported as a command to run by hand
-//! rather than updated behind the user's back (ADR-043).
+//! was installed. Whoever installed a copy updates it: npm, bun, pnpm, Yarn 1
+//! and Homebrew installs run through that package manager, everything else
+//! through the CLI's own updater (ADR-043, ADR-161). Only what rein truly
+//! cannot run is reported as a command to run by hand, with the reason.
 //!
 //! Everything here is pure or injectable: [`RegistryClient`] and
 //! [`UpdateRunner`] are seams so tests never touch the network or a real global
 //! CLI. The process runner uses no shell and passes arguments as an array.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use rein_protocol::{HarnessKind, HarnessOutputStream, HarnessUpdateMethod};
+use rein_protocol::{HarnessKind, HarnessManualReason, HarnessOutputStream, HarnessUpdateMethod};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 /// How long a successful registry answer stays fresh.
@@ -508,6 +510,10 @@ struct InstallDirs {
     pnpm_home: Option<PathBuf>,
     /// `%APPDATA%`, home of npm's Windows shims.
     appdata: Option<PathBuf>,
+    /// `PATH`, to find a package manager that is not beside the CLI.
+    path: Option<OsString>,
+    /// rein runs as root, which Homebrew refuses.
+    root: bool,
 }
 
 impl InstallDirs {
@@ -523,8 +529,35 @@ impl InstallDirs {
             pnpm_home: std::env::var_os("PNPM_HOME").map(PathBuf::from),
             appdata: std::env::var_os("APPDATA").map(PathBuf::from),
             home,
+            path: std::env::var_os("PATH"),
+            root: running_as_root(),
         }
     }
+}
+
+/// Whether this process runs as root.
+#[cfg(unix)]
+fn running_as_root() -> bool {
+    // SAFETY: `geteuid` takes no arguments, reads process state and cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(not(unix))]
+fn running_as_root() -> bool {
+    false
+}
+
+/// The program called `name` on `path`, as a shell would find it.
+fn find_on_path(name: &str, path: Option<&OsString>) -> Option<PathBuf> {
+    let files: Vec<String> = if cfg!(windows) {
+        vec![format!("{name}.cmd"), format!("{name}.exe")]
+    } else {
+        vec![name.to_string()]
+    };
+    std::env::split_paths(path?)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .flat_map(|dir| files.iter().map(move |file| dir.join(file)))
+        .find(|candidate| candidate.is_file())
 }
 
 /// Who owns one installed copy of a harness CLI.
@@ -534,8 +567,13 @@ enum InstallOwner {
     Npm,
     Pnpm,
     Yarn,
-    /// Homebrew, with the formula or cask name when the path names it.
-    Homebrew(Option<String>),
+    /// Homebrew: the formula or cask name and the prefix when the path
+    /// names them, and whether it is a cask.
+    Homebrew {
+        name: Option<String>,
+        cask: bool,
+        prefix: Option<PathBuf>,
+    },
     /// The CLI's own installer (`curl … | sh`, Claude's native build, Codex's
     /// standalone installer) or a location nothing else claims.
     SelfManaged,
@@ -607,19 +645,29 @@ fn install_owner(path: &Path, dirs: &InstallDirs) -> InstallOwner {
             .iter()
             .position(|part| part == "Cellar" || part == "Caskroom")
         {
-            return InstallOwner::Homebrew(parts.get(index + 1).cloned());
+            return InstallOwner::Homebrew {
+                name: parts.get(index + 1).cloned(),
+                cask: parts[index] == "Caskroom",
+                prefix: Some(parts[..index].iter().collect()),
+            };
         }
     }
     let path_text = path.to_string_lossy();
-    if [
-        "/opt/homebrew/",
-        "/home/linuxbrew/.linuxbrew/",
-        "/usr/local/Homebrew/",
+    if let Some(prefix) = [
+        "/opt/homebrew",
+        "/home/linuxbrew/.linuxbrew",
+        "/usr/local/Homebrew",
     ]
     .iter()
-    .any(|prefix| path_text.starts_with(prefix))
+    .find(|prefix| path_text.starts_with(&format!("{prefix}/")))
     {
-        return InstallOwner::Homebrew(None);
+        // `/usr/local/Homebrew` is the repository; its prefix is `/usr/local`.
+        let prefix = prefix.trim_end_matches("/Homebrew");
+        return InstallOwner::Homebrew {
+            name: None,
+            cask: false,
+            prefix: Some(PathBuf::from(prefix)),
+        };
     }
 
     if in_dir(&dirs.bun_bin) || has_run(&target, &[".bun", "install", "global"]) {
@@ -670,11 +718,12 @@ fn install_owner(path: &Path, dirs: &InstallDirs) -> InstallOwner {
 
 /// Decide how one detected CLI would be updated.
 ///
-/// Whoever installed the copy updates it: bun and npm installs reinstall
-/// through that package manager, pnpm, yarn and Homebrew installs get the
-/// command to run by hand, and everything else (Claude's native build,
-/// OpenCode's `curl` install, Codex's standalone installer) uses the CLI's own
-/// updater. A CLI without one falls back to a command to run by hand.
+/// Whoever installed the copy updates it: bun, npm, pnpm, Yarn 1 and Homebrew
+/// installs run through that package manager, and everything else (Claude's
+/// native build, OpenCode's `curl` install, Codex's standalone installer)
+/// uses the CLI's own updater (ADR-161). A CLI without one is reinstalled with
+/// npm when this machine has npm. Only then, or for Homebrew under root, is it
+/// a command to run by hand, with the reason.
 ///
 /// `installed` is the version the CLI reported; it picks the npm package when
 /// the path does not name one (OpenCode 1.x and 2.x ship as different
@@ -708,18 +757,36 @@ fn detect_update_method_in(
             package: package.to_string(),
             command: format!("npm i -g {package}@latest"),
         },
-        InstallOwner::Pnpm => HarnessUpdateMethod::Manual {
+        InstallOwner::Pnpm => HarnessUpdateMethod::Pnpm {
+            package: package.to_string(),
             command: format!("pnpm add -g {package}@latest"),
         },
-        InstallOwner::Yarn => HarnessUpdateMethod::Manual {
+        InstallOwner::Yarn => HarnessUpdateMethod::Yarn {
+            package: package.to_string(),
             command: format!("yarn global add {package}@latest"),
         },
-        InstallOwner::Homebrew(name) => HarnessUpdateMethod::Manual {
-            command: format!(
-                "brew upgrade {}",
-                name.as_deref().unwrap_or(brew_name(kind))
-            ),
-        },
+        InstallOwner::Homebrew { name, cask, .. } => {
+            let name = name.unwrap_or_else(|| brew_name(kind).to_string());
+            let command = if cask {
+                format!("brew upgrade --cask {name}")
+            } else {
+                format!("brew upgrade {name}")
+            };
+            if dirs.root {
+                // Homebrew stops at once under root ("Running Homebrew as
+                // root is extremely dangerous"), so rein does not try.
+                HarnessUpdateMethod::Manual {
+                    command,
+                    reason: Some(HarnessManualReason::HomebrewAsRoot),
+                }
+            } else {
+                HarnessUpdateMethod::Homebrew {
+                    name,
+                    cask,
+                    command,
+                }
+            }
+        }
         InstallOwner::SelfManaged => match self_update_args(kind) {
             Some(args) => {
                 let program = path.display().to_string();
@@ -730,12 +797,28 @@ fn detect_update_method_in(
                     args,
                 }
             }
-            // A distro package or a manual copy: name the command but never
-            // run it.
-            None => HarnessUpdateMethod::Manual {
-                command: format!("npm i -g {package}@latest"),
-            },
+            None => reinstall_with_npm(package, path, dirs),
         },
+    }
+}
+
+/// A CLI with no updater of its own that nothing claims: npm reinstalls it
+/// when this machine has npm (beside the CLI or on `PATH`), else the person
+/// is told there is nothing here to update it with.
+fn reinstall_with_npm(package: &str, path: &Path, dirs: &InstallDirs) -> HarnessUpdateMethod {
+    let command = format!("npm i -g {package}@latest");
+    let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    let beside = path.parent().is_some_and(|dir| dir.join(npm).is_file());
+    if beside || find_on_path("npm", dirs.path.as_ref()).is_some() {
+        HarnessUpdateMethod::Npm {
+            package: package.to_string(),
+            command,
+        }
+    } else {
+        HarnessUpdateMethod::Manual {
+            command,
+            reason: Some(HarnessManualReason::NoPackageManager),
+        }
     }
 }
 
@@ -759,37 +842,317 @@ fn sibling_program(install: &Path, name: &str) -> String {
         .unwrap_or_else(|| name.to_string())
 }
 
-/// The exact argv rein would run for one method, or `None` when it must not run
+/// One command rein runs to update a harness CLI: no shell, arguments as an
+/// array, with the variables and folder it needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateCommand {
+    /// The program, a path or a bare name looked up on `PATH`.
+    pub program: String,
+    /// Its arguments.
+    pub args: Vec<String>,
+    /// Variables set for it on top of the daemon's own environment.
+    pub env: Vec<(String, String)>,
+    /// The folder it runs in; `None` keeps the daemon's.
+    pub cwd: Option<PathBuf>,
+}
+
+impl UpdateCommand {
+    fn new(program: String, args: Vec<String>) -> Self {
+        Self {
+            program,
+            args,
+            env: Vec::new(),
+            cwd: None,
+        }
+    }
+
+    /// The command as a person would read it in the log.
+    pub fn display(&self) -> String {
+        std::iter::once(self.program.as_str())
+            .chain(self.args.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// The package-manager variables every package-manager update gets: no
+/// prompt, no colour codes in the log, and no update-check banner.
+const QUIET_ENV: &[(&str, &str)] = &[
+    ("NO_COLOR", "1"),
+    ("npm_config_update_notifier", "false"),
+    ("npm_config_fund", "false"),
+    ("npm_config_audit", "false"),
+    ("npm_config_yes", "true"),
+];
+
+/// What Homebrew needs to run unattended. `HOMEBREW_NO_AUTO_UPDATE` is left
+/// alone on purpose: `brew upgrade` only sees a newer version after the
+/// update it runs first (as T3 Code's runner does).
+const HOMEBREW_ENV: &[(&str, &str)] = &[
+    ("NONINTERACTIVE", "1"),
+    ("HOMEBREW_NO_ENV_HINTS", "1"),
+    ("HOMEBREW_NO_COLOR", "1"),
+];
+
+fn with_env(mut command: UpdateCommand, vars: &[(&str, &str)]) -> UpdateCommand {
+    command.env.extend(
+        vars.iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string())),
+    );
+    command
+}
+
+/// The person's home folder, where a package manager runs so a project's
+/// `.npmrc`, `packageManager` pin or Yarn 2 setup in the daemon's own folder
+/// does not choose its version or settings.
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The pnpm home a shim sits in (`~/.local/share/pnpm`, `~/Library/pnpm`,
+/// `%LOCALAPPDATA%\pnpm`), when the daemon was started without `PNPM_HOME`.
+/// pnpm refuses a global add without it ("no global bin directory").
+fn pnpm_home_for(install: &Path, daemon_has_it: bool) -> Option<PathBuf> {
+    if daemon_has_it {
+        return None;
+    }
+    let dir = install.parent()?;
+    (dir.file_name()? == "pnpm").then(|| dir.to_path_buf())
+}
+
+/// The Homebrew prefix a CLI's path names, for that prefix's own `brew`.
+fn brew_prefix(install: &Path) -> Option<PathBuf> {
+    let resolved = install
+        .canonicalize()
+        .unwrap_or_else(|_| install.to_path_buf());
+    for path in [&resolved, &install.to_path_buf()] {
+        let parts = components(path);
+        if let Some(index) = parts
+            .iter()
+            .position(|part| part == "Cellar" || part == "Caskroom")
+        {
+            return Some(parts[..index].iter().collect());
+        }
+    }
+    let text = install.to_string_lossy();
+    ["/opt/homebrew", "/home/linuxbrew/.linuxbrew", "/usr/local"]
+        .iter()
+        .find(|prefix| text.starts_with(&format!("{prefix}/")))
+        .map(PathBuf::from)
+}
+
+/// The arguments of a pnpm global add.
+///
+/// pnpm 11 resolves `@latest` to the newest release older than its
+/// `minimumReleaseAge` and exits 0, so a release the registry just published
+/// would never install: the exact version is named when it is known. pnpm 10
+/// skips a package's build scripts unless they are allowed, and the flag that
+/// allows them exists from 10.4 on.
+pub fn pnpm_add_args(
+    package: &str,
+    latest: Option<&str>,
+    pnpm_version: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec!["add".to_string(), "-g".to_string()];
+    if pnpm_version.is_some_and(|version| at_least(version, "10.4.0")) {
+        args.push(format!("--allow-build={package}"));
+    }
+    args.push(format!("{package}@{}", latest.unwrap_or("latest")));
+    args
+}
+
+/// The command rein would run for one method, or `None` when it must not run
 /// anything (manual and unknown methods).
 ///
 /// `install` is the CLI's path; package managers are taken from beside it when
-/// one is there.
+/// one is there. `latest` is the version the registry publishes, when known
+/// (pnpm installs that exact version). A pnpm command still needs its version
+/// read ([`with_pnpm_version`]) before it runs.
 pub fn update_command(
     method: &HarnessUpdateMethod,
     install: &Path,
-) -> Option<(String, Vec<String>)> {
+    latest: Option<&str>,
+) -> Option<UpdateCommand> {
+    let home = home_dir();
+    let in_home = |mut command: UpdateCommand| {
+        command.cwd = home.clone();
+        with_env(command, QUIET_ENV)
+    };
     match method {
         HarnessUpdateMethod::SelfUpdate { program, args, .. } => {
-            Some((program.clone(), args.clone()))
+            Some(UpdateCommand::new(program.clone(), args.clone()))
         }
-        HarnessUpdateMethod::Npm { package, .. } => Some((
+        HarnessUpdateMethod::Npm { package, .. } => Some(in_home(UpdateCommand::new(
             sibling_program(install, "npm"),
             vec![
                 "i".to_string(),
                 "-g".to_string(),
                 format!("{package}@latest"),
             ],
-        )),
-        HarnessUpdateMethod::Bun { package, .. } => Some((
+        ))),
+        HarnessUpdateMethod::Bun { package, .. } => Some(in_home(UpdateCommand::new(
             sibling_program(install, "bun"),
             vec![
                 "add".to_string(),
                 "-g".to_string(),
                 format!("{package}@latest"),
             ],
-        )),
+        ))),
+        HarnessUpdateMethod::Pnpm { package, .. } => {
+            let mut command = in_home(UpdateCommand::new(
+                sibling_program(install, "pnpm"),
+                pnpm_add_args(package, latest, None),
+            ));
+            if let Some(pnpm_home) = pnpm_home_for(install, std::env::var_os("PNPM_HOME").is_some())
+            {
+                // pnpm also wants its home on `PATH` before it links a bin.
+                let mut dirs = vec![pnpm_home.clone()];
+                if let Some(path) = std::env::var_os("PATH") {
+                    dirs.extend(std::env::split_paths(&path));
+                }
+                if let Ok(path) = std::env::join_paths(dirs) {
+                    command
+                        .env
+                        .push(("PATH".to_string(), path.to_string_lossy().into_owned()));
+                }
+                command
+                    .env
+                    .push(("PNPM_HOME".to_string(), pnpm_home.display().to_string()));
+            }
+            Some(command)
+        }
+        HarnessUpdateMethod::Yarn { package, .. } => Some(in_home(UpdateCommand::new(
+            sibling_program(install, "yarn"),
+            vec![
+                "global".to_string(),
+                "add".to_string(),
+                format!("{package}@latest"),
+            ],
+        ))),
+        HarnessUpdateMethod::Homebrew { name, cask, .. } => {
+            // The `brew` of the prefix that owns the keg: another one on
+            // `PATH` would not know it.
+            let program = brew_prefix(install)
+                .map(|prefix| prefix.join("bin").join("brew"))
+                .filter(|brew| brew.is_file())
+                .map(|brew| brew.display().to_string())
+                .unwrap_or_else(|| "brew".to_string());
+            let mut args = vec!["upgrade".to_string()];
+            if *cask {
+                args.push("--cask".to_string());
+            }
+            args.push(name.clone());
+            let mut command = in_home(UpdateCommand::new(program, args));
+            command = with_env(command, HOMEBREW_ENV);
+            Some(command)
+        }
         HarnessUpdateMethod::Manual { .. } | HarnessUpdateMethod::Unavailable => None,
     }
+}
+
+/// Adds what pnpm's version allows to a pnpm command ([`pnpm_add_args`]).
+pub fn with_pnpm_version(
+    mut command: UpdateCommand,
+    method: &HarnessUpdateMethod,
+    latest: Option<&str>,
+    pnpm_version: Option<&str>,
+) -> UpdateCommand {
+    if let HarnessUpdateMethod::Pnpm { package, .. } = method {
+        command.args = pnpm_add_args(package, latest, pnpm_version);
+    }
+    command
+}
+
+/// The package manager an update method runs, as a person names it.
+fn manager_name(method: &HarnessUpdateMethod) -> &'static str {
+    match method {
+        HarnessUpdateMethod::Npm { .. } => "npm",
+        HarnessUpdateMethod::Bun { .. } => "bun",
+        HarnessUpdateMethod::Pnpm { .. } => "pnpm",
+        HarnessUpdateMethod::Yarn { .. } => "Yarn",
+        HarnessUpdateMethod::Homebrew { .. } => "Homebrew",
+        _ => "the updater",
+    }
+}
+
+/// Why a failed update failed, in plain words, read from its output.
+///
+/// `None` when the output names no cause rein knows; the exit code then
+/// stands alone and the log has the rest. rein never retries with `sudo`: a
+/// global folder owned by another user is reported as such.
+pub fn explain_failure(
+    harness: &str,
+    method: &HarnessUpdateMethod,
+    output: &[String],
+) -> Option<String> {
+    let text = output.join("\n").to_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
+    let manager = manager_name(method);
+    if has(&["running homebrew as root"]) {
+        return Some(
+            "Homebrew does not run as root, and rein runs as root on this machine. Run rein as your own user to update it from here."
+                .to_string(),
+        );
+    }
+    if has(&[
+        "a password is required",
+        "a terminal is required to read the password",
+        "sudo: no tty present",
+    ]) {
+        return Some(format!(
+            "The update asked for an administrator password, and rein does not use sudo. Reinstall {harness} so that your own user owns it."
+        ));
+    }
+    if matches!(method, HarnessUpdateMethod::Yarn { .. })
+        && has(&[
+            "unknown syntax error",
+            "usage error",
+            "command not found: global",
+        ])
+    {
+        return Some(format!(
+            "This machine's yarn is Yarn 2 or later, which has no global installs. Put Yarn 1 on rein's PATH, or reinstall {harness} with npm."
+        ));
+    }
+    if has(&[
+        "err_pnpm_no_global_bin_dir",
+        "unable to find the global bin directory",
+    ]) {
+        return Some(
+            "pnpm has no global bin folder for rein. Run `pnpm setup` once as the user rein runs as, then try again."
+                .to_string(),
+        );
+    }
+    if has(&[
+        "eacces",
+        "eperm",
+        "permission denied",
+        "operation not permitted",
+        "access is denied",
+        "is not writable",
+    ]) {
+        return Some(format!(
+            "{manager} could not write to its global folder (permission denied). It likely belongs to another user, such as root, and rein does not use sudo. Give your user that folder, or reinstall {harness} without sudo."
+        ));
+    }
+    if has(&[
+        "enotfound",
+        "etimedout",
+        "econnreset",
+        "eai_again",
+        "getaddrinfo",
+        "could not resolve host",
+        "network is unreachable",
+    ]) {
+        return Some(
+            "The package registry could not be reached. Check this machine's network, then try again."
+                .to_string(),
+        );
+    }
+    None
 }
 
 /// One line of update output.
@@ -869,14 +1232,13 @@ pub fn parse_registry_latest(body: &str) -> Option<String> {
 /// Runs one update command and reports each line as it arrives.
 #[async_trait]
 pub trait UpdateRunner: Send + Sync {
-    /// Runs `program` with `args` and calls `on_line` for every output line.
+    /// Runs `command` and calls `on_line` for every output line.
     ///
     /// Returns the process exit code. An unspawnable program is an error, never
     /// a silent success.
     async fn run(
         &self,
-        program: &str,
-        args: &[String],
+        command: &UpdateCommand,
         on_line: &(dyn Fn(UpdateLine) + Send + Sync),
     ) -> Result<i32, String>;
 }
@@ -893,13 +1255,21 @@ pub struct ProcessUpdateRunner;
 impl UpdateRunner for ProcessUpdateRunner {
     async fn run(
         &self,
-        program: &str,
-        args: &[String],
+        update: &UpdateCommand,
         on_line: &(dyn Fn(UpdateLine) + Send + Sync),
     ) -> Result<i32, String> {
+        let program = update.program.as_str();
         let mut command = std::process::Command::new(program);
+        command.args(&update.args).envs(
+            update
+                .env
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        );
+        if let Some(cwd) = update.cwd.as_ref().filter(|cwd| cwd.is_dir()) {
+            command.current_dir(cwd);
+        }
         command
-            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1264,6 +1634,8 @@ mod tests {
                 pnpm_home: Some(home.join(".local").join("share").join("pnpm")),
                 appdata: None,
                 home: Some(home),
+                path: None,
+                root: false,
             };
             Self { root, dirs }
         }
@@ -1411,13 +1783,16 @@ mod tests {
         ));
     }
 
+    /// ADR-161: rein runs these itself; before, they were shown as a
+    /// command to copy into a terminal.
     #[test]
-    fn pnpm_and_yarn_installs_name_their_own_command() {
+    fn pnpm_and_yarn_installs_update_through_their_own_manager() {
         let host = Host::new();
         let pnpm = host.file("home/.local/share/pnpm/codex");
         assert_eq!(
             host.method(HarnessKind::Codex, &pnpm, "0.168.0"),
-            HarnessUpdateMethod::Manual {
+            HarnessUpdateMethod::Pnpm {
+                package: "@openai/codex".into(),
                 command: "pnpm add -g @openai/codex@latest".into(),
             }
         );
@@ -1426,7 +1801,8 @@ mod tests {
         );
         assert_eq!(
             host.method(HarnessKind::Opencode, &pnpm_store, "2.4.3"),
-            HarnessUpdateMethod::Manual {
+            HarnessUpdateMethod::Pnpm {
+                package: "@opencode/cli".into(),
                 command: "pnpm add -g @opencode/cli@latest".into(),
             }
         );
@@ -1434,26 +1810,31 @@ mod tests {
             host.file("home/.config/yarn/global/node_modules/@anthropic-ai/claude-code/cli.js");
         assert_eq!(
             host.method(HarnessKind::ClaudeCode, &yarn, "2.1.0"),
-            HarnessUpdateMethod::Manual {
+            HarnessUpdateMethod::Yarn {
+                package: "@anthropic-ai/claude-code".into(),
                 command: "yarn global add @anthropic-ai/claude-code@latest".into(),
             }
         );
     }
 
     #[test]
-    fn homebrew_installs_name_the_formula_or_cask() {
+    fn homebrew_installs_upgrade_the_formula_or_cask() {
         let host = Host::new();
         let cask = host.file("opt/homebrew/Caskroom/codex/0.172.0/codex");
         assert_eq!(
             host.method(HarnessKind::Codex, &cask, "0.172.0"),
-            HarnessUpdateMethod::Manual {
-                command: "brew upgrade codex".into(),
+            HarnessUpdateMethod::Homebrew {
+                name: "codex".into(),
+                cask: true,
+                command: "brew upgrade --cask codex".into(),
             }
         );
         let formula = host.file("usr/local/Cellar/opencode/2.4.3/bin/opencode");
         assert_eq!(
             host.method(HarnessKind::Opencode, &formula, "2.4.3"),
-            HarnessUpdateMethod::Manual {
+            HarnessUpdateMethod::Homebrew {
+                name: "opencode".into(),
+                cask: false,
                 command: "brew upgrade opencode".into(),
             }
         );
@@ -1464,10 +1845,226 @@ mod tests {
                 Some("2.1.0"),
                 &host.dirs,
             ),
-            HarnessUpdateMethod::Manual {
+            HarnessUpdateMethod::Homebrew {
+                name: "claude-code".into(),
+                cask: false,
                 command: "brew upgrade claude-code".into(),
             }
         );
+    }
+
+    /// Homebrew stops at once under root, so rein says why instead of
+    /// running it.
+    #[test]
+    fn homebrew_under_root_is_manual_with_its_reason() {
+        let mut host = Host::new();
+        host.dirs.root = true;
+        let formula = host.file("usr/local/Cellar/opencode/2.4.3/bin/opencode");
+        assert_eq!(
+            host.method(HarnessKind::Opencode, &formula, "2.4.3"),
+            HarnessUpdateMethod::Manual {
+                command: "brew upgrade opencode".into(),
+                reason: Some(HarnessManualReason::HomebrewAsRoot),
+            }
+        );
+    }
+
+    #[test]
+    fn an_unclaimed_cli_without_an_updater_reinstalls_with_npm_when_there_is_one() {
+        let mut host = Host::new();
+        let cli = host.file("opt/tools/agent");
+        assert_eq!(
+            reinstall_with_npm("@openai/codex", &cli, &host.dirs),
+            HarnessUpdateMethod::Manual {
+                command: "npm i -g @openai/codex@latest".into(),
+                reason: Some(HarnessManualReason::NoPackageManager),
+            }
+        );
+        let npm = host.file(if cfg!(windows) {
+            "node/bin/npm.cmd"
+        } else {
+            "node/bin/npm"
+        });
+        host.dirs.path = Some(npm.parent().expect("bin").as_os_str().to_owned());
+        assert_eq!(
+            reinstall_with_npm("@openai/codex", &cli, &host.dirs),
+            HarnessUpdateMethod::Npm {
+                package: "@openai/codex".into(),
+                command: "npm i -g @openai/codex@latest".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn pnpm_names_the_exact_latest_and_allows_builds_from_10_4() {
+        assert_eq!(
+            pnpm_add_args("@openai/codex", Some("0.180.0"), Some("10.4.1")),
+            [
+                "add",
+                "-g",
+                "--allow-build=@openai/codex",
+                "@openai/codex@0.180.0"
+            ]
+        );
+        assert_eq!(
+            pnpm_add_args("@openai/codex", None, Some("9.15.0")),
+            ["add", "-g", "@openai/codex@latest"]
+        );
+        assert_eq!(
+            pnpm_add_args("@openai/codex", Some("0.180.0"), None),
+            ["add", "-g", "@openai/codex@0.180.0"]
+        );
+    }
+
+    #[test]
+    fn package_manager_commands_run_unattended_from_home() {
+        let host = Host::new();
+        let pnpm_shim = host.file("home/.local/share/pnpm/codex");
+        let pnpm = HarnessUpdateMethod::Pnpm {
+            package: "@openai/codex".into(),
+            command: String::new(),
+        };
+        let command = update_command(&pnpm, &pnpm_shim, Some("0.180.0")).expect("runnable");
+        assert_eq!(command.program, "pnpm");
+        assert_eq!(command.args, ["add", "-g", "@openai/codex@0.180.0"]);
+        assert_eq!(command.cwd, home_dir());
+        assert!(command.env.contains(&("NO_COLOR".into(), "1".into())));
+        if std::env::var_os("PNPM_HOME").is_none() {
+            // A daemon started without PNPM_HOME gets the shim's folder.
+            let home = pnpm_shim.parent().expect("pnpm home").display().to_string();
+            assert!(
+                command.env.contains(&("PNPM_HOME".into(), home)),
+                "{command:?}"
+            );
+        }
+        let with_version = with_pnpm_version(command, &pnpm, Some("0.180.0"), Some("10.6.0"));
+        assert_eq!(
+            with_version.args,
+            [
+                "add",
+                "-g",
+                "--allow-build=@openai/codex",
+                "@openai/codex@0.180.0"
+            ]
+        );
+
+        let yarn = HarnessUpdateMethod::Yarn {
+            package: "@anthropic-ai/claude-code".into(),
+            command: String::new(),
+        };
+        let command = update_command(&yarn, Path::new("/nowhere/claude"), None).expect("runnable");
+        assert_eq!(
+            (command.program.as_str(), command.args.as_slice()),
+            (
+                "yarn",
+                ["global", "add", "@anthropic-ai/claude-code@latest"]
+                    .map(String::from)
+                    .as_slice()
+            )
+        );
+
+        let cask = host.file("opt/homebrew/Caskroom/codex/0.172.0/codex");
+        let brew = host.file("opt/homebrew/bin/brew");
+        let homebrew = HarnessUpdateMethod::Homebrew {
+            name: "codex".into(),
+            cask: true,
+            command: String::new(),
+        };
+        let command = update_command(&homebrew, &cask, None).expect("runnable");
+        // The `brew` of the prefix that owns the keg.
+        assert_eq!(command.program, brew.display().to_string());
+        assert_eq!(command.args, ["upgrade", "--cask", "codex"]);
+        assert!(command.env.contains(&("NONINTERACTIVE".into(), "1".into())));
+        assert!(
+            !command
+                .env
+                .iter()
+                .any(|(key, _)| key == "HOMEBREW_NO_AUTO_UPDATE"),
+            "brew upgrade must see the new version"
+        );
+        let formula = HarnessUpdateMethod::Homebrew {
+            name: "opencode".into(),
+            cask: false,
+            command: String::new(),
+        };
+        let command =
+            update_command(&formula, Path::new("/nowhere/opencode"), None).expect("runnable");
+        assert_eq!(
+            (command.program.as_str(), command.args.as_slice()),
+            (
+                "brew",
+                ["upgrade".to_string(), "opencode".to_string()].as_slice()
+            )
+        );
+    }
+
+    #[test]
+    fn failures_are_explained_in_plain_words() {
+        let npm = HarnessUpdateMethod::Npm {
+            package: "@openai/codex".into(),
+            command: String::new(),
+        };
+        let lines = |text: &str| text.lines().map(String::from).collect::<Vec<_>>();
+        let denied = explain_failure(
+            "Codex",
+            &npm,
+            &lines("npm error code EACCES\nnpm error syscall mkdir\nnpm error path /usr/lib/node_modules/@openai"),
+        )
+        .expect("explained");
+        assert!(denied.contains("permission denied"), "{denied}");
+        assert!(denied.contains("does not use sudo"), "{denied}");
+
+        let yarn = HarnessUpdateMethod::Yarn {
+            package: "@openai/codex".into(),
+            command: String::new(),
+        };
+        let berry = explain_failure(
+            "Codex",
+            &yarn,
+            &lines("Usage Error: Couldn't find a script named \"global\"."),
+        )
+        .expect("explained");
+        assert!(berry.contains("Yarn 2 or later"), "{berry}");
+        // The same words from another manager are not about Yarn.
+        assert!(explain_failure("Codex", &npm, &lines("Usage Error: nope")).is_none());
+
+        let pnpm = HarnessUpdateMethod::Pnpm {
+            package: "@openai/codex".into(),
+            command: String::new(),
+        };
+        let bin = explain_failure(
+            "Codex",
+            &pnpm,
+            &lines(" ERR_PNPM_NO_GLOBAL_BIN_DIR  Unable to find the global bin directory"),
+        )
+        .expect("explained");
+        assert!(bin.contains("pnpm setup"), "{bin}");
+
+        let brew = HarnessUpdateMethod::Homebrew {
+            name: "codex".into(),
+            cask: true,
+            command: String::new(),
+        };
+        let root = explain_failure(
+            "Codex",
+            &brew,
+            &lines(
+                "Error: Running Homebrew as root is extremely dangerous and no longer supported.",
+            ),
+        )
+        .expect("explained");
+        assert!(root.contains("root"), "{root}");
+        let sudo = explain_failure(
+            "Codex",
+            &brew,
+            &lines("sudo: a terminal is required to read the password; either use the -S option"),
+        )
+        .expect("explained");
+        assert!(sudo.contains("does not use sudo"), "{sudo}");
+        let offline =
+            explain_failure("Codex", &npm, &lines("npm error code ENOTFOUND")).expect("explained");
+        assert!(offline.contains("network"), "{offline}");
+        assert!(explain_failure("Codex", &npm, &lines("npm error something new")).is_none());
     }
 
     #[test]
@@ -1494,15 +2091,18 @@ mod tests {
             "-g".to_string(),
             "@openai/codex@latest".to_string(),
         ];
+        let argv = |install: &Path| {
+            update_command(&method, install, None).map(|command| (command.program, command.args))
+        };
         if cfg!(unix) {
             assert_eq!(
-                update_command(&method, &codex),
+                argv(&codex),
                 Some((npm.display().to_string(), expected_args.clone()))
             );
         }
         // Nothing beside it: the one on PATH.
         assert_eq!(
-            update_command(&method, Path::new("/nowhere/codex")),
+            argv(Path::new("/nowhere/codex")),
             Some(("npm".to_string(), expected_args))
         );
     }
@@ -1554,7 +2154,9 @@ mod tests {
                     command: String::new(),
                 },
                 Path::new("/nowhere/opencode"),
-            ),
+                Some("2.4.3"),
+            )
+            .map(|command| (command.program, command.args)),
             Some((
                 "npm".to_string(),
                 vec![
@@ -1568,13 +2170,19 @@ mod tests {
             update_command(
                 &HarnessUpdateMethod::Manual {
                     command: "npm i -g @openai/codex@latest".into(),
+                    reason: None,
                 },
                 Path::new("/nowhere/codex"),
+                None,
             ),
             None
         );
         assert_eq!(
-            update_command(&HarnessUpdateMethod::Unavailable, Path::new("/nowhere/agy")),
+            update_command(
+                &HarnessUpdateMethod::Unavailable,
+                Path::new("/nowhere/agy"),
+                None
+            ),
             None
         );
     }
@@ -1602,7 +2210,8 @@ mod tests {
         let seen = lines.clone();
         let on_line = move |line: UpdateLine| seen.lock().expect("lines").push(line.text);
         let args = vec!["-c".to_string(), "sleep 30 & echo $!; wait".to_string()];
-        let run = ProcessUpdateRunner.run("sh", &args, &on_line);
+        let command = UpdateCommand::new("sh".to_string(), args);
+        let run = ProcessUpdateRunner.run(&command, &on_line);
         let outcome = tokio::time::timeout(Duration::from_millis(500), run).await;
         assert!(outcome.is_err(), "the run should still be going");
         let grandchild: i32 = lines.lock().expect("lines")[0]
