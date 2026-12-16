@@ -13465,3 +13465,23 @@ sidebar beside them.
 - A daemon without memory still hides Settings → Memory (ADR-085), so nothing new appears there.
 - Any later page that belongs to Settings joins `isSettingsRoute` rather than adding its own
   checks to the sidebar and the Esc handler.
+
+## ADR-172: MCP servers live in one compact tab with inline details and visible actions
+
+**Status:** Accepted (2026-12-16).
+
+The plus beside Tools added only MCP servers. The desktop sidebar listed every server, the
+phone opened a separate detail screen, and each harness repeated the computer in a table.
+A large inventory made it hard to find a server and compare its settings.
+
+**Decision.** Settings → MCP servers owns Add and Import on every screen. The settings sidebar
+shows a count and still finds servers by name. The tab lists all servers and offers a name
+filter above eight entries. One row expands at a time. Its actions are visible, and Escape
+returns focus to the row. Tool discovery can start a process, so only View tools or Test
+requests it. Running a tool takes a separate Test call.
+
+The row switch writes the current computer's override. The expanded row groups harness
+switches under that computer and shows one switch for each other computer with a share or
+an explicit override. The daemon stores harness and computer choices independently. A
+computer switch therefore never rewrites the harness choices. Sync decisions, credential
+storage, approvals and the per-computer Apps switch keep their existing protocol.
