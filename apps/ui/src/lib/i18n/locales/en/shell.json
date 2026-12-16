@@ -173,6 +173,9 @@
     "confirmBodyUnknown": "Running agents on this computer will stop, and rein comes back on {{version}}.",
     "confirmBodyInstalls_one": "{{count, number}} agent install is running on this computer. Restarting stops it halfway, and rein comes back on {{version}}.",
     "confirmBodyInstalls_other": "{{count, number}} agent installs are running on this computer. Restarting stops them halfway, and rein comes back on {{version}}.",
+    "confirmAlsoInstalls_one": "{{count, number}} agent install is running here too. Restarting stops it halfway, and it won't resume on its own.",
+    "confirmAlsoInstalls_other": "{{count, number}} agent installs are running here too. Restarting stops them halfway, and they won't resume on their own.",
+    "confirmMaybeInstalls": "Any agent install or update running here stops halfway too, and won't resume on its own.",
     "confirmAction": "Restart",
     "confirmBodyContinue_one": "{{count, number}} thread is running. It pauses while rein restarts. On {{version}} it continues on its own, or waits for you to press Continue if it can’t.",
     "confirmBodyContinue_other": "{{count, number}} threads are running. They pause while rein restarts. On {{version}}, most continue on their own; the rest wait for you to press Continue."

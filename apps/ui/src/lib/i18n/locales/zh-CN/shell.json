@@ -169,6 +169,8 @@
     "confirmBody_other": "有 {{count, number}} 个线程正在运行。重启会停止它们的轮次，rein 将以 {{version}} 重新启动。",
     "confirmBodyUnknown": "这台电脑上正在运行的智能体将会停止，rein 将以 {{version}} 重新启动。",
     "confirmBodyInstalls_other": "这台电脑上有 {{count, number}} 个智能体安装正在运行。重启会使其中途停止，rein 将以 {{version}} 重新启动。",
+    "confirmAlsoInstalls_other": "这台电脑上还有 {{count, number}} 个智能体安装正在运行。重启会使其中途停止，且不会自动恢复。",
+    "confirmMaybeInstalls": "正在运行的智能体安装或更新也会中途停止，且不会自动恢复。",
     "confirmAction": "重启",
     "confirmBodyContinue_other": "有 {{count, number}} 个线程正在运行。rein 重启期间它们会暂停。在 {{version}} 上，大多数会自动继续，其余的会等你点按“继续”。"
   },

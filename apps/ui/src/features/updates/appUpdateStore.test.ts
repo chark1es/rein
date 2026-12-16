@@ -218,7 +218,11 @@ describe("app update store", () => {
       throw new Error("unknown request");
     });
     expect(await requestAppRestart()).toEqual({ kind: "blocked", reason: "unknown", count: null });
-    expect(getAppUpdateView()).toMatchObject({ confirming: true, runningCount: null });
+    expect(getAppUpdateView()).toMatchObject({
+      confirming: true,
+      runningCount: 0,
+      runningInstalls: null,
+    });
     expect(active.install).not.toHaveBeenCalled();
   });
 
@@ -244,6 +248,24 @@ describe("app update store", () => {
     expect(getAppUpdateView().restartHeld).toBe(false);
     await requestAppRestart();
     expect(active.install).toHaveBeenCalledWith("1.1.0");
+  });
+
+  it("counts installs next to running turns, and gives back a hold it did not use", async () => {
+    const active = bridge();
+    connectAppUpdateBridgeForTests(active);
+    applyUpdateState(downloaded);
+    answers([{ thread_id: "thr_running", active_turn_id: "turn_1" }]);
+    expect(await requestAppRestart()).toEqual({ kind: "blocked", reason: "turns", count: 1 });
+    expect(getAppUpdateView()).toMatchObject({ runningCount: 1, runningInstalls: 0 });
+    // The hold only counted: the question is open, so installs may start.
+    expect(sent("release_install_hold")[0]?.hold_id).toBe(
+      sent("hold_installs_for_restart")[0]?.hold_id,
+    );
+    setRestartConfirming(false);
+    answers([{ thread_id: "thr_running", active_turn_id: "turn_1" }], 1);
+    await requestAppRestart();
+    expect(getAppUpdateView()).toMatchObject({ runningCount: 1, runningInstalls: 1 });
+    expect(active.install).not.toHaveBeenCalled();
   });
 
   it("asks first while a turn is running", async () => {

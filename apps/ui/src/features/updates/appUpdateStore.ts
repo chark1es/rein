@@ -30,9 +30,10 @@ export type AppUpdateView = {
   runningCount: number | null;
   /**
    * Agent installs and updates running or waiting on this computer when the
-   * confirmation opened, which the restart stops (ADR-161); 0 when none.
+   * confirmation opened, which the restart stops halfway and which do not
+   * resume (ADR-161); 0 when none, `null` when it could not say.
    */
-  runningInstalls: number;
+  runningInstalls: number | null;
   /**
    * "Update all" is updating other machines: this app's own restart waits
    * for it, because it would end the batch halfway (ADR-095).
@@ -46,7 +47,7 @@ const initialView: AppUpdateView = {
   pending: null,
   confirming: false,
   runningCount: null,
-  runningInstalls: 0,
+  runningInstalls: null,
   restartHeld: false,
 };
 
@@ -294,36 +295,32 @@ async function holdLocalInstalls(): Promise<InstallHold> {
 async function restartIfFree(ask: boolean): Promise<RestartCheck> {
   if (!bridge || view.pending || checkingRestart || view.restartHeld) return { kind: "skipped" };
   checkingRestart = true;
-  let blocked: { reason: RestartBlock; turns: number | null; installs: number } | null = null;
+  let turns: number | null = null;
   let hold: InstallHold | null = null;
   try {
-    const turns = await localRunningTurnCount();
-    if (turns !== 0) {
-      blocked = { reason: turns === null ? "unknown" : "turns", turns, installs: 0 };
-    } else if (bridge && !view.pending && !view.restartHeld) {
-      hold = await holdLocalInstalls();
-      if (!hold.held) {
-        blocked =
-          hold.running === null
-            ? { reason: "unknown", turns: null, installs: 0 }
-            : { reason: "installs", turns: 0, installs: hold.running };
-      }
-    }
+    turns = await localRunningTurnCount();
+    // Taken whatever the turns are: with turns running it still counts the
+    // installs, so the question can name both (and is given back below).
+    if (bridge && !view.pending && !view.restartHeld) hold = await holdLocalInstalls();
   } finally {
     checkingRestart = false;
   }
   const release = hold?.held ? hold.release : () => undefined;
-  if (!bridge || view.pending || view.restartHeld) {
+  if (!bridge || view.pending || view.restartHeld || !hold) {
     release();
     return { kind: "skipped" };
   }
-  if (blocked) {
-    if (ask)
-      patch({ confirming: true, runningCount: blocked.turns, runningInstalls: blocked.installs });
+  const installs = hold.held ? 0 : hold.running;
+  if (turns !== 0 || installs !== 0) {
+    // Nothing restarts: installs may start again.
+    release();
+    const reason: RestartBlock =
+      turns === null ? "unknown" : turns > 0 ? "turns" : installs === null ? "unknown" : "installs";
+    if (ask) patch({ confirming: true, runningCount: turns, runningInstalls: installs });
     return {
       kind: "blocked",
-      reason: blocked.reason,
-      count: blocked.reason === "installs" ? blocked.installs : blocked.turns,
+      reason,
+      count: reason === "installs" ? installs : reason === "turns" ? turns : null,
     };
   }
   try {

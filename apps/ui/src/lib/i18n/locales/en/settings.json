@@ -1712,7 +1712,7 @@
       "restartWaiting": "This app's update is ready. Restart it once you've read this.",
       "hostFailed": "rein didn't update on {{machines}}; the table says why.",
       "restartInstalls": "An agent install is still running on this computer, and restarting stops it.",
-      "restartUnknown": "rein couldn't tell whether an agent install is running on this computer. Restarting stops any that is.",
+      "restartUnknown": "rein couldn't tell what's running on this computer. Restarting stops any thread or agent install that is.",
       "restartTurns": "Threads are running on this computer. Restarting asks before it stops them.",
       "restart": "Restart to update",
       "dismiss": "Dismiss"

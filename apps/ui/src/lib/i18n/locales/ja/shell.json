@@ -169,6 +169,8 @@
     "confirmBody_other": "{{count, number}} 件のスレッドが実行中です。再起動するとそのターンは停止し、rein は {{version}} で再起動します。",
     "confirmBodyUnknown": "このコンピューターで実行中のエージェントは停止し、rein は {{version}} で再起動します。",
     "confirmBodyInstalls_other": "このコンピューターで {{count, number}} 件のエージェントのインストールが実行中です。再起動すると途中で停止し、rein は {{version}} で再起動します。",
+    "confirmAlsoInstalls_other": "このコンピューターでは {{count, number}} 件のエージェントのインストールも実行中です。再起動すると途中で停止し、自動では再開しません。",
+    "confirmMaybeInstalls": "実行中のエージェントのインストールやアップデートも途中で停止し、自動では再開しません。",
     "confirmAction": "再起動",
     "confirmBodyContinue_other": "{{count, number}} 件のスレッドが実行中です。rein の再起動中は一時停止します。{{version}} では、ほとんどは自動で続行し、残りは「続行」を押すまで待機します。"
   },

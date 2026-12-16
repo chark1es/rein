@@ -253,6 +253,26 @@ describe("HarnessRunNotice", () => {
     expect(screen.getByRole("button", { name: "Restart to update" })).toBeTruthy();
   });
 
+  /** Opus r4 nit: unknown covers uncounted turns as well as installs. */
+  it("says nothing on this computer could be counted when that is the reason", () => {
+    patchHostUpdatesForTests({
+      harnessRun: {
+        problems: [],
+        unresolved: [],
+        stillRunning: [],
+        hostFailed: [],
+        restartWaiting: true,
+        restartBlock: "unknown",
+      },
+    });
+    render(<HarnessRunNotice />);
+    expect(
+      screen.getByText(
+        "rein couldn't tell what's running on this computer. Restarting stops any thread or agent install that is.",
+      ),
+    ).toBeTruthy();
+  });
+
   it("keeps a machine whose rein update failed in view", () => {
     patchHostUpdatesForTests({
       harnessRun: {
