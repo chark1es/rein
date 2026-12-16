@@ -2,7 +2,7 @@
 //! the ChatGPT tokens set aside while Codex is using an API key.
 use std::collections::BTreeMap;
 
-use super::Route;
+use super::{Recovery, Route};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use toml_edit::{DocumentMut, value};
@@ -54,11 +54,47 @@ impl File {
         }
     }
 
+    // Decide once for the whole harness, including both Codex files. Never
+    // pair one side of a saved login with an outside edit to the other.
+    pub(super) fn conflict(
+        &self,
+        current: Option<&str>,
+        last: &Prints,
+    ) -> Result<Option<Recovery>, EditError> {
+        use Recovery::{EndpointChanged, SignInChanged};
+        if matches!(self, Self::CodexConfig) {
+            let doc = parse_config(current)?;
+            return Ok(
+                if ["model_provider", "openai_base_url"]
+                    .iter()
+                    .any(|key| !config_matches(&doc, key, last))
+                {
+                    Some(EndpointChanged)
+                } else if !config_matches(&doc, "cli_auth_credentials_store", last) {
+                    Some(SignInChanged)
+                } else {
+                    None
+                },
+            );
+        }
+        let doc = self.json(current)?;
+        let changed = |key: &str| last.get(key) != Some(&fingerprint(doc.pointer(key)));
+        let keys: &[&str] = match self {
+            Self::Claude if changed("/env/ANTHROPIC_BASE_URL") => return Ok(Some(EndpointChanged)),
+            Self::Claude => &["/env/ANTHROPIC_API_KEY", "/env/ANTHROPIC_AUTH_TOKEN"],
+            Self::CodexAuth => &["/tokens", "/OPENAI_API_KEY", "/auth_mode", "/last_refresh"],
+            // OpenCode's dedicated provider cannot have a previous sign-in.
+            _ => &[],
+        };
+        Ok(keys.iter().any(|key| changed(key)).then_some(SignInChanged))
+    }
+
     pub(super) fn render(
         &self,
         current: Option<&str>,
         original: Option<&str>,
         route: Option<&Route>,
+        clear_login: bool,
         last: &mut Prints,
     ) -> Result<Option<String>, EditError> {
         let first = last.is_empty();
@@ -70,7 +106,7 @@ impl File {
             };
         }
         if matches!(self, Self::CodexConfig) {
-            return codex_config(current, original, route, last);
+            return codex_config(current, original, route, clear_login, last);
         }
         let mut doc = self.json(current)?;
         let old = self.json(original)?;
@@ -127,18 +163,6 @@ impl File {
             }
             Self::CodexConfig => unreachable!(),
         };
-        // A login can change just one leaf. Restoring the old login's other
-        // half could select it again (e.g. ChatGPT tokens beside a new API
-        // key, or Claude's old bearer token beside a new API key).
-        let credentials: &[&str] = match self {
-            Self::CodexAuth => &["/tokens", "/OPENAI_API_KEY"],
-            Self::Claude => &["/env/ANTHROPIC_API_KEY", "/env/ANTHROPIC_AUTH_TOKEN"],
-            _ => &[],
-        };
-        let new_login = route.is_none()
-            && credentials
-                .iter()
-                .any(|&path| last.get(path) != Some(&fingerprint(doc.pointer(path))));
         for (path, routed) in fields {
             let field = doc.pointer(path);
             if !first && last.get(path) != Some(&fingerprint(field)) {
@@ -154,8 +178,7 @@ impl File {
             }
             let next = if route.is_some() {
                 routed
-            } else if new_login && (matches!(self, Self::CodexAuth) || credentials.contains(&path))
-            {
+            } else if clear_login && path != "/env/CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY" {
                 // Changed leaves were skipped above. Clear any remaining
                 // proxy fields except the mode of a replacement API key.
                 if path == "/auth_mode" && doc["OPENAI_API_KEY"].is_string() {
@@ -262,19 +285,27 @@ fn set_field(
     Ok(())
 }
 
+fn parse_config(text: Option<&str>) -> Result<DocumentMut, EditError> {
+    text.unwrap_or_default()
+        .parse()
+        .map_err(|_| EditError::Invalid)
+}
+
+fn config_matches(doc: &DocumentMut, key: &str, last: &Prints) -> bool {
+    doc.get(key)
+        .and_then(|item| item.as_str())
+        .is_some_and(|text| last.get(key) == Some(&fingerprint(Some(&json!(text)))))
+}
+
 fn codex_config(
     current: Option<&str>,
     original: Option<&str>,
     route: Option<&Route>,
+    clear_login: bool,
     last: &mut Prints,
 ) -> Result<Option<String>, EditError> {
-    let parse = |text: Option<&str>| {
-        text.unwrap_or_default()
-            .parse::<DocumentMut>()
-            .map_err(|_| EditError::Invalid)
-    };
-    let mut doc = parse(current)?;
-    let old = parse(original)?;
+    let mut doc = parse_config(current)?;
+    let old = parse_config(original)?;
     let first = last.is_empty();
     let base = route
         .map(|r| crate::openai_base(&crate::root_base(r.base)))
@@ -285,9 +316,7 @@ fn codex_config(
         ("cli_auth_credentials_store", "file"),
     ] {
         let current = doc.get(key);
-        let matches = current
-            .and_then(|item| item.as_str())
-            .is_some_and(|text| last.get(key) == Some(&fingerprint(Some(&json!(text)))));
+        let matches = config_matches(&doc, key, last);
         if route.is_some() {
             if !first && !matches {
                 return Err(EditError::Changed);
@@ -304,7 +333,7 @@ fn codex_config(
             }
             last.insert(key.into(), fingerprint(Some(&json!(routed))));
         } else if matches {
-            if let Some(item) = old.get(key) {
+            if let Some(item) = old.get(key).filter(|_| !clear_login) {
                 doc[key] = item.clone();
             } else {
                 doc.remove(key);

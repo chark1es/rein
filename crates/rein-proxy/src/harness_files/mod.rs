@@ -48,6 +48,30 @@ struct Backup {
     last: Vec<edit::Prints>,
 }
 
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Recovery {
+    EndpointChanged,
+    SignInChanged,
+    FolderChanged,
+}
+
+impl Recovery {
+    fn note(self) -> &'static str {
+        match self {
+            Self::EndpointChanged => {
+                "The endpoint changed outside rein. The previous sign-in was left in a retired backup for manual recovery."
+            }
+            Self::SignInChanged => {
+                "The sign-in changed outside rein. The previous sign-in was left in a retired backup for manual recovery."
+            }
+            Self::FolderChanged => {
+                "The harness folder changed. The previous sign-in was left in a retired backup without editing either folder."
+            }
+        }
+    }
+}
+
 struct Route<'a> {
     base: &'a str,
     secret: String,
@@ -136,7 +160,36 @@ impl HarnessFiles {
             self.restrict,
         );
         changes.push(kind, &path, Some(current), Some(content), self.restrict);
-        changes.apply(|| Ok(()))
+        changes.apply(|| Ok(())).map(drop)
+    }
+
+    fn save_recovery(
+        &self,
+        changes: &mut Changes,
+        dir: &Path,
+        kind: HarnessKind,
+        backup: &Backup,
+        reason: Recovery,
+    ) -> Result<(), ProxyError> {
+        use sha2::{Digest, Sha256};
+        #[derive(Serialize)]
+        struct Retired<'a> {
+            #[serde(flatten)]
+            backup: &'a Backup,
+            retired_reason: Recovery,
+        }
+        let text = serde_json::to_string(&Retired {
+            backup,
+            retired_reason: reason,
+        })
+        .map_err(|_| failure(kind, "cannot save the original sign-in"))?;
+        // Derive the destination from daemon data, never a stored path.
+        let digest = hex::encode(Sha256::digest(&text));
+        let retired = dir.join(format!("{}-retired-{digest}.json", kind.slug()));
+        let before = read(&retired).map_err(|_| failure(kind, "cannot read a retired backup"))?;
+        changes.push(kind, &retired, before, Some(text), self.restrict);
+        changes.notices.push((kind, reason.note()));
+        Ok(())
     }
 
     pub(crate) fn plan(
@@ -193,19 +246,8 @@ impl HarnessFiles {
                     return Err(failure(kind, "cannot use a backup from a different harness folder")
                         .with_hint("Restore the previous folder setting or turn routing off to set the backup aside."));
                 }
-                // Keep an owner-only recovery copy. This destination depends
-                // only on daemon data and the digest, never on a stored path.
-                use sha2::{Digest, Sha256};
-                let digest = hex::encode(Sha256::digest(active.expect("parsed backup")));
-                let retired = dir.join(format!("{}-retired-{digest}.json", kind.slug()));
-                let before =
-                    read(&retired).map_err(|_| failure(kind, "cannot read a retired backup"))?;
-                changes.push(kind, &retired, before, saved.clone(), self.restrict);
+                self.save_recovery(changes, dir, kind, backup, Recovery::FolderChanged)?;
                 changes.retire(kind, &backup_path, saved, self.restrict);
-                tracing::warn!(
-                    harness = kind.slug(),
-                    "Harness folder changed. Setting the original sign-in aside in a retired backup without editing either folder."
-                );
                 return Ok(());
             }
             if backup.originals.len() != files.len()
@@ -251,6 +293,21 @@ impl HarnessFiles {
                 models,
             }
         });
+        let mut recovery = None;
+        if route.is_none() {
+            // Inspect the endpoint first so the result names a changed
+            // destination even when the credential was also replaced.
+            for (i, (file, _)) in files.iter().enumerate().rev() {
+                if let Some(reason) = file
+                    .conflict(current[i].as_deref(), &backup.last[i])
+                    .map_err(|error| edit_error(kind, file, error))?
+                {
+                    self.save_recovery(changes, dir, kind, &backup, reason)?;
+                    recovery = Some(reason);
+                    break;
+                }
+            }
+        }
         // Switch Codex to the proxy key before redirecting requests. Undo in
         // reverse order so the personal login never points at the proxy.
         let mut order: Vec<_> = (0..files.len()).collect();
@@ -265,6 +322,7 @@ impl HarnessFiles {
                     current[i].as_deref(),
                     backup.originals[i].as_deref(),
                     route.as_ref(),
+                    recovery.is_some(),
                     &mut backup.last[i],
                 )
                 .map_err(|error| edit_error(kind, file, error))?;

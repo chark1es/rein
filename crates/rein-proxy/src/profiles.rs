@@ -791,7 +791,7 @@ impl ProfileStore {
         let state = self.write();
         let mut changes = crate::harness_files::Changes::default();
         self.plan_files(&state, kind, &mut changes)?;
-        changes.apply(|| Ok(()))
+        changes.apply(|| Ok(())).map(drop)
     }
 
     // ListProxyModels needs only View. It must never apply a route or
@@ -820,7 +820,7 @@ impl ProfileStore {
         writes: &[(String, String)],
         order: WriteOrder,
         force: Option<HarnessKind>,
-    ) -> Result<(), ProxyError> {
+    ) -> Result<Vec<(HarnessKind, &'static str)>, ProxyError> {
         let mut changes = crate::harness_files::Changes::default();
         if self.files.is_some() {
             for kind in crate::harness_files::KINDS {
@@ -1269,7 +1269,7 @@ impl ProfileStore {
         profile
             .harnesses
             .insert(harness_kind.slug().to_owned(), entry);
-        self.save_routes(
+        let notices = self.save_routes(
             &state,
             &next,
             &[],
@@ -1278,7 +1278,17 @@ impl ProfileStore {
         )?;
         *state = next;
         drop(state);
-        self.get(id).ok_or_else(|| not_found(id))
+        let mut result = self.get(id).ok_or_else(|| not_found(id))?;
+        for (kind, note) in notices {
+            if let Some(entry) = result
+                .harnesses
+                .iter_mut()
+                .find(|entry| entry.harness == kind)
+            {
+                entry.note = Some(note.into());
+            }
+        }
+        Ok(result)
     }
 
     /// Builds the client-facing profile list, attaching cached capabilities.

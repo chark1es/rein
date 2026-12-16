@@ -430,7 +430,7 @@ impl ProxyService {
         let profile = self
             .store
             .set_harness_override(id, harness, enabled, access_key)?;
-        let public = self.profile(&profile.id)?;
+        let public = profile.public(self.capabilities_cache().get(id.as_str()).cloned());
         self.emit_profiles();
         Ok(public)
     }

@@ -948,3 +948,114 @@ async fn a_leftover_retirement_marker_is_inert_and_the_next_enable_starts_fresh(
     service.remove_profile(&id).await.unwrap();
     assert!(read(home, CODEX_AUTH) == login);
 }
+
+async fn check_conflicting_restore(kind: HarnessKind, change_endpoint: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let service = open(home, &secrets);
+    let id = service.add_profile(profile("local")).await.unwrap().id;
+    let old = profile("personal").api_key.unwrap();
+    let new = profile("external").api_key.unwrap();
+    let claude = kind == HarnessKind::ClaudeCode;
+    if claude {
+        write(
+            home,
+            CLAUDE,
+            &json!({"env":{
+                "ANTHROPIC_API_KEY":old, "ANTHROPIC_BASE_URL":"https://personal.example"
+            }})
+            .to_string(),
+        );
+    } else {
+        write(
+            home,
+            CODEX_AUTH,
+            &json!({"OPENAI_API_KEY":old,"auth_mode":"apikey"}).to_string(),
+        );
+        write(
+            home,
+            CODEX_CONFIG,
+            "openai_base_url = 'https://personal.example/v1'\nmodel_provider = 'personal'\n",
+        );
+    }
+    service
+        .set_harness_override(&id, kind, true, None)
+        .await
+        .unwrap();
+    let auth = if claude { CLAUDE } else { CODEX_AUTH };
+    let config = if claude { CLAUDE } else { CODEX_CONFIG };
+    let (file, from, to) = if change_endpoint {
+        (config, "local.example".to_owned(), "outside.example")
+    } else {
+        (auth, profile("local").api_key.unwrap(), new.as_str())
+    };
+    write(home, file, &read(home, file).replace(&from, to));
+    let result = service
+        .set_harness_override(&id, kind, false, None)
+        .await
+        .unwrap();
+    let note = result
+        .harnesses
+        .iter()
+        .find(|entry| entry.harness == kind)
+        .unwrap()
+        .note
+        .as_deref()
+        .unwrap();
+    assert!(note.contains(if change_endpoint {
+        "endpoint changed"
+    } else {
+        "sign-in changed"
+    }));
+    drop(service);
+    let _service = open(home, &secrets);
+    assert!(read(home, file).contains(to));
+    for path in [auth, config] {
+        let text = fs::read_to_string(home.join(path)).unwrap_or_default();
+        assert!(!text.contains(&old));
+        assert!(!text.contains("personal"));
+        assert!(!text.contains(&profile("local").api_key.unwrap()));
+        assert!(!text.contains("local.example"));
+    }
+    let retired = fs::read_dir(home.join("proxy"))
+        .unwrap()
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("{}-retired-", kind.slug()))
+        })
+        .expect("original saved for manual recovery");
+    let backup: Value = serde_json::from_str(&fs::read_to_string(retired.path()).unwrap()).unwrap();
+    assert!(backup["originals"].to_string().contains(&old));
+    assert_eq!(
+        backup["retired_reason"],
+        if change_endpoint {
+            "endpoint_changed"
+        } else {
+            "sign_in_changed"
+        }
+    );
+}
+
+#[tokio::test]
+async fn claude_endpoint_change_keeps_the_original_key_off_disk_except_in_recovery() {
+    check_conflicting_restore(HarnessKind::ClaudeCode, true).await;
+}
+
+#[tokio::test]
+async fn codex_endpoint_change_does_not_restore_the_old_auth_file() {
+    check_conflicting_restore(HarnessKind::Codex, true).await;
+}
+
+#[tokio::test]
+async fn claude_replacement_key_does_not_inherit_the_previous_endpoint() {
+    check_conflicting_restore(HarnessKind::ClaudeCode, false).await;
+}
+
+#[tokio::test]
+async fn codex_replacement_key_does_not_inherit_the_previous_endpoint() {
+    check_conflicting_restore(HarnessKind::Codex, false).await;
+}

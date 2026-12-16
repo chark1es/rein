@@ -25,6 +25,7 @@ struct Change {
 pub(crate) struct Changes {
     edits: Vec<Change>,
     retired: Vec<Change>,
+    pub(super) notices: Vec<(HarnessKind, &'static str)>,
 }
 
 impl Changes {
@@ -69,7 +70,7 @@ impl Changes {
     pub(crate) fn apply(
         self,
         commit: impl FnOnce() -> Result<(), ProxyError>,
-    ) -> Result<(), ProxyError> {
+    ) -> Result<Vec<(HarnessKind, &'static str)>, ProxyError> {
         let mut applied = Vec::new();
         let result = (|| {
             for edit in &self.edits {
@@ -98,7 +99,10 @@ impl Changes {
                 );
             }
         }
-        Ok(())
+        for (kind, note) in &self.notices {
+            tracing::warn!(harness = kind.slug(), "{note}");
+        }
+        Ok(self.notices)
     }
 }
 
