@@ -7,6 +7,10 @@ import { ensureNamespaces } from "@/lib/i18n";
 const mock = vi.hoisted(() => ({ memory: { supported: false } }));
 
 vi.mock("@/lib/store/appStore", () => ({ navigate: vi.fn() }));
+// The picker itself is covered with the Settings page (settingsPageScope).
+vi.mock("@/features/settingsScope/SettingsScopeBar", () => ({
+  SettingsScopeBar: () => <div data-testid="scope-bar" />,
+}));
 vi.mock("@/features/memory/store", () => ({
   useMemory: (selector: (state: unknown) => unknown) => selector(mock.memory),
 }));
@@ -32,6 +36,7 @@ describe("Phone Settings list", () => {
   it("lists every settings page in groups, leaving Hosts to its own tab", () => {
     render(<PhoneSettingsIndex />);
     expect(screen.getByRole("heading", { level: 1, name: "Settings" })).toBeTruthy();
+    expect(screen.getByTestId("scope-bar")).toBeTruthy();
     expect(rowNames()).toEqual([
       "General",
       "Appearance",

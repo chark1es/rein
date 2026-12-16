@@ -129,4 +129,29 @@ describe("which Settings pages take the computer picker", () => {
       restore();
     }
   });
+
+  it("shows the picker on the phone's Settings list, and a pick holds for the page it opens", () => {
+    const restore = twoComputers();
+    const matchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query === "(max-width: 639px)",
+      media: query,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    })) as unknown as typeof window.matchMedia;
+    try {
+      const { rerender } = render(<SettingsPage />);
+      expect(screen.getByRole("heading", { level: 1, name: "Settings" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: /Settings for: All computers/ })).toBeTruthy();
+      act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
+      expect(screen.getByRole("button", { name: /Settings for: orion/ })).toBeTruthy();
+      // Opening a page from the list keeps the Settings visit, and its pick.
+      rerender(<SettingsPage section="harnesses" />);
+      expect(getSettingsScope()).toEqual({ kind: "computer", key: "orion", name: "orion" });
+      expect(screen.getByRole("button", { name: /Settings for: orion/ })).toBeTruthy();
+    } finally {
+      window.matchMedia = matchMedia;
+      restore();
+    }
+  });
 });
