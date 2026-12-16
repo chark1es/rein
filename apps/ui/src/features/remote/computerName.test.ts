@@ -9,6 +9,7 @@ import { ReinRequestError } from "@/lib/client/errors";
 import { emitRelayMachineRenamed, onRelayMachineRenamed } from "@/lib/client/relayPresence";
 import { ensureNamespaces } from "@/lib/i18n";
 import { type AppState, store } from "@/lib/store/appStore";
+import { clearActiveRemote, readActiveRemote, writeActiveRemote } from "./active";
 import {
   COMPUTER_NAME_MAX,
   checkComputerName,
@@ -26,6 +27,7 @@ const initialApp = store.getState();
 
 afterEach(() => {
   setConnectClient(null);
+  clearActiveRemote();
   remoteStore.setState(initial);
   store.setState(initialApp);
 });
@@ -249,11 +251,23 @@ describe("a computer's name (ADR-141)", () => {
       });
       setConnectClient({
         device: self,
+        connectUrl: "https://relay.test",
         me: async () => ({ user, devices }),
         machines: async () => [old],
         linkedMachines: async () => ({ supported: true, machines: [old] }),
         listPairings: async () => [],
       } as unknown as ConnectClient);
+      if (key !== "local") {
+        writeActiveRemote({
+          machineId: old.id,
+          machineName: old.name,
+          connectUrl: "https://relay.test",
+          daemonNoiseKey: "ab".repeat(32),
+          addresses: [],
+          online: true,
+          relay: true,
+        });
+      }
       const request = vi.fn(async () => ({ type: "computer_name", name: "Studio", custom: true }));
       const route: RenameRoute = {
         kind: "daemon",
@@ -272,6 +286,14 @@ describe("a computer's name (ADR-141)", () => {
       expect(state.devices.map((row) => row.name)).toEqual(["Previous install", "Studio", "Phone"]);
       expect(await refreshMachines()).toBe(true);
       expect(remoteStore.getState().machines[0]?.name).toBe("Studio");
+      if (key !== "local") expect(readActiveRemote()?.machineName).toBe("Studio");
+
+      // Offline, the account is the route for a rename from another device.
+      const app = store.getState();
+      store.setState({ ...app, connection: { ...app.connection, status: "offline" } });
+      old.name = "Home";
+      expect(await refreshMachines()).toBe(true);
+      expect(remoteStore.getState().machines[0]?.name).toBe("Home");
     },
   );
 

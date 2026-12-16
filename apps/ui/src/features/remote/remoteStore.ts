@@ -1326,8 +1326,8 @@ function withPushedPresence(machines: MachineSummary[], since: number): MachineS
 }
 
 /**
- * A push during a read wins. Even a later read can predate the daemon's
- * save: it sends its copy to rein-connect asynchronously (ADR-141). Use the
+ * A push during a read wins. A later read can still return the old name
+ * while the daemon sends its copy to rein-connect (ADR-141). Use the
  * connected computer's name until it goes offline, when the relay can take
  * a new name on its behalf. A relay rename push updates that live name too.
  */
