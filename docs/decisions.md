@@ -13343,7 +13343,18 @@ change to one field never copies the others across, nor brings back a value anot
 meanwhile. A page re-reads every target each time it opens and on every reconnect, and an answer
 overtaken by a newer read is dropped. A target whose value cannot be read, or that has no client,
 is never written blind: it counts as failed and is named, and the page names targets it could not
-read. A form of several fields sends only the fields edited. A write shows at once and stays shown until
+read. A form of several fields sends only the fields edited, and shows every field it did not
+edit from the latest read; a refused save keeps its edits.
+
+**One target set per field.** A field's value, Mixed, loading, read errors, the computers too old
+for it and its writes all come from one set (`FieldSpec` in `resource.ts`): the writable computers
+whose hello says they have the field (`supports`) and whose answer carries it (`present`). Each
+computer's read is pending, answered or failed; a failed one is named even when an older value is
+cached, and when the computer in front fails the field shows another that answered, or the error
+with Try again once none is left to answer. A computer still answering is written to, never
+silently left out; one whose answer turns out to lack the field is skipped and named. A write
+change may differ per computer (`ScopedChange`), and answering `null` leaves that computer out. A
+write shows at once and stays shown until
 its computer answers; the answer replaces it, a refusal drops it on that computer only, and one
 notice names the computers that refused while the others keep the change. An answer always lands
 on the computer the write was sent to. A target whose daemon is too old for the requests is left
@@ -13367,15 +13378,15 @@ computer. Switching the app's computer is never how another computer's settings 
 
 | Page | Edited together (Mixed, written to every computer) | Each computer's own (a section per computer) |
 | --- | --- | --- |
-| Threads | auto-settle, restarts, suggestions, snooze options, who writes titles and which coding agent | the title generator and model (names that computer's generators), where its mode uses one |
+| Threads | auto-settle, restarts, suggestions, snooze options, who writes titles and which coding agent | under Text generator, each computer's own generator and model, picked in the same form |
 | Auto-resume | policy, account-limit checks | — |
 | Worktrees | branch prefix | location (a path), clone folder (a path), the worktrees |
 | Projects | submodule default for every project | the projects, their `rein.json`, approvals and overrides |
-| Sharing & access | rein's tools per harness, preview tunnel | outside agents, sign-ins, MCP URL (copyable only for this device's own computer; any other is named as working only there) |
+| Sharing & access | rein's tools per harness, preview tunnel | outside agents, sign-ins, MCP URL (copyable only for this desktop's own daemon as `useOwnDaemon` proves it; any other, a direct pairing included, is named as working only there) |
 | Memory | retrieval, budgets, review, retention | project exclusions, storage, export, delete all |
 | Harnesses | — ("Update all harnesses" across computers is All computers' own action) | CLI versions and updates, configured ACP agents |
 | Providers | — | CLIProxyAPI profiles and keys, text generators |
-| Source control | who writes messages, the coding agent, instructions | the generator and model (names that computer's generators), Linear link (its own projects) |
+| Source control | who writes messages, the coding agent, instructions | under Text generator, each computer's own generator and model, picked in the same form; Linear link (its own projects) |
 | Scheduled tasks, Forges, Secrets | — | everything on the page |
 | General, Appearance, Notifications, Chat, Voice, Capture, Shortcuts, Account, Labs, Hosts & devices | this device's own: no picker | |
 
@@ -13384,7 +13395,17 @@ off, removed on this device or not paired has no section, and the scope's line n
 version watcher asks only the computers in scope, and a computer off the account (SSH, this
 device's own daemon) reads its versions through its own client. A thread setting only some
 targets support (settle-on-merge, restarts) is written only to those, and the rest are named.
-Project configuration entries are keyed by computer as well as host and folder. Task
+Project configuration entries are keyed by computer as well as host and folder, and a review of
+a `rein.json` opened from a computer's section names that computer.
+
+**Who writes titles and messages.** The coding-agent choices are every agent any target has
+installed, read through each target's own harness list; one some targets lack says where it is,
+is written only where it is installed, and the rest keep their own agent and are named. Text
+generator shows each target's own generators in the same form; the mode is saved together with
+that computer's generator in one request (the daemon refuses the mode without one), and a
+computer with no generator keeps its own choice and is named. The Harnesses watcher starts with
+the scope already in place, and the machines it runs controllers for are the ones it waits for
+and plans Update all on. Task
 frames now reach Settings from every computer and go to that computer's list.
 
 **No protocol change.** Every request already exists per computer; the client picks which
