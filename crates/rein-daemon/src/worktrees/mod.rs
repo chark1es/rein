@@ -1200,8 +1200,8 @@ impl Inner {
 /// Whether a thread is actually busy, not merely sitting in a list section.
 ///
 /// `working_now` is [`ThreadManager::working_without_grace`]: a turn in
-/// flight (which can still write whatever the agent state says: a failed or
-/// denied tool call sets `Error` while the turn keeps going), or the
+/// flight (which can still write whatever the agent state says: a harness
+/// error sets `Error` while the turn keeps going), or the
 /// lifecycle's Working without its 2-second exit grace, which includes
 /// background work (a watched pull request or a working subagent child) that
 /// will wake the thread in this workspace later. The grace is left out on
