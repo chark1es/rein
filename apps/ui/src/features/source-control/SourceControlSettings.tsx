@@ -96,10 +96,11 @@ export function SourceControlSettings() {
 function ComputerSourceControl({ part }: { part: SettingsComputer }) {
   const { t } = useTranslation(["settings", "common"]);
   const textGen = useTextGenerationStore();
-  const own = storeForComputer("harnesses", part.computer.key, (client) =>
-    createHarnessStore(client as () => ReinClient, false),
-  );
-  const harnesses = part.computer.front ? frontHarnessStore : own;
+  const harnesses = part.computer.front
+    ? frontHarnessStore
+    : storeForComputer("harnesses", part.computer.key, (client) =>
+        createHarnessStore(client as () => ReinClient, false),
+      );
   textGen.useTextGenerationData({ settings: true });
   harnesses.useHarnessVersions();
   const settings = textGen.useTextGeneration((state) => state.settings);

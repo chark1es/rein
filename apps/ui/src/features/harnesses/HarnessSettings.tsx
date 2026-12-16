@@ -1094,10 +1094,12 @@ function ComputerHarnesses({
   machines: ReturnType<typeof useOtherMachines>;
 }) {
   const { t } = useTranslation(["settings", "common"]);
-  const own = storeForComputer("harnesses", part.computer.key, (client) =>
-    createHarnessStore(client as () => ReinClient, false),
-  );
-  const store = part.computer.front ? frontHarnessStore : own;
+  // The computer in front reads through the app's own store.
+  const store = part.computer.front
+    ? frontHarnessStore
+    : storeForComputer("harnesses", part.computer.key, (client) =>
+        createHarnessStore(client as () => ReinClient, false),
+      );
   const accountId = machineIdOf(part.computer.key);
   const machine = part.computer.front
     ? null
