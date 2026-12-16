@@ -1520,6 +1520,7 @@ export function NewThreadView() {
   // composer; a phone keeps it beside the model, as in a thread's composer.
   const permission = waitingForModes ? null : (
     <PermissionPicker
+      allowReselect
       modes={runtimeModeChoices}
       value={runtimeMode}
       disabled={fixedMode !== null}
