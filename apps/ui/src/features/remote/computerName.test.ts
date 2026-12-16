@@ -8,7 +8,8 @@ import type { ReinClient } from "@/lib/client/client";
 import { ReinRequestError } from "@/lib/client/errors";
 import { emitRelayMachineRenamed, onRelayMachineRenamed } from "@/lib/client/relayPresence";
 import { ensureNamespaces } from "@/lib/i18n";
-import type { AppState } from "@/lib/store/appStore";
+import { type AppState, store } from "@/lib/store/appStore";
+import { clearActiveRemote, readActiveRemote, writeActiveRemote } from "./active";
 import {
   COMPUTER_NAME_MAX,
   checkComputerName,
@@ -17,15 +18,29 @@ import {
   renameComputer,
   renameRoute,
 } from "./computerName";
-import { applyComputerName, refresh, refreshMachines, remoteStore } from "./remoteStore";
+import {
+  applyComputerName,
+  initializeRemote,
+  refresh,
+  refreshMachines,
+  remoteStore,
+} from "./remoteStore";
 
 await ensureNamespaces(["settings"]);
 
+// Install the real onComputerNamed listener and let the initial account read
+// settle before setting up any signed-in fixtures.
+initializeRemote();
+await vi.waitFor(() => expect(remoteStore.getState().phase).toBe("signed_out"));
+
 const initial = remoteStore.getState();
+const initialApp = store.getState();
 
 afterEach(() => {
   setConnectClient(null);
+  clearActiveRemote();
   remoteStore.setState(initial);
+  store.setState(initialApp);
 });
 
 function daemonRow(id: string, machineId: string, name: string): ConnectDevice {
@@ -219,6 +234,94 @@ describe("a computer's name (ADR-141)", () => {
     expect(await later).toBe(true);
     expect(remoteStore.getState().machines[0]?.name).toBe("Desk");
   });
+
+  it.each(["local", "machine:m1"])(
+    "keeps the name saved on %s when a later account refresh still has the old copy",
+    async (key) => {
+      const self = phoneRow();
+      const old = machine("m1", "atlas");
+      const stale = daemonRow("d_old", "m1", "Previous install");
+      const devices = [stale, daemonRow("d1", "m1", "atlas"), self];
+      const user = { id: "u1", email: null, display_name: null, avatar_url: null };
+      remoteStore.setState({
+        ...initial,
+        phase: "signed_in",
+        user,
+        machines: [old],
+        linkedMachines: [old],
+        devices,
+      });
+      store.setState({
+        ...initialApp,
+        focus: key,
+        daemonMachineId: "m1",
+        connection: { ...initialApp.connection, status: "online" },
+        machines: {
+          [key]: {
+            key,
+            name: "atlas",
+            kind: key === "local" ? "local" : "account",
+            machineId: key === "local" ? null : "m1",
+            alwaysOn: null,
+            renameable: true,
+          },
+        },
+      });
+      setConnectClient({
+        device: self,
+        connectUrl: "https://relay.test",
+        me: async () => ({ user, devices }),
+        machines: async () => [old],
+        linkedMachines: async () => ({ supported: true, machines: [old] }),
+        listPairings: async () => [],
+      } as unknown as ConnectClient);
+      if (key !== "local") {
+        writeActiveRemote({
+          machineId: old.id,
+          machineName: old.name,
+          connectUrl: "https://relay.test",
+          daemonNoiseKey: "ab".repeat(32),
+          addresses: [],
+          online: true,
+          relay: true,
+        });
+      }
+      const request = vi.fn(async () => ({ type: "computer_name", name: "Studio", custom: true }));
+      const route: RenameRoute = {
+        kind: "daemon",
+        key,
+        client: { request } as unknown as ReinClient,
+      };
+      expect(await renameComputer({ key, machineId: "m1" }, " Studio ", "atlas", route)).toBe(true);
+      expect(request).toHaveBeenCalledWith({ type: "set_computer_name", name: "Studio" });
+      const expectSavedName = () => {
+        const state = remoteStore.getState();
+        expect(state.machines[0]?.name).toBe("Studio");
+        expect(state.linkedMachines[0]?.name).toBe("Studio");
+        expect(state.devices.map((row) => row.name)).toEqual([
+          "Previous install",
+          "Studio",
+          "Phone",
+        ]);
+        if (key !== "local") expect(readActiveRemote()?.machineName).toBe("Studio");
+      };
+      // The daemon's answer updates the account lists before any refresh.
+      expectSavedName();
+      // The relay's copy can lag even a read started after the daemon answered.
+      expect(await refresh()).toBe(true);
+      expectSavedName();
+      expect(await refreshMachines()).toBe(true);
+      expect(remoteStore.getState().machines[0]?.name).toBe("Studio");
+      if (key !== "local") expect(readActiveRemote()?.machineName).toBe("Studio");
+
+      // Offline, the account is the route for a rename from another device.
+      const app = store.getState();
+      store.setState({ ...app, connection: { ...app.connection, status: "offline" } });
+      old.name = "Home";
+      expect(await refreshMachines()).toBe(true);
+      expect(remoteStore.getState().machines[0]?.name).toBe("Home");
+    },
+  );
 
   it("renames through the computer only while it is connected and renames itself", () => {
     const connected = (renameable: boolean, status = "online") =>
