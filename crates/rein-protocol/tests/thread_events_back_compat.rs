@@ -152,6 +152,7 @@ fn lifecycle_settings_default_to_seven_days_and_null_means_never() {
             // The same for the Thread groups switch (ADR-145): a save from a
             // client that predates it never turns it off.
             thread_groups: None,
+            thread_moves: None,
             suggest_next_prompt: None,
             ..Default::default()
         }
