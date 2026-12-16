@@ -273,6 +273,34 @@ describe("ThreadControls", () => {
     expect(mock.actions.setThreadReasoningEffort).not.toHaveBeenCalled();
     await act(async () => fast.resolve(true));
     expect(mock.actions.setThreadReasoningEffort).toHaveBeenCalledWith("th_1", "high");
+
+    // An older summary must not undo either choice. Once caught up, later
+    // changes from another client are visible again.
+    const current = { ...codex, model: "gpt-c", fast_available: true };
+    rerender(<ThreadControls summary={current} />);
+    expect(fastOption().getAttribute("aria-checked")).toBe("true");
+    expect(level("High").getAttribute("aria-pressed")).toBe("true");
+    rerender(<ThreadControls summary={{ ...current, fast: true, reasoning_effort: "high" }} />);
+    rerender(<ThreadControls summary={current} />);
+    expect(fastOption().getAttribute("aria-checked")).toBe("false");
+    expect(level("Low").getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("sends only the last queued level and rolls it back if refused", async () => {
+    const pick = Promise.withResolvers<boolean>();
+    mock.actions.setThreadModel.mockReturnValueOnce(pick.promise);
+    mock.actions.setThreadReasoningEffort.mockResolvedValueOnce(false);
+    const { rerender } = render(<ThreadControls summary={codex} />);
+    openModelPanel();
+    fireEvent.click(screen.getByRole("option", { name: /gpt-c/ }));
+    fireEvent.click(level("Medium"));
+    fireEvent.click(level("High"));
+    rerender(<ThreadControls summary={{ ...codex, model: "gpt-c", fast_available: true }} />);
+    expect(level("High").getAttribute("aria-pressed")).toBe("true");
+    expect(mock.actions.setThreadReasoningEffort).not.toHaveBeenCalled();
+    await act(async () => pick.resolve(true));
+    expect(mock.actions.setThreadReasoningEffort.mock.calls).toEqual([["th_1", "high"]]);
+    expect(level("Low").getAttribute("aria-pressed")).toBe("true");
   });
 
   it.each(["refused", "replaced"])(

@@ -14,12 +14,7 @@ import { useThreadSettings } from "@/features/threads/settings";
 import type { HarnessKind, HarnessModel, ThreadSummary } from "@/gen";
 import { harnessLabel, threadHarnessLabel } from "@/lib/entities";
 import { HARNESS_DEFAULT_MODEL, isModelPlaceholder } from "@/lib/models";
-import {
-  setThreadFast,
-  setThreadReasoningEffort,
-  setThreadRuntimeMode,
-  useApp,
-} from "@/lib/store/appStore";
+import { setThreadRuntimeMode, useApp } from "@/lib/store/appStore";
 import {
   isDefaultModelChoice,
   modelEffortsOf,
@@ -144,7 +139,14 @@ export function ThreadControls({
   const detected =
     catalogs[catalogKey(summary.harness, summary.agent_id ?? null)]?.models ?? NO_MODELS;
   const providerKey = catalogKey(summary.harness, summary.agent_id);
-  const { choice, pickModel } = useThreadModelChoice(summary);
+  const {
+    choice,
+    pickModel,
+    effort: pendingEffort,
+    fast,
+    pickEffort,
+    pickFast,
+  } = useThreadModelChoice(summary);
   const switching = choice.key !== providerKey;
   const preview = switching || choice.model !== summary.model ? choice.model : null;
   // A label only: what the session reported running (an agent's own model
@@ -363,12 +365,12 @@ export function ThreadControls({
           });
         }}
         efforts={efforts}
-        effort={effort}
-        onEffort={(level) => void setThreadReasoningEffort(summary.thread_id, level)}
+        effort={pendingEffort ?? effort}
+        onEffort={pickEffort}
         fast={{
           offered: fastOffered,
-          value: summary.fast ?? false,
-          onChange: (fast) => void setThreadFast(summary.thread_id, fast),
+          value: fast,
+          onChange: pickFast,
           note: fastOffered
             ? t("controls.fastHint")
             : fastAvailable === false

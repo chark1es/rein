@@ -2,7 +2,14 @@ import { useCallback, useLayoutEffect, useSyncExternalStore } from "react";
 import { catalogKey } from "@/features/models/modelStore";
 import type { DroppedSetting, HarnessKind, RuntimeMode, ThreadSummary } from "@/gen";
 import { formatList, i18n } from "@/lib/i18n";
-import { pushToast, setThreadModel, switchThreadHarness, useApp } from "@/lib/store/appStore";
+import {
+  pushToast,
+  setThreadFast,
+  setThreadModel,
+  setThreadReasoningEffort,
+  switchThreadHarness,
+  useApp,
+} from "@/lib/store/appStore";
 import { scopedThreadId, splitThreadId } from "@/lib/store/machines";
 import { modeLabel } from "@/lib/threadControls";
 
@@ -32,14 +39,14 @@ function same(a: Choice, b: Choice) {
   return a.key === b.key && a.model === b.model;
 }
 
-async function apply(threadId: string, queue: Queue) {
-  const pick = queue.latest;
+async function apply(threadId: string, queue: Queue, pick: ModelPick) {
   const from = queue.confirmed ?? queue.observed;
   if (from.key === pick.key) return setThreadModel(threadId, pick.model);
   const result = await switchThreadHarness(threadId, pick.harness, pick.model, pick.agentId);
   if (!result.ok) {
-    if (same(queue.latest, pick))
-      queue.latest.onRefusal?.(result.hint ? `${result.message} ${result.hint}` : result.message);
+    const latest = queue.latest.pick;
+    if (latest && same(latest, pick))
+      latest.onRefusal?.(result.hint ? `${result.message} ${result.hint}` : result.message);
     return false;
   }
   if (result.dropped.length > 0) {
@@ -54,10 +61,16 @@ async function apply(threadId: string, queue: Queue) {
   return true;
 }
 
+type Setting = ({ kind: "effort"; value: string } | { kind: "fast"; value: boolean }) & {
+  accepted?: boolean;
+};
+
 // The composer, header and command palette can all pick for the same thread.
 // A request outlives its panel. Only the latest choice waits behind it.
 type Queue = {
-  latest: ModelPick;
+  // A new pick replaces the entire snapshot, including its unsent settings.
+  latest: { pick: ModelPick | null; settings: Setting[] };
+  reported: { effort: string | null; fast: boolean };
   // A successful request whose summary has not arrived yet.
   confirmed: ModelPick | null;
   observed: Choice;
@@ -70,25 +83,66 @@ function notify(id: string) {
   for (const listener of listeners.get(id) ?? []) listener();
 }
 
+// Keep successful changes visible until their summary catches up. A summary
+// for the previous model cannot confirm the new model's settings.
+function publish(id: string, queue: Queue) {
+  const { pick, settings } = queue.latest;
+  if (!pick) {
+    const remaining = settings.filter(
+      (setting) => !setting.accepted || queue.reported[setting.kind] !== setting.value,
+    );
+    if (remaining.length !== settings.length) queue.latest = { pick, settings: remaining };
+  }
+  if (!queue.running && (!listeners.has(id) || (!pick && !queue.latest.settings.length))) {
+    queues.delete(id);
+  }
+  notify(id);
+}
+
 async function drain(id: string, queue: Queue) {
   queue.running = true;
-  // An acknowledgement and its summary can arrive in either order. Route
-  // the next request using the last success, even before its summary lands.
-  while (!same(queue.confirmed ?? queue.observed, queue.latest)) {
-    const request = queue.latest;
-    const before = queue.observed;
-    const ok = await apply(id, queue);
-    // A return to C after D cannot be confirmed by the original C summary.
-    if (ok) {
-      const seen = before !== queue.observed && same(queue.observed, request);
-      queue.confirmed = seen ? null : request;
+  while (true) {
+    // An acknowledgement and its summary can arrive in either order. Route
+    // the next request using the last success, even before its summary lands.
+    const { pick, settings } = queue.latest;
+    if (pick && !same(queue.confirmed ?? queue.observed, pick)) {
+      const before = queue.observed;
+      const ok = await apply(id, queue, pick);
+      if (ok) {
+        // A return to C after D cannot be confirmed by the original C summary.
+        const seen = before !== queue.observed && same(queue.observed, pick);
+        queue.confirmed = seen ? null : pick;
+      }
+      const latest = queue.latest;
+      if (latest.pick && same(latest.pick, pick)) {
+        queue.latest = { pick: queue.confirmed, settings: ok ? latest.settings : [] };
+        publish(id, queue);
+      }
+      continue;
     }
-    if (same(queue.latest, request)) break;
+    // A return to the already active model needs no model request.
+    if (pick !== queue.confirmed) queue.latest = { pick: queue.confirmed, settings };
+    const setting = settings.find((entry) => !entry.accepted);
+    if (!setting) break;
+    const ok = await (setting.kind === "fast"
+      ? setThreadFast(id, setting.value)
+      : setThreadReasoningEffort(id, setting.value));
+    // A later pick or edit may have replaced this exact request while it ran.
+    const latest = queue.latest;
+    if (latest.settings.includes(setting)) {
+      queue.latest = {
+        pick: latest.pick,
+        settings: ok
+          ? latest.settings.map((entry) =>
+              entry === setting ? { ...entry, accepted: true } : entry,
+            )
+          : latest.settings.filter((entry) => entry !== setting),
+      };
+      publish(id, queue);
+    }
   }
   queue.running = false;
-  if (!listeners.has(id) || !queue.confirmed) queues.delete(id);
-  else queue.latest = queue.confirmed;
-  notify(id);
+  publish(id, queue);
 }
 
 export function useThreadModelChoice(summary: ThreadSummary) {
@@ -114,29 +168,57 @@ export function useThreadModelChoice(summary: ThreadSummary) {
   );
   const latest = useSyncExternalStore(subscribe, () => queues.get(id)?.latest);
 
+  const effort = summary.reasoning_effort ?? null;
+  const fast = summary.fast ?? false;
   useLayoutEffect(() => {
     const queue = queues.get(id);
     if (!queue) return;
     const observed = { key, model };
-    if (same(queue.observed, observed)) return;
-    queue.observed = observed;
-    if (queue.confirmed && same(queue.confirmed, observed)) queue.confirmed = null;
-    if (!queue.running && same(queue.latest, observed)) {
-      queues.delete(id);
-      notify(id);
+    queue.reported = { effort, fast };
+    if (!same(queue.observed, observed)) {
+      queue.observed = observed;
+      if (queue.confirmed && same(queue.confirmed, observed)) {
+        if (queue.latest.pick === queue.confirmed) queue.latest = { ...queue.latest, pick: null };
+        queue.confirmed = null;
+      } else if (!queue.latest.pick) {
+        // Another client moved the thread while a setting was in flight.
+        queue.latest = { pick: null, settings: [] };
+      }
     }
-  }, [id, key, model]);
+    publish(id, queue);
+  }, [id, key, model, effort, fast]);
 
-  const pickModel = (target: ModelPick) => {
-    const existing = queues.get(id);
-    const observed = { key, model };
-    if (same(existing?.latest ?? observed, target)) return;
-    const queue = existing ?? { observed, confirmed: null, latest: target, running: false };
-    queue.latest = target;
+  const enqueue = (next: Queue["latest"]) => {
+    const queue = queues.get(id) ?? {
+      observed: { key, model },
+      reported: { effort, fast },
+      confirmed: null,
+      running: false,
+      latest: next,
+    };
+    queue.latest = next;
     queues.set(id, queue);
     notify(id);
     if (!queue.running) void drain(id, queue);
   };
 
-  return { choice: latest ?? { key, model, harness: summary.harness }, pickModel };
+  const pickModel = (target: ModelPick) => {
+    if (same(queues.get(id)?.latest.pick ?? { key, model }, target)) return;
+    enqueue({ pick: target, settings: [] });
+  };
+
+  const pickSetting = (setting: Setting) => {
+    const current = queues.get(id)?.latest;
+    const settings = current?.settings.filter((entry) => entry.kind !== setting.kind) ?? [];
+    enqueue({ pick: current?.pick ?? null, settings: [...settings, setting] });
+  };
+
+  return {
+    choice: latest?.pick ?? { key, model, harness: summary.harness },
+    effort: latest?.settings.find((entry) => entry.kind === "effort")?.value,
+    fast: latest?.settings.find((entry) => entry.kind === "fast")?.value ?? fast,
+    pickModel,
+    pickEffort: (value: string) => pickSetting({ kind: "effort", value }),
+    pickFast: (value: boolean) => pickSetting({ kind: "fast", value }),
+  };
 }
