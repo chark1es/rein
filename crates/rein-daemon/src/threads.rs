@@ -13422,6 +13422,7 @@ impl ThreadManager {
     pub async fn unpin_thread(&self, thread_id: &ThreadId) -> Result<ThreadSummary, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
         let mut record = handle.lock().await;
+        record.check_move_open()?;
         if !record.state.pinned() {
             return Ok(record.summary(&self.inner.options.settings, self.now()));
         }
@@ -13441,6 +13442,7 @@ impl ThreadManager {
         check_order_key(&order_key)?;
         let handle = self.inner.handle(thread_id).await?;
         let mut record = handle.lock().await;
+        record.check_move_open()?;
         if !record.state.pinned() {
             return Err(ManagerError::Conflict(format!(
                 "thread {thread_id} is not pinned"
@@ -13529,6 +13531,7 @@ impl ThreadManager {
         let summary = {
             let handle = self.inner.handle(thread_id).await?;
             let mut record = handle.lock().await;
+            record.check_move_open()?;
             let now = self.now();
             let state = &record.state;
             let mut domain = Vec::new();
@@ -13601,7 +13604,7 @@ impl ThreadManager {
                 continue;
             };
             let mut record = handle.lock().await;
-            if !section.holds(&record.state) {
+            if record.move_closed() || !section.holds(&record.state) {
                 continue;
             }
             let at = self.now();
@@ -13821,6 +13824,12 @@ impl ThreadManager {
     ) -> Result<ThreadSummary, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
         let mut record = handle.lock().await;
+        if domain
+            .iter()
+            .any(|event| matches!(event, ThreadEvent::Pinned { .. }))
+        {
+            record.check_move_open()?;
+        }
         self.inner
             .emit(&mut record, domain, Vec::new())
             .await

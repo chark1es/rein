@@ -157,3 +157,57 @@ async fn thread_move_restart_releases_preparation_but_never_an_uncertain_or_depa
     assert!(manager.rename_thread(&id, "changed").await.is_err());
     manager.shutdown().await;
 }
+
+#[tokio::test]
+async fn thread_move_freezes_group_and_pin_during_and_after_departure() {
+    let workspace = tempfile::tempdir().unwrap();
+    let host = HostId::new("laptop");
+    let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+    let mut events = manager.subscribe();
+    let id = manager
+        .create_thread(new_thread(host, workspace.path(), "start"))
+        .await
+        .unwrap()
+        .thread_id;
+    next_turn_status(&mut events).await;
+    manager.set_thread_moves_enabled(true).await.unwrap();
+    manager.set_thread_groups_enabled(true).await.unwrap();
+    manager.pin_thread(&id, None).await.unwrap();
+    manager.begin_move(&id, attempt("freeze")).await.unwrap();
+    for departed in [false, true] {
+        if departed {
+            manager
+                .set_departure(&id, "freeze", Some(Ok(ThreadId::new("there"))))
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            manager.set_thread_group(&id, None).await,
+            Err(ManagerError::Conflict(_))
+        ));
+        assert!(matches!(
+            manager.unpin_thread(&id).await,
+            Err(ManagerError::Conflict(_))
+        ));
+        assert!(matches!(
+            manager.pin_thread(&id, None).await,
+            Err(ManagerError::Conflict(_))
+        ));
+        assert!(matches!(
+            manager
+                .arrange_thread(
+                    &id,
+                    ThreadArrangement::IntoActive {
+                        order_key: None,
+                        restore: false,
+                        restore_unsettled_at: None
+                    },
+                    vec![]
+                )
+                .await,
+            Err(ManagerError::Conflict(_))
+        ));
+        assert!(manager.thread_summary(&id).await.unwrap().pinned);
+    }
+    manager.shutdown().await;
+}
