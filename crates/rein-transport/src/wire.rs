@@ -534,6 +534,64 @@ impl Control {
     }
 }
 
+/// Prefix for a `Control::Open` carried inside plain `Noise_IK` message 1.
+///
+/// Older daemons decrypt and discard the message 1 payload and answer with an
+/// empty message 2 payload, so the client transparently falls back to sending
+/// `Control::Open` as the first encrypted record (ADR-163).
+pub const HANDSHAKE_OPEN_MAGIC: [u8; 2] = *b"RO";
+
+/// Prefix for a `Control::Welcome` + peer ack carried inside plain `Noise_IK`
+/// message 2 (ADR-163).
+pub const HANDSHAKE_WELCOME_MAGIC: [u8; 2] = *b"RW";
+
+/// Encodes `Control::Open` as a plain `Noise_IK` message 1 payload.
+pub fn encode_handshake_open(open: &Control) -> Vec<u8> {
+    let encoded = open.encode();
+    let mut out = Vec::with_capacity(HANDSHAKE_OPEN_MAGIC.len() + encoded.len());
+    out.extend_from_slice(&HANDSHAKE_OPEN_MAGIC);
+    out.extend_from_slice(&encoded);
+    out
+}
+
+/// Decodes a `Control::Open` carried inside plain `Noise_IK` message 1.
+///
+/// Returns `None` for empty payloads (2.7.0 clients) or unrecognized tags.
+pub fn decode_handshake_open(payload: &[u8]) -> Option<Control> {
+    let body = payload.strip_prefix(&HANDSHAKE_OPEN_MAGIC)?;
+    match Control::decode(body).ok()? {
+        open @ Control::Open { .. } => Some(open),
+        _ => None,
+    }
+}
+
+/// Encodes `Control::Welcome` and the responder's ack state as a plain
+/// `Noise_IK` message 2 payload.
+pub fn encode_handshake_welcome(welcome: &Control, ack: u64, ack_bits: u32) -> Vec<u8> {
+    let encoded = welcome.encode();
+    let mut out = Vec::with_capacity(HANDSHAKE_WELCOME_MAGIC.len() + 12 + encoded.len());
+    out.extend_from_slice(&HANDSHAKE_WELCOME_MAGIC);
+    out.extend_from_slice(&ack.to_le_bytes());
+    out.extend_from_slice(&ack_bits.to_le_bytes());
+    out.extend_from_slice(&encoded);
+    out
+}
+
+/// Decodes a `Control::Welcome` and ack state from a plain `Noise_IK` message 2
+/// payload. Returns `None` for empty payloads (2.7.0 daemons).
+pub fn decode_handshake_welcome(payload: &[u8]) -> Option<(Control, u64, u32)> {
+    let body = payload.strip_prefix(&HANDSHAKE_WELCOME_MAGIC)?;
+    if body.len() < 12 {
+        return None;
+    }
+    let ack = u64::from_le_bytes(body[0..8].try_into().ok()?);
+    let ack_bits = u32::from_le_bytes(body[8..12].try_into().ok()?);
+    match Control::decode(&body[12..]).ok()? {
+        welcome @ Control::Welcome { .. } => Some((welcome, ack, ack_bits)),
+        _ => None,
+    }
+}
+
 /// Framing errors. Every variant is peer-triggerable and non-fatal.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum WireError {

@@ -136,6 +136,63 @@ impl ServerPath {
         }
     }
 
+    /// Reads handshake message 1, checks `policy`, and returns its decrypted
+    /// payload without writing message 2 yet so the server can prepare a
+    /// piggybacked `Welcome` (or reject `SessionExpired`) before answering.
+    pub fn read_handshake(
+        &mut self,
+        message: &[u8],
+        policy: &PairingPolicy,
+    ) -> Result<ServerHandshakeRead, NoiseError> {
+        if self.handshake.is_none() {
+            self.handshake = Some(Handshake::start_responder(&HandshakeConfig {
+                session_id: &self.session_id,
+                local_static: self.identity.noise_secret(),
+                remote_static: None,
+                psk: self.psk.as_ref(),
+            })?);
+        }
+        let handshake = self.handshake.as_mut().expect("handshake exists");
+        let payload = handshake.read_payload(message)?;
+        let used_psk = handshake.used_psk();
+        let mut newly_paired = false;
+        if let Some(device) = handshake.remote_static() {
+            match policy.authorize(&device, used_psk) {
+                Ok(paired) => {
+                    self.device = Some(device);
+                    newly_paired = paired;
+                }
+                Err(reason) => {
+                    self.handshake = None;
+                    return Ok(ServerHandshakeRead::Rejected(reason));
+                }
+            }
+        }
+        let device = self.device.ok_or(NoiseError::MissingRemoteStatic)?;
+        Ok(ServerHandshakeRead::Authorized {
+            device,
+            newly_paired,
+            payload,
+        })
+    }
+
+    /// Writes handshake message 2 carrying `payload` and transitions into
+    /// transport mode.
+    pub fn finish_handshake(&mut self, payload: &[u8]) -> Result<Vec<u8>, NoiseError> {
+        let mut handshake = self.handshake.take().ok_or(NoiseError::NotFinished)?;
+        let reply = handshake
+            .write_reply(payload)?
+            .ok_or(NoiseError::NotFinished)?;
+        let channel = handshake.into_channel(self.rekey)?;
+        self.channel = Some(channel);
+        Ok(reply)
+    }
+
+    /// Whether this path mixed in a pairing PSK (`IKpsk2`).
+    pub fn used_psk(&self) -> bool {
+        self.psk.is_some()
+    }
+
     /// Feeds one handshake message.
     pub fn on_handshake(
         &mut self,
@@ -215,6 +272,23 @@ impl ServerPath {
     }
 }
 
+/// Outcome of reading handshake message 1 before writing message 2.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServerHandshakeRead {
+    /// The peer's static key passed policy; call [`ServerPath::finish_handshake`]
+    /// with the optional message 2 payload.
+    Authorized {
+        /// The authenticated device key.
+        device: [u8; KEY_LEN],
+        /// True when the device matched the provisional one-time PSK path.
+        newly_paired: bool,
+        /// Decrypted message 1 payload (empty for 2.7.0 clients and `IKpsk2`).
+        payload: Vec<u8>,
+    },
+    /// The device is not allowed.
+    Rejected(RejectReason),
+}
+
 /// Outcome of one handshake message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServerHandshakeStep {
@@ -263,6 +337,10 @@ pub struct ServerSession {
     /// [`ServerSession::mark_seen`]). The resume grace counts from here, so
     /// narrowing this to application frames evicts idle devices on resume.
     pub last_seen_ms: u64,
+    /// Whether at least one authenticated transport record (proving `ee`
+    /// liveness) has arrived on this session. A 1-RTT `New` session starts
+    /// unconfirmed so a replayed message 1 cannot pin full `resume_grace`.
+    pub confirmed: bool,
 }
 
 impl ServerSession {
@@ -279,6 +357,7 @@ impl ServerSession {
             attached: BTreeSet::new(),
             created_ms: now_ms,
             last_seen_ms: now_ms,
+            confirmed: true,
         })
     }
 
@@ -293,6 +372,7 @@ impl ServerSession {
             attached: BTreeSet::new(),
             created_ms: now_ms,
             last_seen_ms: now_ms,
+            confirmed: true,
         }
     }
 
@@ -314,8 +394,24 @@ impl ServerSession {
         client_send_next: u64,
         now_ms: u64,
     ) -> Result<Control, SessionError> {
+        self.attach_path(path, client_recv_next, client_send_next, now_ms, true)
+    }
+
+    /// Attaches a new path, optionally promoting it to `active_path` only when
+    /// no other path is currently active (used for unconfirmed 1-RTT resumes so
+    /// a replayed message 1 cannot hijack a live path).
+    pub fn attach_path(
+        &mut self,
+        path: PathId,
+        client_recv_next: u64,
+        client_send_next: u64,
+        now_ms: u64,
+        promote_active: bool,
+    ) -> Result<Control, SessionError> {
         self.attached.insert(path);
-        self.active_path = Some(path);
+        if promote_active || self.active_path.is_none() {
+            self.active_path = Some(path);
+        }
         self.last_seen_ms = now_ms;
         // The client's receive position proves which of our records it has.
         self.layer.apply_peer_position(client_recv_next);
@@ -341,11 +437,12 @@ impl ServerSession {
         })
     }
 
-    /// Detaches a path, promoting another attachment if it was active.
+    /// Detaches a path, promoting the most recently attached remaining path if
+    /// it was active.
     pub fn detach(&mut self, path: PathId) -> Option<PathId> {
         self.attached.remove(&path);
         if self.active_path == Some(path) {
-            self.active_path = self.attached.iter().next().copied();
+            self.active_path = self.attached.iter().next_back().copied();
         }
         self.active_path
     }
@@ -358,16 +455,22 @@ impl ServerSession {
     /// stay resumable after its path detaches.
     pub fn mark_seen(&mut self, now_ms: u64) {
         self.last_seen_ms = now_ms;
+        self.confirmed = true;
     }
 
-    /// Applies one received record.
+    /// Applies one received record and makes `path` the active outbound path
+    /// so replies follow the client's live path instead of a stale or half-open
+    /// attachment.
     pub fn on_record(
         &mut self,
-        _path: PathId,
+        path: PathId,
         record: Incoming,
         now_ms: u64,
     ) -> Result<Vec<AppFrame>, SessionError> {
         self.mark_seen(now_ms);
+        if self.attached.contains(&path) {
+            self.active_path = Some(path);
+        }
         self.layer.on_record(record, now_ms)?;
         Ok(self.layer.take_deliveries())
     }

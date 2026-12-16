@@ -41,6 +41,7 @@ use crate::noise::{Handshake, HandshakeConfig, NoiseError, RekeyLimits, SecureCh
 use crate::session::{AppFrame, Incoming, IncomingKind, ResumeTicket, SessionError, SessionLayer};
 use crate::wire::{
     Control, Packet, PacketKind, Record, RecordKind, RejectReason, SessionId, TOKEN_LEN, WireError,
+    decode_handshake_welcome, encode_handshake_open,
 };
 
 /// Opaque handle for one candidate path.
@@ -261,6 +262,13 @@ struct PathRuntime {
     /// When this path last became the active path. A standby is probed only
     /// every few seconds, so its silence is counted from here once promoted.
     active_since_ms: u64,
+    /// When the current handshake message 1 was sent, for initial RTT seeding.
+    handshake_sent_ms: Option<u64>,
+    /// Whether message 1 carried a piggybacked `Control::Open` (plain `IK`).
+    piggybacked_open: bool,
+    /// When this path last emitted `Effect::Redial`, to guard immediate first
+    /// re-dials against tight reconnect loops.
+    last_redial_ms: Option<u64>,
 }
 
 /// One client transport session across several paths.
@@ -380,6 +388,9 @@ impl TransportEngine {
                 open_had_ticket: false,
                 redial_pinned: false,
                 active_since_ms: 0,
+                handshake_sent_ms: None,
+                piggybacked_open: false,
+                last_redial_ms: None,
             },
         );
         id
@@ -432,30 +443,46 @@ impl TransportEngine {
         if self.closed {
             return Err(EngineError::Closed);
         }
-        let runtime = self
-            .paths
-            .get_mut(&path)
-            .ok_or(EngineError::UnknownPath(path))?;
-        let mut effects = Vec::new();
         let psk = if with_psk && self.ticket.is_none() {
             self.config.psk.as_ref()
         } else {
             None
         };
-        runtime.used_psk = psk.is_some();
-        runtime.confirmed = false;
-        runtime.dialing_since = None;
-        runtime.redial_at = None;
-        runtime.wake_deadline = None;
-        runtime.awaiting_welcome = false;
-        runtime.open_had_ticket = false;
+        let token = self.ticket.map(|ticket| ticket.token);
+        let (recv_next, send_next) = self.session.resume_state();
+        let open_payload = if psk.is_none() {
+            Some(encode_handshake_open(&Control::Open {
+                token,
+                recv_next,
+                send_next,
+            }))
+        } else {
+            None
+        };
         let handshake_config = HandshakeConfig {
             session_id: &self.config.session_id,
             local_static: self.config.identity.noise_secret(),
             remote_static: Some(&self.config.daemon_public),
             psk,
         };
-        let (handshake, message) = Handshake::start_initiator(&handshake_config)?;
+        let (handshake, message) = Handshake::start_initiator_with_payload(
+            &handshake_config,
+            open_payload.as_deref().unwrap_or(&[]),
+        )?;
+        let runtime = self
+            .paths
+            .get_mut(&path)
+            .ok_or(EngineError::UnknownPath(path))?;
+        let mut effects = Vec::new();
+        runtime.used_psk = psk.is_some();
+        runtime.confirmed = false;
+        runtime.dialing_since = None;
+        runtime.redial_at = None;
+        runtime.wake_deadline = None;
+        runtime.awaiting_welcome = false;
+        runtime.piggybacked_open = open_payload.is_some();
+        runtime.open_had_ticket = open_payload.is_some() && token.is_some();
+        runtime.handshake_sent_ms = Some(now_ms);
         runtime.handshake = Some(handshake);
         runtime.channel = None;
         runtime.state = TransportPathState::Probing;
@@ -523,6 +550,8 @@ impl TransportEngine {
             }
             runtime.awaiting_welcome = false;
             runtime.open_had_ticket = false;
+            runtime.piggybacked_open = false;
+            runtime.handshake_sent_ms = None;
             runtime.state = TransportPathState::Failed;
             runtime.channel = None;
             runtime.handshake = None;
@@ -532,7 +561,9 @@ impl TransportEngine {
             runtime.failure = Some("socket closed".into());
         }
         self.recover(now_ms, &mut effects);
-        self.schedule_redials(now_ms, &mut effects);
+        if !restarting {
+            self.schedule_redials(now_ms, &mut effects);
+        }
         self.maybe_emit_status(&mut effects, false, None, true);
         effects
     }
@@ -551,15 +582,11 @@ impl TransportEngine {
         if let Some(runtime) = self.paths.get_mut(&path)
             && runtime.state == TransportPathState::Failed
         {
-            // `on_path_closed` may have scheduled a backoff; replace it, and
-            // undo the attempt it counted.
-            if runtime.redial_at.is_some() {
-                runtime.redial_attempts = runtime.redial_attempts.saturating_sub(1);
-            }
             runtime.redial_at = Some(now_ms + jitter);
             runtime.redial_pinned = true;
             runtime.failure = Some(RELAY_RESTARTING_DETAIL.into());
         }
+        self.schedule_redials(now_ms, &mut effects);
         // The restart only matters to the person when no other path carries
         // the session; otherwise the relay is a standby that comes back.
         let detail = self.active.is_none().then_some(RELAY_RESTARTING_DETAIL);
@@ -889,7 +916,8 @@ impl TransportEngine {
         let handshake = runtime.handshake.as_mut().ok_or(EngineError::Protocol(
             "handshake message without a handshake",
         ))?;
-        let reply = handshake.read(message)?;
+        let payload = handshake.read_payload(message)?;
+        let reply = handshake.write_reply(&[])?;
         let finished = handshake.is_finished();
         if let Some(reply) = reply {
             effects.push(Effect::Send {
@@ -908,6 +936,43 @@ impl TransportEngine {
         let handshake = runtime.handshake.take().expect("handshake exists");
         let channel = handshake.into_channel(self.config.rekey)?;
         runtime.channel = Some(channel);
+        let piggybacked = runtime.piggybacked_open;
+        runtime.piggybacked_open = false;
+        if let Some(sent_ms) = runtime.handshake_sent_ms.take()
+            && now_ms > sent_ms
+        {
+            let sample = (now_ms - sent_ms) as u32;
+            runtime.rtt_ms = Some(match runtime.rtt_ms {
+                Some(previous) => ((u64::from(previous) * 3 + u64::from(sample)) / 4) as u32,
+                None => sample,
+            });
+        }
+        if piggybacked && let Some((welcome, ack, _ack_bits)) = decode_handshake_welcome(&payload) {
+            let was_resume = runtime.open_had_ticket;
+            runtime.confirmed = true;
+            runtime.wake_deadline = None;
+            runtime.awaiting_welcome = false;
+            runtime.open_had_ticket = false;
+            self.last_authenticated_ms = now_ms;
+            self.apply_peer_ack(ack);
+            self.on_control(path, welcome, now_ms, &mut effects)?;
+            // On a 1-RTT resume the daemon defers attaching this path until it
+            // decrypts our first transport record (`ee` proof-of-liveness,
+            // ADR-163). If `flush` did not already send a data record on this
+            // path (e.g. an idle reconnect or standby), send a bare `Ack` in
+            // the same flight so the path attaches immediately without an extra
+            // RTT.
+            if was_resume
+                && !effects.iter().any(
+                    |effect| matches!(effect, Effect::Send { path: target, .. } if *target == path),
+                )
+            {
+                let (local_ack, local_ack_bits) = self.session.ack_state();
+                let _ =
+                    self.send_record(path, Record::ack(local_ack, local_ack_bits), &mut effects);
+            }
+            return Ok(effects);
+        }
         runtime.confirmed = false;
         // The channel is up but the daemon has not taken the session yet: a
         // path is usable (Ready, so it can become Active and carry frames)
@@ -1422,7 +1487,17 @@ impl TransportEngine {
             if runtime.state != TransportPathState::Failed || runtime.dialing_since.is_some() {
                 continue;
             }
-            let delay = backoff_delay(initial, cap, runtime.redial_attempts, jitter);
+            let immediate_first = degraded
+                && runtime.redial_attempts == 0
+                && runtime.redial_at.is_none()
+                && runtime
+                    .last_redial_ms
+                    .is_none_or(|prev| now_ms.saturating_sub(prev) >= initial);
+            let delay = if immediate_first {
+                0
+            } else {
+                backoff_delay(initial, cap, runtime.redial_attempts, jitter)
+            };
             let at = match runtime.redial_at {
                 Some(at) if runtime.redial_pinned => at,
                 // Losing the last path pulls a slow standby re-dial forward.
@@ -1437,6 +1512,7 @@ impl TransportEngine {
                 runtime.redial_at = None;
                 runtime.redial_pinned = false;
                 runtime.dialing_since = Some(now_ms);
+                runtime.last_redial_ms = Some(now_ms);
                 runtime.state = TransportPathState::Probing;
                 runtime.failure = None;
                 due.push(id);

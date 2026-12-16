@@ -1136,9 +1136,11 @@ impl RelayDial for WebSocketDial {
             .relay_websocket_url()
             .await
             .map_err(|error| session_failure(client, &error))?;
-        let dialled =
-            tokio::time::timeout(DIAL_TIMEOUT, tokio_tungstenite::connect_async(url.as_str()))
-                .await;
+        let dialled = tokio::time::timeout(
+            DIAL_TIMEOUT,
+            tokio_tungstenite::connect_async_with_config(url.as_str(), None, true),
+        )
+        .await;
         match dialled {
             Err(_) => Err(DialFailure::failed(RelayLinkError::Timeout)),
             Ok(Ok((socket, _))) => Ok(Box::new(socket)),

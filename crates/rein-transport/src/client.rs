@@ -520,7 +520,7 @@ async fn run_websocket(
     commands: &mut mpsc::Receiver<PathCommand>,
     events: &mpsc::Sender<PathEvent>,
 ) -> String {
-    let socket = match tokio_tungstenite::connect_async(&url).await {
+    let socket = match tokio_tungstenite::connect_async_with_config(&url, None, true).await {
         Ok((socket, _response)) => socket,
         Err(error) => return format!("WebSocket {url} failed: {error}"),
     };

@@ -853,7 +853,7 @@ impl RelayConnector for ProxiedRelayConnector {
         let mut url = url::Url::parse(&raw_url).expect("parse relay url");
         url.set_host(Some("127.0.0.1")).unwrap();
         url.set_port(Some(self.proxy_addr.port())).unwrap();
-        let (socket, _) = tokio_tungstenite::connect_async(url.as_str())
+        let (socket, _) = tokio_tungstenite::connect_async_with_config(url.as_str(), None, true)
             .await
             .map_err(|error| RelayError::Unreachable(error.to_string()))?;
         let (sink, stream) = socket.split();
