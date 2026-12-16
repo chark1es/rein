@@ -13835,10 +13835,12 @@ a long first start (`kill <pid>`, `killall reind`, a unit with `KillMode=process
 `stage: "stopped"` to the ready note, and the watcher takes that as a stop, not a crash: it starts
 nothing and, as on Windows, leaves the update installed for the next start, because the update
 passed its check and may have migrated the data folder already (any stop of a migrated install that
-rolls back carries that risk, `reind update --rollback` included). Only a stop the update never
-said it took (the watcher's own, or the old daemon's stop note before its `exec`) puts the previous
-binary back, and starts nothing; an update that ends or stays silent without a ready note is
-rolled back and the previous version started.
+rolls back carries that risk, `reind update --rollback` included). A stop that reaches only the
+watcher is passed on to the new image, which normally answers with that same `stopped` note, so the
+update is kept then too. Only a stop the update could not answer (it was hung, or not yet listening
+when the stop came; or the old daemon's stop note before its `exec`) puts the previous binary back,
+and starts nothing; an update that ends or stays silent without a ready note is rolled back and the
+previous version started.
 
 The watcher is checked as a process, not a PID: its acknowledgement carries its start time where
 Linux reports one, and `restart()` compares both. The `--detach` launcher gives up on its watcher
