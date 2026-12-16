@@ -86,7 +86,8 @@ const paneClient = vi.hoisted(() => ({
   request: () => new Promise(() => undefined),
 }));
 
-vi.mock("@/lib/store/appStore", () => ({
+vi.mock("@/lib/store/appStore", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/store/appStore")>()),
   useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
   getState: () => mock.state,
   PREVIEW_EVENT: "rein:preview",
@@ -251,9 +252,10 @@ describe("ThreadPane move ownership", () => {
     rerender(<ThreadPane threadId="thread_ui" />);
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(screen.getByText("Moving to Studio…")).toBeTruthy();
-    summary.computer_move = { ...move, phase: { state: "failed", reason: "offline" } };
+    summary.computer_move = { ...move, phase: { state: "failed", reason: "harness_missing" } };
     rerender(<ThreadPane threadId="thread_ui" />);
     expect(composer()).toBeTruthy();
+    expect(screen.getByText(/Claude Code isn’t installed on Studio/)).toBeTruthy();
   });
 });
 
