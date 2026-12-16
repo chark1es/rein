@@ -64,9 +64,10 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
 });
 
 const { ensureNamespaces } = await import("@/lib/i18n");
-await ensureNamespaces(["settings", "common", "shell", "secrets", "pullRequests"]);
+await ensureNamespaces(["settings", "common", "shell", "secrets", "pullRequests", "memory"]);
 const { WorktreeSettings } = await import("@/features/worktrees/WorktreeSettings");
 const { SchedulesSettings } = await import("@/features/schedules/SchedulesSettings");
+const { MemorySettingsForm } = await import("@/features/memory/MemorySettings");
 const { SourceControlSettings } = await import("@/features/source-control/SourceControlSettings");
 const { setSchedulesRequesterForTests } = await import("@/features/schedules/store");
 const { ForgeSettings } = await import("@/features/forge/ForgeSettings");
@@ -159,6 +160,27 @@ function daemon(key: string, settings: ThreadLifecycleSettings, hold = false) {
         case "set_text_generation_settings":
           own.textGeneration[key] = body.settings;
           return Promise.resolve({ type: "text_generation_settings", settings: body.settings });
+        case "memory":
+          if ((body.request as { type: string }).type === "get_settings") {
+            return Promise.resolve({
+              type: "memory_settings",
+              settings: {
+                settings: {
+                  enabled: true,
+                  automatic_retrieval: true,
+                  core_budget_tokens: 800,
+                  relevant_budget_tokens: 1000,
+                  working_retention_days: 7,
+                  archive_unused_after_days: null,
+                  review_agent_project_memories: false,
+                },
+                projects: [],
+                editable: true,
+                can_write: true,
+              },
+            });
+          }
+          return new Promise(() => undefined);
         case "list_worktrees":
           return Promise.resolve({ type: "worktrees", worktrees: [] });
         case "get_project_settings":
@@ -664,5 +686,21 @@ describe("a thread setting only some computers can take", () => {
       settle_on_merge: true,
     });
     expect(sets(orion, "set_thread_lifecycle_settings")).toHaveLength(0);
+  });
+});
+
+describe("Settings → Memory under the Settings scope", () => {
+  it("offers the memory list only for the computer in front, and names it", async () => {
+    daemon("atlas", lifecycle({}));
+    daemon("orion", lifecycle({}));
+    const { unmount } = render(<MemorySettingsForm />);
+    expect(await screen.findByText(/memories of atlas, the computer in use/)).toBeTruthy();
+    unmount();
+
+    act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
+    render(<MemorySettingsForm />);
+    await screen.findAllByRole("switch");
+    // The list would be atlas's: it is not offered while orion is the one shown.
+    expect(screen.queryByText(/the computer in use/)).toBeNull();
   });
 });

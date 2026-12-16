@@ -13,6 +13,7 @@ import {
 } from "@/features/settingsScope/resource";
 import { MixedLabel, OutdatedNote } from "@/features/settingsScope/ScopedControls";
 import { EachComputer, type SettingsComputer } from "@/features/settingsScope/ScopedPage";
+import { useResolvedSettingsScope } from "@/features/settingsScope/scope";
 import type {
   MemoryDeleteScope,
   MemorySettingsUpdate,
@@ -20,11 +21,12 @@ import type {
   ProtoError,
   MemorySettings as Settings,
 } from "@/gen";
+import { machineName } from "@/hooks/use-inbox-input";
 import type { ReinClient } from "@/lib/client/client";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { formatDateTime, formatNumber } from "@/lib/i18n";
 import { settingsPath } from "@/lib/settings";
-import { navigate, pushToast } from "@/lib/store/appStore";
+import { connectedMachines, navigate, pushToast, useApp } from "@/lib/store/appStore";
 import { storageSize } from "./labels";
 import { openMemory } from "./routes";
 import {
@@ -49,6 +51,13 @@ function withCurrent(values: number[], current: number): number[] {
 /** Settings → Labs → Memory: the switch, with what turning it off means. */
 export function MemoryLabsGroup() {
   const { t } = useTranslation("memory");
+  // Labs is this device's page, but memory is a setting of the computer in
+  // front: named while more than one is connected (ADR-159).
+  const frontName = useApp((state) =>
+    connectedMachines(state).length > 1 && state.focus
+      ? machineName(state.focus, state.machines[state.focus]?.name)
+      : null,
+  );
   const supported = useMemory((state) => state.supported);
   const settings = useMemory((state) => state.settings);
   const saving = useMemory((state) => Boolean(state.pending.settings));
@@ -81,6 +90,9 @@ export function MemoryLabsGroup() {
         </p>
       ) : null}
       <p className="q-field-note">{enabled ? t("labs.onNote") : t("labs.offNote")}</p>
+      {frontName ? (
+        <p className="q-field-note">{t("labs.onComputer", { computer: frontName })}</p>
+      ) : null}
     </div>
   );
 }
@@ -134,12 +146,20 @@ export function MemorySettingsForm() {
  */
 function OpenMemories() {
   const { t } = useTranslation("memory");
+  // The memory list is the computer in front's: offered only while it is in
+  // the scope, and named while there are others (ADR-159).
+  const scope = useResolvedSettingsScope();
+  const front = scope.targets.find((computer) => computer.front) ?? null;
+  if (!front) return null;
+  const many = scope.computers.length > 1;
   return (
     <div className="q-group">
       <div className="q-field">
         <div className="lab">
           <div className="t">{t("settings.open")}</div>
-          <div className="s">{t("settings.openHint")}</div>
+          <div className="s">
+            {many ? t("settings.openHintOn", { computer: front.name }) : t("settings.openHint")}
+          </div>
         </div>
         <div className="ctl">
           <Button variant="secondary" onClick={() => openMemory()}>

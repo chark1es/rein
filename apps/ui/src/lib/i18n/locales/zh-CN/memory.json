@@ -244,7 +244,8 @@
     "switch": "跨 harness 记忆",
     "hint": "rein 从智能体的工作中保留简短笔记，并把相关的交给下一回合，无论由哪个 harness 运行。",
     "offNote": "关闭时：智能体不会收到记忆，记忆工具会隐藏，记忆页面会关闭。已保存的记忆会一直保留，直到你在 设置 → 记忆 中删除。",
-    "onNote": "开启时：设置、项目和存储位于 设置 → 记忆。"
+    "onNote": "开启时：设置、项目和存储位于 设置 → 记忆。",
+    "onComputer": "应用于正在使用的电脑 {{computer}}。"
   },
   "settings": {
     "title": "记忆",
@@ -293,6 +294,7 @@
     "deleteAllTitle": "删除全部记忆？",
     "deleteAllBody": "此机器上的所有记忆及其历史都会被删除。除非你自己编写，智能体无法再次保存相同的笔记。对话历史不受影响。",
     "deleted_other": "已删除 {{count, number}} 条记忆。",
-    "lastError": "最近的问题：{{error}}（{{when}}）"
+    "lastError": "最近的问题：{{error}}（{{when}}）",
+    "openHintOn": "阅读、编辑和审核正在使用的电脑 {{computer}} 上的记忆"
   }
 }
