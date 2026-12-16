@@ -5,18 +5,27 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { OutsideAgentSignIn, OutsideAgentView, ResponseBody } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 
-vi.mock("@/lib/store/appStore", () => ({
-  // The Preview tunnel section follows the client's hello (ADR-158).
-  getClient: () => ({
-    request: vi.fn(),
-    onReady: () => () => undefined,
-    onStatus: () => () => undefined,
-  }),
-  onClientChange: () => () => undefined,
-  pushToast: vi.fn(),
-  useApp: (selector: (state: unknown) => unknown) => selector({ connection: { status: "online" } }),
+const client = vi.hoisted(() => ({
+  request: () => Promise.reject(new Error("unexpected request")),
+  onReady: () => () => undefined,
+  onStatus: () => () => undefined,
 }));
 
+vi.mock("@/lib/store/appStore", () => ({
+  getClient: () => client,
+  onClientChange: () => () => undefined,
+  pushToast: vi.fn(),
+  // One computer, in front: Settings reaches it through the scope (ADR-159).
+  clientFor: () => client,
+  connectedMachines: () => ["local"],
+  sliceFor: () => ({ connection: { status: "online" }, daemonMachineId: null }),
+  getState: () => ({ focus: "local", machines: {} }),
+  useApp: (selector: (state: unknown) => unknown) =>
+    selector({ connection: { status: "online" }, focus: "local", machines: {} }),
+}));
+
+import { resetScopedResourcesForTests } from "@/features/settingsScope/resource";
+import { resetComputerStoresForTests } from "@/features/settingsScope/ScopedPage";
 import { AccessSettings } from "./AccessSettings";
 import { resetAccessStore, setAccessRequesterForTests } from "./store";
 
@@ -37,6 +46,8 @@ function ok(response: ResponseBody): Promise<ResponseBody> {
 
 beforeEach(() => {
   resetAccessStore();
+  resetComputerStoresForTests();
+  resetScopedResourcesForTests();
   Object.defineProperty(navigator, "clipboard", {
     configurable: true,
     value: { writeText: vi.fn(() => Promise.resolve()) },

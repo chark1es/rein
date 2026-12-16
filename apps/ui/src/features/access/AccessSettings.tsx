@@ -10,27 +10,30 @@ import { useEffect, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
-import { Switch } from "@/components/ui/switch";
 import { readActiveRemote } from "@/features/remote/active";
-import { PreviewTunnelSetting } from "@/features/servers/PreviewTunnelSetting";
-import type { HarnessKind, OutsideAgentLevel, OutsideAgentSignIn, OutsideAgentView } from "@/gen";
+import { useScopedSettings } from "@/features/settingsScope/resource";
+import { OutdatedNote, ScopedSwitch } from "@/features/settingsScope/ScopedControls";
+import {
+  EachComputer,
+  type SettingsComputer,
+  storeForComputer,
+} from "@/features/settingsScope/ScopedPage";
+import type { OutsideAgentLevel, OutsideAgentSignIn, OutsideAgentView } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { absoluteDateTime } from "@/lib/format";
 import { formatRelativeTime } from "@/lib/i18n";
-import { useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { visibleInterval } from "@/lib/visibleInterval";
 import {
+  type AccessStore,
+  agentToolsResource,
+  createAccessStore,
   levelDescription,
   levelLabel,
-  loadAccess,
-  respondSignIn,
-  revokeAccessAgent,
-  setAgentToolsEnabled,
-  useAccess,
+  previewTunnelResource,
+  TOOL_HARNESSES,
 } from "./store";
-
-const TOOL_HARNESSES: HarnessKind[] = ["claude_code", "codex", "opencode", "antigravity", "acp"];
 
 const LEVELS: OutsideAgentLevel[] = ["read_only", "supervised", "full_access"];
 
@@ -110,14 +113,6 @@ function AgentRow({
   );
 }
 
-function harnessEnabled(
-  settings: { by_harness: Array<{ harness: HarnessKind; enabled: boolean }> } | null,
-  harness: HarnessKind,
-) {
-  if (!settings) return true;
-  return settings.by_harness.find((entry) => entry.harness === harness)?.enabled ?? true;
-}
-
 /**
  * One sign-in waiting for the person.
  *
@@ -125,10 +120,10 @@ function harnessEnabled(
  * is the client's own choice, so it is labelled as unverified, and no level is
  * preselected: approving needs an explicit choice.
  */
-function SignInCard({ signIn }: { signIn: OutsideAgentSignIn }) {
+function SignInCard({ signIn, store }: { signIn: OutsideAgentSignIn; store: AccessStore }) {
   const { t } = useTranslation(["settings", "common"]);
   const [level, setLevel] = useState<OutsideAgentLevel | null>(null);
-  const busy = useAccess((state) => Boolean(state.pending[signIn.request_id]));
+  const busy = store.useAccess((state) => Boolean(state.pending[signIn.request_id]));
   return (
     <div className="q-field" style={{ flexDirection: "column", alignItems: "stretch", gap: 10 }}>
       <div className="lab" style={{ width: "auto" }}>
@@ -165,7 +160,7 @@ function SignInCard({ signIn }: { signIn: OutsideAgentSignIn }) {
           type="button"
           className="q-btn ghost"
           disabled={busy}
-          onClick={() => void respondSignIn(signIn, "deny", null)}
+          onClick={() => void store.respondSignIn(signIn, "deny", null)}
         >
           {t("access.deny")}
         </button>
@@ -173,7 +168,7 @@ function SignInCard({ signIn }: { signIn: OutsideAgentSignIn }) {
           type="button"
           className="q-btn primary"
           disabled={busy || !level}
-          onClick={() => void respondSignIn(signIn, "approve", level)}
+          onClick={() => void store.respondSignIn(signIn, "approve", level)}
         >
           {t("access.approve")}
         </button>
@@ -182,43 +177,137 @@ function SignInCard({ signIn }: { signIn: OutsideAgentSignIn }) {
   );
 }
 
+/**
+ * Settings → Sharing & access (ADR-159). Which harnesses get rein's tools and
+ * whether dev servers can be opened from other devices are settings every
+ * computer has, edited together under All computers; each computer's own
+ * outside agents and sign-ins are listed in its own section.
+ */
 export function AccessSettings() {
   const { t } = useTranslation(["settings", "common"]);
-  const online = useApp((state) => state.connection.status) === "online";
-  const agents = useAccess((state) => state.agents);
-  const signIns = useAccess((state) => state.signIns);
-  const mcpUrl = useAccess((state) => state.mcpUrl);
-  const settings = useAccess((state) => state.settings);
-  const outsideEnabled = useAccess((state) => state.outsideEnabled);
-  const loading = useAccess((state) => state.loading);
-  const error = useAccess((state) => state.error);
-  const pending = useAccess((state) => state.pending);
+  return (
+    <div className="q-form">
+      <h1>{t("access.title")}</h1>
+      <p className="lead">{t("access.lead")}</p>
+      <ToolsSetting />
+      <TunnelSetting />
+      <EachComputer>{(part) => <ComputerOutsideAgents part={part} />}</EachComputer>
+    </div>
+  );
+}
+
+/** Rein's tools per harness on every computer in scope, Mixed where they differ. */
+function ToolsSetting() {
+  const { t } = useTranslation(["settings", "common"]);
+  const scoped = useScopedSettings(agentToolsResource);
+  if (scoped.writable.length === 0) return null;
+  const switches = scoped.value;
+  return (
+    <div className="q-group">
+      <h2>{t("access.tools")}</h2>
+      <p className="q-faint" style={{ marginTop: -4, marginBottom: 12 }}>
+        {t("access.toolsHint")}
+      </p>
+      {switches === null ? (
+        <LoadingState label={t("common:loading")}>
+          <SkeletonFields rows={3} control="switch" />
+        </LoadingState>
+      ) : (
+        TOOL_HARNESSES.map((harness) => {
+          const enabled = switches[harness];
+          const mixed = scoped.mixed((value) => value[harness]);
+          return (
+            <div className="q-field" key={harness}>
+              <div className="lab" style={{ flex: 1 }}>
+                <div className="t">{HARNESS_LABELS[harness]}</div>
+                <div className="s">
+                  {mixed ? "" : enabled ? t("access.toolsOn") : t("access.toolsOff")}
+                </div>
+              </div>
+              <div className="ctl" style={{ flex: "0 1 auto", justifyContent: "flex-end" }}>
+                <ScopedSwitch
+                  checked={enabled}
+                  mixed={mixed}
+                  label={t("access.toolsIn", { harness: HARNESS_LABELS[harness] })}
+                  disabled={scoped.saving}
+                  onChange={(next) => void scoped.save({ [harness]: next })}
+                />
+              </div>
+            </div>
+          );
+        })
+      )}
+    </div>
+  );
+}
+
+/** The preview tunnel (ADR-158) on every computer in scope that has one. */
+function TunnelSetting() {
+  const { t } = useTranslation("settings");
+  const scoped = useScopedSettings(previewTunnelResource);
+  if (scoped.writable.length === 0) return null;
+  const setting = scoped.value;
+  const mixed = scoped.mixed((value) => value.enabled);
+  const enabled = setting?.enabled ?? true;
+  return (
+    <div className="q-group">
+      <h2>{t("access.previewTunnel.title")}</h2>
+      <p className="q-faint" style={{ marginTop: -4, marginBottom: 12 }}>
+        {t("access.previewTunnel.hint")}
+      </p>
+      <div className="q-field">
+        <div className="lab" style={{ flex: 1 }}>
+          <div className="t">{t("access.previewTunnel.label")}</div>
+          <div className="s">
+            {mixed ? "" : enabled ? t("access.previewTunnel.on") : t("access.previewTunnel.off")}
+          </div>
+          {setting && !setting.editable ? (
+            <div className="q-faint" style={{ fontSize: 12 }}>
+              {t("access.previewTunnel.adminOnly")}
+            </div>
+          ) : null}
+        </div>
+        <div className="ctl" style={{ flex: "0 1 auto", justifyContent: "flex-end" }}>
+          <ScopedSwitch
+            checked={enabled}
+            mixed={mixed}
+            label={t("access.previewTunnel.label")}
+            disabled={scoped.saving || !setting || !setting.editable}
+            onChange={(next) => void scoped.save({ enabled: next })}
+          />
+        </div>
+      </div>
+      <OutdatedNote computers={scoped.outdated} />
+    </div>
+  );
+}
+
+/** One computer's outside agents: its MCP URL, waiting sign-ins and grants. */
+function ComputerOutsideAgents({ part }: { part: SettingsComputer }) {
+  const { t } = useTranslation(["settings", "common"]);
+  const store = storeForComputer("access", part.computer.key, (client) =>
+    createAccessStore(client as () => ReinClient),
+  );
+  const agents = store.useAccess((state) => state.agents);
+  const signIns = store.useAccess((state) => state.signIns);
+  const mcpUrl = store.useAccess((state) => state.mcpUrl);
+  const outsideEnabled = store.useAccess((state) => state.outsideEnabled);
+  const loading = store.useAccess((state) => state.loading);
+  const error = store.useAccess((state) => state.error);
+  const pending = store.useAccess((state) => state.pending);
   const [revoking, setRevoking] = useState<OutsideAgentView | null>(null);
   // A client's page says "approve this in rein"; this page polls so the request
   // is already here by the time the person looks.
   const [remote] = useState(() => readActiveRemote());
 
   useEffect(() => {
-    if (!online) return;
-    void loadAccess();
+    void store.loadAccess();
     // Polls only while the page is on screen; showing it again reads at once.
-    return visibleInterval(() => void loadAccess(true), 3000);
-  }, [online]);
-
-  if (!online) {
-    return (
-      <div className="q-form">
-        <h1>{t("access.title")}</h1>
-        <p className="lead">{t("access.offlineLead")}</p>
-      </div>
-    );
-  }
+    return visibleInterval(() => void store.loadAccess(true), 3000);
+  }, [store]);
 
   return (
-    <div className="q-form">
-      <h1>{t("access.title")}</h1>
-      <p className="lead">{t("access.lead")}</p>
-
+    <>
       {outsideEnabled === true ? (
         <div className="q-group">
           <h2>{t("access.outsideAgents")}</h2>
@@ -248,7 +337,7 @@ export function AccessSettings() {
             <div className="mt-4">
               <h3 className="mt-0 mx-0 mb-2 text-sm font-semibold">{t("access.waiting")}</h3>
               {signIns.map((signIn) => (
-                <SignInCard key={signIn.request_id} signIn={signIn} />
+                <SignInCard key={signIn.request_id} signIn={signIn} store={store} />
               ))}
             </div>
           ) : null}
@@ -290,35 +379,6 @@ export function AccessSettings() {
         </LoadingState>
       )}
 
-      <div className="q-group">
-        <h2>{t("access.tools")}</h2>
-        <p className="q-faint" style={{ marginTop: -4, marginBottom: 12 }}>
-          {t("access.toolsHint")}
-        </p>
-        {TOOL_HARNESSES.map((harness) => {
-          const enabled = harnessEnabled(settings?.enabled ?? null, harness);
-          const busy = Boolean(pending[`harness:${harness}`]);
-          return (
-            <div className="q-field" key={harness}>
-              <div className="lab" style={{ flex: 1 }}>
-                <div className="t">{HARNESS_LABELS[harness]}</div>
-                <div className="s">{enabled ? t("access.toolsOn") : t("access.toolsOff")}</div>
-              </div>
-              <div className="ctl" style={{ flex: "0 1 auto", justifyContent: "flex-end" }}>
-                <Switch
-                  checked={enabled}
-                  aria-label={t("access.toolsIn", { harness: HARNESS_LABELS[harness] })}
-                  disabled={busy}
-                  onCheckedChange={() => void setAgentToolsEnabled(harness, !enabled)}
-                />
-              </div>
-            </div>
-          );
-        })}
-      </div>
-
-      <PreviewTunnelSetting />
-
       <ConfirmDialog
         open={Boolean(revoking)}
         title={revoking ? t("access.revokeTitle", { name: revoking.name }) : t("access.revokeThis")}
@@ -329,9 +389,9 @@ export function AccessSettings() {
         }}
         onConfirm={() => {
           if (!revoking) return;
-          void revokeAccessAgent(revoking).finally(() => setRevoking(null));
+          void store.revokeAccessAgent(revoking).finally(() => setRevoking(null));
         }}
       />
-    </div>
+    </>
   );
 }

@@ -28,7 +28,7 @@ import { type ResolvedSettingsScope, type ScopeComputer, useResolvedSettingsScop
 export type ScopedResource<T extends object> = {
   id: string;
   /** Whether this computer's daemon has the requests at all (an older one does not). */
-  supported: (slice: MachineSlice) => boolean;
+  supported: (slice: MachineSlice, client: ReinClient | null) => boolean;
   /** Reads the computer's value. */
   read: (client: ReinClient, key: MachineKey) => Promise<T>;
   /** Saves `next` (the computer's own value with the change); answers with what it stored. */
@@ -225,7 +225,8 @@ export function useScopedSettings<T extends object>(
     scope.targets
       .map((computer) => {
         const slice = sliceFor(computer.key, state);
-        return `${computer.key}:${slice && resource.supported(slice) ? 1 : 0}`;
+        const supported = slice && resource.supported(slice, clientFor(computer.key));
+        return `${computer.key}:${supported ? 1 : 0}`;
       })
       .join(","),
   );

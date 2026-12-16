@@ -1,6 +1,9 @@
 import { useTranslation } from "react-i18next";
 
 import { Switch } from "@/components/ui/switch";
+import { formatList } from "@/lib/i18n";
+
+import type { ScopeComputer } from "./scope";
 
 /** "Mixed", where the computers in scope disagree on a value. */
 export function MixedLabel() {
@@ -37,5 +40,19 @@ export function ScopedSwitch({
         onCheckedChange={() => onChange(mixed ? true : !checked)}
       />
     </>
+  );
+}
+
+/** Names the computers in scope too old for these settings, which keep their own. */
+export function OutdatedNote({ computers }: { computers: readonly ScopeComputer[] }) {
+  const { t } = useTranslation("settings");
+  if (computers.length === 0) return null;
+  return (
+    <p className="q-field-note">
+      {t("scope.outdated", {
+        computers: formatList(computers.map((computer) => computer.name)),
+        count: computers.length,
+      })}
+    </p>
   );
 }

@@ -4,8 +4,7 @@ import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmente
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { useRepresentativeSlice, useScopedSettings } from "@/features/settingsScope/resource";
-import { MixedLabel, ScopedSwitch } from "@/features/settingsScope/ScopedControls";
-import type { ScopeComputer } from "@/features/settingsScope/scope";
+import { MixedLabel, OutdatedNote, ScopedSwitch } from "@/features/settingsScope/ScopedControls";
 import {
   AUTO_SETTLE_DEFAULT_DAYS,
   AUTO_SETTLE_MAX_DAYS,
@@ -23,7 +22,6 @@ import {
 import type { RuntimeMode } from "@/gen";
 import { machineName } from "@/hooks/use-inbox-input";
 import { errorWords } from "@/lib/client/errors";
-import { formatList } from "@/lib/i18n";
 import { useApp } from "@/lib/store/appStore";
 import { MODE_CHOICES } from "@/lib/threadControls";
 import { setThreadGroupsOn } from "./groups";
@@ -120,20 +118,6 @@ function AutoSettleDays({
         {t("threads.autoSettle.daysUnit", { count: clampAutoSettleDays(Number(text)) ?? days })}
       </span>
     </>
-  );
-}
-
-/** Names the computers in scope too old for these settings, which keep their own. */
-export function OutdatedNote({ computers }: { computers: readonly ScopeComputer[] }) {
-  const { t } = useTranslation("settings");
-  if (computers.length === 0) return null;
-  return (
-    <p className="q-field-note">
-      {t("scope.outdated", {
-        computers: formatList(computers.map((computer) => computer.name)),
-        count: computers.length,
-      })}
-    </p>
   );
 }
 
