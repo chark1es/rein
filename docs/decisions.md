@@ -1560,6 +1560,9 @@ tell how they were installed (Codex's launcher only knows it is npm-managed when
 The install search follows `PATH` order, so the copy checked is the copy the person runs. Antigravity
 has no registry source, so its latest version is unknown and no update is offered.
 
+**Update (ADR-161):** pnpm, Yarn 1 and Homebrew installs are now run by rein too, and what stays
+manual carries the reason.
+
 `UpdateHarness` replaces a binary a live session may be running, so it needs the admin scope and is
 refused while any thread on that harness has an active turn. The command runs as a child process
 with no shell and its arguments as an array, streams output as transient `HarnessEvent` frames
@@ -13679,3 +13682,119 @@ Older clients can read its English text. New clients localize the note and the
 advice for a request too large on its own or work still running. The estimate
 is conservative. If a second attempt runs out of context, the person sees the
 harness error.
+
+## ADR-161: Agent tools and standalone daemons update from the app with no terminal step
+
+**Status:** Accepted (2026-12-15). Amends ADR-043 (harness updates), ADR-095 (remote rein updates),
+ADR-116 (installing harnesses) and ADR-138 (every machine's harnesses).
+
+**Problem.** "Updating should work remotely, for the providers and the app, without putting
+anything into a terminal, like T3 Code." Three cases still ended in a command to copy:
+
+1. A harness CLI installed with pnpm, Yarn or Homebrew was `manual`: the daemon refused to run its
+   update and the view said "Run this in a terminal". ADR-043 gives no reason; the likely ones are
+   that pnpm needs `PNPM_HOME` (a daemon started by launchd or systemd often has none), Yarn 2+ has
+   no global installs, Homebrew refuses to run as root, pnpm 10 skips build scripts unless they are
+   allowed and pnpm 11 resolves `@latest` to a release older than its `minimumReleaseAge`.
+2. Settings → Harnesses had no Install for a harness that is missing, on this machine or another.
+3. A `reind` that no restarting service runs (started by hand, in tmux, a systemd unit or launchd
+   job without a restart policy, an older Windows task) reported `no_service` or
+   `service_no_restart`, and the machines table said "Update on that machine" or "Run reind service
+   install there".
+
+### Decision
+
+**pnpm, Yarn 1 and Homebrew installs update like npm and bun.** `HarnessUpdateMethod` gains
+`pnpm`, `yarn` and `homebrew {name, cask}`. They run through the same per-machine install queue,
+15-minute limit, process-tree kill, streamed log and re-detection as npm and bun (ADR-138), with no
+shell and arguments as an array. Each reason above is dealt with instead of refusing:
+
+- Every package-manager command runs from the person's home folder, so a project's `.npmrc`,
+  `packageManager` pin or Yarn 2 setup in the daemon's own folder does not pick its version, with
+  `NO_COLOR` and npm's notifier, fund and audit banners off.
+- pnpm: the `pnpm` beside the shim when there is one. When the daemon has no `PNPM_HOME`, the shim's
+  folder (a folder named `pnpm`: `~/.local/share/pnpm`, `~/Library/pnpm`, `%LOCALAPPDATA%\pnpm`) is
+  set as `PNPM_HOME` and put first on the command's `PATH`. The registry's latest version is named
+  exactly (`@openai/codex@0.169.0`) when the listing knows it, and `--allow-build=<package>` is
+  passed to pnpm 10.4 and later, whose version is read first through the injectable runner, as T3
+  Code's maintenance resolver does.
+- Yarn: `yarn global add <pkg>@latest`. A Yarn 2+ answer ("Usage Error", "Unknown Syntax Error")
+  ends with a sentence saying that Yarn has no global installs and what to do.
+- Homebrew: `brew upgrade [--cask] <name>` with the `brew` of the prefix that owns the keg
+  (`<prefix>/bin/brew`), `NONINTERACTIVE=1`, `HOMEBREW_NO_ENV_HINTS=1` and `HOMEBREW_NO_COLOR=1`.
+  `HOMEBREW_NO_AUTO_UPDATE` is deliberately not set: `brew upgrade` only sees a newer version after
+  the update it runs first (T3 Code leaves it on too). A daemon running as root reports `manual`
+  with the reason `homebrew_as_root` instead of starting a command Homebrew refuses.
+- A CLI nothing claims that has no updater of its own reinstalls with `npm i -g` when this machine
+  has npm (beside it or on `PATH`), and is `manual` with the reason `no_package_manager` otherwise.
+
+`manual` keeps its command and gains an optional `reason`. The view leads with the reason in plain
+words and shows the command as a secondary detail. The normal Update popover no longer has the
+"or, update manually using" line or a copyable command: the one action is Update now. (T3 Code's
+current card still shows that line; this follows the request to drop it.)
+
+A failed update's `finished` names the cause when its output shows one: permission denied on a
+global folder (EACCES, EPERM, a root-owned prefix: rein never retries with sudo and says so), an
+administrator password asked for, Homebrew under root, Yarn 2+, pnpm's missing global bin folder,
+or a registry that could not be reached. Otherwise the exit code stands alone and the log has the
+rest.
+
+**Install on every machine.** A version row of a harness that is not installed carries
+`install: {kind: "available", command} | {kind: "unknown"}`: whether `InstallHarness` (ADR-116)
+would run a vendor installer for it on that machine. Settings → Harnesses shows one Install button
+on such rows, on the machine in front and on every other machine, through the same per-machine
+controller, session and admin scope as Update (ADR-138). The controller follows that machine's
+`HarnessSetupEvent` frames for the `install` step (whoever started it): the row says Installing
+with the last output line, View log opens the install log, and the versions are read again when it
+ends. A connection that drops settles the row as "lost track" like an update. The field is absent
+from an older daemon; the row then says that machine's rein must be updated first and offers no
+Install (2.4 to 2.7 do have `InstallHarness`, but a view cannot tell them from older ones without
+the field, and updating rein there is now one click). Sign-in stays on the Welcome page.
+
+**A standalone daemon nothing restarts restarts itself in place.** `decide` offers `daemon` for
+every signed standalone build; `no_service` and `service_no_restart` are no longer reported. At
+commit the service is probed again: when it starts this daemon again after the restart exit, that
+path is unchanged. Otherwise, after the binary is replaced under the installation lock, the new
+binary runs `--version` once (still under the lock, so its startup recovery leaves the install
+alone) and must report the target version. If it does not, the previous binary is put back
+(`rollback_binary`), the install record is removed and the commit fails with `install_failed`
+saying so; the old daemon keeps running. If it does, the daemon stops serving and then:
+
+- **Unix:** `exec`s the path it was started from (captured at startup: on Linux the running
+  image's own path names the replaced file once the new one is in place) with the same arguments
+  and environment. The PID, terminal and parent stay, so a unit tracking the main PID, a tmux pane
+  or a shell job see the same process carry on. Every descriptor rein opens is close-on-exec, so
+  the listeners and the data-folder lock are released by the `exec` itself.
+- **Windows:** starts the installed binary as a new process, detached from the console and (when
+  the job allows) the job, with `REIN_RESTART_HANDOFF` set, and exits. A daemon started with that
+  variable waits up to 30 seconds for the data-folder lock instead of failing at once; the
+  variable is read and removed at startup like the other launch variables.
+
+A start that fails rolls back and starts the previous binary; the install record then reports the
+version as not applied on the next hello, as for a service restart. Only when that fails too does
+the process exit with the restart code.
+
+**`desktop_not_attached` stays blocked.** That daemon is the binary inside a desktop app's bundle
+(an `.app`, an MSI or NSIS install) that the app did not start. Replacing it in place would break
+the bundle's signature on macOS, leave files the installer owns out of step with its records on
+Windows, and run a daemon of another version than its app. The app's own updater updates the
+bundle (ADR-095); the machines table now says "Updates with the rein app on that machine" instead
+of "Update on that machine". Development builds stay excluded.
+
+Daemons older than this ADR still report `no_service` and `service_no_restart`; the view says
+"Too old to update from here. Run reind update there once", the one step after which they update
+from here.
+
+### Consequences
+
+- Nothing in the normal update and install paths asks the person to type a command. What remains
+  manual says why in plain words: Homebrew under root, an unclaimed CLI on a machine with no npm, a
+  desktop bundle the app updates, an older daemon.
+- A protocol change with no new request: new `HarnessUpdateMethod` variants and fields that older
+  views and daemons ignore or omit. An older view shows a pnpm, Yarn or Homebrew row's command
+  rather than Update now.
+- The SSH add-computer flow's "Update reind on that computer" stays: it appears only when this app
+  is offline and cannot fetch a release to install over SSH, which it otherwise does itself.
+- A restart in place cannot be checked on CI's Linux runners beyond the decision, the smoke test
+  and the rollback order (`host_update::in_place` tests with a fake starter); `exec` itself and the
+  Windows handoff need a device test.
