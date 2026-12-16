@@ -109,6 +109,19 @@ describe("two daemon rows that share one machine id (ADR-141)", () => {
     );
   });
 
+  it("restores the computer name if saving with Enter fails", async () => {
+    renderDevices();
+    calls.renameComputer.mockResolvedValueOnce(false);
+    fireEvent.click(screen.getByRole("button", { name: "Rename Studio" }));
+    const input = screen.getByRole("textbox") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "Desk" } });
+    await act(async () => {
+      fireEvent.keyDown(input, { key: "Enter" });
+    });
+    expect(calls.renameComputer).toHaveBeenCalledTimes(1);
+    expect(input.value).toBe("Studio");
+  });
+
   it("renames the computer from its current daemon's row, by the computer's rules", async () => {
     renderDevices();
     const { input, save } = await rename("Studio", "A".repeat(100));
