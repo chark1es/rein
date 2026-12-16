@@ -170,6 +170,8 @@ export function dismissHarnessActivity(): void {
 let stop: (() => void) | null = null;
 /** The front client's handshake listener. */
 let stopReady: (() => void) | null = null;
+/** The client `stopReady` listens to. */
+let followed: ReadySource | null = null;
 
 /** What this listens to on the front's client. */
 type ReadySource = { onReady?: (listener: (info: ReadyInfo) => void) => () => void };
@@ -179,8 +181,10 @@ type ReadySource = { onReady?: (listener: (info: ReadyInfo) => void) => () => vo
  * client settles what ran while it was down (`settleUnheard`).
  */
 export function followHarnessClient(client: ReadySource | null | undefined): void {
+  if (client && client === followed) return;
   stopReady?.();
   stopReady = null;
+  followed = client ?? null;
   if (typeof client?.onReady !== "function") return;
   stopReady = client.onReady((info) => {
     if (info.reconnected) settleUnheard();

@@ -204,7 +204,6 @@ export function ensureHarnessEvents(): void {
   // The sidebar's pill follows a run started from this page too (ADR-161).
   ensureHarnessActivity();
   if (unsubscribeFrames) return;
-  followHarnessClient(getClient());
   unsubscribeFrames = onHarnessFrame(applyHarnessEvent);
   // Another computer came to the front (ADR-115): the versions shown are
   // the last one's, so once read they are read again from it, and so are
@@ -228,6 +227,8 @@ export async function loadHarnessVersions(): Promise<boolean> {
   let client: ReinClient | null = null;
   try {
     client = getClient();
+    // The sidebar's pill follows this client's handshakes (ADR-161).
+    followHarnessClient(client);
     const response = await client.request({ type: "list_harness_versions" });
     if (response.type !== "harness_versions") {
       patch({ loading: false });
