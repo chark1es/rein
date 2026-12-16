@@ -8,10 +8,13 @@ import { useTranslation } from "react-i18next";
 
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
+import { harnessResultText } from "@/features/harnesses/harnessText";
 import { useReachInputs } from "@/features/remote/machineReach";
 import { useRemote } from "@/features/remote/remoteStore";
 import { useAppUpdate } from "@/features/updates/appUpdateStore";
 import type { MachineSummary } from "@/gen";
+import { HARNESS_LABELS } from "@/lib/entities";
+import { formatList } from "@/lib/i18n";
 import { useApp } from "@/lib/store/appStore";
 import { visibleInterval } from "@/lib/visibleInterval";
 import {
@@ -25,12 +28,14 @@ import {
 } from "./hostUpdateLogic";
 import {
   answerConfirmation,
+  dismissHarnessRun,
   dismissRun,
   fleet,
   getHostUpdates,
   probeMachines,
   probeSignature,
   resolveThisAppsMachine,
+  restartAfterUpdateAll,
   targetVersion,
   updateAll,
   updateMachine,
@@ -232,6 +237,88 @@ export function UpdateAllButton({ list, target }: { list: FleetMachine[]; target
 }
 
 /**
+ * After "Update all": each agent it did not update, on which machine and
+ * why, and the machines it did not hear from in time (ADR-161). Shown on the
+ * surface that started it until dismissed; View log is in Settings →
+ * Harnesses, which keeps each run's log.
+ */
+/** What on this computer keeps Update all from restarting this app (ADR-161). */
+const RESTART_BLOCK_TEXT = {
+  installs: "hostUpdate.harnessRun.restartInstalls",
+  unknown: "hostUpdate.harnessRun.restartUnknown",
+  turns: "hostUpdate.harnessRun.restartTurns",
+} as const;
+
+export function HarnessRunNotice() {
+  const { t } = useTranslation("settings");
+  const run = useHostUpdates((state) => state.harnessRun);
+  if (
+    !run ||
+    (run.problems.length === 0 &&
+      run.unresolved.length === 0 &&
+      run.stillRunning.length === 0 &&
+      run.hostFailed.length === 0 &&
+      !run.restartWaiting)
+  ) {
+    return null;
+  }
+  const thisMachine = t("hostUpdate.harnessRun.thisMachine");
+  return (
+    <div className="q-field q-field-sub" role="status">
+      <div className="lab">
+        <div className="t">{t("hostUpdate.harnessRun.title")}</div>
+        {run.problems.map((problem) => (
+          <div key={`${problem.machineId}:${problem.harness}`} className="s bad">
+            {t("hostUpdate.harnessRun.problem", {
+              harness: HARNESS_LABELS[problem.harness],
+              machine: problem.name ?? thisMachine,
+              why: harnessResultText(problem.result),
+            })}
+          </div>
+        ))}
+        {run.hostFailed.length > 0 ? (
+          <div className="s bad">
+            {t("hostUpdate.harnessRun.hostFailed", {
+              machines: formatList(run.hostFailed.map((name) => name ?? thisMachine)),
+            })}
+          </div>
+        ) : null}
+        {run.unresolved.length > 0 ? (
+          <div className="s">
+            {t("hostUpdate.harnessRun.unresolved", {
+              machines: formatList(run.unresolved.map((name) => name ?? thisMachine)),
+            })}
+          </div>
+        ) : null}
+        {run.stillRunning.length > 0 ? (
+          <div className="s">
+            {t("hostUpdate.harnessRun.stillRunning", {
+              machines: formatList(run.stillRunning.map((name) => name ?? thisMachine)),
+            })}
+          </div>
+        ) : null}
+        {run.restartWaiting ? (
+          <div className="s">{t("hostUpdate.harnessRun.restartWaiting")}</div>
+        ) : null}
+        {run.restartWaiting && run.restartBlock ? (
+          <div className="s">{t(RESTART_BLOCK_TEXT[run.restartBlock])}</div>
+        ) : null}
+      </div>
+      <div className="ctl">
+        {run.restartWaiting ? (
+          <button type="button" className="q-btn" onClick={() => void restartAfterUpdateAll()}>
+            {t("hostUpdate.harnessRun.restart")}
+          </button>
+        ) : null}
+        <button type="button" className="q-btn ghost" onClick={dismissHarnessRun}>
+          {t("hostUpdate.harnessRun.dismiss")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/**
  * Settings → About: how many other machines run an older rein, "Update all",
  * and each machine's progress while it runs. This app's own update stays in
  * the rows above and runs last.
@@ -315,6 +402,7 @@ function OtherMachines({ machines, desktop }: { machines: MachineSummary[]; desk
               </div>
             ))
         : null}
+      <HarnessRunNotice />
       <HostUpdateConfirm />
     </>
   );

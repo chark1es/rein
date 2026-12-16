@@ -1438,6 +1438,19 @@ pub enum ResponseBody {
     HarnessVersions {
         /// One row per harness, in stable order.
         harnesses: Vec<crate::HarnessVersionInfo>,
+        /// Harness installs and updates running or waiting on this machine
+        /// now, whoever started them (ADR-161): a client about to restart
+        /// rein here checks it. Absent from an older daemon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        installs_running: Option<u32>,
+    },
+    /// Answer to `HoldInstallsForRestart` (ADR-161).
+    InstallHold {
+        /// Whether this machine is now closed to new installs and updates.
+        held: bool,
+        /// The installs and updates running or waiting that refused it.
+        installs_running: u32,
     },
     /// Each harness and how far it is set up (ADR-116).
     HarnessSetup {

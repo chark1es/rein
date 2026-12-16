@@ -5,6 +5,8 @@ import type {
   AcpAgentProbe,
   AcpAgentSpec,
   HarnessUpdateEvent,
+  HarnessUpdateOutcome,
+  HarnessUpdateReason,
   HarnessVersionInfo,
   ProtoError,
 } from "@/gen";
@@ -12,12 +14,18 @@ import type { ReinClient } from "@/lib/client/client";
 import { clientProto, ReinRequestError, toProtoError } from "@/lib/client/errors";
 import { onHarnessFrame } from "@/lib/client/frames";
 import { getClient, onClientChange } from "@/lib/store/appStore";
+import { ensureHarnessActivity, followHarnessClient } from "./harnessActivity";
 
 export type HarnessResult = {
   ok: boolean;
+  /** rein's own sentence (the daemon's, in English); the log keeps it under the translated words. */
   message: string;
   /** This app lost track of the update (its connection dropped); not a failure. */
   interrupted?: boolean;
+  /** How an update ended, from a daemon that says (ADR-161). */
+  outcome?: HarnessUpdateOutcome;
+  /** Why it did not update, as a code this app words itself (ADR-161). */
+  reason?: HarnessUpdateReason;
 };
 
 export type HarnessState = {
@@ -108,11 +116,41 @@ export function useHarnesses<T>(selector: (value: HarnessState) => T): T {
   );
 }
 
+/**
+ * Update methods rein runs itself (ADR-043, ADR-161). A method a newer daemon
+ * adds is not runnable here until this view knows it.
+ */
+const RUNNABLE_METHODS: ReadonlySet<HarnessVersionInfo["method"]["kind"]> = new Set([
+  "self_update",
+  "npm",
+  "bun",
+  "pnpm",
+  "yarn",
+  "homebrew",
+]);
+
+/** Whether rein can run this harness's update method itself. */
+export function harnessRunnable(row: HarnessVersionInfo): boolean {
+  return RUNNABLE_METHODS.has(row.method.kind);
+}
+
 /** Whether rein can run this harness's update itself (Update now). */
 export function harnessUpdatable(row: HarnessVersionInfo): boolean {
-  const runnable =
-    row.method.kind === "self_update" || row.method.kind === "npm" || row.method.kind === "bun";
-  return row.update_available && runnable;
+  return row.update_available && harnessRunnable(row);
+}
+
+/**
+ * Whether a missing harness can be installed from here (ADR-161):
+ * `available` when its machine runs a vendor installer for it, `unknown`
+ * when it knows none, `older` when its daemon predates the offer and must be
+ * updated first. `null` for a harness that is installed.
+ */
+export function harnessInstallOffer(
+  row: HarnessVersionInfo,
+): "available" | "unknown" | "older" | null {
+  if (row.installed !== null || row.version_timed_out === true) return null;
+  if (!row.install) return "older";
+  return row.install.kind === "available" ? "available" : "unknown";
 }
 
 /** Harnesses whose installed copy is older than the registry's. */
@@ -163,6 +201,8 @@ function agentsFollowFront(): void {
 
 /** Subscribes to update results once, however many screens ask. */
 export function ensureHarnessEvents(): void {
+  // The sidebar's pill follows a run started from this page too (ADR-161).
+  ensureHarnessActivity();
   if (unsubscribeFrames) return;
   unsubscribeFrames = onHarnessFrame(applyHarnessEvent);
   // Another computer came to the front (ADR-115): the versions shown are
@@ -187,6 +227,8 @@ export async function loadHarnessVersions(): Promise<boolean> {
   let client: ReinClient | null = null;
   try {
     client = getClient();
+    // The sidebar's pill follows this client's handshakes (ADR-161).
+    followHarnessClient(client);
     const response = await client.request({ type: "list_harness_versions" });
     if (response.type !== "harness_versions") {
       patch({ loading: false });

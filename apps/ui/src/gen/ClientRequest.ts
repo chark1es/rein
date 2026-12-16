@@ -2119,7 +2119,15 @@ stop_running_turns: boolean, } | { "type": "cancel_host_update",
 /**
  * The id of the preparation.
  */
-request_id: string, } | { "type": "list_acp_agents" } | { "type": "get_acp_agent", 
+request_id: string, } | { "type": "hold_installs_for_restart", 
+/**
+ * Chosen by the client; the release names it.
+ */
+hold_id: string, } | { "type": "release_install_hold", 
+/**
+ * The hold's id.
+ */
+hold_id: string, } | { "type": "list_acp_agents" } | { "type": "get_acp_agent", 
 /**
  * Instance id to read.
  */

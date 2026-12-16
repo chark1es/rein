@@ -44,13 +44,55 @@ pub enum HarnessUpdateMethod {
         /// The command as a person would type it.
         command: String,
     },
-    /// rein will not run this; show the command to the person instead.
-    Manual {
+    /// Reinstall the package with pnpm, for a pnpm-global install.
+    ///
+    /// A daemon older than ADR-161 reports these installs as
+    /// [`Self::Manual`]; a view older than it shows this one's command.
+    Pnpm {
+        /// Registry package, for example `@openai/codex`.
+        package: String,
         /// The command as a person would type it.
         command: String,
     },
+    /// Reinstall the package with Yarn 1, for a `yarn global` install.
+    Yarn {
+        /// Registry package, for example `@openai/codex`.
+        package: String,
+        /// The command as a person would type it.
+        command: String,
+    },
+    /// Upgrade the Homebrew formula or cask that installed the CLI.
+    Homebrew {
+        /// Formula or cask name, for example `codex`.
+        name: String,
+        /// Whether it is a cask (`brew upgrade --cask`).
+        cask: bool,
+        /// The command as a person would type it.
+        command: String,
+    },
+    /// rein cannot run this here; `reason` says why, and the command is
+    /// what a person would run instead.
+    Manual {
+        /// The command as a person would type it.
+        command: String,
+        /// Why rein cannot run it. Absent from a daemon older than ADR-161.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        reason: Option<HarnessManualReason>,
+    },
     /// There is no known update source (for example Antigravity).
     Unavailable,
+}
+
+/// Why rein cannot update one harness CLI by itself (ADR-161).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessManualReason {
+    /// Nothing claims the install and the CLI has no updater of its own, and
+    /// this machine has no npm to reinstall it with.
+    NoPackageManager,
+    /// Homebrew owns it, and rein runs as root, which Homebrew refuses.
+    HomebrewAsRoot,
 }
 
 /// One harness installation and its available update.
@@ -74,6 +116,26 @@ pub struct HarnessVersionInfo {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub version_timed_out: bool,
+    /// For a harness that is not installed: whether `InstallHarness` can
+    /// install it here (ADR-161). Absent for an installed one, and from a
+    /// daemon older than ADR-161, which a client treats as "update rein on
+    /// that machine first".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub install: Option<HarnessInstallOffer>,
+}
+
+/// Whether rein can install a missing harness on this machine (ADR-161).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HarnessInstallOffer {
+    /// `InstallHarness` runs this vendor installer.
+    Available {
+        /// The installer, as a person would type it.
+        command: String,
+    },
+    /// rein knows no installer for this harness on this platform.
+    Unknown,
 }
 
 /// Which output stream one line came from.
@@ -111,7 +173,74 @@ pub enum HarnessUpdateEvent {
         from_version: Option<String>,
         /// Version after the update, when known.
         to_version: Option<String>,
+        /// How it ended (ADR-161). Absent from older daemons, whose `ok`
+        /// alone stands.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        outcome: Option<HarnessUpdateOutcome>,
+        /// Why it did not update, as a code the client words in its own
+        /// language; `message` keeps rein's English sentence and the log has
+        /// the rest (ADR-161).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        reason: Option<HarnessUpdateReason>,
     },
+}
+
+/// How one harness update ended (ADR-161).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessUpdateOutcome {
+    /// The CLI now runs another (newer) version. `ok` is true.
+    Updated,
+    /// It already runs the newest version, so nothing ran. `ok` is true.
+    AlreadyCurrent,
+    /// The update ran but the CLI's version did not change while a newer
+    /// one exists, for example Homebrew trailing npm or pnpm waiting for a
+    /// release to age. It still needs an update; `ok` is false.
+    StillOutdated,
+    /// The update ran, but rein no longer finds the CLI. `ok` is false.
+    NotFound,
+    /// The update failed. `ok` is false.
+    Failed,
+}
+
+/// Why a harness update did not update (ADR-161).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessUpdateReason {
+    /// The package manager could not write its global folder.
+    PermissionDenied,
+    /// The command asked for an administrator password; rein never uses sudo.
+    PasswordPrompt,
+    /// Homebrew refuses to run as root, which rein does here.
+    HomebrewAsRoot,
+    /// Homebrew has no newer version yet (it trails npm).
+    HomebrewBehind,
+    /// The machine's `yarn` is Yarn 2 or later, which has no global installs.
+    YarnBerry,
+    /// pnpm has no global bin folder for the user rein runs as.
+    PnpmNoGlobalBin,
+    /// pnpm's global bin folder is not on rein's `PATH` (pnpm 11 moved it to
+    /// `PNPM_HOME/bin`).
+    PnpmBinNotOnPath,
+    /// pnpm installs a release only once it has aged past its
+    /// `minimumReleaseAge`.
+    PnpmReleaseAge,
+    /// The package registry could not be reached.
+    RegistryUnreachable,
+    /// rein could not read the newest version from the registry, so it
+    /// cannot tell whether the update would move forward (pnpm can resolve
+    /// `latest` to an older release). Retryable.
+    LatestUnknown,
+    /// The package manager left an older version than was installed.
+    Downgraded,
+    /// The update ran past rein's time limit and was stopped.
+    TimedOut,
+    /// A turn started on the harness while the update waited.
+    TurnRunning,
+    /// rein cannot run this harness's update here (see its update method).
+    NotRunnable,
 }
 
 /// One model a harness can run, as the harness (or its proxy) reports it.
