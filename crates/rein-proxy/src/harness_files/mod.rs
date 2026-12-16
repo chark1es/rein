@@ -21,13 +21,15 @@ pub(crate) const KINDS: [HarnessKind; 3] = [
     HarnessKind::Opencode,
 ];
 
+type Directory = Result<PathBuf, rein_harness::HomeError>;
+
 /// The harness directories used by one daemon. WSL daemons use their own
 /// Linux home, independently of the Windows daemon.
 pub struct HarnessFiles {
-    codex: PathBuf,
-    claude: PathBuf,
-    config: PathBuf,
-    data: PathBuf,
+    codex: Directory,
+    claude: Directory,
+    config: Directory,
+    data: Directory,
     pub(crate) catalogs: Arc<Mutex<CatalogState>>,
     restrict: fn(&Path) -> std::io::Result<()>,
 }
@@ -72,17 +74,26 @@ impl HarnessFiles {
         lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
         restrict: fn(&Path) -> std::io::Result<()>,
     ) -> Self {
-        let dir = |name, suffix: &str| {
-            lookup(name)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(suffix))
+        let cwd = std::env::current_dir().ok();
+        let harness = |kind| {
+            let variable = rein_harness::home_variable(kind).expect("known harness");
+            rein_harness::resolve_home(kind, home, lookup(variable).as_deref(), cwd.as_deref())
+        };
+        let xdg = |variable, suffix: &str| {
+            rein_harness::resolve_directory(
+                variable,
+                home,
+                home.join(suffix),
+                lookup(variable).as_deref(),
+                cwd.as_deref(),
+            )
+            .map(|root| root.join("opencode"))
         };
         Self {
-            codex: dir("CODEX_HOME", ".codex"),
-            claude: dir("CLAUDE_CONFIG_DIR", ".claude"),
-            config: dir("XDG_CONFIG_HOME", ".config").join("opencode"),
-            data: dir("XDG_DATA_HOME", ".local/share").join("opencode"),
+            codex: harness(HarnessKind::Codex),
+            claude: harness(HarnessKind::ClaudeCode),
+            config: xdg("XDG_CONFIG_HOME", ".config"),
+            data: xdg("XDG_DATA_HOME", ".local/share"),
             catalogs: Arc::default(),
             restrict,
         }
@@ -94,7 +105,7 @@ impl HarnessFiles {
         catalog: &ProxyModelCatalog,
     ) -> Result<(), ProxyError> {
         let kind = HarnessKind::Opencode;
-        let path = self.config.join("opencode.json");
+        let path = directory(kind, &self.config)?.join("opencode.json");
         let unavailable = || failure(kind, File::OpenConfig.error());
         let Some(saved) = read(&dir.join("opencode-original.json")).map_err(|_| unavailable())?
         else {
@@ -136,14 +147,29 @@ impl HarnessFiles {
         target: Option<(&str, &str, String, String)>,
     ) -> Result<(), ProxyError> {
         let files = match kind {
-            HarnessKind::ClaudeCode => vec![(File::Claude, self.claude.join("settings.json"))],
+            HarnessKind::ClaudeCode => vec![(
+                File::Claude,
+                directory(kind, &self.claude)?.join("settings.json"),
+            )],
             HarnessKind::Codex => vec![
-                (File::CodexAuth, self.codex.join("auth.json")),
-                (File::CodexConfig, self.codex.join("config.toml")),
+                (
+                    File::CodexAuth,
+                    directory(kind, &self.codex)?.join("auth.json"),
+                ),
+                (
+                    File::CodexConfig,
+                    directory(kind, &self.codex)?.join("config.toml"),
+                ),
             ],
             HarnessKind::Opencode => vec![
-                (File::OpenAuth, self.data.join("auth.json")),
-                (File::OpenConfig, self.config.join("opencode.json")),
+                (
+                    File::OpenAuth,
+                    directory(kind, &self.data)?.join("auth.json"),
+                ),
+                (
+                    File::OpenConfig,
+                    directory(kind, &self.config)?.join("opencode.json"),
+                ),
             ],
             _ => return Ok(()),
         };
@@ -156,7 +182,15 @@ impl HarnessFiles {
         let paths: Vec<_> = files.iter().map(|(_, path)| path.clone()).collect();
         let current: Vec<_> = files
             .iter()
-            .map(|(file, path)| read(path).map_err(|_| failure(kind, file.error())))
+            .map(|(file, path)| {
+                read(path).map_err(|error| {
+                    if error.get_ref().is_some_and(|e| e.is::<transaction::Link>()) {
+                        failure(kind, "cannot edit the file because it is a link")
+                    } else {
+                        failure(kind, file.error())
+                    }
+                })
+            })
             .collect::<Result<_, _>>()?;
         let backup = if let Some(saved) = &saved {
             let backup: Backup = serde_json::from_str(saved)
@@ -218,6 +252,11 @@ impl HarnessFiles {
         }
         Ok(())
     }
+}
+
+fn directory(kind: HarnessKind, dir: &Directory) -> Result<&Path, ProxyError> {
+    dir.as_deref()
+        .map_err(|error| failure(kind, &format!("cannot resolve {error}")))
 }
 
 fn failure(kind: HarnessKind, reason: &str) -> ProxyError {

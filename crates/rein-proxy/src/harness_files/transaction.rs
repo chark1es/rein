@@ -109,28 +109,32 @@ fn private(path: &Path) -> bool {
     }
 }
 
-/// Reject links, junctions and non-files before reading any contents. A
-/// missing component is fine: only fixed descendants will be created.
+#[derive(Debug, thiserror::Error)]
+#[error("the file is a link")]
+pub(super) struct Link;
+
+/// A harness root may be linked. Only the fixed leaf must be a regular file.
 pub(super) fn read(path: &Path) -> io::Result<Option<String>> {
     if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    for entry in path.ancestors() {
-        let meta = match fs::symlink_metadata(entry) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            if meta.file_attributes() & 0x400 != 0 {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-        }
-        if (entry == path && !meta.is_file()) || (entry != path && !meta.is_dir()) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    #[cfg(windows)]
+    let linked = {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let linked = meta.is_symlink();
+    if linked {
+        return Err(io::Error::other(Link));
+    }
+    if !meta.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
     }
     match fs::read_to_string(path) {
         Ok(value) => Ok(Some(value)),
@@ -160,6 +164,9 @@ impl Change {
             dirs.mode(0o700);
         }
         dirs.recursive(true).create(parent)?;
+        let parent = parent.canonicalize()?;
+        let resolved = parent.join(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+        let path = resolved.as_path();
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         (self.restrict)(temp.path())?;
         temp.write_all(value.as_bytes())?;

@@ -244,26 +244,29 @@ async fn changes_to_unrelated_settings_during_routing_survive_restoration() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn does_not_follow_links_in_a_harness_directory_or_an_auth_file() {
+async fn accepts_linked_ancestors_and_harness_roots_but_refuses_linked_files() {
     use std::os::unix::fs::symlink;
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path();
+    let actual = tempfile::tempdir().unwrap();
+    symlink(actual.path(), dir.path().join("alias")).unwrap();
+    let home = &dir.path().join("alias/home");
     let service = open(home, &Arc::new(MemorySecretStore::new()));
     let id = service.add_profile(profile("first")).await.unwrap().id;
     let outside = tempfile::tempdir().unwrap();
     symlink(outside.path(), home.join(".codex")).unwrap();
+    service
+        .set_harness_override(&id, HarnessKind::Codex, true, None)
+        .await
+        .unwrap();
+    assert!(outside.path().join("auth.json").exists());
     write(outside.path(), "test", "{}");
     fs::create_dir(home.join(".claude")).unwrap();
     symlink(outside.path().join("test"), home.join(CLAUDE)).unwrap();
-    for kind in [HarnessKind::Codex, HarnessKind::ClaudeCode] {
-        assert!(
-            service
-                .set_harness_override(&id, kind, true, None)
-                .await
-                .is_err()
-        );
-    }
-    assert!(!outside.path().join("auth.json").exists());
+    let error = service
+        .set_harness_override(&id, HarnessKind::ClaudeCode, true, None)
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("is a link"));
     assert_eq!(read(outside.path(), "test"), "{}");
 }
 
@@ -398,16 +401,16 @@ async fn a_write_failure_restores_earlier_changes_and_aborts_the_toggle() {
 }
 
 #[tokio::test]
-async fn only_explicit_absolute_harness_directories_are_accepted() {
+async fn overrides_share_the_harness_resolver_and_name_invalid_variables() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
     let files = HarnessFiles::new(
         home,
         |key| match key {
-            "CODEX_HOME" => Some(home.join("custom").into_os_string()),
-            "CLAUDE_CONFIG_DIR" => Some("../other".into()),
-            "XDG_CONFIG_HOME" => Some(home.join("settings").into_os_string()),
-            "XDG_DATA_HOME" => Some(home.join("data").into_os_string()),
+            "CODEX_HOME" => Some("  ~/custom  ".into()),
+            "CLAUDE_CONFIG_DIR" => Some("bad\0path".into()),
+            "XDG_CONFIG_HOME" => Some(" ~/settings ".into()),
+            "XDG_DATA_HOME" => Some("~/data".into()),
             _ => None,
         },
         |_| Ok(()),
@@ -430,7 +433,9 @@ async fn only_explicit_absolute_harness_directories_are_accepted() {
         service
             .set_harness_override(&id, HarnessKind::ClaudeCode, true, None)
             .await
-            .is_err()
+            .unwrap_err()
+            .message
+            .contains("CLAUDE_CONFIG_DIR")
     );
     assert!(home.join("custom/auth.json").is_file());
     assert!(home.join("settings/opencode/opencode.json").is_file());
