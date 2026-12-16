@@ -1420,7 +1420,7 @@ function ComputerProxy() {
 
   useEffect(() => {
     if (connection === "online") void proxy.loadProxyProfiles();
-  }, [connection]);
+  }, [connection, proxy.loadProxyProfiles]);
 
   const selected = useMemo(
     () => profiles.find((profile) => profile.id === selectedId) ?? profiles[0] ?? null,

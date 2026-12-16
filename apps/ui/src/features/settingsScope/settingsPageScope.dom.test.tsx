@@ -77,8 +77,9 @@ describe("which Settings pages take the computer picker", () => {
       const { unmount } = render(<SettingsPage section="harnesses" />);
       expect(document.querySelector(".q-scope-bar")).not.toBeNull();
       expect(screen.getByRole("button", { name: /Settings for: All computers/ })).toBeTruthy();
-      // A page each computer keeps for itself asks which one under All computers.
-      expect(screen.getByRole("button", { name: "orion" })).toBeTruthy();
+      // A page each computer keeps for itself has one section per computer
+      // (here only atlas has a client to read through).
+      expect(screen.getByRole("region", { name: "atlas" })).toBeTruthy();
       act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
       unmount();
       expect(getSettingsScope()).toEqual({ kind: "all" });
