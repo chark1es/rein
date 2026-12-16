@@ -256,6 +256,7 @@ impl AgyStreamParser {
                     started_at,
                     completed_at: None,
                     stats: None,
+                    is_command: None,
                     mcp_app: None,
                 },
             });

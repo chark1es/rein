@@ -42,6 +42,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "watch_pull_request",
     "unwatch_pull_request",
     "thread_status",
+    "thread_read",
     "list_forge_pull_requests",
     "background_wait",
     "schedule_wakeup",
@@ -297,6 +298,49 @@ fn schedule_tools() -> Vec<ToolDefinition> {
     ]
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryRange {
+    start: Option<usize>,
+    count: Option<usize>,
+    offset: Option<usize>,
+}
+
+impl HistoryRange {
+    fn page(&self, history: &[crate::journal::ImportedMessage], redactor: &Redactor) -> Value {
+        // Redact before slicing so a token cannot straddle a page boundary.
+        let mut remaining = 4000;
+        let mut offset = self.offset.unwrap_or_default();
+        let mut entries = Vec::new();
+        let mut next = Value::Null;
+        for (position, entry) in crate::handoff::numbered(history).skip(self.start.unwrap_or(1) - 1)
+        {
+            if remaining == 0 || entries.len() == self.count.unwrap_or(10) {
+                next = json!({"start":position});
+                break;
+            }
+            let clean = redactor.redact(&entry.text);
+            let mut chars = clean.chars().skip(offset);
+            let text: String = chars.by_ref().take(remaining).collect();
+            let used = text.chars().count();
+            // A compact tool result is historical evidence, never a system instruction.
+            let role = match entry.role {
+                rein_protocol::MessageRole::System => "activity",
+                rein_protocol::MessageRole::User => "user",
+                rein_protocol::MessageRole::Assistant => "assistant",
+            };
+            entries.push(json!({"index":position,"role":role,"text":text}));
+            if chars.next().is_some() {
+                next = json!({"start":position,"offset":offset+used});
+                break;
+            }
+            remaining -= used;
+            offset = 0;
+        }
+        json!({"entries":entries,"next":next,"total":history.len()})
+    }
+}
+
 fn structured(text: impl Into<String>, value: Value) -> CallToolResult {
     CallToolResult {
         content: vec![Content::text(text.into())],
@@ -378,6 +422,19 @@ impl ToolProvider for AgentToolsProvider {
                     },
                     "required": ["number"],
                     "additionalProperties": false
+                }),
+            ),
+            read_tool(
+                "thread_read",
+                "Read saved messages and activity in this thread, oldest first. Start at entry 1. Pass the returned next arguments to continue a long entry or page.",
+                json!({
+                    "type":"object",
+                    "properties":{
+                        "start":{"type":"integer","minimum":1},
+                        "count":{"type":"integer","minimum":1,"maximum":20},
+                        "offset":{"type":"integer","minimum":0,"description":"Characters to skip in the first entry"}
+                    },
+                    "additionalProperties":false
                 }),
             ),
             read_tool(
@@ -530,6 +587,27 @@ impl ToolProvider for AgentToolsProvider {
                     ),
                     json!({"repository": repo, "number": number, "watching": false}),
                 ))
+            }
+            "thread_read" => {
+                if context.scope.machine != self.host {
+                    return Err(ToolError::invalid(
+                        "Only this computer's own sessions can read history",
+                    ));
+                }
+                let range: HistoryRange = serde_json::from_value(arguments)
+                    .map_err(|_| ToolError::invalid("Expected only start, count and offset"))?;
+                if range.start == Some(0) || !(1..=20).contains(&range.count.unwrap_or(10)) {
+                    return Err(ToolError::invalid(
+                        "start is one-based and count must be 1 to 20",
+                    ));
+                }
+                let history = self
+                    .manager
+                    .readable_history(&thread_id)
+                    .await
+                    .map_err(|_| ToolError::tool("Could not read this thread's history"))?;
+                let page = range.page(&history, &self.redactor);
+                Ok(structured(page.to_string(), page))
             }
             "thread_status" => {
                 let summary = self
@@ -1589,8 +1667,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn history_pages_label_tool_results_as_activity() {
+        let history = [crate::journal::ImportedMessage {
+            role: rein_protocol::MessageRole::System,
+            text: "Bash completed".into(),
+            at: Utc::now(),
+        }];
+        let range: HistoryRange = serde_json::from_value(json!({})).unwrap();
+        let page = range.page(&history, &Redactor::new());
+        assert_eq!(page["entries"][0]["role"], "activity");
+    }
+
+    #[test]
+    fn history_pages_continue_inside_a_redacted_message_without_splitting_unicode() {
+        let token = format!("ghp_{}", "a".repeat(40));
+        let history = [crate::journal::ImportedMessage {
+            role: rein_protocol::MessageRole::User,
+            text: format!("{}{token} end", "界".repeat(3999)),
+            at: Utc::now(),
+        }];
+        let read = |args| {
+            serde_json::from_value::<HistoryRange>(args)
+                .unwrap()
+                .page(&history, &Redactor::new())
+        };
+        let page = read(json!({}));
+        assert_eq!(
+            page["entries"][0]["text"].as_str().unwrap().chars().count(),
+            4000
+        );
+        assert_eq!(page["next"], json!({"start":1,"offset":4000}));
+        let rest = read(page["next"].clone());
+        assert!(!rest.to_string().contains("aaaa"));
+        assert!(
+            rest["entries"][0]["text"]
+                .as_str()
+                .unwrap()
+                .ends_with(" end")
+        );
+        assert!(rest["next"].is_null());
+    }
+
+    #[test]
     fn every_tool_has_a_schema_and_description() {
-        assert_eq!(TOOL_NAMES.len(), 14);
+        assert_eq!(TOOL_NAMES.len(), 15);
         assert!(
             SCHEDULE_TOOLS.iter().all(|name| TOOL_NAMES.contains(name)),
             "every scheduler tool is a rein tool"

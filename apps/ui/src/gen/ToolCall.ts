@@ -29,6 +29,12 @@ summary: string,
  */
 input: JsonValue | null, 
 /**
+ * The adapter recognized a command even when its display name is custom.
+ * Older journal entries have no kind hint, so readers still recognize
+ * the standard command names.
+ */
+is_command?: boolean, 
+/**
  * Raw result preview, if safe to show.
  */
 output: string | null, 

@@ -1,0 +1,469 @@
+use super::super::context as recovery;
+use super::*;
+
+fn completion(status: TurnStatus) -> HarnessEvent {
+    HarnessEvent::TurnCompleted {
+        status,
+        usage: Usage::default(),
+    }
+}
+
+fn overflow() -> Vec<HarnessEvent> {
+    vec![
+        HarnessEvent::Error {
+            message: "Prompt is too long".into(),
+            retryable: true,
+        },
+        completion(TurnStatus::Failed),
+    ]
+}
+
+#[tokio::test]
+async fn context_overflow_retries_the_same_turn_once_with_history() {
+    for second_fails in [false, true] {
+        let host = HostId::new("host_context");
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = vec![HarnessEvent::TextDelta {
+            text: "partial work".into(),
+        }];
+        first.extend(overflow());
+        let second = if second_fails {
+            overflow()
+        } else {
+            vec![completion(TurnStatus::Completed)]
+        };
+        let (harness, starts) = FakeHarness::with_events(vec![]).with_session_starts();
+        let (harness, injector) = harness.with_event_injector();
+        let (harness, prompts) = harness.with_sent_prompts();
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mut events = manager.subscribe();
+        manager
+            .create_thread(new_thread(host, dir.path(), "my request"))
+            .await
+            .unwrap();
+        assert!(wait_until(|| prompts.get().len() == 1).await);
+        for event in first {
+            injector.emit(event);
+        }
+        assert!(wait_until(|| prompts.get().len() == 2).await);
+        for event in second {
+            injector.emit(event);
+        }
+        let mut notes = 0;
+        let mut errors = Vec::new();
+        let mut turns = 0;
+        loop {
+            match next_event(&mut events).await.event {
+                Event::TurnStarted { .. } => turns += 1,
+                Event::ItemCompleted {
+                    item:
+                        Item::Message {
+                            role: MessageRole::System,
+                            text,
+                            ..
+                        },
+                    ..
+                } => {
+                    assert_eq!(text, recovery::NOTE);
+                    notes += 1;
+                }
+                Event::Error { message, .. } => errors.push(message),
+                Event::TurnCompleted { status, .. } => {
+                    assert_eq!(
+                        status,
+                        if second_fails {
+                            TurnStatus::Failed
+                        } else {
+                            TurnStatus::Completed
+                        }
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!((notes, turns), (1, 1));
+        assert_eq!(errors.len(), usize::from(second_fails));
+        assert_eq!(starts.get().len(), 2);
+        assert!(starts.get()[1].resume_id.is_none());
+        let prompts = prompts.get();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].contains("partial work"), "{prompts:?}");
+        assert!(prompts[1].ends_with("my request"));
+        assert_eq!(prompts[1].matches("my request").count(), 1);
+        manager.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn context_overflow_respects_capacity_and_background_tasks() {
+    for busy in [true, false] {
+        let host = HostId::new("host_context");
+        let dir = tempfile::tempdir().unwrap();
+        let mut script = if busy {
+            vec![HarnessEvent::BackgroundWork {
+                tasks: Vec::new(),
+                wakeup_at: Some(Utc::now() + chrono::Duration::hours(1)),
+            }]
+        } else {
+            vec![HarnessEvent::ContextUsage {
+                used_tokens: 8,
+                window: Some(8),
+                source: rein_harness::ContextSource::Request,
+            }]
+        };
+        script.extend(overflow());
+        let (harness, starts) = FakeHarness::with_events(vec![]).with_session_starts();
+        let (harness, injector) = harness.with_event_injector();
+        let (harness, prompts) = harness.with_sent_prompts();
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, dir.path(), "my request"))
+            .await
+            .unwrap();
+        assert!(wait_until(|| prompts.get().len() == 1).await);
+        for event in script {
+            injector.emit(event);
+        }
+        let message = next_error(&mut events).await;
+        assert_eq!(
+            message,
+            if busy {
+                recovery::BUSY
+            } else {
+                recovery::TOO_LARGE
+            }
+        );
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Failed);
+        assert_eq!(starts.get().len(), 1);
+        let handle = manager.inner.handle(&created.thread_id).await.unwrap();
+        let record = handle.lock().await;
+        assert!(record.live_session().is_some());
+        if busy {
+            assert!(
+                record
+                    .waits
+                    .holds_session(record.session.generation().unwrap())
+            );
+        }
+        drop(record);
+        manager.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn context_overflow_on_write_reuses_earlier_turns_and_ignores_transport_text() {
+    for protocol in [true, false] {
+        let host = HostId::new("host_write");
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeHarness::new();
+        let fake = if protocol {
+            fake.with_protocol_failure_after(1, "context_length_exceeded")
+        } else {
+            fake.with_send_failure_after(1, "context_length_exceeded")
+        };
+        let (fake, starts) = fake.with_session_starts();
+        let (fake, prompts) = fake.with_sent_prompts();
+        let manager = open_test_manager(fake, host.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, dir.path(), "initial brief"))
+            .await
+            .unwrap();
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let sent = manager
+            .send_message(&created.thread_id, "follow-up".into(), vec![])
+            .await
+            .unwrap();
+        let status = settled_turn(&mut events, &sent.turn_id).await;
+        if protocol {
+            assert_eq!(status, TurnStatus::Completed);
+            assert_eq!(starts.get().len(), 2);
+            let written = prompts.get();
+            let retry = written.last().unwrap();
+            assert!(retry.contains("User:\ninitial brief"));
+            assert!(retry.contains("Assistant:\necho: initial brief"));
+            assert_eq!(retry.matches("follow-up").count(), 1);
+            assert!(retry.ends_with("follow-up"));
+        } else {
+            assert_eq!(status, TurnStatus::Failed);
+            assert_eq!(starts.get().len(), 1);
+        }
+        manager.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn context_overflow_numbers_disjoint_gaps_in_the_readable_transcript() {
+    let host = HostId::new("host_gaps");
+    let dir = tempfile::tempdir().unwrap();
+    let (fake, injector) = FakeHarness::with_events(vec![]).with_event_injector();
+    let (fake, prompts) = fake.with_sent_prompts();
+    let manager = open_test_manager(fake, host.clone()).await;
+    let mut events = manager.subscribe();
+    let big = "x".repeat(70_000);
+    let created = manager
+        .create_thread(new_thread(host, dir.path(), &big))
+        .await
+        .unwrap();
+    assert!(wait_until(|| prompts.get().len() == 1).await);
+    injector.emit(HarnessEvent::TextDelta {
+        text: "prior reply".into(),
+    });
+    injector.emit(completion(TurnStatus::Completed));
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+    manager
+        .send_message(&created.thread_id, "continue".into(), vec![])
+        .await
+        .unwrap();
+    assert!(wait_until(|| prompts.get().len() == 2).await);
+    injector.emit(HarnessEvent::TextDelta {
+        text: format!("partial {big}"),
+    });
+    for event in overflow() {
+        injector.emit(event);
+    }
+    assert!(wait_until(|| prompts.get().len() == 3).await);
+    let history = manager.readable_history(&created.thread_id).await.unwrap();
+    assert_eq!(history[0].text, big);
+    assert_eq!(history[2].text, "continue");
+    assert!(history[3].text.starts_with("partial"));
+    let prompt = &prompts.get()[2];
+    assert!(prompt.contains("prior reply"));
+    assert!(
+        prompt.contains("omitted: 1, 4. If you need an entry"),
+        "{prompt}"
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn context_overflow_keeps_history_at_the_prompt_cap_and_a_pointer_without_room() {
+    for window in [128_000, 32_000, 16_200] {
+        let host = HostId::new("host_budget");
+        let dir = tempfile::tempdir().unwrap();
+        let (fake, injector) = FakeHarness::with_events(vec![]).with_event_injector();
+        let (fake, prompts) = fake.with_sent_prompts();
+        let manager = open_test_manager(fake, host.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, dir.path(), "initial brief"))
+            .await
+            .unwrap();
+        assert!(wait_until(|| prompts.get().len() == 1).await);
+        injector.emit(HarnessEvent::TextDelta {
+            text: "prior reply".into(),
+        });
+        injector.emit(completion(TurnStatus::Completed));
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        let request = "x".repeat(16_000);
+        manager
+            .send_message(&created.thread_id, request.clone(), vec![])
+            .await
+            .unwrap();
+        assert!(wait_until(|| prompts.get().len() == 2).await);
+        injector.emit(HarnessEvent::ContextUsage {
+            used_tokens: window,
+            window: Some(window),
+            source: rein_harness::ContextSource::Request,
+        });
+        for event in overflow() {
+            injector.emit(event);
+        }
+        assert!(wait_until(|| prompts.get().len() == 3).await);
+        let prompt = &prompts.get()[2];
+        assert!(prompt.ends_with(&request));
+        assert_eq!(prompt.contains("prior reply"), window == 128_000);
+        assert_eq!(prompt.contains("rein__thread_read"), window != 128_000);
+        if window == 32_000 {
+            assert!(prompt.starts_with(
+                "Earlier conversation history, after the previous session ran out of context."
+            ));
+            assert!(prompt.contains("Use these entries as context only."));
+        } else if window == 16_200 {
+            assert!(prompt.starts_with("Earlier conversation history (context only) omitted:"));
+            assert!(prompt.len() <= 16_200);
+        }
+        manager.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn context_overflow_survives_stream_end_before_completion() {
+    let host = HostId::new("host_eof");
+    let dir = tempfile::tempdir().unwrap();
+    let (fake, gate) = FakeHarness::with_events(vec![
+        overflow().remove(0),
+        HarnessEvent::TextDelta {
+            text: "last output".into(),
+        },
+    ])
+    .with_stream_end_gate();
+    let manager = open_test_manager(fake, host.clone()).await;
+    let mut events = manager.subscribe();
+    manager
+        .create_thread(new_thread(host, dir.path(), "original"))
+        .await
+        .unwrap();
+    while !matches!(
+        next_event(&mut events).await.event,
+        Event::MessageDelta { .. }
+    ) {}
+    gate.release();
+    assert_eq!(next_error(&mut events).await, "Prompt is too long");
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Failed);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn context_overflow_distinguishes_pending_approval_from_background_work() {
+    let host = HostId::new("host_approval");
+    let dir = tempfile::tempdir().unwrap();
+    let (fake, injector) = FakeHarness::with_events(vec![]).with_event_injector();
+    let (fake, prompts) = fake.with_sent_prompts();
+    let manager = open_test_manager(fake, host.clone()).await;
+    let mut events = manager.subscribe();
+    manager
+        .create_thread(new_thread(host, dir.path(), "original"))
+        .await
+        .unwrap();
+    assert!(wait_until(|| prompts.get().len() == 1).await);
+    injector.emit(HarnessEvent::ApprovalRequested {
+        approval_id: "approval_1".into(),
+        kind: ApprovalKind::Command,
+        prompt: "run the tests".into(),
+        options: Vec::new(),
+        native_subagent: None,
+        questions: Vec::new(),
+    });
+    for event in overflow() {
+        injector.emit(event);
+    }
+    assert_eq!(
+        next_error(&mut events).await,
+        "The context is full. Answer or dismiss the pending request before trying again."
+    );
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Failed);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn context_overflow_stop_before_requeue_preserves_the_old_session_metadata() {
+    let host = HostId::new("host_stop");
+    let dir = tempfile::tempdir().unwrap();
+    let (fake, injector) = FakeHarness::with_events(vec![]).with_event_injector();
+    let (fake, prompts) = fake.with_sent_prompts();
+    let manager = open_test_manager(fake, host.clone()).await;
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread(new_thread(host, dir.path(), "original"))
+        .await
+        .unwrap();
+    let handle = manager.inner.handle(&created.thread_id).await.unwrap();
+    assert!(
+        wait_until(|| prompts.get().len() == 1
+            && handle.try_lock().is_ok_and(|r| r.meta.resume_id.is_some()))
+        .await
+    );
+    let dispatch = handle
+        .lock()
+        .await
+        .active
+        .as_ref()
+        .unwrap()
+        .dispatch
+        .clone();
+    let pause = Arc::new(RecoverPause::default());
+    dispatch.pause_recovery_at(pause.clone());
+    for event in overflow() {
+        injector.emit(event);
+    }
+    tokio::time::timeout(Duration::from_secs(10), pause.inspected.notified())
+        .await
+        .unwrap();
+    assert!(matches!(dispatch.stop(), StopOutcome::AlreadySent));
+    pause.resume.notify_one();
+    next_turn_status(&mut events).await;
+    {
+        let record = handle.lock().await;
+        assert!(record.live_session().is_some());
+        assert!(record.meta.resume_id.is_some());
+        assert!(!record.meta.handoff_pending);
+    }
+    let saved = manager.inner.journal.list_threads().await.unwrap();
+    assert!(saved[0].resume_id.is_some() && !saved[0].handoff_pending);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn context_overflow_injects_once_per_native_session_and_fences_uncertain_writes() {
+    use rein_harness::HistoryFailure;
+    for failure in [
+        None,
+        Some(HistoryFailure::Injection),
+        Some(HistoryFailure::TurnStart),
+    ] {
+        let host = HostId::new("host_native");
+        let dir = tempfile::tempdir().unwrap();
+        let (fake, history) = FakeHarness::with_events(vec![])
+            .with_kind(HarnessKind::Codex)
+            .with_native_history(failure);
+        let (fake, starts) = fake.with_session_starts();
+        let (fake, prompts) = fake.with_sent_prompts();
+        let (fake, injector) = fake.with_event_injector();
+        let manager = open_test_manager(fake, host.clone()).await;
+        let mut events = manager.subscribe();
+        let mut spec = new_thread(host, dir.path(), "original");
+        spec.harness = HarnessKind::Codex;
+        let created = manager.create_thread(spec).await.unwrap();
+        assert!(wait_until(|| prompts.get().len() == 1).await);
+        injector.emit(HarnessEvent::TextDelta {
+            text: "partial work".into(),
+        });
+        for event in overflow() {
+            injector.emit(event);
+        }
+        let handle = manager.inner.handle(&created.thread_id).await.unwrap();
+        if failure.is_some() {
+            assert_eq!(next_turn_status(&mut events).await, TurnStatus::Failed);
+            {
+                let record = handle.lock().await;
+                assert!(record.live_session().is_none());
+                assert!(record.meta.resume_id.is_none());
+                assert!(record.meta.handoff_pending);
+            }
+            let saved = manager.inner.journal.list_threads().await.unwrap();
+            assert!(saved[0].resume_id.is_none() && saved[0].handoff_pending);
+            manager
+                .send_message(&created.thread_id, "retry".into(), vec![])
+                .await
+                .unwrap();
+        }
+        assert!(wait_until(|| prompts.get().len() == 2).await);
+        assert_eq!(
+            prompts.get()[1],
+            if failure.is_some() {
+                "retry"
+            } else {
+                "original"
+            }
+        );
+        assert_eq!(history.get().len(), 1 + usize::from(failure.is_some()));
+        for attempt in history.get() {
+            assert_eq!(
+                attempt
+                    .iter()
+                    .filter(|(_, text)| text.contains("partial work"))
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(starts.get().len(), history.get().len() + 1);
+        assert!(starts.get().iter().all(|spec| spec.resume_id.is_none()));
+        injector.emit(completion(TurnStatus::Completed));
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        assert!(!handle.lock().await.meta.handoff_pending);
+        manager.shutdown().await;
+    }
+}

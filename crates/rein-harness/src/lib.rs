@@ -35,6 +35,8 @@ mod attachments;
 mod claude_code;
 mod codex;
 pub mod commands;
+mod context;
+pub use context::is_context_overflow;
 mod controls;
 mod fake;
 mod goals;
@@ -78,13 +80,14 @@ pub use claude_code::{
 pub use codex::{
     ApprovalRequest, CodexHarness, CodexParser, CodexSession, ENV_API_KEY_ENV, ENV_BASE_URL,
     ENV_MODEL_PROVIDER, ENV_WIRE_API, approval_from_request, approval_response, build_turn_input,
-    detect_codex,
+    codex_history_item, detect_codex,
 };
 pub use fake::{
     EventInjector, FAKE_CONTEXT_WINDOW, FakeAccountLimits, FakeHarness, FakeModels, FakeSession,
-    Gate, InterruptCount, McpInjection, RewindSpecs, SendCount, SentPrompts, SessionCount,
-    SessionEfforts, SessionInstructions, SessionMcp, SessionModels, SessionSettings, SessionStarts,
-    SettingChange, StartSpec, SteerCount, SuggestionGates, test_spec,
+    Gate, HistoryFailure, InterruptCount, McpInjection, NativeHistory, RewindSpecs, SendCount,
+    SentPrompts, SessionCount, SessionEfforts, SessionInstructions, SessionMcp, SessionModels,
+    SessionSettings, SessionStarts, SettingChange, StartSpec, SteerCount, SuggestionGates,
+    test_spec,
 };
 pub use goals::NativeGoalReport;
 pub use homes::{HomeError, harness_home, home_variable, resolve_directory, resolve_home};
@@ -770,6 +773,15 @@ pub trait HarnessSession: Send {
     /// The session already knows; the daemon uses it for errors that name the
     /// adapter when a session-level switch is not supported.
     fn kind(&self) -> HarnessKind;
+
+    /// Seeds a fresh session with attributed historical messages. Only a definite
+    /// lack of support may return false and allow the caller to inline the text.
+    async fn inject_history(
+        &mut self,
+        _history: &[(rein_protocol::MessageRole, String)],
+    ) -> Result<bool, HarnessError> {
+        Ok(false)
+    }
 
     /// Sends a user message to the harness, starting the thread's next turn.
     async fn send(&mut self, input: UserInput) -> Result<(), HarnessError>;

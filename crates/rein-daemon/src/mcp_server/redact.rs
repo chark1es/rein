@@ -713,6 +713,7 @@ mod tests {
             started_at: chrono::Utc::now(),
             completed_at: None,
             stats: None,
+            is_command: None,
             mcp_app: None,
         };
         let mut events = vec![
@@ -818,6 +819,7 @@ mod tests {
             started_at: chrono::Utc::now(),
             completed_at: None,
             stats: None,
+            is_command: None,
             mcp_app: None,
         };
         let mut events = vec![
@@ -865,6 +867,7 @@ mod tests {
                 started_at: chrono::Utc::now(),
                 completed_at: None,
                 stats: None,
+                is_command: None,
                 mcp_app: Some(Box::new(rein_protocol::McpAppRef {
                     server: "crm".into(),
                     server_id: Some("srv_crm".into()),

@@ -402,6 +402,32 @@ async fn a_fake_session_receives_a_token_bound_to_its_thread() {
         .as_str()
         .expect("thread id");
     assert_ne!(other_thread, thread_id);
+    assert!(tools.iter().any(|name| name == "rein__thread_read"));
+    let url = daemon.mcp_url();
+    let reader = |args| call_tool(&client, &url, token, "rein__thread_read", args);
+    let expected = if first.thread_id.as_str() == thread_id {
+        "first"
+    } else {
+        "second"
+    };
+    let page = reader(json!({"start":1,"count":1})).await;
+    let entries = page["result"]["structuredContent"]["entries"]
+        .as_array()
+        .expect("history");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["text"], expected);
+    for invalid in [
+        json!({"thread_id":other_thread}),
+        json!({"start":0}),
+        json!({"count":21}),
+        json!({"offset":-1}),
+    ] {
+        let response = reader(invalid).await;
+        assert!(
+            response["error"].is_object() || response["result"]["isError"] == true,
+            "{response}"
+        );
+    }
     daemon.stop().await;
 }
 
@@ -425,6 +451,7 @@ async fn the_hub_lists_rein_tools_and_reports_unknown_tools() {
         "rein__watch_pull_request",
         "rein__unwatch_pull_request",
         "rein__thread_status",
+        "rein__thread_read",
         "rein__list_forge_pull_requests",
     ] {
         assert!(

@@ -299,6 +299,17 @@ function PlanItemView({ item }: { item: PlanItem }) {
   );
 }
 
+function ContextRecoveryLine() {
+  const { t } = useTranslation("thread");
+  return (
+    <div className="q-switch-line">
+      <span className="q-switch-rule" aria-hidden />
+      <span>{t("turn.contextRecovered")}</span>
+      <span className="q-switch-rule" aria-hidden />
+    </div>
+  );
+}
+
 function HarnessSwitchLine({ item }: { item: HarnessSwitchItem }) {
   const { t } = useTranslation("thread");
   return (
@@ -348,6 +359,9 @@ function Item({
 }) {
   switch (item.kind) {
     case "message":
+      if (item.role === "system" && item.itemId.startsWith("context_recovery_")) {
+        return <ContextRecoveryLine />;
+      }
       return (
         <AssistantMessage
           item={item}
