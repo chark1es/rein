@@ -38,7 +38,7 @@ pub const ENV_HANDOFF_BYTES: &str = "REIN_HANDOFF_BYTES";
 pub enum HandoffKind {
     /// A transcript read from another harness's own storage.
     Imported,
-    /// A copy of an rein thread's transcript, made by a fork.
+    /// A copy of a rein thread's transcript, made by a fork.
     Forked,
     /// The kept part of an edited conversation, continuing after a rewind.
     Rewound,
@@ -87,8 +87,8 @@ pub fn clamp_budget(bytes: usize) -> usize {
 
 /// Selects the history block of a handoff, or `None` when there is no history.
 ///
-/// The first user request is always offered first; the rest of the budget goes
-/// to the newest messages, kept in their original order. `budget` covers the
+/// Recent turns, the first request and recent activity take precedence. Entries
+/// are kept intact in their original order. `budget` covers the
 /// whole handoff: the header, every message exactly as it is serialised, the
 /// request lead and `request` itself. The block ends with the lead line, and
 /// the caller appends `request` verbatim with [`with_request`], so the result
@@ -159,6 +159,8 @@ pub(crate) fn room(
         .min(IMPORTED_HISTORY_BYTES as u64) as usize)
 }
 
+const FILE_CHANGE: &str = "File change: ";
+
 /// A result is an observation. No arguments, application state or arbitrary
 /// structured tool output crosses sessions. Only commands get an output tail.
 pub(crate) fn activity(
@@ -182,7 +184,15 @@ pub(crate) fn activity(
         name.to_ascii_lowercase().as_str(),
         "bash" | "command" | "shell" | "exec_command" | "terminal"
     );
-    if command || matches!(call.stats, Some(rein_protocol::ToolStats::Diff { .. })) {
+    let file_change = matches!(call.stats, Some(rein_protocol::ToolStats::Diff { .. }))
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "edit" | "write" | "multiedit" | "apply_patch"
+        );
+    if file_change {
+        line.insert_str(0, FILE_CHANGE);
+    }
+    if command || file_change {
         let summary = clean(&call.summary);
         line.push_str(": ");
         line.push_str(&summary[..summary.floor_char_boundary(120)]);
@@ -238,6 +248,9 @@ pub(crate) fn select(
                 .rposition(|m| m.role == MessageRole::Assistant),
             messages.iter().position(|m| m.role == MessageRole::User),
             messages.iter().rposition(|m| m.role == MessageRole::System),
+            messages
+                .iter()
+                .rposition(|m| m.role == MessageRole::System && m.text.starts_with(FILE_CHANGE)),
         ]
         .into_iter()
         .flatten()
@@ -314,6 +327,7 @@ mod tests {
     #[test]
     fn the_latest_outcome_survives_a_flood_of_tools_without_crowding_out_conversation() {
         let mut history = vec![message(MessageRole::User, "original")];
+        history.push(message(MessageRole::System, "File change: hello.rs"));
         history.extend(std::iter::repeat_n(
             message(MessageRole::System, "older tool"),
             300,
@@ -324,6 +338,7 @@ mod tests {
         let block = build(&history, MIN_HANDOFF_BYTES, "go").unwrap();
         assert!(block.len() + 2 <= MIN_HANDOFF_BYTES);
         assert!(block.contains("original"));
+        assert!(block.contains("File change: hello.rs"));
         assert!(
             block.contains("last question\n\nActivity:\nlast result\n\nAssistant:\npartial reply")
         );

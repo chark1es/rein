@@ -2545,16 +2545,10 @@ const REVOKED_GRANT_HINT: &str =
 /// in the middle of a prompt.
 struct TurnDispatch {
     turn_id: TurnId,
-    /// The prompt this turn will write once it is claimed.
-    ///
+    /// Always the unmodified request, even when a session needs a handoff.
+    input: UserInput,
     /// History stays separate until the adapter chooses native or text delivery.
-    input: std::sync::Mutex<UserInput>,
     history: std::sync::Mutex<Option<crate::handoff::History>>,
-    /// The request exactly as the person sent it, before any handoff block.
-    ///
-    /// A rate-limited write parks this, not the wrapped prompt, so a restart
-    /// rebuilds the handoff for its next delivery instead of wrapping it twice.
-    original_text: std::sync::Mutex<String>,
     /// The switch generation the handoff was prepared for.
     ///
     /// Clearing the durable flag names this value: a write that accepted an
@@ -3085,12 +3079,10 @@ impl TurnDispatch {
         grant: Option<WorkGrant>,
     ) -> Self {
         let prompt_item_id = Some(user_item_id(&turn_id));
-        let original_text = input.text.clone();
         Self {
             turn_id,
-            input: std::sync::Mutex::new(input),
+            input,
             history: std::sync::Mutex::new(None),
-            original_text: std::sync::Mutex::new(original_text),
             handoff_generation: AtomicU64::new(NO_SWITCH_GENERATION),
             ceiling,
             grant,
@@ -3394,18 +3386,12 @@ impl TurnDispatch {
 
     /// The prompt, cloned for the one writer that claimed it.
     fn input(&self) -> UserInput {
-        self.input
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.input.clone()
     }
 
     /// The request as the person sent it, with no handoff block.
     fn original_text(&self) -> String {
-        self.original_text
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.input.text.clone()
     }
 
     /// Whether this turn's handoff generation was recorded.
@@ -21093,7 +21079,6 @@ impl Inner {
             return;
         }
         dispatch.note_handoff_applied();
-        let input = dispatch.input();
         // A queued message has no transcript row until it is its own turn, and
         // a prompt a provider has not accepted is left out by its pending
         // marker, so the request's own item is the one this delivery must skip.
@@ -21111,7 +21096,7 @@ impl Inner {
             .map(|entry| &entry.message)
             .collect();
         *dispatch.history.lock().unwrap_or_else(|e| e.into_inner()) =
-            record.handoff_block(&input, recovery, &messages);
+            record.handoff_block(&dispatch.input, recovery, &messages);
     }
 
     /// Records the acceptance of `attempt`'s prompt, and the handoff clear that
@@ -52841,7 +52826,13 @@ mod tests {
                 role,
                 item_id: "first".into(),
                 text: text.into(),
-                attachments: Vec::new(),
+                attachments: vec![rein_protocol::Attachment {
+                    id: rein_protocol::AttachmentId::from_content(b"file"),
+                    name: "old-file.png".into(),
+                    mime: "image/png".into(),
+                    size: 4,
+                    local_path: "/unrelated/old-file.png".into(),
+                }],
             },
             at: None,
         };

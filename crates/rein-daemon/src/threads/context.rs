@@ -30,7 +30,7 @@ impl Inner {
         {
             return Ok(false);
         }
-        let input = turn.input();
+        let input = &turn.input;
         let window = record.resolved_context_window();
         if crate::handoff::room(
             window,
