@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { TruncatedText } from "@/components/ui/tooltip";
@@ -24,10 +25,7 @@ import {
   useSkills,
 } from "./store";
 
-const checkTarget =
-  "flex shrink-0 items-center justify-center size-7 -mx-1.5 phone:size-11 phone:-mx-2";
-const checkStyle =
-  "size-4 phone:size-5 accent-[var(--accent)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring";
+const checkStyle = "phone:mx-1 phone:size-5";
 const NAME_LIMIT = 5;
 const resultKey = {
   enable: "skills.bulk.enabled",
@@ -59,18 +57,24 @@ function SkillRow({
   const attention = skillNeedsAttention(skill, inventory);
   const picking = isPhone && selecting;
   return (
-    <div className={cn("q-li q-skill-row", !on && "q-li-off", selected && "-mx-2 bg-sel px-2!")}>
+    <div
+      className={cn(
+        "q-li q-skill-row",
+        !on && "q-li-off",
+        // The desktop chevron hangs 26px into the settings gutter.
+        selected && "-mx-2 bg-sel px-2! sm:-mr-8 sm:pr-8!",
+      )}
+    >
       {selecting ? (
-        <label className={checkTarget}>
-          <input
-            type="checkbox"
-            className={checkStyle}
-            disabled={busy}
-            checked={selected}
-            aria-label={t("skills.bulk.selectOne", { name: skill.name })}
-            onChange={(event) => onSelect((event.nativeEvent as MouseEvent).shiftKey)}
-          />
-        </label>
+        <Checkbox
+          className={checkStyle}
+          disabled={busy}
+          checked={selected}
+          aria-label={t("skills.bulk.selectOne", { name: skill.name })}
+          onCheckedChange={(_, { event }) =>
+            onSelect(event instanceof MouseEvent && event.shiftKey)
+          }
+        />
       ) : null}
       <button
         type="button"
@@ -268,19 +272,13 @@ export function InstalledSkills({
       ) : null}
       {selecting ? (
         <div className="sticky top-0 z-10 flex flex-wrap items-center gap-x-3 gap-y-1 bg-background py-2 phone:py-1">
-          <label className={checkTarget}>
-            <input
-              type="checkbox"
-              className={checkStyle}
-              aria-label={t("skills.bulk.all")}
-              disabled={busy || !visible.length}
-              ref={(node) => {
-                if (node) node.indeterminate = count > 0 && count < visible.length;
-              }}
-              checked={count > 0 && count === visible.length}
-              onChange={(event) => pick(event.target.checked ? visible.map((row) => row.id) : [])}
-            />
-          </label>
+          <Checkbox
+            className={cn(checkStyle, "phone:my-3")}
+            aria-label={t("skills.bulk.all")}
+            disabled={busy || !visible.length}
+            checked={count === 0 ? false : count === visible.length ? true : "indeterminate"}
+            onCheckedChange={(checked) => pick(checked ? visible.map((row) => row.id) : [])}
+          />
           <h2 className="grow text-base font-semibold" aria-live="polite">
             {busy
               ? t("common:saving")

@@ -391,7 +391,7 @@ describe("the sync status line", () => {
 
 describe("selecting installed skills", () => {
   const names = ["alpha", "beta", "gamma", "omega", "review", "release"];
-  const checkbox = (name: string) => screen.getByRole<HTMLInputElement>("checkbox", { name });
+  const checkbox = (name: string) => screen.getByRole("checkbox", { name });
   const button = (name: string) => screen.getByRole("button", { name });
   async function show(fail?: string, beforeFailure?: Promise<void>) {
     const writes: unknown[] = [];
@@ -432,7 +432,7 @@ describe("selecting installed skills", () => {
     expect(screen.queryByRole("checkbox")).toBeNull();
     fireEvent.click(button("Select"));
     fireEvent.click(screen.getByText("alpha"));
-    expect(checkbox("Select alpha").checked).toBe(true);
+    expect(checkbox("Select alpha").getAttribute("aria-checked")).toBe("true");
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(screen.getByText("1 selected")).toBeTruthy();
     fireEvent.click(button("Clear selection"));
@@ -449,8 +449,8 @@ describe("selecting installed skills", () => {
       fireEvent.click(button("Disable"));
     });
     expect(screen.getByRole("alert").textContent).toContain("1 disabled");
-    expect(checkbox("Select gamma").checked).toBe(true);
-    expect(checkbox("Select alpha").checked).toBe(false);
+    expect(checkbox("Select gamma").getAttribute("aria-checked")).toBe("true");
+    expect(checkbox("Select alpha").getAttribute("aria-checked")).toBe("false");
     await act(async () => {
       fireEvent.click(button("Disable"));
     });
@@ -480,44 +480,46 @@ describe("selecting installed skills", () => {
     });
     expect(screen.getByRole("alert").textContent).toContain("beta — Folder in use.");
     expect(screen.getByText("1 selected")).toBeTruthy();
-    expect(checkbox("Select beta").checked).toBe(true);
-    expect(checkbox("Select gamma").checked).toBe(false);
+    expect(checkbox("Select beta").getAttribute("aria-checked")).toBe("true");
+    expect(checkbox("Select gamma").getAttribute("aria-checked")).toBe("false");
     await act(async () => {
       store.setState({ ...getState(), localHostId: "orion" });
     });
     expect(screen.queryByRole("alert")).toBeNull();
-    expect(checkbox("Select beta").checked).toBe(false);
+    expect(checkbox("Select beta").getAttribute("aria-checked")).toBe("false");
     await act(async () => {
       store.setState({ ...getState(), localHostId: "atlas" });
     });
     expect(screen.getByRole("alert").textContent).toContain("beta — Folder in use.");
-    expect(checkbox("Select beta").checked).toBe(true);
+    expect(checkbox("Select beta").getAttribute("aria-checked")).toBe("true");
     fireEvent.click(button("Clear selection"));
     cleanup();
     await act(async () => {
       render(<SkillsPage />);
     });
     expect(screen.queryByRole("alert")).toBeNull();
-    expect(checkbox("Select beta").checked).toBe(false);
+    expect(checkbox("Select beta").getAttribute("aria-checked")).toBe("false");
   });
 
   it("selects a range in display order, clears on Escape and resets on computer change", async () => {
     await show();
     const all = checkbox("Select all visible skills");
     fireEvent.click(checkbox("Select omega"));
-    expect(all.indeterminate).toBe(true);
+    expect(all.getAttribute("aria-checked")).toBe("mixed");
     fireEvent.click(checkbox("Select beta"), { shiftKey: true });
     expect(screen.getByText("3 selected")).toBeTruthy();
-    expect(checkbox("Select gamma").checked).toBe(true);
-    expect(checkbox("Select alpha").checked).toBe(false);
+    expect(checkbox("Select gamma").getAttribute("aria-checked")).toBe("true");
+    expect(checkbox("Select alpha").getAttribute("aria-checked")).toBe("false");
     expect(fireEvent.keyDown(document.body, { key: "Escape" })).toBe(false);
-    expect(all.indeterminate).toBe(false);
+    expect(all.getAttribute("aria-checked")).toBe("false");
     expect(screen.queryByText("Disable")).toBeNull();
+    fireEvent.click(checkbox("Select gamma"));
     fireEvent.click(all);
+    expect(screen.getByText("6 selected")).toBeTruthy();
     await act(async () => {
       store.setState({ ...getState(), localHostId: "orion" });
     });
-    expect(checkbox("Select all visible skills").checked).toBe(false);
+    expect(checkbox("Select all visible skills").getAttribute("aria-checked")).toBe("false");
     expect(screen.queryByText("Disable")).toBeNull();
   });
 
@@ -533,10 +535,10 @@ describe("selecting installed skills", () => {
     expect(screen.queryByText("Enable")).toBeNull();
     const all = checkbox("Select all visible skills");
     fireEvent.click(all);
-    expect(all.checked).toBe(true);
+    expect(all.getAttribute("aria-checked")).toBe("true");
     expect(screen.getByText("2 selected")).toBeTruthy();
     fireEvent.click(all);
-    expect(checkbox("Select review").checked).toBe(false);
+    expect(checkbox("Select review").getAttribute("aria-checked")).toBe("false");
     fireEvent.click(all);
     await act(async () => {
       fireEvent.click(button(label));
@@ -572,12 +574,12 @@ describe("selecting installed skills", () => {
       names.map((name) => ({ type: "skills_remove", host: "atlas", skill_id: `id-${name}` })),
     );
     expect(screen.getByText("1 selected")).toBeTruthy();
-    expect(checkbox("Select beta").checked).toBe(true);
+    expect(checkbox("Select beta").getAttribute("aria-checked")).toBe("true");
     const report = screen.getByRole("alert");
     expect(report.textContent).toContain("5 deleted");
     expect(report.textContent).toContain("1 failed");
     expect(report.textContent).toContain("beta — Folder in use.");
     fireEvent.click(button("Clear selection"));
-    expect(checkbox("Select beta").checked).toBe(false);
+    expect(checkbox("Select beta").getAttribute("aria-checked")).toBe("false");
   });
 });
