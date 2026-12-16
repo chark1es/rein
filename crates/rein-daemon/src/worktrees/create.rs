@@ -57,7 +57,7 @@ impl From<CreateError> for String {
 }
 
 /// Where a new thread branch starts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum WorktreeBase {
     /// The project's current `HEAD`, as it is on disk.
     #[default]
@@ -66,6 +66,8 @@ pub enum WorktreeBase {
     /// `startFromOrigin`). Only a new branch uses it; an existing branch is
     /// attached with its own history.
     Origin,
+    /// The verified commit from a computer move. Always a new branch.
+    Moved(String),
 }
 
 /// The fresh remote commit a branch starts from when it starts from origin.
@@ -1428,7 +1430,18 @@ pub fn create_blocking_with(
     options: &ProjectWorktreeOptions,
 ) -> Result<CreatedWorktree, CreateError> {
     let base_branch = options.base_branch.as_deref();
+    let moving = matches!(base, WorktreeBase::Moved(_));
     let origin = match base {
+        WorktreeBase::Moved(commit) => {
+            if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(CreateError::Failed("invalid move commit".into()));
+            }
+            Some(OriginBase {
+                remote: String::new(),
+                branch: String::new(),
+                commit,
+            })
+        }
         WorktreeBase::Head => match base_branch {
             Some(branch) if workspace.is_dir() && git::is_git_repo(workspace) => {
                 match git::toplevel(workspace) {
@@ -1478,6 +1491,7 @@ pub fn create_blocking_with(
         home,
         origin.as_ref(),
         options.submodules,
+        moving,
     )
     .map_err(CreateError::Failed)
 }
@@ -1532,6 +1546,7 @@ fn create_at(
     home: Option<&Path>,
     origin: Option<&OriginBase>,
     submodules: rein_protocol::WorktreeSubmodules,
+    moving: bool,
 ) -> Result<CreatedWorktree, String> {
     if !workspace.is_dir() {
         return Err(format!(
@@ -1665,6 +1680,12 @@ fn create_at(
     let before = git::registrations(&repo).ok();
     // A new branch starts at the fetched remote commit when the thread starts
     // from origin; an existing branch is attached as it is.
+    if moving && !created_branch {
+        if claim.still_ours() {
+            let _ = std::fs::remove_dir(&dest);
+        }
+        return Err("the destination branch is taken".into());
+    }
     let start = origin.filter(|_| created_branch);
     let head = match start {
         Some(origin) => Some(origin.commit.clone()),
@@ -1795,8 +1816,11 @@ fn create_at(
     }
     // Populate the working tree now that ownership is durable. A failing
     // checkout is rolled back through the same verified registration.
-    if let Err(error) =
-        git::run_with_timeout(&dest, ["checkout", "--quiet", &branch], CREATE_TIMEOUT)
+    // A move populates this private checkout from the working snapshot
+    // directly, with hooks off. Do not run a checkout hook or project setup.
+    if !moving
+        && let Err(error) =
+            git::run_with_timeout(&dest, ["checkout", "--quiet", &branch], CREATE_TIMEOUT)
     {
         let created = CreatedWorktree {
             registration,
@@ -1821,7 +1845,8 @@ fn create_at(
     // New worktrees start without submodule contents. A repository that
     // declares them gets a full recursive checkout, so the agent does not run
     // against empty folders that look like real ones.
-    if submodules != rein_protocol::WorktreeSubmodules::None
+    if !moving
+        && submodules != rein_protocol::WorktreeSubmodules::None
         && dest.join(".gitmodules").is_file()
         && let Err(error) =
             git::run_with_timeout(&dest, submodule_args(&dest, submodules), CREATE_TIMEOUT)
