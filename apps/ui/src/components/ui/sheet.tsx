@@ -67,6 +67,7 @@ function SheetHeader({ className, ...props }: React.ComponentProps<"div">) {
   );
 }
 
+/** The sheet's scrolling part. `flex-auto`, not `flex-1`, as DialogBody explains (WebKit). */
 function SheetBody({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div

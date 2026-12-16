@@ -133,7 +133,8 @@ function CommandList({
   return (
     <CommandListPrimitive
       className={cn(
-        // `flex-auto`, not `flex-1`: a 0% basis can collapse a content-height column in WebKit.
+        // `flex-auto`, not `flex-1`, as DialogBody explains: a guard, since WebKit sizes a
+        // fit-content column from its items' bases.
         "min-h-0 flex-auto overflow-y-auto overscroll-contain p-1.5 outline-none",
         // Whole 32 px rows: ten rows and three headings fill the resting list exactly.
         "max-h-[calc(var(--spacing)*8*13+var(--spacing)*3)] phone:max-h-none",
