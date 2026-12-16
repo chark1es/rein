@@ -256,18 +256,24 @@ export type ComputerModels = { models: HarnessModel[]; source: HarnessModelSourc
 export async function computerModels(
   machine: MachineKey,
   harness: HarnessKind,
+  /** For `acp`, the configured agent: each has its own list. */
+  agentId: string | null = null,
 ): Promise<ComputerModels | null> {
   try {
     const remote = clientFor(machine);
     if (!remote) return null;
+    const agent = harness === "acp" ? agentId : null;
     const response = await remote.request({
       type: "list_harness_models",
       host: null,
       refresh: false,
       harness,
+      ...(agent ? { agent_id: agent } : {}),
     });
     if (response.type !== "harness_models") return null;
-    const catalog = (response.catalogs ?? []).find((entry) => entry.harness === harness);
+    const catalog = (response.catalogs ?? []).find(
+      (entry) => entry.harness === harness && (agent === null || entry.agent_id === agent),
+    );
     // An older computer may not say where its list came from: the harness.
     return {
       models: catalog?.models ?? [],

@@ -49,7 +49,7 @@ import { HARNESS_LABELS, harnessLabel } from "@/lib/entities";
 import { i18n } from "@/lib/i18n";
 import { HARNESS_DEFAULT_MODEL } from "@/lib/models";
 import { getState, openThread, pushToast, sliceFor, useApp } from "@/lib/store/appStore";
-import type { MachineKey } from "@/lib/store/machines";
+import { type MachineKey, scopedThreadId } from "@/lib/store/machines";
 import { MODE_CHOICES } from "@/lib/threadControls";
 import {
   createSchedulesStore,
@@ -473,13 +473,14 @@ function ScheduleEditor({
     if (remote === null) return;
     let live = true;
     setRemoteModels(null);
-    void computerModels(remote, draft.harness).then((answer) => {
+    // A configured ACP agent has its own list: switching agents reads again.
+    void computerModels(remote, draft.harness, agentId).then((answer) => {
       if (live) setRemoteModels(answer);
     });
     return () => {
       live = false;
     };
-  }, [remote, draft.harness]);
+  }, [remote, draft.harness, agentId]);
   // A new task starts on the harness's (or agent's) own default as the daemon
   // detected it and follows that list until the person picks or types a
   // model; a stored task keeps its model while it keeps its harness.
@@ -805,7 +806,15 @@ function timezoneOptions(preferred: string): string[] {
 /** One run in the history list. */
 function RunRow({ run }: { run: ScheduleRun }) {
   const { t } = useTranslation(["settings", "common"]);
+  const on = useContext(ScheduleComputerContext);
   const at = new Date(run.started_at);
+  // A run's thread is on the schedule's own computer: one behind the computer
+  // in front is opened by its scoped id, never looked for on the front.
+  const threadId = run.thread_id
+    ? on && !on.front
+      ? scopedThreadId(on.key, run.thread_id)
+      : run.thread_id
+    : null;
   return (
     <div className="q-field">
       <div className="lab" style={{ width: "auto", flex: 1, minWidth: 0 }}>
@@ -823,7 +832,7 @@ function RunRow({ run }: { run: ScheduleRun }) {
           <button
             type="button"
             className="q-btn ghost"
-            onClick={() => run.thread_id && openThread(run.thread_id)}
+            onClick={() => threadId && openThread(threadId)}
           >
             {t("schedules.run.openThread")}
           </button>

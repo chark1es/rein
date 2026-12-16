@@ -26,7 +26,8 @@ const fake = vi.hoisted(() => {
   const noThreads = {};
   /** Each computer's thread-settings version; 4 settles on a merged pull request. */
   const lifecycle: Record<string, number> = {};
-  return { state, listeners, clients, getClient, noThreads, lifecycle };
+  const openThread = vi.fn();
+  return { state, listeners, clients, getClient, noThreads, lifecycle, openThread };
 });
 
 vi.mock("@/lib/store/appStore", async (importOriginal) => {
@@ -52,6 +53,7 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
     connectedMachines: () => Object.keys(fake.state.online),
     getState: () => fake.state,
     pushToast: () => undefined,
+    openThread: fake.openThread,
     useApp: <T,>(selector: (state: unknown) => T): T =>
       useSyncExternalStore(
         (listener) => {
@@ -750,6 +752,55 @@ describe("Settings → Scheduled tasks under the Settings scope", () => {
     expect(orion.sent.map((body) => body.type)).toContain("list_harness_versions");
     expect(atlas.sent).toEqual([]);
     expect(fake.getClient).not.toHaveBeenCalled();
+  });
+
+  it("opens a run's thread on orion by orion's scoped id, not on the computer in front", async () => {
+    daemon("atlas", lifecycle({}));
+    daemon("orion", lifecycle({}));
+    fake.openThread.mockClear();
+    const run = {
+      run_id: 1,
+      task_id: "sch_1",
+      scheduled_for: "2026-11-23T08:00:00.000Z",
+      started_at: "2026-11-23T08:00:01.000Z",
+      thread_id: "th_1",
+      outcome: "started",
+      detail: null,
+    };
+    const task = {
+      task_id: "sch_1",
+      name: "Nightly review",
+      host: "host-orion",
+      workspace_path: "/srv/api",
+      harness: "opencode",
+      agent_id: null,
+      model: null,
+      runtime_mode: "approval_required",
+      prompt: "Review the diff.",
+      schedule: { kind: "daily", time: "09:00" },
+      timezone: "UTC",
+      destination: "new_thread",
+      enabled: true,
+      thread_id: null,
+      webhook_path_set: false,
+      once_consumed: false,
+      next_run_at: null,
+      last_run: run,
+      created_at: "2026-11-20T10:00:00.000Z",
+      updated_at: "2026-11-20T10:00:00.000Z",
+    };
+    setSchedulesRequesterForTests(
+      async (request) =>
+        (request.type === "list_schedule_runs"
+          ? { type: "schedule_runs", runs: [run] }
+          : { type: "schedules", tasks: [task] }) as never,
+    );
+    act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
+    render(<SchedulesSettings />);
+    fireEvent.click(await screen.findByRole("button", { name: "History for Nightly review" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Open thread" }));
+    const { scopedThreadId } = await import("@/lib/store/machines");
+    expect(fake.openThread).toHaveBeenCalledWith(scopedThreadId("orion", "th_1"));
   });
 });
 
