@@ -10,6 +10,9 @@ model the harness reports as its default. No picker offers a "Default" placehold
 Open the model control in a new thread or a reply. Click or tap a model, or use the arrow keys
 and press Enter. The check moves to your choice and the picker stays open with your search intact.
 You can adjust the reasoning level and speed the model offers, or choose another model.
+If you choose several models quickly, the check stays on your last choice while the computer
+catches up. If it refuses that choice, the check returns to the last model it accepted.
+After tapping a model, you can type on a connected keyboard to keep searching.
 Choosing a model on another harness in a reply still asks you to
 [confirm the switch](provider-switch.md).
 
