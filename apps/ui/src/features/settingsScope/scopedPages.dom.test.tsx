@@ -1278,6 +1278,8 @@ describe("who writes titles and messages: one section per computer", () => {
     const group = await waitFor(() => messagesIn("orion"));
     fireEvent.click(within(group).getByRole("radio", { name: "Text generator" }));
     const generator = await within(group).findByRole("combobox", { name: /^Generator on orion/ });
+    // Entering Text generator needs a generator picked from orion's own list.
+    expect(within(group).getByRole("button", { name: "Save" }).hasAttribute("disabled")).toBe(true);
     openChip(generator);
     fireEvent.click(await screen.findByRole("option", { name: /Orion gen/ }));
     fireEvent.click(within(group).getByRole("button", { name: "Save" }));
@@ -1369,6 +1371,132 @@ describe("who writes titles and messages: one section per computer", () => {
       model: "o-model-large",
     });
     expect(sets(atlas, "test_text_generator")).toHaveLength(0);
+  });
+
+  it("sends only the instructions edited, on top of orion's fresh generator and model", async () => {
+    own.generators = {
+      orion: [
+        { id: "tg1", name: "One", model: "m1" },
+        { id: "tg2", name: "Two", model: "m2" },
+      ],
+    };
+    messages("orion", { mode: "text_generator", generator_id: "tg1", model: "original" });
+    daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    render(<SourceControlSettings />);
+    const group = await waitFor(() => messagesIn("orion"));
+    await within(group).findByRole("combobox", { name: /^Generator on orion/ });
+    // A phone moves orion to tg2/current while the page is open.
+    messages("orion", { mode: "text_generator", generator_id: "tg2", model: "current" });
+    fireEvent.change(within(group).getByRole("textbox", { name: /instructions/i }), {
+      target: { value: "Short." },
+    });
+    fireEvent.click(within(group).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(sets(orion, "set_text_generation_settings")).toHaveLength(1));
+    expect(sets(orion, "set_text_generation_settings")[0]?.settings).toMatchObject({
+      source_control: {
+        mode: "text_generator",
+        generator_id: "tg2",
+        model: "current",
+        instructions: "Short.",
+      },
+    });
+  });
+
+  it("keeps an untouched form clean when its generator list fails, saves other edits, and asks again on reopen", async () => {
+    messages("orion", { mode: "text_generator", generator_id: "tg1", model: "m1" });
+    daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    const request = orion.request;
+    orion.request = (body) => {
+      if (body.type !== "list_text_generators") return request(body);
+      orion.sent.push(body);
+      return Promise.reject(new Error("no answer"));
+    };
+    const first = render(<SourceControlSettings />);
+    const group = await waitFor(() => messagesIn("orion"));
+    expect(await within(group).findByText(/Couldn.t read the generators on orion/)).toBeTruthy();
+    const save = within(group).getByRole("button", { name: "Save" });
+    expect(save.hasAttribute("disabled")).toBe(true);
+    expect(within(group).queryByText("Unsaved changes")).toBeNull();
+    fireEvent.change(within(group).getByRole("textbox", { name: /instructions/i }), {
+      target: { value: "Short." },
+    });
+    await waitFor(() => expect(save.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(save);
+    await waitFor(() => expect(sets(orion, "set_text_generation_settings")).toHaveLength(1));
+    expect(sets(orion, "set_text_generation_settings")[0]?.settings).toMatchObject({
+      source_control: { generator_id: "tg1", model: "m1", instructions: "Short." },
+    });
+    first.unmount();
+    const asked = sets(orion, "list_text_generators").length;
+    render(<SourceControlSettings />);
+    await waitFor(() => expect(sets(orion, "list_text_generators").length).toBeGreaterThan(asked));
+  });
+
+  it("names a failed reread over the values last read, with Try again", async () => {
+    messages("orion", { mode: "coding_agent", instructions: "Orion's words." });
+    daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    const first = render(<SourceControlSettings />);
+    await waitFor(() =>
+      expect(
+        (
+          within(messagesIn("orion")).getByRole("textbox", {
+            name: /instructions/i,
+          }) as HTMLTextAreaElement
+        ).value,
+      ).toBe("Orion's words."),
+    );
+    first.unmount();
+    const request = orion.request;
+    orion.request = (body) => {
+      if (body.type !== "get_text_generation_settings") return request(body);
+      orion.sent.push(body);
+      return Promise.reject(new Error("orion did not answer"));
+    };
+    render(<SourceControlSettings />);
+    const group = await waitFor(() => messagesIn("orion"));
+    expect(await within(group).findByText(/Couldn.t read these settings on orion/)).toBeTruthy();
+    expect(within(group).getByRole("button", { name: "Try again" })).toBeTruthy();
+    expect(
+      (within(group).getByRole("textbox", { name: /instructions/i }) as HTMLTextAreaElement).value,
+    ).toBe("Orion's words.");
+  });
+
+  it("drops a title agent on leaving Coding agent, and never offers one that is not installed", async () => {
+    // orion stores Claude Code for titles but has only OpenCode.
+    own.textGeneration.orion = {
+      ...(own.textGeneration.orion as object),
+      title: { mode: "coding_agent", harness: "claude_code", generator_id: null, model: null },
+    };
+    daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    render(<TitleSettings />);
+    const group = await waitFor(() => titleIn("orion"));
+    await waitFor(() => expect(sets(orion, "list_harness_versions").length).toBeGreaterThan(0));
+    openChip(await within(group).findByRole("combobox", { name: /Coding agent for titles/ }));
+    const stale = await screen.findByRole("option", {
+      name: /^Claude Code.*Not installed on orion/,
+    });
+    expect(
+      stale.getAttribute("aria-disabled") ?? stale.getAttribute("data-disabled"),
+    ).not.toBeNull();
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    // Off: the agent goes with it.
+    fireEvent.click(within(group).getByRole("radio", { name: "Off" }));
+    fireEvent.click(within(group).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(sets(orion, "set_text_generation_settings")).toHaveLength(1));
+    expect(sets(orion, "set_text_generation_settings")[0]?.settings).toMatchObject({
+      title: { mode: "off", harness: null },
+    });
+    // Coding agent again: following the thread's agent, not Claude Code.
+    fireEvent.click(within(titleIn("orion")).getByRole("radio", { name: "Coding agent" }));
+    fireEvent.click(within(titleIn("orion")).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(sets(orion, "set_text_generation_settings")).toHaveLength(2));
+    expect(sets(orion, "set_text_generation_settings")[1]?.settings).toMatchObject({
+      title: { mode: "coding_agent", harness: null },
+    });
   });
 
   it("shows only the chosen computer's section when one computer is picked", async () => {

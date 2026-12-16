@@ -81,11 +81,18 @@ function useComputerLists(computer: ScopeComputer): {
   useEffect(() => {
     const client = clientFor(computer.key);
     const harnesses = harness.getHarnessState();
-    if (!harnesses.loading && (!harnesses.loaded || harnesses.source !== client)) {
+    // A list that failed is asked again when the section opens.
+    if (
+      !harnesses.loading &&
+      (!harnesses.loaded || harnesses.error || harnesses.source !== client)
+    ) {
       void harness.loadHarnessVersions();
     }
     const generators = textGen.getTextGenerationState();
-    if (!generators.loading && (!generators.loaded || generators.source !== client)) {
+    if (
+      !generators.loading &&
+      (!generators.loaded || generators.error || generators.source !== client)
+    ) {
       void textGen.loadTextGenerators();
     }
   }, [computer.key, harness, textGen]);
@@ -192,6 +199,8 @@ export function ComputerModelChoice({
 
   const saved = value[field];
   const generators = lists.generators.state === "read" ? lists.generators.items : null;
+  // What the form shows: an edit, else what the computer stores (a stored
+  // generator that is no longer listed shows as none picked).
   const storedGenerator =
     saved.generator_id && (generators ?? []).some((entry) => entry.id === saved.generator_id)
       ? saved.generator_id
@@ -206,13 +215,12 @@ export function ComputerModelChoice({
     generator_id: draft.generator_id !== undefined ? draft.generator_id : storedGenerator,
     model: draft.model !== undefined ? draft.model : (saved.model ?? null),
   };
-  const generator = (generators ?? []).find((entry) => entry.id === shown.generator_id);
-  // Text generator needs one of its generators, and a model when that
-  // generator names none (the daemon refuses either gap).
-  const generatorReady =
-    generator !== undefined && (generator.model.trim() !== "" || !!shown.model?.trim());
 
-  /** What this computer stores after a save, on top of `mine`; `null` when nothing would change. */
+  /**
+   * What this computer stores after a save: only the fields edited here,
+   * merged into `mine` (what it stores now, freshly read); every other field
+   * stays as it stores it. `null` when nothing would change.
+   */
   const nextFor = (mine: Setting): Setting | null => {
     const next: Setting = { ...mine };
     if (draft.mode !== undefined) next.mode = draft.mode;
@@ -220,19 +228,33 @@ export function ComputerModelChoice({
     if (draft.instructions !== undefined && "instructions" in next) {
       (next as { instructions: string | null }).instructions = draft.instructions;
     }
-    if (next.mode === "text_generator") {
-      next.generator_id = shown.generator_id;
-      next.model = shown.model?.trim() ? shown.model.trim() : null;
-    } else if (mine.mode === "text_generator") {
+    if (draft.generator_id !== undefined) next.generator_id = draft.generator_id;
+    if (draft.model !== undefined) next.model = draft.model?.trim() ? draft.model.trim() : null;
+    if (mine.mode === "text_generator" && next.mode !== "text_generator") {
       // Leaving Text generator: a generator kept under another mode would turn
       // this choice off when that generator is removed.
       next.generator_id = null;
       next.model = null;
     }
+    if (field === "title" && mine.mode === "coding_agent" && next.mode !== "coding_agent") {
+      // Leaving Coding agent: titles keep no agent (as the title form always did).
+      next.harness = null;
+    }
     return JSON.stringify(next) === JSON.stringify(mine) ? null : next;
   };
   const changes = nextFor(saved) !== null;
-  const blocked = shown.mode === "text_generator" && !generatorReady;
+  // Entering Text generator, or changing its generator, needs one picked from
+  // this computer's own list (with a model when that generator names none);
+  // a computer already on its generator keeps it, whatever its list says.
+  const picked = generators?.find((entry) => entry.id === draft.generator_id);
+  const needsPick =
+    shown.mode === "text_generator" &&
+    (saved.mode !== "text_generator" || draft.generator_id !== undefined);
+  const blocked =
+    needsPick &&
+    (picked === undefined ||
+      (picked.model.trim() === "" &&
+        !(draft.model !== undefined ? draft.model : saved.model)?.trim()));
 
   const save = () => {
     const sent = { ...draft };
@@ -264,8 +286,16 @@ export function ComputerModelChoice({
       hint: t("sourceControl.followThreadHint"),
     },
     ...agents.map((agent) => ({ value: agent, label: HARNESS_LABELS[agent] })),
+    // The one it stores but no longer has: shown for what it is, not offered.
     ...(shown.harness && !agents.includes(shown.harness)
-      ? [{ value: shown.harness, label: HARNESS_LABELS[shown.harness] }]
+      ? [
+          {
+            value: shown.harness,
+            label: HARNESS_LABELS[shown.harness],
+            hint: t("sourceControl.agentNotInstalled", { computer: computer.name }),
+            disabled: true,
+          },
+        ]
       : []),
   ];
 
@@ -273,6 +303,16 @@ export function ComputerModelChoice({
     <div className="q-group">
       <h2>{heading}</h2>
       <p className="desc">{hint}</p>
+      {setting.error && !setting.loading ? (
+        // The latest read failed: what shows is the last one read.
+        <div className="q-banner err mb-3" role="alert">
+          <p className="m-0">{t("scope.unreadable", { computers: computer.name, count: 1 })}</p>
+          <p className="m-0 q-faint">{errorWords(setting.error).message}</p>
+          <button type="button" className="q-btn secondary mt-2" onClick={setting.reload}>
+            {t("common:tryAgain")}
+          </button>
+        </div>
+      ) : null}
       <div className="q-field">
         <div className="lab">
           <div className="t">
