@@ -11,18 +11,30 @@ const client = vi.hoisted(() => ({
   onStatus: () => () => undefined,
 }));
 
-vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => client,
-  onClientChange: () => () => undefined,
-  pushToast: vi.fn(),
-  // One computer, in front: Settings reaches it through the scope (ADR-159).
-  clientFor: () => client,
-  connectedMachines: () => ["local"],
-  sliceFor: () => ({ connection: { status: "online" }, daemonMachineId: null }),
-  getState: () => ({ focus: "local", machines: {} }),
-  useApp: (selector: (state: unknown) => unknown) =>
-    selector({ connection: { status: "online" }, focus: "local", machines: {} }),
+// One computer, in front, by default: Settings reaches it through the scope
+// (ADR-159). A test may put other computers in front or beside it.
+const app = vi.hoisted(() => ({
+  keys: ["local"] as string[],
+  machines: {} as Record<string, { name: string }>,
 }));
+
+vi.mock("@/lib/store/appStore", () => {
+  const state = () => ({
+    connection: { status: "online" },
+    focus: app.keys[0],
+    machines: app.machines,
+  });
+  return {
+    getClient: () => client,
+    onClientChange: () => () => undefined,
+    pushToast: vi.fn(),
+    clientFor: () => client,
+    connectedMachines: () => app.keys,
+    sliceFor: () => ({ connection: { status: "online" }, daemonMachineId: null }),
+    getState: state,
+    useApp: (selector: (value: unknown) => unknown) => selector(state()),
+  };
+});
 
 import { resetScopedResourcesForTests } from "@/features/settingsScope/resource";
 import { resetComputerStoresForTests } from "@/features/settingsScope/ScopedPage";
@@ -45,6 +57,8 @@ function ok(response: ResponseBody): Promise<ResponseBody> {
 }
 
 beforeEach(() => {
+  app.keys = ["local"];
+  app.machines = {};
   resetAccessStore();
   resetComputerStoresForTests();
   resetScopedResourcesForTests();
@@ -256,21 +270,30 @@ describe("a sign-in waiting for the person", () => {
 
 describe("the MCP URL when this app is a remote client", () => {
   it("does not hand out a loopback URL as if it worked from here", async () => {
-    window.localStorage.setItem(
-      "rein.remote.active",
-      JSON.stringify({
-        connectUrl: "https://connect.example",
-        machineId: "host_1",
-        machineName: "Studio",
-        daemonNoiseKey: "0".repeat(64),
-        addresses: [],
-        online: true,
-        relay: true,
-      }),
-    );
+    app.keys = ["machine:host_1"];
+    app.machines = { "machine:host_1": { name: "Studio" } };
     render(<AccessSettings />);
     await waitFor(() => expect(document.body.textContent).toContain("Studio"));
     expect(screen.queryByRole("button", { name: "Copy the outside-agent MCP URL" })).toBeNull();
     expect(document.body.textContent).toContain("cannot reach it yet");
+  });
+
+  it("decides for each computer: this device's own URL copies, another's is named", async () => {
+    app.keys = ["local", "machine:host_1"];
+    app.machines = { local: { name: "Desk" }, "machine:host_1": { name: "Studio" } };
+    render(<AccessSettings />);
+    await waitFor(() => expect(document.body.textContent).toContain("cannot reach it yet"));
+    // One copy button, for this device's own computer only.
+    await waitFor(() =>
+      expect(
+        screen.getAllByRole("button", { name: "Copy the outside-agent MCP URL" }),
+      ).toHaveLength(1),
+    );
+    const notes = [...document.querySelectorAll("p")].filter((p) =>
+      p.textContent?.includes("cannot reach it yet"),
+    );
+    expect(notes).toHaveLength(1);
+    expect(notes[0]?.textContent).toContain("Studio");
+    expect(notes[0]?.textContent).not.toContain("Desk");
   });
 });

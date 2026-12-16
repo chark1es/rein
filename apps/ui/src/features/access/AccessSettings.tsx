@@ -10,7 +10,6 @@ import { useEffect, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
-import { readActiveRemote } from "@/features/remote/active";
 import { useScopedSettings } from "@/features/settingsScope/resource";
 import { OutdatedNote, ScopedSwitch } from "@/features/settingsScope/ScopedControls";
 import {
@@ -23,6 +22,7 @@ import type { ReinClient } from "@/lib/client/client";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { absoluteDateTime } from "@/lib/format";
 import { formatRelativeTime } from "@/lib/i18n";
+import { LOCAL_MACHINE } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
 import { visibleInterval } from "@/lib/visibleInterval";
 import {
@@ -297,10 +297,12 @@ function ComputerOutsideAgents({ part }: { part: SettingsComputer }) {
   const error = store.useAccess((state) => state.error);
   const pending = store.useAccess((state) => state.pending);
   const [revoking, setRevoking] = useState<OutsideAgentView | null>(null);
+  // Only this device's own computer answers on its loopback here; any other
+  // computer's URL is the address on that computer, so it works only there.
+  const remote = part.computer.key === LOCAL_MACHINE ? null : part.computer;
+
   // A client's page says "approve this in rein"; this page polls so the request
   // is already here by the time the person looks.
-  const [remote] = useState(() => readActiveRemote());
-
   useEffect(() => {
     void store.loadAccess();
     // Polls only while the page is on screen; showing it again reads at once.
@@ -329,9 +331,7 @@ function ComputerOutsideAgents({ part }: { part: SettingsComputer }) {
             </div>
           </div>
           {remote ? (
-            <p className="q-faint mt-2">
-              {t("access.remoteNote", { machine: remote.machineName })}
-            </p>
+            <p className="q-faint mt-2">{t("access.remoteNote", { machine: remote.name })}</p>
           ) : null}
 
           {signIns.length > 0 ? (
