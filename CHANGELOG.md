@@ -18,7 +18,8 @@ All notable changes to rein are recorded here. The format follows
   way back to Memory settings. Links from threads work as before.
 - **Manage MCP servers in one list.** Add or import a server in Settings → MCP servers. Search
   by name when you have more than eight, then expand a row to see its tools, change which
-  harnesses use it or share it with another computer.
+  harnesses use it or share it with another computer. New servers open in the list, and
+  shared servers show which computer runs them.
 
 ### Fixed
 
