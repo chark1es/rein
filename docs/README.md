@@ -50,6 +50,7 @@ in the [root README](../README.md).
 - [provider-switch.md](provider-switch.md): move a thread to another harness between turns.
 - [models.md](models.md): where model lists come from and why rein never names a model itself.
 - [import.md](import.md): turn conversations Claude Code and Codex already saved into threads.
+- [thread-move.md](thread-move.md) explains how to continue a thread and its Git work on another computer (Labs).
 - [subagents.md](subagents.md): child threads, delegation and the subagent tree.
 - [guest-links.md](guest-links.md): let one teammate follow one thread in a browser.
 - [scheduled-tasks.md](scheduled-tasks.md): run prompts on a schedule or from a webhook.
