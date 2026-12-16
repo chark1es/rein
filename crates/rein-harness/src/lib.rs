@@ -84,9 +84,10 @@ pub use codex::{
 };
 pub use fake::{
     EventInjector, FAKE_CONTEXT_WINDOW, FakeAccountLimits, FakeHarness, FakeModels, FakeSession,
-    Gate, InterruptCount, McpInjection, RewindSpecs, SendCount, SentPrompts, SessionCount,
-    SessionEfforts, SessionInstructions, SessionMcp, SessionModels, SessionSettings, SessionStarts,
-    SettingChange, StartSpec, SteerCount, SuggestionGates, test_spec,
+    Gate, HistoryFailure, InterruptCount, McpInjection, NativeHistory, RewindSpecs, SendCount,
+    SentPrompts, SessionCount, SessionEfforts, SessionInstructions, SessionMcp, SessionModels,
+    SessionSettings, SessionStarts, SettingChange, StartSpec, SteerCount, SuggestionGates,
+    test_spec,
 };
 pub use goals::NativeGoalReport;
 pub use homes::{HomeError, harness_home, home_variable, resolve_home};

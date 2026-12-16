@@ -29,7 +29,7 @@ use rein_core::{
     LifecycleSettings, ThreadEvent, ThreadState, apply_all, is_snoozed, needs_attention, tab_for,
 };
 use rein_harness::{
-    AttachmentRef, HarnessEvent, HarnessInstall, HarnessSession, LimitSignal, SessionSpec,
+    AttachmentRef, HarnessEvent, HarnessInstall, HarnessSession, SessionSpec,
     TransportCloseKind, UserInput, merge_transport_detail, most_specific_detail,
 };
 use rein_meter::{LimitHit, MeterHub, TurnContext, TurnMeter};
@@ -5362,6 +5362,16 @@ impl ThreadRecord {
     fn next_session_gen(&mut self) -> u64 {
         self.session_gen = self.session_gen.saturating_add(1);
         self.session_gen
+    }
+
+    /// An unconfirmed native injection cannot be retried on this session.
+    /// Fence both its live handle and the id used to resume it after restart.
+    fn retire_injected_session(&mut self, generation: u64) -> Option<SharedSession> {
+        let detached = self.detach_session(generation)?;
+        self.meta.resume_id = None;
+        self.meta.agent_fingerprint = None;
+        self.meta.handoff_pending = true;
+        Some(detached)
     }
 
     /// Removes the live session when the slot still holds `generation`, and
@@ -19922,9 +19932,11 @@ impl Inner {
         turn_id: &TurnId,
         claimed_generation: u64,
         session: &SharedSession,
-        message: String,
-        limit: Option<LimitSignal>,
+        error: rein_harness::HarnessError,
+        native_history: bool,
     ) {
+        let message = error.to_string();
+        let limit = error.limit().cloned();
         let (dead, stderr_tail) = {
             let session = session.lock().await;
             (session.is_closed(), session.stderr_tail())
@@ -19984,6 +19996,7 @@ impl Inner {
                 // and a stopped prompt is never replayed on a fresh session.
                 // The trace the turn produced stays with it.
                 if dead
+                    && !native_history
                     && limit
                         .as_ref()
                         .is_some_and(|signal| signal.reset_at.is_some())
@@ -20021,6 +20034,7 @@ impl Inner {
                     return;
                 }
                 if dead
+                    && !native_history
                     && limit
                         .as_ref()
                         .is_some_and(|signal| signal.reset_at.is_some())
@@ -20406,7 +20420,12 @@ impl Inner {
                     at: now,
                 });
             }
-            if dead
+            if native_history {
+                // The provider may have committed the history even when the
+                // injection timed out or turn/start subsequently failed.
+                // Settlement persists this fence before a retry can start.
+                detached = record.retire_injected_session(claimed_generation);
+            } else if dead
                 && record.session.is_live(session)
                 && let Some(generation) = record.session.generation()
             {
@@ -20732,11 +20751,16 @@ impl Inner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let mut native_history = false;
         let sent = async {
-            if let Some(history) = history
-                && !guard.inject_history(&history.0).await?
-            {
-                input.text = crate::handoff::with_request(&history.inline(), &input.text);
+            if let Some(history) = history {
+                // Only a definite method-not-found response rules out a
+                // provider-side change. Keep the fence through turn/start.
+                native_history = true;
+                if !guard.inject_history(&history.0).await? {
+                    native_history = false;
+                    input.text = crate::handoff::with_request(&history.inline(), &input.text);
+                }
             }
             if let Some(prepared) = &memory {
                 input.text = rein_memory::render::with_prompt(&prepared.block, &input.text);
@@ -20877,9 +20901,17 @@ impl Inner {
                             return;
                         }
                         Err(reason) => {
+                            let detached = if native_history {
+                                record.retire_injected_session(generation)
+                            } else {
+                                None
+                            };
                             let end = TurnEnd::failed(reason.into(), None, false);
                             let settled = self.settle_turn_locked(&mut record, &turn_id, end).await;
                             drop(record);
+                            if let Some(detached) = detached {
+                                let _ = detached.lock().await.shutdown().await;
+                            }
                             dispatch.note_write_settled();
                             if settled {
                                 self.spawn_advance(handle);
@@ -20903,7 +20935,6 @@ impl Inner {
                 // Only the adapter's typed limit may arm a resume: an arbitrary
                 // transport text that happens to mention a limit (an HTTP 413
                 // payload limit, say) is an ordinary failed turn.
-                let limit = error.limit().cloned();
                 // The generation this write claimed is captured now: a later
                 // detach empties the slot, and a limit on the failed write still
                 // belongs to the session that reported it.
@@ -20912,8 +20943,8 @@ impl Inner {
                     &turn_id,
                     generation,
                     &session,
-                    error.to_string(),
-                    limit,
+                    error,
+                    native_history,
                 )
                 .await;
                 // Whatever the adapter reported before this failure cannot be

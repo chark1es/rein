@@ -426,6 +426,7 @@ pub struct FakeHarness {
     drop_session_instructions: bool,
     /// Every prompt a session was asked to write, when a test asked for it.
     sent_prompts: Option<SentPrompts>,
+    native_history: Option<NativeHistory>,
     /// A test-only latch between a `send`'s prompt and its completion.
     completion_gate: Option<Gate>,
     /// Whether the completion gate also holds the session's first send. Off
@@ -789,6 +790,31 @@ impl SessionInstructions {
     }
 }
 
+/// Failure to simulate on the first native handoff only.
+#[derive(Clone, Copy, Debug)]
+pub enum HistoryFailure {
+    /// The provider may have committed the history before timing out.
+    Injection,
+    /// Injection succeeded but the next turn could not start.
+    TurnStart,
+}
+
+type HistoryItems = Vec<(rein_protocol::MessageRole, String)>;
+
+/// Records each native injection across all sessions of a fake harness.
+#[derive(Clone, Debug, Default)]
+pub struct NativeHistory {
+    calls: Arc<Mutex<Vec<HistoryItems>>>,
+    failure: Option<HistoryFailure>,
+}
+
+impl NativeHistory {
+    /// The historical messages sent on each attempt, in order.
+    pub fn get(&self) -> Vec<HistoryItems> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
 /// The prompts one fake harness was asked to write, in order.
 #[derive(Clone, Debug, Default)]
 pub struct SentPrompts(Arc<Mutex<Vec<String>>>);
@@ -1012,6 +1038,7 @@ impl Default for FakeHarness {
             suggestion_gates: None,
             drop_session_instructions: false,
             sent_prompts: None,
+            native_history: None,
             session_settings: None,
             session_mcp: None,
             advertised_models: None,
@@ -1491,6 +1518,16 @@ impl FakeHarness {
     pub fn with_session_instructions_dropped(mut self) -> Self {
         self.drop_session_instructions = true;
         self
+    }
+
+    /// Accept native history, optionally failing the first handoff.
+    pub fn with_native_history(mut self, failure: Option<HistoryFailure>) -> (Self, NativeHistory) {
+        let history = NativeHistory {
+            failure,
+            ..Default::default()
+        };
+        self.native_history = Some(history.clone());
+        (self, history)
     }
 
     /// Records every prompt the daemon writes to a session.
@@ -2416,6 +2453,8 @@ impl Harness for FakeHarness {
                 .map(|gate| (self.send_gate_after, gate)),
             send_count: self.send_count.clone(),
             sent_prompts: self.sent_prompts.clone(),
+            native_history: self.native_history.clone(),
+            reject_after_history: false,
             steer_count: self.steer_count.clone(),
             steer_failure: self.steer_failure.clone(),
             steer_rejection: self.steer_rejection.clone(),
@@ -2467,6 +2506,7 @@ impl Harness for FakeHarness {
 
 /// The session returned by [`FakeHarness`].
 pub struct FakeSession {
+    reject_after_history: bool,
     /// Whether the session received its session instructions.
     instructions_applied: bool,
     kind: HarnessKind,
@@ -2514,6 +2554,7 @@ pub struct FakeSession {
     send_count: Option<SendCount>,
     /// Every prompt this session was asked to write, when a test asked for it.
     sent_prompts: Option<SentPrompts>,
+    native_history: Option<NativeHistory>,
     /// A shared count of messages steered into the running turn.
     steer_count: Option<SteerCount>,
     /// A test-only failure a steer reports.
@@ -2614,6 +2655,30 @@ impl HarnessSession for FakeSession {
         self.kind
     }
 
+    async fn inject_history(
+        &mut self,
+        items: &[(rein_protocol::MessageRole, String)],
+    ) -> Result<bool, HarnessError> {
+        let Some(history) = &self.native_history else {
+            return Ok(false);
+        };
+        let mut calls = history.calls.lock().unwrap_or_else(|e| e.into_inner());
+        calls.push(items.to_vec());
+        if calls.len() == 1 {
+            match history.failure {
+                Some(HistoryFailure::Injection) => {
+                    return Err(HarnessError::Transport {
+                        harness: self.kind,
+                        message: "history injection timed out".into(),
+                    });
+                }
+                Some(HistoryFailure::TurnStart) => self.reject_after_history = true,
+                None => {}
+            }
+        }
+        Ok(true)
+    }
+
     fn process_id(&self) -> Option<u32> {
         self.process_id
     }
@@ -2702,6 +2767,12 @@ impl HarnessSession for FakeSession {
     }
 
     async fn send(&mut self, input: UserInput) -> Result<(), HarnessError> {
+        if std::mem::take(&mut self.reject_after_history) {
+            return Err(HarnessError::Protocol {
+                harness: self.kind,
+                message: "turn/start failed".into(),
+            });
+        }
         if self.closed {
             return Err(HarnessError::Transport {
                 harness: self.kind,

@@ -383,3 +383,75 @@ async fn context_overflow_stop_before_requeue_preserves_the_old_session_metadata
     assert!(saved[0].resume_id.is_some() && !saved[0].handoff_pending);
     manager.shutdown().await;
 }
+
+#[tokio::test]
+async fn context_overflow_injects_once_per_native_session_and_fences_uncertain_writes() {
+    use rein_harness::HistoryFailure;
+    for failure in [
+        None,
+        Some(HistoryFailure::Injection),
+        Some(HistoryFailure::TurnStart),
+    ] {
+        let host = HostId::new("host_native");
+        let dir = tempfile::tempdir().unwrap();
+        let (fake, history) = FakeHarness::with_events(vec![])
+            .with_kind(HarnessKind::Codex)
+            .with_native_history(failure);
+        let (fake, starts) = fake.with_session_starts();
+        let (fake, prompts) = fake.with_sent_prompts();
+        let (fake, injector) = fake.with_event_injector();
+        let manager = open_test_manager(fake, host.clone()).await;
+        let mut events = manager.subscribe();
+        let mut spec = new_thread(host, dir.path(), "original");
+        spec.harness = HarnessKind::Codex;
+        let created = manager.create_thread(spec).await.unwrap();
+        assert!(wait_until(|| prompts.get().len() == 1).await);
+        injector.emit(HarnessEvent::TextDelta {
+            text: "partial work".into(),
+        });
+        for event in overflow() {
+            injector.emit(event);
+        }
+        let handle = manager.inner.handle(&created.thread_id).await.unwrap();
+        if failure.is_some() {
+            assert_eq!(next_turn_status(&mut events).await, TurnStatus::Failed);
+            {
+                let record = handle.lock().await;
+                assert!(record.live_session().is_none());
+                assert!(record.meta.resume_id.is_none());
+                assert!(record.meta.handoff_pending);
+            }
+            let saved = manager.inner.journal.list_threads().await.unwrap();
+            assert!(saved[0].resume_id.is_none() && saved[0].handoff_pending);
+            manager
+                .send_message(&created.thread_id, "retry".into(), vec![])
+                .await
+                .unwrap();
+        }
+        assert!(wait_until(|| prompts.get().len() == 2).await);
+        assert_eq!(
+            prompts.get()[1],
+            if failure.is_some() {
+                "retry"
+            } else {
+                "original"
+            }
+        );
+        assert_eq!(history.get().len(), 1 + usize::from(failure.is_some()));
+        for attempt in history.get() {
+            assert_eq!(
+                attempt
+                    .iter()
+                    .filter(|(_, text)| text.contains("partial work"))
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(starts.get().len(), history.get().len() + 1);
+        assert!(starts.get().iter().all(|spec| spec.resume_id.is_none()));
+        injector.emit(completion(TurnStatus::Completed));
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        assert!(!handle.lock().await.meta.handoff_pending);
+        manager.shutdown().await;
+    }
+}
