@@ -222,6 +222,31 @@ describe("ThreadReceipt", () => {
   });
 });
 
+it("shows the context recovery as a quiet note inside the same turn", () => {
+  const recovered = turn(false);
+  recovered.items.unshift({
+    kind: "message",
+    itemId: "context_recovery_turn_live",
+    role: "system",
+    text: "daemon fallback",
+    attachments: [],
+    streaming: false,
+  });
+  const markup = renderToStaticMarkup(
+    <TurnBlock
+      turn={recovered}
+      turns={[recovered]}
+      threadId="thread_1"
+      summary={summary}
+      onReply={() => undefined}
+    />,
+  );
+  expect(markup).toContain("q-switch-line");
+  expect(markup).toContain("Started a fresh session with recent history: the context was full");
+  expect(markup).not.toContain("daemon fallback");
+  expect(markup).toContain("a reply from here");
+});
+
 describe("Harness switch divider", () => {
   it("names both harnesses in the transcript", () => {
     const divider: StreamTurn = {

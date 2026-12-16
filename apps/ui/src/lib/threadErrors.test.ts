@@ -18,6 +18,15 @@ describe("localizeThreadError", () => {
     expect(localized.hint).toBe("Pick a model from the thread's model picker, then send again.");
   });
 
+  it("uses the local guidance for both context refusals", () => {
+    for (const message of [
+      "Your message and attachments are too large. Shorten the message, remove attachments, or choose a model with a larger context window.",
+      "The context is full. Let background work finish or stop it before trying again.",
+    ]) {
+      expect(localizeThreadError(message, "generic hint", t)).toEqual({ message, hint: null });
+    }
+  });
+
   it("passes any other row through", () => {
     expect(localizeThreadError("Claude Code transport failed: boom", null, t)).toEqual({
       message: "Claude Code transport failed: boom",

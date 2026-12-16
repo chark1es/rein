@@ -96,9 +96,12 @@
     "plan": "Plan",
     "planDone": "(hecho)",
     "planInProgress": "(en curso)",
+    "contextRecovered": "El contexto se llenó. Se inició una sesión nueva con el historial reciente.",
     "switched": "Cambiado de {{from}} a {{to}}",
     "retryable": "Puedes reintentar el turno desde el compositor.",
     "errors": {
+      "contextTooLarge": "El mensaje y los archivos adjuntos son demasiado grandes. Acorta el mensaje, quita archivos o elige un modelo con una ventana de contexto mayor.",
+      "contextBusy": "El contexto se llenó. Espera a que terminen las tareas en segundo plano o detenlas antes de volver a intentarlo.",
       "routedWithoutModel": "Este harness ahora pasa por {{profile}}; elige uno de sus modelos.",
       "routedWithoutModelHint": "Elige un modelo en el selector de modelos del hilo y vuelve a enviar."
     },

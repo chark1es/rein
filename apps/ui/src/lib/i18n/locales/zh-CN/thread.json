@@ -96,9 +96,12 @@
     "plan": "计划",
     "planDone": "（已完成）",
     "planInProgress": "（进行中）",
+    "contextRecovered": "上下文已满，已带上最近的对话记录开启新会话。",
     "switched": "已从 {{from}} 切换到 {{to}}",
     "retryable": "可以在输入框中重试此回合。",
     "errors": {
+      "contextTooLarge": "消息和附件过大。请缩短消息、移除附件，或选择上下文窗口更大的模型。",
+      "contextBusy": "上下文已满。请等后台任务完成或停止任务后再试。",
       "routedWithoutModel": "此 harness 现在通过 {{profile}} 路由；请选择它的一个模型。",
       "routedWithoutModelHint": "在对话的模型选择器中选择一个模型，然后重新发送。"
     },
