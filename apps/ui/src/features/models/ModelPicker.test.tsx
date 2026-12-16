@@ -38,6 +38,24 @@ describe("ModelPickerList", () => {
     return screen.getByRole("combobox", { name: "Model" });
   };
 
+  it("uses touch pointerdown even when WebKit sends a plain mouse click", () => {
+    renderList();
+    const row = screen.getByRole("option", { name: /routed-x/ });
+    fireEvent.pointerDown(row, { pointerType: "touch" });
+    fireEvent(row, new MouseEvent("click", { bubbles: true }));
+    expect(document.activeElement).toBe(row);
+  });
+
+  it("lets the first printable key after a tap go straight to search", () => {
+    const search = renderList();
+    const row = screen.getByRole("option", { name: /routed-x/ });
+    act(() => row.focus());
+    fireEvent.keyDown(row, { key: "k", ctrlKey: true });
+    expect(document.activeElement).toBe(row);
+    expect(fireEvent.keyDown(row, { key: "K", shiftKey: true })).toBe(true);
+    expect(document.activeElement).toBe(search);
+  });
+
   it("lists each provider's models under its name", () => {
     renderList();
     const claude = screen.getByRole("group", { name: "Claude Code" });
