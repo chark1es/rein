@@ -53,5 +53,10 @@
   "projects": {
     "title": "项目",
     "lead": "导入智能体在这台电脑上已有的项目和最近的对话。"
+  },
+  "wsl": {
+    "title": "WSL 发行版",
+    "lead": "在每个 WSL 发行版中以无头模式安装 rein，让你的 Linux 工作区作为独立电脑显示。",
+    "installing": "正在 WSL 中安装…"
   }
 }

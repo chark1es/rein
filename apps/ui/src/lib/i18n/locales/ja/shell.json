@@ -711,5 +711,13 @@
     "missedStart": "キャプチャ開始時に rein の準備ができておらず、どの下書き用か判断できません。",
     "draftNotReady": "下書きを開いている途中でした。もう一度お試しください。",
     "textTurnedOff": "アプリのテキストがオフになったため、画像だけを添付しました。"
+  },
+  "wslFallback": {
+    "region": "WSL フォールバック通知",
+    "openSettings": "ホスト設定",
+    "wslUnavailable": "このコンピューターでは WSL を利用できないため、代わりに Windows で rein を起動しました。",
+    "noDistros": "WSL ディストリビューションがインストールされていないため、代わりに Windows で rein を起動しました。",
+    "distroMissing": "WSL ディストリビューション {{distro}} が見つからないため、代わりに Windows で rein を起動しました。",
+    "startFailed": "WSL ディストリビューション {{distro}} で rein を起動できなかったため（{{detail}}）、代わりに Windows で rein を起動しました。"
   }
 }

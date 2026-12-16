@@ -1788,5 +1788,36 @@
       "appText": "アプリのテキストは、アプリがアクセシビリティ機能に提供する内容です：ラベル、ボタン、入力欄、画面に表示されている文書の部分。画像に写っていないテキスト（ページの画面外のリンクなど）を含むことがあります。パスワード欄は読み取りません。",
       "wayland": "画像に何が写るかはデスクトップの選択画面で決まります：ウィンドウ、範囲、または画面全体。GNOME はスクリーンショットのコピーを「ピクチャ」フォルダにも保存します。"
     }
+  },
+  "wsl": {
+    "heading": "WSL",
+    "lead": "各 WSL ディストリビューションでヘッドレスの rein を独立したコンピューターとして実行するか、WSL ディストリビューションをこのコンピューターとして使用します。",
+    "installAll": "WSL に rein をインストール",
+    "updateAll": "すべて更新",
+    "installOne": "インストール",
+    "updateOne": "更新",
+    "startOne": "起動",
+    "switchToWindows": "Windows に切り替える",
+    "wslOnlyTitle": "WSL のみを使用",
+    "wslOnlyDesc": "Windows の代わりに選択した WSL ディストリビューションをこのコンピューターとして使用します。Windows の reind は起動しません。",
+    "wslOnlyActive": "{{distro}} をこのコンピューターとして使用しています。Windows の reind は停止しています。",
+    "distroTitle": "ディストリビューション",
+    "distroDesc": "WSL のみモードがオンのときにこのコンピューターとして使用する WSL ディストリビューション。",
+    "distroDefaultOption": "{{name}}（既定）",
+    "defaultTag": "既定",
+    "thisComputerTag": "このコンピューター",
+    "versionTag": "WSL {{version}}",
+    "restartTitle": "再起動して WSL モードを適用",
+    "restartDesc": "選択したデーモンへ切り替えるため rein を再起動します。",
+    "restartNow": "今すぐ再起動",
+    "noDistros": "利用可能な WSL ディストリビューションが見つかりませんでした。",
+    "status": {
+      "notInstalled": "未インストール",
+      "installing": "インストール中…",
+      "running": "実行中",
+      "stopped": "停止中",
+      "updateAvailable": "アップデート可能",
+      "failed": "失敗"
+    }
   }
 }

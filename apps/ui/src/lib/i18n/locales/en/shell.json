@@ -730,5 +730,13 @@
     "missedStart": "rein wasn't ready when the capture started, so it can't tell which draft it was for.",
     "draftNotReady": "The draft was still opening. Try again.",
     "textTurnedOff": "App text was turned off, so only the picture was attached."
+  },
+  "wslFallback": {
+    "region": "WSL fallback notice",
+    "openSettings": "Hosts settings",
+    "wslUnavailable": "WSL is unavailable on this computer, so rein started on Windows instead.",
+    "noDistros": "No WSL distributions are installed, so rein started on Windows instead.",
+    "distroMissing": "WSL distribution {{distro}} was not found, so rein started on Windows instead.",
+    "startFailed": "Could not start rein in WSL distribution {{distro}} ({{detail}}), so rein started on Windows instead."
   }
 }

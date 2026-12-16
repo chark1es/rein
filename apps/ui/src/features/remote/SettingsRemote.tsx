@@ -29,6 +29,7 @@ import {
   useFleet,
 } from "@/features/hostUpdates/HostUpdates";
 import { probeMachines } from "@/features/hostUpdates/hostUpdateStore";
+import { WslSection } from "@/features/wsl/WslSection";
 import type {
   ConnectDevice,
   HostSummary,
@@ -557,6 +558,7 @@ export function LiveHostsForm({ pairing: pairFirst = false }: { pairing?: boolea
       <NetworkAccessSettings />
 
       {!phoneApp && sshAvailable() ? <SshComputersSection /> : null}
+      {!phoneApp ? <WslSection /> : null}
 
       {active ? (
         <div className="q-group">

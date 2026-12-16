@@ -749,5 +749,13 @@
     "missedStart": "rein no estaba listo cuando empezó la captura, así que no sabe a qué borrador pertenece.",
     "draftNotReady": "El borrador aún se estaba abriendo. Inténtalo de nuevo.",
     "textTurnedOff": "El texto de la app se desactivó, así que solo se adjuntó la imagen."
+  },
+  "wslFallback": {
+    "region": "Aviso de respaldo de WSL",
+    "openSettings": "Ajustes de hosts",
+    "wslUnavailable": "WSL no está disponible en este equipo, así que rein se inició en Windows.",
+    "noDistros": "No hay distribuciones WSL instaladas, así que rein se inició en Windows.",
+    "distroMissing": "No se encontró la distribución WSL {{distro}}, así que rein se inició en Windows.",
+    "startFailed": "No se pudo iniciar rein en la distribución WSL {{distro}} ({{detail}}), así que rein se inició en Windows."
   }
 }
