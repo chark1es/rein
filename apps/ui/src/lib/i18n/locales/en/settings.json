@@ -569,6 +569,7 @@
     "agentUnread_other": "Couldn’t check {{computers}} for {{agent}}, so they keep their own agent.",
     "generatorsUnread": "Couldn’t read the generators on {{computer}}; it keeps its own choice.",
     "pickBeforeSave": "Pick a generator on {{computers}} to save.",
+    "reachesNone": "This would change nothing on any computer in scope, so there is nothing to save.",
     "agentOnlyOn": "Only on {{computers}}",
     "agentMissing_one": "{{computers}} doesn’t have {{agent}} installed and keeps its own agent.",
     "agentMissing_other": "{{computers}} don’t have {{agent}} installed and keep their own agent.",

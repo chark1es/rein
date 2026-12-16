@@ -1125,6 +1125,102 @@ describe("controls only some computers use, under All computers", () => {
       expect(sets(atlas, "set_text_generation_settings")).toHaveLength(0);
     });
 
+    it(`shows orion's saved instructions, not Mixed, after saving them there, ${front} in front`, async () => {
+      fake.state.focus = front;
+      const off = {
+        mode: "off",
+        harness: null,
+        generator_id: null,
+        model: null,
+        instructions: null,
+      };
+      own.textGeneration = {
+        atlas: { ...(own.textGeneration.atlas as object), source_control: off },
+        orion: {
+          ...(own.textGeneration.orion as object),
+          source_control: { ...off, mode: "coding_agent" },
+        },
+      };
+      daemon("atlas", lifecycle({}));
+      const orion = daemon("orion", lifecycle({}));
+      render(<SourceControlSettings />);
+      await screen.findByRole("heading", { name: "Commit & PR messages" });
+      const box = (await within(messagesGroup()).findByRole("textbox", {
+        name: /instructions/i,
+      })) as HTMLTextAreaElement;
+      fireEvent.change(box, { target: { value: "Short." } });
+      fireEvent.click(within(messagesGroup()).getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(sets(orion, "set_text_generation_settings")).toHaveLength(1));
+      // The field is orion's alone: it shows what orion stores now.
+      await waitFor(() => expect(box.value).toBe("Short."));
+      const field = box.closest(".q-field") as HTMLElement;
+      expect(within(field).queryByText("Mixed")).toBeNull();
+    });
+
+    it(`offers no agent only atlas has to a field only orion uses, ${front} in front`, async () => {
+      fake.state.focus = front;
+      installPopupStubs();
+      const off = {
+        mode: "off",
+        harness: null,
+        generator_id: null,
+        model: null,
+        instructions: null,
+      };
+      own.textGeneration = {
+        atlas: { ...(own.textGeneration.atlas as object), source_control: off },
+        orion: {
+          ...(own.textGeneration.orion as object),
+          source_control: { ...off, mode: "coding_agent" },
+        },
+      };
+      const atlas = daemon("atlas", lifecycle({}));
+      daemon("orion", lifecycle({}));
+      render(<SourceControlSettings />);
+      await screen.findByRole("heading", { name: "Commit & PR messages" });
+      const trigger = await within(messagesGroup()).findByRole("combobox", {
+        name: /Coding agent for messages/,
+      });
+      // Both harness lists are in: atlas has Claude Code, orion only OpenCode.
+      await waitFor(() => expect(sets(atlas, "list_harness_versions").length).toBeGreaterThan(0));
+      openChip(trigger);
+      expect(await screen.findByRole("option", { name: /Follow the thread/ })).toBeTruthy();
+      expect(screen.queryByRole("option", { name: /^Claude Code/ })).toBeNull();
+    });
+
+    it(`offers no save that would change no computer, and says why, ${front} in front`, async () => {
+      fake.state.focus = front;
+      const same = {
+        mode: "coding_agent",
+        harness: null,
+        generator_id: null,
+        model: null,
+        instructions: "Short.",
+      };
+      own.textGeneration = {
+        atlas: { ...(own.textGeneration.atlas as object), source_control: same },
+        orion: { ...(own.textGeneration.orion as object), source_control: same },
+      };
+      const atlas = daemon("atlas", lifecycle({}));
+      const orion = daemon("orion", lifecycle({}));
+      render(<SourceControlSettings />);
+      await screen.findByRole("heading", { name: "Commit & PR messages" });
+      const box = await within(messagesGroup()).findByRole("textbox", { name: /instructions/i });
+      // Typed again exactly as both store it: nothing would change anywhere.
+      fireEvent.change(box, { target: { value: "Short!" } });
+      fireEvent.change(box, { target: { value: "Short." } });
+      expect(
+        await within(messagesGroup()).findByText(
+          "This would change nothing on any computer in scope, so there is nothing to save.",
+        ),
+      ).toBeTruthy();
+      expect(
+        within(messagesGroup()).getByRole("button", { name: "Save" }).hasAttribute("disabled"),
+      ).toBe(true);
+      expect(sets(atlas, "set_text_generation_settings")).toHaveLength(0);
+      expect(sets(orion, "set_text_generation_settings")).toHaveLength(0);
+    });
+
     it(`keeps Memory's controls for the computer with memory on, ${front} in front`, async () => {
       fake.state.focus = front;
       own.memory = { atlas: { enabled: false } };

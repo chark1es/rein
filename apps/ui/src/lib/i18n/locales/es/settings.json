@@ -577,6 +577,7 @@
     "agentUnread_other": "No se pudo comprobar {{agent}} en {{computers}}, así que conservan su propio agente.",
     "generatorsUnread": "No se pudieron leer los generadores de {{computer}}; conserva su elección.",
     "pickBeforeSave": "Elige un generador en {{computers}} para guardar.",
+    "reachesNone": "Esto no cambiaría nada en ningún ordenador del ámbito, así que no hay nada que guardar.",
     "agentOnlyOn": "Solo en {{computers}}",
     "agentMissing_one": "{{computers}} no tiene {{agent}} instalado y conserva su propio agente.",
     "agentMissing_many": "{{computers}} no tienen {{agent}} instalado y conservan su propio agente.",

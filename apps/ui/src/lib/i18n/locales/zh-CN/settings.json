@@ -561,6 +561,7 @@
     "agentUnread_other": "无法检查 {{computers}} 上的 {{agent}}，因此保留自己的智能体。",
     "generatorsUnread": "无法读取 {{computer}} 上的文本生成器；保留它自己的选择。",
     "pickBeforeSave": "请为 {{computers}} 选择一个文本生成器后再保存。",
+    "reachesNone": "这不会改变范围内任何电脑上的设置，因此没有需要保存的内容。",
     "agentOnlyOn": "仅在 {{computers}} 上",
     "agentMissing_other": "{{computers}} 未安装 {{agent}}，保留自己的智能体。",
     "instructions": "自定义指令",

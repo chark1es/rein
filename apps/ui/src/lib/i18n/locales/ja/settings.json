@@ -561,6 +561,7 @@
     "agentUnread_other": "{{computers}} の {{agent}} を確認できなかったため、今のエージェントのままです。",
     "generatorsUnread": "{{computer}} のテキスト生成を読み込めませんでした。今の設定のままです。",
     "pickBeforeSave": "保存するには {{computers}} のテキスト生成を選んでください。",
+    "reachesNone": "対象のどのコンピューターでも何も変わらないため、保存するものはありません。",
     "agentOnlyOn": "{{computers}} のみ",
     "agentMissing_other": "{{computers}} には {{agent}} がインストールされていないため、今のエージェントのままです。",
     "instructions": "カスタム指示",

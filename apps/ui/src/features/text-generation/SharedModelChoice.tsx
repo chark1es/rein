@@ -254,18 +254,10 @@ function SharedModelForm({
     );
   }
   const withInstructions = field === "source_control";
-  const shown = {
-    mode: draft.mode ?? saved.mode,
-    harness: draft.harness !== undefined ? draft.harness : saved.harness,
-    instructions:
-      draft.instructions !== undefined
-        ? draft.instructions
-        : ((saved as { instructions?: string | null }).instructions ?? null),
-  };
-  const differs = (key: keyof Shared) =>
-    draft[key] === undefined &&
-    scoped.mixed((value) => (value[field] as Record<string, unknown>)[key] ?? null);
-  const pickerMode = differs("mode") ? ("" as TitleModelMode) : shown.mode;
+  // Who writes is every target's: its value and Mixed come from all of them.
+  const modeMixed = draft.mode === undefined && scoped.mixed((value) => value[field].mode ?? null);
+  const shownMode = draft.mode ?? saved.mode;
+  const pickerMode = modeMixed ? ("" as TitleModelMode) : shownMode;
 
   /** A target's own setting for this field, as it stores it now. */
   const own = (computer: ScopeComputer): Setting | null =>
@@ -299,6 +291,31 @@ function SharedModelForm({
   const notUsing = (using: readonly ScopeComputer[]) =>
     targets.filter((computer) => !using.includes(computer));
 
+  // A dependent field's value, Mixed and choices come from its own group
+  // alone: a computer that does not use it decides nothing about it.
+  const storedIn = (computer: ScopeComputer, key: "harness" | "instructions") =>
+    ((own(computer) as Record<string, unknown> | null)?.[key] ?? null) as string | null;
+  /** The group's value: the computer in front's when it is in the group, else the first's. */
+  const valueIn = (group: readonly ScopeComputer[], key: "harness" | "instructions") => {
+    const lead = group.find((computer) => computer.front) ?? group[0];
+    return lead ? storedIn(lead, key) : null;
+  };
+  const mixedIn = (group: readonly ScopeComputer[], key: "harness" | "instructions") =>
+    new Set(group.map((computer) => JSON.stringify(storedIn(computer, key)))).size > 1;
+  const shown = {
+    mode: shownMode,
+    harness:
+      draft.harness !== undefined
+        ? draft.harness
+        : (valueIn(usingAgent, "harness") as HarnessKind | null),
+    instructions:
+      draft.instructions !== undefined
+        ? draft.instructions
+        : valueIn(usingInstructions, "instructions"),
+  };
+  const differs = (key: "harness" | "instructions") =>
+    draft[key] === undefined && mixedIn(key === "harness" ? usingAgent : usingInstructions, key);
+
   // Every computer that writes with a generator, by its own mode or the one
   // chosen here, picks its generator: whatever the computer in front uses.
   const onGenerator = targets.filter((computer) => modeOf(computer) === "text_generator");
@@ -318,9 +335,10 @@ function SharedModelForm({
   const generatorReady = (computer: ScopeComputer) =>
     (generatorsOf(computer)?.length ?? 0) > 0 && !unpicked.includes(computer);
 
-  // Every agent any target has confirmed, and which targets have each one.
+  // Every agent a computer using the field has confirmed, and which have it:
+  // an agent no such computer has installed is not offered.
   const agentHomes = new Map<HarnessKind, ScopeComputer[]>();
-  for (const computer of targets) {
+  for (const computer of usingAgent) {
     const agents = (facts[computer.key] ?? PENDING).agents;
     if (agents.state !== "read") continue;
     for (const agent of agents.items) {
@@ -332,12 +350,12 @@ function SharedModelForm({
   // A specific agent goes only where a read list confirms it. A list still
   // on its way holds Save; one that failed is named and keeps its own.
   const agentPending =
-    agentChosen !== null && targets.some((computer) => agentState(computer) === "pending");
+    agentChosen !== null && usingAgent.some((computer) => agentState(computer) === "pending");
   const agentUnread =
-    agentChosen !== null ? targets.filter((computer) => agentState(computer) === "failed") : [];
+    agentChosen !== null ? usingAgent.filter((computer) => agentState(computer) === "failed") : [];
   const withoutAgent =
     agentChosen !== null
-      ? targets.filter(
+      ? usingAgent.filter(
           (computer) =>
             agentState(computer) === "read" &&
             !(agentHomes.get(agentChosen) ?? []).includes(computer),
@@ -347,6 +365,55 @@ function SharedModelForm({
     agentChosen === null || (agentHomes.get(agentChosen) ?? []).includes(computer);
 
   const edited = Object.keys(draft).length > 0 || Object.keys(picks).length > 0;
+
+  /**
+   * What one computer stores after this save: only what was changed here, on
+   * top of `mine` (what it stores now), and only the fields it uses; `null`
+   * when nothing of its would change.
+   */
+  const nextFor = (computer: ScopeComputer, mine: Setting): Setting | null => {
+    const touched = Object.keys(draft).length > 0 || picks[computer.key] !== undefined;
+    if (!touched) return null;
+    const next: Setting = { ...mine };
+    if (draft.mode !== undefined) next.mode = draft.mode;
+    // A field goes only to a computer that uses it, by the mode it ends
+    // up with: no instructions while Off, no agent unless Coding agent.
+    if (draft.instructions !== undefined && "instructions" in next && next.mode !== "off") {
+      (next as { instructions: string | null }).instructions = draft.instructions;
+    }
+    if (draft.harness !== undefined && next.mode === "coding_agent" && takesAgent(computer)) {
+      next.harness = draft.harness;
+    }
+    if (next.mode === "text_generator") {
+      const picked = picks[computer.key] ?? {};
+      if (picked.generator_id !== undefined) next.generator_id = picked.generator_id;
+      if (picked.model !== undefined)
+        next.model = picked.model?.trim() ? picked.model.trim() : null;
+      // Turned to Text generator here with no pick: the one shown for it.
+      if (mine.mode !== "text_generator" && picked.generator_id === undefined) {
+        next.generator_id = pickOf(computer).generator_id;
+      }
+      // No generator it can use: it keeps its own choice (named above).
+      if (!generatorReady(computer)) return null;
+    } else {
+      // A generator stays only while it writes: one kept under another
+      // mode would turn this choice off when that generator is removed.
+      next.generator_id = null;
+      next.model = null;
+    }
+    if (JSON.stringify(next) === JSON.stringify(mine)) return null;
+    return next;
+  };
+  // The computers this save would change, as they store their settings now:
+  // a save that would change none is not offered, and says why.
+  const reached = edited
+    ? targets.filter((computer) => {
+        const mine = own(computer);
+        return mine !== null && nextFor(computer, mine) !== null;
+      })
+    : [];
+  const reachesNone = edited && reached.length === 0 && !generatorsPending && !agentPending;
+
   const save = () => {
     // What this save sends: what is cleared afterwards is only what it stored
     // and nobody changed since.
@@ -356,39 +423,8 @@ function SharedModelForm({
     );
     void scoped
       .save((current, computer) => {
-        const touched = Object.keys(draft).length > 0 || picks[computer.key] !== undefined;
-        if (!touched) return null;
-        // Only what was changed here, on top of what the computer stores now.
-        const mine = current[field];
-        const next: Setting = { ...mine };
-        if (draft.mode !== undefined) next.mode = draft.mode;
-        // A field goes only to a computer that uses it, by the mode it ends
-        // up with: no instructions while Off, no agent unless Coding agent.
-        if (draft.instructions !== undefined && "instructions" in next && next.mode !== "off") {
-          (next as { instructions: string | null }).instructions = draft.instructions;
-        }
-        if (draft.harness !== undefined && next.mode === "coding_agent" && takesAgent(computer)) {
-          next.harness = draft.harness;
-        }
-        if (next.mode === "text_generator") {
-          const picked = picks[computer.key] ?? {};
-          if (picked.generator_id !== undefined) next.generator_id = picked.generator_id;
-          if (picked.model !== undefined)
-            next.model = picked.model?.trim() ? picked.model.trim() : null;
-          // Turned to Text generator here with no pick: the one shown for it.
-          if (mine.mode !== "text_generator" && picked.generator_id === undefined) {
-            next.generator_id = pickOf(computer).generator_id;
-          }
-          // No generator it can use: it keeps its own choice (named above).
-          if (!generatorReady(computer)) return null;
-        } else {
-          // A generator stays only while it writes: one kept under another
-          // mode would turn this choice off when that generator is removed.
-          next.generator_id = null;
-          next.model = null;
-        }
-        if (JSON.stringify(next) === JSON.stringify(mine)) return null;
-        return { [field]: next } as Partial<TextGenerationSettings>;
+        const next = nextFor(computer, current[field]);
+        return next ? ({ [field]: next } as Partial<TextGenerationSettings>) : null;
       })
       .then((stored) => {
         // A computer refused (named in the notice): every edit stays, so
@@ -428,7 +464,7 @@ function SharedModelForm({
           </div>
         </div>
         <div className="ctl">
-          {differs("mode") ? <MixedLabel /> : null}
+          {modeMixed ? <MixedLabel /> : null}
           {/* Under Mixed no mode is chosen, so any choice is one to make. */}
           {field === "source_control" ? (
             <SourceModePicker
@@ -558,7 +594,7 @@ function SharedModelForm({
       ) : null}
       <div className="q-savebar">
         <span className="note" role="status">
-          {edited ? t("common:unsavedChanges") : ""}
+          {reachesNone ? t("sourceControl.reachesNone") : edited ? t("common:unsavedChanges") : ""}
         </span>
         <button
           type="button"
@@ -580,6 +616,7 @@ function SharedModelForm({
             generatorsPending ||
             agentPending ||
             unpicked.length > 0 ||
+            reachesNone ||
             (draft.mode === "text_generator" && !targets.some(generatorReady))
           }
           onClick={save}
