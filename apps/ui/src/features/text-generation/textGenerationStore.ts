@@ -140,6 +140,11 @@ export function createTextGenerationStore(clientOf: () => ReinClient) {
     return state;
   }
 
+  function subscribeTextGeneration(listener: Listener): () => void {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  }
+
   // biome-ignore lint/correctness/noComponentHookFactories: made once per computer's store (ADR-159), never per render
   function useTextGeneration<T>(selector: (value: TextGenerationState) => T): T {
     return useSyncExternalStore(
@@ -312,6 +317,7 @@ export function createTextGenerationStore(clientOf: () => ReinClient) {
 
   return {
     getTextGenerationState,
+    subscribeTextGeneration,
     useTextGeneration,
     resetTextGenerationForTests,
     loadTextGenerators,

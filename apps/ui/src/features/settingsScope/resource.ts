@@ -180,20 +180,30 @@ function refresh<T extends object>(
 }
 
 /**
- * Writes `patch` to each target, side by side, on top of each one's own
- * value. Answers whether every target stored it; a computer that refused is
- * named in one notice while the others keep the change.
+ * What a write changes on one computer: the same fields everywhere, or
+ * worked out from that computer's own value (and which computer it is). A
+ * function that answers `null` leaves that computer out: nothing is sent and
+ * it does not count as refused (the page names it beside the field).
+ */
+export type ScopedChange<T> =
+  | Partial<T>
+  | ((current: T, computer: ScopeComputer) => Partial<T> | null);
+
+/**
+ * Writes the change to each target, side by side, on top of each one's own
+ * value. Answers whether every target that was written stored it; a computer
+ * that refused is named in one notice while the others keep the change.
  */
 export async function saveScoped<T extends object>(
   resource: ScopedResource<T>,
   targets: readonly ScopeComputer[],
-  change: Partial<T> | ((current: T) => Partial<T>),
+  change: ScopedChange<T>,
   options: { present?: (value: T) => boolean } = {},
 ): Promise<boolean> {
   // A change worked out from each computer's own value (a field nested in an
   // object, say): applied to what is shown now, then to the fresh read.
-  const patchFor = (value: T | null): Partial<T> =>
-    typeof change === "function" ? (value ? change(value) : {}) : change;
+  const patchFor = (value: T | null, computer: ScopeComputer): Partial<T> | null =>
+    typeof change === "function" ? (value ? change(value, computer) : {}) : change;
   const store = storeOf(resource);
   const failed: { computer: ScopeComputer; error: ProtoError }[] = [];
   await Promise.all(
@@ -205,7 +215,7 @@ export async function saveScoped<T extends object>(
       }
       const id = nextWrite++;
       patchEntry(store, computer.key, (latest) => ({
-        pending: [...latest.pending, { id, patch: patchFor(shownValue(latest)) }],
+        pending: [...latest.pending, { id, patch: patchFor(shownValue(latest), computer) ?? {} }],
       }));
       try {
         // Built on what the computer stores now, never on a copy read before
@@ -224,7 +234,16 @@ export async function saveScoped<T extends object>(
           }));
           return;
         }
-        const patch = patchFor(base);
+        const patch = patchFor(base, computer);
+        if (patch === null) {
+          // Not for this computer after all (it lacks what the change names).
+          patchEntry(store, computer.key, (latest) => ({
+            base,
+            source: client,
+            pending: latest.pending.filter((write) => write.id !== id),
+          }));
+          return;
+        }
         const stored = await resource.write(client, { ...base, ...patch }, patch, computer.key);
         patchEntry(store, computer.key, (latest) => ({
           base: stored,
@@ -303,7 +322,7 @@ export type ScopedSettings<T extends object> = {
   saving: boolean;
   /** Whether the field's answered targets disagree on what `pick` reads. */
   mixed: (pick: (value: T) => unknown) => boolean;
-  save: (change: Partial<T> | ((current: T) => Partial<T>)) => Promise<boolean>;
+  save: (change: ScopedChange<T>) => Promise<boolean>;
   reload: () => void;
   /** The representative's value as the store holds it this moment, newer than this render. */
   current: () => T | null;
@@ -459,7 +478,7 @@ export function useComputerSetting<T extends object>(
   value: T | null;
   error: ProtoError | null;
   saving: boolean;
-  save: (change: Partial<T> | ((current: T) => Partial<T>)) => Promise<boolean>;
+  save: (change: ScopedChange<T>) => Promise<boolean>;
 } {
   const store = storeOf(resource);
   const entry = useSyncExternalStore(

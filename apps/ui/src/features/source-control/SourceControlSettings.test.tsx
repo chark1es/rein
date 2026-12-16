@@ -39,9 +39,13 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 
 vi.mock("@/features/harnesses/harnessStore", () => {
+  const state = { loaded: true, rows: [] };
   const one = {
     useHarnessVersions: () => undefined,
-    useHarnesses: (selector: (state: unknown) => unknown) => selector({ rows: [] }),
+    useHarnesses: (selector: (value: unknown) => unknown) => selector(state),
+    getHarnessState: () => state,
+    subscribeHarnesses: () => () => undefined,
+    loadHarnessVersions: async () => undefined,
   };
   return { ...one, frontHarnessStore: one, createHarnessStore: () => one };
 });
@@ -77,12 +81,14 @@ describe("the Source control settings page", () => {
 
   it("describes the message model under its heading, not the title model", async () => {
     render(<SourceControlSettings />);
-    await screen.findByText("Messages are written by a text generator with tiny-model.");
-    const summaries = [...document.querySelectorAll(".q-group > p.desc")].map(
-      (node) => node.textContent,
-    );
-    expect(summaries).toContain("Messages are written by a text generator with tiny-model.");
-    expect(summaries.some((text) => text?.includes("Titles are written"))).toBe(false);
+    const heading = await screen.findByRole("heading", { name: "Commit & PR messages" });
+    const group = heading.closest(".q-group") as HTMLElement;
+    // Text generator is chosen: the group names this computer's generator field.
+    expect(group.querySelector(".q-savebar")).not.toBeNull();
+    expect(
+      group.querySelector(".q-segmented [aria-checked='true'], [role='radio'][aria-checked='true']")
+        ?.textContent,
+    ).toBe("Text generator");
     expect(document.body.textContent).not.toMatch(/Titles are written/);
   });
 

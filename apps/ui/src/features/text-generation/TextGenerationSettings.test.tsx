@@ -3,12 +3,14 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetScopedResourcesForTests } from "@/features/settingsScope/resource";
 import { resetComputerStoresForTests } from "@/features/settingsScope/ScopedPage";
 import type { TextGenerationSettings } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 
 const mocks = vi.hoisted(() => ({
   request: vi.fn(),
+  toast: vi.fn(),
   app: {
     localHostId: null as string | null,
     hosts: {} as Record<string, { name: string }>,
@@ -25,20 +27,25 @@ vi.mock("@/lib/store/appStore", () => ({
   connectedMachines: () => ["local"],
   sliceFor: () => ({ connection: { status: "online" }, daemonMachineId: null }),
   getState: () => ({ focus: "local", machines: {} }),
+  pushToast: (...args: unknown[]) => mocks.toast(...args),
   useApp: (selector: (state: typeof mocks.app) => unknown) =>
     selector({ ...mocks.app, focus: "local", machines: {} } as typeof mocks.app),
 }));
 
 vi.mock("@/features/harnesses/harnessStore", () => {
+  const state = {
+    loaded: true,
+    rows: [
+      { harness: "claude_code", installed: "2.1.0" },
+      { harness: "codex", installed: "0.171.0" },
+    ],
+  };
   const one = {
     useHarnessVersions: () => undefined,
-    useHarnesses: (selector: (state: unknown) => unknown) =>
-      selector({
-        rows: [
-          { harness: "claude_code", installed: "2.1.0" },
-          { harness: "codex", installed: "0.171.0" },
-        ],
-      }),
+    useHarnesses: (selector: (value: unknown) => unknown) => selector(state),
+    getHarnessState: () => state,
+    subscribeHarnesses: () => () => undefined,
+    loadHarnessVersions: async () => undefined,
   };
   return { ...one, frontHarnessStore: one, createHarnessStore: () => one };
 });
@@ -117,8 +124,10 @@ describe("the title-mode picker", () => {
 describe("the coding-agent choice", () => {
   beforeEach(() => {
     resetComputerStoresForTests();
+    resetScopedResourcesForTests();
     mocks.request.mockReset();
-    const settings: TextGenerationSettings = {
+    mocks.toast.mockReset();
+    let settings: TextGenerationSettings = {
       title: { mode: "coding_agent", harness: null, generator_id: null, model: null },
       source_control: {
         mode: "off",
@@ -135,6 +144,11 @@ describe("the coding-agent choice", () => {
         return { type: "text_generation_settings", settings };
       }
       if (body.type === "list_text_generators") return { type: "text_generators", generators: [] };
+      if (body.type === "set_text_generation_settings") {
+        // The daemon answers with what it stored.
+        settings = (body as unknown as { settings: TextGenerationSettings }).settings;
+        return { type: "text_generation_settings", settings };
+      }
       return { type: "ack" };
     });
   });
@@ -169,6 +183,12 @@ describe("the coding-agent choice", () => {
         },
       }),
     );
+    // The save settles: nothing is left unsaved, and nothing was refused.
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Save" }).hasAttribute("disabled")).toBe(true),
+    );
+    expect(screen.queryByText("Unsaved changes")).toBeNull();
+    expect(mocks.toast).not.toHaveBeenCalled();
   });
 
   it("says Codex threads keep the first line or use a text generator", async () => {

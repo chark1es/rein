@@ -560,6 +560,13 @@
     "modelLabel": "Model for commit and pull request messages",
     "modelPlaceholder": "model name",
     "noGenerator": "No text generator is configured yet. Add one under Providers.",
+    "generatorOn": "Generator on {{computer}}",
+    "modelOn": "Model on {{computer}}",
+    "pickGenerator": "Pick a generator for each computer. A computer’s generator is its own, so it is chosen here per computer.",
+    "noGeneratorOn": "No text generator on {{computer}} yet. Add one under Providers; until then it keeps its own choice.",
+    "agentOnlyOn": "Only on {{computers}}",
+    "agentMissing_one": "{{computers}} doesn’t have {{agent}} installed and keeps its own agent.",
+    "agentMissing_other": "{{computers}} don’t have {{agent}} installed and keep their own agent.",
     "instructions": "Custom instructions",
     "instructionsHint": "Optional. Appended to the trusted instruction for every commit message and pull request. Never spliced into the repository text.",
     "instructionsLabel": "Custom instructions for commit and pull request messages",
@@ -575,7 +582,8 @@
     }
   },
   "linear": {
-    "hint": "Connect with a personal API key. The key stays on this host, is never returned to a client, and is only used to read your team's issues and post comments.",
+    "hint": "Connect with a personal API key. The key stays on {{computer}}, is never returned to a client, and is only used to read your team's issues and post comments.",
+    "thisComputer": "this computer",
     "table": {
       "workspace": "Workspace",
       "account": "Account",

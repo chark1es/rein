@@ -4,30 +4,17 @@ import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
-import { saveScoped, useComputerSetting } from "@/features/settingsScope/resource";
-import {
-  EachComputer,
-  type SettingsComputer,
-  storeForComputer,
-} from "@/features/settingsScope/ScopedPage";
-import type {
-  TextGenerationSettings,
-  TextGeneratorDraft,
-  TextGeneratorId,
-  TextGeneratorKind,
-  TitleModelMode,
-  TitleModelSetting,
-} from "@/gen";
+import { type SettingsComputer, storeForComputer } from "@/features/settingsScope/ScopedPage";
+import type { TextGeneratorDraft, TextGeneratorId, TextGeneratorKind, TitleModelMode } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { useApp } from "@/lib/store/appStore";
-import { SharedModelChoice, textGenerationSettingsResource } from "./SharedModelChoice";
+import { SharedModelChoice } from "./SharedModelChoice";
 
 import {
   createTextGenerationStore,
   frontTextGenerationStore,
   type TextGenerationStore,
-  titleModelSummary,
   validateGeneratorDraft,
 } from "./textGenerationStore";
 
@@ -449,149 +436,9 @@ export function ModePicker({
   );
 }
 
-function TitleDraftForm({
-  saved,
-  onSave,
-}: {
-  saved: TextGenerationSettings;
-  onSave: (title: Pick<TitleModelSetting, "generator_id" | "model">) => Promise<boolean>;
-}) {
-  const textGen = useTextGenerationStore();
-  const { t } = useTranslation(["settings", "common"]);
-  const [draft, setDraft] = useState<TitleModelSetting>(saved.title);
-  const generators = textGen.useTextGeneration((state) => state.generators);
-  const saving = textGen.useTextGeneration((state) => state.savingSettings);
-  const saveError = textGen.useTextGeneration((state) => state.saveError);
-  const testing = textGen.useTextGeneration((state) =>
-    draft.generator_id ? state.testing[draft.generator_id] === true : false,
-  );
-  const generator = generators.find((candidate) => candidate.id === draft.generator_id);
-
-  useEffect(() => {
-    setDraft(saved.title);
-  }, [saved]);
-
-  const patchSetting = (next: Partial<TitleModelSetting>) => setDraft({ ...draft, ...next });
-
-  const model = draft.model ?? generator?.model ?? "";
-  const canSave =
-    draft.mode !== "text_generator" || (draft.generator_id !== null && model.trim().length > 0);
-  const changed =
-    draft.mode !== saved.title.mode ||
-    draft.harness !== saved.title.harness ||
-    draft.generator_id !== saved.title.generator_id ||
-    draft.model !== saved.title.model;
-
-  return (
-    <div className="q-group">
-      <h2>{t("textGeneration.titleModel")}</h2>
-      <p className="desc">{titleModelSummary({ title: draft })}</p>
-      {draft.mode === "text_generator" ? (
-        <>
-          <div className="q-field">
-            <div className="lab">
-              <div className="t">{t("textGeneration.generator")}</div>
-              <div className="s">
-                {generators.length > 0
-                  ? t("textGeneration.manageUnderProviders")
-                  : t("textGeneration.addUnderProviders")}
-              </div>
-            </div>
-            <div className="ctl">
-              <ChipSelect<TextGeneratorId>
-                label={t("textGeneration.generatorLabel")}
-                value={draft.generator_id ?? ""}
-                disabled={generators.length === 0}
-                options={generators.map((entry) => ({
-                  value: entry.id,
-                  label: entry.name,
-                  hint: entry.model,
-                }))}
-                onChange={(generatorId) => {
-                  patchSetting({ generator_id: generatorId, model: null });
-                }}
-              />
-            </div>
-          </div>
-          <div className="q-field">
-            <div className="lab">
-              <div className="t">{t("sourceControl.model")}</div>
-              <div className="s">{t("textGeneration.titleModelDefault")}</div>
-            </div>
-            <div className="ctl">
-              <input
-                className="q-input q-mono"
-                value={model}
-                aria-label={t("textGeneration.titleModelLabel")}
-                onChange={(event) => patchSetting({ model: event.target.value })}
-              />
-              <button
-                type="button"
-                className="q-btn secondary"
-                disabled={!draft.generator_id || testing}
-                onClick={() => {
-                  if (draft.generator_id) {
-                    void textGen.testTextGenerator(draft.generator_id, model);
-                  }
-                }}
-              >
-                {testing ? t("textGeneration.testing") : t("textGeneration.test")}
-              </button>
-            </div>
-          </div>
-          {draft.generator_id ? (
-            <div className="q-field" style={{ alignItems: "flex-start" }}>
-              <div className="lab" />
-              <div className="ctl" style={{ display: "block" }}>
-                <TestResult generatorId={draft.generator_id} />
-              </div>
-            </div>
-          ) : null}
-        </>
-      ) : null}
-
-      <div className="q-savebar">
-        {saveError ? (
-          <span className="note err" role="alert">
-            {saveError.message}
-            {saveError.hint ? ` ${saveError.hint}` : ""}
-          </span>
-        ) : (
-          <span className="note" role="status">
-            {changed ? t("common:unsavedChanges") : ""}
-          </span>
-        )}
-        <button
-          type="button"
-          className="q-btn ghost"
-          disabled={saving || !changed}
-          onClick={() => setDraft(saved.title)}
-        >
-          {t("common:reset")}
-        </button>
-        <button
-          type="button"
-          className="q-btn primary"
-          disabled={saving || !canSave || !changed}
-          onClick={() => {
-            // Only this computer's generator and model: who writes is
-            // saved together for every computer above it (ADR-159).
-            void onSave({
-              generator_id: draft.generator_id,
-              model: draft.model?.trim() ? draft.model.trim() : null,
-            });
-          }}
-        >
-          {saving ? t("common:saving") : t("common:save")}
-        </button>
-      </div>
-    </div>
-  );
-}
-
 /**
- * Settings → Threads. The title model names a computer's own generators, so
- * each computer has its own (ADR-159).
+ * Settings → Threads. Who writes titles is edited together; under Text
+ * generator each computer picks its own generator in the same form (ADR-159).
  */
 export function ThreadSettings({ children }: { children?: ReactNode }) {
   const { t } = useTranslation(["settings", "common"]);
@@ -605,13 +452,6 @@ export function ThreadSettings({ children }: { children?: ReactNode }) {
         heading={t("textGeneration.titleModel")}
         hint={t("textGeneration.titleModelHint")}
       />
-      <EachComputer>
-        {(part) => (
-          <TextGenerationScope part={part}>
-            <ComputerTitleModel part={part} />
-          </TextGenerationScope>
-        )}
-      </EachComputer>
     </div>
   );
 }
@@ -636,30 +476,5 @@ export function TextGenerationScope({
         {children}
       </TextGenerationHostContext.Provider>
     </TextGenerationStoreContext.Provider>
-  );
-}
-
-/** One computer's title model. */
-function ComputerTitleModel({ part }: { part: SettingsComputer }) {
-  const textGen = useTextGenerationStore();
-  const { value } = useComputerSetting(textGenerationSettingsResource, part.computer);
-
-  useEffect(() => {
-    void textGen.loadTextGenerators();
-  }, [textGen]);
-
-  // Only a computer that writes titles with a generator has anything of its
-  // own to choose here: the generator is on it.
-  if (value?.title.mode !== "text_generator") return null;
-  return (
-    <TitleDraftForm
-      key={`${value.title.generator_id ?? ""}\u0000${value.title.model ?? ""}`}
-      saved={value}
-      onSave={(title) =>
-        saveScoped(textGenerationSettingsResource, [part.computer], (current) => ({
-          title: { ...current.title, ...title },
-        }))
-      }
-    />
   );
 }

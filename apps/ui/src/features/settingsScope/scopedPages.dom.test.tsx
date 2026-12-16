@@ -70,6 +70,10 @@ const { ManagedFolderSettings } = await import("@/features/projects/ManagedFolde
 const { SchedulesSettings } = await import("@/features/schedules/SchedulesSettings");
 const { MemorySettingsForm } = await import("@/features/memory/MemorySettings");
 const { SourceControlSettings } = await import("@/features/source-control/SourceControlSettings");
+const { ThreadSettings: TitleSettings } = await import(
+  "@/features/text-generation/TextGenerationSettings"
+);
+const { installPopupStubs } = await import("@/test/popups");
 const { setSchedulesRequesterForTests } = await import("@/features/schedules/store");
 const { ForgeSettings } = await import("@/features/forge/ForgeSettings");
 const { createHarnessStore } = await import("@/features/harnesses/harnessStore");
@@ -103,6 +107,7 @@ const POLICY: AutoResumePolicy = {
 /** What each computer keeps for the other pages: its worktree settings and forge accounts. */
 const own = {
   textGeneration: {} as Record<string, unknown>,
+  generators: {} as Record<string, { id: string; name: string; model: string }[]>,
   worktrees: {} as Record<string, { location: string | null; branch_prefix: string }>,
   accounts: {} as Record<string, string[]>,
 };
@@ -159,6 +164,16 @@ function daemon(key: string, settings: ThreadLifecycleSettings, hold = false) {
           return Promise.resolve({
             type: "text_generation_settings",
             settings: own.textGeneration[key],
+          });
+        case "list_text_generators":
+          return Promise.resolve({
+            type: "text_generators",
+            generators: (own.generators[key] ?? []).map((generator) => ({
+              ...generator,
+              kind: "open_ai_compatible",
+              base_url: "https://example.invalid/v1",
+              has_api_key: false,
+            })),
           });
         case "set_text_generation_settings":
           own.textGeneration[key] = body.settings;
@@ -237,6 +252,7 @@ beforeEach(() => {
     orion: { location: "/srv/worktrees", branch_prefix: "orion/" },
   };
   own.accounts = { atlas: ["ada"], orion: ["orion-bot"] };
+  own.generators = {};
   for (const key of Object.keys(fake.lifecycle)) delete fake.lifecycle[key];
   const title = { mode: "coding_agent", harness: null, generator_id: null, model: null };
   own.textGeneration = {
@@ -700,6 +716,157 @@ describe("Settings → Source control under the Settings scope", () => {
     expect(sets(atlas, "set_text_generation_settings")[0]?.settings).toMatchObject({
       source_control: { mode: "off", generator_id: null },
     });
+  });
+});
+
+/** Opens a ChipSelect's menu; it listens for the pointer down, not the click. */
+function openChip(trigger: HTMLElement) {
+  fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false, pointerType: "mouse" });
+  fireEvent.click(trigger);
+}
+
+function messagesGroup(): HTMLElement {
+  return screen
+    .getByRole("heading", { name: "Commit & PR messages" })
+    .closest(".q-group") as HTMLElement;
+}
+
+describe("the coding agent that writes messages, per computer", () => {
+  beforeEach(() => installPopupStubs());
+
+  // atlas has Claude Code installed; orion has only OpenCode.
+  it("offers an agent any target has, writes it only where it is installed and names the rest", async () => {
+    // Who writes is Mixed (atlas: coding agent, orion: text generator).
+    const atlas = daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    render(<SourceControlSettings />);
+    await screen.findByRole("heading", { name: "Commit & PR messages" });
+    fireEvent.click(within(messagesGroup()).getByRole("radio", { name: "Coding agent" }));
+    const trigger = await within(messagesGroup()).findByRole("combobox", {
+      name: /Coding agent for messages/,
+    });
+    await waitFor(() => {
+      openChip(trigger);
+      expect(screen.getByRole("option", { name: /^Claude Code.*Only on atlas/ })).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("option", { name: /^Claude Code/ }));
+    expect(
+      within(messagesGroup()).getByText(
+        "orion doesn’t have Claude Code installed and keeps its own agent.",
+      ),
+    ).toBeTruthy();
+    fireEvent.click(within(messagesGroup()).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(sets(atlas, "set_text_generation_settings")).toHaveLength(1));
+    expect(sets(atlas, "set_text_generation_settings")[0]?.settings).toMatchObject({
+      source_control: { mode: "coding_agent", harness: "claude_code" },
+    });
+    // orion takes the mode but keeps its own agent: Claude Code is not on it.
+    await waitFor(() => expect(sets(orion, "set_text_generation_settings")).toHaveLength(1));
+    expect(sets(orion, "set_text_generation_settings")[0]?.settings).toMatchObject({
+      source_control: { mode: "coding_agent", harness: null },
+    });
+  });
+
+  it("offers orion's own agents when orion is chosen, never atlas's", async () => {
+    daemon("atlas", lifecycle({}));
+    daemon("orion", lifecycle({}));
+    act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
+    render(<SourceControlSettings />);
+    await screen.findByRole("heading", { name: "Commit & PR messages" });
+    fireEvent.click(within(messagesGroup()).getByRole("radio", { name: "Coding agent" }));
+    const trigger = await within(messagesGroup()).findByRole("combobox", {
+      name: /Coding agent for messages/,
+    });
+    // orion's harness list has answered (OpenCode only): no Claude Code to offer.
+    await waitFor(() =>
+      expect(sets(fake.clients.orion as never, "list_harness_versions").length).toBeGreaterThan(0),
+    );
+    openChip(trigger);
+    expect(await screen.findByRole("option", { name: /Follow the thread/ })).toBeTruthy();
+    expect(screen.queryByRole("option", { name: /^Claude Code/ })).toBeNull();
+  });
+});
+
+describe("Text generator, chosen for every computer at once", () => {
+  beforeEach(() => {
+    installPopupStubs();
+    own.generators = {
+      atlas: [{ id: "tg_a", name: "Atlas gen", model: "a-model" }],
+      orion: [{ id: "tg_o", name: "Orion gen", model: "o-model" }],
+    };
+  });
+
+  async function pick(computer: string, generator: string) {
+    const trigger = await screen.findByRole("combobox", {
+      name: new RegExp(`^Generator on ${computer}`),
+    });
+    openChip(trigger);
+    fireEvent.click(await screen.findByRole("option", { name: new RegExp(generator) }));
+  }
+
+  it("saves messages' mode from Off with each computer's own generator, in one request each", async () => {
+    const off = { mode: "off", harness: null, generator_id: null, model: null, instructions: null };
+    own.textGeneration = {
+      atlas: { ...(own.textGeneration.atlas as object), source_control: off },
+      orion: { ...(own.textGeneration.orion as object), source_control: off },
+    };
+    const atlas = daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    render(<SourceControlSettings />);
+    await screen.findByRole("heading", { name: "Commit & PR messages" });
+    fireEvent.click(within(messagesGroup()).getByRole("radio", { name: "Text generator" }));
+    const save = within(messagesGroup()).getByRole("button", { name: "Save" });
+    // Nothing is sent until each computer has a generator.
+    await pick("atlas", "Atlas gen");
+    expect(save.hasAttribute("disabled")).toBe(true);
+    await pick("orion", "Orion gen");
+    await waitFor(() => expect(save.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(save);
+    await waitFor(() => expect(sets(orion, "set_text_generation_settings")).toHaveLength(1));
+    expect(sets(atlas, "set_text_generation_settings")).toHaveLength(1);
+    expect(sets(atlas, "set_text_generation_settings")[0]?.settings).toMatchObject({
+      source_control: { mode: "text_generator", generator_id: "tg_a" },
+    });
+    expect(sets(orion, "set_text_generation_settings")[0]?.settings).toMatchObject({
+      source_control: { mode: "text_generator", generator_id: "tg_o" },
+    });
+  });
+
+  it("saves titles' mode from Coding agent, with no generator id before, with each computer's own", async () => {
+    const atlas = daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    render(<TitleSettings />);
+    const heading = await screen.findByRole("heading", { name: "Title model" });
+    const group = heading.closest(".q-group") as HTMLElement;
+    fireEvent.click(within(group).getByRole("radio", { name: "Text generator" }));
+    await pick("atlas", "Atlas gen");
+    await pick("orion", "Orion gen");
+    const save = within(group).getByRole("button", { name: "Save" });
+    await waitFor(() => expect(save.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(save);
+    await waitFor(() => expect(sets(atlas, "set_text_generation_settings")).toHaveLength(1));
+    await waitFor(() => expect(sets(orion, "set_text_generation_settings")).toHaveLength(1));
+    expect(sets(atlas, "set_text_generation_settings")[0]?.settings).toMatchObject({
+      title: { mode: "text_generator", generator_id: "tg_a" },
+    });
+    expect(sets(orion, "set_text_generation_settings")[0]?.settings).toMatchObject({
+      title: { mode: "text_generator", generator_id: "tg_o" },
+    });
+  });
+
+  it("leaves a computer with no generator as it is, and says so", async () => {
+    own.generators = { atlas: [{ id: "tg_a", name: "Atlas gen", model: "a-model" }] };
+    const atlas = daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    render(<TitleSettings />);
+    const heading = await screen.findByRole("heading", { name: "Title model" });
+    const group = heading.closest(".q-group") as HTMLElement;
+    fireEvent.click(within(group).getByRole("radio", { name: "Text generator" }));
+    expect(await within(group).findByText(/No text generator on orion yet/)).toBeTruthy();
+    await pick("atlas", "Atlas gen");
+    fireEvent.click(within(group).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(sets(atlas, "set_text_generation_settings")).toHaveLength(1));
+    expect(sets(orion, "set_text_generation_settings")).toHaveLength(0);
   });
 });
 

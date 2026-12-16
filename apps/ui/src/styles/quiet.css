@@ -6645,6 +6645,12 @@ dl.q-tool-io-in {
 .q-scope-section {
   margin-top: 28px;
 }
+/* A computer's face before its name, in a field shared by every computer. */
+.q-scope-pick-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
 .q-scope-section + .q-scope-section {
   margin-top: 36px;
   padding-top: 28px;

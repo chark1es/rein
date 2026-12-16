@@ -553,6 +553,12 @@
     "modelLabel": "用于提交和拉取请求信息的模型",
     "modelPlaceholder": "模型名称",
     "noGenerator": "尚未配置文本生成器。请在“提供方”中添加。",
+    "generatorOn": "{{computer}} 上的文本生成器",
+    "modelOn": "{{computer}} 上的模型",
+    "pickGenerator": "为每台电脑选择一个文本生成器。生成器属于各台电脑，所以在这里分别选择。",
+    "noGeneratorOn": "{{computer}} 上还没有文本生成器。请在“提供方”中添加；在此之前它保留自己的选择。",
+    "agentOnlyOn": "仅在 {{computers}} 上",
+    "agentMissing_other": "{{computers}} 未安装 {{agent}}，保留自己的智能体。",
     "instructions": "自定义指令",
     "instructionsHint": "可选。附加在每条提交信息和拉取请求的受信任指令之后，绝不会拼接进仓库文本。",
     "instructionsLabel": "提交和拉取请求信息的自定义指令",
@@ -568,7 +574,8 @@
     }
   },
   "linear": {
-    "hint": "使用个人 API 密钥连接。密钥保存在此主机上，绝不会返回给客户端，只用于读取团队的议题和发表评论。",
+    "hint": "使用个人 API 密钥连接。密钥保存在 {{computer}} 上，绝不会返回给客户端，只用于读取团队的议题和发表评论。",
+    "thisComputer": "这台电脑",
     "table": {
       "workspace": "工作区",
       "account": "账户",

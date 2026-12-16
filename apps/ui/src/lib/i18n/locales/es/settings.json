@@ -567,6 +567,14 @@
     "modelLabel": "Modelo para los mensajes de commit y de pull request",
     "modelPlaceholder": "nombre del modelo",
     "noGenerator": "Aún no hay ningún generador de texto. Añade uno en Proveedores.",
+    "generatorOn": "Generador en {{computer}}",
+    "modelOn": "Modelo en {{computer}}",
+    "pickGenerator": "Elige un generador para cada ordenador. El generador es de cada ordenador, así que se elige aquí para cada uno.",
+    "noGeneratorOn": "Aún no hay ningún generador de texto en {{computer}}. Añade uno en Proveedores; mientras tanto conserva su elección.",
+    "agentOnlyOn": "Solo en {{computers}}",
+    "agentMissing_one": "{{computers}} no tiene {{agent}} instalado y conserva su propio agente.",
+    "agentMissing_many": "{{computers}} no tienen {{agent}} instalado y conservan su propio agente.",
+    "agentMissing_other": "{{computers}} no tienen {{agent}} instalado y conservan su propio agente.",
     "instructions": "Instrucciones personalizadas",
     "instructionsHint": "Opcional. Se añaden a la instrucción de confianza de cada mensaje de commit y pull request. Nunca se mezclan con el texto del repositorio.",
     "instructionsLabel": "Instrucciones personalizadas para los mensajes de commit y de pull request",
@@ -582,7 +590,8 @@
     }
   },
   "linear": {
-    "hint": "Conéctate con una clave de API personal. La clave se queda en este host, nunca se devuelve a un cliente y solo se usa para leer las incidencias de tu equipo y publicar comentarios.",
+    "hint": "Conéctate con una clave de API personal. La clave se queda en {{computer}}, nunca se devuelve a un cliente y solo se usa para leer las incidencias de tu equipo y publicar comentarios.",
+    "thisComputer": "este ordenador",
     "table": {
       "workspace": "Espacio de trabajo",
       "account": "Cuenta",
