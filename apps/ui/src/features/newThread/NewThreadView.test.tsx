@@ -250,7 +250,11 @@ import {
 } from "@/features/capture/target";
 import { applyCatalog, resetModelStoreForTests } from "@/features/models/modelStore";
 import { savePromptInstructions, savePromptModel } from "@/features/text-generation/promptModel";
-import { getThreadSettings, reloadThreadSettings, setDefaultPermissionMode } from "@/features/threads/settings";
+import {
+  getThreadSettings,
+  reloadThreadSettings,
+  setDefaultPermissionMode,
+} from "@/features/threads/settings";
 import { setMultilineEnter } from "@/lib/chatSettings";
 import { requestComposerPicker } from "@/lib/composerPickers";
 import {
@@ -1088,10 +1092,13 @@ describe("NewThreadView drafts", () => {
       models: [{ id: "demo-model", name: "Demo" }],
       modes: ids.map((id) => ({ id, name: id })),
     });
-    const shown = () => screen.getByRole("button", { name: /^Permissions:/ }).getAttribute("aria-label");
+    const shown = () =>
+      screen.getByRole("button", { name: /^Permissions:/ }).getAttribute("aria-label");
     const pickApproval = async () => {
       fireEvent.pointerDown(screen.getByRole("button", { name: /^Permissions:/ }), {
-        button: 0, ctrlKey: false, pointerType: "mouse",
+        button: 0,
+        ctrlKey: false,
+        pointerType: "mouse",
       });
       fireEvent.click(await screen.findByRole("menuitemradio", { name: "Approval required" }));
       expect(shown()).toBe("Permissions: Approval required");
@@ -1130,7 +1137,9 @@ describe("NewThreadView drafts", () => {
       const view = render(<NewThreadView />);
       await chooseModel("demo-model", "Demo agent");
       fireEvent.change(textarea(), { target: { value: "work on it" } });
-      expect((screen.getByRole("button", { name: "Start" }) as HTMLButtonElement).disabled).toBe(true);
+      expect((screen.getByRole("button", { name: "Start" }) as HTMLButtonElement).disabled).toBe(
+        true,
+      );
       fireEvent.keyDown(textarea(), { key: "Enter" });
       await act(async () => {});
       expect(mock.createThread).not.toHaveBeenCalled();
@@ -1140,7 +1149,9 @@ describe("NewThreadView drafts", () => {
       expect(screen.getByText(/doesn’t offer Full access/)).toBeTruthy();
       fireEvent.keyDown(textarea(), { key: "Enter" });
       await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
-      expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({ runtimeMode: "approval_required" });
+      expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({
+        runtimeMode: "approval_required",
+      });
       expect(getThreadSettings().defaultPermissionMode).toBe("full_access");
     });
 
@@ -1174,13 +1185,38 @@ describe("NewThreadView drafts", () => {
       expect(shown()).toBe("Permissions: Approval required");
     });
 
+    it("explains when an agent manages its own mode and leaves the default intact", async () => {
+      mock.harness.agents = [agent([])];
+      mock.harness.probes = { demo: agent(["custom"]) };
+      render(<NewThreadView />);
+      await chooseModel("demo-model", "Demo agent");
+      expect(screen.getByText(/manages its own permissions/).textContent).toContain(
+        "Approval required",
+      );
+      expect(shown()).toBe("Permissions: Approval required");
+      expect(getThreadSettings().defaultPermissionMode).toBe("full_access");
+    });
+
+    it("restores the chosen mode along with a refused background prompt", async () => {
+      mock.createThread.mockResolvedValue(false);
+      render(<NewThreadView />);
+      await pickApproval();
+      fireEvent.change(textarea(), { target: { value: "first task" } });
+      fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
+      await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(textarea().value).toBe("first task"));
+      expect(shown()).toBe("Permissions: Approval required");
+    });
+
     it("starts the next draft on the default after a background start", async () => {
       render(<NewThreadView />);
       await pickApproval();
       fireEvent.change(textarea(), { target: { value: "first task" } });
       fireEvent.keyDown(textarea(), { key: "Enter", code: "Enter", ctrlKey: true, altKey: true });
       await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
-      expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({ runtimeMode: "approval_required" });
+      expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({
+        runtimeMode: "approval_required",
+      });
       expect(shown()).toBe("Permissions: Full access");
     });
   });
@@ -1910,6 +1946,7 @@ describe("NewThreadView drafts", () => {
         workspacePath: DEFAULT_NEW_THREAD_WORKSPACE,
         model: "default",
         prompt: "saved prompt",
+        runtimeMode: "full_access",
         attachments: [
           { id: "ab".repeat(32), name: "a.png", mime: "image/png", size: 4, local_path: "" },
         ],
@@ -1935,6 +1972,10 @@ describe("NewThreadView drafts", () => {
 
     // Opening the draft only shows the saved start; it never jumps away.
     await screen.findByText(/An earlier start here may still be running: “saved prompt”/);
+    expect(
+      (screen.getByRole("button", { name: "Permissions: Full access" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
     expect(mock.createThread).not.toHaveBeenCalled();
     expect(readPendingDraftStart("host_a", DEFAULT_NEW_THREAD_WORKSPACE)?.startId).toBe(
       "start-before-reload",
@@ -1947,6 +1988,7 @@ describe("NewThreadView drafts", () => {
     await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
     expect(mock.createThread.mock.calls[0]?.[0]).toMatchObject({
       startId: "start-before-reload",
+      runtimeMode: "full_access",
       prompt: "saved prompt",
       fromDraft: true,
     });
