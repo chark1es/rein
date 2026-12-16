@@ -21,7 +21,7 @@ use std::{
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, time::Instant};
 
 // Safely below the 512 KiB transport frame after base64 and JSON framing.
 const CHUNK: usize = 256 * 1024;
@@ -67,9 +67,14 @@ struct Manifest {
     conversation: Conversation,
 }
 
+struct Upload {
+    bytes: Vec<u8>,
+    expires: Instant,
+}
+
 #[derive(Default)]
 pub(super) struct IncomingMoves {
-    uploads: Mutex<HashMap<String, Vec<u8>>>,
+    uploads: Mutex<HashMap<String, Upload>>,
     // Survives a connection closing. Publication is detached from the
     // connection and owns this guard through commit or rollback.
     publication: Mutex<()>,
@@ -80,7 +85,7 @@ impl SubagentManager {
     /// there, from the actual remote, then resolved again at import.
     pub async fn thread_move_options(&self, id: &ThreadId) -> Result<Vec<MoveTarget>, Failure> {
         if !self.inner.threads.thread_moves_enabled().await {
-            return Err(Failure::Disabled);
+            return Err(Failure::SourceDisabled);
         }
         let meta = self
             .inner
@@ -209,11 +214,8 @@ impl Inner {
         let value = self
             .call(&peer.host, METHOD, params, Duration::from_secs(timeout))
             .await
-            .map_err(|err| match err {
-                CallError::Refused(_) => Failure::Update,
-                _ => Failure::Offline,
-            })?;
-        serde_json::from_value(value).map_err(|_| Failure::Update)
+            .map_err(move_call_failure)?;
+        serde_json::from_value(value).map_err(|_| Failure::Interrupted)
     }
 
     async fn prepare(
@@ -222,7 +224,7 @@ impl Inner {
         attempt: &ComputerMove,
     ) -> Result<usize, Failure> {
         if !self.threads.thread_moves_enabled().await {
-            return Err(Failure::Disabled);
+            return Err(Failure::SourceDisabled);
         }
         if self
             .records
@@ -273,6 +275,26 @@ impl Inner {
         })
         .await
         .map_err(|_| Failure::Interrupted)??;
+        if let Err(reason) = self.upload(id, attempt, &bytes).await {
+            // No Publish was sent. Resolve consumes any partial upload,
+            // including a final chunk whose acknowledgement was lost.
+            let inner = self.clone();
+            let computer = attempt.computer.clone();
+            let id = attempt.id.clone();
+            tokio::spawn(async move {
+                let _ = inner.move_call(&computer, Request::Resolve { id }).await;
+            });
+            return Err(reason);
+        }
+        Ok(bytes.len())
+    }
+
+    async fn upload(
+        self: &Arc<Self>,
+        id: &ThreadId,
+        attempt: &ComputerMove,
+        bytes: &[u8],
+    ) -> Result<(), Failure> {
         for (index, chunk) in bytes.chunks(CHUNK).enumerate() {
             let request = Request::Chunk {
                 id: attempt.id.clone(),
@@ -286,13 +308,12 @@ impl Inner {
             }
         }
         if !self.threads.thread_moves_enabled().await {
-            return Err(Failure::Disabled);
+            return Err(Failure::SourceDisabled);
         }
         self.threads
             .set_departure(id, &attempt.id, None)
             .await
-            .map_err(|_| Failure::Interrupted)?;
-        Ok(bytes.len())
+            .map_err(|_| Failure::Interrupted)
     }
 
     async fn transfer(
@@ -461,7 +482,13 @@ impl Inner {
         offset: usize,
         data: String,
     ) -> Result<Answer, Failure> {
-        if !self.threads.thread_moves_enabled().await {
+        let enabled = self.threads.thread_moves_enabled().await;
+        let mut uploads = self.moves.uploads.lock().await;
+        let now = Instant::now();
+        uploads.retain(|_, upload| upload.expires > now);
+        // Take first, so any refusal frees this attempt's slot immediately.
+        let previous = uploads.remove(&key);
+        if !enabled {
             return Err(Failure::Disabled);
         }
         let bytes = STANDARD.decode(data).map_err(|_| Failure::Interrupted)?;
@@ -471,26 +498,42 @@ impl Inner {
         {
             return Err(Failure::Size);
         }
-        let mut uploads = self.moves.uploads.lock().await;
-        if offset == 0 {
-            if uploads.len() >= MAX_UPLOADS || uploads.contains_key(&key) {
-                return Err(Failure::Busy);
-            }
-            uploads.insert(key.clone(), Vec::new());
-            let weak = Arc::downgrade(self);
-            let expires = key.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(TTL).await;
-                if let Some(inner) = weak.upgrade() {
-                    inner.moves.uploads.lock().await.remove(&expires);
+        let mut staged = match previous {
+            Some(upload) if upload.bytes.len() == offset => upload.bytes,
+            None if offset == 0 => {
+                if uploads.len() >= MAX_UPLOADS {
+                    return Err(Failure::DestinationBusy);
                 }
-            });
-        }
-        let staged = uploads
-            .get_mut(&key)
-            .filter(|data| data.len() == offset)
-            .ok_or(Failure::Interrupted)?;
+                let weak = Arc::downgrade(self);
+                let id = key.clone();
+                tokio::spawn(async move {
+                    let mut deadline = now + TTL;
+                    loop {
+                        tokio::time::sleep_until(deadline).await;
+                        let Some(inner) = weak.upgrade() else { break };
+                        let mut uploads = inner.moves.uploads.lock().await;
+                        let Some(upload) = uploads.get(&id) else {
+                            break;
+                        };
+                        deadline = upload.expires;
+                        if deadline <= Instant::now() {
+                            uploads.remove(&id);
+                            break;
+                        }
+                    }
+                });
+                Vec::new()
+            }
+            _ => return Err(Failure::Interrupted),
+        };
         staged.extend_from_slice(&bytes);
+        uploads.insert(
+            key,
+            Upload {
+                bytes: staged,
+                expires: now + TTL,
+            },
+        );
         Ok(Answer::Received)
     }
 
@@ -500,7 +543,14 @@ impl Inner {
         request: Request,
     ) -> Result<Answer, SubagentError> {
         let _lock = self.moves.publication.lock().await;
-        let bytes = self.moves.uploads.lock().await.remove(&key);
+        let bytes = self
+            .moves
+            .uploads
+            .lock()
+            .await
+            .remove(&key)
+            .filter(|upload| upload.expires > Instant::now())
+            .map(|upload| upload.bytes);
         let receipt = || async {
             self.threads
                 .move_receipt(&key)
@@ -524,6 +574,14 @@ impl Inner {
     }
 }
 
+fn move_call_failure(error: CallError) -> Failure {
+    match error {
+        CallError::Refused(error) if error.kind == "unsupported" => Failure::Update,
+        CallError::Refused(_) => Failure::Interrupted,
+        CallError::NotSent(_) | CallError::Lost(_) => Failure::Offline,
+    }
+}
+
 fn outcome(answer: Result<Answer, Failure>) -> Option<Result<ThreadId, Failure>> {
     match answer {
         Ok(Answer::Published(id)) => Some(Ok(id)),
@@ -536,8 +594,32 @@ fn outcome(answer: Result<Answer, Failure>) -> Option<Result<ThreadId, Failure>>
 mod tests {
     use super::*;
 
+    #[test]
+    fn thread_move_new_peer_refusal_is_definitive() {
+        let answer = serde_json::from_value(serde_json::json!({"Refused":"future_reason"}));
+        assert!(matches!(
+            outcome(answer.map_err(|_| Failure::Update)),
+            Some(Err(Failure::Unknown))
+        ));
+    }
+
+    #[test]
+    fn thread_move_only_unsupported_requires_an_update() {
+        for (kind, expected) in [
+            ("unsupported", Failure::Update),
+            ("internal", Failure::Interrupted),
+            ("invalid", Failure::Interrupted),
+        ] {
+            let err = super::super::wire::WireError {
+                kind: kind.into(),
+                message: "refused".into(),
+            };
+            assert_eq!(move_call_failure(CallError::Refused(err)), expected);
+        }
+    }
+
     #[tokio::test]
-    async fn thread_move_resolving_a_lost_reply_consumes_the_upload_before_a_late_publish() {
+    async fn thread_move_upload_expires_only_when_idle_and_resolve_fences_a_late_publish() {
         let data = tempfile::tempdir().unwrap();
         let catalog: Arc<dyn crate::harnesses::HarnessCatalog> =
             Arc::new(crate::harnesses::StaticHarnessCatalog::new());
@@ -568,6 +650,10 @@ mod tests {
             peer.receive_chunk(key.clone(), 0, part()).await,
             Err(Failure::Disabled)
         ));
+        assert_eq!(
+            manager.thread_move_options(&ThreadId::new("source")).await,
+            Err(Failure::SourceDisabled)
+        );
         threads.set_thread_moves_enabled(true).await.unwrap();
         assert!(matches!(
             peer.receive_chunk(key.clone(), 0, part()).await,
@@ -582,6 +668,26 @@ mod tests {
                 .await,
             Err(Failure::Size)
         ));
+        assert!(peer.moves.uploads.lock().await.is_empty());
+        tokio::time::pause();
+        let accepted = |k: String, n| peer.receive_chunk(k, n, part());
+        assert!(accepted(key.clone(), 0).await.is_ok());
+        assert!(accepted("idle".into(), 0).await.is_ok());
+        for i in 2..MAX_UPLOADS {
+            assert!(accepted(i.to_string(), 0).await.is_ok());
+        }
+        assert!(matches!(
+            accepted("overflow".into(), 0).await,
+            Err(Failure::DestinationBusy)
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(TTL * 2 / 3).await;
+        assert!(accepted(key.clone(), 5).await.is_ok());
+        tokio::time::advance(TTL * 2 / 3).await;
+        tokio::task::yield_now().await;
+        assert!(!peer.moves.uploads.lock().await.contains_key("idle"));
+        assert!(accepted(key.clone(), 10).await.is_ok());
+        tokio::time::resume();
         // A disconnect alone must never be interpreted as a negative receipt.
         assert!(outcome(Err(Failure::Offline)).is_none());
         let reply = peer
@@ -591,7 +697,7 @@ mod tests {
         assert_eq!(outcome(Ok(reply)), Some(Err(Failure::Interrupted)));
         assert!(peer.moves.uploads.lock().await.is_empty());
         let late = peer
-            .publish_or_resolve(key, Request::Publish { id, length: 5 })
+            .publish_or_resolve(key, Request::Publish { id, length: 15 })
             .await
             .unwrap();
         assert_eq!(outcome(Ok(late)), Some(Err(Failure::Interrupted)));
