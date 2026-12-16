@@ -1303,7 +1303,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
               <ThreadControls
                 summary={summary}
                 modelTrigger={phoneExpanded ? "name" : "icon"}
-                permission={phoneExpanded ? "icon" : "none"}
+                permission={phoneExpanded ? "icon" : "hidden"}
               />
               <DictationButton
                 scope={`${summary.host}/${summary.thread_id}`}

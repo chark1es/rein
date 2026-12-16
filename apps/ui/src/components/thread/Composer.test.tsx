@@ -3712,8 +3712,12 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
     const model = row.querySelector("[data-model-picker-trigger]") as HTMLElement;
     expect(model.textContent).toContain("claude-sonnet-4-5");
     expect(model.querySelector(".truncate")).toBeNull();
-    // No room in one row for the rewrite or the permission picker.
-    expect(row.querySelector("[data-permission-trigger]")).toBeNull();
+    // No room in one row for the rewrite or the permission picker, whose
+    // trigger is only an anchor for its shortcut, out of sight and reach.
+    const permission = row.querySelector("[data-permission-trigger]") as HTMLElement;
+    expect(permission.classList.contains("q-perm-anchor")).toBe(true);
+    expect(permission.getAttribute("aria-hidden")).toBe("true");
+    expect(permission.tabIndex).toBe(-1);
     expect(row.querySelector(".q-ph-enhance")).toBeNull();
   });
 
@@ -3726,7 +3730,9 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
     // The toolbar row adds the model's name, the permission picker and the rewrite.
     const model = row.querySelector("[data-model-picker-trigger]") as HTMLElement;
     expect(model.querySelector(".truncate")?.textContent).toBe("claude-sonnet-4-5");
-    expect(row.querySelector("[data-permission-trigger]")).toBeTruthy();
+    const permission = row.querySelector("[data-permission-trigger]") as HTMLElement;
+    expect(permission.classList.contains("q-perm-anchor")).toBe(false);
+    expect(permission.getAttribute("aria-hidden")).toBeNull();
     expect(view.container.querySelector(".q-ph-enhance button")).toBeTruthy();
     // The same box all along: the layout never remounts what is being typed.
     expect(textarea()).toBe(input);
@@ -3829,6 +3835,26 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
       reportWidth();
       expect(pill(view).hasAttribute("data-expanded")).toBe(false);
     });
+  });
+
+  it("opens the permission menu from its shortcut in the one row, at once", async () => {
+    const view = renderComposer();
+    textarea().focus();
+    expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("rein:permissions"));
+    });
+    expect(screen.getByRole("menuitemradio", { name: "Plan" })).toBeTruthy();
+    await act(async () => {
+      fireEvent.keyDown(screen.getByRole("menuitemradio", { name: "Plan" }), { key: "Escape" });
+    });
+    await waitFor(() => expect(screen.queryByRole("menuitemradio", { name: "Plan" })).toBeNull());
+    // Focus goes back to the box, not to the hidden trigger.
+    expect(document.activeElement).toBe(textarea());
+    // Nothing is left waiting to open once the text wraps.
+    fireEvent.change(textarea(), { target: { value: "first line\nsecond line" } });
+    expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+    expect(screen.queryByRole("menuitemradio", { name: "Plan" })).toBeNull();
   });
 
   it("stays one row for an empty box", () => {

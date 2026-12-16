@@ -9,7 +9,7 @@ import {
   type LucideIcon,
   ShieldOffIcon,
 } from "lucide-react";
-import { type KeyboardEvent, useId, useState } from "react";
+import { type KeyboardEvent, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Menu, MenuContent, MenuNote, MenuTrigger } from "@/components/ui/menu";
@@ -71,6 +71,7 @@ export function PermissionPicker({
   side = "top",
   disabled = false,
   triggerClassName = "q-model",
+  hiddenTrigger = false,
 }: {
   /** The modes the harness offers; empty when the agent manages its own. */
   modes: readonly ModeChoice[];
@@ -84,6 +85,13 @@ export function PermissionPicker({
   side?: "top" | "bottom";
   disabled?: boolean;
   triggerClassName?: string;
+  /**
+   * The trigger is out of sight and out of the tab order, there only so the
+   * permission shortcut opens the menu where no room is left for the control
+   * (the phone composer's one row, ADR-165). Closing gives focus back to
+   * where it was, not to the hidden trigger.
+   */
+  hiddenTrigger?: boolean;
 }) {
   const { t } = useTranslation(["composer", "common"]);
   const descriptionId = useId();
@@ -91,26 +99,38 @@ export function PermissionPicker({
   const shown = preview ?? value;
   const Icon = MODE_ICONS[value] ?? HandIcon;
   const name = `${t("controls.permissions")}: ${modeLabel(value)}`;
+  /** What had focus when the menu opened, for a hidden trigger to give it back. */
+  const focusedBefore = useRef<HTMLElement | null>(null);
 
   return (
     <Menu
       {...(open === undefined ? {} : { open })}
       onOpenChange={(next: boolean) => {
         if (!next) setPreview(null);
+        if (next && document.activeElement instanceof HTMLElement) {
+          focusedBefore.current = document.activeElement;
+        }
         onOpenChange?.(next);
       }}
     >
       <MenuTrigger
-        className={cn(triggerClassName, "shrink-0")}
+        className={hiddenTrigger ? "q-perm-anchor" : cn(triggerClassName, "shrink-0")}
         disabled={disabled}
         aria-label={name}
-        title={name}
+        title={hiddenTrigger ? undefined : name}
+        tabIndex={hiddenTrigger ? -1 : undefined}
+        aria-hidden={hiddenTrigger ? true : undefined}
         data-permission-trigger=""
       >
         <Icon className="q-icon s14 shrink-0" strokeWidth={1.5} aria-hidden />
         {showLabel ? <span className="truncate">{modeLabel(value)}</span> : null}
       </MenuTrigger>
-      <MenuContent side={side} align={align} className="w-64">
+      <MenuContent
+        side={side}
+        align={align}
+        className="w-64"
+        {...(hiddenTrigger ? { finalFocus: () => focusedBefore.current } : {})}
+      >
         <div className="grid gap-1.5 px-2 pt-1 pb-1.5">
           <div className="text-xs font-medium text-muted-foreground">
             {t("controls.permissions")}

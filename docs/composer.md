@@ -21,7 +21,7 @@ ending at a line; the last message stays readable above it.
 - **Two rows** once the text wraps: the text takes the whole width on top, up to four lines and
   then it scrolls, and a row of controls sits under it: **+** and **Enhance prompt** on the left;
   the model with its name, the permission mode as its glyph, the microphone and **Send** on the
-  right. The text alone decides which layout shows, never focus, and the box goes back to one row
+  right. In one row `⌘⇧A` still opens the permission menu straight away. The text alone decides which layout shows, never focus, and the box goes back to one row
   only when the text would fit it with room to spare, so it does not jump back and forth while you
   type. After **Enhance prompt**, the two rows stay until your next edit so **Undo prompt
   enhancement** stays in reach. Enhance needs the second row: a one-line reply has no room for it.

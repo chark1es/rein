@@ -602,6 +602,21 @@
   }
   .q-ph-tools > .q-tctrls {
     flex: 0 1 auto;
+    position: relative;
+  }
+  /* The one row's permission picker has no room: its trigger is out of
+     sight, there for the shortcut to open the menu from. */
+  .q-ph-tools .q-perm-anchor {
+    position: absolute;
+    inset-block-end: 0;
+    inset-inline-end: 0;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    border: 0;
+    overflow: hidden;
+    opacity: 0;
+    pointer-events: none;
   }
   .q-ph-row .q-ibtn {
     width: 44px;

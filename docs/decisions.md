@@ -13346,7 +13346,9 @@ stop a turn or change the model, and its layout shifted as text came and went.
   model logic is duplicated.
 - **The permission mode** goes in the toolbar row as its glyph only: at 360 px and 320 px it fits
   beside the model, which truncates first, without moving Send. It is not in the one row, where it
-  would take the text's room.
+  would take the text's room; there its trigger stays mounted out of sight and out of the tab
+  order, so `⌘⇧A` opens the menu at once and closing it gives focus back to the box (a shortcut
+  is never left waiting for the row to wrap).
 - **Enhance prompt** is rein-only and goes in the toolbar row, beside attach. In the one row it
   would leave the text a third of a 360 px pill, under T3's 40% minimum. A one-line reply therefore
   cannot be rewritten on a phone; after a rewrite the toolbar row stays until the next edit so its

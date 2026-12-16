@@ -107,9 +107,10 @@ export function ThreadControls({
   /**
    * The permission picker beside the model: with its mode's name when it
    * differs from the default (`full`), as its glyph alone (`icon`, the
-   * phone's toolbar row), or not at all (`none`, the phone's one row).
+   * phone's toolbar row), or out of sight (`hidden`, the phone's one row),
+   * where the permission shortcut still opens its menu at once.
    */
-  permission?: "full" | "icon" | "none";
+  permission?: "full" | "icon" | "hidden";
 }) {
   const { t } = useTranslation(["composer", "common", "thread", "dialogs"]);
   useProxyCatalog();
@@ -382,17 +383,16 @@ export function ThreadControls({
               : t("controls.unknownFastTier"),
         }}
       />
-      {permission !== "none" ? (
-        <PermissionPicker
-          modes={modes}
-          value={mode}
-          // Quiet unless it differs from the mode new threads start in.
-          showLabel={permission === "full" && mode !== threadSettings.defaultPermissionMode}
-          open={permissionsOpen}
-          onOpenChange={setPermissionsOpen}
-          onChange={(next) => void setThreadRuntimeMode(summary.thread_id, next)}
-        />
-      ) : null}
+      <PermissionPicker
+        modes={modes}
+        value={mode}
+        // Quiet unless it differs from the mode new threads start in.
+        showLabel={permission === "full" && mode !== threadSettings.defaultPermissionMode}
+        hiddenTrigger={permission === "hidden"}
+        open={permissionsOpen}
+        onOpenChange={setPermissionsOpen}
+        onChange={(next) => void setThreadRuntimeMode(summary.thread_id, next)}
+      />
       <ConfirmDialog
         open={shownPending !== null}
         tone="default"
