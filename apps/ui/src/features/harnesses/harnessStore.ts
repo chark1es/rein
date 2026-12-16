@@ -9,7 +9,7 @@ import type {
   ProtoError,
 } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
-import { toProtoError } from "@/lib/client/errors";
+import { clientProto, ReinRequestError, toProtoError } from "@/lib/client/errors";
 import { onHarnessFrame } from "@/lib/client/frames";
 import { getClient, onClientChange } from "@/lib/store/appStore";
 
@@ -372,8 +372,8 @@ export function createHarnessStore(clientOf: () => ReinClient, front = true) {
         return null;
       }
       if (response.type !== "acp_agent_probe") {
-        patch({ probing: { ...state.probing, [id]: false } });
-        return null;
+        // Settle like any other failed check so automatic probing stops.
+        throw new ReinRequestError(clientProto("internal", "unreadable"));
       }
       const { [id]: _error, ...probeErrors } = state.probeErrors;
       patch({

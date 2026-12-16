@@ -104,6 +104,8 @@ export function MemorySettingsForm() {
           {errorWords(scoped.error).message}
         </div>
       ) : null}
+      {/* The memory list is the computer in front's (ADR-166). */}
+      {view?.enabled ? <OpenMemories /> : null}
       {scoped.writable.length === 0 ? null : !view ? (
         scoped.error ? null : (
           <div className="q-group">
@@ -121,6 +123,29 @@ export function MemorySettingsForm() {
         />
       )}
       <EachComputer>{(part) => <ComputerMemory part={part} />}</EachComputer>
+    </div>
+  );
+}
+
+/**
+ * The way into the memory list. Memory has no button or tab of its own
+ * (ADR-166), so this sits first on the page, above the settings.
+ */
+function OpenMemories() {
+  const { t } = useTranslation("memory");
+  return (
+    <div className="q-group">
+      <div className="q-field">
+        <div className="lab">
+          <div className="t">{t("settings.open")}</div>
+          <div className="s">{t("settings.openHint")}</div>
+        </div>
+        <div className="ctl">
+          <Button variant="secondary" onClick={() => openMemory()}>
+            {t("settings.openAction")}
+          </Button>
+        </div>
+      </div>
     </div>
   );
 }
@@ -353,12 +378,7 @@ function ComputerMemory({ part }: { part: SettingsComputer }) {
         )}
       </div>
 
-      <Storage
-        client={part.client}
-        editable={editable}
-        enabled={value.enabled}
-        computer={part.computer.key}
-      />
+      <Storage client={part.client} editable={editable} computer={part.computer.key} />
     </>
   );
 }
@@ -366,12 +386,10 @@ function ComputerMemory({ part }: { part: SettingsComputer }) {
 function Storage({
   client,
   editable,
-  enabled,
   computer,
 }: {
   client: ReinClient;
   editable: boolean;
-  enabled: boolean;
   computer: string;
 }) {
   const { t } = useTranslation(["memory", "common"]);
@@ -457,19 +475,6 @@ function Storage({
           {stats ? storageSize(stats.storage_bytes, formatNumber) : null}
         </div>
       </div>
-      {enabled ? (
-        <div className="q-field">
-          <div className="lab">
-            <div className="t">{t("settings.open")}</div>
-            <div className="s">{t("settings.openHint")}</div>
-          </div>
-          <div className="ctl">
-            <Button variant="secondary" onClick={() => openMemory()}>
-              {t("settings.openAction")}
-            </Button>
-          </div>
-        </div>
-      ) : null}
       <div className="q-field">
         <div className="lab">
           <div className="t">{t("settings.export")}</div>

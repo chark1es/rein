@@ -23,6 +23,38 @@ All notable changes to rein are recorded here. The format follows
   way one at a time (time to first token first, the token total last), then the meter's label and
   the computer's name; hover or focus the stats to see all of them. The phone's footer is one line
   too, with the context meter at its end.
+- **The phone's reply box works like T3 Code mobile's.** In a thread it is one rounded box that
+  stays a single row (attach, text, model, microphone, Send) until your text wraps, then puts the
+  text on top with the controls under it. Send is always there; with an empty box while the agent
+  works, the same button stops the turn. Hold Send to choose Queue or Steer, and type a space in
+  an empty box to take the suggested prompt.
+- **Memory lives in Settings.** Memory (Labs) no longer has a button in the sidebar footer or a tab
+  on the phone. Open it from Settings → Memory → Open Memory, or ⌘K → Memory; the Settings
+  sidebar stays beside it with Memory marked, and on a phone it opens from the Settings tab with a
+  way back to Memory settings. Links from threads work as before.
+- **Change several skills at once.** In Settings → Skills, filter the list and select skills to
+  enable, disable or remove together. On a phone, tap Select. If a change fails, the skill stays
+  selected with a reason even if you left Skills while the change was running.
+
+### Fixed
+
+- **The model picker stays open after you choose a model.** You can adjust reasoning or speed
+  right away, or try another model. If you choose several in quick succession, rein keeps your
+  last choice and waits for the computer to accept it before applying your reasoning or speed
+  changes. Press Escape, click outside or click the model control again to close it.
+  On a phone, tap Done or swipe down.
+- **A failed tool call no longer marks the thread failed, like T3 Code.** When a command exits
+  non-zero, a search finds nothing or a call is denied, the agent reads the result and carries on,
+  so the thread keeps showing that it is working instead of turning red as Failed (and counting
+  as needing you) until the turn ends. The tool's row still says it failed, quietly, with a faint
+  tint on its icon. Only an error of the turn itself shows the thread as failed.
+- **New threads keep your default permissions.** Full access now stays selected after a reload,
+  a change of computer or a late reply from an agent that supports it. If the harness can’t
+  use your choice, the composer names the fallback or tells you when no mode is compatible.
+  A choice you make for one draft stays with its text, even in the prompt stash.
+- **Computer names stick after a refresh or reconnect.** The hosts menu and Settings keep the
+  name you saved while rein-connect catches up. You can also clear a computer's name in
+  Settings → Devices to use its host name again.
 
 ## 2.7.0 — 2026-12-15
 

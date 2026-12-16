@@ -59,6 +59,8 @@
      step carries it). */
   --composer-line: oklch(0.2 0.01 260 / 0.1);
   --composer-shadow: 0 1px 2px oklch(0.2 0.01 260 / 0.05);
+  /* The phone thread composer's pill floats over the stream (ADR-165). */
+  --composer-float: 0 6px 28px oklch(0 0 0 / 0.15);
 
   --s1: #2a78d6;
   --s2: #eb6834;
@@ -157,6 +159,7 @@
   --shadow-modal: 0 2px 8px oklch(0 0 0 / 0.35), 0 28px 64px -16px oklch(0 0 0 / 0.7);
   --composer-line: oklch(1 0 0 / 0.07);
   --composer-shadow: 0 0 0 transparent;
+  --composer-float: 0 6px 28px oklch(0 0 0 / 0.35);
 
   --s1: #3987e5;
   --s2: #d95926;
@@ -208,6 +211,7 @@
     --shadow-modal: 0 2px 8px oklch(0 0 0 / 0.35), 0 28px 64px -16px oklch(0 0 0 / 0.7);
     --composer-line: oklch(1 0 0 / 0.07);
     --composer-shadow: 0 0 0 transparent;
+    --composer-float: 0 6px 28px oklch(0 0 0 / 0.35);
     --s1: #3987e5;
     --s2: #d95926;
     --s3: #199e70;

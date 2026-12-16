@@ -7627,9 +7627,9 @@ impl ThreadManager {
     /// Whether a turn is in flight for this thread.
     ///
     /// True from the moment `begin_turn` runs until the record completes and
-    /// clears it. This is independent of the agent state: a failed or denied
-    /// tool call sets `AgentState::Error` while the turn keeps running, so a
-    /// caller asking "could this thread still write?" must ask both.
+    /// clears it. This is independent of the agent state: a harness error can
+    /// set `AgentState::Error` while the turn keeps running, so a caller
+    /// asking "could this thread still write?" must ask both.
     pub async fn turn_in_flight(&self, thread_id: &ThreadId) -> bool {
         let Ok(handle) = self.inner.handle(thread_id).await else {
             return false;
@@ -22329,14 +22329,23 @@ impl Inner {
                             }
                         }
                     }
+                    // A failed or denied tool call is part of the turn, not a
+                    // failure of the thread: the agent reads the result and
+                    // carries on, as in T3. Only the turn's own outcome (or a
+                    // harness error) can mark the thread failed.
                     let desired = match tool_call.status {
                         ToolCallStatus::Running => AgentState::RunningTool,
-                        ToolCallStatus::Completed => AgentState::Thinking,
-                        ToolCallStatus::Failed | ToolCallStatus::Denied => AgentState::Error,
+                        ToolCallStatus::Completed
+                        | ToolCallStatus::Failed
+                        | ToolCallStatus::Denied => AgentState::Thinking,
                     };
+                    // A call no turn owns (a late update after the turn
+                    // settled) keeps its card but changes nothing else, as
+                    // with late text: a thread that finished must not start
+                    // working again with nothing running.
                     // Under a raised hand the progress stays underneath:
                     // the thread keeps showing that it needs the person.
-                    if record.state.shows_progress(desired) {
+                    if record.active.is_some() && record.state.shows_progress(desired) {
                         domain.push(ThreadEvent::AgentStateChanged {
                             state: desired,
                             at: now,
@@ -45926,6 +45935,159 @@ mod tests {
                 return;
             }
         }
+    }
+
+    /// A failed or denied tool call is a result the agent reads and carries
+    /// on from, as in T3: the thread keeps working, shows no failure and asks
+    /// for nothing while its turn runs. The card itself still says so.
+    ///
+    /// The script ends on the failed call, so nothing after it could put the
+    /// state back: the summary read once the card is out is the state that
+    /// call left, and no summary published on the way may say Error.
+    #[tokio::test]
+    async fn a_failed_or_denied_tool_call_does_not_mark_the_thread_failed() {
+        for status in [ToolCallStatus::Failed, ToolCallStatus::Denied] {
+            let workspace = tempfile::tempdir().expect("tempdir");
+            let tool = |status| rein_protocol::ToolCall {
+                tool_call_id: "tool-1".into(),
+                name: "Bash".into(),
+                status,
+                summary: "exit 1".into(),
+                input: None,
+                output: Some("grep: no matches".into()),
+                started_at: chrono::Utc::now(),
+                completed_at: (status != ToolCallStatus::Running).then(chrono::Utc::now),
+                stats: None,
+                mcp_app: None,
+            };
+            // The turn never completes, so the summary is read mid-turn.
+            let harness = FakeHarness::with_events(vec![
+                HarnessEvent::TextDelta {
+                    text: "running the command".into(),
+                },
+                HarnessEvent::ToolCall {
+                    tool_call: tool(ToolCallStatus::Running),
+                },
+                HarnessEvent::ToolCall {
+                    tool_call: tool(status),
+                },
+            ]);
+            let host = HostId::new("host_test");
+            let manager = open_test_manager(harness, host.clone()).await;
+            let mut events = manager.subscribe();
+            let created = manager
+                .create_thread(new_thread(host, workspace.path(), "first"))
+                .await
+                .expect("create");
+
+            loop {
+                match next_event(&mut events).await.event {
+                    Event::ThreadUpserted(summary) if summary.thread_id == created.thread_id => {
+                        assert_ne!(
+                            summary.agent_state,
+                            AgentState::Error,
+                            "a {status:?} tool call published the thread as failed"
+                        );
+                    }
+                    Event::ToolCall { tool_call, .. } if tool_call.status == status => break,
+                    _ => {}
+                }
+            }
+
+            // The pump applies the call's state in the same step that
+            // publishes its card; wait out the summary it publishes after.
+            let mut summary = manager
+                .thread_summary(&created.thread_id)
+                .await
+                .expect("summary");
+            for _ in 0..50 {
+                if summary.agent_state != AgentState::RunningTool {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                summary = manager
+                    .thread_summary(&created.thread_id)
+                    .await
+                    .expect("summary");
+            }
+            assert_eq!(
+                summary.agent_state,
+                AgentState::Thinking,
+                "a {status:?} tool call left the thread at {:?}",
+                summary.agent_state
+            );
+            assert!(
+                !summary.needs_attention,
+                "a {status:?} tool call asked for attention"
+            );
+            assert!(
+                manager.turn_in_flight(&created.thread_id).await,
+                "the turn keeps running"
+            );
+            let _ = manager.interrupt(&created.thread_id).await;
+        }
+    }
+
+    /// Tool updates that arrive after their turn settled (a running report,
+    /// then its failure) keep their cards but do not set the finished thread
+    /// working again.
+    #[tokio::test]
+    async fn a_late_tool_result_does_not_restart_a_finished_thread() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let late = |status| rein_protocol::ToolCall {
+            tool_call_id: "tool-late".into(),
+            name: "Bash".into(),
+            status,
+            summary: "exit 1".into(),
+            input: None,
+            output: None,
+            started_at: chrono::Utc::now(),
+            completed_at: (status != ToolCallStatus::Running).then(chrono::Utc::now),
+            stats: None,
+            mcp_app: None,
+        };
+        let harness = FakeHarness::with_events(vec![
+            HarnessEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                usage: Usage::default(),
+            },
+            HarnessEvent::ToolCall {
+                tool_call: late(ToolCallStatus::Running),
+            },
+            HarnessEvent::ToolCall {
+                tool_call: late(ToolCallStatus::Failed),
+            },
+        ]);
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .expect("create");
+        loop {
+            if let Event::ToolCall { tool_call, .. } = next_event(&mut events).await.event
+                && tool_call.tool_call_id == "tool-late"
+                && tool_call.status == ToolCallStatus::Failed
+            {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let summary = manager
+            .thread_summary(&created.thread_id)
+            .await
+            .expect("summary");
+        assert_eq!(
+            summary.agent_state,
+            AgentState::Done,
+            "a late tool result moved the finished thread to {:?}",
+            summary.agent_state
+        );
+        assert!(
+            !manager.working_without_grace(&created.thread_id).await,
+            "the finished thread reads as busy"
+        );
     }
 
     #[tokio::test]

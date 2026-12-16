@@ -6,6 +6,7 @@ import type { MemoryPatch, MemoryRequest, ResponseBody } from "@/gen";
 import { clientProto, ReinRequestError } from "@/lib/client/errors";
 import { MockMemory } from "@/lib/client/mockMemory";
 import { ensureNamespaces } from "@/lib/i18n";
+import { SETTINGS_ROUTE } from "@/lib/router";
 
 const navigate = vi.fn();
 
@@ -34,7 +35,8 @@ vi.mock("@/lib/store/appStore", () => ({
     }),
 }));
 
-vi.mock("@/hooks/use-media-query", () => ({ useIsPhone: () => false }));
+const screenSize = vi.hoisted(() => ({ phone: false }));
+vi.mock("@/hooks/use-media-query", () => ({ useIsPhone: () => screenSize.phone }));
 
 import { resetScopedResourcesForTests } from "@/features/settingsScope/resource";
 import { MemoryPage } from "./MemoryPage";
@@ -49,7 +51,7 @@ import {
 } from "./store";
 import { ThreadMemoryPanel } from "./ThreadMemory";
 
-await ensureNamespaces(["memory"]);
+await ensureNamespaces(["memory", "sidebar"]);
 
 let backend: MockMemory;
 let requests: MemoryRequest[];
@@ -79,6 +81,7 @@ async function turnOn(): Promise<void> {
 }
 
 beforeEach(() => {
+  screenSize.phone = false;
   resetMemoryStoreForTests();
   resetScopedResourcesForTests();
   navigate.mockReset();
@@ -187,6 +190,54 @@ describe("the Memory page", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Save memory" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(await screen.findByText("Deploy")).toBeTruthy();
+  });
+});
+
+describe("the Memory page on a phone", () => {
+  beforeEach(() => {
+    screenSize.phone = true;
+  });
+
+  it("is pushed from Settings → Memory and goes back there", async () => {
+    await turnOn();
+    render(<MemoryPage path="/memory" />);
+    await screen.findByRole("list", { name: "In use" });
+    fireEvent.click(screen.getByRole("button", { name: "Memory settings" }));
+    expect(navigate).toHaveBeenCalledWith({
+      kind: "placeholder",
+      surface: "settings",
+      path: "/settings/memory",
+    });
+  });
+
+  it("goes back to Settings while it is unknown whether this computer has memory", async () => {
+    setMemoryRequesterForTests(() => new Promise<ResponseBody>(() => {}));
+    render(<MemoryPage path="/memory" />);
+    expect(screen.queryByRole("button", { name: "Memory settings" })).toBeNull();
+    fireEvent.click(await screen.findByRole("button", { name: "Back to Settings" }));
+    expect(navigate).toHaveBeenCalledWith(SETTINGS_ROUTE);
+  });
+
+  it("goes back to Settings itself on a daemon without memory", async () => {
+    setMemoryRequesterForTests(() =>
+      Promise.reject(new ReinRequestError(clientProto("unsupported", "memoryUnsupported"))),
+    );
+    render(<MemoryPage path="/memory" />);
+    await screen.findByText("This daemon has no memory");
+    expect(screen.queryByRole("button", { name: "Memory settings" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Back to Settings" }));
+    expect(navigate).toHaveBeenCalledWith(SETTINGS_ROUTE);
+  });
+
+  it("goes back to the list from a memory's detail", async () => {
+    await turnOn();
+    render(<MemoryPage path="/memory/mem_pref" />);
+    fireEvent.click(await screen.findByRole("button", { name: "Memory" }));
+    expect(navigate).toHaveBeenCalledWith({
+      kind: "placeholder",
+      surface: "memory",
+      path: "/memory",
+    });
   });
 });
 
@@ -444,6 +495,32 @@ describe("Settings → Memory and Labs", () => {
     expect(document.body.textContent).toContain("Off: agents get no memories");
     fireEvent.click(toggle);
     await waitFor(() => expect(getMemoryState().settings?.settings.enabled).toBe(true));
+  });
+
+  it("opens the memory list from the top of the page, its only way in (ADR-166)", async () => {
+    await turnOn();
+    render(<MemorySettingsForm />);
+    const open = await screen.findByRole("button", { name: "Open Memory" });
+    const firstHeading = screen.getByRole("heading", {
+      level: 2,
+      name: "Sending memories to agents",
+    });
+    // It comes before every settings group, not at the bottom under Storage.
+    expect(
+      open.compareDocumentPosition(firstHeading) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    fireEvent.click(open);
+    expect(navigate).toHaveBeenCalledWith({
+      kind: "placeholder",
+      surface: "memory",
+      path: "/memory",
+    });
+  });
+
+  it("offers no way to the list while memory is off", async () => {
+    render(<MemorySettingsForm />);
+    expect(await screen.findByText("Memory is off")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Open Memory" })).toBeNull();
   });
 
   it("keeps storage, export and delete-all while memory is off", async () => {

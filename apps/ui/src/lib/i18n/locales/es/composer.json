@@ -24,7 +24,14 @@
     "saveTitle": "Guardar el mensaje en cola",
     "steerTitle": "Dirigir al turno en curso (Enter)",
     "queueTitle": "Poner en cola para el siguiente turno (Enter)",
-    "sendTitle": "Enviar (Enter)"
+    "sendTitle": "Enviar (Enter)",
+    "choice": "Elige cómo enviar",
+    "queue": "En cola",
+    "queueHint": "Se ejecuta después del turno en curso",
+    "steer": "Dirigir",
+    "steerHint": "Entra ahora en el turno en curso",
+    "choiceDefault": "Opción predeterminada actual",
+    "choiceHold": "Mantén pulsado para En cola o Dirigir"
   },
   "edit": {
     "title": "Editando un mensaje en cola",
@@ -264,7 +271,7 @@
     "use": "Usar sugerencia",
     "useTitle": "Usar la indicación sugerida (Tab)",
     "announce": "Siguiente indicación sugerida: {{text}}. Pulsa Tab para usarla o Escape para descartarla.",
-    "announcePhone": "Siguiente indicación sugerida: {{text}}. Toca Usar sugerencia para escribirla."
+    "announcePhone": "Siguiente indicación sugerida: {{text}}. Toca Usar sugerencia, o escribe un espacio, para escribirla."
   },
   "goal": {
     "label": "Objetivo",

@@ -13,17 +13,8 @@ import { proxyModelsFor, useProxyCatalog } from "@/features/proxy/proxyStore";
 import { useThreadSettings } from "@/features/threads/settings";
 import type { HarnessKind, HarnessModel, ThreadSummary } from "@/gen";
 import { harnessLabel, threadHarnessLabel } from "@/lib/entities";
-import { formatList } from "@/lib/i18n";
 import { HARNESS_DEFAULT_MODEL, isModelPlaceholder } from "@/lib/models";
-import {
-  pushToast,
-  setThreadFast,
-  setThreadModel,
-  setThreadReasoningEffort,
-  setThreadRuntimeMode,
-  switchThreadHarness,
-  useApp,
-} from "@/lib/store/appStore";
+import { setThreadRuntimeMode, useApp } from "@/lib/store/appStore";
 import {
   isDefaultModelChoice,
   modelEffortsOf,
@@ -34,8 +25,9 @@ import {
   threadModelChoices,
 } from "@/lib/threadControls";
 
-import { droppedLabel, reportedModels } from "./HarnessSwitch";
+import { reportedModels } from "./HarnessSwitch";
 import { PermissionPicker } from "./PermissionPicker";
+import { type ModelPick, useThreadModelChoice } from "./useThreadModelChoice";
 
 /** The built-in harnesses, in the order the picker's rail shows them. */
 const BUILT_IN: HarnessKind[] = ["claude_code", "codex", "opencode", "antigravity"];
@@ -43,13 +35,9 @@ const BUILT_IN: HarnessKind[] = ["claude_code", "codex", "opencode", "antigravit
 const NO_MODELS: HarnessModel[] = [];
 
 /** A provider the thread could move to, and the model picked for it. */
-type PendingSwitch = {
+type PendingSwitch = ModelPick & {
   /** The thread whose picker asked; a confirmation only ever moves it. */
   threadId: string;
-  harness: HarnessKind;
-  agentId: string | null;
-  label: string;
-  model: string;
   modelLabel: string;
 };
 
@@ -92,7 +80,26 @@ function providerGroups(
  * thread's current model: a model with no tier, or one nothing has described,
  * hides the row unless Fast is already on, so it can be turned off.
  */
-export function ThreadControls({ summary }: { summary: ThreadSummary }) {
+export function ThreadControls({
+  summary,
+  modelTrigger = "full",
+  permission = "full",
+}: {
+  summary: ThreadSummary;
+  /**
+   * The model trigger: everything (`full`), its name without the level
+   * (`name`, the phone's toolbar row) or its harness's logo (`icon`, the
+   * phone's one row, ADR-165).
+   */
+  modelTrigger?: "full" | "name" | "icon";
+  /**
+   * The permission picker beside the model: with its mode's name when it
+   * differs from the default (`full`), as its glyph alone (`icon`, the
+   * phone's toolbar row), or out of sight (`hidden`, the phone's one row),
+   * where the permission shortcut still opens its menu at once.
+   */
+  permission?: "full" | "icon" | "hidden";
+}) {
   const { t } = useTranslation(["composer", "common", "thread", "dialogs"]);
   useProxyCatalog();
   useHarnessVersions();
@@ -131,11 +138,22 @@ export function ThreadControls({ summary }: { summary: ThreadSummary }) {
   // effort levels before a session reports them.
   const detected =
     catalogs[catalogKey(summary.harness, summary.agent_id ?? null)]?.models ?? NO_MODELS;
+  const providerKey = catalogKey(summary.harness, summary.agent_id);
+  const {
+    choice,
+    pickModel,
+    effort: pendingEffort,
+    fast,
+    pickEffort,
+    pickFast,
+  } = useThreadModelChoice(summary);
+  const switching = choice.key !== providerKey;
+  const preview = switching || choice.model !== summary.model ? choice.model : null;
   // A label only: what the session reported running (an agent's own model
   // on a thread left on its default), else the selection, else for a thread
   // on the placeholder the harness's reported default. A pick is compared
   // with the selection, `summary.model`, which is all that is ever sent.
-  const model = shownModel(summary.model, detected, summary.reported_model);
+  const model = preview ?? shownModel(summary.model, detected, summary.reported_model);
   const modes = threadModeChoices(
     summary.harness,
     agent?.modes.map((mode) => mode.id),
@@ -143,18 +161,30 @@ export function ThreadControls({ summary }: { summary: ThreadSummary }) {
   // A configured agent's probed levels describe the model its session opened
   // on only, so they stand in only while the thread is on it and no session
   // has reported its own catalogue.
-  const chosen = detectedModel(detected, model);
+  const selectedModels = catalogs[choice.key]?.models ?? NO_MODELS;
+  const selectedAgent = agents.find((entry) => choice.key === `acp:${entry.id}`);
+  const chosen = detectedModel(selectedModels, model);
   const efforts = threadEffortChoices(
-    summary.harness,
-    summary.harness === "acp" ? reportedEfforts(summary) : (summary.reasoning_efforts ?? []),
+    choice.harness,
+    !switching && summary.harness === "acp"
+      ? reportedEfforts(summary)
+      : preview
+        ? undefined
+        : summary.reasoning_efforts,
     modelEffortsOf(chosen),
-    isDefaultModelChoice(model, detected) ? agent?.efforts : undefined,
+    isDefaultModelChoice(model, selectedModels) ? selectedAgent?.efforts : undefined,
   );
   // No level chosen runs the model's own default: show that one as chosen.
-  const effort = summary.reasoning_effort ?? keptEffort(chosen?.default_effort ?? null, efforts);
-  const fastOffered = threadFastSupported(summary);
+  const effort =
+    (preview ? keptEffort(summary.reasoning_effort ?? null, efforts) : summary.reasoning_effort) ??
+    keptEffort(chosen?.default_effort ?? null, efforts);
+  const fastAvailable = switching
+    ? undefined
+    : preview
+      ? summary.fast_models?.[preview]
+      : summary.fast_available;
+  const fastOffered = preview ? fastAvailable === true : threadFastSupported(summary);
   const harnessName = threadHarnessLabel(summary.harness, agent?.name || summary.agent_id);
-  const providerKey = summary.harness === "acp" ? `acp:${summary.agent_id ?? ""}` : summary.harness;
   const viaProxy = t("controls.viaProxy");
   // A switch happens between turns; the daemon refuses one before that.
   const busy = summary.active_turn_id != null || summary.queued_count > 0;
@@ -165,6 +195,10 @@ export function ThreadControls({ summary }: { summary: ThreadSummary }) {
       error: modelsError,
     });
 
+  // A routed model already has a row. Adding it to the native list as a
+  // custom id would unmount the chosen option as soon as the reply arrives.
+  const routed =
+    summary.harness === "acp" ? [] : proxyModelsFor(summary.harness).map((entry) => entry.id);
   const own: ModelProvider = {
     key: providerKey,
     harness: summary.harness,
@@ -172,15 +206,13 @@ export function ThreadControls({ summary }: { summary: ThreadSummary }) {
     groups: providerGroups(
       threadModelChoices(
         summary.harness,
-        summary.model,
+        routed.includes(summary.model) ? "" : summary.model,
         agent?.models.map((entry) => entry.id) ?? [],
         [],
         summary.models ?? [],
         detected.map((entry) => entry.id),
       ),
-      // A configured agent names its own models; proxy profiles route the
-      // built-in harnesses.
-      summary.harness === "acp" ? [] : proxyModelsFor(summary.harness).map((entry) => entry.id),
+      routed,
       detected,
       harnessName,
       viaProxy,
@@ -288,34 +320,16 @@ export function ThreadControls({ summary }: { summary: ThreadSummary }) {
   }
   const mode = summary.runtime_mode ?? "approval_required";
 
-  const confirmSwitch = async (target: PendingSwitch) => {
-    const result = await switchThreadHarness(
-      target.threadId,
-      target.harness,
-      target.model,
-      target.agentId,
-    );
-    // A refusal is already a toast with the daemon's reason; a switch shows
-    // its divider in the transcript, so only what it dropped needs saying.
-    if (!result.ok || result.dropped.length === 0) return;
-    pushToast({
-      variant: "success",
-      title: t("thread:harnessSwitch.switched", { harness: target.label }),
-      description: t("thread:harnessSwitch.dropped", {
-        settings: formatList(result.dropped.map(droppedLabel)),
-      }),
-    });
-  };
-
   return (
     <div className="q-tctrls">
       <ModelSelector
         // The thread's picker answers the chords unless a new-thread draft
         // is open over it.
         chordActive={!newThreadOpen}
+        trigger={modelTrigger}
         label={t("controls.model")}
         providers={providers}
-        provider={providerKey}
+        provider={choice.key}
         // A thread still on the placeholder with nothing to show it as: an
         // agent that names no models runs on its own pick; a harness whose
         // list is still read shows a skeleton; else (a routed list, which
@@ -329,36 +343,37 @@ export function ThreadControls({ summary }: { summary: ThreadSummary }) {
         loading={isModelPlaceholder(model) && own.loading === true}
         onPick={(key, picked) => {
           const next = picked.trim();
-          if (key === providerKey) {
-            if (next && next !== summary.model) void setThreadModel(summary.thread_id, next);
-            return;
-          }
           const target = providers.find((entry) => entry.key === key);
           if (!target || target.disabled) return false;
           // Only an agent that picks its own model is chosen without one.
           if (!next && !target.picksOwnModel) return false;
-          const option = target.groups
-            .flatMap((group) => group.options)
-            .find((candidate) => candidate.id === next);
-          setPending({
-            threadId: summary.thread_id,
+          const selection = {
+            key,
             harness: target.harness,
             agentId: key.startsWith("acp:") ? key.slice(4) : null,
             label: target.label,
             model: next || HARNESS_DEFAULT_MODEL,
+          };
+          if (key === choice.key) return pickModel(selection);
+          const option = target.groups
+            .flatMap((group) => group.options)
+            .find((candidate) => candidate.id === next);
+          setPending({
+            ...selection,
+            threadId: summary.thread_id,
             modelLabel: next ? (option?.label ?? next) : t("thread:switchProvider.ownModel"),
           });
         }}
         efforts={efforts}
-        effort={effort}
-        onEffort={(level) => void setThreadReasoningEffort(summary.thread_id, level)}
+        effort={pendingEffort ?? effort}
+        onEffort={pickEffort}
         fast={{
           offered: fastOffered,
-          value: summary.fast ?? false,
-          onChange: (fast) => void setThreadFast(summary.thread_id, fast),
+          value: fast,
+          onChange: pickFast,
           note: fastOffered
             ? t("controls.fastHint")
-            : summary.fast_available === false
+            : fastAvailable === false
               ? t("controls.noFastTier")
               : t("controls.unknownFastTier"),
         }}
@@ -367,7 +382,8 @@ export function ThreadControls({ summary }: { summary: ThreadSummary }) {
         modes={modes}
         value={mode}
         // Quiet unless it differs from the mode new threads start in.
-        showLabel={mode !== threadSettings.defaultPermissionMode}
+        showLabel={permission === "full" && mode !== threadSettings.defaultPermissionMode}
+        hiddenTrigger={permission === "hidden"}
         open={permissionsOpen}
         onOpenChange={setPermissionsOpen}
         onChange={(next) => void setThreadRuntimeMode(summary.thread_id, next)}
@@ -385,7 +401,7 @@ export function ThreadControls({ summary }: { summary: ThreadSummary }) {
           if (!open) setPending(null);
         }}
         onConfirm={() => {
-          if (shownPending) void confirmSwitch(shownPending);
+          if (shownPending) pickModel(shownPending);
         }}
       />
     </div>

@@ -42,7 +42,7 @@ import type { HostSummary, ThreadSummary } from "@/gen";
 import { useHostSeed } from "@/hooks/use-host-seed";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useViewportWidth } from "@/hooks/use-viewport-width";
-import { glyphForThread, isTurnRunning } from "@/lib/agent";
+import { canStopTurn, glyphForThread, isTurnRunning } from "@/lib/agent";
 import { harnessSeed, threadHarnessLabel } from "@/lib/entities";
 import { latestForkableTurn } from "@/lib/fork";
 import { absoluteDateTime } from "@/lib/format";
@@ -61,7 +61,7 @@ import {
 } from "@/lib/store/appStore";
 import type { StreamTurn } from "@/lib/store/projection";
 import { cn } from "@/lib/utils";
-import { canStopWaiting, isWaiting, threadWaits, waitsPhrase } from "@/lib/waits";
+import { isWaiting, threadWaits, waitsPhrase } from "@/lib/waits";
 import { HarnessSwitch } from "./HarnessSwitch";
 
 const NO_TURNS: StreamTurn[] = [];
@@ -375,7 +375,7 @@ export function ThreadHeader({
 
       <div className="q-th-actions">
         {gitActions(summary.agent_state !== "awaiting_approval")}
-        {working && !stale && !unreachable && (!isWaiting(summary) || canStopWaiting(summary)) ? (
+        {canStopTurn(summary, { stale, hostOnline }) ? (
           <Tip label={t("header.stop")} command="turn.interrupt">
             <button
               type="button"

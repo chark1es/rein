@@ -256,9 +256,11 @@ describe("tool calls in a turn", () => {
     expect(edited.querySelector(".m")?.textContent).toBe("failed · +1 −4");
     const denied = screen.getByRole("button", { name: /Write target/ });
     expect(denied.querySelector(".m")?.textContent).toBe("denied");
+    // Quiet, as in T3: the row is marked failed for its faint icon tint, but
+    // nothing on it takes the loud danger colour of a real error.
     for (const row of [slow, edited, denied]) {
-      expect(row.querySelector(".st")?.classList.contains("q-danger")).toBe(true);
-      expect(row.querySelector(".m")?.classList.contains("q-danger")).toBe(true);
+      expect(row.hasAttribute("data-failed")).toBe(true);
+      expect(row.querySelector(".q-danger")).toBeNull();
     }
     // A finished call that went well shows only what it measured.
     cleanup();

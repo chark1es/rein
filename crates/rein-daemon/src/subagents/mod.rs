@@ -42,7 +42,8 @@ use rein_protocol::{
     AgentState, DEFAULT_MAX_DEPTH, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TURNS,
     DEFAULT_MAX_WALL_TIME_SECS, Event, HarnessKind, Item, MessageRole, ProtoError, ProtoErrorCode,
     SubagentBudget, SubagentContext, SubagentCredential, SubagentId, SubagentIsolation,
-    SubagentProgress, SubagentResult, SubagentState, SubagentView, ThreadId, TurnId, TurnStatus,
+    SubagentProgress, SubagentResult, SubagentState, SubagentView, ThreadId, ToolCallStatus,
+    TurnId, TurnStatus,
 };
 use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinHandle;
@@ -1493,7 +1494,6 @@ impl Inner {
                 let Some(id) = self.subagent_for_child(&thread_id).await else {
                     return;
                 };
-                let state = AgentState::RunningTool;
                 let mut records = self.records.lock().await;
                 let Some(record) = records.get_mut(&id) else {
                     return;
@@ -1501,7 +1501,12 @@ impl Inner {
                 if record.view.is_terminal() {
                     return;
                 }
-                record.view.agent_state = state;
+                // Only a call that is running sets the state; a finished one
+                // (completed, failed or denied) leaves it to the child's own
+                // summary, which a failed call no longer moves to Error.
+                if tool_call.status == ToolCallStatus::Running {
+                    record.view.agent_state = AgentState::RunningTool;
+                }
                 record.view.progress.current = Some(format!("tool: {}", tool_call.name));
                 let view = record.view.clone();
                 drop(records);

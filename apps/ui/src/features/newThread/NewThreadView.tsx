@@ -128,6 +128,7 @@ import { focusedComputerName, LOCAL_MACHINE } from "@/lib/store/machines";
 import { defaultThreadHostId, localOnlyHostOptions } from "@/lib/thread-hosts";
 import {
   isDefaultModelChoice,
+  modeLabel,
   modelEffortsOf,
   newThreadFastSupported,
   threadEffortChoices,
@@ -390,7 +391,7 @@ export function NewThreadView() {
   const detected = useHarnessModels(harness, harness === "acp" ? agentId : null);
   const [workspace, setWorkspace] = useState(DEFAULT_NEW_THREAD_WORKSPACE);
   const threadSettings = useThreadSettings();
-  const [runtimeMode, setRuntimeMode] = useState<RuntimeMode>(threadSettings.defaultPermissionMode);
+  const [pickedMode, setPickedMode] = useState<RuntimeMode>();
   const [fast, setFast] = useState(false);
   /** Run in a new checkout instead of the project's main folder. */
   const [envMode, setEnvMode] = useState<EnvMode>("local");
@@ -409,8 +410,8 @@ export function NewThreadView() {
    * free. It is restored from the slot's saved start on every open, so a
    * close and reopen never re-enables Start while that start runs.
    */
-  const [startingId, setStartingId] = useState<string | null>(null);
-  const starting = startingId !== null;
+  const [activeStart, setActiveStart] = useState<{ id: string; mode: RuntimeMode } | null>(null);
+  const starting = activeStart !== null;
   /**
    * A start saved for this slot that this window is not running (it was
    * sent before a reload, or from another tab). It is shown, and sent again
@@ -450,6 +451,7 @@ export function NewThreadView() {
       setHost(draft.host);
       setBoundHost(draft.host);
       setWorkspace(draft.workspace);
+      setPickedMode(draft.pickedMode);
       showText(draft.text);
     },
     [showText],
@@ -475,11 +477,12 @@ export function NewThreadView() {
       setHost("");
       setBoundHost("");
       setWorkspace(DEFAULT_NEW_THREAD_WORKSPACE);
+      setPickedMode(undefined);
       showText("");
       setEnvMode("local");
       setOriginError(null);
       // The slot's saved start (if any) keeps running; the next open shows it.
-      setStartingId(null);
+      setActiveStart(null);
       setSavedStart(null);
       return;
     }
@@ -545,11 +548,12 @@ export function NewThreadView() {
         ? session.showWorkspace(CHAT_DRAFT_SLOT)
         : session.commitWorkspace(preset.workspace ?? ""),
     );
-    // Moved here from another computer's draft (ADR-134): what was typed
-    // comes along when nothing is waiting in this one.
+    // The computer picker moves the open prompt in one transition (ADR-134).
+    // Carry its explicit pick too, but never over a destination draft.
     if (preset.carry && session.snapshot().text === "") {
+      if (pickedMode) session.pickMode(pickedMode);
       session.setText(preset.carry);
-      showText(preset.carry);
+      showDraft(session.snapshot());
     }
     // The start screen reopens on the last project (or chat) the person chose
     // here; its own fallback never overwrites that.
@@ -572,7 +576,7 @@ export function NewThreadView() {
       return;
     }
     textareaRef.current?.focus();
-  }, [open, preset, chat, hosts, draftSession, showDraft, showText]);
+  }, [open, preset, chat, hosts, draftSession, showDraft, pickedMode]);
 
   const selectedHost = boundHost ? hosts[boundHost] : undefined;
   const harnessChoices = detectedHarnesses(HARNESSES, installed, selectedHost?.harnesses);
@@ -672,18 +676,46 @@ export function NewThreadView() {
       ? (selectedAgent?.name ?? t("newThread.agent.theAgent"))
       : HARNESS_LABELS[harness],
   );
-  // Only a mode rein can actually select is offered; an agent that names its
-  // own modes is left alone.
+  // Keep the raw catalogue too: an empty list and unmappable ids lead to
+  // different start rules in the ACP adapter.
   const agentModes = acpModeChoices(probe, probeFailed, selectedAgent?.modes);
   const runtimeModeChoices =
     harness === "acp" ? threadModeChoices("acp", agentModes) : threadModeChoices(harness);
-  const modeManagedByAgent = harness === "acp" && runtimeModeChoices.length === 0;
-  // Open on this device's default for new threads; a harness that cannot honour
-  // it falls back to the first mode it offers below.
-  useEffect(() => {
-    if (!open) return;
-    setRuntimeMode(threadSettings.defaultPermissionMode);
-  }, [open, threadSettings.defaultPermissionMode]);
+  // Only a pick belongs to the draft. A fallback is specific to this
+  // catalogue, which can change on a probe, reconnect or harness switch.
+  const preferredMode = pickedMode ?? threadSettings.defaultPermissionMode;
+  const offered = runtimeModeChoices.some((choice) => choice.value === preferredMode);
+  // A saved start is replayed verbatim, even after a change of default.
+  const fixedMode =
+    activeStart?.mode ??
+    (savedStart ? (savedStart.input.runtimeMode ?? "approval_required") : null);
+  const newAgentStart = !fixedMode && harness === "acp";
+  const waitingForModes = newAgentStart && !offered && !probe && !probeFailed;
+  // With no catalogue a fresh session can request Approval required (no
+  // mode change). With a nonempty catalogue the daemon requires a match.
+  const incompatibleModes =
+    newAgentStart && !waitingForModes && agentModes.length > 0 && runtimeModeChoices.length === 0;
+  const uncheckedModes = newAgentStart && probeFailed && agentModes.length === 0;
+  const modeBlock = waitingForModes
+    ? t("newThread.checkingModes")
+    : incompatibleModes
+      ? t("newThread.noCompatibleMode")
+      : null;
+  const runtimeMode =
+    fixedMode ??
+    (offered || waitingForModes
+      ? preferredMode
+      : (runtimeModeChoices[0]?.value ?? "approval_required"));
+  const modeNote =
+    modeBlock ??
+    (uncheckedModes
+      ? t("newThread.uncheckedModes", { actual: modeLabel(runtimeMode) })
+      : !fixedMode && runtimeMode !== preferredMode
+        ? t(runtimeModeChoices.length ? "newThread.modeFallback" : "newThread.agentMode", {
+            requested: modeLabel(preferredMode),
+            actual: modeLabel(runtimeMode),
+          })
+        : null);
   // The levels come from the chosen model as the harness listed it. A
   // configured agent's probe names the levels of its session's default model
   // only.
@@ -709,17 +741,6 @@ export function NewThreadView() {
   useEffect(() => {
     if (!fastAvailable) setFast(false);
   }, [fastAvailable]);
-  useEffect(() => {
-    if (!open) return;
-    if (modeManagedByAgent) {
-      if (runtimeMode !== "approval_required") setRuntimeMode("approval_required");
-      return;
-    }
-    if (runtimeModeChoices.length === 0) return;
-    if (runtimeModeChoices.some((choice) => choice.value === runtimeMode)) return;
-    const first = runtimeModeChoices[0];
-    if (first) setRuntimeMode(first.value);
-  }, [open, modeManagedByAgent, runtimeMode, runtimeModeChoices]);
   // A fixed working directory is where the agent runs, whatever the project:
   // show it and use it.
   const fixedWorkspace =
@@ -931,6 +952,7 @@ export function NewThreadView() {
   // gate it; they gate only a fresh start.
   const disabledReason =
     (savedStart ? null : attachments.blockedReason) ??
+    modeBlock ??
     (offline
       ? t("newThread.reconnectToStart")
       : !boundHost || !hostEligible(boundHost)
@@ -956,7 +978,7 @@ export function NewThreadView() {
    */
   const runStart = useCallback(
     async (pending: PendingDraftStart | null, input: PendingDraftStart["input"], key: string) => {
-      setStartingId(key);
+      setActiveStart({ id: key, mode: input.runtimeMode ?? "approval_required" });
       setOriginError(null);
       const result = await startThread({
         ...input,
@@ -964,7 +986,7 @@ export function NewThreadView() {
         fromDraft: true,
       });
       if (pending) clearPendingDraftStart(pending);
-      setStartingId((current) => (current === key ? null : current));
+      setActiveStart((current) => (current?.id === key ? null : current));
       return result;
     },
     [],
@@ -987,7 +1009,9 @@ export function NewThreadView() {
       if (session) {
         // Only the text's own slot, and only while it still holds the
         // revision that was sent: newer text from another tab survives.
-        if (!submission.keepDraft) session.clearSubmitted(submission);
+        if (!submission.keepDraft && session.clearSubmitted(submission)) {
+          setPickedMode(session.snapshot().pickedMode);
+        }
         const recalledNow = editorHistory.current.index;
         if (recalledNow < 0 || recalledNow === historyIndex) {
           showText(session.snapshot().text);
@@ -1052,7 +1076,7 @@ export function NewThreadView() {
       await resendSaved(savedStart);
       return;
     }
-    if (attachments.blockedReason) return;
+    if (modeBlock !== null || attachments.blockedReason) return;
     if (!preset) return;
     // Cmd+Enter with no host yet: nothing has been committed or saved.
     const session = draftSession();
@@ -1194,11 +1218,10 @@ export function NewThreadView() {
       // showing the recall, but the slot is not free.
       !draft.keepDraft
     ) {
-      session.setText(draft.text);
       // A recall the person opened while the start was in flight is closed:
       // the box now shows the slot's own text, and a retry must start it as
       // the draft (cleared on success), not as a recall that keeps it.
-      showText(draft.text);
+      showDraft(session.replaceDraft(draft.text, snapshot.pickedMode ?? pickedMode));
       attachments.restore(sent.attachments ?? []);
       writeReferences(refsKey, mergeReferences(sentReferences, readReferences(refsKey)));
       // The refused prompt is back in the box, so the offer to start it from
@@ -1209,6 +1232,7 @@ export function NewThreadView() {
     const title = draft.text.trim().split("\n")[0]?.slice(0, 56) ?? "";
     const kept = pushStash(stashKey("new-thread", draft.host, draft.slotWorkspace), {
       text: draft.text,
+      ...(pickedMode ? { pickedMode } : {}),
       attachments: sent.attachments ?? [],
       references: [...sentReferences],
       at: Date.now(),
@@ -1225,18 +1249,21 @@ export function NewThreadView() {
     }
     // A full stash: the prompt goes under the slot's text instead, so it is
     // never lost.
-    const stored = drafts.readNewThreadDraft(draft.host, draft.slotWorkspace);
-    const merged = stored.trim() ? `${stored.trimEnd()}\n\n${draft.text}` : draft.text;
+    const stored = drafts.readNewThreadDraftEntry(draft.host, draft.slotWorkspace);
+    const existing = stored.text.trimEnd();
+    const merged = existing ? `${existing}\n\n${draft.text}` : draft.text;
+    // An append belongs to the destination draft. Only an empty slot takes
+    // the refused prompt's choice along with its text.
+    const mergedMode = existing ? stored.pickedMode : pickedMode;
     if (session && snapshot?.host === draft.host && snapshot.workspace === draft.slotWorkspace) {
-      session.setText(merged);
       // The toast says the prompt is under the draft, so the box shows it,
       // after a recalled start too. A recall the person opened since is
       // closed: typing over it would replace the slot's text, and with it the
       // refused prompt the toast just promised was kept.
-      showText(merged);
+      showDraft(session.replaceDraft(merged, mergedMode));
       attachments.restore(sent.attachments ?? []);
     } else {
-      drafts.writeNewThreadDraft(draft.host, draft.slotWorkspace, merged);
+      drafts.writeNewThreadDraft(draft.host, draft.slotWorkspace, merged, mergedMode);
     }
     writeReferences(refsKey, mergeReferences(sentReferences, readReferences(refsKey)));
     pushToast({ variant: "info", title: t("newThread.backgroundAppended", { title }) });
@@ -1262,6 +1289,7 @@ export function NewThreadView() {
       if (!recalled && (attachments.uploading || attachments.failed)) return;
       const kept = pushStash(draftStashKey, {
         text: prompt,
+        ...(!recalled && pickedMode ? { pickedMode } : {}),
         attachments: recalled ? [] : attachments.attachments,
         references: recalled ? [] : [...references],
         at: Date.now(),
@@ -1282,8 +1310,7 @@ export function NewThreadView() {
         // and chips untouched.
         showText(draftSession().snapshot().text);
       } else {
-        showText("");
-        draftSession().setText("");
+        showDraft(draftSession().replaceDraft(""));
         attachments.clear();
         setReferences([]);
       }
@@ -1291,8 +1318,7 @@ export function NewThreadView() {
     }
     const saved = popStash(draftStashKey);
     if (!saved) return;
-    showText(saved.text);
-    draftSession().setText(saved.text);
+    showDraft(draftSession().replaceDraft(saved.text, saved.pickedMode));
     attachments.restore(saved.attachments);
     setReferences(saved.references);
     requestAnimationFrame(() => {
@@ -1506,14 +1532,19 @@ export function NewThreadView() {
 
   // The permission mode. T3 Code shows a draft's in the row under the
   // composer; a phone keeps it beside the model, as in a thread's composer.
-  const permission = (
+  const permission = incompatibleModes ? null : (
     <PermissionPicker
+      allowReselect
       modes={runtimeModeChoices}
       value={runtimeMode}
-      onChange={setRuntimeMode}
+      disabled={fixedMode !== null || waitingForModes || uncheckedModes}
+      onChange={(mode) => {
+        draftSession().pickMode(mode);
+        setPickedMode(mode);
+      }}
       // Quiet unless it differs from the mode new threads start in, as in
       // a thread's composer.
-      showLabel={runtimeMode !== threadSettings.defaultPermissionMode}
+      showLabel={runtimeMode !== threadSettings.defaultPermissionMode && !(isPhone && modeNote)}
     />
   );
 
@@ -1720,6 +1751,7 @@ export function NewThreadView() {
     skippedGroup ||
     (savedStart && !starting) ||
     note ||
+    modeNote ||
     starting ? (
       <div className="q-draft-notes">
         {!selectedHost ? <p className="q-hero-hint">{t("newThread.pairHost")}</p> : null}
@@ -1777,6 +1809,11 @@ export function NewThreadView() {
         {savedStart && !starting ? (
           <p role="status" className="m-0 px-2 text-xs text-fg-2">
             {t("newThread.savedStart", { prompt: savedStartPrompt(savedStart) })}
+          </p>
+        ) : null}
+        {modeNote ? (
+          <p role="status" className="m-0 px-2 text-xs text-fg-2">
+            {modeNote}
           </p>
         ) : null}
         {note ? (

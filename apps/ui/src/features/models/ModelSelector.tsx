@@ -5,12 +5,21 @@ import { useTranslation } from "react-i18next";
 import { HarnessIcon } from "@/components/thread/HarnessIcon";
 import { Button } from "@/components/ui/button";
 import { Kbd, shortcut } from "@/components/ui/kbd";
-import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
+import { sheetSurface } from "@/components/ui/menu";
+import {
+  Popover,
+  PopoverClose,
+  PopoverContent,
+  PopoverTitle,
+  PopoverTrigger,
+} from "@/components/ui/popover";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import type { HarnessKind } from "@/gen";
+import { useIsPhone } from "@/hooks/use-media-query";
 import { useComposerPicker } from "@/lib/composerPickers";
+import { sheetSurfaceRef } from "@/lib/sheet-motion";
 import { effortLabel } from "@/lib/threadControls";
 import { cn } from "@/lib/utils";
 import type { EffortLevel } from "./effortChoice";
@@ -67,9 +76,8 @@ const SHORTCUTS = 9;
  *
  * Browsing another harness's tab changes nothing; picking one of its models
  * chooses that harness and model together (on a new-thread draft), or moves
- * the thread there (in a thread, after a confirmation). A level or speed
- * change applies at once and leaves the panel open; a model pick closes it
- * unless `onPick` returns (or resolves to) `false`.
+ * the thread there (in a thread, after a confirmation). The panel stays
+ * open so the model, level and speed can be chosen together (ADR-175).
  *
  * There is no "Default" row or level: the caller starts on the model and the
  * level the harness itself reports as its defaults.
@@ -93,6 +101,7 @@ export function ModelSelector({
   side = "top",
   align = "end",
   chordActive = false,
+  trigger = "full",
 }: {
   providers: readonly ModelProvider[];
   /** The chosen provider's key. */
@@ -125,8 +134,16 @@ export function ModelSelector({
    * that holds this picker is the one on screen (ADR-119).
    */
   chordActive?: boolean;
+  /**
+   * What the trigger shows: the logo, model, level and Fast (`full`); the
+   * logo and model (`name`); or the logo alone (`icon`), as the phone
+   * composer's rows do (ADR-165). The model's name is always its
+   * accessible name.
+   */
+  trigger?: "full" | "name" | "icon";
 }) {
   const { t } = useTranslation(["composer", "common"]);
+  const isPhone = useIsPhone();
   const favorites = useModelFavorites();
   const [open, setOpen] = useState(false);
   const [browsing, setBrowsing] = useState(provider);
@@ -228,10 +245,10 @@ export function ModelSelector({
     return true;
   });
 
-  const pick = async (providerKey: string, model: string, group: string) => {
+  const pick = (providerKey: string, model: string, group: string) => {
     const owner = providers.find((entry) => entry.key === providerKey);
     if (!owner || owner.disabled) return;
-    if ((await onPick(providerKey, model, group)) !== false) setOpen(false);
+    return onPick(providerKey, model, group);
   };
 
   const pickFavorite = (encoded: string) => {
@@ -265,6 +282,7 @@ export function ModelSelector({
     if (!entry) return;
     event.preventDefault();
     event.stopPropagation();
+    if (shownTab !== FAVORITES && entry.provider !== shownTab) setBrowsing(FAVORITES);
     void pickFavorite(`${entry.provider}${FAV_SEP}${entry.model}`);
   };
 
@@ -317,7 +335,12 @@ export function ModelSelector({
   };
 
   return (
-    <Popover open={open} onOpenChange={setOpenState}>
+    <Popover
+      open={open}
+      onOpenChange={setOpenState}
+      presentation={isPhone ? "sheet" : "popover"}
+      modal={isPhone ? true : "trap-focus"}
+    >
       <PopoverTrigger
         className="q-model min-w-0"
         disabled={disabled}
@@ -325,9 +348,11 @@ export function ModelSelector({
         data-model-picker-trigger=""
         data-value={value}
       >
-        <span className="sr-only">{`${label}: `}</span>
+        <span className="sr-only">
+          {trigger === "icon" ? `${label}: ${modelName}` : `${label}: `}
+        </span>
         {current ? <HarnessIcon harness={current.harness} className="size-3.5" /> : null}
-        {loading && !(value && current) ? (
+        {trigger === "icon" ? null : loading && !(value && current) ? (
           // A bar in the label's place, after the same 180 ms wait as every
           // placeholder; the wait sits on a wrapper so the bar keeps its pulse.
           <span className="q-skel-wait block" data-model-selector-loading="">
@@ -338,10 +363,10 @@ export function ModelSelector({
             {modelName}
           </span>
         )}
-        {effort !== null ? (
+        {effort !== null && trigger === "full" ? (
           <span className="shrink-0 font-normal text-fg-3">{effortLabel(effort)}</span>
         ) : null}
-        {fast?.value ? (
+        {fast?.value && trigger === "full" ? (
           <ZapIcon
             className="q-icon s14 shrink-0 fill-current"
             strokeWidth={1.5}
@@ -357,16 +382,29 @@ export function ModelSelector({
       <PopoverContent
         side={side}
         align={align}
-        className="flex w-[38rem] flex-col overflow-hidden p-0 whitespace-normal phone:w-[calc(100vw-1rem)]"
+        ref={sheetSurfaceRef}
+        className={cn(
+          "flex w-[38rem] flex-col overflow-hidden p-0 whitespace-normal",
+          sheetSurface,
+          // Override the SDK’s inline containment so a header swipe can scroll its snap viewport.
+          "data-[driver=scroll-snap]:overscroll-auto! data-[presentation=sheet]:px-0 data-[presentation=sheet]:pt-0",
+        )}
         onKeyDown={onKeyDown}
         // Straight into the search, as T3 Code opens its picker.
         initialFocus={() => searchRef.current}
         data-model-selector=""
       >
-        <PopoverTitle className="sr-only">{label}</PopoverTitle>
+        <div className="sr-only phone:not-sr-only phone:flex phone:h-11 phone:shrink-0 phone:items-center phone:justify-between phone:border-b phone:border-border phone:ps-3">
+          <PopoverTitle>{label}</PopoverTitle>
+          {isPhone ? (
+            <PopoverClose className="h-11 px-3 text-base text-accent-tx">
+              {t("common:done")}
+            </PopoverClose>
+          ) : null}
+        </div>
         {/* At most 20rem tall, less in a short window: every column scrolls on its own. */}
         <div className="flex h-80 max-h-full min-h-0 shrink phone:h-auto phone:flex-col phone:overflow-y-auto">
-          <div className="flex min-h-0 min-w-0 flex-1 phone:h-[min(45dvh,20rem)] phone:min-h-40 phone:flex-none">
+          <div className="flex min-h-0 min-w-0 flex-1 phone:h-[min(50dvh,22rem)] phone:min-h-40 phone:flex-none">
             {/* The harnesses, T3 Code's rail: Favorites first, then each provider. */}
             <div
               ref={railRef}
@@ -407,6 +445,7 @@ export function ModelSelector({
                     key={FAVORITES}
                     className="min-h-0 flex-1"
                     inputRef={searchRef}
+                    onEscape={() => setOpen(false)}
                     groups={[{ key: FAVORITES, label: "", options: favoriteOptions }]}
                     value={`${provider}${FAV_SEP}${value}`}
                     onPick={(encoded) => pickFavorite(encoded)}
@@ -470,6 +509,7 @@ export function ModelSelector({
                     key={shown.key}
                     className="min-h-0 flex-1"
                     inputRef={searchRef}
+                    onEscape={() => setOpen(false)}
                     // A harness that cannot be chosen here lists its models
                     // as unavailable, so they read as such, not as choices.
                     groups={

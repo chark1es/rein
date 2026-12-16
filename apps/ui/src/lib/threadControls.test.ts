@@ -64,6 +64,18 @@ function summary(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
 }
 
 describe("thread controls", () => {
+  it("offers Full access on every built-in and under each ACP alias the daemon accepts", () => {
+    for (const harness of ["claude_code", "codex", "opencode", "antigravity"] as const) {
+      expect(threadModeChoices(harness).map((mode) => mode.value)).toContain("full_access");
+    }
+    for (const id of ["auto", "full-access", "FULL_ACCESS", "bypass", " bypassPermissions "]) {
+      expect(threadModeChoices("acp", ["manual", id]).map((mode) => mode.value)).toEqual([
+        "approval_required",
+        "full_access",
+      ]);
+    }
+  });
+
   it("offers plan only where the harness has a real plan mode", () => {
     const plan = (harness: ThreadSummary["harness"]) =>
       threadModeChoices(harness).some((choice) => choice.value === "plan");
@@ -267,10 +279,15 @@ describe("thread controls", () => {
     expect(effortLabel("high")).toBe("高");
   });
 
-  it("keeps the current model at the head of the picker", () => {
+  it("keeps an unlisted current model at the head of the picker", () => {
     const models = threadModelChoices("claude_code", "custom-model", [], ["proxy/model"]);
     expect(models[0]).toBe("custom-model");
     expect(models).toContain("proxy/model");
+  });
+
+  it("keeps the catalogue in place while choosing another model", () => {
+    const models = ["first", "second", "third"];
+    expect(threadModelChoices("codex", "second", [], [], models)).toEqual(models);
   });
 
   it("offers the live session's model catalogue before the detected list", () => {

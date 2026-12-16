@@ -169,6 +169,24 @@ export function placeholderHeight(element: HTMLTextAreaElement): number {
 }
 
 /**
+ * How wide the textarea's placeholder is on one line, without padding, in
+ * pixels: what the phone composer's layout rule (ADR-165) compares with its
+ * one-row slot while a suggestion is offered in an empty box.
+ */
+export function placeholderWidth(element: HTMLTextAreaElement): number {
+  if (!element.placeholder || typeof document === "undefined") return 0;
+  const probe = measuringCopy(element);
+  probe.style.whiteSpace = "pre";
+  probe.style.width = "0px";
+  probe.style.paddingLeft = "0px";
+  probe.style.paddingRight = "0px";
+  probe.value = element.placeholder;
+  const width = probe.scrollWidth;
+  probe.remove();
+  return width;
+}
+
+/**
  * `text` cut to fit `lines` lines of `element`, ending in an ellipsis when it
  * had to be cut.
  *

@@ -13438,3 +13438,181 @@ person's thumb.
   one action. A problem that needs the person keeps its bar with Details, as before.
 - A phone-width window of the desktop app behaves like the phone; a tablet-width phone app keeps
   the desktop banner.
+
+## ADR-165: The phone's thread composer follows T3 Code mobile: one pill, laid out by its text, with Stop in the send slot
+
+**Status:** Accepted (2026-12-16). Amends ADR-122 (the phone pass) for the thread composer.
+
+**Problem.** "Make the text bar (when texting in a thread) look and function similar to T3 Code."
+The phone's thread composer was a row of loose buttons (attach, microphone, enhance) beside a
+square-cornered box, under a hairline across the dock. It had no model control and no Stop, and its
+send button vanished whenever the box was empty, so the one place the phone's thumb rests could not
+stop a turn or change the model, and its layout shifted as text came and went.
+
+### Decision
+
+- **One pill.** The composer is one rounded surface (radius 27) on `bg-raised` with the composer
+  hairline and a soft floating shadow (`--composer-float`), 12 px from the screen's edges. The dock
+  loses its top hairline; a 16 px fade from transparent to the page sits over the stream's own
+  bottom padding, so the last message stays fully readable above it.
+- **Two layouts, chosen by the text.** While the text fits one line, and while the box is empty,
+  it is one row of 44 px targets: attach, the box, the model as its harness's logo, the microphone,
+  Send. Once the text is taller than a line and a half, the text takes the full width (up to four
+  lines, then it scrolls) over a toolbar row. The rule reads the text's measured height, never
+  focus, and collapses only when the text, laid out on one line, is at least 8 px narrower than the
+  one-row slot it was measured in, so the two layouts cannot trade places at the boundary. As a
+  last guard, a text that just expanded the row never collapses it by itself. The layouts are one
+  grid, so the box is never remounted and keeps focus, selection and IME state. An offered
+  suggestion is measured as the text it would become, as T3 does, so a long one expands the row;
+  a plain placeholder stays one line with an ellipsis, so the empty pill is one row at 320 px and in
+  every language. The reason the box can't send (offline, the reply waits in the outbox, ADR-093)
+  is measured like a suggestion instead, because cutting it would hide that the reply is held. The
+  rule is decided again whenever the box's width changes without its text (the screen turns, the
+  microphone widens while it listens): under wrapped text the hidden one-row slot moves by the
+  same amount as the row, or against the microphone's own change, which the box can't see; a
+  width change caused by the switch itself is only noted, and the re-layout runs once a frame,
+  outside the observers' callbacks.
+- **Send is always in its slot**, a 30 px circle in a 44 px target: faint when there is nothing to
+  send, the accent when there is, with the queue, steer, goal or save glyph the desktop button
+  shows.
+- **Stop takes the send slot** while the box is empty (no text, files or chips), no queued message
+  is open for editing, and the header would offer Stop: one predicate, `canStopTurn`, now answers
+  for both (working, the connection not stale, the computer reachable, and a wait Stop can end).
+  It calls the same `interruptThread`. It is an ink circle with a square, not T3's red: in rein red
+  means failure or an unreachable computer (DESIGN.md).
+- **Hold Send for the other follow-up.** While a turn runs on a harness that can steer and the
+  daemon is in reach, Send sits in the shared menu's context trigger: a long press, a right-click or
+  the context-menu key opens **Queue** and **Steer** with the current default marked, and the
+  choice sends through the same path as the opposite chord. A plain tap still does the default.
+- **Space takes a suggestion.** In the phone's empty box with a suggestion offered, a typed space
+  fills in the suggestion instead (T3's mobile rule); the **Use suggestion** pill stays.
+
+### Kept rein's own
+
+- **The model control is the thread's own picker** (`ThreadControls` and `ModelSelector`, whose
+  trigger can show the harness's logo alone in the one row, or the logo and model name without the
+  reasoning level in the toolbar row; its accessible name is always the model), so no provider or
+  model logic is duplicated.
+- **The permission mode** goes in the toolbar row as its glyph only: at 360 px and 320 px it fits
+  beside the model, which truncates first, without moving Send. It is not in the one row, where it
+  would take the text's room; there its trigger stays mounted out of sight and out of the tab
+  order, so `⌘⇧A` opens the menu at once and closing it gives focus back to the box (a shortcut
+  is never left waiting for the row to wrap).
+- **Enhance prompt** is rein-only and goes in the toolbar row, beside attach. In the one row it
+  would leave the text a third of a 360 px pill, under T3's 40% minimum. A one-line reply therefore
+  cannot be rewritten on a phone; after a rewrite the toolbar row stays until the next edit so its
+  Undo stays in reach.
+- Goals, the `@`/`/` sheet above the composer, the outbox while a computer reconnects, the disabled
+  reasons and Enter's behaviour are unchanged. The desktop composer and the new-thread draft are
+  untouched.
+
+### Consequences
+
+- The phone can stop a turn and change the model or permission mode from the composer, without
+  the thread menu or a keyboard chord.
+- All the phone composer's rules live in `phone.css`, inside the phone breakpoint; the old
+  `.q-ph-comp` rules in `quiet.css` are gone.
+- A long press depends on the shared menu's context trigger on each platform's webview; iOS and
+  Android need a device check.
+
+## ADR-166: Memory has no button of its own; it lives under Settings like MCP servers and Skills
+
+**Status:** Accepted (2026-12-15). Amends ADR-085 (where the Memory page opens from).
+
+**Problem.** While Labs → Memory was on, Memory had three entry points of its own: a book icon in
+the desktop sidebar footer, a sixth tab on the phone's tab bar and a ⌘K row. Memory is something a
+person sets up and looks after now and then, not a place they work in, and the footer and the
+phone's five tabs are kept for the places they do work in. MCP servers and Skills already made the
+same move: they have no button and live under Settings (Settings → Tools), with the Settings
+sidebar beside them.
+
+### Decision
+
+- **No Memory button or tab, whatever Labs says.** The sidebar footer keeps Pull requests, Issues,
+  Usage and Settings; the phone keeps Inbox, PRs, Usage, Hosts and Settings.
+- **Settings → Memory is the way in.** Its "Open Memory" button opens the memory list; it moves
+  from the bottom of the page (under Storage) to the top, above the settings, since it is now the
+  main way there (a thread's memory panel still links to it). The ⌘K
+  "Memory" row stays as a search result (still only while memory is on) and opens the same page.
+  Thread links and deep links are unchanged.
+- **The memory pages are Settings pages.** `isSettingsRoute` in `lib/router.ts` names every route
+  that belongs to Settings: its sections, Hosts, the tools library and the memory routes. It
+  decides both that the desktop shows the Settings sidebar and that Esc closes the page (an open
+  editor or dialog takes Esc first, as on any other Settings page). On `/memory` and
+  `/memory/<id>` the Settings sidebar marks **Memory** as the current section. On a phone the
+  Settings tab is lit, the list is a pushed screen whose back control ("‹ Memory settings")
+  returns to Settings → Memory (to Settings itself until the computer says it has memory, since
+  that page is hidden otherwise), and a memory's detail still goes back to the list. The back
+  control names Memory *settings* because the list's own title, and the detail's back control,
+  are already "Memory".
+- **The URLs stay `/memory` and `/memory/<id>`.** Moving them under `/settings/memory/...` would
+  have made a section path carry a list and a detail of its own, so `SettingsPage`, the section
+  parser and every settings test would have to tell the two apart, for no gain the person sees.
+  The tools library set the precedent: it lives under Settings at `/library`.
+
+### Consequences
+
+- `sidebar:footer.memory` is gone in all four locales; the lazy page's label reads
+  `settingsNav.sections.memory`, the same word.
+- A daemon without memory still hides Settings → Memory (ADR-085), so nothing new appears there.
+- Any later page that belongs to Settings joins `isSettingsRoute` rather than adding its own
+  checks to the sidebar and the Esc handler.
+
+## ADR-173: Change several installed skills on the connected computer
+
+**Status:** Accepted. Extends ADR-130 and ADR-135.
+
+**Problem.** Changing a group of skills took one switch or removal confirmation per skill.
+Running the existing optimistic actions together could also undo a successful change on screen
+when a neighbouring action failed and restored its earlier inventory.
+
+**Decision.** The Skills list keeps a selection of registry IDs for one computer and filter.
+Only visible matches count. Remove asks once with a count and a short list of names. On a phone,
+Select makes row taps change the selection and shows each switch's state as text.
+
+A batch uses the same local daemon as a single switch or removal. Up to four existing
+`SkillsSetOn` or `SkillsRemove` requests can be in flight to cover relay latency. The daemon
+already serializes folder changes. A computer change stops the remaining requests and the old
+replies cannot update the new computer's list. Account sync carries changes as usual.
+
+**Consequences.** No wire change is needed. Each result stands on its own. The client applies
+confirmed changes together, coalesces inventory refreshes during the batch and leaves failed
+skills selected with their reasons. The store keeps those failures per computer until the person
+clears the selection or tries again, even if they leave Skills before the replies arrive.
+Per-harness choices, version comparisons and decisions about individual folders stay in their
+existing views.
+
+## ADR-174: A draft remembers a permission choice only when the person makes one
+
+**Status** Accepted.
+
+A configured agent can report its modes after the home draft opens. Storing the first available
+mode in the same field as a person's choice made that temporary answer stick, even on a harness
+that supports the device default.
+
+The device keeps one default across computers. An explicit choice is saved with the draft text
+under its computer and folder, with the same revision and lifetime. Each time the catalogue
+changes the composer resolves that choice, or the current default, against the offered modes.
+Before falling back it waits for an outstanding agent check. If the choice is unavailable, it
+names the fallback and the reason. Only the resolved mode goes into the start request.
+
+A saved start keeps its original mode when retried (ADR-062). An existing thread takes its mode
+from the computer's summary. Neither follows later changes to the default.
+
+## ADR-175: Choosing a model leaves the picker open
+
+**Status:** Accepted (2026-12-16).
+
+Choosing a model used to close the picker just as its reasoning levels and speed became
+available. Changing either meant opening the same panel again and finding the right controls.
+
+A click, tap or Enter now chooses the model and keeps the search and list in place. The search
+field tracks the active option for keyboard navigation. A tap can focus the row directly to
+avoid bringing up the phone keyboard. The check marks the chosen model even while the person
+browses another row. Escape dismisses the picker in one press even with a filter. An outside
+press, another press on the trigger or dismissing the phone sheet also closes it.
+
+The composer still asks before moving a thread to a different harness (ADR-048). The header
+and command palette initially show other harnesses. After a switch they keep the new harness
+in the list so its selected model stays visible. Another choice on that harness changes only
+the model and leaves the session handoff alone.

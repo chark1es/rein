@@ -11,10 +11,13 @@
  */
 import { useSyncExternalStore } from "react";
 
-import type { Attachment } from "@/gen";
+import type { Attachment, RuntimeMode } from "@/gen";
 import { type ComposerReference, parseReferences } from "@/lib/composerReferences";
+import { isRuntimeMode } from "@/lib/runtimeMode";
 
 export type PromptStash = {
+  /** Only new-thread drafts carry a choice. A fallback is never a pick. */
+  pickedMode?: RuntimeMode;
   text: string;
   attachments: Attachment[];
   references: ComposerReference[];
@@ -72,6 +75,7 @@ function parseEntry(value: unknown): PromptStash | null {
   if (typeof entry.text !== "string") return null;
   const stash: PromptStash = {
     text: entry.text,
+    ...(isRuntimeMode(entry.pickedMode) ? { pickedMode: entry.pickedMode } : {}),
     attachments: Array.isArray(entry.attachments) ? entry.attachments.filter(isAttachment) : [],
     references: parseReferences(JSON.stringify(entry.references ?? [])),
     at: typeof entry.at === "number" ? entry.at : 0,
