@@ -717,6 +717,21 @@ async fn disabling_after_a_home_change_retires_without_writing_either_home() {
         .unwrap();
     assert!(read(home, CODEX_AUTH) == routed);
     assert!(read(&moved, CODEX_AUTH) == "{}");
+    let retired = fs::read_dir(home.join("proxy"))
+        .unwrap()
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("codex-retired-")
+        })
+        .expect("saved for manual recovery");
+    assert!(
+        fs::read_to_string(retired.path())
+            .unwrap()
+            .contains("tokens")
+    );
     drop(service);
     let _service = open(home, &secrets);
     assert!(read(home, CODEX_AUTH) == routed);
@@ -872,4 +887,53 @@ async fn successful_catalog_reads_survive_unsafe_or_externally_edited_opencode_s
         assert!(read(home, OPEN_CONFIG) == text);
     }
     service.catalogs_persisted().await;
+}
+
+#[tokio::test]
+async fn disabling_never_combines_a_new_api_key_with_an_old_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let service = open(home, &secrets);
+    let id = service.add_profile(profile("local")).await.unwrap().id;
+    write(
+        home,
+        CODEX_AUTH,
+        r#"{"auth_mode":"chatgpt","tokens":{"account_id":"old"},"last_refresh":"old"}"#,
+    );
+    write(home, CLAUDE, r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"old"}}"#);
+    for kind in [HarnessKind::Codex, HarnessKind::ClaudeCode] {
+        service
+            .set_harness_override(&id, kind, true, None)
+            .await
+            .unwrap();
+    }
+    let new_key = profile("external").api_key.unwrap();
+    let login = json!({"auth_mode":"apikey","OPENAI_API_KEY":new_key});
+    write(home, CODEX_AUTH, &login.to_string());
+    let mut settings = json_file(home, CLAUDE);
+    settings["env"]["ANTHROPIC_API_KEY"] = json!(new_key);
+    write(home, CLAUDE, &settings.to_string());
+    service.remove_profile(&id).await.unwrap();
+    assert!(json_file(home, CODEX_AUTH) == login);
+    assert!(json_file(home, CLAUDE) == json!({"env":{"ANTHROPIC_API_KEY":new_key}}));
+}
+
+#[tokio::test]
+async fn a_leftover_retirement_marker_is_inert_and_the_next_enable_starts_fresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let login = r#"{"tokens":{"account_id":"new"}}"#;
+    write(home, CODEX_AUTH, login);
+    write(home, "proxy/codex-original.json", r#"{"retired":true}"#);
+    let service = open(home, &secrets);
+    assert!(read(home, CODEX_AUTH) == login);
+    let id = service.add_profile(profile("local")).await.unwrap().id;
+    service
+        .set_harness_override(&id, HarnessKind::Codex, true, None)
+        .await
+        .unwrap();
+    service.remove_profile(&id).await.unwrap();
+    assert!(read(home, CODEX_AUTH) == login);
 }

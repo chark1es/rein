@@ -64,8 +64,10 @@ the OpenCode provider’s `settings`, stay in place.
 If you sign in again in a terminal or edit a routing field, rein leaves the harness files
 alone on restart. Trying to reapply that route reports which harness changed outside rein.
 Turn routing off to keep your edits and restore just the fields that still match rein’s last
-write. You can then turn it on again. The same rule protects the OpenCode model list.
-A failed file refresh does not stop other tools in rein from reading the catalogue.
+write. When a sign-in has changed, rein clears its remaining proxy credentials without
+mixing parts of the previous sign-in into the new one. You can then turn routing on again.
+rein also preserves external edits to the OpenCode model list. A failed file refresh does
+not stop other tools in rein from reading the catalogue.
 
 Each original is kept in an owner-only `<data-dir>/proxy/<harness>-original.json` backup
 until restoration succeeds. Treat backups as credentials. If a harness folder changes,

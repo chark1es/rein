@@ -127,6 +127,18 @@ impl File {
             }
             Self::CodexConfig => unreachable!(),
         };
+        // A login can change just one leaf. Restoring the old login's other
+        // half could select it again (e.g. ChatGPT tokens beside a new API
+        // key, or Claude's old bearer token beside a new API key).
+        let credentials: &[&str] = match self {
+            Self::CodexAuth => &["/tokens", "/OPENAI_API_KEY"],
+            Self::Claude => &["/env/ANTHROPIC_API_KEY", "/env/ANTHROPIC_AUTH_TOKEN"],
+            _ => &[],
+        };
+        let new_login = route.is_none()
+            && credentials
+                .iter()
+                .any(|&path| last.get(path) != Some(&fingerprint(doc.pointer(path))));
         for (path, routed) in fields {
             let field = doc.pointer(path);
             if !first && last.get(path) != Some(&fingerprint(field)) {
@@ -142,6 +154,14 @@ impl File {
             }
             let next = if route.is_some() {
                 routed
+            } else if new_login && (matches!(self, Self::CodexAuth) || credentials.contains(&path))
+            {
+                // Changed leaves were skipped above. Clear any remaining
+                // proxy fields except the mode of a replacement API key.
+                if path == "/auth_mode" && doc["OPENAI_API_KEY"].is_string() {
+                    continue;
+                }
+                None
             } else {
                 old.pointer(path).cloned()
             };
