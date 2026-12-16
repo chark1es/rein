@@ -1098,8 +1098,7 @@
       "kept_other": "{{count}} thread workspaces are kept; remove them one at a time."
     },
     "otherConnection": {
-      "list": "This list belongs to another connection. Refresh it first.",
-      "settings": "These settings belong to another connection. Reload them first."
+      "list": "This list belongs to another connection. Refresh it first."
     }
   },
   "proxy": {

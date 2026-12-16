@@ -1,7 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { ScopedResource } from "@/features/settingsScope/resource";
 import type {
-  AccountLimitsInterval,
   AccountLimitsReport,
   AccountLimitsSettings,
   AutoResumePolicy,
@@ -88,16 +87,6 @@ export type UsageState = {
   accountLimitsError: ProtoError | null;
   /** When `accountLimits` arrived, by this client's clock. */
   accountLimitsLoadedAt: number | null;
-  /** How often the daemon reads every account in the background; `null` until loaded. */
-  accountLimitsSettings: AccountLimitsSettings | null;
-  accountLimitsSettingsSaving: boolean;
-  accountLimitsSettingsError: ProtoError | null;
-  /**
-   * Whether this connection may change the settings (it holds admin scope).
-   * An older daemon does not say: the picker is offered and goes back if the
-   * daemon refuses.
-   */
-  accountLimitsSettingsEditable: boolean;
   /** The daemon predates account limits (`hello.account_limits`); nothing is asked. */
   accountLimitsUnsupported: boolean;
   live: Record<ThreadId, LiveUsage>;
@@ -118,8 +107,6 @@ export type UsageState = {
   /** What each limit-hit thread could fail over to, as the daemon last said. */
   failover: Record<ThreadId, FailoverOptions | undefined>;
   actionError: ProtoError | null;
-  policySaving: boolean;
-  policyError: ProtoError | null;
   lastLoadedAt: number | null;
 };
 
@@ -166,10 +153,6 @@ function initialState(): UsageState {
     accountLimitsLoading: false,
     accountLimitsError: null,
     accountLimitsLoadedAt: null,
-    accountLimitsSettings: null,
-    accountLimitsSettingsSaving: false,
-    accountLimitsSettingsError: null,
-    accountLimitsSettingsEditable: true,
     accountLimitsUnsupported: false,
     live: {},
     prices: null,
@@ -181,8 +164,6 @@ function initialState(): UsageState {
     pending: {},
     failover: {},
     actionError: null,
-    policySaving: false,
-    policyError: null,
     lastLoadedAt: null,
   };
 }
@@ -281,10 +262,6 @@ function forgetAccountLimits(): void {
     accountLimitsLoading: false,
     accountLimitsError: null,
     accountLimitsLoadedAt: null,
-    accountLimitsSettings: null,
-    accountLimitsSettingsSaving: false,
-    accountLimitsSettingsError: null,
-    accountLimitsSettingsEditable: true,
     accountLimitsUnsupported: false,
     // Prices belong to the machine, so another one's are read afresh too.
     prices: null,
@@ -1048,65 +1025,6 @@ export async function loadAccountLimits(refresh = false): Promise<void> {
   }
 }
 
-/** Reads how often the daemon checks every account. */
-export async function loadAccountLimitsSettings(): Promise<void> {
-  const generation = clientGeneration;
-  try {
-    const response = await getClient().request({ type: "get_account_limits_settings" });
-    if (generation !== clientGeneration) return;
-    if (response.type !== "account_limits_settings") return;
-    patch({
-      accountLimitsSettings: response.settings,
-      accountLimitsSettingsError: null,
-      accountLimitsSettingsEditable: response.editable ?? true,
-      accountLimitsUnsupported: false,
-    });
-  } catch (error) {
-    if (generation !== clientGeneration) return;
-    if (isUnsupported(error)) {
-      patch({ accountLimitsSettingsError: null, accountLimitsUnsupported: true });
-      return;
-    }
-    patch({ accountLimitsSettingsError: toProtoError(error) });
-  }
-}
-
-/**
- * Changes how often the daemon checks every account. The choice shows at
- * once and goes back to the daemon's value if it refuses (a device without
- * admin scope, for one).
- */
-export async function setAccountLimitsInterval(interval: AccountLimitsInterval): Promise<boolean> {
-  const previous = state.accountLimitsSettings;
-  const generation = clientGeneration;
-  patch({
-    accountLimitsSettings: { ...(previous ?? {}), refresh_interval: interval },
-    accountLimitsSettingsSaving: true,
-    accountLimitsSettingsError: null,
-  });
-  try {
-    const response = await getClient().request({
-      type: "set_account_limits_settings",
-      settings: { ...(previous ?? {}), refresh_interval: interval },
-    });
-    if (generation !== clientGeneration) return false;
-    if (response.type === "account_limits_settings") {
-      patch({ accountLimitsSettings: response.settings, accountLimitsSettingsSaving: false });
-      return response.settings.refresh_interval === interval;
-    }
-    patch({ accountLimitsSettingsSaving: false });
-    return false;
-  } catch (error) {
-    if (generation !== clientGeneration) return false;
-    patch({
-      accountLimitsSettings: previous,
-      accountLimitsSettingsSaving: false,
-      accountLimitsSettingsError: toProtoError(error),
-    });
-    return false;
-  }
-}
-
 /** The Limits view's refresh: a fresh read of every account, plus the limit hits below it. */
 export function refreshAccountLimits(): void {
   void loadAccountLimits(true);
@@ -1244,20 +1162,6 @@ export async function failOver(
     patch({ actionError: toProtoError(error) });
   } finally {
     patch({ pending: { ...state.pending, [threadId]: undefined } });
-  }
-}
-
-export async function setAutoResumePolicy(policy: AutoResumePolicy): Promise<boolean> {
-  patch({ policySaving: true, policyError: null });
-  try {
-    await getClient().request({ type: "set_auto_resume_policy", policy });
-    await loadLimits();
-    return true;
-  } catch (error) {
-    patch({ policyError: toProtoError(error) });
-    return false;
-  } finally {
-    patch({ policySaving: false });
   }
 }
 
@@ -1447,10 +1351,5 @@ export const accountLimitsSettingsResource: ScopedResource<ScopedAccountLimitsSe
     const response = await client.request({ type: "set_account_limits_settings", settings });
     if (response.type !== "account_limits_settings") throw new Error(response.type);
     return { ...response.settings, editable, unsupported };
-  },
-  saved: (key, value) => {
-    if (key !== getAppState().focus) return;
-    const { editable: _editable, unsupported: _unsupported, ...settings } = value;
-    patch({ accountLimitsSettings: settings });
   },
 };

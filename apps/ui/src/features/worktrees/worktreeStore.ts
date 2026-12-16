@@ -40,13 +40,6 @@ export type WorktreeState = {
   outcomeSource: ReinClient | null;
   /** Set when a clear request itself failed, as opposed to skipping entries. */
   clearError: string | null;
-  /** This machine's defaults for new worktrees, once read. */
-  settings: WorktreeSettings | null;
-  /** The client that produced `settings`; null until loaded. */
-  settingsSource: ReinClient | null;
-  settingsLoading: boolean;
-  settingsSaving: boolean;
-  settingsError: ProtoError | null;
 };
 
 const initialState: WorktreeState = {
@@ -59,11 +52,6 @@ const initialState: WorktreeState = {
   outcome: null,
   outcomeSource: null,
   clearError: null,
-  settings: null,
-  settingsSource: null,
-  settingsLoading: false,
-  settingsSaving: false,
-  settingsError: null,
 };
 
 type Listener = () => void;
@@ -490,96 +478,6 @@ export function createWorktreeStore(clientOf: () => ReinClient) {
     patch({ outcome: null, outcomeSource: null, clearError: null });
   }
 
-  /** Reads this machine's defaults for new thread worktrees. */
-  async function loadWorktreeSettings(): Promise<void> {
-    const client = clientOf();
-    patch({ settingsLoading: true, settingsError: null });
-    try {
-      const response = await client.request(
-        { type: "get_worktree_settings" },
-        { timeoutMs: 15_000 },
-      );
-      // A machine switch rebuilt the client; these settings describe another
-      // host.
-      if (clientOf() !== client) {
-        patch({ settingsLoading: false });
-        return;
-      }
-      if (response.type !== "worktree_settings") {
-        patch({
-          settingsLoading: false,
-          ...(state.settingsSource === client ? {} : { settings: null }),
-        });
-        return;
-      }
-      patch({
-        settings: response.settings,
-        settingsSource: client,
-        settingsLoading: false,
-        settingsError: null,
-      });
-    } catch (error) {
-      if (clientOf() !== client) {
-        patch({ settingsLoading: false });
-        return;
-      }
-      patch({
-        settingsLoading: false,
-        settingsError: toProtoError(error),
-        ...(state.settingsSource === client ? {} : { settings: null }),
-      });
-    }
-  }
-
-  /**
-   * Saves this machine's defaults. Returns whether the daemon accepted them;
-   * a rejection is kept in `settingsError` so the page can word it.
-   */
-  async function saveWorktreeSettings(
-    settings: WorktreeSettings,
-    expectedClient?: ReinClient,
-  ): Promise<boolean> {
-    const client = clientOf();
-    if (
-      state.settingsSource === null ||
-      state.settingsSource !== client ||
-      (expectedClient !== undefined && expectedClient !== client)
-    ) {
-      patch({
-        settingsError: {
-          code: "conflict",
-          message: i18n.t("settings:worktrees.otherConnection.settings"),
-          hint: null,
-        },
-      });
-      return false;
-    }
-    patch({ settingsSaving: true, settingsError: null });
-    try {
-      const response = await client.request(
-        { type: "set_worktree_settings", settings },
-        { timeoutMs: 15_000 },
-      );
-      if (clientOf() !== client) {
-        patch({ settingsSaving: false });
-        return false;
-      }
-      if (response.type !== "worktree_settings") {
-        patch({ settingsSaving: false });
-        return false;
-      }
-      patch({ settings: response.settings, settingsSaving: false, settingsError: null });
-      return true;
-    } catch (error) {
-      if (clientOf() !== client) {
-        patch({ settingsSaving: false });
-        return false;
-      }
-      patch({ settingsSaving: false, settingsError: toProtoError(error) });
-      return false;
-    }
-  }
-
   /**
    * Reads the list on mount, again each time the connection returns, and again
    * when the stored rows came from a client that has since been replaced.
@@ -611,8 +509,6 @@ export function createWorktreeStore(clientOf: () => ReinClient) {
     loadWorktrees,
     clearWorktrees,
     dismissWorktreeOutcome,
-    loadWorktreeSettings,
-    saveWorktreeSettings,
     useWorktreeList,
     resetWorktreeStoreForTests,
   };
@@ -631,8 +527,6 @@ export const {
   loadWorktrees,
   clearWorktrees,
   dismissWorktreeOutcome,
-  loadWorktreeSettings,
-  saveWorktreeSettings,
   useWorktreeList,
   resetWorktreeStoreForTests,
 } = frontStore;

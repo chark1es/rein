@@ -88,9 +88,7 @@ const {
   getUsageState,
   loadAccountLimits,
   loadAccountLimitsIfStale,
-  loadAccountLimitsSettings,
   isNewerAccountLimits,
-  setAccountLimitsInterval,
   loadLimits,
   loadPrices,
   loadUsage,
@@ -110,7 +108,6 @@ const {
   setGroupBy,
   setModelMerges,
   resumeNow,
-  setAutoResumePolicy,
   setView,
   startUsageWatch,
   usagePageOpened,
@@ -351,22 +348,6 @@ describe("auto-resume actions", () => {
     expect(getUsageState().actionError?.message).toContain("already fired");
     expect(getUsageState().pending.thr_a).toBeUndefined();
   });
-
-  it("saves the policy and reports failure", async () => {
-    request.mockResolvedValueOnce({ type: "ack" });
-    const policy = {
-      failover: false,
-      max_wait_ms: 30 * 60_000,
-      prompt: "Continue.",
-      jitter_ms: 5_000,
-    };
-    expect(await setAutoResumePolicy(policy)).toBe(true);
-    expect(request).toHaveBeenCalledWith({ type: "set_auto_resume_policy", policy });
-
-    request.mockRejectedValueOnce(new Error("invalid policy"));
-    expect(await setAutoResumePolicy(policy)).toBe(false);
-    expect(getUsageState().policyError?.message).toContain("invalid policy");
-  });
 });
 
 function accountLimits(label: string): AccountLimitsReport {
@@ -426,8 +407,6 @@ describe("account limits", () => {
     expect(getUsageState().accountLimitsUnsupported).toBe(true);
     expect(getUsageState().accountLimitsError).toBeNull();
     expect(getUsageState().accountLimitsLoading).toBe(false);
-    await loadAccountLimitsSettings();
-    expect(getUsageState().accountLimitsSettingsError).toBeNull();
   });
 
   it("ignores an answer that arrives after a newer request's", async () => {
@@ -532,44 +511,6 @@ describe("live account limits", () => {
     expect(getUsageState().accountLimitsLoading).toBe(false);
   });
 
-  it("reads and changes the background interval", async () => {
-    request.mockResolvedValueOnce({
-      type: "account_limits_settings",
-      settings: { refresh_interval: "five_minutes" },
-    });
-    await loadAccountLimitsSettings();
-    expect(request).toHaveBeenLastCalledWith({ type: "get_account_limits_settings" });
-    expect(getUsageState().accountLimitsSettings?.refresh_interval).toBe("five_minutes");
-
-    request.mockResolvedValueOnce({
-      type: "account_limits_settings",
-      settings: { refresh_interval: "one_minute" },
-    });
-    expect(await setAccountLimitsInterval("one_minute")).toBe(true);
-    expect(request).toHaveBeenLastCalledWith({
-      type: "set_account_limits_settings",
-      settings: { refresh_interval: "one_minute" },
-    });
-    expect(getUsageState().accountLimitsSettings?.refresh_interval).toBe("one_minute");
-  });
-
-  it("keeps whether this connection may change the interval", async () => {
-    request.mockResolvedValueOnce({
-      type: "account_limits_settings",
-      settings: { refresh_interval: "five_minutes" },
-      editable: false,
-    });
-    await loadAccountLimitsSettings();
-    expect(getUsageState().accountLimitsSettingsEditable).toBe(false);
-    // An older daemon does not say: the picker stays on offer.
-    request.mockResolvedValueOnce({
-      type: "account_limits_settings",
-      settings: { refresh_interval: "five_minutes" },
-    });
-    await loadAccountLimitsSettings();
-    expect(getUsageState().accountLimitsSettingsEditable).toBe(true);
-  });
-
   it("forgets the report's freshness when a proxy profile changes, and reads again while the view is open", async () => {
     startUsageWatch();
     request.mockResolvedValue({ type: "account_limits", report: accountLimits("before") });
@@ -631,19 +572,6 @@ describe("live account limits", () => {
     pushed?.(report("older daemon", undefined, "2026-12-01T10:03:00Z"));
     expect(getUsageState().accountLimits?.sources[0]?.label).toBe("older daemon");
   });
-
-  it("goes back to the daemon's interval when the change is refused", async () => {
-    request.mockResolvedValueOnce({
-      type: "account_limits_settings",
-      settings: { refresh_interval: "five_minutes" },
-    });
-    await loadAccountLimitsSettings();
-    request.mockRejectedValueOnce(new Error("this device may not change settings"));
-    expect(await setAccountLimitsInterval("off")).toBe(false);
-    expect(getUsageState().accountLimitsSettings?.refresh_interval).toBe("five_minutes");
-    expect(getUsageState().accountLimitsSettingsError).not.toBeNull();
-    expect(getUsageState().accountLimitsSettingsSaving).toBe(false);
-  });
 });
 
 describe("switching machines", () => {
@@ -687,23 +615,16 @@ describe("switching machines", () => {
     expect(getUsageState().reportGeneration).toBeGreaterThan(first);
   });
 
-  it("forgets the old machine's report, freshness, capability and settings", async () => {
+  it("forgets the old machine's report, freshness and capability", async () => {
     request.mockResolvedValueOnce({
       type: "account_limits",
       report: stamped("a", "2026-12-01T10:05:00Z"),
     });
     await loadAccountLimits();
-    request.mockResolvedValueOnce({
-      type: "account_limits_settings",
-      settings: { refresh_interval: "one_minute" },
-    });
-    await loadAccountLimitsSettings();
-    expect(getUsageState().accountLimitsSettings).not.toBeNull();
 
     switchClient("b");
     expect(getUsageState().accountLimits).toBeNull();
     expect(getUsageState().accountLimitsLoadedAt).toBeNull();
-    expect(getUsageState().accountLimitsSettings).toBeNull();
 
     // Within the minute a fresh view would skip: B is asked anyway, and its
     // report stands even though B's clock is behind A's.

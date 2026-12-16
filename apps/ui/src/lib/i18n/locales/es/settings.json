@@ -1113,8 +1113,7 @@
       "kept_other": "Se conservan {{count}} espacios de trabajo de hilo; quítalos uno a uno."
     },
     "otherConnection": {
-      "list": "Esta lista pertenece a otra conexión. Actualízala primero.",
-      "settings": "Estos ajustes pertenecen a otra conexión. Vuelve a cargarlos primero."
+      "list": "Esta lista pertenece a otra conexión. Actualízala primero."
     }
   },
   "proxy": {
