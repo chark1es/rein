@@ -297,3 +297,133 @@ impl ThreadManager {
         moves
     }
 }
+
+impl ThreadManager {
+    pub(crate) async fn move_receipt(&self, key: &str) -> Result<Option<ThreadId>, ManagerError> {
+        self.inner
+            .journal
+            .list_imported_sources()
+            .await
+            .map(|claims| {
+                claims
+                    .into_iter()
+                    .find(|claim| claim.key == key)
+                    .map(|claim| claim.thread_id)
+            })
+            .map_err(|err| ManagerError::Internal(err.to_string()))
+    }
+
+    pub(crate) async fn accept_move(
+        &self,
+        key: &str,
+        project: &str,
+        snapshot: crate::thread_move_git::Snapshot,
+        conversation: Conversation,
+    ) -> Result<ThreadId, MoveFailure> {
+        use crate::worktrees::create::WorktreeBase;
+        if !self.thread_moves_enabled().await {
+            return Err(MoveFailure::Disabled);
+        }
+        if self.inner.harnesses.get(conversation.harness).is_none()
+            || conversation.harness == HarnessKind::Acp
+        {
+            return Err(MoveFailure::Harness);
+        }
+        if let Some(group) = &conversation.group {
+            group
+                .group()
+                .check()
+                .map_err(|_| MoveFailure::Interrupted)?;
+        }
+        let creator = self.inner.worktrees.get().ok_or(MoveFailure::Git)?;
+        let _admission = creator.admit().map_err(|_| MoveFailure::Interrupted)?;
+        let request = rein_protocol::WorktreeRequest::Named(snapshot.branch.clone());
+        let created = creator
+            .create_for_thread_from(
+                project,
+                &request,
+                "",
+                WorktreeBase::Moved(snapshot.head.clone()),
+            )
+            .await
+            .map_err(|_| MoveFailure::Git)?;
+        let path = created.path.clone();
+        let guard = WorktreeRollback(Some(created));
+        let workspace_path = path.to_str().ok_or(MoveFailure::Git)?.to_owned();
+        let identity = tokio::task::spawn_blocking(move || {
+            snapshot.restore(&path)?;
+            crate::worktrees::git::linked_identity(&path).ok_or(MoveFailure::Git)
+        })
+        .await
+        .map_err(|_| MoveFailure::Interrupted)??;
+        let thread_id = ThreadId::new_uuid_v7();
+        let now = self.now();
+        let meta = ThreadMeta {
+            thread_id: thread_id.clone(),
+            parent_thread_id: None,
+            subagent_id: None,
+            host: self.local_host(),
+            harness: conversation.harness,
+            agent_id: None,
+            title: conversation.title,
+            title_source: TitleSource::Prompt,
+            workspace_path,
+            model: conversation.model,
+            reported_model: None,
+            effort_named: Some(conversation.effort.is_some()),
+            runtime_mode: conversation.mode,
+            reasoning_effort: conversation.effort,
+            fast: conversation.fast,
+            advertised_models: Vec::new(),
+            model_fast: Default::default(),
+            worktree: Some(request),
+            created_at: conversation.created.min(now),
+            usage: Usage::default(),
+            context: None,
+            resume_id: None,
+            agent_fingerprint: None,
+            parked: None,
+            pending_rewind: None,
+            worktree_identity: Some(identity),
+            provider_turns: Default::default(),
+            queued: Vec::new(),
+            claimed: Vec::new(),
+            imported: None,
+            forked_from: None,
+            handoff_pending: true,
+            switch_generation: 0,
+            chat: false,
+            start_id: None,
+            previous_harnesses: Vec::new(),
+            side_chat_of: None,
+            restart: Default::default(),
+            group: conversation.group,
+            goal: None,
+            goal_controls: Vec::new(),
+            moves: crate::journal::ThreadMoves {
+                project: Some(project.to_owned()),
+                ..Default::default()
+            },
+        };
+        if !self.thread_moves_enabled().await {
+            return Err(MoveFailure::Disabled);
+        }
+        if self
+            .commit_history(
+                meta,
+                conversation.messages,
+                now,
+                key.to_owned(),
+                String::new(),
+                conversation.pinned,
+            )
+            .await
+            .map_err(|_| MoveFailure::Interrupted)?
+        {
+            guard.keep();
+            Ok(thread_id)
+        } else {
+            Err(MoveFailure::Interrupted)
+        }
+    }
+}

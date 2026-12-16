@@ -8826,7 +8826,6 @@ impl ThreadManager {
         let source_path = request.source_path.clone();
         let claim_path = source_path.clone();
         let source_key = request.source_key.clone();
-        let branch = crate::fs::git::branch(std::path::Path::new(&workspace_path));
         let meta = ThreadMeta {
             thread_id: thread_id.clone(),
             parent_thread_id: None,
@@ -8881,7 +8880,32 @@ impl ThreadManager {
             goal_controls: Vec::new(),
             moves: Default::default(),
         };
-        let mut state = ThreadState::new(created_at);
+        self.commit_history(
+            meta,
+            request.messages,
+            last_active,
+            source_key,
+            claim_path,
+            false,
+        )
+        .await
+    }
+
+    /// The source claim, transcript, settings and placement are one journal
+    /// transaction for both local imports and computer moves.
+    async fn commit_history(
+        &self,
+        meta: ThreadMeta,
+        messages: Vec<crate::journal::ImportedMessage>,
+        last_active: DateTime<Utc>,
+        source_key: String,
+        claim_path: String,
+        pinned: bool,
+    ) -> Result<bool, ManagerError> {
+        let now = self.now();
+        let thread_id = meta.thread_id.clone();
+        let branch = crate::fs::git::branch(Path::new(&meta.workspace_path));
+        let mut state = ThreadState::new(meta.created_at);
         state.last_activity = last_active;
         state.last_event_at = last_active;
         state.phase = rein_core::Phase::Completed {
@@ -8894,18 +8918,29 @@ impl ThreadManager {
         // importer does the same). Both facts are stored events, so a restart
         // keeps them. rein places it, not the person, so the settle is
         // `auto` and the summary never reports a move by hand.
-        let import_domain = vec![
-            ThreadEvent::Settled {
-                settled_at: last_active,
-                auto: true,
-                migrated: false,
-                at: now,
-            },
-            ThreadEvent::Visited { at: now },
-        ];
+        let import_domain = if meta.moves.project.is_some() {
+            let mut events = vec![ThreadEvent::Visited { at: now }];
+            if pinned {
+                events.push(ThreadEvent::Pinned {
+                    order_key: None,
+                    at: now,
+                });
+            }
+            events
+        } else {
+            vec![
+                ThreadEvent::Settled {
+                    settled_at: last_active,
+                    auto: true,
+                    migrated: false,
+                    at: now,
+                },
+                ThreadEvent::Visited { at: now },
+            ]
+        };
         let state = apply_all(state, &import_domain);
-        let mut wire = Vec::with_capacity(request.messages.len() + 1);
-        for message in &request.messages {
+        let mut wire = Vec::with_capacity(messages.len() + 1);
+        for message in &messages {
             let turn_id = TurnId::new_uuid_v7();
             let role = match message.role {
                 MessageRole::User => "user",
@@ -9021,12 +9056,12 @@ impl ThreadManager {
         let Some(seqs) = seqs else {
             return Ok(false);
         };
-        self.inner.broadcast(&thread_id, &wire, &seqs);
         self.inner
             .threads
             .lock()
             .await
             .insert(thread_id.as_str().to_owned(), handle);
+        self.inner.broadcast(&thread_id, &wire, &seqs);
         Ok(true)
     }
 
