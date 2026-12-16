@@ -93,7 +93,7 @@ export function ModelSelector({
   side = "top",
   align = "end",
   chordActive = false,
-  iconOnly = false,
+  trigger = "full",
 }: {
   providers: readonly ModelProvider[];
   /** The chosen provider's key. */
@@ -127,10 +127,12 @@ export function ModelSelector({
    */
   chordActive?: boolean;
   /**
-   * Shows only the harness logo and the chevron, as the phone composer's one
-   * row does (ADR-160); the model's name stays the trigger's accessible name.
+   * What the trigger shows: the logo, model, level and Fast (`full`); the
+   * logo and model (`name`); or the logo alone (`icon`), as the phone
+   * composer's rows do (ADR-160). The model's name is always its
+   * accessible name.
    */
-  iconOnly?: boolean;
+  trigger?: "full" | "name" | "icon";
 }) {
   const { t } = useTranslation(["composer", "common"]);
   const favorites = useModelFavorites();
@@ -331,9 +333,11 @@ export function ModelSelector({
         data-model-picker-trigger=""
         data-value={value}
       >
-        <span className="sr-only">{iconOnly ? `${label}: ${modelName}` : `${label}: `}</span>
+        <span className="sr-only">
+          {trigger === "icon" ? `${label}: ${modelName}` : `${label}: `}
+        </span>
         {current ? <HarnessIcon harness={current.harness} className="size-3.5" /> : null}
-        {iconOnly ? null : loading && !(value && current) ? (
+        {trigger === "icon" ? null : loading && !(value && current) ? (
           // A bar in the label's place, after the same 180 ms wait as every
           // placeholder; the wait sits on a wrapper so the bar keeps its pulse.
           <span className="q-skel-wait block" data-model-selector-loading="">
@@ -344,10 +348,10 @@ export function ModelSelector({
             {modelName}
           </span>
         )}
-        {effort !== null && !iconOnly ? (
+        {effort !== null && trigger === "full" ? (
           <span className="shrink-0 font-normal text-fg-3">{effortLabel(effort)}</span>
         ) : null}
-        {fast?.value && !iconOnly ? (
+        {fast?.value && trigger === "full" ? (
           <ZapIcon
             className="q-icon s14 shrink-0 fill-current"
             strokeWidth={1.5}

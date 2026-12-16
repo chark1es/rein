@@ -13340,9 +13340,10 @@ stop a turn or change the model, and its layout shifted as text came and went.
 
 ### Kept rein's own
 
-- **The model control is the thread's own picker** (`ThreadControls` and `ModelSelector`, which
-  gains an icon-only trigger whose accessible name is still the model), so no provider or model
-  logic is duplicated.
+- **The model control is the thread's own picker** (`ThreadControls` and `ModelSelector`, whose
+  trigger can show the harness's logo alone in the one row, or the logo and model name without the
+  reasoning level in the toolbar row; its accessible name is always the model), so no provider or
+  model logic is duplicated.
 - **The permission mode** goes in the toolbar row as its glyph only: at 360 px and 320 px it fits
   beside the model, which truncates first, without moving Send. It is not in the one row, where it
   would take the text's room.

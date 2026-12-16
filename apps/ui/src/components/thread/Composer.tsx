@@ -1259,7 +1259,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
             <div className="q-ph-tools">
               <ThreadControls
                 summary={summary}
-                compact={!phoneExpanded}
+                modelTrigger={phoneExpanded ? "name" : "icon"}
                 permission={phoneExpanded ? "icon" : "none"}
               />
               <DictationButton

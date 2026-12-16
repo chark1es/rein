@@ -94,12 +94,16 @@ function providerGroups(
  */
 export function ThreadControls({
   summary,
-  compact = false,
+  modelTrigger = "full",
   permission = "full",
 }: {
   summary: ThreadSummary;
-  /** The model shows as its harness's logo only (the phone's one row, ADR-160). */
-  compact?: boolean;
+  /**
+   * The model trigger: everything (`full`), its name without the level
+   * (`name`, the phone's toolbar row) or its harness's logo (`icon`, the
+   * phone's one row, ADR-160).
+   */
+  modelTrigger?: "full" | "name" | "icon";
   /**
    * The permission picker beside the model: with its mode's name when it
    * differs from the default (`full`), as its glyph alone (`icon`, the
@@ -327,7 +331,7 @@ export function ThreadControls({
         // The thread's picker answers the chords unless a new-thread draft
         // is open over it.
         chordActive={!newThreadOpen}
-        iconOnly={compact}
+        trigger={modelTrigger}
         label={t("controls.model")}
         providers={providers}
         provider={providerKey}
