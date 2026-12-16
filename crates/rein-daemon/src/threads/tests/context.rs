@@ -1,3 +1,4 @@
+use super::super::context as recovery;
 use super::*;
 
 fn completion(status: TurnStatus) -> HarnessEvent {
@@ -31,8 +32,8 @@ async fn context_overflow_retries_the_same_turn_once_with_history() {
         } else {
             vec![completion(TurnStatus::Completed)]
         };
-        let (harness, starts) =
-            FakeHarness::with_session_scripts(vec![first, second]).with_session_starts();
+        let (harness, starts) = FakeHarness::with_events(vec![]).with_session_starts();
+        let (harness, injector) = harness.with_event_injector();
         let (harness, prompts) = harness.with_sent_prompts();
         let manager = open_test_manager(harness, host.clone()).await;
         let mut events = manager.subscribe();
@@ -40,6 +41,14 @@ async fn context_overflow_retries_the_same_turn_once_with_history() {
             .create_thread(new_thread(host, dir.path(), "my request"))
             .await
             .unwrap();
+        assert!(wait_until(|| prompts.get().len() == 1).await);
+        for event in first {
+            injector.emit(event);
+        }
+        assert!(wait_until(|| prompts.get().len() == 2).await);
+        for event in second {
+            injector.emit(event);
+        }
         let mut notes = 0;
         let mut errors = Vec::new();
         let mut turns = 0;
@@ -55,7 +64,7 @@ async fn context_overflow_retries_the_same_turn_once_with_history() {
                         },
                     ..
                 } => {
-                    assert_eq!(text, super::super::context::NOTE);
+                    assert_eq!(text, recovery::NOTE);
                     notes += 1;
                 }
                 Event::Error { message, .. } => errors.push(message),
@@ -104,21 +113,26 @@ async fn context_overflow_respects_capacity_and_background_tasks() {
             }]
         };
         script.extend(overflow());
-        let (harness, starts) =
-            FakeHarness::with_session_scripts(vec![script]).with_session_starts();
+        let (harness, starts) = FakeHarness::with_events(vec![]).with_session_starts();
+        let (harness, injector) = harness.with_event_injector();
+        let (harness, prompts) = harness.with_sent_prompts();
         let manager = open_test_manager(harness, host.clone()).await;
         let mut events = manager.subscribe();
         let created = manager
             .create_thread(new_thread(host, dir.path(), "my request"))
             .await
             .unwrap();
+        assert!(wait_until(|| prompts.get().len() == 1).await);
+        for event in script {
+            injector.emit(event);
+        }
         let message = next_error(&mut events).await;
         assert_eq!(
             message,
             if busy {
-                super::super::context::BUSY
+                recovery::BUSY
             } else {
-                super::super::context::TOO_LARGE
+                recovery::TOO_LARGE
             }
         );
         assert_eq!(next_turn_status(&mut events).await, TurnStatus::Failed);
