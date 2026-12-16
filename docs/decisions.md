@@ -13465,3 +13465,25 @@ sidebar beside them.
 - A daemon without memory still hides Settings → Memory (ADR-085), so nothing new appears there.
 - Any later page that belongs to Settings joins `isSettingsRoute` rather than adding its own
   checks to the sidebar and the Esc handler.
+
+## ADR-173: Change several installed skills on the connected computer
+
+**Status:** Accepted. Extends ADR-130 and ADR-135.
+
+**Problem.** Changing a group of skills took one switch or removal confirmation per skill.
+Running the existing optimistic actions together could also undo a successful change on screen
+when a neighbouring action failed and restored its earlier inventory.
+
+**Decision.** The Skills list keeps a selection of registry IDs for one computer and filter.
+Only visible matches count. Delete asks once with a count and a short list of names. On a phone,
+Select makes row taps change the selection and shows each switch's state as text.
+
+A batch uses the same local daemon as a single switch or removal. Up to four existing
+`SkillsSetOn` or `SkillsRemove` requests can be in flight to cover relay latency. The daemon
+already serializes folder changes. A computer change stops the remaining requests and the old
+replies cannot update the new computer's list. Account sync carries changes as usual.
+
+**Consequences.** No wire change is needed. Each result stands on its own. The client applies
+confirmed changes together, coalesces inventory refreshes during the batch and leaves failed
+skills selected with their reasons. Per-harness choices, version comparisons and decisions about
+individual folders stay in their existing views.
