@@ -3,7 +3,7 @@ import type { AgentState, ThreadSummary } from "@/gen";
 import { i18n } from "@/lib/i18n";
 import type glyphCatalogue from "@/lib/i18n/locales/en/thread.json";
 import { isSettled, isUnread, isWorking } from "@/lib/inbox";
-import { isWaiting } from "@/lib/waits";
+import { canStopWaiting, isWaiting } from "@/lib/waits";
 
 /** A glyph label in the active language; it is also the glyph's hover title. */
 function label(key: keyof (typeof glyphCatalogue)["glyph"], values?: { tool: string }): string {
@@ -99,6 +99,30 @@ export function isTurnRunning(summary: ThreadSummary): boolean {
     summary.agent_state === "editing" ||
     summary.agent_state === "running_tool" ||
     summary.agent_state === "awaiting_approval"
+  );
+}
+
+/**
+ * Whether Stop is offered: the thread works (a running turn, one waiting on
+ * an approval, or a wait Stop can end) and its daemon can still be reached to
+ * stop it. A dropped connection (`stale`) or an unreachable host would only
+ * make Stop look like it worked. The header's Stop and the phone composer's
+ * Stop slot both ask this.
+ */
+export function canStopTurn(
+  summary: ThreadSummary,
+  reach: { stale: boolean; hostOnline: boolean },
+): boolean {
+  const working = isWorking(summary) || isTurnRunning(summary);
+  const unreachable =
+    summary.agent_state === "unreachable" ||
+    summary.agent_state === "error" ||
+    (working && !reach.hostOnline);
+  return (
+    working &&
+    !reach.stale &&
+    !unreachable &&
+    (!isWaiting(summary) || canStopWaiting(summary))
   );
 }
 
