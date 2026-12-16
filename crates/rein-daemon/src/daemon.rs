@@ -470,6 +470,8 @@ impl DaemonBuilder {
             .map_err(|error| anyhow::anyhow!("open thread manager: {error}"))?,
         );
 
+        let _ = terminals.threads.set(Arc::downgrade(&manager));
+
         // Thread worktrees use this machine's location and branch prefix, and
         // are created by the daemon that owns the project.
         let worktree_settings = Arc::new(
@@ -2422,11 +2424,42 @@ async fn watch_direct_pairing(
 /// The harness registry from `rein-harness` plugs in here once the Claude
 /// adapter lands; this function deliberately contains no fake adapter.
 pub async fn serve(config: Config) -> anyhow::Result<()> {
+    rein_harness::resources::initialize();
     // The one place a daemon manages the person's own skill folders.
     let daemon = DaemonBuilder::new(config)
         .with_skills_home(SkillsHome::User)
         .build()
         .await?;
+    // A tool allocation can fail while its harness stays alive. Surface
+    // that event on the owning thread without changing the turn lifecycle.
+    let manager = Arc::downgrade(&daemon.manager());
+    let (sender, mut notices) = tokio::sync::mpsc::channel(64);
+    rein_harness::resources::on_limit(move |family, reason| {
+        if sender
+            .try_send((rein_protocol::ThreadId::new(family), reason))
+            .is_err()
+        {
+            tracing::warn!("workload notice unavailable");
+        }
+    });
+    tokio::spawn(async move {
+        while let Some((id, reason)) = notices.recv().await {
+            let Some(manager) = manager.upgrade() else {
+                return;
+            };
+            let notice = rein_protocol::Event::Error {
+                thread_id: Some(id.clone()),
+                message: reason.into(),
+                hint: Some(
+                    "Check the command output and any files it changed before retrying".into(),
+                ),
+                retryable: false,
+            };
+            if let Err(error) = manager.append_wire_only(&id, vec![notice]).await {
+                tracing::debug!(%error, "could not append workload notice");
+            }
+        }
+    });
     let models = daemon.harness_models();
     let restart = daemon.host_updates().restart_signal();
     let bound = daemon.bind().await?;
@@ -2448,6 +2481,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         })
         .await?;
     if restart.requested() {
+        rein_harness::resources::shutdown();
         // This exit skips `main`'s own: end the git trees still running
         // first, as it would (ADR-099).
         let ended = crate::process_tree::end_running_trees();

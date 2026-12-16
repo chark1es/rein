@@ -493,6 +493,11 @@
     "savedFromLine": "{{time}} に保存したスレッドを表示中",
     "retrying": "再試行中",
     "lineBreak": "、",
+    "toast": {
+      "title": "{{name}} に再接続できません",
+      "titleUnnamed": "コンピューターに再接続できません",
+      "stillTrying": "rein は再試行を続けています"
+    },
     "actions": {
       "retry": "今すぐ再試行",
       "signIn": "サインイン",

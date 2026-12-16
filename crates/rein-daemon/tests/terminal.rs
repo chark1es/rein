@@ -49,6 +49,8 @@ async fn boot() -> TestDaemon {
 }
 
 async fn boot_with(configure: impl FnOnce(DaemonBuilder) -> DaemonBuilder) -> TestDaemon {
+    // Exercise the same gated shell launch as the packaged daemon.
+    rein_daemon::terminal::init_launcher(env!("CARGO_BIN_EXE_reind").into()).unwrap();
     let dir = tempfile::tempdir().expect("tempdir");
     let config = Config {
         data_dir: dir.path().to_path_buf(),
@@ -328,6 +330,82 @@ async fn host_id_for(daemon: &TestDaemon) -> HostId {
         ResponseBody::Hosts { hosts } => hosts[0].host_id.clone(),
         other => panic!("unexpected host response: {other:?}"),
     }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_interrupt_keeps_the_packaged_terminal_alive() {
+    // Synchronize with the real console. cmd can discard input sent during
+    // Ctrl+C handling, before it starts reading its next command line.
+    async fn expect(client: &mut Client, stream: u32, needle: &str) {
+        let mut output = String::new();
+        let mut answered = false;
+        let result = tokio::time::timeout(Duration::from_secs(8), async {
+            while !output.contains(needle) {
+                if client.binaries.is_empty() {
+                    if client
+                        .texts
+                        .iter()
+                        .any(|frame| matches!(frame, ServerFrame::TerminalEvent { .. }))
+                    {
+                        return false;
+                    }
+                    // Bound each read below pump's own idle timeout so the
+                    // assertion below can show the last received output.
+                    let _ = tokio::time::timeout(Duration::from_secs(2), client.pump()).await;
+                    continue;
+                }
+                let frame = client.binaries.pop_front().unwrap();
+                output.push_str(&String::from_utf8_lossy(&frame.payload));
+                if !answered && output.contains("\x1b[6n") {
+                    client.send_input(stream, b"\x1b[1;1R").await;
+                    answered = true;
+                }
+            }
+            true
+        })
+        .await;
+        assert!(
+            matches!(result, Ok(true)),
+            "expected {needle:?}, got {output:?}, result {result:?}"
+        );
+    }
+
+    let daemon = boot().await;
+    let host = host_id_for(&daemon).await;
+    let cwd = tempfile::tempdir().unwrap();
+    let mut client = Client::connect(&daemon).await;
+    client.hello().await;
+    let terminal = client
+        .open(
+            host,
+            &cwd.path().to_string_lossy(),
+            Some("cmd.exe"),
+            vec!["/d".into()],
+            80,
+            24,
+        )
+        .await;
+    client.attach(&terminal.terminal_id, 80, 24).await;
+    let stream = terminal.stream_id;
+    // The echoed commands cannot contain either the prompt or the result.
+    client.send_input(stream, b"prompt REIN$G\r").await;
+    expect(&mut client, stream, "REIN>").await;
+    client
+        .send_input(stream, b"ping.exe -n 30 127.0.0.1\r")
+        .await;
+    expect(&mut client, stream, "TTL=").await;
+    client.send_input(stream, b"\x03").await;
+    expect(&mut client, stream, "REIN>").await;
+    client.send_input(stream, b"set /a 123+456\r").await;
+    expect(&mut client, stream, "579").await;
+    client
+        .request(ClientRequest::TerminalClose {
+            terminal_id: terminal.terminal_id,
+        })
+        .await
+        .expect("close terminal");
+    daemon.stop().await;
 }
 
 #[tokio::test]
@@ -2272,8 +2350,8 @@ async fn another_legacy_viewer_cannot_reset_the_owner() {
 }
 
 /// Closing a terminal hangs up the shell, which forwards SIGHUP to its jobs.
-/// A job that put itself in another session survives, and so does one whose
-/// `nohup` explicitly ignores the hangup.
+/// After the grace period all managed jobs must stop, even those ignoring
+/// the hangup. A sampler can miss a job that detached before observation.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn closing_a_terminal_ends_background_jobs() {
@@ -2359,7 +2437,7 @@ async fn closing_a_terminal_ends_background_jobs() {
     let bg = read_pid(&cwd_path.join("bg.pid")).await;
     assert!(process_running(bg), "background job did not start");
 
-    // `nohup` ignores the hangup, so only the person may end it.
+    // `nohup` ignores the hangup but stays in the managed tree.
     client
         .send_input(
             terminal.stream_id,
@@ -2368,6 +2446,11 @@ async fn closing_a_terminal_ends_background_jobs() {
         .await;
     let nohup_job = read_pid(&cwd_path.join("nohup.pid")).await;
     assert!(process_running(nohup_job), "nohup job did not start");
+    let kernel_managed = std::fs::read_to_string(format!("/proc/{nohup_job}/cgroup"))
+        .is_ok_and(|s| s.contains("/rein-workloads/"));
+    if std::env::var_os("REIN_TEST_REQUIRE_CGROUP").is_some() {
+        assert!(kernel_managed, "terminal missing from workload cgroup");
+    }
 
     // A job that moved itself into another session has left the terminal.
     let has_setsid = std::process::Command::new("setsid")
@@ -2419,15 +2502,16 @@ async fn closing_a_terminal_ends_background_jobs() {
     if let Some(pid) = hup_first {
         wait_until_gone("the HUP-before-TERM job", pid).await;
     }
-    for survivor in [Some(nohup_job), detached].into_iter().flatten() {
-        assert!(
-            process_running(survivor),
-            "a job that ignored or left the hangup must survive the terminal"
-        );
-        let _ = std::process::Command::new("kill")
-            .args(["-9", &survivor.to_string()])
-            .status();
-        wait_until_gone("a detached job", survivor).await;
+    wait_until_gone("the nohup job", nohup_job).await;
+    if let Some(pid) = detached {
+        // setsid can fork and reparent before the sampler observes the
+        // intermediate process. A kernel group cannot lose it this way.
+        if !kernel_managed && process_running(pid) {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .status();
+        }
+        wait_until_gone("a detached job", pid).await;
     }
     daemon.stop().await;
 }

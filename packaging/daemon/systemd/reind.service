@@ -10,6 +10,8 @@ PartOf=graphical-session.target
 
 [Service]
 Type=simple
+# reind keeps control services outside the capped workload subtree.
+Delegate=cpu memory
 ExecStart=%h/.local/bin/reind serve
 Environment=REIN_DATA_DIR=%h/.local/share/rein
 Environment=REIN_BIND=127.0.0.1:47800

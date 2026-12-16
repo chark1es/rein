@@ -1,0 +1,542 @@
+//! Nested jobs, assigned outermost first while the leader is suspended.
+//! Never retry outside the jobs. The leaf alone owns cancellation.
+use super::{
+    Budget, Limits, Tree, device, io,
+    process_job::{Job, resume},
+};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::ptr::null_mut;
+use windows_sys::Win32::{
+    Foundation::{HANDLE, INVALID_HANDLE_VALUE},
+    System::{
+        IO::{CreateIoCompletionPort, GetQueuedCompletionStatus},
+        JobObjects::*,
+        ProcessStatus::{
+            GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
+            PROCESS_MEMORY_COUNTERS_EX,
+        },
+        SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
+        SystemServices::JOB_OBJECT_MSG_JOB_MEMORY_LIMIT,
+        Threading::{
+            GetCurrentProcess, GetProcessHandleCount, OpenProcess, PROCESS_QUERY_INFORMATION,
+            PROCESS_VM_READ,
+        },
+    },
+};
+
+fn memory() -> io::Result<MEMORYSTATUSEX> {
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: initialized structure with its length set.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(status)
+}
+
+pub(super) fn capacity() -> io::Result<Limits> {
+    let status = memory()?;
+    Ok(Limits {
+        cpu: std::thread::available_parallelism().map_or(1, usize::from) as u64 * 1000,
+        bytes: status.ullTotalPhys.min(status.ullTotalPageFile),
+    })
+}
+
+pub(super) fn available() -> Option<u64> {
+    let status = memory().ok()?;
+    Some(status.ullAvailPhys.min(status.ullAvailPageFile))
+}
+
+pub(super) struct Group {
+    job: Job,
+    port: Option<OwnedHandle>,
+}
+
+fn set<T>(job: &Job, class: JOBOBJECTINFOCLASS, value: &T) -> io::Result<()> {
+    // SAFETY: the callers pair each information class with its Win32 structure.
+    if unsafe {
+        SetInformationJobObject(
+            job.0,
+            class,
+            std::ptr::from_ref(value).cast(),
+            size_of::<T>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::other(format!(
+            "Windows could not apply job limit {class}: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
+fn query<T: Default>(job: &Job, class: JOBOBJECTINFOCLASS) -> Option<T> {
+    let mut value = T::default();
+    // SAFETY: the two callers use the matching structure and its full size.
+    let ok = unsafe {
+        QueryInformationJobObject(
+            job.0,
+            class,
+            (&raw mut value).cast(),
+            size_of::<T>() as u32,
+            null_mut(),
+        )
+    };
+    (ok != 0).then_some(value)
+}
+
+const MEMORY_LIMIT: &str = "Windows denied a workload memory allocation. Reduce parallelism or close other workloads and retry";
+
+impl Group {
+    fn limited(limits: Limits, parent: Limits) -> io::Result<Self> {
+        let job = Job::new(true).ok_or_else(io::Error::last_os_error)?;
+        let mut memory = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        memory.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_JOB_MEMORY;
+        memory.JobMemoryLimit = limits.bytes.try_into().unwrap_or(usize::MAX);
+        set(&job, JobObjectExtendedLimitInformation, &memory)?;
+        // Nested CpuRate is relative to the capped parent, in 1/100 percent.
+        let cpu = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+            ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+            Anonymous: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 {
+                CpuRate: (limits.cpu * 10000 / parent.cpu) as u32,
+            },
+        };
+        set(&job, JobObjectCpuRateControlInformation, &cpu)?;
+        // SAFETY: INVALID_HANDLE_VALUE creates a standalone port, owned here.
+        let handle = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let port = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let association = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+            CompletionKey: null_mut(),
+            CompletionPort: handle,
+        };
+        set(
+            &job,
+            JobObjectAssociateCompletionPortInformation,
+            &association,
+        )?;
+        Ok(Self {
+            job,
+            port: Some(port),
+        })
+    }
+
+    pub(super) fn device(budget: Budget) -> io::Result<Self> {
+        Self::limited(budget.device, budget.host)
+    }
+    pub(super) fn pressure(&self, _: Budget) -> bool {
+        // GlobalMemoryStatusEx supplies physical and commit headroom.
+        false
+    }
+    pub(super) fn backend(&self) -> &'static str {
+        "nested Windows jobs"
+    }
+    pub(super) fn family(&self, budget: Budget) -> io::Result<Self> {
+        Self::limited(budget.family, budget.device)
+    }
+    pub(super) fn leaf(&self) -> io::Result<Self> {
+        Ok(Self {
+            job: Job::new(true).ok_or_else(io::Error::last_os_error)?,
+            port: None,
+        })
+    }
+
+    pub(super) fn end(&self) {
+        self.job.terminate()
+    }
+
+    fn drain(&self, family: Option<&str>) {
+        let Some(port) = &self.port else { return };
+        let mut unresolved = false;
+        // Bound the work done by a supervisor even under process churn.
+        for _ in 0..1024 {
+            let (mut code, mut key, mut data) = (0, 0, null_mut());
+            // SAFETY: a live port and valid outputs. Job data encodes an
+            // integer pid, never dereferenced as an OVERLAPPED pointer.
+            if unsafe {
+                GetQueuedCompletionStatus(port.as_raw_handle(), &mut code, &mut key, &mut data, 0)
+            } == 0
+            {
+                break;
+            }
+            if code == JOB_OBJECT_MSG_JOB_MEMORY_LIMIT {
+                // The session polling this port may be a sibling of the
+                // offending terminal. Attribute only to a verified member.
+                let process = open_process(data as usize as u32);
+                let owner = device().ok().and_then(|device| {
+                    let trees = super::lock(&device.live).trees.clone();
+                    let mut candidates = trees
+                        .iter()
+                        .filter_map(std::sync::Weak::upgrade)
+                        .filter(|tree| family.is_none_or(|id| tree.family.id == id));
+                    if let Some(process) = process {
+                        candidates.find(|tree| tree.group.contains(&process))
+                    } else {
+                        // A short-lived worker can already be gone. Only
+                        // infer a launch when the family has a single leaf.
+                        family?;
+                        let first = candidates.next()?;
+                        candidates.next().is_none().then_some(first)
+                    }
+                });
+                if let Some(owner) = owner {
+                    owner.hit(MEMORY_LIMIT);
+                } else {
+                    unresolved = true;
+                }
+                tracing::warn!(target: "rein_daemon::resources",
+                    family,
+                    pid = data as usize,
+                    "Windows denied a workload memory allocation"
+                );
+            }
+        }
+        if unresolved && let (Some(id), Some(report)) = (family, super::REPORTER.get()) {
+            report(id, MEMORY_LIMIT);
+        }
+    }
+
+    pub(super) fn check(&self, tree: &Tree) {
+        tree.family.group.drain(Some(&tree.family.id));
+        if let Ok(device) = device() {
+            device.group.drain(None);
+        }
+    }
+
+    fn contains(&self, process: &OwnedHandle) -> bool {
+        let mut member = 0;
+        // SAFETY: both handles are owned and the output is writable.
+        unsafe {
+            IsProcessInJob(process.as_raw_handle(), self.job.0, &mut member) != 0 && member != 0
+        }
+    }
+
+    pub(super) fn report(&self, tree: &Tree) {
+        let worker = open_process(tree.pid.load(super::Ordering::Acquire))
+            .filter(|process| self.contains(process))
+            .and_then(|process| process_stats(process.as_raw_handle()));
+        let memory: Option<JOBOBJECT_EXTENDED_LIMIT_INFORMATION> =
+            query(&self.job, JobObjectExtendedLimitInformation);
+        let cpu: Option<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION> =
+            query(&self.job, JobObjectBasicAccountingInformation);
+        tracing::info!(target: "rein_daemon::resources", family = %tree.family.id, pid = tree.pid.load(super::Ordering::Acquire),
+            worker_private_bytes = worker.map(|s| s.0), worker_handles = worker.map(|s| s.1),
+            peak_commit_bytes = memory.map(|m| m.PeakJobMemoryUsed as u64),
+            processes = cpu.map(|c| c.ActiveProcesses),
+            cpu_ms = cpu.map(|c| (c.TotalUserTime + c.TotalKernelTime) / 10000),
+            "workload job usage");
+    }
+}
+
+impl Tree {
+    /// Attach either a suspended harness or a waiting PTY trampoline.
+    /// The caller owns the live child and must kill it on any error.
+    pub fn attach(&self, pid: u32, process: Option<RawHandle>, suspended: bool) -> io::Result<()> {
+        let process = process.ok_or_else(|| io::Error::other("missing Windows process handle"))?;
+        for group in [&device()?.group, &self.family.group, &self.group] {
+            if !group.job.assign(process) {
+                return Err(io::Error::other(format!(
+                    "Windows could not enforce Rein's job limits: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+        }
+        self.started(pid)?;
+        if suspended {
+            resume(pid)?
+        }
+        Ok(())
+    }
+}
+
+fn open_process(pid: u32) -> Option<OwnedHandle> {
+    // SAFETY: a successful call returns one owned kernel handle.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid);
+        (!handle.is_null()).then(|| OwnedHandle::from_raw_handle(handle))
+    }
+}
+
+fn process_stats(process: HANDLE) -> Option<(u64, u32)> {
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+    let size = size_of_val(&counters) as u32;
+    let mut handles = 0;
+    // SAFETY: a live process handle and two valid output buffers.
+    unsafe {
+        if K32GetProcessMemoryInfo(process, (&raw mut counters).cast(), size) == 0
+            || GetProcessHandleCount(process, &mut handles) == 0
+        {
+            return None;
+        }
+    }
+    Some((counters.PrivateUsage as u64, handles))
+}
+
+pub(super) fn diagnostics(trees: usize) {
+    // SAFETY: the current process pseudo-handle needs no close.
+    let daemon = process_stats(unsafe { GetCurrentProcess() });
+    let mut info = PERFORMANCE_INFORMATION::default();
+    // SAFETY: a sized Win32 output structure.
+    if unsafe { GetPerformanceInfo(&mut info, size_of::<PERFORMANCE_INFORMATION>() as u32) } != 0 {
+        tracing::info!(target: "rein_daemon::resources", trees, daemon_handles = daemon.map(|d| d.1), daemon_private_bytes = daemon.map(|d| d.0),
+            available_bytes = (info.PhysicalAvailable * info.PageSize) as u64,
+            commit_limit_bytes = (info.CommitLimit * info.PageSize) as u64,
+            committed_bytes = (info.CommitTotal * info.PageSize) as u64,
+            "daemon resource sample");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+
+    fn worker(mode: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "windows::tests::sleeping_worker"])
+            .env("REIN_TEST_JOB_WORKER", mode)
+            .stdout(Stdio::null());
+        command
+    }
+
+    #[test]
+    fn sleeping_worker() {
+        match std::env::var("REIN_TEST_JOB_WORKER").as_deref() {
+            Ok("leader") => {
+                worker("child").status().unwrap();
+            }
+            Ok("child") => std::thread::sleep(Duration::from_secs(8)),
+            Ok("cpu") => {
+                let until = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < until {
+                    std::hint::spin_loop();
+                }
+            }
+            Ok("allocation") => {
+                // Request more commit than the entire test job permits.
+                // Never touch the pages, even if a broken cap allows it.
+                let mut bytes = Vec::<u8>::new();
+                assert!(bytes.try_reserve_exact(32 * 1024 * 1024).is_err());
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn nested_cpu_rate_limits_measured_worker_time() {
+        // Scale down to a 0.4-core parent. The same 6250 child rate used
+        // in production should deliver 0.25 cores. An absolute 62.5% rate
+        // would leave only the parent binding, even on a single-core host.
+        let host = capacity().unwrap();
+        let parent = Limits {
+            cpu: 400,
+            bytes: 128 * super::super::MIB,
+        };
+        let outer = Group::limited(parent, host).unwrap();
+        let family = Group::limited(
+            Limits {
+                cpu: 250,
+                bytes: 96 * super::super::MIB,
+            },
+            parent,
+        )
+        .unwrap();
+        let leaf = family.leaf().unwrap();
+        let mut child = worker("cpu")
+            .creation_flags(CREATE_SUSPENDED)
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        if ![&outer, &family, &leaf]
+            .iter()
+            .all(|g| g.job.assign(child.as_raw_handle()))
+            || resume(child.id()).is_err()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("failed to launch CPU worker inside nested jobs");
+        }
+        assert!(child.wait().unwrap().success());
+        let elapsed = start.elapsed();
+        let accounting = query::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>(
+            &family.job,
+            JobObjectBasicAccountingInformation,
+        )
+        .unwrap();
+        // Job time is in 100 ns units. Allow room for scheduling intervals
+        // and shared CI runner contention without accepting the parent rate.
+        let seconds = (accounting.TotalKernelTime + accounting.TotalUserTime) as f64 / 10_000_000.0;
+        let cores = seconds / elapsed.as_secs_f64();
+        eprintln!(
+            "Nested Windows CPU cap: {seconds:.3} CPU seconds in {elapsed:?} ({cores:.3} cores)"
+        );
+        assert!(
+            (0.05..0.34).contains(&cores),
+            "expected a quarter core, measured {cores:.3}"
+        );
+    }
+
+    #[test]
+    fn windows_refuses_an_allocation_beyond_the_job_commit_limit() {
+        let host = capacity().unwrap();
+        let group = Group::limited(
+            Limits {
+                cpu: host.cpu / 2,
+                bytes: 24 * 1024 * 1024,
+            },
+            host,
+        )
+        .unwrap();
+        let mut child = worker("allocation")
+            .creation_flags(CREATE_SUSPENDED)
+            .spawn()
+            .unwrap();
+        if !group.job.assign(child.as_raw_handle()) || resume(child.id()).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("failed to launch allocation test worker in a job");
+        }
+        assert!(child.wait().unwrap().success());
+    }
+
+    fn launch(id: &str) -> (std::sync::Arc<Tree>, Child) {
+        let tree = Tree::prepare(id).unwrap();
+        let mut child = worker("leader")
+            .creation_flags(CREATE_SUSPENDED)
+            .spawn()
+            .unwrap();
+        if let Err(error) = tree.attach(child.id(), Some(child.as_raw_handle()), true) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("failed to attach test process: {error}");
+        }
+        (tree, child)
+    }
+
+    fn active(group: &Group) -> u32 {
+        query::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>(
+            &group.job,
+            JobObjectBasicAccountingInformation,
+        )
+        .unwrap()
+        .ActiveProcesses
+    }
+
+    // The Windows CI runner supplies the repository's version of
+    // playwright-core and its preinstalled Chrome. No network navigation.
+    #[test]
+    fn windows_browser_workers_join_the_thread_job() {
+        if std::env::var_os("REIN_TEST_PLAYWRIGHT").is_none() {
+            return;
+        }
+        let tree = Tree::prepare("browser-test").unwrap();
+        let mut child = Command::new("node")
+            .args([
+                "-e",
+                r#"
+                (async () => {
+                    const { chromium } = require('playwright-core');
+                    const browser = await chromium.launch({ channel: 'chrome', timeout: 15000 });
+                    try {
+                        const page = await browser.newPage();
+                        await page.setContent('<title>Rein test</title>');
+                        if (await page.title() !== 'Rein test') throw Error('renderer failed');
+                    } finally {
+                        await browser.close();
+                    }
+                })().catch(error => { console.error(error); process.exit(1); });
+            "#,
+            ])
+            .creation_flags(CREATE_SUSPENDED)
+            .spawn()
+            .unwrap();
+        if let Err(error) = tree.attach(child.id(), Some(child.as_raw_handle()), true) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("failed to attach browser driver: {error}");
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                tree.end();
+                let _ = child.wait();
+                panic!("browser driver timed out");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success());
+        // Cumulative membership includes short-lived browser workers.
+        for group in [&tree.group, &tree.family.group] {
+            let stats = query::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>(
+                &group.job,
+                JobObjectBasicAccountingInformation,
+            )
+            .unwrap();
+            assert!(
+                stats.TotalProcesses >= 3,
+                "expected driver, browser and workers"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_jobs_count_descendants_and_cancel_one_leaf() {
+        let (one, mut a) = launch("one");
+        let (sibling, mut b) = launch("one");
+        let (two, mut c) = launch("two");
+        let d = device().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while active(&d.group) < 6 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(active(&one.family.group), 4);
+        assert_eq!(active(&two.family.group), 2);
+        // Windows returns the enforced job commit ceiling in whole pages.
+        let mut info = PERFORMANCE_INFORMATION::default();
+        // SAFETY: a sized Win32 output structure.
+        assert_ne!(
+            unsafe { GetPerformanceInfo(&mut info, size_of::<PERFORMANCE_INFORMATION>() as u32) },
+            0
+        );
+        let page = info.PageSize as u64;
+        for (group, limits, rate) in [
+            (&d.group, d.budget.device, 8000),
+            // The child job's rate is relative to the 80% parent.
+            (&one.family.group, d.budget.family, 6250),
+        ] {
+            let memory: JOBOBJECT_EXTENDED_LIMIT_INFORMATION =
+                query(&group.job, JobObjectExtendedLimitInformation).unwrap();
+            assert_eq!(memory.JobMemoryLimit as u64, limits.bytes / page * page);
+            let cpu: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION =
+                query(&group.job, JobObjectCpuRateControlInformation).unwrap();
+            assert_ne!(cpu.ControlFlags & JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, 0);
+            // SAFETY: CpuRate is the active union member for HARD_CAP.
+            assert_eq!(unsafe { cpu.Anonymous.CpuRate }, rate);
+        }
+        one.end();
+        assert!(!a.wait().unwrap().success());
+        while active(&one.group) != 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(active(&d.group), 4);
+        sibling.end();
+        two.end();
+        assert!(!b.wait().unwrap().success());
+        assert!(!c.wait().unwrap().success());
+    }
+}

@@ -493,6 +493,11 @@
     "savedFromLine": "正在显示 {{time}} 保存的对话",
     "retrying": "正在重试",
     "lineBreak": "，",
+    "toast": {
+      "title": "无法重新连接 {{name}}",
+      "titleUnnamed": "无法重新连接你的电脑",
+      "stillTrying": "rein 会继续重试"
+    },
     "actions": {
       "retry": "立即重试",
       "signIn": "登录",
