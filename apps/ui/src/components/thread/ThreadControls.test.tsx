@@ -459,7 +459,7 @@ describe("ThreadControls", () => {
     expect(document.activeElement).toBe(custom);
     rerender(<ThreadControls summary={summary({ model: "alias", models: ["alias-long"] })} />);
     const selected = screen.getByRole("option", { name: /^alias(?!-)/ });
-    expect(document.activeElement).toBe(selected);
+    await waitFor(() => expect(document.activeElement).toBe(selected));
     expect(selected.getAttribute("aria-checked")).toBe("true");
     expect(search.getAttribute("aria-activedescendant")).toBe(selected.id);
     expect(screen.getByDisplayValue("alias")).toBe(search);

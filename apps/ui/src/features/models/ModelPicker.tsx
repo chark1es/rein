@@ -156,7 +156,13 @@ export function ModelPickerList({
     followCustom.current = false;
     if (selectedItem && typed === value) {
       command.setValue(selectedItem);
-      selectedRow.current?.focus({ preventScroll: true });
+      // Command initially hides a new row until it has applied the filter.
+      const row = selectedRow.current;
+      queueMicrotask(() => {
+        if (row?.isConnected && document.activeElement === document.body) {
+          row.focus({ preventScroll: true });
+        }
+      });
     }
   }, [command, selectedItem, typed, value]);
 
