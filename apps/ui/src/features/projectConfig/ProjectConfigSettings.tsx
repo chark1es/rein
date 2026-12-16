@@ -66,6 +66,8 @@ function hostOf(key: string): string {
  */
 export const projectDefaultsResource: ScopedResource<ProjectConfigDefaults> = {
   id: "project-config-defaults",
+  // Sends only the changed fields: no fresh read needed first.
+  partial: true,
   // Asked once its hello named its host: the requests name it.
   supported: (slice, client) => client?.projectConfig === true && slice.localHostId !== null,
   read: async (client, key) =>
@@ -351,7 +353,7 @@ export function ProjectConfigSettings() {
               />
             </div>
           </div>
-          <OutdatedNote computers={scoped.outdated} />
+          <OutdatedNote computers={scoped.outdated} unreadable={scoped.unreadable} />
         </div>
       ) : null}
 

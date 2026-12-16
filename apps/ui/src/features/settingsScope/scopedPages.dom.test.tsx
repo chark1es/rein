@@ -297,6 +297,40 @@ describe("Settings → Threads under the Settings scope", () => {
   });
 });
 
+describe("a scoped page opened again", () => {
+  it("shows a value another device changed meanwhile, and a write carries it", async () => {
+    const atlas = daemon("atlas", lifecycle({ auto_settle_after_days: 7 }));
+    act(() => setSettingsScope({ kind: "computer", key: "atlas", name: "atlas" }));
+    const first = render(<AutoSettleSettings />);
+    const days = (await screen.findByRole("spinbutton", {
+      name: "Days before settling",
+    })) as HTMLInputElement;
+    expect(days.value).toBe("7");
+    first.unmount();
+
+    // Another device sets 30 days on atlas while Settings is closed.
+    await atlas.request({
+      type: "set_thread_lifecycle_settings",
+      settings: lifecycle({ auto_settle_after_days: 30 }),
+    });
+    atlas.sent.length = 0;
+
+    render(<AutoSettleSettings />);
+    await waitFor(() =>
+      expect(
+        (screen.getByRole("spinbutton", { name: "Days before settling" }) as HTMLInputElement)
+          .value,
+      ).toBe("30"),
+    );
+    fireEvent.click(screen.getByRole("switch", { name: "Keep threads with a pull request" }));
+    await waitFor(() => expect(sets(atlas, "set_thread_lifecycle_settings")).toHaveLength(1));
+    expect(sets(atlas, "set_thread_lifecycle_settings")[0]?.settings).toMatchObject({
+      auto_settle_after_days: 30,
+      keep_pull_requests: true,
+    });
+  });
+});
+
 describe("Settings → Auto-resume under the Settings scope", () => {
   it("saves the policy on the chosen computer only", async () => {
     const atlas = daemon("atlas", lifecycle({}));

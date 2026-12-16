@@ -1429,6 +1429,8 @@ export type ScopedAccountLimitsSettings = AccountLimitsSettings & {
 
 export const accountLimitsSettingsResource: ScopedResource<ScopedAccountLimitsSettings> = {
   id: "account-limits-settings",
+  // Sends only the changed fields: no fresh read needed first.
+  partial: true,
   supported: () => true,
   read: async (client) => {
     try {

@@ -22,6 +22,8 @@ function hostOf(key: string): string {
  */
 export const managedFolderResource: ScopedResource<ProjectSettings> = {
   id: "project-settings",
+  // Sends only the changed fields: no fresh read needed first.
+  partial: true,
   supported: (slice) => slice.localHostId !== null,
   read: async (client, key) => {
     // Typed loosely on the client, as the clone store sends it.

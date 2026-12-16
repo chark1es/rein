@@ -425,6 +425,8 @@ function toolSwitches(response: ResponseBody): ToolSwitches {
  */
 export const agentToolsResource: ScopedResource<ToolSwitches> = {
   id: "agent-tools",
+  // Sends only the changed fields: no fresh read needed first.
+  partial: true,
   supported: () => true,
   read: async (client) =>
     toolSwitches(
@@ -458,6 +460,8 @@ function tunnelSetting(response: ResponseBody): TunnelSetting {
 
 export const previewTunnelResource: ScopedResource<TunnelSetting> = {
   id: "preview-tunnel",
+  // Sends only the changed fields: no fresh read needed first.
+  partial: true,
   // A daemon that never said it serves local servers has no tunnel to set.
   supported: (_slice, client) => client?.localServers === true,
   read: async (client) =>

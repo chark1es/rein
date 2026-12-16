@@ -1798,6 +1798,8 @@
     "skipped_other": "{{computers}} 未连接，保留各自的设置。",
     "unreachable": "无法连接 {{computer}}。在它重新连接前，无法读取或更改它的设置。",
     "outdated_other": "{{computers}} 需要更新才能使用这些设置，因此保留各自的设置。",
-    "notSaved_other": "未能在 {{computers}} 上保存"
+    "notSaved_other": "未能在 {{computers}} 上保存",
+    "notReached": "当前未连接。",
+    "unreadable_other": "无法读取 {{computers}} 上的这些设置。更改仍会在那里尝试，失败时会指明。"
   }
 }

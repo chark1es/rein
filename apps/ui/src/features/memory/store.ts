@@ -633,6 +633,8 @@ export async function sendMemoryTo(
  */
 export const memorySettingsResource: ScopedResource<ScopedMemorySettings> = {
   id: "memory-settings",
+  // Sends only the changed fields: no fresh read needed first.
+  partial: true,
   supported: () => true,
   read: async (client) => memoryView(await sendMemoryTo(client, { type: "get_settings" })),
   write: async (client, _next, patch) => {

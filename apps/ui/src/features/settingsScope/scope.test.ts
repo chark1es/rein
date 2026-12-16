@@ -194,7 +194,61 @@ describe("a scoped write", () => {
     // While orion has not answered, its value already shows the change; atlas's does not.
     expect(scopedValue(resource, "orion")).toEqual({ days: 30, keep: true });
     expect(scopedValue(resource, "atlas")).toEqual({ days: 7, keep: false });
+    // The write follows a fresh read of orion's value.
+    await vi.waitFor(() => expect(orion.sent.some((body) => body.type === "set")).toBe(true));
     release();
     expect(await saving).toBe(true);
+  });
+
+  it("builds a write on what the computer stores now, not on what was read earlier", async () => {
+    const atlasStored = { days: 7, keep: false };
+    const atlas = serve("atlas", atlasStored);
+    await loadScoped(resource, "atlas");
+    // Another device changes atlas after this page read it.
+    atlasStored.days = 30;
+    await saveScoped(resource, [computer("atlas")], { keep: true });
+    expect(atlas.sent.at(-1)).toEqual({ type: "set", next: { days: 30, keep: true } });
+  });
+
+  it("waits for a computer still being read, then writes on its own value", async () => {
+    serve("atlas", { days: 7, keep: false });
+    let answer: (value: Settings) => void = () => undefined;
+    const orion = {
+      sent: [] as { type: string; [key: string]: unknown }[],
+      request: (body: { type: string; next?: Settings }) => {
+        orion.sent.push(body);
+        if (body.type === "get") return new Promise((resolve) => (answer = resolve));
+        return Promise.resolve(body.next);
+      },
+    };
+    fake.clients.orion = orion as never;
+    await loadScoped(resource, "atlas");
+    // orion has not answered its read when the change is made.
+    const saving = saveScoped(resource, [computer("atlas"), computer("orion")], { keep: true });
+    await vi.waitFor(() =>
+      expect(orion.sent.filter((body) => body.type === "get")).toHaveLength(1),
+    );
+    answer({ days: 14, keep: false });
+    expect(await saving).toBe(true);
+    expect(orion.sent.at(-1)).toEqual({ type: "set", next: { days: 14, keep: true } });
+  });
+
+  it("names a computer it could not read at save time instead of skipping it", async () => {
+    serve("atlas", { days: 7, keep: false });
+    fake.clients.orion = {
+      sent: [],
+      request: () => Promise.reject(new Error("connection reset")),
+    } as never;
+    const ok = await saveScoped(resource, [computer("atlas"), computer("orion")], { keep: true });
+    expect(ok).toBe(false);
+    expect(fake.toasts[0]?.title).toContain("orion");
+    expect(fake.toasts[0]?.title).not.toContain("atlas");
+  });
+
+  it("names a computer with no connection instead of skipping it", async () => {
+    serve("atlas", { days: 7, keep: false });
+    const ok = await saveScoped(resource, [computer("atlas"), computer("gone")], { keep: true });
+    expect(ok).toBe(false);
+    expect(fake.toasts[0]?.title).toContain("gone");
   });
 });

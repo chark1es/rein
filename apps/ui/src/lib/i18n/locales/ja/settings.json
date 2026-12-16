@@ -1798,6 +1798,8 @@
     "skipped_other": "{{computers}} は接続されていないため、それぞれの設定のままです。",
     "unreachable": "{{computer}} に接続できません。再接続するまで設定の読み込みも変更もできません。",
     "outdated_other": "{{computers}} はこれらの設定のためにアップデートが必要なため、それぞれの設定のままです。",
-    "notSaved_other": "{{computers}} に保存できませんでした"
+    "notSaved_other": "{{computers}} に保存できませんでした",
+    "notReached": "現在接続されていません。",
+    "unreadable_other": "{{computers}} でこれらの設定を読み込めませんでした。変更はそちらにも試し、失敗した場合はそのコンピューターを示します。"
   }
 }

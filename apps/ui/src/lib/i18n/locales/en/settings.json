@@ -1826,6 +1826,9 @@
     "outdated_one": "{{computers}} needs an update for these settings, so it keeps its own.",
     "outdated_other": "{{computers}} need an update for these settings, so they keep their own.",
     "notSaved_one": "Not saved on {{computers}}",
-    "notSaved_other": "Not saved on {{computers}}"
+    "notSaved_other": "Not saved on {{computers}}",
+    "notReached": "Not connected right now.",
+    "unreadable_one": "Couldn't read these settings on {{computers}}. A change is still tried there, and named if it fails.",
+    "unreadable_other": "Couldn't read these settings on {{computers}}. A change is still tried there, and named if it fails."
   }
 }

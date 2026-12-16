@@ -176,7 +176,7 @@ export function AutoSettleSettings() {
   return (
     <div className="q-group">
       <h2>{t("threads.autoSettle.title")}</h2>
-      <OutdatedNote computers={scoped.outdated} />
+      <OutdatedNote computers={scoped.outdated} unreadable={scoped.unreadable} />
       <div className="q-field">
         <div className="lab">
           <div className="t">{t("threads.autoSettle.inactive")}</div>

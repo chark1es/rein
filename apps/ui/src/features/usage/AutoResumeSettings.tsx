@@ -4,7 +4,7 @@ import { ChipSelect } from "@/components/common/ChipSelect";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { type ScopedSettings, useScopedSettings } from "@/features/settingsScope/resource";
-import { MixedLabel } from "@/features/settingsScope/ScopedControls";
+import { MixedLabel, OutdatedNote } from "@/features/settingsScope/ScopedControls";
 import type { AccountLimitsInterval, AutoResumePolicy } from "@/gen";
 import { errorWords } from "@/lib/client/errors";
 import { formatDuration, formatNumber } from "@/lib/i18n";
@@ -148,6 +148,7 @@ function PolicyForm({ scoped }: { scoped: ScopedSettings<ScopedAutoResumePolicy>
 
       <div className="q-group">
         <h2>{t("resume.policy")}</h2>
+        <OutdatedNote computers={scoped.outdated} unreadable={scoped.unreadable} />
         <div className="q-field">
           <div className="lab">
             <div className="t">{t("resume.automatically")}</div>

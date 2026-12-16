@@ -11,7 +11,7 @@ import {
   useComputerSetting,
   useScopedSettings,
 } from "@/features/settingsScope/resource";
-import { MixedLabel } from "@/features/settingsScope/ScopedControls";
+import { MixedLabel, OutdatedNote } from "@/features/settingsScope/ScopedControls";
 import { EachComputer, type SettingsComputer } from "@/features/settingsScope/ScopedPage";
 import type {
   MemoryDeleteScope,
@@ -106,6 +106,7 @@ export function MemorySettingsForm() {
       ) : null}
       {/* The memory list is the computer in front's (ADR-166). */}
       {view?.enabled ? <OpenMemories /> : null}
+      <OutdatedNote computers={scoped.outdated} unreadable={scoped.unreadable} />
       {scoped.writable.length === 0 ? null : !view ? (
         scoped.error ? null : (
           <div className="q-group">

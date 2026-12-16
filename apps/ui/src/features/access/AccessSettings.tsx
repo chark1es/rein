@@ -208,6 +208,7 @@ function ToolsSetting() {
       <p className="q-faint" style={{ marginTop: -4, marginBottom: 12 }}>
         {t("access.toolsHint")}
       </p>
+      <OutdatedNote computers={scoped.outdated} unreadable={scoped.unreadable} />
       {switches === null ? (
         <LoadingState label={t("common:loading")}>
           <SkeletonFields rows={3} control="switch" />
@@ -277,7 +278,7 @@ function TunnelSetting() {
           />
         </div>
       </div>
-      <OutdatedNote computers={scoped.outdated} />
+      <OutdatedNote computers={scoped.outdated} unreadable={scoped.unreadable} />
     </div>
   );
 }

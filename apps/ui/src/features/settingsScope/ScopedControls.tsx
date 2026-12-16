@@ -43,16 +43,37 @@ export function ScopedSwitch({
   );
 }
 
-/** Names the computers in scope too old for these settings, which keep their own. */
-export function OutdatedNote({ computers }: { computers: readonly ScopeComputer[] }) {
+/**
+ * Names the computers in scope that these settings do not reach as they
+ * stand: too old for them (they keep their own), or not readable just now.
+ */
+export function OutdatedNote({
+  computers,
+  unreadable = [],
+}: {
+  computers: readonly ScopeComputer[];
+  unreadable?: readonly ScopeComputer[];
+}) {
   const { t } = useTranslation("settings");
-  if (computers.length === 0) return null;
+  if (computers.length === 0 && unreadable.length === 0) return null;
   return (
-    <p className="q-field-note">
-      {t("scope.outdated", {
-        computers: formatList(computers.map((computer) => computer.name)),
-        count: computers.length,
-      })}
-    </p>
+    <>
+      {computers.length > 0 ? (
+        <p className="q-field-note">
+          {t("scope.outdated", {
+            computers: formatList(computers.map((computer) => computer.name)),
+            count: computers.length,
+          })}
+        </p>
+      ) : null}
+      {unreadable.length > 0 ? (
+        <p className="q-field-note" role="status">
+          {t("scope.unreadable", {
+            computers: formatList(unreadable.map((computer) => computer.name)),
+            count: unreadable.length,
+          })}
+        </p>
+      ) : null}
+    </>
   );
 }

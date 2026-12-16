@@ -1854,6 +1854,10 @@
     "outdated_many": "{{computers}} necesitan una actualización para estos ajustes, así que conservan los suyos.",
     "notSaved_one": "No se guardó en {{computers}}",
     "notSaved_other": "No se guardó en {{computers}}",
-    "notSaved_many": "No se guardó en {{computers}}"
+    "notSaved_many": "No se guardó en {{computers}}",
+    "notReached": "Ahora mismo no está conectado.",
+    "unreadable_one": "No se pudieron leer estos ajustes en {{computers}}. Un cambio se intenta igualmente allí y se indica si falla.",
+    "unreadable_many": "No se pudieron leer estos ajustes en {{computers}}. Un cambio se intenta igualmente allí y se indica si falla.",
+    "unreadable_other": "No se pudieron leer estos ajustes en {{computers}}. Un cambio se intenta igualmente allí y se indica si falla."
   }
 }

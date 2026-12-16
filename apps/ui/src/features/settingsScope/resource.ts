@@ -5,9 +5,14 @@
  *
  * - Values are kept per computer, so switching the scope never shows one
  *   computer's values under another's name, not even for a frame.
- * - A write goes to every target at once, each through its own client, with
- *   each computer's own value as the base, so the computers stay in step
- *   with no further step.
+ * - Each page mount and each reconnect reads every target again; what was
+ *   read before stays on screen until the answer arrives, and an answer
+ *   through a client that has since been replaced is dropped.
+ * - A write goes to every target at once, each through its own client. It
+ *   is built on a fresh read of that computer's value (unless the resource
+ *   only ever sends the changed fields), so a change made elsewhere since the
+ *   page opened is never written back over. A computer that cannot be read
+ *   or reached at that moment is counted as not saved and named.
  * - A write shows at once and stays shown until its computer answers; the
  *   answer replaces it, and a refusal drops it on that computer alone.
  * - An answer always lands on the computer the write was sent to, whatever
@@ -35,6 +40,11 @@ export type ScopedResource<T extends object> = {
   write: (client: ReinClient, next: T, patch: Partial<T>, key: MachineKey) => Promise<T>;
   /** After a computer stored a change, e.g. to keep the app's own copy for the computer in front. */
   saved?: (key: MachineKey, value: T) => void;
+  /**
+   * The write sends only the fields in `patch`, never the rest of `next`, so
+   * it needs no fresh read first.
+   */
+  partial?: true;
 };
 
 type Pending<T> = { id: number; patch: Partial<T> };
@@ -47,6 +57,8 @@ export type ResourceEntry<T> = {
   error: ProtoError | null;
   /** The client the value was read through: a new connection reads again. */
   source: ReinClient | null;
+  /** The latest read asked; an older one's answer is dropped. */
+  read: number;
 };
 
 type Store<T> = {
@@ -56,6 +68,7 @@ type Store<T> = {
 
 const stores = new Map<string, Store<object>>();
 let nextWrite = 1;
+let nextRead = 1;
 
 function storeOf<T extends object>(resource: ScopedResource<T>): Store<T> {
   let store = stores.get(resource.id);
@@ -72,6 +85,7 @@ const EMPTY: ResourceEntry<never> = {
   loading: false,
   error: null,
   source: null,
+  read: 0,
 };
 
 function entryOf<T extends object>(store: Store<T>, key: MachineKey): ResourceEntry<T> {
@@ -105,21 +119,37 @@ export function scopedValue<T extends object>(
   return shownValue(entryOf(storeOf(resource), key));
 }
 
-/** Reads one computer's value through its own client. */
+/**
+ * Reads one computer's value through its own client. What was read before
+ * stays shown meanwhile; an answer that a newer read or a new connection has
+ * overtaken is dropped.
+ */
 export async function loadScoped<T extends object>(
   resource: ScopedResource<T>,
   key: MachineKey,
 ): Promise<void> {
   const store = storeOf(resource);
   const client = clientFor(key);
-  if (!client || entryOf(store, key).loading) return;
-  patchEntry(store, key, () => ({ loading: true }));
+  if (!client) return;
+  const read = nextRead++;
+  patchEntry(store, key, () => ({ loading: true, read }));
+  const current = () => entryOf(store, key).read === read && clientFor(key) === client;
   try {
     const value = await resource.read(client, key);
+    if (!current()) return;
     patchEntry(store, key, () => ({ base: value, loading: false, error: null, source: client }));
   } catch (error) {
+    if (!current()) return;
     patchEntry(store, key, () => ({ loading: false, error: toProtoError(error), source: client }));
   }
+}
+
+/** Reads every target again, as a page does when it opens and on reconnect. */
+function refresh<T extends object>(
+  resource: ScopedResource<T>,
+  targets: readonly ScopeComputer[],
+): void {
+  for (const computer of targets) void loadScoped(resource, computer.key);
 }
 
 /**
@@ -137,18 +167,25 @@ export async function saveScoped<T extends object>(
   await Promise.all(
     targets.map(async (computer) => {
       const client = clientFor(computer.key);
-      const entry = entryOf(store, computer.key);
-      const current = shownValue(entry);
-      if (!client || !current) return;
+      if (!client) {
+        failed.push({ computer, error: notReached() });
+        return;
+      }
       const id = nextWrite++;
       patchEntry(store, computer.key, (latest) => ({
         pending: [...latest.pending, { id, patch }],
       }));
       try {
-        const stored = await resource.write(client, { ...current, ...patch }, patch, computer.key);
+        // Built on what the computer stores now, never on a copy read before
+        // another device changed it.
+        const base = resource.partial
+          ? (entryOf(store, computer.key).base ?? (await resource.read(client, computer.key)))
+          : await resource.read(client, computer.key);
+        const stored = await resource.write(client, { ...base, ...patch }, patch, computer.key);
         patchEntry(store, computer.key, (latest) => ({
           base: stored,
           error: null,
+          source: client,
           pending: latest.pending.filter((write) => write.id !== id),
         }));
         resource.saved?.(computer.key, stored);
@@ -174,10 +211,16 @@ export async function saveScoped<T extends object>(
   return failed.length === 0;
 }
 
+/** A computer that has no connection to send through. */
+function notReached(): ProtoError {
+  return { code: "internal", message: i18n.t("settings:scope.notReached"), hint: null };
+}
+
 /** Forgets every computer's values, between tests. */
 export function resetScopedResourcesForTests(): void {
   stores.clear();
   nextWrite = 1;
+  nextRead = 1;
 }
 
 export type ScopedSettings<T extends object> = {
@@ -192,6 +235,8 @@ export type ScopedSettings<T extends object> = {
   outdated: ScopeComputer[];
   /** Targets that read and write these settings. */
   writable: ScopeComputer[];
+  /** Writable targets whose read failed, with nothing read before: named in the page's note. */
+  unreadable: ScopeComputer[];
   /** A write is on its way to at least one computer. */
   saving: boolean;
   /** Whether the writable computers disagree on what `pick` reads. */
@@ -243,18 +288,11 @@ export function useScopedSettings<T extends object>(
     };
   }, [scope.targets, supportKey]);
 
-  // Each writable computer is read once per connection.
+  // Every writable computer is read again when the page opens and whenever
+  // the set of reachable ones changes (a reconnect brings one back).
   useEffect(() => {
-    for (const computer of writable) {
-      const entry = entryOf(store, computer.key);
-      if (
-        !entry.loading &&
-        (entry.source === null || entry.source !== clientFor(computer.key) || entry.error !== null)
-      ) {
-        void loadScoped(resource, computer.key);
-      }
-    }
-  }, [writable, store, resource]);
+    refresh(resource, writable);
+  }, [writable, resource]);
 
   const representative =
     writable.find((computer) => computer.key === scope.representative?.key) ?? writable[0] ?? null;
@@ -272,6 +310,10 @@ export function useScopedSettings<T extends object>(
     error: value === null ? (representativeEntry?.error ?? null) : null,
     outdated,
     writable,
+    unreadable: writable.filter((computer) => {
+      const entry = entries[computer.key];
+      return entry?.error != null && entry.base === null;
+    }),
     saving: writable.some((computer) => (entries[computer.key]?.pending.length ?? 0) > 0),
     mixed: (pick) => {
       if (shown.length < 2) return false;
@@ -279,9 +321,7 @@ export function useScopedSettings<T extends object>(
       return shown.some((entry) => JSON.stringify(pick(entry)) !== first);
     },
     save: (patch) => saveScoped(resource, writable, patch),
-    reload: () => {
-      for (const computer of writable) void loadScoped(resource, computer.key);
-    },
+    reload: () => refresh(resource, writable),
     current: () => (representative ? shownValue(entryOf(store, representative.key)) : null),
   };
 }
@@ -337,15 +377,8 @@ export function useComputerSetting<T extends object>(
     return slice ? resource.supported(slice, clientFor(computer.key)) : false;
   });
   useEffect(() => {
-    if (!ready) return;
-    const now = entryOf(store, computer.key);
-    if (
-      !now.loading &&
-      (now.source === null || now.source !== clientFor(computer.key) || now.error !== null)
-    ) {
-      void loadScoped(resource, computer.key);
-    }
-  }, [store, resource, computer.key, ready]);
+    if (ready) void loadScoped(resource, computer.key);
+  }, [resource, computer.key, ready]);
   return {
     value: shownValue(entry),
     error: entry.error,

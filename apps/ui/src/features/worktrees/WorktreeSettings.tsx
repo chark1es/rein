@@ -5,7 +5,7 @@ import { RefreshButton } from "@/components/common/RefreshButton";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { ManagedFolderSettings } from "@/features/projects/ManagedFolderSettings";
 import { useComputerSetting, useScopedSettings } from "@/features/settingsScope/resource";
-import { MixedLabel } from "@/features/settingsScope/ScopedControls";
+import { MixedLabel, OutdatedNote } from "@/features/settingsScope/ScopedControls";
 import {
   EachComputer,
   type SettingsComputer,
@@ -127,6 +127,7 @@ function BranchPrefixSetting() {
         <h2>{t("worktrees.newWorktrees")}</h2>
       </div>
       <p className="desc">{t("worktrees.newWorktreesHint")}</p>
+      <OutdatedNote computers={scoped.outdated} unreadable={scoped.unreadable} />
       <div className="q-field">
         <div className="lab">
           <label className="t" htmlFor="worktree-branch-prefix">
