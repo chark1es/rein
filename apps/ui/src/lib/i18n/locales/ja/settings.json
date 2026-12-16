@@ -1207,7 +1207,7 @@
     },
     "harness": {
       "title": "harness ごとの上書き",
-      "hint": "オフの場合、harness は自身の認証情報を使います。オンにしない harness には何も変わりません。",
+      "hint": "アクセスキーを使うと、rein はこのコンピュータで Codex、Claude Code、OpenCode が他のツールと共有するサインインファイルを更新します。ルーティングをオフにすると、元のサインイン情報に戻ります。Antigravity とキーなしのルーティングは、rein から開始したセッションにのみ適用されます。",
       "routed": "ルーティング中",
       "own": "自身の認証情報",
       "routeLabel": "{{harness}} を CLIProxyAPI 経由でルーティング",

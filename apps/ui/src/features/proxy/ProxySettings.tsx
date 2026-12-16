@@ -11,7 +11,7 @@ import {
   TriangleAlertIcon,
   XIcon,
 } from "lucide-react";
-import { Fragment, useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
@@ -1347,6 +1347,10 @@ export function ProxySettings() {
   const loading = useProxy((state) => state.loading);
   const error = useProxy((state) => state.error);
   const saveError = useProxy((state) => state.saveError);
+  const errorMessage = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    if (saveError) errorMessage.current?.scrollIntoView?.({ block: "nearest" });
+  }, [saveError]);
   const connection = useApp((state) => state.connection.status);
   const host = useHostName();
 
@@ -1432,7 +1436,7 @@ export function ProxySettings() {
       ) : null}
 
       {saveError ? (
-        <p className="q-danger text-xs mt-3">
+        <p ref={errorMessage} role="alert" className="q-danger text-xs mt-3">
           {saveError.message}
           {saveError.hint ? ` ${saveError.hint}` : ""}
         </p>
