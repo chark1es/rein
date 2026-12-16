@@ -7776,6 +7776,21 @@ impl ThreadManager {
         Some(record.waits.current().to_vec())
     }
 
+    /// The same visible, delivered transcript a handoff numbers, after rewind cuts.
+    pub(crate) async fn readable_history(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Vec<crate::journal::ImportedMessage>, ManagerError> {
+        self.inner.handle(thread_id).await?;
+        Ok(self
+            .inner
+            .journaled_history(thread_id)
+            .await?
+            .into_iter()
+            .map(|entry| entry.message)
+            .collect())
+    }
+
     /// How many user messages are waiting behind the running turn.
     ///
     /// A turn in flight is not counted: [`Self::turn_in_flight`] answers that.
