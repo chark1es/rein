@@ -475,6 +475,61 @@ describe("Settings → Auto-resume under the Settings scope", () => {
     expect(sets(orion, "set_auto_resume_policy")[0]?.policy).not.toHaveProperty("observed");
     expect(sets(orion, "set_auto_resume_policy")[0]?.policy).toMatchObject({ jitter_ms: 30_000 });
   });
+
+  it("shows a prompt another device saved since the page was last open", async () => {
+    daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
+    const first = render(<AutoResumeSettings />);
+    expect(
+      ((await screen.findByRole("textbox", { name: "Resume prompt" })) as HTMLTextAreaElement)
+        .value,
+    ).toBe("Continue.");
+    first.unmount();
+    // A phone changes the prompt on orion meanwhile.
+    await orion.request({
+      type: "set_auto_resume_policy",
+      policy: { ...POLICY, prompt: "Keep going." },
+    });
+    render(<AutoResumeSettings />);
+    const prompt = (await screen.findByRole("textbox", {
+      name: "Resume prompt",
+    })) as HTMLTextAreaElement;
+    await waitFor(() => expect(prompt.value).toBe("Keep going."));
+  });
+
+  it("keeps a refused edit, with Save and Reset still usable", async () => {
+    daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
+    const request = orion.request;
+    let refuse = true;
+    orion.request = (body) => {
+      if (body.type === "set_auto_resume_policy" && refuse) {
+        orion.sent.push(body);
+        refuse = false;
+        return Promise.reject(new Error("refused"));
+      }
+      return request(body);
+    };
+    render(<AutoResumeSettings />);
+    const prompt = (await screen.findByRole("textbox", {
+      name: "Resume prompt",
+    })) as HTMLTextAreaElement;
+    fireEvent.change(prompt, { target: { value: "Pick it up again." } });
+    const save = screen.getByRole("button", { name: "Save policy" });
+    fireEvent.click(save);
+    await waitFor(() => expect(sets(orion, "set_auto_resume_policy")).toHaveLength(1));
+    // Refused: the edit stays, and both buttons work.
+    await waitFor(() => expect(save.hasAttribute("disabled")).toBe(false));
+    expect(prompt.value).toBe("Pick it up again.");
+    expect(screen.getByRole("button", { name: "Reset" }).hasAttribute("disabled")).toBe(false);
+    // Trying again stores it and clears the edit.
+    fireEvent.click(save);
+    await waitFor(() => expect(sets(orion, "set_auto_resume_policy")).toHaveLength(2));
+    await waitFor(() => expect(save.hasAttribute("disabled")).toBe(true));
+    expect(prompt.value).toBe("Pick it up again.");
+  });
 });
 
 describe("Settings → Secrets, which each computer keeps for itself", () => {

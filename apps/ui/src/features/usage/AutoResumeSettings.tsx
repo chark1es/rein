@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
@@ -115,14 +115,11 @@ type PolicyField = keyof AutoResumePolicy;
 function PolicyForm({ scoped }: { scoped: ScopedSettings<ScopedAutoResumePolicy> }) {
   const { t } = useTranslation(["settings", "common"]);
   const { value: policy, saving, error, mixed } = scoped;
-  const [draft, setDraft] = useState<ScopedAutoResumePolicy | null>(null);
-  const [edited, setEdited] = useState<ReadonlySet<PolicyField>>(() => new Set());
+  // Only the fields edited here: every other field shows the latest policy,
+  // so a change made on another device since shows as soon as it is read.
+  const [edits, setEdits] = useState<Partial<AutoResumePolicy>>({});
 
-  useEffect(() => {
-    if (policy && !draft) setDraft(policy);
-  }, [policy, draft]);
-
-  if (!draft || !policy) {
+  if (!policy) {
     return (
       <div className="q-form">
         <h1>{t("resume.title")}</h1>
@@ -138,17 +135,29 @@ function PolicyForm({ scoped }: { scoped: ScopedSettings<ScopedAutoResumePolicy>
     );
   }
 
-  const patch = (next: Partial<AutoResumePolicy>) => {
-    setDraft({ ...draft, ...next });
-    setEdited((fields) => new Set([...fields, ...(Object.keys(next) as PolicyField[])]));
-  };
+  const draft: ScopedAutoResumePolicy = { ...policy, ...edits };
+  const edited = Object.keys(edits) as PolicyField[];
+  const patch = (next: Partial<AutoResumePolicy>) =>
+    setEdits((current) => ({ ...current, ...next }));
   // Only the fields changed here are sent: each computer keeps its own value
-  // of every other field, even one shown as Mixed (ADR-159).
-  const sent: Partial<AutoResumePolicy> = Object.fromEntries(
-    [...edited].map((field) => [field, draft[field]]),
-  );
+  // of every other field, even one shown as Mixed (ADR-159). A save clears
+  // the edits it stored (unless they were typed over meanwhile); a refused
+  // one keeps them, so Save tries again and Reset drops them.
+  const save = () => {
+    const sent = { ...edits };
+    void scoped.save(sent).then((stored) => {
+      if (!stored) return;
+      setEdits((current) => {
+        const rest = { ...current };
+        for (const field of Object.keys(sent) as PolicyField[]) {
+          if (rest[field] === sent[field]) delete rest[field];
+        }
+        return rest;
+      });
+    });
+  };
   // A field the computers disagree on, and the draft has not touched.
-  const differs = (field: PolicyField) => mixed((value) => value[field]) && !edited.has(field);
+  const differs = (field: PolicyField) => mixed((value) => value[field]) && !(field in edits);
 
   return (
     <div className="q-form">
@@ -260,21 +269,16 @@ function PolicyForm({ scoped }: { scoped: ScopedSettings<ScopedAutoResumePolicy>
           <button
             type="button"
             className="q-btn ghost"
-            onClick={() => {
-              setDraft(policy);
-              setEdited(new Set());
-            }}
-            disabled={saving || edited.size === 0}
+            onClick={() => setEdits({})}
+            disabled={saving || edited.length === 0}
           >
             {t("common:reset")}
           </button>
           <button
             type="button"
             className="q-btn primary"
-            disabled={saving || edited.size === 0}
-            onClick={() => {
-              void scoped.save(sent).then(() => setEdited(new Set()));
-            }}
+            disabled={saving || edited.length === 0}
+            onClick={save}
           >
             {saving ? t("common:saving") : t("resume.savePolicy")}
           </button>
