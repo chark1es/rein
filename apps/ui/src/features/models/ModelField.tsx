@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import { SuggestInput, type Suggestion } from "@/components/ui/autocomplete";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { useProxy } from "@/features/proxy/proxyStore";
-import type { HarnessKind, HarnessModel } from "@/gen";
+import type { HarnessKind, HarnessModel, HarnessModelCatalog } from "@/gen";
 import { isModelPlaceholder } from "@/lib/models";
 import { cn } from "@/lib/utils";
 
@@ -34,6 +34,20 @@ export function modelSuggestions(
 }
 
 /**
+ * Another computer's list for a model field (Settings, ADR-159): the field's
+ * suggestions, status line, count and Refresh all come from it, never from
+ * the computer in front's.
+ */
+export type RemoteModels = {
+  /** Its list; `undefined` while it is read. */
+  catalog: HarnessModelCatalog | undefined;
+  /** The read failed. */
+  failed: boolean;
+  /** Asks that computer to detect the list again. */
+  refresh: () => void;
+};
+
+/**
  * A model field fed by the daemon's detected list for one harness (or one
  * configured ACP agent). Any text is accepted: a custom alias or a model the
  * CLI does not advertise is legitimate. The form owns the value (see
@@ -51,7 +65,7 @@ export function ModelField({
   ariaLabel,
   placeholder,
   className,
-  listed = null,
+  remote = null,
 }: {
   id?: string;
   harness: HarnessKind;
@@ -67,11 +81,11 @@ export function ModelField({
   placeholder?: string;
   className?: string;
   /** Another computer's list for this harness, when the model runs there. */
-  listed?: HarnessModel[] | null;
+  remote?: RemoteModels | null;
 }) {
   const { t } = useTranslation("common");
   const here = useHarnessModels(harness, agentId);
-  const models = listed ?? here;
+  const models = remote ? (remote.catalog?.models ?? []) : here;
   const ids = [...new Set([...models.map((model) => model.id), ...extra])];
   return (
     <div className={cn("flex min-w-0 flex-col gap-1.5", className)}>
@@ -85,7 +99,7 @@ export function ModelField({
         placeholder={placeholder ?? t("models.choose")}
         mono
       />
-      <ModelStatus harness={harness} agentId={agentId} name={name} />
+      <ModelStatus harness={harness} agentId={agentId} name={name} remote={remote} />
     </div>
   );
 }
@@ -108,12 +122,16 @@ export function useModelStatus(
   harness: HarnessKind,
   agentId: string | null,
   name: string,
+  remote: RemoteModels | null = null,
 ): ModelStatusLine {
   const { t } = useTranslation("common");
-  const catalog = useModels((state) => state.catalogs[catalogKey(harness, agentId)]);
-  const listFailed = useModels(
+  const frontCatalog = useModels((state) => state.catalogs[catalogKey(harness, agentId)]);
+  const frontFailed = useModels(
     (state) => state.error !== null && !state.catalogs[catalogKey(harness, agentId)],
   );
+  // Another computer's list stands in for the front's entirely.
+  const catalog = remote ? remote.catalog : frontCatalog;
+  const listFailed = remote ? remote.failed && !remote.catalog : frontFailed;
   const profileId = catalog?.source.kind === "proxy" ? catalog.source.profile_id : null;
   const profileName = useProxy((state) =>
     profileId ? state.profiles.find((profile) => profile.id === profileId)?.name : undefined,
@@ -171,15 +189,18 @@ export function ModelStatus({
   name,
   quietWhileDetecting = false,
   className,
+  remote = null,
 }: {
   harness: HarnessKind;
   agentId?: string | null;
   name: string;
   quietWhileDetecting?: boolean;
   className?: string;
+  /** Another computer's list and refresh, in place of the front's. */
+  remote?: RemoteModels | null;
 }) {
   const { t } = useTranslation("common");
-  const status = useModelStatus(harness, agentId, name);
+  const status = useModelStatus(harness, agentId, name, remote);
   const { routed, busy, detecting } = status;
   const line = detecting ? null : status.line;
 
@@ -212,7 +233,7 @@ export function ModelStatus({
       </span>
       <button
         type="button"
-        onClick={() => void refreshModels(harness, agentId)}
+        onClick={() => (remote ? remote.refresh() : void refreshModels(harness, agentId))}
         title={
           busy && !detecting ? t("models.refreshing") : t("models.refreshTitle", { harness: name })
         }

@@ -10,6 +10,7 @@
 import type {
   HarnessKind,
   HarnessModel,
+  HarnessModelCatalog,
   HarnessModelSource,
   HostSummary,
   Project,
@@ -251,13 +252,20 @@ export function computerOptions(computers: readonly DelegateComputer[]): ThreadH
  * `null` for this computer, whose own lists the model store keeps, and while
  * the answer is on its way.
  */
-export type ComputerModels = { models: HarnessModel[]; source: HarnessModelSource };
+export type ComputerModels = {
+  models: HarnessModel[];
+  source: HarnessModelSource;
+  /** The whole list as that computer has it (status, error, refreshing), when it sent one. */
+  catalog: HarnessModelCatalog | null;
+};
 
 export async function computerModels(
   machine: MachineKey,
   harness: HarnessKind,
   /** For `acp`, the configured agent: each has its own list. */
   agentId: string | null = null,
+  /** Asks that computer to detect the list again (the reply is its cache, marked refreshing). */
+  options: { refresh?: boolean } = {},
 ): Promise<ComputerModels | null> {
   try {
     const remote = clientFor(machine);
@@ -266,7 +274,7 @@ export async function computerModels(
     const response = await remote.request({
       type: "list_harness_models",
       host: null,
-      refresh: false,
+      refresh: options.refresh ?? false,
       harness,
       ...(agent ? { agent_id: agent } : {}),
     });
@@ -278,6 +286,7 @@ export async function computerModels(
     return {
       models: catalog?.models ?? [],
       source: catalog?.source ?? { kind: "harness" },
+      catalog: catalog ?? null,
     };
   } catch {
     return null;

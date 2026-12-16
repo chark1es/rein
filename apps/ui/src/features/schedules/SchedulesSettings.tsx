@@ -19,7 +19,7 @@ import {
   frontHarnessStore,
   type HarnessStore,
 } from "@/features/harnesses/harnessStore";
-import { ModelField } from "@/features/models/ModelField";
+import { ModelField, type RemoteModels } from "@/features/models/ModelField";
 import {
   agentNamesNoModels,
   isNativeList,
@@ -468,19 +468,58 @@ function ScheduleEditor({
   const agentId = draft.harness === "acp" ? draft.agent_id : null;
   // Another computer's model list, read from it; the front's is in the model store.
   const remote = on && !on.front ? on.key : null;
-  const [remoteModels, setRemoteModels] = useState<ComputerModels | null>(null);
+  // `undefined` while it is read, `null` when the read failed.
+  const [remoteModels, setRemoteModels] = useState<ComputerModels | null | undefined>(undefined);
+  // Each read of that computer's list, Refresh's included, bumps this.
+  const [remoteRead, setRemoteRead] = useState<{ n: number; refresh: boolean }>({
+    n: 0,
+    refresh: false,
+  });
   useEffect(() => {
     if (remote === null) return;
     let live = true;
-    setRemoteModels(null);
+    if (!remoteRead.refresh) setRemoteModels(undefined);
     // A configured ACP agent has its own list: switching agents reads again.
-    void computerModels(remote, draft.harness, agentId).then((answer) => {
-      if (live) setRemoteModels(answer);
-    });
+    void computerModels(remote, draft.harness, agentId, { refresh: remoteRead.refresh }).then(
+      (answer) => {
+        if (live) setRemoteModels(answer);
+      },
+    );
     return () => {
       live = false;
     };
-  }, [remote, draft.harness, agentId]);
+  }, [remote, draft.harness, agentId, remoteRead]);
+  // That computer's detection events reach only its own app: while its list
+  // is still being detected, it is read again here.
+  const remoteDetecting =
+    remoteModels?.catalog?.status === "detecting" || remoteModels?.catalog?.refreshing === true;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each answer still detecting schedules the next read.
+  useEffect(() => {
+    if (!remoteDetecting) return;
+    const timer = setTimeout(
+      () => setRemoteRead((read) => ({ n: read.n + 1, refresh: false })),
+      2000,
+    );
+    return () => clearTimeout(timer);
+  }, [remoteDetecting, remoteModels]);
+  const remoteList: RemoteModels | null =
+    remote === null
+      ? null
+      : {
+          // A computer whose reply has no list for it lists no models.
+          catalog: remoteModels
+            ? (remoteModels.catalog ??
+              ({
+                harness: draft.harness,
+                status: "ready",
+                models: remoteModels.models,
+                source: remoteModels.source,
+                fetched_at: null,
+              } as HarnessModelCatalog))
+            : undefined,
+          failed: remoteModels === null,
+          refresh: () => setRemoteRead((read) => ({ n: read.n + 1, refresh: true })),
+        };
   // A new task starts on the harness's (or agent's) own default as the daemon
   // detected it and follows that list until the person picks or types a
   // model; a stored task keeps its model while it keeps its harness.
@@ -489,7 +528,8 @@ function ScheduleEditor({
     remote === null
       ? frontCatalog
       : remoteModels
-        ? ({ models: remoteModels.models, source: remoteModels.source } as HarnessModelCatalog)
+        ? (remoteModels.catalog ??
+          ({ models: remoteModels.models, source: remoteModels.source } as HarnessModelCatalog))
         : undefined;
   // The model a stored task keeps while it keeps its harness and agent.
   const stored =
@@ -713,7 +753,7 @@ function ScheduleEditor({
             ariaLabel={t("sourceControl.model")}
             {...(agentPicksModel ? { placeholder: t("dialogs:newThread.agent.agentPicks") } : {})}
             className="w-60"
-            listed={remote === null ? null : (remoteModels?.models ?? [])}
+            remote={remoteList}
           />
         </div>
       </div>

@@ -192,7 +192,22 @@ function daemon(key: string, settings: ThreadLifecycleSettings, hold = false) {
         case "list_acp_agents":
           return Promise.resolve({ type: "acp_agents", agents: [] });
         case "list_harness_models":
-          return Promise.resolve({ type: "harness_models", catalogs: [] });
+          // orion lists two OpenCode models; atlas lists none.
+          return Promise.resolve({
+            type: "harness_models",
+            catalogs:
+              key === "orion"
+                ? [
+                    {
+                      harness: "opencode",
+                      status: "ready",
+                      models: [{ id: "o-one" }, { id: "o-two" }],
+                      source: { kind: "harness" },
+                      fetched_at: null,
+                    },
+                  ]
+                : [],
+          });
         case "get_text_generation_settings":
           return Promise.resolve({
             type: "text_generation_settings",
@@ -785,6 +800,22 @@ describe("Settings → Scheduled tasks under the Settings scope", () => {
     expect(await screen.findByRole("combobox", { name: /OpenCode/ })).toBeTruthy();
     expect(orion.sent.map((body) => body.type)).toContain("list_harness_versions");
     expect(atlas.sent).toEqual([]);
+    expect(fake.getClient).not.toHaveBeenCalled();
+  });
+
+  it("shows orion's model count and refreshes orion's list, never the front's", async () => {
+    const atlas = daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    setSchedulesRequesterForTests(async () => ({ type: "schedules", tasks: [] }) as never);
+    act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
+    render(<SchedulesSettings />);
+    fireEvent.click(await screen.findByRole("button", { name: "New task" }));
+    expect(await screen.findByText("2 models from OpenCode.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh OpenCode models" }));
+    await waitFor(() =>
+      expect(sets(orion, "list_harness_models").some((body) => body.refresh === true)).toBe(true),
+    );
+    expect(sets(atlas, "list_harness_models")).toEqual([]);
     expect(fake.getClient).not.toHaveBeenCalled();
   });
 
