@@ -592,11 +592,21 @@ describe("Prompt enhancement", () => {
     expect(mock.sendMessage).not.toHaveBeenCalled();
   });
 
+  /** jsdom has no layout: one 22 px line per line of text. */
+  const measurePhoneLines = () =>
+    vi.spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get").mockImplementation(function (
+      this: HTMLTextAreaElement,
+    ) {
+      return Math.max(1, this.value.split("\n").length) * 22;
+    });
+
   it("keeps the original after a failed phone rewrite", async () => {
     mock.state.ui.phone = true;
+    measurePhoneLines();
     renderComposer();
     mock.request.mockRejectedValue(new Error("model unavailable"));
-    fireEvent.change(textarea(), { target: { value: "keep this" } });
+    // On a phone the rewrite sits in the toolbar row text that wraps brings.
+    fireEvent.change(textarea(), { target: { value: "keep\nthis" } });
     fireEvent.click(screen.getByRole("button", { name: "Enhance prompt" }));
     await waitFor(() =>
       expect(mock.pushToast).toHaveBeenCalledWith(
@@ -606,10 +616,27 @@ describe("Prompt enhancement", () => {
         }),
       ),
     );
-    expect(textarea().value).toBe("keep this");
+    expect(textarea().value).toBe("keep\nthis");
     expect(screen.getByRole("button", { name: "Retry prompt enhancement" })).toBeTruthy();
-    fireEvent.change(textarea(), { target: { value: "new draft" } });
+    fireEvent.change(textarea(), { target: { value: "new\ndraft" } });
     expect(screen.getByRole("button", { name: "Enhance prompt" })).toBeTruthy();
+  });
+
+  it("keeps the phone's toolbar row, and Undo, when the rewrite fits one line", async () => {
+    mock.state.ui.phone = true;
+    measurePhoneLines();
+    const view = renderComposer();
+    fireEvent.change(textarea(), { target: { value: "fix\nit" } });
+    mock.request.mockResolvedValue({ type: "prompt_enhanced", text: "Fix this issue." });
+    fireEvent.click(screen.getByRole("button", { name: "Enhance prompt" }));
+    await waitFor(() => expect(textarea().value).toBe("Fix this issue."));
+    runAnimationFrames();
+    expect(view.container.querySelector(".q-ph-pill[data-expanded]")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Undo prompt enhancement" }));
+    expect(textarea().value).toBe("fix\nit");
+    // The next edit decides the layout again.
+    fireEvent.change(textarea(), { target: { value: "fix it" } });
+    expect(view.container.querySelector(".q-ph-pill[data-expanded]")).toBeNull();
   });
 });
 
@@ -3259,7 +3286,7 @@ describe("Suggested next prompt (ADR-143)", () => {
     expect(use.classList.contains("q-suggest-use")).toBe(true);
     expect(use.textContent).toBe("Use suggestion");
     expect(use.querySelector("kbd, svg")).toBeNull();
-    expect(use.closest(".q-ph-comp")).toBeNull();
+    expect(use.closest(".q-ph-pill")).toBeNull();
     // A screen reader hears about the button, not keys a phone lacks.
     const live = view.container.querySelector("[aria-live='polite']")?.textContent ?? "";
     expect(live).toContain("Suggested next prompt: Run the full test suite");
@@ -3270,6 +3297,29 @@ describe("Suggested next prompt (ADR-143)", () => {
     expect(textarea().value).toBe("Run the full test suite");
     // The send button takes the slot back once there is something to send.
     expect(screen.getByRole("button", { name: "Send reply" })).toBeTruthy();
+  });
+
+  it("takes it on the phone when a space is typed into the empty box", () => {
+    mock.state.ui.phone = true;
+    renderComposer(offered);
+    const input = textarea();
+    // A phone has no Tab key: T3 Code mobile's space takes the suggestion.
+    typeInto(input, " ");
+    runAnimationFrames();
+    expect(input.value).toBe("Run the full test suite");
+    expect(readThreadDraft(HOST, THREAD)).toBe("Run the full test suite");
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("keeps a typed space on a desktop and in a phone box without a suggestion", () => {
+    renderComposer(offered);
+    typeInto(textarea(), " ");
+    expect(textarea().value).toBe(" ");
+    cleanup();
+    mock.state.ui.phone = true;
+    renderComposer();
+    typeInto(textarea(), " ");
+    expect(textarea().value).toBe(" ");
   });
 
   it("announces each suggestion once to screen readers", () => {
@@ -3565,5 +3615,266 @@ describe("Thread goals (ADR-144)", () => {
     expect(within(claude).queryByRole("button", { name: "Pause the goal" })).toBeNull();
     expect(claude.textContent).not.toContain("turns");
     expect(within(claude).getByRole("button", { name: "Clear the goal" })).toBeTruthy();
+  });
+});
+
+describe("Phone thread composer like T3 Code mobile (ADR-160)", () => {
+  /** A thread between turns (the shared fixture still counts as Working). */
+  const idle: Partial<ThreadSummary> = { tab: "done" };
+  const runningTurn: Partial<ThreadSummary> = {
+    agent_state: "thinking",
+    active_turn_id: "turn_running",
+    steer: true,
+  };
+
+  /**
+   * jsdom has no layout: the box reports one 22 px line per line of text, as
+   * a browser would for text that does not wrap.
+   */
+  function measureLines(): void {
+    vi.spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get").mockImplementation(function (
+      this: HTMLTextAreaElement,
+    ) {
+      return Math.max(1, this.value.split("\n").length) * 22;
+    });
+  }
+
+  function pill(view: ReturnType<typeof render>): HTMLElement {
+    const element = view.container.querySelector<HTMLElement>(".q-ph-pill");
+    if (!element) throw new Error("No phone pill");
+    return element;
+  }
+
+  /** The send slot: Send, or Stop while a turn runs and the box is empty. */
+  function sendSlot(view: ReturnType<typeof render>): HTMLButtonElement {
+    const button = view.container.querySelector<HTMLButtonElement>(".q-ph-tools .q-send");
+    if (!button) throw new Error("No send slot");
+    return button;
+  }
+
+  beforeEach(() => {
+    mock.state.ui.phone = true;
+    mock.sendMessage.mockResolvedValue("sent");
+    setFollowUpBehavior("queue");
+    measureLines();
+  });
+
+  it("lays out one row: + then the text, the model, the mic and Send", () => {
+    const view = renderComposer();
+    const row = view.container.querySelector(".q-ph-row");
+    if (!row) throw new Error("No phone row");
+    const parts = [
+      within(row as HTMLElement).getByRole("button", { name: "Attach files" }),
+      textarea(),
+      row.querySelector("[data-model-picker-trigger]"),
+      within(row as HTMLElement).getByRole("button", { name: "Test dictation" }),
+      sendSlot(view),
+    ];
+    for (const [index, part] of parts.entries()) {
+      expect(part, `part ${index}`).toBeTruthy();
+      const next = parts[index + 1];
+      if (next) {
+        expect(
+          (part as Node).compareDocumentPosition(next as Node) & Node.DOCUMENT_POSITION_FOLLOWING,
+        ).toBeTruthy();
+      }
+    }
+    expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+    // The model is its harness's logo alone; its name stays its accessible name.
+    const model = row.querySelector("[data-model-picker-trigger]") as HTMLElement;
+    expect(model.textContent).toContain("claude-sonnet-4-5");
+    expect(model.querySelector(".truncate")).toBeNull();
+    // No room in one row for the rewrite or the permission picker.
+    expect(row.querySelector("[data-permission-trigger]")).toBeNull();
+    expect(row.querySelector(".q-ph-enhance")).toBeNull();
+  });
+
+  it("moves the text above a toolbar row once it wraps, and back when it fits", () => {
+    const view = renderComposer();
+    const input = textarea();
+    fireEvent.change(input, { target: { value: "first line\nsecond line" } });
+    expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+    const row = view.container.querySelector(".q-ph-row") as HTMLElement;
+    // The toolbar row adds the model's name, the permission picker and the rewrite.
+    const model = row.querySelector("[data-model-picker-trigger]") as HTMLElement;
+    expect(model.querySelector(".truncate")?.textContent).toBe("claude-sonnet-4-5");
+    expect(row.querySelector("[data-permission-trigger]")).toBeTruthy();
+    expect(view.container.querySelector(".q-ph-enhance button")).toBeTruthy();
+    // The same box all along: the layout never remounts what is being typed.
+    expect(textarea()).toBe(input);
+
+    fireEvent.change(input, { target: { value: "one line" } });
+    expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+    expect(textarea()).toBe(input);
+  });
+
+  it("stays one row for an empty box", () => {
+    const view = renderComposer();
+    fireEvent.change(textarea(), { target: { value: "a\nb" } });
+    fireEvent.change(textarea(), { target: { value: "" } });
+    expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+  });
+
+  it("always shows Send, disabled while there is nothing to send", () => {
+    const view = renderComposer(idle);
+    const send = sendSlot(view);
+    expect(send.getAttribute("aria-label")).toBe("Send reply");
+    expect(send.disabled).toBe(true);
+    fireEvent.change(textarea(), { target: { value: "hello" } });
+    expect(sendSlot(view).disabled).toBe(false);
+    expect(sendSlot(view).classList.contains("ready")).toBe(true);
+  });
+
+  it("stops the running turn from the send slot when the box is empty", () => {
+    const view = renderComposer(runningTurn);
+    const stop = screen.getByRole("button", { name: "Stop" });
+    expect(stop).toBe(sendSlot(view));
+    fireEvent.click(stop);
+    expect(mock.interruptThread).toHaveBeenCalledWith(THREAD);
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("turns the slot back into Queue or Steer once there is text", () => {
+    const view = renderComposer(runningTurn);
+    fireEvent.change(textarea(), { target: { value: "also check the docs" } });
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+    expect(sendSlot(view).getAttribute("data-action")).toBe("queue");
+    cleanup();
+    setFollowUpBehavior("steer");
+    const steering = renderComposer(runningTurn);
+    fireEvent.change(textarea(), { target: { value: "also check the docs" } });
+    expect(sendSlot(steering).getAttribute("data-action")).toBe("steer");
+  });
+
+  it("offers Stop only where the header would: not offline, nor while idle", () => {
+    const between = renderComposer(idle);
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+    expect(sendSlot(between).getAttribute("aria-label")).toBe("Send reply");
+    cleanup();
+    mock.state.connection.status = "offline";
+    const offline = renderComposer(runningTurn);
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+    expect(sendSlot(offline).disabled).toBe(true);
+    cleanup();
+    mock.state.connection.status = "online";
+    mock.state.hosts.host_ui = { online: false, name: "atlas" };
+    try {
+      renderComposer(runningTurn);
+      expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+    } finally {
+      mock.state.hosts.host_ui = { online: true, name: "atlas" };
+    }
+  });
+
+  it("keeps the queued message's check in the slot while editing it", () => {
+    mock.state.queues = {
+      [THREAD]: {
+        queued: [
+          {
+            message_id: "queued-1",
+            text: "queued words",
+            attachments: [],
+            queued_at: "2026-01-01T00:00:00.000Z",
+            steerable: true,
+            delivery_unknown: false,
+          },
+        ],
+        total: 1,
+        revision: 1,
+      },
+    };
+    const view = renderComposer({ ...runningTurn, queued_count: 1 });
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent("rein:edit-queued", {
+          detail: {
+            threadId: THREAD,
+            message: (mock.state.queues[THREAD]?.queued ?? [])[0],
+          },
+        }),
+      );
+    });
+    // Emptied while editing: still Save, never Stop.
+    fireEvent.change(textarea(), { target: { value: "" } });
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+    expect(sendSlot(view).getAttribute("data-action")).toBe("save");
+  });
+
+  it("offers Queue and Steer on a long press only while a steerable turn runs", async () => {
+    // The menu scrolls its highlighted row into view; jsdom has no layout.
+    Element.prototype.scrollIntoView = vi.fn();
+    const between = renderComposer(idle);
+    fireEvent.change(textarea(), { target: { value: "words" } });
+    expect(between.container.querySelector(".q-ph-send-hold")).toBeNull();
+    cleanup();
+    const noSteer = renderComposer({ ...runningTurn, steer: false });
+    fireEvent.change(textarea(), { target: { value: "words" } });
+    expect(noSteer.container.querySelector(".q-ph-send-hold")).toBeNull();
+    cleanup();
+    mock.state.connection.status = "offline";
+    const offline = renderComposer(runningTurn);
+    fireEvent.change(textarea(), { target: { value: "words" } });
+    expect(offline.container.querySelector(".q-ph-send-hold")).toBeNull();
+    cleanup();
+    mock.state.connection.status = "online";
+    // The words above wait as the thread's draft; this composer starts empty.
+    writeThreadDraft(HOST, THREAD, "");
+    flushDrafts();
+
+    const view = renderComposer(runningTurn);
+    // Empty: the slot is Stop, which has no choice to offer.
+    expect(view.container.querySelector(".q-ph-send-hold")).toBeNull();
+    fireEvent.change(textarea(), { target: { value: "steer this way" } });
+    const hold = view.container.querySelector(".q-ph-send-hold");
+    expect(hold).toBeTruthy();
+    // A plain tap still queues, the default.
+    expect(sendSlot(view).getAttribute("data-action")).toBe("queue");
+    await act(async () => {
+      fireEvent.contextMenu(sendSlot(view), { clientX: 300, clientY: 700 });
+    });
+    expect(screen.getByRole("menuitem", { name: /Queue/ })).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("menuitem", { name: /Steer/ }));
+    });
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+    expect(mock.sendMessage).toHaveBeenLastCalledWith(
+      THREAD,
+      "steer this way",
+      [],
+      expect.objectContaining({ steer: true }),
+    );
+  });
+});
+
+describe("Desktop composer layout guard (ADR-160 leaves it alone)", () => {
+  it("keeps its structure: tray, input, footer with the controls and Send last", () => {
+    const view = renderComposer();
+    const root = view.container.querySelector("fieldset.q-composer");
+    if (!root) throw new Error("No desktop composer");
+    expect(view.container.querySelector(".q-ph-pill, .q-ph-row")).toBeNull();
+    const footer = root.querySelector(":scope > .q-comp-f");
+    if (!footer) throw new Error("No footer");
+    const labels = Array.from(footer.children).map(
+      (child) =>
+        child.getAttribute("aria-label") ??
+        child.querySelector("button")?.getAttribute("aria-label") ??
+        child.className,
+    );
+    expect(labels).toEqual([
+      "Attach files",
+      "Mention a file, thread, project or model",
+      "Test dictation",
+      expect.any(String),
+      "grow",
+      "q-tctrls",
+      "Send reply",
+    ]);
+    // The model keeps its name and the permission picker its place.
+    const model = footer.querySelector("[data-model-picker-trigger]") as HTMLElement;
+    expect(model.querySelector(".truncate")?.textContent).toBe("claude-sonnet-4-5");
+    expect(footer.querySelector("[data-permission-trigger]")).toBeTruthy();
+    // No Stop in the desktop's send slot, even while working: the header has it.
+    expect(footer.lastElementChild?.classList.contains("q-send")).toBe(true);
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
   });
 });

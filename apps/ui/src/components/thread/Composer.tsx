@@ -1076,6 +1076,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       disabled={!writable || sending || newThreadOpen}
       onChange={(value) => {
         editor.reset();
+        // On a phone the rewrite and its Undo sit in the toolbar row: a
+        // rewrite that fits one line keeps the row until the next edit.
+        if (isPhone && phoneExpandedRef.current) expandedFor.current = value;
         update(value);
         requestAnimationFrame(autosize);
       }}
@@ -1208,7 +1211,6 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
                   <CheckIcon className="size-3.5" strokeWidth={2} aria-hidden />
                 ) : null
               }
-              aria-checked={action === defaultAction}
               onSelect={() => void submit(action !== defaultAction)}
             >
               {t(action === "steer" ? "send.steer" : "send.queue")}

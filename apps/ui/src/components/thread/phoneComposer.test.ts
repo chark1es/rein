@@ -1,0 +1,48 @@
+import { describe, expect, it } from "vitest";
+import { COLLAPSE_SLACK, type PhoneRowMeasure, phoneRowExpanded } from "./phoneComposer";
+
+const LINE = 22;
+
+function measure(overrides: Partial<PhoneRowMeasure>): PhoneRowMeasure {
+  return {
+    hasText: true,
+    expanded: false,
+    lineHeight: LINE,
+    contentHeight: LINE,
+    naturalWidth: 0,
+    compactWidth: 170,
+    ...overrides,
+  };
+}
+
+describe("the phone composer's layout rule (ADR-160)", () => {
+  it("keeps one row for one line of text and for an empty box", () => {
+    expect(phoneRowExpanded(measure({}))).toBe(false);
+    expect(phoneRowExpanded(measure({ hasText: false, contentHeight: LINE * 2 }))).toBe(false);
+  });
+
+  it("expands once the text takes more than a line and a half", () => {
+    expect(phoneRowExpanded(measure({ contentHeight: LINE * 1.5 }))).toBe(false);
+    expect(phoneRowExpanded(measure({ contentHeight: LINE * 2 }))).toBe(true);
+  });
+
+  it("stays expanded while one line would still wrap in the one-row slot", () => {
+    // At full width the text is one line again, but 175 px of it would wrap
+    // in a 170 px slot: collapsing would only expand it again.
+    expect(phoneRowExpanded(measure({ expanded: true, naturalWidth: 175 }))).toBe(true);
+    expect(
+      phoneRowExpanded(measure({ expanded: true, naturalWidth: 170 - COLLAPSE_SLACK + 1 })),
+    ).toBe(true);
+  });
+
+  it("collapses once the text fits the one-row slot with room to spare", () => {
+    expect(phoneRowExpanded(measure({ expanded: true, naturalWidth: 170 - COLLAPSE_SLACK }))).toBe(
+      false,
+    );
+    expect(phoneRowExpanded(measure({ expanded: true, naturalWidth: 40 }))).toBe(false);
+  });
+
+  it("never expands on width alone from one row: wrapping decides that", () => {
+    expect(phoneRowExpanded(measure({ naturalWidth: 400 }))).toBe(false);
+  });
+});
