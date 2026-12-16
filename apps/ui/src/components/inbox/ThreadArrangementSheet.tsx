@@ -1,4 +1,5 @@
 import { ChevronDownIcon, GripVerticalIcon } from "lucide-react";
+import { moveClosed } from "@/lib/threadMenu";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
@@ -488,7 +489,7 @@ function ArrangementSheet() {
                   data-drawer-no-drag=""
                   aria-label={t("arrange.handle", { title: thread.title })}
                   aria-description={t("arrange.handleHint")}
-                  disabled={!lifecycle || busy}
+                  disabled={!lifecycle || busy || moveClosed(thread)}
                   onPointerDown={(event) => onHandleDown(event, thread, row.section)}
                   onKeyDown={(event) => onHandleKey(event, thread, row.section)}
                 >

@@ -8,6 +8,7 @@ import {
   SquarePenIcon,
   UngroupIcon,
 } from "lucide-react";
+import { moveClosed } from "@/lib/threadMenu";
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -76,6 +77,7 @@ export function ThreadGroupBlock({
         {t("groups.rename")}
       </MenuItem>
       <MenuItem
+        disabled={rows.every(moveClosed)}
         icon={pinned ? <PinOffIcon /> : <PinIcon />}
         onSelect={() =>
           pinned ? requestUnpinGroup(group) : void pinThreadGroup(group, rows, true)

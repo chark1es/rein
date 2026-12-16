@@ -24,6 +24,7 @@
  * pointer, unmounting) cancels, through the shared drag session.
  */
 
+import { moveClosed } from "@/lib/threadMenu";
 import {
   type PointerEvent as ReactPointerEvent,
   type RefObject,
@@ -561,7 +562,7 @@ export function useThreadDrag(input: {
     if (!latest.current.enabled || session.current !== null) return;
     if (event.button !== 0 || event.pointerType === "touch") return;
     // Working rows stay put, as in T3; the row's own buttons keep their press.
-    if (section === "working") return;
+    if (section === "working" || moveClosed(thread)) return;
     if ((event.target as Element).closest("button:not([role='option'])")) {
       return;
     }

@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { moveClosed } from "@/lib/threadMenu";
 import { openGuestShare } from "@/features/guest/guestStore";
 import { focusTerminalControls } from "@/features/terminal/focus-controls";
 import { openThreadFind } from "@/features/threadFind/store";
@@ -212,7 +213,7 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
       }
       return true;
     case "thread.pin":
-      if (!thread) return false;
+      if (!thread || moveClosed(thread)) return false;
       togglePin(thread.thread_id);
       return true;
     case "thread.undo":

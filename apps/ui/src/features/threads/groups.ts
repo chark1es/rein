@@ -8,6 +8,7 @@
  * group is one request per computer that has a member. Every reply's rows
  * arrive as ordinary `thread_upserted` events.
  */
+import { moveClosed } from "@/lib/threadMenu";
 import { useMemo, useSyncExternalStore } from "react";
 import type { ContinueInto } from "@/features/newThread/continueAfterAdd";
 
@@ -341,6 +342,7 @@ export async function pinThreadGroup(
     }
   }
   for (const row of targets) {
+    if (moveClosed(row)) continue;
     const { key, threadId } = threadTarget(row.thread_id, state);
     if (key === null) continue;
     const id = scopedThreadId(key, threadId);

@@ -11,7 +11,7 @@
 import type { ThreadSummary } from "@/gen";
 import { isSettled, isSnoozed } from "@/lib/inbox";
 import { canSnooze } from "@/lib/snooze";
-import { settleRefused } from "@/lib/threadMenu";
+import { moveClosed, settleRefused } from "@/lib/threadMenu";
 
 /**
  * The threads picked in the list, by merged-list id (ADR-115), so a
@@ -156,6 +156,7 @@ export function planBulk(targets: readonly BulkTarget[], options: { now: number 
     else if (!(lifecycle && settleRefused(thread))) plan.settle.push(id);
     if (isSnoozed(thread, options.now)) plan.wake.push(id);
     else if (canSnooze(thread, options.now)) plan.snooze.push(id);
+    if (moveClosed(thread)) continue;
     if (thread.pinned) plan.unpin.push(id);
     else plan.pin.push(id);
   }
