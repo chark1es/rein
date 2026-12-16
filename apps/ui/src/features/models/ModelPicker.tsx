@@ -7,7 +7,7 @@ import {
   createCommandController,
 } from "@ui-sdk/react/command";
 import { CheckIcon, SearchIcon, TextCursorInputIcon } from "lucide-react";
-import { type ReactNode, type Ref, useEffect, useState } from "react";
+import { type ReactNode, type Ref, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { CommandEmpty, CommandItem, CommandList, CommandSeparator } from "@/components/ui/command";
@@ -42,6 +42,10 @@ const CUSTOM = "\u001ecustom";
 
 function itemValue(group: string, id: string): string {
   return `${group}${SEP}${id}`;
+}
+
+function optionRow(target: EventTarget | null | undefined) {
+  return target instanceof Element ? target.closest<HTMLElement>('[role="option"]') : null;
 }
 
 /**
@@ -128,21 +132,35 @@ export function ModelPickerList({
       : [];
   const total = groups.reduce((count, group) => count + group.options.length, 0);
 
+  const touched = useRef<HTMLElement | null>(null);
+  const selectedRow = useRef<HTMLDivElement>(null);
+  const followCustom = useRef(false);
+  // A confirmed alias moves from "Use …" into the catalogue. Only transfer
+  // real focus if it was still on the disappearing row at unmount.
+  const trackCustomRow = useCallback((row: HTMLDivElement | null) => {
+    if (!row) return;
+    return () => {
+      if (document.activeElement === row) followCustom.current = true;
+    };
+  }, []);
+  useLayoutEffect(() => {
+    if (!followCustom.current) return;
+    followCustom.current = false;
+    if (selectedItem && typed === value) {
+      command.setValue(selectedItem);
+      selectedRow.current?.focus({ preventScroll: true });
+    }
+  }, [command, selectedItem, typed, value]);
+
   const pick = (item: string, { event }: CommandActionDetails) => {
     // A tap (or assistive click) need not hover first. Keep the chosen row
     // active through aria-activedescendant so arrows and typing still work.
     command.setValue(item);
-    // Don't summon the phone keyboard just to mark a row.
-    if (
-      event &&
-      "pointerType" in event &&
-      event.pointerType === "touch" &&
-      event.target instanceof Element
-    ) {
-      event.target.closest<HTMLElement>('[role="option"]')?.focus({ preventScroll: true });
-    } else {
-      command.focus();
-    }
+    // WebKit can send a plain MouseEvent for the click after a tap.
+    const row = optionRow(event?.target);
+    if (row && touched.current === row) row.focus({ preventScroll: true });
+    else command.focus();
+    touched.current = null;
     if (item.startsWith(CUSTOM)) return onPick(typed, item.slice(CUSTOM.length + SEP.length));
     const at = item.indexOf(SEP);
     return onPick(item.slice(at + SEP.length), item.slice(0, at));
@@ -175,6 +193,12 @@ export function ModelPickerList({
       </div>
       <CommandList
         className="max-h-72 p-1 phone:max-h-[50dvh]"
+        onPointerDown={(event) => {
+          touched.current = event.pointerType === "touch" ? optionRow(event.target) : null;
+        }}
+        onPointerCancel={() => {
+          touched.current = null;
+        }}
         onKeyDown={(event) => {
           // An attached keyboard can take over after touch moved real focus
           // into the list. Let Command handle navigation in its search field.
@@ -182,6 +206,9 @@ export function ModelPickerList({
           if (event.key === "Enter") {
             event.preventDefault();
             event.target.click();
+          } else if (event.key.length === 1 && !event.metaKey && !event.ctrlKey && !event.altKey) {
+            // Let the browser insert this very keystroke in the search.
+            command.focus();
           } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
             event.preventDefault();
             command.focus();
@@ -217,6 +244,7 @@ export function ModelPickerList({
                 return (
                   <CommandItem
                     key={option.id}
+                    ref={selected ? selectedRow : undefined}
                     tabIndex={-1}
                     value={itemValue(group.key, option.id)}
                     label={twin ? `${option.label} (${option.id})` : (option.label ?? option.id)}
@@ -262,6 +290,7 @@ export function ModelPickerList({
               return (
                 <CommandItem
                   key={`custom-${group.key}`}
+                  ref={trackCustomRow}
                   tabIndex={-1}
                   value={`${CUSTOM}${SEP}${group.key}`}
                   label={typed}

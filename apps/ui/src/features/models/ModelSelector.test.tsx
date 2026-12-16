@@ -157,7 +157,8 @@ describe("ModelSelector", () => {
       expect(panel.classList.contains("data-[driver=scroll-snap]:overscroll-auto!")).toBe(true);
       const row = within(panel).getByRole("option", { name: /Model B/ });
       await act(async () => {
-        fireEvent(row, new PointerEvent("click", { bubbles: true, pointerType: "touch" }));
+        fireEvent.pointerDown(row, { pointerType: "touch" });
+        fireEvent.click(row);
       });
       expect(row.getAttribute("aria-checked")).toBe("true");
       expect(document.activeElement).toBe(row);

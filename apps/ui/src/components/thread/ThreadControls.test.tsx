@@ -445,6 +445,26 @@ describe("ThreadControls", () => {
     expect(speedRow()).toBeNull();
   });
 
+  it("keeps touch focus on a filtered custom id when the summary adds its regular row", async () => {
+    const { rerender } = render(<ThreadControls summary={summary({ models: ["alias-long"] })} />);
+    openModelPanel();
+    const search = screen.getByRole("combobox");
+    await waitFor(() => expect(document.activeElement).toBe(search));
+    fireEvent.change(search, { target: { value: "alias" } });
+    const custom = screen.getByRole("option", { name: /Use “alias”/ });
+    fireEvent.pointerDown(custom, { pointerType: "touch" });
+    await act(async () => {
+      fireEvent(custom, new PointerEvent("click", { bubbles: true, pointerType: "touch" }));
+    });
+    expect(document.activeElement).toBe(custom);
+    rerender(<ThreadControls summary={summary({ model: "alias", models: ["alias-long"] })} />);
+    const selected = screen.getByRole("option", { name: /^alias(?!-)/ });
+    expect(document.activeElement).toBe(selected);
+    expect(selected.getAttribute("aria-checked")).toBe("true");
+    expect(search.getAttribute("aria-activedescendant")).toBe(selected.id);
+    expect(screen.getByDisplayValue("alias")).toBe(search);
+  });
+
   it("switches to a listed model, or to an id typed into the search", async () => {
     const { rerender } = render(
       <ThreadControls
