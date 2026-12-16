@@ -122,7 +122,16 @@ function TrustStatus({ view }: { view: ProjectConfigView }) {
   return <span className="q-pc-status warn">{t("projectConfig.status.untrusted")}</span>;
 }
 
-function ProjectGroup({ project, client }: { project: Project; client: ReinClient }) {
+function ProjectGroup({
+  project,
+  client,
+  computer,
+}: {
+  project: Project;
+  client: ReinClient;
+  /** The section's computer, named in the review the Review button opens. */
+  computer: string;
+}) {
   const { t } = useTranslation(["settings", "common"]);
   const sourceWords = useSourceWords();
   const entry = useProjectConfig(project.host, project.path, null, client);
@@ -226,7 +235,7 @@ function ProjectGroup({ project, client }: { project: Project; client: ReinClien
                 <button
                   type="button"
                   className="q-btn secondary"
-                  onClick={() => openReview({ host: view.host, path: view.path, client })}
+                  onClick={() => openReview({ host: view.host, path: view.path, client, computer })}
                 >
                   {t("projectConfig.review")}
                 </button>
@@ -381,7 +390,12 @@ function ComputerProjects({ part }: { part: SettingsComputer }) {
     <p className="q-muted">{t("projectConfig.empty")}</p>
   ) : (
     projects.map((project) => (
-      <ProjectGroup key={project.id} project={project} client={part.client} />
+      <ProjectGroup
+        key={project.id}
+        project={project}
+        client={part.client}
+        computer={part.computer.name}
+      />
     ))
   );
 }

@@ -144,9 +144,12 @@ export function ProjectConfigReviewDialog() {
     null,
     reviewing?.client ?? null,
   );
-  const hostName = useApp((state) =>
+  // Settings names the computer it approves through; a thread's review is the
+  // computer in front's, whose host table names it.
+  const frontHostName = useApp((state) =>
     reviewing ? (state.hosts[reviewing.host]?.name ?? reviewing.host) : "",
   );
+  const hostName = reviewing?.computer ?? frontHostName;
   const [busy, setBusy] = useState(false);
   const open = reviewing !== null;
 

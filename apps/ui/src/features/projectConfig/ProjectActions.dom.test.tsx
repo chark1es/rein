@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ProjectActionRun, ProjectConfigView, ThreadSummary } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { ReinRequestError } from "@/lib/client/errors";
 import { installPopupStubs } from "@/test/popups";
 
@@ -133,7 +134,7 @@ import { loadThreadRuns, runProjectAction } from "./ProjectActionsItems";
 import { ProjectActionsMenu } from "./ProjectActionsMenu";
 import { ProjectConfigSettings } from "./ProjectConfigSettings";
 import { ProjectConfigReviewDialog } from "./ReviewDialog";
-import { getProjectConfigState, resetProjectConfigForTests } from "./store";
+import { getProjectConfigState, openReview, resetProjectConfigForTests } from "./store";
 
 const summary = {
   thread_id: "thread_1",
@@ -497,6 +498,31 @@ describe("project actions", () => {
     showRunOutput(run);
     expect(openThread).not.toHaveBeenCalled();
     expect(hasQueuedTerminal("thread_1")).toBe(true);
+  });
+
+  it("names the computer it approves on: a review from orion's Settings section goes to orion", async () => {
+    // The front computer's host table names host_1 "atlas"; orion has a host
+    // with the same id (both are WSL, say). Approving goes through orion.
+    const orionSent: string[] = [];
+    const orion = {
+      projectConfig: true,
+      request: async (body: { type: string } & Record<string, unknown>) => {
+        orionSent.push(body.type);
+        if (body.type === "get_project_config") return { type: "project_config", view: file() };
+        if (body.type === "set_project_config_trust") {
+          return { type: "project_config", view: { ...file(), trust: "trusted" } };
+        }
+        throw new Error(`unexpected ${body.type}`);
+      },
+    } as unknown as ReinClient;
+    render(<ProjectConfigReviewDialog />);
+    act(() => openReview({ host: "host_1", path: "/work", client: orion, computer: "orion" }));
+    const dialog = await screen.findByRole("dialog", { name: "Review rein.json" });
+    expect(dialog.textContent).toContain("These commands run on orion");
+    expect(dialog.textContent).not.toContain("run on atlas");
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(orionSent).toContain("set_project_config_trust"));
+    expect(requests.some((request) => request.type === "set_project_config_trust")).toBe(false);
   });
 
   it("keeps a scope refusal's own words instead of asking to approve again", async () => {

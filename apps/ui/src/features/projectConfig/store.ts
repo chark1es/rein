@@ -40,6 +40,8 @@ export type Reviewing = {
   runAfter?: ProjectAction["name"];
   /** The computer the file is on, when it is not the one in front (Settings, ADR-159). */
   client?: ReinClient;
+  /** That computer's name, which the review says the commands run on, with `client`. */
+  computer?: string;
 };
 
 type State = {
