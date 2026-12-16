@@ -3,4 +3,4 @@
 /**
  * Reasons a move cannot complete.
  */
-export type MoveFailure = "offline" | "update" | "disabled" | "repository" | "dirty" | "detached" | "upstream" | "submodules" | "lfs" | "size" | "git" | "harness" | "busy" | "interrupted";
+export type MoveFailure = "offline" | "update" | "disabled" | "repository" | "dirty" | "detached" | "upstream" | "submodules" | "lfs" | "size" | "git" | "harness" | "busy" | "interrupted" | "source_disabled" | "destination_busy" | "not_root" | "git_timeout" | "harness_missing" | "harness_timeout" | "unknown";
