@@ -1,10 +1,14 @@
-//! Apply or remove only routing fields. If nothing else changed, restore the
-//! exact original bytes (including whitespace and TOML comments).
+//! A route owns only the leaves listed here. Absence is a value too, e.g.
+//! the ChatGPT tokens set aside while Codex is using an API key.
+use std::collections::BTreeMap;
+
 use super::Route;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use toml_edit::{DocumentMut, value};
 
-pub(super) const PROVIDER: &str = "rein-cliproxy";
+pub(super) type Prints = BTreeMap<String, String>;
+const MODELS: &str = "/providers/rein-cliproxy/models";
 
 pub(super) enum File {
     Claude,
@@ -12,6 +16,21 @@ pub(super) enum File {
     CodexConfig,
     OpenAuth,
     OpenConfig,
+}
+
+pub(super) enum EditError {
+    Invalid,
+    Changed,
+    Jsonc,
+}
+
+fn fingerprint(field: Option<&Value>) -> String {
+    let Some(field) = field else {
+        return "absent".into();
+    };
+    let mut field = field.clone();
+    field.sort_all_objects();
+    hex::encode(Sha256::digest(field.to_string()))
 }
 
 impl File {
@@ -24,149 +43,198 @@ impl File {
         }
     }
 
+    fn json(&self, text: Option<&str>) -> Result<Value, EditError> {
+        let text = text.unwrap_or("{}");
+        match serde_json::from_str(text) {
+            Ok(doc @ Value::Object(_)) => Ok(doc),
+            Err(_) if matches!(self, Self::OpenConfig) => Err(EditError::Jsonc),
+            _ => Err(EditError::Invalid),
+        }
+    }
+
     pub(super) fn render(
         &self,
         current: Option<&str>,
         original: Option<&str>,
         route: Option<&Route>,
-    ) -> Result<Option<String>, ()> {
-        if matches!(self, Self::CodexConfig) {
-            return codex_config(current, original, route);
+        last: &mut Prints,
+    ) -> Result<Option<String>, EditError> {
+        let first = last.is_empty();
+        if !first && current.is_none() {
+            return if route.is_some() {
+                Err(EditError::Changed)
+            } else {
+                Ok(None)
+            };
         }
-        let parse = |text: Option<&str>| {
-            serde_json::from_str::<Map<String, Value>>(text.unwrap_or("{}")).map_err(|_| ())
-        };
-        let mut doc = parse(current.or(original))?;
-        let old = parse(original)?;
-        let (section, fields): (&[&str], &[&str]) = match self {
-            Self::Claude => (
-                &["env"],
-                &[
-                    "ANTHROPIC_AUTH_TOKEN",
-                    "ANTHROPIC_API_KEY",
-                    "ANTHROPIC_BASE_URL",
-                    "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
-                ],
-            ),
-            Self::CodexAuth => (
-                &[],
-                &["auth_mode", "OPENAI_API_KEY", "tokens", "last_refresh"],
-            ),
-            Self::OpenAuth => (&[], &[PROVIDER]),
-            Self::OpenConfig => (&["providers"], &[PROVIDER]),
+        if matches!(self, Self::CodexConfig) {
+            return codex_config(current, original, route, last);
+        }
+        let mut doc = self.json(current)?;
+        let old = self.json(original)?;
+        let base = route.map(|r| crate::root_base(r.base)).unwrap_or_default();
+        let secret = route.map(|r| json!(r.secret));
+        // OpenCode 2 reads providers.*.settings even for standalone servers.
+        let fields = match self {
+            Self::Claude => vec![
+                ("/env/ANTHROPIC_API_KEY", None),
+                ("/env/ANTHROPIC_AUTH_TOKEN", secret),
+                ("/env/ANTHROPIC_BASE_URL", Some(json!(base))),
+                (
+                    "/env/CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
+                    Some(json!("1")),
+                ),
+            ],
+            Self::CodexAuth => vec![
+                ("/tokens", None),
+                ("/last_refresh", None),
+                ("/OPENAI_API_KEY", secret),
+                ("/auth_mode", Some(json!("apikey"))),
+            ],
+            Self::OpenAuth => vec![
+                ("/rein-cliproxy/type", Some(json!("api"))),
+                ("/rein-cliproxy/key", secret),
+            ],
+            Self::OpenConfig => vec![
+                ("/providers/rein-cliproxy/name", Some(json!("CLIProxyAPI"))),
+                (
+                    "/providers/rein-cliproxy/package",
+                    Some(json!("@ai-sdk/openai-compatible")),
+                ),
+                (
+                    "/providers/rein-cliproxy/settings/baseURL",
+                    Some(json!(crate::openai_base(&base))),
+                ),
+                ("/providers/rein-cliproxy/settings/apiKey", secret),
+                (MODELS, route.map(|r| Value::Object(r.models.clone()))),
+            ],
             Self::CodexConfig => unreachable!(),
         };
-        let mut dest = &mut doc;
-        let mut source = Some(&old);
-        for key in section {
-            dest = dest
-                .entry(*key)
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-                .ok_or(())?;
-            source = source
-                .and_then(|object| object.get(*key))
-                .and_then(Value::as_object);
+        for (path, routed) in fields {
+            let field = doc.pointer(path);
+            if !first && last.get(path) != Some(&fingerprint(field)) {
+                if route.is_some() {
+                    return Err(EditError::Changed);
+                }
+                continue;
+            }
+            // Do not take over an existing provider. A shell left by an
+            // earlier disable can contain unrelated settings, e.g. timeout.
+            if first && matches!(self, Self::OpenAuth | Self::OpenConfig) && field.is_some() {
+                return Err(EditError::Changed);
+            }
+            let next = if route.is_some() {
+                routed
+            } else {
+                old.pointer(path).cloned()
+            };
+            if field != next.as_ref() {
+                set_field(&mut doc, Some(&old), &path[1..], next)?;
+            }
+            last.insert(path.into(), fingerprint(doc.pointer(path)));
         }
-        if let Some(route) = route {
-            let base = crate::root_base(route.base);
-            match self {
-                Self::Claude => {
-                    dest.remove("ANTHROPIC_API_KEY");
-                    dest.insert("ANTHROPIC_AUTH_TOKEN".into(), json!(route.secret));
-                    dest.insert("ANTHROPIC_BASE_URL".into(), json!(base));
-                    dest.insert(
-                        "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY".into(),
-                        json!("1"),
-                    );
-                }
-                Self::CodexAuth => {
-                    dest.remove("tokens");
-                    dest.remove("last_refresh");
-                    dest.insert("OPENAI_API_KEY".into(), json!(route.secret));
-                    dest.insert("auth_mode".into(), json!("apikey"));
-                }
-                Self::OpenAuth | Self::OpenConfig => {
-                    // Never take over a provider the person already named.
-                    if source.is_some_and(|map| map.contains_key(PROVIDER)) {
-                        return Err(());
-                    }
-                    let entry = if matches!(self, Self::OpenAuth) {
-                        json!({"type":"api","key":route.secret})
-                    } else {
-                        // OpenCode 2's standalone server may ignore auth.json.
-                        // It reads settings.apiKey on the custom provider.
-                        json!({
-                            "name": "CLIProxyAPI",
-                            "package": "@ai-sdk/openai-compatible",
-                            "settings": {
-                                "baseURL": crate::openai_base(&base),
-                                "apiKey": route.secret,
-                            },
-                            "models": route.models,
-                        })
-                    };
-                    dest.insert(PROVIDER.into(), entry);
-                }
-                Self::CodexConfig => unreachable!(),
-            }
-        } else {
-            for field in fields {
-                if let Some(value) = source.and_then(|obj| obj.get(*field)) {
-                    dest.insert((*field).to_owned(), value.clone());
-                } else {
-                    dest.remove(*field);
-                }
-            }
-            if dest.is_empty()
-                && source.is_none()
-                && let Some(key) = section.first()
-            {
-                doc.remove(*key);
-            }
-            if doc == old {
-                return Ok(original.map(str::to_owned));
-            }
+        if route.is_none() && doc == old {
+            return Ok(original.map(str::to_owned));
         }
-        Ok(Some(
-            serde_json::to_string_pretty(&doc).map_err(|_| ())? + "\n",
-        ))
+        Ok(Some(pretty(&doc)?))
     }
+}
+
+/// Only the model map may change during a view-only catalogue refresh.
+pub(super) fn refresh(
+    current: &str,
+    models: Value,
+    last: &mut Prints,
+) -> Result<String, EditError> {
+    let mut doc = File::OpenConfig.json(Some(current))?;
+    let field = doc.pointer_mut(MODELS).ok_or(EditError::Changed)?;
+    if last.get(MODELS) != Some(&fingerprint(Some(field))) {
+        return Err(EditError::Changed);
+    }
+    *field = models;
+    last.insert(MODELS.into(), fingerprint(Some(field)));
+    pretty(&doc)
+}
+
+fn pretty(doc: &Value) -> Result<String, EditError> {
+    Ok(serde_json::to_string_pretty(doc).map_err(|_| EditError::Invalid)? + "\n")
+}
+
+/// Paths are fixed JSON pointers made of plain object keys. Prune only
+/// containers rein created and only when the last setting is gone.
+fn set_field(
+    doc: &mut Value,
+    original: Option<&Value>,
+    path: &str,
+    next: Option<Value>,
+) -> Result<(), EditError> {
+    let map = doc.as_object_mut().ok_or(EditError::Invalid)?;
+    if let Some((key, rest)) = path.split_once('/') {
+        let child = map.entry(key).or_insert_with(|| json!({}));
+        let old = original.and_then(|v| v.get(key));
+        set_field(child, old, rest, next)?;
+        if old.is_none() && child.as_object().is_some_and(|obj| obj.is_empty()) {
+            map.shift_remove(key);
+        }
+    } else if let Some(value) = next {
+        map.insert(path.into(), value);
+    } else {
+        map.shift_remove(path);
+    }
+    Ok(())
 }
 
 fn codex_config(
     current: Option<&str>,
     original: Option<&str>,
     route: Option<&Route>,
-) -> Result<Option<String>, ()> {
+    last: &mut Prints,
+) -> Result<Option<String>, EditError> {
     let parse = |text: Option<&str>| {
         text.unwrap_or_default()
             .parse::<DocumentMut>()
-            .map_err(|_| ())
+            .map_err(|_| EditError::Invalid)
     };
-    let mut doc = parse(current.or(original))?;
-    if let Some(route) = route {
-        // Built-in OpenAI uses auth.json. A custom env_key would make an
-        // unrelated app-server depend on rein's child environment again.
-        doc["model_provider"] = value("openai");
-        doc["openai_base_url"] = value(crate::openai_base(&crate::root_base(route.base)));
-        doc["cli_auth_credentials_store"] = value("file");
-    } else {
-        let old = parse(original)?;
-        for key in [
-            "model_provider",
-            "openai_base_url",
-            "cli_auth_credentials_store",
-        ] {
+    let mut doc = parse(current)?;
+    let old = parse(original)?;
+    let first = last.is_empty();
+    let base = route
+        .map(|r| crate::openai_base(&crate::root_base(r.base)))
+        .unwrap_or_default();
+    for (key, routed) in [
+        ("model_provider", "openai"),
+        ("openai_base_url", &base),
+        ("cli_auth_credentials_store", "file"),
+    ] {
+        let current = doc.get(key);
+        let matches = current
+            .and_then(|item| item.as_str())
+            .is_some_and(|text| last.get(key) == Some(&fingerprint(Some(&json!(text)))));
+        if route.is_some() {
+            if !first && !matches {
+                return Err(EditError::Changed);
+            }
+            if current.is_some_and(|item| !item.is_str()) {
+                return Err(EditError::Invalid);
+            }
+            if current.and_then(|item| item.as_str()) != Some(routed) {
+                let mut replacement = value(routed);
+                if let Some(previous) = current.and_then(|item| item.as_value()) {
+                    *replacement.as_value_mut().unwrap().decor_mut() = previous.decor().clone();
+                }
+                doc[key] = replacement;
+            }
+            last.insert(key.into(), fingerprint(Some(&json!(routed))));
+        } else if matches {
             if let Some(item) = old.get(key) {
                 doc[key] = item.clone();
             } else {
                 doc.remove(key);
             }
         }
-        if doc.to_string() == old.to_string() {
-            return Ok(original.map(str::to_owned));
-        }
+    }
+    if route.is_none() && doc.to_string() == old.to_string() {
+        return Ok(original.map(str::to_owned));
     }
     Ok(Some(doc.to_string()))
 }

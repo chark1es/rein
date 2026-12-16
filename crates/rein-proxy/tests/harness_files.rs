@@ -468,3 +468,153 @@ fn only_administrators_can_change_the_shared_sign_in() {
         assert_eq!(request.required_scope(), PairScope::Admin);
     }
 }
+
+#[tokio::test]
+async fn external_sign_ins_survive_restart_reapply_and_disable() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let service = open(home, &secrets);
+    let id = service.add_profile(profile("local")).await.unwrap().id;
+    write(
+        home,
+        CODEX_AUTH,
+        r#"{"tokens":{"account_id":"old"},"auth_mode":"chatgpt"}"#,
+    );
+    write(home, CLAUDE, r#"{"env":{"ANTHROPIC_API_KEY":"old"}}"#);
+    let kinds = [HarnessKind::Codex, HarnessKind::ClaudeCode];
+    for kind in kinds {
+        service
+            .set_harness_override(&id, kind, true, None)
+            .await
+            .unwrap();
+        let backup = read(home, &format!("proxy/{}-original.json", kind.slug()));
+        assert!(!backup.contains(&profile("local").api_key.unwrap()));
+    }
+    let login = json!({"auth_mode":"chatgpt","tokens":{"account_id":"new"},"last_refresh":"later"});
+    write(home, CODEX_AUTH, &login.to_string());
+    let mut settings = json_file(home, CLAUDE);
+    settings["env"]["ANTHROPIC_API_KEY"] = json!("new");
+    write(home, CLAUDE, &settings.to_string());
+    drop(service);
+    let service = open(home, &secrets);
+    assert!(json_file(home, CODEX_AUTH) == login);
+    assert!(json_file(home, CLAUDE) == settings);
+    for kind in kinds {
+        let error = service
+            .set_harness_override(&id, kind, true, None)
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("changed outside rein"));
+        service
+            .set_harness_override(&id, kind, false, None)
+            .await
+            .unwrap();
+    }
+    assert!(json_file(home, CODEX_AUTH) == login);
+    assert!(json_file(home, CLAUDE) == json!({"env":{"ANTHROPIC_API_KEY":"new"}}));
+}
+
+#[tokio::test]
+async fn deleted_files_stay_absent_and_external_toml_edits_survive() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let service = open(home, &secrets);
+    let id = service.add_profile(profile("local")).await.unwrap().id;
+    write(home, CODEX_AUTH, r#"{"tokens":{"account_id":"old"}}"#);
+    write(home, CODEX_CONFIG, "model_provider = 'old'\n");
+    write(home, CLAUDE, r#"{"env":{"other":"old"}}"#);
+    for kind in [HarnessKind::Codex, HarnessKind::ClaudeCode] {
+        service
+            .set_harness_override(&id, kind, true, None)
+            .await
+            .unwrap();
+    }
+    for file in [CODEX_AUTH, CLAUDE] {
+        fs::rename(home.join(file), home.join(file).with_extension("moved")).unwrap();
+    }
+    write(
+        home,
+        CODEX_CONFIG,
+        &read(home, CODEX_CONFIG).replace("\"openai\"", "\"new\""),
+    );
+    drop(service);
+    let service = open(home, &secrets);
+    assert!(!home.join(CODEX_AUTH).exists() && !home.join(CLAUDE).exists());
+    service.remove_profile(&id).await.unwrap();
+    assert!(!home.join(CODEX_AUTH).exists() && !home.join(CLAUDE).exists());
+    assert_eq!(read(home, CODEX_CONFIG).trim(), "model_provider = \"new\"");
+}
+
+#[tokio::test]
+async fn nested_opencode_settings_survive_restart_and_disable() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let service = open(home, &secrets);
+    let id = service.add_profile(profile("local")).await.unwrap().id;
+    let kind = HarnessKind::Opencode;
+    service
+        .set_harness_override(&id, kind, true, None)
+        .await
+        .unwrap();
+    let mut config = json_file(home, OPEN_CONFIG);
+    config["providers"]["rein-cliproxy"]["settings"]["timeout"] = json!(42);
+    write(home, OPEN_CONFIG, &config.to_string());
+    let mut auth = json_file(home, OPEN_AUTH);
+    auth["rein-cliproxy"]["custom"] = json!(true);
+    write(home, OPEN_AUTH, &auth.to_string());
+    drop(service);
+    let service = open(home, &secrets);
+    assert!(json_file(home, OPEN_CONFIG) == config);
+    service.remove_profile(&id).await.unwrap();
+    assert!(
+        json_file(home, OPEN_CONFIG)
+            == json!({"providers":{"rein-cliproxy":{"settings":{"timeout":42}}}})
+    );
+    assert!(json_file(home, OPEN_AUTH) == json!({"rein-cliproxy":{"custom":true}}));
+}
+
+#[tokio::test]
+async fn routing_preserves_json_key_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let service = open(home, &Arc::new(MemorySecretStore::new()));
+    let id = service.add_profile(profile("local")).await.unwrap().id;
+    write(
+        home,
+        CLAUDE,
+        r#"{"zebra":1,"env":{"ANTHROPIC_API_KEY":"old","zulu":1,"alpha":2},"beta":2}"#,
+    );
+    service
+        .set_harness_override(&id, HarnessKind::ClaudeCode, true, None)
+        .await
+        .unwrap();
+    let routed = read(home, CLAUDE);
+    assert!(routed.find("zebra") < routed.find("beta"));
+    assert!(routed.find("zulu") < routed.find("alpha"));
+}
+
+#[tokio::test]
+async fn opencode_refuses_jsonc_without_changing_either_file() {
+    for path in [OPEN_CONFIG, ".config/opencode/opencode.jsonc"] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let service = open(home, &Arc::new(MemorySecretStore::new()));
+        let id = service.add_profile(profile("local")).await.unwrap().id;
+        let contents = if path == OPEN_CONFIG {
+            "{// note\n}"
+        } else {
+            "{}"
+        };
+        write(home, path, contents);
+        let error = service
+            .set_harness_override(&id, HarnessKind::Opencode, true, None)
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("OpenCode") && error.message.contains("safely"));
+        assert_eq!(read(home, path), contents);
+        assert!(!home.join(OPEN_AUTH).exists());
+    }
+}

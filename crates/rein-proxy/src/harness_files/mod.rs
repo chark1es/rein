@@ -45,6 +45,7 @@ struct Backup {
     // Verify against the computed destinations. Never take a path from disk.
     paths: Vec<PathBuf>,
     originals: Vec<Option<String>>,
+    last: Vec<edit::Prints>,
 }
 
 struct Route<'a> {
@@ -107,35 +108,34 @@ impl HarnessFiles {
         let kind = HarnessKind::Opencode;
         let path = directory(kind, &self.config)?.join("opencode.json");
         let unavailable = || failure(kind, File::OpenConfig.error());
-        let Some(saved) = read(&dir.join("opencode-original.json")).map_err(|_| unavailable())?
-        else {
+        let backup_path = dir.join("opencode-original.json");
+        let Some(saved) = read(&backup_path).map_err(|_| unavailable())? else {
             return Ok(());
         };
-        let backup: Backup = serde_json::from_str(&saved).map_err(|_| unavailable())?;
+        let mut backup: Backup = serde_json::from_str(&saved).map_err(|_| unavailable())?;
         if backup.paths.last() != Some(&path) {
             return Ok(());
         }
         let Some(current) = read(&path).map_err(|_| unavailable())? else {
             return Ok(());
         };
-        let mut doc: serde_json::Value =
-            serde_json::from_str(&current).map_err(|_| unavailable())?;
-        let Some(provider) = doc
-            .get_mut("providers")
-            .and_then(|p| p.get_mut(edit::PROVIDER))
-            .and_then(|p| p.as_object_mut())
-        else {
-            return Ok(());
-        };
-        provider.insert("models".into(), Value::Object(model_entries(catalog)));
+        check_plain_json(&path)?;
+        let content = edit::refresh(
+            &current,
+            Value::Object(model_entries(catalog)),
+            backup.last.last_mut().ok_or_else(unavailable)?,
+        )
+        .map_err(|error| edit_error(kind, &File::OpenConfig, error))?;
         let mut changes = Changes::default();
+        let updated = serde_json::to_string(&backup).map_err(|_| unavailable())?;
         changes.push(
             kind,
-            &path,
-            Some(current),
-            Some(serde_json::to_string_pretty(&doc).map_err(|_| unavailable())? + "\n"),
+            &backup_path,
+            Some(saved),
+            Some(updated),
             self.restrict,
         );
+        changes.push(kind, &path, Some(current), Some(content), self.restrict);
         changes.apply(|| Ok(()))
     }
 
@@ -180,7 +180,7 @@ impl HarnessFiles {
             return Ok(());
         }
         let paths: Vec<_> = files.iter().map(|(_, path)| path.clone()).collect();
-        let current: Vec<_> = files
+        let mut current: Vec<_> = files
             .iter()
             .map(|(file, path)| {
                 read(path).map_err(|error| {
@@ -192,10 +192,14 @@ impl HarnessFiles {
                 })
             })
             .collect::<Result<_, _>>()?;
-        let backup = if let Some(saved) = &saved {
+        let mut backup = if let Some(saved) = &saved {
             let backup: Backup = serde_json::from_str(saved)
                 .map_err(|_| failure(kind, "cannot read the sign-in backup"))?;
-            if backup.paths != paths || backup.originals.len() != files.len() {
+            if backup.paths != paths
+                || backup.originals.len() != files.len()
+                || backup.last.len() != files.len()
+                || backup.last.iter().any(edit::Prints::is_empty)
+            {
                 return Err(failure(
                     kind,
                     "cannot use a backup from a different harness folder",
@@ -203,15 +207,15 @@ impl HarnessFiles {
             }
             backup
         } else {
-            let backup = Backup {
+            Backup {
                 paths,
                 originals: current.clone(),
-            };
-            let text = serde_json::to_string(&backup)
-                .map_err(|_| failure(kind, "cannot save the sign-in backup"))?;
-            changes.push(kind, &backup_path, None, Some(text), self.restrict);
-            backup
+                last: vec![edit::Prints::new(); files.len()],
+            }
         };
+        if kind == HarnessKind::Opencode {
+            check_plain_json(&files[1].1)?;
+        }
         let route = target.map(|(id, base, key, secret)| {
             let models = if kind == HarnessKind::Opencode {
                 self.catalogs
@@ -236,6 +240,7 @@ impl HarnessFiles {
         if route.is_none() {
             order.reverse();
         }
+        let mut edits = Vec::new();
         for i in order {
             let (file, path) = &files[i];
             let content = file
@@ -243,14 +248,50 @@ impl HarnessFiles {
                     current[i].as_deref(),
                     backup.originals[i].as_deref(),
                     route.as_ref(),
+                    &mut backup.last[i],
                 )
-                .map_err(|_| failure(kind, file.error()))?;
-            changes.push(kind, path, current[i].clone(), content, self.restrict);
+                .map_err(|error| edit_error(kind, file, error))?;
+            edits.push((path, current[i].take(), content));
+        }
+        if route.is_some() {
+            let text = serde_json::to_string(&backup)
+                .map_err(|_| failure(kind, "cannot save the sign-in backup"))?;
+            changes.push(kind, &backup_path, saved.clone(), Some(text), self.restrict);
+        }
+        for (path, before, after) in edits {
+            changes.push(kind, path, before, after, self.restrict);
         }
         if route.is_none() {
             changes.retire(kind, &backup_path, saved, self.restrict);
         }
         Ok(())
+    }
+}
+
+fn check_plain_json(path: &Path) -> Result<(), ProxyError> {
+    match std::fs::symlink_metadata(path.with_extension("jsonc")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(edit_error(
+            HarnessKind::Opencode,
+            &File::OpenConfig,
+            edit::EditError::Jsonc,
+        )),
+    }
+}
+
+fn edit_error(kind: HarnessKind, file: &File, error: edit::EditError) -> ProxyError {
+    match error {
+        edit::EditError::Invalid => failure(kind, file.error()),
+        edit::EditError::Changed => {
+            failure(kind, "found a sign-in or setting that changed outside rein").with_hint(
+                "Turn routing off to keep your changes, then turn it back on to use the proxy.",
+            )
+        }
+        edit::EditError::Jsonc => failure(
+            kind,
+            "cannot safely edit opencode.jsonc or a config with comments or invalid JSON",
+        )
+        .with_hint("Use plain JSON in opencode.json and try again."),
     }
 }
 
