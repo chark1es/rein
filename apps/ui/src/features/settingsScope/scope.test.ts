@@ -23,9 +23,8 @@ await ensureNamespaces(["settings"]);
 
 const { getSettingsScope, resetSettingsScope, resolveSettingsScope, setSettingsScope } =
   await import("./scope");
-const { loadScoped, resetScopedResourcesForTests, saveScoped, scopedValue } = await import(
-  "./resource"
-);
+const { fieldView, loadScoped, resetScopedResourcesForTests, saveScoped, scopedValue } =
+  await import("./resource");
 
 type Settings = { days: number; keep: boolean };
 
@@ -250,5 +249,62 @@ describe("a scoped write", () => {
     const ok = await saveScoped(resource, [computer("atlas"), computer("gone")], { keep: true });
     expect(ok).toBe(false);
     expect(fake.toasts[0]?.title).toContain("gone");
+  });
+});
+
+describe("one field's read states", () => {
+  type V = { on: boolean; extra?: string };
+  const computer = (key: string) => ({ key, name: key, seed: key, online: true, front: false });
+  const atlas = computer("atlas");
+  const orion = computer("orion");
+  const error = { code: "internal" as const, message: "refused", hint: null };
+  const entry = (patch: Partial<import("./resource").ResourceEntry<V>>) => ({
+    base: null,
+    pending: [],
+    loading: false,
+    error: null,
+    source: null,
+    read: 1,
+    reading: null,
+    ...patch,
+  });
+
+  it("shows another answered computer when the preferred one's read failed", () => {
+    const view = fieldView<V>(
+      { atlas: entry({ error }), orion: entry({ base: { on: true } }) },
+      [atlas, orion],
+      "atlas",
+    );
+    expect(view.representative?.key).toBe("orion");
+    expect(view.failed.map((entry) => entry.computer.key)).toEqual(["atlas"]);
+    expect(view.pending).toEqual([]);
+  });
+
+  it("names a computer whose refresh failed even though an older value is cached", () => {
+    const view = fieldView<V>(
+      { atlas: entry({ base: { on: true }, error }), orion: entry({ base: { on: false } }) },
+      [atlas, orion],
+      "atlas",
+    );
+    expect(view.failed.map((entry) => entry.computer.key)).toEqual(["atlas"]);
+    expect(view.answered.map((entry) => entry.computer.key)).toEqual(["atlas", "orion"]);
+  });
+
+  it("counts a failed computer being read again as pending, not failed", () => {
+    const view = fieldView<V>({ atlas: entry({ error, loading: true }) }, [atlas], "atlas");
+    expect(view.pending.map((computer) => computer.key)).toEqual(["atlas"]);
+    expect(view.failed).toEqual([]);
+  });
+
+  it("leaves a computer whose answer lacks the field out of the targets", () => {
+    const view = fieldView<V>(
+      { atlas: entry({ base: { on: true } }), orion: entry({ base: { on: true, extra: "x" } }) },
+      [atlas, orion],
+      "atlas",
+      (value) => value.extra !== undefined,
+    );
+    expect(view.targets.map((computer) => computer.key)).toEqual(["orion"]);
+    expect(view.absent.map((computer) => computer.key)).toEqual(["atlas"]);
+    expect(view.representative?.key).toBe("orion");
   });
 });

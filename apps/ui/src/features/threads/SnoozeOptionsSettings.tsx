@@ -4,10 +4,10 @@ import { useTranslation } from "react-i18next";
 
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { Button } from "@/components/ui/button";
-import { useScopedSettings } from "@/features/settingsScope/resource";
-import { MixedLabel } from "@/features/settingsScope/ScopedControls";
+import { type FieldSpec, useScopedSettings } from "@/features/settingsScope/resource";
+import { MixedLabel, OutdatedNote } from "@/features/settingsScope/ScopedControls";
 import { lifecycleResource, snoozePresetsStored } from "@/features/threads/lifecycleSettings";
-import type { SnoozePresetDay } from "@/gen";
+import type { SnoozePresetDay, ThreadLifecycleSettings } from "@/gen";
 import { useNow } from "@/hooks/use-now";
 import { formatDateTime } from "@/lib/i18n";
 import {
@@ -126,6 +126,9 @@ function nextCandidate(presets: readonly SnoozePresetSetting[]): SnoozePresetSet
   );
 }
 
+/** Snooze options: a daemon whose settings carry the list at all. */
+const SNOOZE_FIELD: FieldSpec<ThreadLifecycleSettings> = { present: snoozePresetsStored };
+
 /**
  * Settings → Threads → Snooze options (T3's `SnoozePresetsRow`): the choices
  * every snooze menu lists, stored by the daemon so every device shares them.
@@ -136,7 +139,9 @@ function nextCandidate(presets: readonly SnoozePresetSetting[]): SnoozePresetSet
  */
 export function SnoozeOptionsSettings() {
   const { t } = useTranslation(["settings", "common"]);
-  const scoped = useScopedSettings(lifecycleResource);
+  // One target set for the list: a daemon that does not store snooze options
+  // is named and never written; one still answering is written to.
+  const scoped = useScopedSettings(lifecycleResource, SNOOZE_FIELD);
   const { value: settings, saving } = scoped;
 
   if (scoped.writable.length === 0) {
@@ -148,9 +153,7 @@ export function SnoozeOptionsSettings() {
       </div>
     );
   }
-  // The auto-settle section shows the load error and its retry; this one waits quietly.
-  if (!settings) return null;
-  if (!snoozePresetsStored(settings)) {
+  if (scoped.targets.length === 0) {
     return (
       <div className="q-group" id="snooze-options">
         <h2>{t("threads.snooze.title")}</h2>
@@ -158,6 +161,8 @@ export function SnoozeOptionsSettings() {
       </div>
     );
   }
+  // The auto-settle section shows the load error and its retry; this one waits quietly.
+  if (!settings) return null;
   const presets = settings.snooze_presets ?? [];
   // The list is one value: under All computers a change writes the whole list
   // to every computer, so they end up with the same options.
@@ -193,6 +198,7 @@ export function SnoozeOptionsSettings() {
         onSave={save}
         current={() => scoped.current()?.snooze_presets ?? presets}
       />
+      <OutdatedNote computers={scoped.skipped} />
     </div>
   );
 }

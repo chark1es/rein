@@ -3,12 +3,7 @@ import { useTranslation } from "react-i18next";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
-import {
-  saveScoped,
-  scopedValue,
-  useFieldTargets,
-  useScopedSettings,
-} from "@/features/settingsScope/resource";
+import { type FieldSpec, useScopedSettings } from "@/features/settingsScope/resource";
 import { MixedLabel, OutdatedNote, ScopedSwitch } from "@/features/settingsScope/ScopedControls";
 import {
   AUTO_SETTLE_DEFAULT_DAYS,
@@ -24,7 +19,7 @@ import {
   setWorkingSection,
   useThreadSettings,
 } from "@/features/threads/settings";
-import type { RuntimeMode } from "@/gen";
+import type { RuntimeMode, ThreadLifecycleSettings } from "@/gen";
 import { machineName } from "@/hooks/use-inbox-input";
 import { errorWords } from "@/lib/client/errors";
 import { useApp } from "@/lib/store/appStore";
@@ -126,6 +121,19 @@ function AutoSettleDays({
   );
 }
 
+/** Settling on a merge: a daemon from ADR-056's fourth lifecycle version on. */
+const MERGE_FIELD: FieldSpec<ThreadLifecycleSettings> = {
+  supports: (slice) => slice.threadLifecycle >= 4,
+};
+/** Continuing after restarts: a daemon whose hello says how it is set (ADR-117). */
+const RESTART_FIELD: FieldSpec<ThreadLifecycleSettings> = {
+  supports: (slice) => slice.continueAfterRestart !== null,
+};
+/** Suggest next prompt: a daemon that sends the value at all (ADR-143). */
+const SUGGEST_FIELD: FieldSpec<ThreadLifecycleSettings> = {
+  present: (value) => value.suggest_next_prompt !== undefined,
+};
+
 /**
  * Settings → Threads → Auto-settle: the daemon's machine-wide rules. They
  * run on the daemon every minute, so they apply while the apps are closed.
@@ -134,9 +142,9 @@ function AutoSettleDays({
 export function AutoSettleSettings() {
   const { t } = useTranslation(["settings", "common"]);
   const scoped = useScopedSettings(lifecycleResource);
-  // Settling on a merge needs a newer daemon: written only where it works,
-  // the others named (ADR-159).
-  const merge = useFieldTargets(scoped, (slice) => slice.threadLifecycle >= 4);
+  // Settling on a merge needs a newer daemon: the switch shows, mixes and
+  // writes only the computers that have it, and names the others (ADR-159).
+  const merge = useScopedSettings(lifecycleResource, MERGE_FIELD);
   const settlesFromPullRequests = merge.targets.length > 0;
   const { value: settings, loading, saving, error, mixed, save } = scoped;
 
@@ -247,13 +255,11 @@ export function AutoSettleSettings() {
               the switch stays off and cannot be changed rather than claiming
               to work. */}
           <ScopedSwitch
-            checked={settlesFromPullRequests && settings.settle_on_merge}
-            mixed={settlesFromPullRequests && mixed((value) => value.settle_on_merge)}
+            checked={settlesFromPullRequests && merge.value?.settle_on_merge === true}
+            mixed={settlesFromPullRequests && merge.mixed((value) => value.settle_on_merge)}
             label={t("threads.autoSettle.merged")}
-            disabled={!settlesFromPullRequests || saving}
-            onChange={(next) =>
-              void saveScoped(lifecycleResource, merge.targets, { settle_on_merge: next })
-            }
+            disabled={!settlesFromPullRequests || merge.value === null || merge.saving}
+            onChange={(next) => void merge.save({ settle_on_merge: next })}
           />
         </div>
       </div>
@@ -270,11 +276,10 @@ export function AutoSettleSettings() {
  */
 export function RestartSettings() {
   const { t } = useTranslation("settings");
-  const scoped = useScopedSettings(lifecycleResource);
-  const restart = useFieldTargets(scoped, (slice) => slice.continueAfterRestart !== null);
+  const restart = useScopedSettings(lifecycleResource, RESTART_FIELD);
   const supported = restart.targets.length > 0;
-  const { value: settings, saving, mixed } = scoped;
-  if (scoped.writable.length === 0) return null;
+  const { value: settings, saving, mixed } = restart;
+  if (restart.writable.length === 0) return null;
   if (!supported) {
     return (
       <div className="q-group">
@@ -301,9 +306,7 @@ export function RestartSettings() {
             mixed={mixed((value) => value.continue_after_restart !== false)}
             label={t("threads.restarts.continue")}
             disabled={saving}
-            onChange={(next) =>
-              void saveScoped(lifecycleResource, restart.targets, { continue_after_restart: next })
-            }
+            onChange={(next) => void restart.save({ continue_after_restart: next })}
           />
         </div>
       </div>
@@ -320,17 +323,11 @@ export function RestartSettings() {
  */
 export function SuggestionSettings() {
   const { t } = useTranslation("settings");
-  const { value: settings, saving, mixed, writable } = useScopedSettings(lifecycleResource);
   // A daemon that predates suggestions sends no value: it is named and left
-  // out of the write.
-  const answered = writable.filter((computer) => scopedValue(lifecycleResource, computer.key));
-  const targets = answered.filter(
-    (computer) => scopedValue(lifecycleResource, computer.key)?.suggest_next_prompt !== undefined,
-  );
-  const skipped = answered.filter((computer) => !targets.includes(computer));
-  // The auto-settle group above loads the settings both groups share and
-  // shows their loading and error states.
-  if (writable.length === 0 || !settings) return null;
+  // out of the write. One still answering is written to, and shown once it has.
+  const suggest = useScopedSettings(lifecycleResource, SUGGEST_FIELD);
+  const { value: settings, saving, mixed, writable, targets, skipped } = suggest;
+  if (writable.length === 0) return null;
   if (targets.length === 0) {
     return (
       <div className="q-group">
@@ -339,9 +336,9 @@ export function SuggestionSettings() {
       </div>
     );
   }
-  const enabled =
-    settings.suggest_next_prompt ??
-    scopedValue(lifecycleResource, targets[0]?.key ?? "")?.suggest_next_prompt === true;
+  // The auto-settle group above shows the loading and error states the groups share.
+  if (!settings) return null;
+  const enabled = settings.suggest_next_prompt === true;
   return (
     <div className="q-group">
       <h2>{t("threads.suggestions.title")}</h2>
@@ -356,9 +353,7 @@ export function SuggestionSettings() {
             mixed={mixed((value) => value.suggest_next_prompt === true)}
             label={t("threads.suggestions.suggest")}
             disabled={saving}
-            onChange={(next) =>
-              void saveScoped(lifecycleResource, targets, { suggest_next_prompt: next })
-            }
+            onChange={(next) => void suggest.save({ suggest_next_prompt: next })}
           />
         </div>
       </div>

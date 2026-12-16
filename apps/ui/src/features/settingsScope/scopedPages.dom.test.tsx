@@ -75,7 +75,9 @@ const { ForgeSettings } = await import("@/features/forge/ForgeSettings");
 const { createHarnessStore } = await import("@/features/harnesses/harnessStore");
 const { resetComputerStoresForTests } = await import("./ScopedPage");
 const { SecretsSettings } = await import("@/features/secrets/SecretsSettings");
-const { AutoSettleSettings } = await import("@/features/threads/ThreadSettings");
+const { AutoSettleSettings, SuggestionSettings } = await import(
+  "@/features/threads/ThreadSettings"
+);
 const { AutoResumeSettings } = await import("@/features/usage/AutoResumeSettings");
 const { resetScopedResourcesForTests } = await import("./resource");
 const { resetSettingsScope, setSettingsScope } = await import("./scope");
@@ -267,6 +269,20 @@ afterEach(() => {
 });
 
 describe("Settings → Threads under the Settings scope", () => {
+  it("shows orion's values and names atlas when atlas refuses the read", async () => {
+    const atlas = daemon("atlas", lifecycle({}));
+    daemon("orion", lifecycle({ keep_pull_requests: true }));
+    const request = atlas.request;
+    atlas.request = (body) =>
+      body.type === "get_thread_lifecycle_settings"
+        ? Promise.reject(new Error("refused"))
+        : request(body);
+    render(<AutoSettleSettings />);
+    const keep = await screen.findByRole("switch", { name: "Keep threads with a pull request" });
+    expect(keep.getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByText(/Couldn.t read these settings on atlas/)).toBeTruthy();
+  });
+
   it("shows Mixed where the computers differ, and one change reaches both", async () => {
     const atlas = daemon("atlas", lifecycle({ keep_pull_requests: false }));
     const orion = daemon(
@@ -703,6 +719,66 @@ describe("a thread setting only some computers can take", () => {
       settle_on_merge: true,
     });
     expect(sets(orion, "set_thread_lifecycle_settings")).toHaveLength(0);
+  });
+
+  // atlas is too old to settle on a merge and stores false; orion stores true.
+  // Whichever computer is in front, the switch shows orion's value, not Mixed,
+  // and a click turns it off on orion: one target set for show, Mixed and write.
+  for (const front of ["atlas", "orion"]) {
+    it(`shows and writes settle-on-merge from the computers that have it, ${front} in front`, async () => {
+      fake.state.focus = front;
+      const atlas = daemon("atlas", lifecycle({ settle_on_merge: false }));
+      const orion = daemon("orion", lifecycle({ settle_on_merge: true }));
+      fake.lifecycle.atlas = 3;
+      try {
+        render(<AutoSettleSettings />);
+        const merged = await screen.findByRole("switch", {
+          name: "Settle threads whose pull request merged",
+        });
+        await waitFor(() => expect(merged.getAttribute("aria-checked")).toBe("true"));
+        expect(screen.getByText(/atlas needs an update/)).toBeTruthy();
+        fireEvent.click(merged);
+        await waitFor(() => expect(sets(orion, "set_thread_lifecycle_settings")).toHaveLength(1));
+        expect(sets(orion, "set_thread_lifecycle_settings")[0]?.settings).toMatchObject({
+          settle_on_merge: false,
+        });
+        expect(sets(atlas, "set_thread_lifecycle_settings")).toHaveLength(0);
+        await waitFor(() => expect(merged.getAttribute("aria-checked")).toBe("false"));
+      } finally {
+        fake.state.focus = "atlas";
+      }
+    });
+  }
+
+  it("writes a suggestion change to a computer whose first answer is still on its way", async () => {
+    const atlas = daemon("atlas", lifecycle({ suggest_next_prompt: false }));
+    const orion = daemon("orion", lifecycle({ suggest_next_prompt: false }));
+    // orion's first read answers late.
+    let answer: () => void = () => undefined;
+    const late = new Promise<void>((resolve) => (answer = resolve));
+    const request = orion.request;
+    let first = true;
+    orion.request = async (body) => {
+      if (body.type === "get_thread_lifecycle_settings" && first) {
+        first = false;
+        orion.sent.push(body);
+        await late;
+        return {
+          type: "thread_lifecycle_settings",
+          settings: lifecycle({ suggest_next_prompt: false }),
+        };
+      }
+      return request(body);
+    };
+    render(<SuggestionSettings />);
+    const toggle = await screen.findByRole("switch", { name: "Suggest next prompt" });
+    fireEvent.click(toggle);
+    await waitFor(() => expect(sets(atlas, "set_thread_lifecycle_settings")).toHaveLength(1));
+    await waitFor(() => expect(sets(orion, "set_thread_lifecycle_settings")).toHaveLength(1));
+    expect(sets(orion, "set_thread_lifecycle_settings")[0]?.settings).toMatchObject({
+      suggest_next_prompt: true,
+    });
+    act(() => answer());
   });
 });
 

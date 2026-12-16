@@ -17,6 +17,10 @@
  *   answer replaces it, and a refusal drops it on that computer alone.
  * - An answer always lands on the computer the write was sent to, whatever
  *   the scope or the computer in front is by then.
+ * - One target set per field: a field's value, Mixed, loading, read errors,
+ *   the computers too old for it and its writes all come from the same
+ *   computers (`FieldSpec`), so a control never shows one set and writes
+ *   another.
  */
 
 import { useEffect, useMemo, useSyncExternalStore } from "react";
@@ -59,6 +63,8 @@ export type ResourceEntry<T> = {
   source: ReinClient | null;
   /** The latest read asked; an older one's answer is dropped. */
   read: number;
+  /** The client a read is on its way through, or `null` when none is. */
+  reading: ReinClient | null;
 };
 
 type Store<T> = {
@@ -86,6 +92,7 @@ const EMPTY: ResourceEntry<never> = {
   error: null,
   source: null,
   read: 0,
+  reading: null,
 };
 
 function entryOf<T extends object>(store: Store<T>, key: MachineKey): ResourceEntry<T> {
@@ -132,24 +139,44 @@ export async function loadScoped<T extends object>(
   const client = clientFor(key);
   if (!client) return;
   const read = nextRead++;
-  patchEntry(store, key, () => ({ loading: true, read }));
+  patchEntry(store, key, () => ({ loading: true, read, reading: client }));
   const current = () => entryOf(store, key).read === read && clientFor(key) === client;
   try {
     const value = await resource.read(client, key);
     if (!current()) return;
-    patchEntry(store, key, () => ({ base: value, loading: false, error: null, source: client }));
+    patchEntry(store, key, () => ({
+      base: value,
+      loading: false,
+      error: null,
+      source: client,
+      reading: null,
+    }));
   } catch (error) {
     if (!current()) return;
-    patchEntry(store, key, () => ({ loading: false, error: toProtoError(error), source: client }));
+    patchEntry(store, key, () => ({
+      loading: false,
+      error: toProtoError(error),
+      source: client,
+      reading: null,
+    }));
   }
 }
 
-/** Reads every target again, as a page does when it opens and on reconnect. */
+/**
+ * Reads every target again, as a page does when it opens and on reconnect. A
+ * computer whose read is already on its way through its current client is
+ * not asked twice (several groups on one page share a resource).
+ */
 function refresh<T extends object>(
   resource: ScopedResource<T>,
   targets: readonly ScopeComputer[],
 ): void {
-  for (const computer of targets) void loadScoped(resource, computer.key);
+  const store = storeOf(resource);
+  for (const computer of targets) {
+    const reading = entryOf(store, computer.key).reading;
+    if (reading !== null && reading === clientFor(computer.key)) continue;
+    void loadScoped(resource, computer.key);
+  }
 }
 
 /**
@@ -161,6 +188,7 @@ export async function saveScoped<T extends object>(
   resource: ScopedResource<T>,
   targets: readonly ScopeComputer[],
   change: Partial<T> | ((current: T) => Partial<T>),
+  options: { present?: (value: T) => boolean } = {},
 ): Promise<boolean> {
   // A change worked out from each computer's own value (a field nested in an
   // object, say): applied to what is shown now, then to the fresh read.
@@ -185,6 +213,17 @@ export async function saveScoped<T extends object>(
         const base = resource.partial
           ? (entryOf(store, computer.key).base ?? (await resource.read(client, computer.key)))
           : await resource.read(client, computer.key);
+        if (options.present && !options.present(base)) {
+          // Its daemon turns out not to have the field: nothing is sent, and
+          // the page names it beside the field from this answer.
+          patchEntry(store, computer.key, (latest) => ({
+            base,
+            error: null,
+            source: client,
+            pending: latest.pending.filter((write) => write.id !== id),
+          }));
+          return;
+        }
         const patch = patchFor(base);
         const stored = await resource.write(client, { ...base, ...patch }, patch, computer.key);
         patchEntry(store, computer.key, (latest) => ({
@@ -228,23 +267,41 @@ export function resetScopedResourcesForTests(): void {
   nextRead = 1;
 }
 
+/**
+ * Which computers one field is for, among those that have the resource: a
+ * daemon too old for the field (its hello says so), or one whose answer
+ * leaves it out, is named beside the field and never written.
+ */
+export type FieldSpec<T> = {
+  supports?: (slice: MachineSlice) => boolean;
+  present?: (value: T) => boolean;
+};
+
 export type ScopedSettings<T extends object> = {
   scope: ResolvedSettingsScope;
-  /** The values the page shows: the representative computer's. `null` while none has answered. */
+  /**
+   * The values the field shows: the representative's (the computer in front
+   * when it answered for the field, else the first that did). `null` while
+   * none has.
+   */
   value: T | null;
-  /** Whether nothing has answered yet. */
+  /** Nothing has answered for the field yet, and a read is still on its way. */
   loading: boolean;
-  /** A read that failed on the representative, with nothing to show. */
+  /** Every read for the field failed and none is left on its way: the first error. */
   error: ProtoError | null;
   /** Targets too old for these settings; they are left out of reads and writes. */
   outdated: ScopeComputer[];
   /** Targets that read and write these settings. */
   writable: ScopeComputer[];
-  /** Writable targets whose read failed, with nothing read before: named in the page's note. */
+  /** The computers the field is written to: writable, with the field, not known to lack it. */
+  targets: ScopeComputer[];
+  /** Writable computers too old for the field, or whose answer lacks it: named beside it. */
+  skipped: ScopeComputer[];
+  /** Field targets whose latest read failed, cached value or not: named in the page's note. */
   unreadable: ScopeComputer[];
-  /** A write is on its way to at least one computer. */
+  /** A write is on its way to at least one of the field's targets. */
   saving: boolean;
-  /** Whether the writable computers disagree on what `pick` reads. */
+  /** Whether the field's answered targets disagree on what `pick` reads. */
   mixed: (pick: (value: T) => unknown) => boolean;
   save: (change: Partial<T> | ((current: T) => Partial<T>)) => Promise<boolean>;
   reload: () => void;
@@ -252,13 +309,75 @@ export type ScopedSettings<T extends object> = {
   current: () => T | null;
 };
 
+/** How one computer's read stands: answered, still on its way, or failed. */
+type ReadState = "answered" | "pending" | "failed";
+
 /**
- * The scoped settings a page shows and changes. Under All computers the
- * value is the representative's, `mixed` says where the computers differ,
- * and `save` writes to every one of them.
+ * A computer can be answered (a value to show) and failed (its latest read
+ * failed) at once; one being read again after a failure is pending, not
+ * failed, until that read ends.
+ */
+function readState<T>(entry: ResourceEntry<T> | undefined): ReadState[] {
+  if (!entry) return ["pending"];
+  const states: ReadState[] = [];
+  if (entry.base !== null) states.push("answered");
+  if (entry.error !== null && !entry.loading) states.push("failed");
+  else if (entry.base === null) states.push("pending");
+  return states;
+}
+
+/**
+ * One field's view of the entries, from one target set: every part of what
+ * the field shows and writes is worked out here, so none can use another set.
+ */
+export function fieldView<T extends object>(
+  entries: Record<MachineKey, ResourceEntry<T>>,
+  candidates: readonly ScopeComputer[],
+  preferred: MachineKey | null,
+  present?: (value: T) => boolean,
+): {
+  targets: ScopeComputer[];
+  absent: ScopeComputer[];
+  answered: { computer: ScopeComputer; value: T }[];
+  pending: ScopeComputer[];
+  failed: { computer: ScopeComputer; error: ProtoError }[];
+  representative: ScopeComputer | null;
+} {
+  const targets: ScopeComputer[] = [];
+  const absent: ScopeComputer[] = [];
+  const answered: { computer: ScopeComputer; value: T }[] = [];
+  const pending: ScopeComputer[] = [];
+  const failed: { computer: ScopeComputer; error: ProtoError }[] = [];
+  for (const computer of candidates) {
+    const entry = entries[computer.key];
+    const shown = entry ? shownValue(entry) : null;
+    if (shown && present && !present(shown)) {
+      absent.push(computer);
+      continue;
+    }
+    targets.push(computer);
+    for (const state of readState(entry)) {
+      if (state === "answered" && shown) answered.push({ computer, value: shown });
+      else if (state === "pending") pending.push(computer);
+      else if (state === "failed" && entry?.error) failed.push({ computer, error: entry.error });
+    }
+  }
+  const representative =
+    answered.find((entry) => entry.computer.key === preferred)?.computer ??
+    answered[0]?.computer ??
+    null;
+  return { targets, absent, answered, pending, failed, representative };
+}
+
+/**
+ * The scoped settings a page shows and changes, for the whole resource or
+ * one field of it (`field`). Under All computers the value is the
+ * representative's, `mixed` says where the field's computers differ, and
+ * `save` writes to every one of them and to no other.
  */
 export function useScopedSettings<T extends object>(
   resource: ScopedResource<T>,
+  field: FieldSpec<T> = {},
 ): ScopedSettings<T> {
   const scope = useResolvedSettingsScope();
   const store = storeOf(resource);
@@ -270,28 +389,26 @@ export function useScopedSettings<T extends object>(
     () => store.entries,
     () => store.entries,
   );
-  // Which targets have the requests, as their hellos say.
+  // Which targets have the requests, and the field, as their hellos say:
+  // "1" has both, "f" has the requests but not the field, "0" neither.
+  const { supports, present } = field;
   const supportKey = useApp((state) =>
     scope.targets
       .map((computer) => {
         const slice = sliceFor(computer.key, state);
-        const supported = slice && resource.supported(slice, clientFor(computer.key));
-        return `${computer.key}:${supported ? 1 : 0}`;
+        if (!slice || !resource.supported(slice, clientFor(computer.key))) return "0";
+        return supports && !supports(slice) ? "f" : "1";
       })
-      .join(","),
+      .join(""),
   );
-  const { writable, outdated } = useMemo(() => {
-    const supported = new Set(
-      supportKey
-        .split(",")
-        .filter((entry) => entry.endsWith(":1"))
-        .map((entry) => entry.slice(0, -2)),
-    );
-    return {
-      writable: scope.targets.filter((computer) => supported.has(computer.key)),
-      outdated: scope.targets.filter((computer) => !supported.has(computer.key)),
-    };
-  }, [scope.targets, supportKey]);
+  const { writable, outdated, fieldless } = useMemo(
+    () => ({
+      writable: scope.targets.filter((_, index) => supportKey[index] !== "0"),
+      outdated: scope.targets.filter((_, index) => supportKey[index] === "0"),
+      fieldless: scope.targets.filter((_, index) => supportKey[index] === "f"),
+    }),
+    [scope.targets, supportKey],
+  );
 
   // Every writable computer is read again when the page opens and whenever
   // the set of reachable ones changes (a reconnect brings one back).
@@ -299,34 +416,33 @@ export function useScopedSettings<T extends object>(
     refresh(resource, writable);
   }, [writable, resource]);
 
-  const representative =
-    writable.find((computer) => computer.key === scope.representative?.key) ?? writable[0] ?? null;
-  const representativeEntry = representative ? entries[representative.key] : undefined;
-  const value = representativeEntry ? shownValue(representativeEntry) : null;
-  const shown = writable
-    .map((computer) => entries[computer.key])
-    .map((entry) => (entry ? shownValue(entry) : null))
-    .filter((entry): entry is T => entry !== null);
+  const candidates = writable.filter((computer) => !fieldless.includes(computer));
+  const view = fieldView(entries, candidates, scope.representative?.key ?? null, present);
+  const representative = view.representative;
+  const value = view.answered.find((entry) => entry.computer === representative)?.value ?? null;
+  const shown = view.answered.map((entry) => entry.value);
+  const targets = view.targets;
 
   return {
     scope,
     value,
-    loading: value === null && writable.some((computer) => !entries[computer.key]?.error),
-    error: value === null ? (representativeEntry?.error ?? null) : null,
+    loading: value === null && view.pending.length > 0,
+    error: value === null && view.pending.length === 0 ? (view.failed[0]?.error ?? null) : null,
     outdated,
     writable,
-    unreadable: writable.filter((computer) => {
-      const entry = entries[computer.key];
-      return entry?.error != null && entry.base === null;
-    }),
-    saving: writable.some((computer) => (entries[computer.key]?.pending.length ?? 0) > 0),
+    targets,
+    skipped: [...fieldless, ...view.absent],
+    unreadable: view.failed.map((entry) => entry.computer),
+    saving: targets.some((computer) => (entries[computer.key]?.pending.length ?? 0) > 0),
     mixed: (pick) => {
       if (shown.length < 2) return false;
       const first = JSON.stringify(pick(shown[0] as T));
       return shown.some((entry) => JSON.stringify(pick(entry)) !== first);
     },
-    save: (change) => saveScoped(resource, writable, change),
-    reload: () => refresh(resource, writable),
+    save: (change) => saveScoped(resource, targets, change, present ? { present } : {}),
+    reload: () => {
+      for (const computer of candidates) void loadScoped(resource, computer.key);
+    },
     current: () => (representative ? shownValue(entryOf(store, representative.key)) : null),
   };
 }
@@ -369,29 +485,4 @@ export function useComputerSetting<T extends object>(
     saving: entry.pending.length > 0,
     save: (change) => saveScoped(resource, [computer], change),
   };
-}
-
-/**
- * Which writable computers take one field (a daemon too old for it does not),
- * so the field is written only where it works and the rest are named.
- */
-export function useFieldTargets(
-  scoped: Pick<ScopedSettings<object>, "writable">,
-  supports: (slice: MachineSlice) => boolean,
-): { targets: ScopeComputer[]; skipped: ScopeComputer[] } {
-  const signature = useApp((state) =>
-    scoped.writable
-      .map((computer) => {
-        const slice = sliceFor(computer.key, state);
-        return slice && supports(slice) ? "1" : "0";
-      })
-      .join(""),
-  );
-  return useMemo(
-    () => ({
-      targets: scoped.writable.filter((_, index) => signature[index] === "1"),
-      skipped: scoped.writable.filter((_, index) => signature[index] !== "1"),
-    }),
-    [scoped.writable, signature],
-  );
 }
