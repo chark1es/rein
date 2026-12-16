@@ -10,7 +10,9 @@ work you haven’t pushed. The old thread stays readable on the first computer.
    This is off by default.
 2. Add a checkout of the same Git repository as a project on the other computer.
    The remote must match. Fetch the upstream branch there and commit or stash local
-   changes, including untracked files. Make sure the same harness is available there.
+   changes, including untracked files. Install the same harness there. rein checks
+   that it can run the harness’s version command before offering the project and
+   again before creating the worktree.
 3. Check what you’re sending. The move includes the conversation text, local commits,
    staged and unstaged edits, **and untracked files**. Ignore private untracked files
    before moving. Git still includes tracked files even if they now match an ignore rule.
@@ -19,11 +21,12 @@ work you haven’t pushed. The old thread stays readable on the first computer.
 
 Open the thread menu in the sidebar or the thread header and choose **Move to computer…**.
 Pick a computer, then a project if several match. Choose **Move thread**. On the phone
-and in the web app you also need a live connection to both computers.
+and in the web app, sign in to the same account and connect to both computers.
+A pairing with limited permissions cannot move threads.
 
 - During a turn, rein waits. **Keep it here** or sending a message cancels the move.
 - Once the move starts, the reply box closes. You can leave the app. The computers
-  transfer the work directly over the same account connection used by
+  lock the source pin and group and transfer the work over the account connection used by
   [remote subagents](subagents.md).
 - If you’re viewing the thread, rein opens the new copy when it’s reachable.
   Otherwise open the old thread and choose **Open it there** when connected.
@@ -41,8 +44,11 @@ attachment files, approvals and queued prompts do not travel.
 
 ## Limits
 
-- The conversation and compressed Git bundle together can be at most 32 MiB.
+- Changed and untracked files together can be at most 32 MiB before compression.
+  The conversation and compressed Git bundle together also have a 32 MiB limit.
   Push large commits and fetch them on the other computer to reduce the bundle.
+- Transfers can take longer than three minutes. The receiving computer discards
+  incomplete uploads after three minutes without a new chunk.
 - Start at the root of a Git checkout on a branch. Finish merges and rebases first.
   For a new branch without an upstream, rein looks for a common base with the
   default branch on `origin`, then `origin/main` or `origin/master`.
