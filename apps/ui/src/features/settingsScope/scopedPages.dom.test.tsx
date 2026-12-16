@@ -1499,6 +1499,61 @@ describe("who writes titles and messages: one section per computer", () => {
     });
   });
 
+  it("drops a generator picked and then left for Coding agent before the first save", async () => {
+    own.generators = { orion: [{ id: "tg_o", name: "Orion gen", model: "" }] };
+    own.textGeneration.orion = {
+      ...(own.textGeneration.orion as object),
+      title: { mode: "off", harness: null, generator_id: null, model: null },
+    };
+    daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    render(<TitleSettings />);
+    const group = await waitFor(() => titleIn("orion"));
+    fireEvent.click(within(group).getByRole("radio", { name: "Text generator" }));
+    openChip(await within(group).findByRole("combobox", { name: /^Generator on orion/ }));
+    fireEvent.click(await screen.findByRole("option", { name: /Orion gen/ }));
+    fireEvent.change(within(group).getByRole("textbox", { name: "Model on orion" }), {
+      target: { value: "o-model" },
+    });
+    // Changed their mind: Coding agent, saved once.
+    fireEvent.click(within(group).getByRole("radio", { name: "Coding agent" }));
+    fireEvent.click(within(group).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(sets(orion, "set_text_generation_settings")).toHaveLength(1));
+    expect(sets(orion, "set_text_generation_settings")[0]?.settings).toMatchObject({
+      title: { mode: "coding_agent", generator_id: null, model: null },
+    });
+  });
+
+  it("drops an agent picked and then left for Text generator before the first save", async () => {
+    // atlas has Claude Code installed (titles offer only Claude Code).
+    own.generators = { atlas: [{ id: "tg_a", name: "Atlas gen", model: "a-model" }] };
+    own.textGeneration.atlas = {
+      ...(own.textGeneration.atlas as object),
+      title: { mode: "off", harness: null, generator_id: null, model: null },
+    };
+    const atlas = daemon("atlas", lifecycle({}));
+    daemon("orion", lifecycle({}));
+    render(<TitleSettings />);
+    const group = await waitFor(() => titleIn("atlas"));
+    await waitFor(() => expect(sets(atlas, "list_harness_versions").length).toBeGreaterThan(0));
+    // From Off: Coding agent and Claude Code, then Text generator instead.
+    fireEvent.click(within(group).getByRole("radio", { name: "Coding agent" }));
+    const agent = await within(group).findByRole("combobox", { name: /Coding agent for titles/ });
+    await waitFor(() => {
+      openChip(agent);
+      expect(screen.getByRole("option", { name: /^Claude Code/ })).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("option", { name: /^Claude Code/ }));
+    fireEvent.click(within(group).getByRole("radio", { name: "Text generator" }));
+    openChip(await within(group).findByRole("combobox", { name: /^Generator on atlas/ }));
+    fireEvent.click(await screen.findByRole("option", { name: /Atlas gen/ }));
+    fireEvent.click(within(group).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(sets(atlas, "set_text_generation_settings")).toHaveLength(1));
+    expect(sets(atlas, "set_text_generation_settings")[0]?.settings).toMatchObject({
+      title: { mode: "text_generator", harness: null, generator_id: "tg_a" },
+    });
+  });
+
   it("shows only the chosen computer's section when one computer is picked", async () => {
     daemon("atlas", lifecycle({}));
     daemon("orion", lifecycle({}));

@@ -224,12 +224,17 @@ export function ComputerModelChoice({
   const nextFor = (mine: Setting): Setting | null => {
     const next: Setting = { ...mine };
     if (draft.mode !== undefined) next.mode = draft.mode;
-    if (draft.harness !== undefined) next.harness = draft.harness;
     if (draft.instructions !== undefined && "instructions" in next) {
       (next as { instructions: string | null }).instructions = draft.instructions;
     }
-    if (draft.generator_id !== undefined) next.generator_id = draft.generator_id;
-    if (draft.model !== undefined) next.model = draft.model?.trim() ? draft.model.trim() : null;
+    // A mode's own fields are taken only when the save ends in that mode: a
+    // generator picked and then left for Coding agent (or an agent picked and
+    // then left for Text generator) is a draft the person abandoned.
+    if (next.mode === "coding_agent" && draft.harness !== undefined) next.harness = draft.harness;
+    if (next.mode === "text_generator") {
+      if (draft.generator_id !== undefined) next.generator_id = draft.generator_id;
+      if (draft.model !== undefined) next.model = draft.model?.trim() ? draft.model.trim() : null;
+    }
     if (mine.mode === "text_generator" && next.mode !== "text_generator") {
       // Leaving Text generator: a generator kept under another mode would turn
       // this choice off when that generator is removed.
