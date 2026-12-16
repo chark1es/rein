@@ -548,11 +548,12 @@ export function NewThreadView() {
         ? session.showWorkspace(CHAT_DRAFT_SLOT)
         : session.commitWorkspace(preset.workspace ?? ""),
     );
-    // Moved here from another computer's draft (ADR-134): what was typed
-    // comes along when nothing is waiting in this one.
+    // The computer picker moves the open prompt in one transition (ADR-134).
+    // Carry its explicit pick too, but never over a destination draft.
     if (preset.carry && session.snapshot().text === "") {
+      if (pickedMode) session.pickMode(pickedMode);
       session.setText(preset.carry);
-      showText(preset.carry);
+      showDraft(session.snapshot());
     }
     // The start screen reopens on the last project (or chat) the person chose
     // here; its own fallback never overwrites that.
@@ -575,7 +576,7 @@ export function NewThreadView() {
       return;
     }
     textareaRef.current?.focus();
-  }, [open, preset, chat, hosts, draftSession, showDraft, showText]);
+  }, [open, preset, chat, hosts, draftSession, showDraft, pickedMode]);
 
   const selectedHost = boundHost ? hosts[boundHost] : undefined;
   const harnessChoices = detectedHarnesses(HARNESSES, installed, selectedHost?.harnesses);

@@ -26,6 +26,7 @@ const mock = vi.hoisted(() => {
         workspace?: string;
         chat?: boolean;
         auto?: true;
+        carry?: string;
         machine?: string;
       } | null;
       /** What is under the draft: a thread, or the start screen (`inbox`). */
@@ -1207,6 +1208,26 @@ describe("NewThreadView drafts", () => {
       await waitFor(() => expect(mock.createThread).toHaveBeenCalledTimes(1));
       await waitFor(() => expect(textarea().value).toBe("first task"));
       expect(shown()).toBe("Permissions: Approval required");
+    });
+
+    it("moves an explicit choice with the prompt only into an empty draft on another computer", async () => {
+      const view = render(<NewThreadView />);
+      fireEvent.change(textarea(), { target: { value: "read first" } });
+      await pickApproval();
+      const moveTo = (hostId: string) => {
+        mock.state.hosts = { [hostId]: host(hostId, hostId) };
+        mock.state.localHostId = hostId;
+        mock.state.ui.newThreadPreset = { host: hostId, workspace: "/api", carry: "read first" };
+        view.rerender(<NewThreadView />);
+      };
+      moveTo("host_b");
+      expect(textarea().value).toBe("read first");
+      expect(shown()).toBe("Permissions: Approval required");
+
+      writeNewThreadDraft("host_c", "/api", "existing", "plan");
+      moveTo("host_c");
+      expect(textarea().value).toBe("existing");
+      expect(shown()).toBe("Permissions: Plan");
     });
 
     it("starts the next draft on the default after a background start", async () => {

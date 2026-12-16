@@ -97,7 +97,9 @@ The composer's footer holds one small control per setting, as in T3 Code: the **
 
 Choose **Settings → Threads → New threads → Permissions** to set the default on this device.
 It applies across computers, including the draft you see when you open rein. A mode you pick in
-the composer stays with the draft’s saved text. Starting a thread in the background leaves the
+the composer stays with the draft’s saved text. When you move that text to another computer,
+your choice goes with it. If that computer already has a draft, you see its text and permissions
+instead. Starting a thread in the background leaves the
 next empty draft on your default. Reopening an existing thread keeps that thread’s own mode.
 
 If you choose **Full access** and a configured agent hasn’t listed it yet, rein waits for the
