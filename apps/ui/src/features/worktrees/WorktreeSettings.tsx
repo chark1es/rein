@@ -215,7 +215,11 @@ function WorktreeLocation({ computer }: { computer: ScopeComputer }) {
           </span>
         ) : (
           <span className="note" role="status">
-            {dirty ? t("common:unsavedChanges") : value !== null ? t("worktrees.saved") : ""}
+            {dirty
+              ? t("common:unsavedChanges")
+              : value !== null
+                ? t("worktrees.saved", { computer: computer.name })
+                : ""}
           </span>
         )}
         <button

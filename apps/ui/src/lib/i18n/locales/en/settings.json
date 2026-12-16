@@ -1041,7 +1041,7 @@
     "hint": "Repositories you clone by URL go into one folder on this machine, each in a folder named after the repository. New chats get their own folders in its chats folder. Projects and chats already there stay where they are.",
     "location": "Folder",
     "locationHint": "An absolute path or one starting with <code>~/</code>. Empty uses <code>{{path}}</code>.",
-    "saved": "Saved on this machine.",
+    "saved": "Saved on {{computer}}.",
     "reset": "Use default"
   },
   "worktrees": {
@@ -1053,7 +1053,7 @@
     "locationHint": "An absolute path or one starting with <code>~/</code>. Empty uses the rein data folder.",
     "branchPrefix": "Branch prefix",
     "branchPrefixHint": "Starts daemon-generated branch names. Invalid characters become hyphens; the trailing slash is optional.",
-    "saved": "Saved on this machine.",
+    "saved": "Saved on {{computer}}.",
     "inUse": "In use",
     "settled": "Settled",
     "offline": "Offline",

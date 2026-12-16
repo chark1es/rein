@@ -1051,7 +1051,7 @@
     "hint": "Los repositorios que clonas por URL van a una sola carpeta en esta máquina, cada uno en una carpeta con el nombre del repositorio. Los chats nuevos tienen su propia carpeta dentro de su carpeta chats. Los proyectos y chats que ya existen se quedan donde están.",
     "location": "Carpeta",
     "locationHint": "Una ruta absoluta o que empiece por <code>~/</code>. Si se deja vacía se usa <code>{{path}}</code>.",
-    "saved": "Guardado en esta máquina.",
+    "saved": "Guardado en {{computer}}.",
     "reset": "Usar predeterminada"
   },
   "worktrees": {
@@ -1063,7 +1063,7 @@
     "locationHint": "Una ruta absoluta o que empiece por <code>~/</code>. Si está vacía, se usa la carpeta de datos de rein.",
     "branchPrefix": "Prefijo de rama",
     "branchPrefixHint": "Inicia los nombres de rama que genera el daemon. Los caracteres no válidos se convierten en guiones; la barra final es opcional.",
-    "saved": "Guardado en esta máquina.",
+    "saved": "Guardado en {{computer}}.",
     "inUse": "En uso",
     "settled": "Resueltos",
     "offline": "Sin conexión",

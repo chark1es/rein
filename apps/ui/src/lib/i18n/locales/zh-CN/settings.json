@@ -1031,7 +1031,7 @@
     "hint": "通过 URL 克隆的仓库都放在这台机器上的同一个文件夹中，每个仓库一个以仓库名命名的文件夹。新的聊天在其中的 chats 文件夹里各有自己的文件夹。已有的项目和聊天保持原位。",
     "location": "文件夹",
     "locationHint": "绝对路径，或以 <code>~/</code> 开头的路径。留空则使用 <code>{{path}}</code>。",
-    "saved": "已保存在这台机器上。",
+    "saved": "已保存在 {{computer}} 上。",
     "reset": "使用默认值"
   },
   "worktrees": {
@@ -1043,7 +1043,7 @@
     "locationHint": "绝对路径，或以 <code>~/</code> 开头的路径。留空则使用 rein 数据目录。",
     "branchPrefix": "分支前缀",
     "branchPrefixHint": "守护进程生成的分支名以此开头。无效字符会变为连字符；末尾斜杠可省略。",
-    "saved": "已保存在这台机器上。",
+    "saved": "已保存在 {{computer}} 上。",
     "inUse": "使用中",
     "settled": "已了结",
     "offline": "离线",

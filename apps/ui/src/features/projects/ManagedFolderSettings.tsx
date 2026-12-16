@@ -114,7 +114,11 @@ export function ManagedFolderSettings({ computer }: { computer: ScopeComputer })
           </span>
         ) : (
           <span className="note" role="status">
-            {dirty ? t("common:unsavedChanges") : settings !== null ? t("clonedRepos.saved") : ""}
+            {dirty
+              ? t("common:unsavedChanges")
+              : settings !== null
+                ? t("clonedRepos.saved", { computer: computer.name })
+                : ""}
           </span>
         )}
         {!isDefault && settings !== null ? (
