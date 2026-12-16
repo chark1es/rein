@@ -128,14 +128,17 @@ updates already read.
 The new-thread and composer mode pickers only offer a choice rein can map onto an advertised mode id.
 The mapping is the daemon's: Approval required → `default`, `ask`, `manual` or `supervised`;
 Auto-accept edits → `accept-edits`, `acceptEdits` or `accept_edits`; Plan → `plan`, `read-only` or
-`readonly`; Full access → `auto`, `full-access`, `full_access`, `bypass` or `bypassPermissions`. An agent whose
-ids map to none of those, or that advertises no mode catalogue at all, shows **Mode is managed by the
-agent** in the dialog and no permission rows in the thread; rein does not guess the four built-in
-modes for a catalogue it cannot see. A mode the agent does not advertise is refused with the
-advertised list rather than silently started in another mode, and a fresh session asked for a
-non-default mode without any catalogue is refused the same way (only Approval required, which asks
-for no mode change, starts). Plan is offered at creation and mid-thread wherever the agent
-advertises it.
+`readonly`; Full access → `auto`, `full-access`, `full_access`, `bypass` or `bypassPermissions`. Plan is offered at creation
+and mid-thread wherever the agent advertises it.
+
+While rein checks for a missing mode, the permission control and **Start** stay disabled.
+If the agent lists no modes, a new thread can use **Approval required**, which asks for no
+mode change. If the agent lists modes but rein recognizes none of them, the daemon would
+reject every choice. **Start** stays disabled and the composer suggests another harness.
+
+If the check fails, rein uses the last successful list. Without a saved list the composer
+says it couldn’t check the modes and lets you request **Approval required**. The daemon
+checks the request against the actual session when it starts.
 
 Choosing the `default` model on a live agent is deferred rather than refused: ACP has no "reset to
 the agent's default" method and the catalogue does not say which entry is the default, so the change

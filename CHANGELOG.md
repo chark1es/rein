@@ -26,8 +26,8 @@ All notable changes to rein are recorded here. The format follows
   tint on its icon. Only an error of the turn itself shows the thread as failed.
 - **New threads keep your default permissions.** Full access now stays selected after a reload,
   a change of computer or a late reply from an agent that supports it. If the harness can’t
-  use your choice, the composer explains which mode it will use. A choice you make for one
-  draft stays with its saved text.
+  use your choice, the composer names the fallback or tells you when no mode is compatible.
+  A choice you make for one draft stays with its text, even in the prompt stash.
 
 ## 2.7.0 — 2026-12-15
 

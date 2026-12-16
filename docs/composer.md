@@ -99,14 +99,19 @@ Choose **Settings → Threads → New threads → Permissions** to set the defau
 It applies across computers, including the draft you see when you open rein. A mode you pick in
 the composer stays with the draft’s saved text. When you move that text to another computer,
 your choice goes with it. If that computer already has a draft, you see its text and permissions
-instead. Starting a thread in the background leaves the
-next empty draft on your default. Reopening an existing thread keeps that thread’s own mode.
+instead. Putting a draft aside or starting it in the background leaves the next empty draft on
+your default. A stashed prompt keeps its permission choice, including when a background start
+was refused while you were writing another draft. If the stash is full, rein adds the refused
+prompt below the newer text and keeps the newer draft’s permissions. Reopening an existing
+thread keeps that thread’s own mode.
 
 If you choose **Full access** and a configured agent hasn’t listed it yet, rein waits for the
 agent’s permission check before starting with a different mode. If the harness doesn’t offer
 your choice, the composer tells you why and names the mode it will use, such as **Approval
-required**. Switching back to a harness that supports your choice restores it. Your saved
-default stays the same.
+required**. Switching back to a harness that supports your choice restores it. To keep the
+fallback for this draft, select it in the menu even if it’s already checked. If an
+[ACP agent](acp.md) lists only modes rein can’t use, choose another harness to start.
+Your saved default stays the same.
 
 ## `@` files
 
