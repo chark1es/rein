@@ -8,6 +8,7 @@ import {
   actOnDisabledSkill,
   addSkill,
   applySkillEvent,
+  changeSkills,
   getSkillsState,
   isSkillOn,
   loadSkills,
@@ -530,5 +531,95 @@ describe("Skills store", () => {
     const toast = lastToast();
     expect(toast?.title).toBe("notes is under Moved aside");
     expect(toast?.description).toContain("/home/atlas/.claude/skills/notes");
+  });
+});
+
+describe("bulk changes", () => {
+  const rows = Array.from({ length: 7 }, (_, i) => skill({ id: String(i), name: `skill-${i}` }));
+  it("deduplicates IDs, rejects a double submission, and coalesces change events", async () => {
+    let reads = 0;
+    const writes: string[] = [];
+    let current = rows;
+    setSkillsRequesterForTests(async (request) => {
+      if (request.type === "skills_list") {
+        reads++;
+        return { type: "skills", inventory: inventory(current) };
+      }
+      if (request.type === "skills_remove") {
+        writes.push(request.skill_id);
+        if (request.skill_id === "2")
+          throw new ReinRequestError(protoError("forbidden", "Read-only folder."));
+        current = current.filter((row) => row.id !== request.skill_id);
+        applySkillEvent({ type: "skills_changed", host: "atlas", at: new Date().toISOString() });
+        return { type: "ack" };
+      }
+      return { type: "skill_conflicts", conflicts: [] };
+    });
+    await loadSkills();
+    const batch = changeSkills("delete", ["0", "1", "2", "0", "3"]);
+    expect(await changeSkills("delete", ["0"])).toBeNull();
+    const result = await batch;
+    expect(result?.failures).toMatchObject([
+      { id: "2", name: "skill-2", error: { message: "Read-only folder." } },
+    ]);
+    expect(result?.succeeded).toBe(3);
+    expect(writes).toEqual(["0", "1", "2", "3"]);
+    expect(reads).toBe(2);
+    expect(getSkillsState().inventory?.skills.map((s) => s.id)).toEqual(["2", "4", "5", "6"]);
+    expect(getSkillsState().bulkBusy).toBe(false);
+  });
+
+  it("keeps successful switches when another skill fails", async () => {
+    setSkillsRequesterForTests(async (request) => {
+      if (request.type === "skills_list") return { type: "skills", inventory: inventory(rows) };
+      if (request.type === "skills_set_on") {
+        if (request.skill_id === "1") throw new Error("Busy");
+        return { type: "skill_added", skill: skill({ id: "0", installs: [] }) };
+      }
+      return { type: "skill_conflicts", conflicts: [] };
+    });
+    await loadSkills();
+    const result = await changeSkills("disable", ["0", "1"]);
+    expect(result?.failures.map((f) => f.id)).toEqual(["1"]);
+    expect(getSkillsState().inventory?.skills.map(isSkillOn)).toEqual([
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+    ]);
+  });
+
+  it("stops queuing changes after switching computers and ignores old replies", async () => {
+    const writes: string[] = [];
+    setSkillsRequesterForTests(async (request) => {
+      if (request.type === "skills_list")
+        return {
+          type: "skills",
+          inventory: inventory(
+            request.host === "atlas" ? rows : [skill({ id: "0", name: "other" })],
+          ),
+        };
+      if (request.type === "skills_remove") {
+        writes.push(request.host);
+        await Promise.resolve();
+        return { type: "ack" };
+      }
+      return { type: "skill_conflicts", conflicts: [] };
+    });
+    await loadSkills();
+    const batch = changeSkills(
+      "delete",
+      rows.map((s) => s.id),
+    );
+    store.setState({ ...getState(), localHostId: "orion" });
+    await loadSkills();
+    await batch;
+    expect(writes.length).toBeGreaterThan(0);
+    expect(writes.length).toBeLessThan(rows.length);
+    expect(new Set(writes)).toEqual(new Set(["atlas"]));
+    expect(getSkillsState().inventory?.skills.map((s) => s.name)).toEqual(["other"]);
   });
 });

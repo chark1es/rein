@@ -37,6 +37,8 @@ import { joinSentences } from "@/lib/i18n/sentences";
 import { getClient, getState, pushToast } from "@/lib/store/appStore";
 
 export type SkillsState = {
+  host: HostId | null;
+  bulkBusy: boolean;
   inventory: SkillInventory | null;
   loading: boolean;
   refreshing: boolean;
@@ -57,6 +59,8 @@ export type SkillsState = {
 export type SkillsAction = "listSkills";
 
 const initialState: SkillsState = {
+  host: null,
+  bulkBusy: false,
   inventory: null,
   loading: false,
   refreshing: false,
@@ -72,6 +76,8 @@ const initialState: SkillsState = {
 };
 
 let state: SkillsState = initialState;
+let loadRevision = 0;
+let refreshAfterBulk = false;
 const listeners = new Set<() => void>();
 
 function set(patch: Partial<SkillsState>): void {
@@ -100,6 +106,7 @@ async function send(request: SkillsRequest): Promise<ResponseBody> {
 }
 
 export function resetSkillsStore(): void {
+  loadRevision++;
   state = initialState;
   for (const listener of listeners) listener();
 }
@@ -216,7 +223,15 @@ export async function loadSkills(options: { force?: boolean } = {}): Promise<voi
     });
     return;
   }
+  if (state.host !== host) set({ ...initialState, host });
+  // Each successful write emits SkillsChanged. One list after the batch
+  // includes all those changes, including moved folders and conflicts.
+  if (state.bulkBusy) {
+    refreshAfterBulk = true;
+    return;
+  }
   if (state.loading || (state.refreshing && !options.force)) return;
+  const revision = ++loadRevision;
   set({
     loading: state.inventory === null,
     refreshing: state.inventory !== null,
@@ -231,6 +246,7 @@ export async function loadSkills(options: { force?: boolean } = {}): Promise<voi
         conflicts: [],
       })),
     ]);
+    if (revision !== loadRevision) return;
     if (inventory.type !== "skills") {
       // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
       throw new Error(`The daemon answered \`${inventory.type}\`, not the skill inventory.`);
@@ -248,7 +264,7 @@ export async function loadSkills(options: { force?: boolean } = {}): Promise<voi
       checkedAt: Date.now(),
     });
   } catch (error) {
-    fail("listSkills", error);
+    if (revision === loadRevision) fail("listSkills", error);
   }
 }
 
@@ -323,22 +339,119 @@ export async function updateSkill(skillId: string, source: SkillSource): Promise
   }
 }
 
+async function requestSkillRemoval(host: HostId, skillId: string): Promise<void> {
+  const reply = await send({ type: "skills_remove", host, skill_id: skillId });
+  if (reply.type !== "ack") {
+    // i18n-ignore-next-line: a reply of the wrong type is a bug
+    throw new Error(`Expected ack, got ${reply.type}.`);
+  }
+}
+
+async function requestSkillSwitch(
+  host: HostId,
+  skillId: string,
+  on: boolean,
+): Promise<SkillSummary> {
+  const reply = await send({ type: "skills_set_on", host, skill_id: skillId, on });
+  if (reply.type !== "skill_added" || reply.skill.id !== skillId) {
+    // i18n-ignore-next-line: a reply of the wrong type is a bug
+    throw new Error(`Expected the updated skill, got ${reply.type}.`);
+  }
+  return reply.skill;
+}
+
+export type SkillAction = "enable" | "disable" | "delete";
+export type SkillChangeResult = {
+  action: SkillAction;
+  succeeded: number;
+  failures: { id: string; name: string; error: ProtoError }[];
+};
+
+/**
+ * Pipeline a few existing requests across the relay. The daemon serializes
+ * folder operations. Apply only confirmed rows together, so a refusal never
+ * rolls back a neighbouring skill or produces a stack of error toasts.
+ */
+export async function changeSkills(
+  action: SkillAction,
+  ids: string[],
+): Promise<SkillChangeResult | null> {
+  const host = skillsHost();
+  if (
+    !host ||
+    state.host !== host ||
+    !state.inventory ||
+    state.bulkBusy ||
+    Object.keys(state.pending).length
+  )
+    return null;
+  const selected = new Set(ids);
+  const rows = state.inventory.skills.filter((skill) => selected.has(skill.id));
+  if (!rows.length) return null;
+
+  const revision = ++loadRevision;
+  refreshAfterBulk = state.refreshing;
+  set({ bulkBusy: true, refreshing: false });
+  const changes = new Map<string, SkillSummary | null>();
+  const failures: SkillChangeResult["failures"] = [];
+  const current = () => revision === loadRevision && host === skillsHost();
+  const queue = rows.values();
+  async function worker(target: HostId) {
+    for (const { id, name } of queue) {
+      if (!current()) return;
+      try {
+        if (action === "delete") {
+          await requestSkillRemoval(target, id);
+          changes.set(id, null);
+        } else {
+          changes.set(
+            id,
+            normaliseSkill(await requestSkillSwitch(target, id, action === "enable")),
+          );
+        }
+      } catch (error) {
+        failures.push({ id, name, error: toProtoError(error) });
+      }
+    }
+  }
+
+  try {
+    await Promise.all(Array.from({ length: Math.min(4, rows.length) }, () => worker(host)));
+    if (!current() || !state.inventory) return null;
+    const skills = state.inventory.skills.flatMap((skill) => {
+      const change = changes.get(skill.id);
+      return change === null ? [] : [change ?? skill];
+    });
+    set({ inventory: { ...state.inventory, skills }, checkedAt: Date.now() });
+    return { action, succeeded: changes.size, failures };
+  } finally {
+    if (revision === loadRevision) {
+      set({ bulkBusy: false });
+      if (refreshAfterBulk && current()) void loadSkills({ force: true });
+    }
+  }
+}
+
 /** Removes the registry row and every rein-managed copy. */
 export async function removeSkill(skillId: string): Promise<boolean> {
   const host = skillsHost();
-  if (!host || !state.inventory) return false;
+  if (!host || state.host !== host || !state.inventory || state.bulkBusy) return false;
   const before = state.inventory;
+  const key = `${skillId}:remove`;
+  if (state.pending[key]) return false;
   set({
+    pending: { ...state.pending, [key]: true },
     inventory: {
       ...before,
       skills: before.skills.filter((skill) => skill.id !== skillId),
     },
   });
   try {
-    await send({ type: "skills_remove", host, skill_id: skillId });
+    await requestSkillRemoval(host, skillId);
     return true;
   } catch (error) {
     const proto = toProtoError(error);
+    if (state.host !== host) return false;
     set({ inventory: before });
     pushToast({
       title: i18n.t("shell:skills.removeFailed"),
@@ -346,6 +459,10 @@ export async function removeSkill(skillId: string): Promise<boolean> {
       variant: "error",
     });
     return false;
+  } finally {
+    const pending = { ...state.pending };
+    delete pending[key];
+    set({ pending });
   }
 }
 
@@ -361,7 +478,7 @@ export async function setSkillEnabled(
   enabled: boolean,
 ): Promise<boolean> {
   const host = skillsHost();
-  if (!host || !state.inventory) return false;
+  if (!host || state.host !== host || !state.inventory || state.bulkBusy) return false;
   const before = state.inventory;
   const optimism = state.inventory.skills.map((skill) => {
     if (skill.id !== skillId) return skill;
@@ -396,10 +513,12 @@ export async function setSkillEnabled(
       // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
       throw new Error(`The daemon answered \`${response.type}\`, not the updated skill.`);
     }
+    if (state.host !== host) return false;
     set({ inventory: replaceSkill(response.skill), checkedAt: Date.now() });
     return true;
   } catch (error) {
     const proto = toProtoError(error);
+    if (state.host !== host) return false;
     set({ inventory: before });
     const skill = before.skills.find((entry) => entry.id === skillId);
     pushToast({
@@ -421,7 +540,7 @@ export async function setSkillEnabled(
  */
 export async function setSkillOn(skillId: string, on: boolean): Promise<boolean> {
   const host = skillsHost();
-  if (!host || !state.inventory) return false;
+  if (!host || state.host !== host || !state.inventory || state.bulkBusy) return false;
   const before = state.inventory;
   const available = new Set(
     before.harnesses.filter((entry) => entry.detected).map((entry) => entry.harness),
@@ -443,15 +562,13 @@ export async function setSkillOn(skillId: string, on: boolean): Promise<boolean>
     pending: { ...state.pending, [key]: true },
   });
   try {
-    const response = await send({ type: "skills_set_on", host, skill_id: skillId, on });
-    if (response.type !== "skill_added") {
-      // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
-      throw new Error(`The daemon answered \`${response.type}\`, not the updated skill.`);
-    }
-    set({ inventory: replaceSkill(response.skill), checkedAt: Date.now() });
+    const skill = await requestSkillSwitch(host, skillId, on);
+    if (state.host !== host) return false;
+    set({ inventory: replaceSkill(skill), checkedAt: Date.now() });
     return true;
   } catch (error) {
     const proto = toProtoError(error);
+    if (state.host !== host) return false;
     set({ inventory: before });
     const name = before.skills.find((entry) => entry.id === skillId)?.name ?? skillId;
     pushToast({
