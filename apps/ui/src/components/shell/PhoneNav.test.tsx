@@ -15,6 +15,9 @@ vi.mock("@/lib/store/appStore", () => ({
   navigate: vi.fn(),
 }));
 
+// Labs → Memory on: Memory still gets no tab of its own (ADR-166).
+vi.mock("@/features/memory/store", () => ({ useMemoryOn: () => true }));
+
 import { setLocalePreference } from "@/lib/i18n";
 import { navigate } from "@/lib/store/appStore";
 
@@ -33,6 +36,11 @@ function tabNames(): string[] {
 }
 
 describe("Phone tab bar", () => {
+  it("has no Memory tab while memory is on", () => {
+    render(<PhoneNav />);
+    expect(screen.queryByRole("button", { name: "Memory" })).toBeNull();
+  });
+
   it("keeps its English names", () => {
     render(<PhoneNav />);
     expect(screen.getByRole("navigation", { name: "Main" })).toBeTruthy();
@@ -89,6 +97,9 @@ describe("Phone tab bar", () => {
       [at("settings", "/settings"), "settings"],
       [at("settings", "/settings/general"), "settings"],
       [at("library", "/library/skills"), "settings"],
+      // Memory opens from Settings → Memory (ADR-166).
+      [at("memory", "/memory"), "settings"],
+      [at("memory", "/memory/mem_1"), "settings"],
     ] as const) {
       expect([phoneActive(route, "pairing"), phoneActive(route, "settings")]).toEqual([
         tab === "pairing",

@@ -38,8 +38,7 @@
     "pr": "拉取请求",
     "issues": "议题",
     "usage": "用量",
-    "settings": "设置",
-    "memory": "记忆"
+    "settings": "设置"
   },
   "status": {
     "connecting": "正在连接…",
@@ -353,14 +352,6 @@
     "bodyWeb": "在电脑上安装 rein 并用此账户登录，它就会出现在这里。你也可以用那台电脑上的代码添加它。",
     "add": "添加电脑",
     "download": "下载 rein"
-  },
-  "homeStatus": {
-    "connecting": "正在连接 {{name}}",
-    "connectingUnnamed": "正在连接你的电脑",
-    "reconnecting": "正在重新连接 {{name}}",
-    "reconnectingUnnamed": "正在重新连接你的电脑",
-    "unreachable": "无法访问 {{name}}",
-    "unreachableUnnamed": "无法访问你的电脑"
   },
   "machines": {
     "thisComputer": "这台电脑"

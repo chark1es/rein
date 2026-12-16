@@ -40,8 +40,7 @@
     "pr": "Pull requests",
     "issues": "Issues",
     "usage": "Usage",
-    "settings": "Settings",
-    "memory": "Memory"
+    "settings": "Settings"
   },
   "status": {
     "connecting": "Connecting…",
@@ -364,14 +363,6 @@
     "bodyWeb": "Install rein on a computer and sign in with this account, and it shows up here. You can also add one with a code from that computer.",
     "add": "Add a computer",
     "download": "Download rein"
-  },
-  "homeStatus": {
-    "connecting": "Connecting to {{name}}",
-    "connectingUnnamed": "Connecting to your computer",
-    "reconnecting": "Reconnecting to {{name}}",
-    "reconnectingUnnamed": "Reconnecting to your computer",
-    "unreachable": "Can't reach {{name}}",
-    "unreachableUnnamed": "Can't reach your computer"
   },
   "machines": {
     "thisComputer": "This computer"

@@ -20,6 +20,7 @@ import {
   formatChord,
   matchCommand,
 } from "@/lib/keybindings";
+import { isSettingsRoute } from "@/lib/router";
 import { canSnooze, firstSnoozePreset } from "@/lib/snooze";
 import {
   getState,
@@ -340,12 +341,7 @@ export function useKeyboardShortcuts(): void {
           return;
         }
         const route = state.ui.route;
-        if (
-          !isTypingTarget(event.target) &&
-          (route.kind === "hosts" ||
-            (route.kind === "placeholder" &&
-              (route.surface === "settings" || route.surface === "library")))
-        ) {
+        if (!isTypingTarget(event.target) && isSettingsRoute(route)) {
           event.preventDefault();
           navigate({ kind: "inbox" });
         }

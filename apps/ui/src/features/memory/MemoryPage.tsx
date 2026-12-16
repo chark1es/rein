@@ -2,7 +2,12 @@ import { BookMarkedIcon, ChevronDownIcon, PinIcon, PlusIcon, SearchIcon } from "
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { PhoneLargeTitle, PhoneNavButton } from "@/components/shell/PhoneNav";
+import {
+  PhoneBackButton,
+  PhoneLargeTitle,
+  PhoneNavButton,
+  PhoneSettingsBack,
+} from "@/components/shell/PhoneNav";
 import { Button } from "@/components/ui/button";
 import {
   Menu,
@@ -48,8 +53,10 @@ export { memoryPath, openMemory };
 const VIEWS: MemoryView[] = ["active", "suggested", "review", "archived"];
 
 /**
- * The Memory destination: one list in the main area, and a memory's detail
- * pushed in its place (DESIGN.md, Layout: no second column).
+ * The memory list, opened from Settings → Memory: one list in the main area,
+ * and a memory's detail pushed in its place (DESIGN.md, Layout: no second
+ * column). It has no button or tab of its own; the desktop shows the Settings
+ * sidebar beside it and the phone pushes it from Settings (ADR-166).
  */
 export function MemoryPage({ path }: { path: string }) {
   const id = path.split("/")[2];
@@ -71,11 +78,38 @@ export function MemoryPage({ path }: { path: string }) {
   return <MemoryList />;
 }
 
+/**
+ * The phone list's back control: it returns to Settings → Memory, the page
+ * the list opens from (ADR-166). Until this computer says it has memory that
+ * page may not exist, so it returns to Settings itself.
+ */
+function MemorySettingsBack() {
+  const { t } = useTranslation("memory");
+  const supported = useMemory((state) => state.supported);
+  if (supported !== true) return <PhoneSettingsBack />;
+  return (
+    <PhoneBackButton
+      label={t("backToSettings")}
+      onClick={() =>
+        navigate({ kind: "placeholder", surface: "settings", path: settingsPath("memory") })
+      }
+    />
+  );
+}
+
 function MemoryUnavailable({ kind }: { kind: "off" | "unsupported" | "error" }) {
   const { t } = useTranslation("memory");
+  const isPhone = useIsPhone();
   const error = useMemory((state) => state.settingsError);
   return (
     <main className="q-main" aria-label={t("title")}>
+      {isPhone ? (
+        <div className="q-ph-nav">
+          <MemorySettingsBack />
+          <span className="ttl" />
+          <span />
+        </div>
+      ) : null}
       <div className="q-center-empty">
         <div className="q-empty q-mem-gate">
           <BookMarkedIcon className="q-icon s22 q-faint" strokeWidth={1.5} aria-hidden />
@@ -121,6 +155,7 @@ function MemoryList() {
       <main className="q-main" aria-label={t("title")}>
         <PhoneLargeTitle
           title={t("title")}
+          back={<MemorySettingsBack />}
           actions={
             canWrite ? (
               <PhoneNavButton label={t("new")} onClick={() => setEditorOpen(true)}>
@@ -176,6 +211,16 @@ function MemoryList() {
 /** The loading frame before settings say whether memory is on. */
 function MemoryListShell({ loading }: { loading: boolean }) {
   const { t } = useTranslation("memory");
+  const isPhone = useIsPhone();
+  if (isPhone) {
+    // Opened cold from a link on the phone, it is still the pushed screen.
+    return (
+      <main className="q-main" aria-label={t("title")}>
+        <PhoneLargeTitle title={t("title")} back={<MemorySettingsBack />} />
+        <div className="q-ph-body">{loading ? <RowsSkeleton /> : null}</div>
+      </main>
+    );
+  }
   return (
     <main className="q-main" aria-label={t("title")}>
       <header className="q-page-head q-mem-head">

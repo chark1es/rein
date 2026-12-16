@@ -37,6 +37,19 @@ export const SETTINGS_ROUTE: Route = {
   path: "/settings",
 };
 
+/**
+ * Whether a route is one of Settings' pages: its sections, Hosts, the tools
+ * library (MCP servers, Skills, Workflows) and Memory, which have no button
+ * of their own (ADR-166). These show the Settings sidebar and close on Esc.
+ */
+export function isSettingsRoute(route: Route): boolean {
+  return (
+    route.kind === "hosts" ||
+    (route.kind === "placeholder" &&
+      (route.surface === "settings" || route.surface === "library" || route.surface === "memory"))
+  );
+}
+
 export function parseRoute(pathname: string): Route {
   const path = pathname.replace(/\/+$/, "") || "/";
   if (path === "/") return { kind: "inbox" };

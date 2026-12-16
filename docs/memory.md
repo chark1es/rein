@@ -18,7 +18,7 @@ Memory is in **Settings → Labs → Memory**, off by default. While it is off:
 
 - no turn receives a memory and no memory tool is listed or callable;
 - no background work runs;
-- the Memory page, its sidebar button, its phone tab and its ⌘K entry are hidden;
+- the Memory page's way in (Settings → Memory → Open Memory) and its ⌘K entry are hidden;
 - the daemon answers only the settings, stats, export and delete-all requests; anything else is
   `unsupported` with a hint that names Labs.
 
@@ -131,7 +131,13 @@ and a switch to turn memory off for the thread.
 
 ## The Memory page
 
-The sidebar footer (book icon), ⌘K → Memory, or the phone's Memory tab. Views: **In use**,
+Open it from **Settings → Memory → Open Memory**, or with ⌘K → Memory. Memory has no sidebar
+button or phone tab of its own: like MCP servers and Skills it lives under Settings
+([ADR-166](decisions.md#adr-166-memory-has-no-button-of-its-own-it-lives-under-settings-like-mcp-servers-and-skills)).
+On the desktop the Settings sidebar stays beside it with Memory marked, and Esc closes it like any
+Settings page; on a phone it opens from the Settings tab, and its back control returns to Memory
+settings (to Settings itself while the computer hasn't said it has memory). Links from a thread
+and deep links open the same page. Views: **In use**,
 **Suggested**, **Needs review** (an agent reported it wrong or outdated) and **Archived**; filters
 by scope and kind; search. A memory's page shows where it is visible, who wrote it, the thread it
 came from, when it changed, how often it was sent and its full revision history, with Edit, Pin,

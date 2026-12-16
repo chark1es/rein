@@ -9923,9 +9923,11 @@ button.q-upd-notes {
   font-size: 14px;
 }
 /* Add project dialog */
+/* Four ways to add a project: two by two at every width, so none sits alone
+   on a row and the phone sheet keeps the folder picker in view. */
 .q-addp-modes {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
 }
 .q-addp-mode {
@@ -10062,11 +10064,6 @@ button.q-upd-notes {
 }
 .q-fb-msg.err {
   color: var(--danger);
-}
-@media (max-width: 520px) {
-  .q-addp-modes {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 /* Add project: the clone's Advanced options, and its progress. */
 .q-addp-adv {

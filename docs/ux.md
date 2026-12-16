@@ -82,14 +82,14 @@ The command palette (⌘K) is an overlay, not a route. Deep links use `rein://` 
 ```
 
 - **One left column, always the sidebar.** Nothing else docks on the left. Secondary
-  destinations either take over the sidebar (Settings, including MCP servers and Skills, swaps
-  the thread list for a settings nav with a back button) or render their list in the main area
-  (Pull requests, Issues, Usage, Memory).
+  destinations either take over the sidebar (Settings, including MCP servers, Skills and Memory,
+  swaps the thread list for a settings nav with a back button) or render their list in the main
+  area (Pull requests, Issues, Usage).
 - **Sidebar.** Header: wordmark, hide-sidebar and new-thread buttons. Then search/run, the
   thread list in T3 Code's sections (§3: Pinned and Active, then the folding Working, Snoozed
   and Settled sections at the bottom), and a footer with `● N of M hosts ▾` (presence, latency,
   route, WSL distros, pair a device, manage hosts) plus icon buttons for Pull requests, Issues,
-  Usage, Memory (while that Labs feature is on) and Settings. The list is one list by default; a row's second line leads with
+  Usage and Settings (Memory opens from Settings → Memory, ADR-166). The list is one list by default; a row's second line leads with
   its project. **Settings → Labs → Group threads by project** (per device, off by default, T3's
   "boring sidebar") puts Active threads in project folders under a "Projects" heading: Pinned
   stays above the folders, Snoozed and Settled below, and the Working section is off. A project
@@ -128,8 +128,8 @@ The command palette (⌘K) is an overlay, not a route. Deep links use `rein://` 
 
 ### Phone (<768 px): one column, grouped inbox, sheets
 
-- The tab bar holds Inbox (with a badge), Pull requests, Usage, Memory (while that Labs feature is on),
-  Hosts and Settings. Settings opens a grouped list of every other Settings page, in the desktop
+- The tab bar holds Inbox (with a badge), Pull requests, Usage, Hosts and Settings; Memory opens
+  from Settings → Memory (ADR-166). Settings opens a grouped list of every other Settings page, in the desktop
   sidebar's order, with MCP servers and Skills under Tools; each page has a **‹ Settings** back control.
 - The inbox has the same sections as the sidebar (one list by default, project folders when this
   device groups by project), with the folding Working, Snoozed and Settled headings in thumb
@@ -584,7 +584,10 @@ The desktop banner and the phone's line under Inbox read the same model and say 
 | `unsupported_version` | blocked | “**atlas** runs a rein version this app can't use” | Retry now (after updating) |
 
 A transient problem waits about a second before it shows, so a blip never flashes; a blocked one,
-this device being offline, or a client that stopped retrying shows at once. **Details** opens the
+this device being offline, or a client that stopped retrying shows at once. On the phone only a
+problem that needs the person (a blocked reason, approval pending, or a client that stopped
+retrying) shows as a line; while rein is still retrying it shows nothing, then a "Can't reconnect
+to **atlas**" toast with Retry now after 10 s, cleared when the link is back (ADR-160). **Details** opens the
 steps that fix it, the hops with where it stopped (“This device ✓ › rein-connect ✓ › atlas ✕”), and
 the facts (reason, last error, attempts, next retry, down since, route, app version) with **Copy
 details**. While a rein-connect computer is unreachable the app re-reads its presence every 15 s, and

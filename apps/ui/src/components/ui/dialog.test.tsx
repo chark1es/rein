@@ -1,5 +1,8 @@
 // @vitest-environment jsdom
 
+import { readdirSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -70,6 +73,30 @@ describe("Dialog", () => {
     const footer = dialog.querySelector("[data-slot=dialog-footer]");
     const names = [...(footer?.querySelectorAll("button") ?? [])].map((b) => b.textContent);
     expect(names).toEqual(["Cancel", "Save"]);
+  });
+
+  // WebKit (macOS, iOS) sizes a content-height column from its items' flex
+  // bases: a `flex-1` (0%) body collapsed every dialog to its header there.
+  it("gives its body a content-sized flex basis so WebKit doesn't collapse it", async () => {
+    render(<Example />);
+    fireEvent.click(screen.getByRole("button", { name: "Rename" }));
+    const dialog = await screen.findByRole("dialog", { name: "Rename thread" });
+    const body = dialog.querySelector<HTMLElement>("[data-slot=dialog-body]");
+    expect(body?.classList.contains("flex-auto")).toBe(true);
+    expect(body?.classList.contains("flex-1")).toBe(false);
+  });
+
+  it("is never handed a `flex-1` body by a caller, which would undo that on WebKit", () => {
+    const root = resolve(__dirname, "../..");
+    const offenders: string[] = [];
+    for (const entry of readdirSync(root, { recursive: true, encoding: "utf8" })) {
+      if (!/\.tsx$/.test(entry) || /\.test\.tsx$/.test(entry)) continue;
+      const source = readFileSync(join(root, entry), "utf8");
+      for (const tag of source.matchAll(/<(?:DialogBody|SheetBody)\b(?:=>|[^>])*>/g)) {
+        if (/\bflex-1\b/.test(tag[0])) offenders.push(entry);
+      }
+    }
+    expect(offenders).toEqual([]);
   });
 
   it("moves focus in on open, closes on Escape and gives focus back to the trigger", async () => {

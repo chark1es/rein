@@ -95,8 +95,9 @@ export function useConnectionProblem(options: { effects?: boolean } = {}): {
   problem: ConnectionProblem | null;
   name: string | null;
 } {
-  // Only the banner and the phone inbox drive presence reads and wakes; a
-  // reader that just needs the answer (the sidebar) passes `effects: false`.
+  // Only the desktop banner and the phone's reconnect toast drive presence
+  // reads and wakes; a reader that just needs the answer (the sidebar, the
+  // phone's bar) passes `effects: false`.
   const effects = options.effects !== false;
   const snapshot = useApp((state) => state.connection);
   const noComputer = useApp((state) => state.noComputer);

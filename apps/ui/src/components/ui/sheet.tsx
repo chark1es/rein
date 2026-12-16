@@ -67,12 +67,13 @@ function SheetHeader({ className, ...props }: React.ComponentProps<"div">) {
   );
 }
 
+/** The sheet's scrolling part. `flex-auto`, not `flex-1`, as DialogBody explains (WebKit). */
 function SheetBody({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
       data-slot="sheet-body"
       className={cn(
-        "flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overscroll-contain px-4 pb-4",
+        "flex min-h-0 flex-auto flex-col gap-3 overflow-y-auto overscroll-contain px-4 pb-4",
         className,
       )}
       {...props}

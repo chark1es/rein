@@ -103,6 +103,7 @@ export function MemorySettingsForm() {
           {errorWords(error).message}
         </div>
       ) : null}
+      {view?.settings.enabled ? <OpenMemories /> : null}
       {!view ? (
         <div className="q-group">
           <SkeletonFields rows={3} control="switch" />
@@ -111,6 +112,29 @@ export function MemorySettingsForm() {
         <Loaded settings={view.settings} editable={view.editable} />
       )}
       <Storage editable={view?.editable ?? false} />
+    </div>
+  );
+}
+
+/**
+ * The way into the memory list. Memory has no button or tab of its own
+ * (ADR-166), so this sits first on the page, above the settings.
+ */
+function OpenMemories() {
+  const { t } = useTranslation("memory");
+  return (
+    <div className="q-group">
+      <div className="q-field">
+        <div className="lab">
+          <div className="t">{t("settings.open")}</div>
+          <div className="s">{t("settings.openHint")}</div>
+        </div>
+        <div className="ctl">
+          <Button variant="secondary" onClick={() => openMemory()}>
+            {t("settings.openAction")}
+          </Button>
+        </div>
+      </div>
     </div>
   );
 }
@@ -312,7 +336,6 @@ function Storage({ editable }: { editable: boolean }) {
   const stats = useMemory((state) => state.stats);
   const statsError = useMemory((state) => state.statsError);
   const deleting = useMemory((state) => Boolean(state.pending["delete-all"]));
-  const enabled = useMemory((state) => state.settings?.settings.enabled === true);
   const [confirm, setConfirm] = useState(false);
   const [exporting, setExporting] = useState(false);
 
@@ -359,19 +382,6 @@ function Storage({ editable }: { editable: boolean }) {
           {stats ? storageSize(stats.storage_bytes, formatNumber) : null}
         </div>
       </div>
-      {enabled ? (
-        <div className="q-field">
-          <div className="lab">
-            <div className="t">{t("settings.open")}</div>
-            <div className="s">{t("settings.openHint")}</div>
-          </div>
-          <div className="ctl">
-            <Button variant="secondary" onClick={() => openMemory()}>
-              {t("settings.openAction")}
-            </Button>
-          </div>
-        </div>
-      ) : null}
       <div className="q-field">
         <div className="lab">
           <div className="t">{t("settings.export")}</div>

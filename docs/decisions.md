@@ -13299,6 +13299,54 @@ origin, never the app's) and has no top-navigation grant.
 - The `browser` work builds on these pieces: the scanner, the tunnel, the forward crate and the
   forward plumbing in the view.
 
+## ADR-160: The phone says a dropped connection with a toast once reconnecting fails, not a bar
+
+**Status:** Accepted (2026-12-15). Amends ADR-092 on the phone; the desktop banner is unchanged.
+
+**Problem.** On a phone the connection comes and goes all the time: the app is backgrounded, the
+network hands over from Wi-Fi to cellular, the relay restarts. The phone said each of these at
+once: "Connecting to atlas" in the nav bar from the first moment, then, a second after any drop,
+a bar under the title with the reason, Retry now and Details. Almost every one of those heals by
+itself within a few seconds, so the bar flashed for nothing and moved the screen under the
+person's thumb.
+
+### Decision
+
+- **While rein reconnects on its own, the phone shows nothing.** The nav bar no longer says
+  "Connecting to {name}"; it still says when the threads on screen are this phone's saved copy
+  (ADR-094). The bar under the title and the banner over phone pages show only a problem that
+  waits on the person (`problemNeedsPerson`): a blocked reason (signed out, a refused device, a
+  switched-off computer, an unsupported version), a device the computer has not let in yet, or a
+  client that stopped retrying (only Retry now brings that one back, so it must not be something
+  the person can close away).
+- **A toast says when it can't reconnect.** `PhoneReconnectToast` raises one error toast, "Can't
+  reconnect to {name}", once a problem rein is still retrying has lasted 10 s
+  (`RECONNECT_TOAST_AFTER_MS`, counted from when the link went down). Its description names the
+  cause when that says more ("This device is offline", "Can't reach rein-connect", "atlas is
+  offline · since 14:02") and ends "rein keeps trying". It carries Retry now wherever the banner would (not for a device with no network).
+  It stays until the connection comes back, the person closes it (then it stays closed for that
+  outage on that computer, through Retries, resumes and the phone turning past the phone layout
+  and back), or a problem that needs
+  them replaces it. New words update it in place; a different action (Retry now appearing or going
+  with the network) puts up a new toast instead, because Sonner merges an update into the old
+  toast's fields and would keep a stale action.
+- **The 10 s starts over** after a Retry (on the toast, or on the bar for a client that had
+  stopped), when another computer comes to the front, and when the app comes back to the
+  foreground, resumes or gets its network back: the link usually went down before the phone slept,
+  and the client gets its own fresh try first. Those listeners run in the capture phase on
+  `window`, ahead of the client's, and a wait timer that fires far later than planned counts as a
+  resume too, so a phone opened after minutes asleep never flashes the toast.
+- The toast also runs `useConnectionProblem`'s effects (presence re-reads while a rein-connect
+  computer is down, and an immediate retry when it comes back), which the phone's bar used to run.
+
+### Consequences
+
+- A blip, a resume from the background or a relay restart is silent on the phone. For these
+  problems the phone has no Details (hops, facts, Copy details): the toast has the words and the
+  one action. A problem that needs the person keeps its bar with Details, as before.
+- A phone-width window of the desktop app behaves like the phone; a tablet-width phone app keeps
+  the desktop banner.
+
 ## ADR-165: The phone's thread composer follows T3 Code mobile: one pill, laid out by its text, with Stop in the send slot
 
 **Status:** Accepted (2026-12-16). Amends ADR-122 (the phone pass) for the thread composer.
@@ -13371,3 +13419,46 @@ stop a turn or change the model, and its layout shifted as text came and went.
   `.q-ph-comp` rules in `quiet.css` are gone.
 - A long press depends on the shared menu's context trigger on each platform's webview; iOS and
   Android need a device check.
+
+## ADR-166: Memory has no button of its own; it lives under Settings like MCP servers and Skills
+
+**Status:** Accepted (2026-12-15). Amends ADR-085 (where the Memory page opens from).
+
+**Problem.** While Labs → Memory was on, Memory had three entry points of its own: a book icon in
+the desktop sidebar footer, a sixth tab on the phone's tab bar and a ⌘K row. Memory is something a
+person sets up and looks after now and then, not a place they work in, and the footer and the
+phone's five tabs are kept for the places they do work in. MCP servers and Skills already made the
+same move: they have no button and live under Settings (Settings → Tools), with the Settings
+sidebar beside them.
+
+### Decision
+
+- **No Memory button or tab, whatever Labs says.** The sidebar footer keeps Pull requests, Issues,
+  Usage and Settings; the phone keeps Inbox, PRs, Usage, Hosts and Settings.
+- **Settings → Memory is the way in.** Its "Open Memory" button opens the memory list; it moves
+  from the bottom of the page (under Storage) to the top, above the settings, since it is now the
+  main way there (a thread's memory panel still links to it). The ⌘K
+  "Memory" row stays as a search result (still only while memory is on) and opens the same page.
+  Thread links and deep links are unchanged.
+- **The memory pages are Settings pages.** `isSettingsRoute` in `lib/router.ts` names every route
+  that belongs to Settings: its sections, Hosts, the tools library and the memory routes. It
+  decides both that the desktop shows the Settings sidebar and that Esc closes the page (an open
+  editor or dialog takes Esc first, as on any other Settings page). On `/memory` and
+  `/memory/<id>` the Settings sidebar marks **Memory** as the current section. On a phone the
+  Settings tab is lit, the list is a pushed screen whose back control ("‹ Memory settings")
+  returns to Settings → Memory (to Settings itself until the computer says it has memory, since
+  that page is hidden otherwise), and a memory's detail still goes back to the list. The back
+  control names Memory *settings* because the list's own title, and the detail's back control,
+  are already "Memory".
+- **The URLs stay `/memory` and `/memory/<id>`.** Moving them under `/settings/memory/...` would
+  have made a section path carry a list and a detail of its own, so `SettingsPage`, the section
+  parser and every settings test would have to tell the two apart, for no gain the person sees.
+  The tools library set the precedent: it lives under Settings at `/library`.
+
+### Consequences
+
+- `sidebar:footer.memory` is gone in all four locales; the lazy page's label reads
+  `settingsNav.sections.memory`, the same word.
+- A daemon without memory still hides Settings → Memory (ADR-085), so nothing new appears there.
+- Any later page that belongs to Settings joins `isSettingsRoute` rather than adding its own
+  checks to the sidebar and the Esc handler.
