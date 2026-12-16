@@ -460,6 +460,32 @@ describe("Settings → Memory and Labs", () => {
     await waitFor(() => expect(getMemoryState().settings?.settings.enabled).toBe(true));
   });
 
+  it("opens the memory list from the top of the page, its only way in (ADR-160)", async () => {
+    await turnOn();
+    render(<MemorySettingsForm />);
+    const open = await screen.findByRole("button", { name: "Open Memory" });
+    const firstHeading = screen.getByRole("heading", {
+      level: 2,
+      name: "Sending memories to agents",
+    });
+    // It comes before every settings group, not at the bottom under Storage.
+    expect(
+      open.compareDocumentPosition(firstHeading) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    fireEvent.click(open);
+    expect(navigate).toHaveBeenCalledWith({
+      kind: "placeholder",
+      surface: "memory",
+      path: "/memory",
+    });
+  });
+
+  it("offers no way to the list while memory is off", async () => {
+    render(<MemorySettingsForm />);
+    expect(await screen.findByText("Memory is off")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Open Memory" })).toBeNull();
+  });
+
   it("keeps storage, export and delete-all while memory is off", async () => {
     render(<MemorySettingsForm />);
     expect(await screen.findByText("Memory is off")).toBeTruthy();
