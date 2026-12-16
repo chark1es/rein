@@ -40,7 +40,7 @@ function Command({
 }: WithClassName<React.ComponentProps<typeof CommandPrimitive>>) {
   return (
     <CommandPrimitive
-      className={cn("flex min-h-0 flex-1 flex-col text-foreground", className)}
+      className={cn("flex min-h-0 flex-auto flex-col text-foreground", className)}
       {...props}
     />
   );
@@ -133,7 +133,8 @@ function CommandList({
   return (
     <CommandListPrimitive
       className={cn(
-        "min-h-0 flex-1 overflow-y-auto overscroll-contain p-1.5 outline-none",
+        // `flex-auto`, not `flex-1`: a 0% basis can collapse a content-height column in WebKit.
+        "min-h-0 flex-auto overflow-y-auto overscroll-contain p-1.5 outline-none",
         // Whole 32 px rows: ten rows and three headings fill the resting list exactly.
         "max-h-[calc(var(--spacing)*8*13+var(--spacing)*3)] phone:max-h-none",
         className,
