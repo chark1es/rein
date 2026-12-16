@@ -52,6 +52,7 @@ mod tray;
 mod update_machine;
 mod updates;
 mod window_chrome;
+mod wsl;
 
 use tauri::{Manager, RunEvent};
 
@@ -285,6 +286,14 @@ pub fn run() {
             capture::window_capture_open_settings,
             capture::window_capture_take,
             capture::window_capture_image,
+            wsl::wsl_state,
+            wsl::wsl_install_all,
+            wsl::wsl_install_distro,
+            wsl::wsl_update_all,
+            wsl::wsl_set_only,
+            wsl::wsl_relaunch,
+            wsl::wsl_translate_path,
+            wsl::wsl_dismiss_fallback,
         ]))
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -319,6 +328,9 @@ pub fn run() {
             }
             // Reads the install record, so it needs the app's paths.
             app.manage(UpdateState::new(&handle));
+            // Reads persisted WSL settings before daemon::bootstrap decides
+            // whether WSL-only mode is active (ADR-164).
+            app.manage(wsl::WslState::new(&handle));
 
             // Where the close button puts the window has to be known before
             // the UI loads, so the shell reads it during setup and owns the
@@ -457,6 +469,8 @@ pub fn run() {
         RunEvent::Exit => {
             // The SSH forwards this shell owns go with it (ADR-142).
             handle.state::<ssh::SshState>().stop_all();
+            // Desktop-supervised non-systemd WSL daemons go with it (ADR-164).
+            handle.state::<wsl::WslState>().stop_supervised();
             let quitting = handle.state::<Quitting>();
             quitting.request_exit();
             if quitting.exit_stop_needed() {
