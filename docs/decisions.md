@@ -13491,9 +13491,18 @@ A test or embedded service must explicitly supply a home to opt into file writes
   atomically. A failed save rolls back in reverse order. Startup reconciles each harness
   independently, using the original backup until routing ends. A corrupt file must leave
   the daemon available to fix other profiles.
-- Restore only the fields rein changed, using the original bytes when unrelated settings
-  are unchanged. Paths in a backup must match the daemon's current destinations and never
-  direct a write. See [the file list and undo instructions](cliproxyapi.md#using-the-same-sign-in-outside-rein).
+- Record a SHA-256 fingerprint of each managed field and mark absent fields explicitly.
+  On reapply, refuse any changed field. On disable, restore only matching fields and leave
+  deleted files absent. Use original bytes when possible. OpenCode ownership stops at
+  the auth type and key, provider name and package, endpoint, key and model map. Keep other
+  nested settings. Refuse JSONC so a rewrite cannot silently strip comments.
+- Retire the backup by atomically replacing it with an inactive marker before committing
+  metadata. A failed commit restores the active backup. A leftover marker is inert.
+  Only the daemon’s resolved roots and fixed filenames direct writes. Disable after a
+  folder change sets the original aside for manual recovery without editing either home.
+- Bind cached catalogues to the effective endpoint and access key by digest. Preserve known
+  models while the cache is unavailable on an unchanged route. A view-only refresh may update
+  the managed map and its fingerprint. A file error cannot fail a successful model read. See [the file list and undo instructions](cliproxyapi.md#using-the-same-sign-in-outside-rein).
 
 ## ADR-174: A draft remembers a permission choice only when the person makes one
 

@@ -30,7 +30,8 @@ All notable changes to rein are recorded here. The format follows
   A choice you make for one draft stays with its text, even in the prompt stash.
 - **CLIProxyAPI works outside rein.** Routing Codex, Claude Code or OpenCode with an access key
   updates the files other tools on that computer read, so they can use the proxy without asking
-  you to sign in again. Turn routing off to restore your previous sign-in.
+  you to sign in again. Turning routing off restores your previous sign-in and keeps any
+  newer sign-in or settings you changed outside rein.
 
 ## 2.7.0 — 2026-12-15
 

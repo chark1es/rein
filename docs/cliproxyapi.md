@@ -49,15 +49,30 @@ app-server. Tools with their own home folder or managed sign-in keep using that 
 These files contain the **client access key in plain text** while routing is on. Keep them
 private and out of synced dotfiles. The management key stays in the daemon's secret store.
 The daemon respects `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `XDG_DATA_HOME` and `XDG_CONFIG_HOME`.
-Use absolute directories. Windows and each WSL computer use their own home and settings.
+rein trims these values, expands a leading `~` and resolves relative paths from the daemon’s
+working directory. Windows and each WSL computer use their own home and settings.
+Home and harness directories may be links. The files themselves must be regular files.
+OpenCode needs plain JSON in `opencode.json`. rein cannot safely rewrite comments, trailing
+commas or `opencode.jsonc`, so it leaves those files alone and reports the problem.
 
 **To undo it**, turn off the harness on every profile that routes it. Removing a profile
 also works. If another profile still routes that harness, its key and endpoint take over.
-Otherwise rein restores the previous sign-in and keeps unrelated changes you made in the
-meantime. A file rein created goes away if it has no other settings. Each original is kept
-in an owner-only `<data-dir>/proxy/<harness>-original.json` backup until restoration succeeds.
-Treat those backups as credentials. Repeated toggles, a key change and restarting rein all
-use the same original.
+Otherwise rein restores the fields it changed. A file rein created goes away if it has no
+other settings. A file you removed stays absent. Unrelated edits, including a timeout in
+the OpenCode provider’s `settings`, stay in place.
+
+If you sign in again in a terminal or edit a routing field, rein leaves the harness files
+alone on restart. Trying to reapply that route reports which harness changed outside rein.
+Turn routing off to keep your edits and restore just the fields that still match rein’s last
+write. You can then turn it on again. The same rule protects the OpenCode model list.
+A failed file refresh does not stop other tools in rein from reading the catalogue.
+
+Each original is kept in an owner-only `<data-dir>/proxy/<harness>-original.json` backup
+until restoration succeeds. Treat backups as credentials. If a harness folder changes,
+switch back to the old folder before turning routing off to restore the original there.
+If you turn it off with the new folder selected, rein leaves both folders alone, logs a
+warning and saves the original for manual recovery in `<harness>-retired-<digest>.json`
+in the same backup directory. The old folder may still contain the proxy key.
 
 If a file is unreadable, malformed or a link, the change fails and names the harness.
 Fix the file or its permissions and try again. A settings change affecting several harnesses
@@ -265,7 +280,10 @@ and separately calls `/v1beta/models` for Gemini. Entries are merged by id and c
 
 A catalogue belongs to one access key: it is read with that key, cached per profile and key, and
 `ListProxyModels` names the key (the first when `access_key` is left out). On the fork, `/v1/models`
-lists only what the calling key may use.
+lists only what the calling key may use. Renaming a profile keeps its catalogue. Changing the
+endpoint or replacing the selected key drops its old models, including in OpenCode. Refresh
+the catalogue to populate the new route. If the cache is missing on restart, rein keeps the
+OpenCode models for an unchanged endpoint and key.
 
 When a management key is available, aliases are merged from `oauth.model-alias`,
 `openai-compatibility[].models` and `api-keys.<provider>[].models`. The management config is read
