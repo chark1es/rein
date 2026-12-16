@@ -2324,6 +2324,23 @@ pub enum ClientRequest {
         /// The id of the preparation.
         request_id: String,
     },
+    /// Close this machine to new harness installs and updates for a restart
+    /// of rein about to happen here: the desktop app restarting into its own
+    /// update stops this daemon (ADR-161). The count and the closing are one
+    /// step, as a host update's commit takes them, so nothing new starts
+    /// between them and the stop. Refused while installs run or wait.
+    ///
+    /// Answered with [`crate::ResponseBody::InstallHold`]. The hold ends with
+    /// [`Self::ReleaseInstallHold`], or by itself after a minute.
+    HoldInstallsForRestart {
+        /// Chosen by the client; the release names it.
+        hold_id: String,
+    },
+    /// Opens the machine again after a restart that did not happen.
+    ReleaseInstallHold {
+        /// The hold's id.
+        hold_id: String,
+    },
     // ------------------------------------------------------------------
     // User-configured ACP agents.
     // ------------------------------------------------------------------
@@ -3151,6 +3168,8 @@ impl ClientRequest {
             | Self::PrepareHostUpdate { .. }
             | Self::CommitHostUpdate { .. }
             | Self::CancelHostUpdate { .. }
+            | Self::HoldInstallsForRestart { .. }
+            | Self::ReleaseInstallHold { .. }
             | Self::ClearWorktrees { .. }
             | Self::SetWorktreeSettings { .. }
             | Self::SetRewindSettingsEnabled { .. }
@@ -4010,6 +4029,19 @@ mod tests {
             (
                 ClientRequest::CancelHostUpdate {
                     request_id: "r1".into(),
+                },
+                Admin,
+            ),
+            // Holding installs ends the machine's own work for a restart.
+            (
+                ClientRequest::HoldInstallsForRestart {
+                    hold_id: "h1".into(),
+                },
+                Admin,
+            ),
+            (
+                ClientRequest::ReleaseInstallHold {
+                    hold_id: "h1".into(),
                 },
                 Admin,
             ),

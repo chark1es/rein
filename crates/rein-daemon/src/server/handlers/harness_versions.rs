@@ -12,7 +12,10 @@ use crate::server::forward::{
 pub(super) fn matches(request: &ClientRequest) -> bool {
     matches!(
         request,
-        ClientRequest::ListHarnessVersions | ClientRequest::UpdateHarness { .. }
+        ClientRequest::ListHarnessVersions
+            | ClientRequest::UpdateHarness { .. }
+            | ClientRequest::HoldInstallsForRestart { .. }
+            | ClientRequest::ReleaseInstallHold { .. }
     )
 }
 
@@ -37,6 +40,23 @@ pub(super) async fn handle(
                 harnesses,
                 installs_running: Some(u32::try_from(running).unwrap_or(u32::MAX)),
             })
+        }
+        // The desktop app restarting into its update (ADR-161).
+        ClientRequest::HoldInstallsForRestart { hold_id } => {
+            let installs = conn.state.harness_versions.machine_installs();
+            let answer =
+                installs.hold_for_restart(hold_id, crate::harness_versions::RESTART_HOLD_TTL);
+            Ok(ResponseBody::InstallHold {
+                held: answer.is_ok(),
+                installs_running: u32::try_from(answer.err().unwrap_or(0)).unwrap_or(u32::MAX),
+            })
+        }
+        ClientRequest::ReleaseInstallHold { hold_id } => {
+            conn.state
+                .harness_versions
+                .machine_installs()
+                .release_hold(&hold_id);
+            Ok(ResponseBody::Ack)
         }
         ClientRequest::UpdateHarness { harness } => conn
             .state

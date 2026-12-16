@@ -89,9 +89,19 @@ pub struct MachineInstalls {
 struct Admission {
     /// Admitted and not finished: running, or waiting for the slot.
     in_flight: usize,
-    /// A restart of rein is under way.
-    closed: bool,
+    /// Restarts of rein under way: a host update's commit, or a client's
+    /// hold ([`MachineInstalls::hold_for_restart`]). Closed while any is.
+    closed: usize,
+    /// The clients' holds by id, each with its own number so an expiry
+    /// never ends a hold taken again since.
+    holds: HashMap<String, u64>,
+    /// The number the next hold gets.
+    next_hold: u64,
 }
+
+/// How long a client's hold keeps admission closed when it is never
+/// released (the page went away before the restart).
+pub const RESTART_HOLD_TTL: Duration = Duration::from_secs(60);
 
 /// One admitted install or update; dropping it ends its count.
 pub struct InstallTicket {
@@ -116,7 +126,7 @@ impl MachineInstalls {
     /// Admits one install or update, unless rein is restarting.
     pub fn admit(self: &Arc<Self>) -> Result<InstallTicket, ProtoError> {
         let mut state = self.state();
-        if state.closed {
+        if state.closed > 0 {
             return Err(ProtoError::new(
                 ProtoErrorCode::Conflict,
                 "rein on this machine is restarting to update.",
@@ -142,13 +152,58 @@ impl MachineInstalls {
         if state.in_flight > 0 && !force {
             return Err(state.in_flight);
         }
-        state.closed = true;
+        state.closed += 1;
         Ok(())
     }
 
-    /// Opens admission again after a restart that did not happen.
+    /// Opens admission again after a restart that did not happen (one
+    /// [`Self::close_for_restart`]; another restart under way keeps it
+    /// closed).
     pub fn reopen(&self) {
-        self.state().closed = false;
+        let mut state = self.state();
+        state.closed = state.closed.saturating_sub(1);
+    }
+
+    /// A client's [`Self::close_for_restart`] (the desktop app restarting
+    /// into its update stops this daemon): never forced, ended by
+    /// [`Self::release_hold`] or after `ttl`. Taking the same id again
+    /// renews it.
+    pub fn hold_for_restart(self: &Arc<Self>, id: String, ttl: Duration) -> Result<(), usize> {
+        let number = {
+            let mut state = self.state();
+            if state.in_flight > 0 {
+                return Err(state.in_flight);
+            }
+            state.next_hold += 1;
+            let number = state.next_hold;
+            if state.holds.insert(id.clone(), number).is_none() {
+                state.closed += 1;
+            }
+            number
+        };
+        let installs = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(ttl).await;
+            installs.end_hold(&id, Some(number));
+        });
+        Ok(())
+    }
+
+    /// Ends a client's hold; one that ended already changes nothing.
+    pub fn release_hold(&self, id: &str) {
+        self.end_hold(id, None);
+    }
+
+    fn end_hold(&self, id: &str, only: Option<u64>) {
+        let mut state = self.state();
+        if state
+            .holds
+            .get(id)
+            .is_some_and(|number| only.is_none_or(|only| only == *number))
+        {
+            state.holds.remove(id);
+            state.closed = state.closed.saturating_sub(1);
+        }
     }
 }
 
@@ -2275,6 +2330,39 @@ mod tests {
         assert_eq!(outcome, Some(HarnessUpdateOutcome::Failed));
         assert_eq!(reason, Some(HarnessUpdateReason::Downgraded));
         assert!(!message.contains("Updated"), "{message}");
+    }
+
+    /// ADR-161: a client's hold closes admission with its count, ends on
+    /// release or by itself, and never reopens what a host update's commit
+    /// closed.
+    #[tokio::test]
+    async fn a_restart_hold_closes_admission_until_released_or_expired() {
+        let installs = MachineInstalls::new();
+        let ticket = installs.admit().unwrap();
+        assert_eq!(
+            installs.hold_for_restart("h".into(), Duration::from_secs(60)),
+            Err(1)
+        );
+        drop(ticket);
+        installs
+            .hold_for_restart("h".into(), Duration::from_secs(60))
+            .unwrap();
+        assert!(installs.admit().is_err());
+        // A commit closes it too; releasing the hold leaves the commit's.
+        installs.close_for_restart(false).unwrap();
+        installs.release_hold("h");
+        installs.release_hold("h");
+        assert!(installs.admit().is_err(), "the commit still holds it");
+        installs.reopen();
+        assert!(installs.admit().is_ok());
+
+        // Never released: it ends by itself.
+        installs
+            .hold_for_restart("lost".into(), Duration::from_millis(100))
+            .unwrap();
+        assert!(installs.admit().is_err());
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(installs.admit().is_ok(), "expired");
     }
 
     /// GPT r3 nit: the same release read another way ("0.168" after

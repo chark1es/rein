@@ -1420,6 +1420,11 @@ impl Daemon {
         Arc::clone(&self.harness_models)
     }
 
+    /// This machine's harness install admission (tests and diagnostics).
+    pub fn harness_installs(&self) -> Arc<crate::harness_versions::MachineInstalls> {
+        self.harness_versions.machine_installs()
+    }
+
     /// Remote updates of this machine (ADR-095).
     pub fn host_updates(&self) -> Arc<crate::host_update::HostUpdateService> {
         Arc::clone(&self.host_updates)

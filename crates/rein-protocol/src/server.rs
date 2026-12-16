@@ -1445,6 +1445,13 @@ pub enum ResponseBody {
         #[ts(optional)]
         installs_running: Option<u32>,
     },
+    /// Answer to `HoldInstallsForRestart` (ADR-161).
+    InstallHold {
+        /// Whether this machine is now closed to new installs and updates.
+        held: bool,
+        /// The installs and updates running or waiting that refused it.
+        installs_running: u32,
+    },
     /// Each harness and how far it is set up (ADR-116).
     HarnessSetup {
         /// One row per harness, in stable order.
