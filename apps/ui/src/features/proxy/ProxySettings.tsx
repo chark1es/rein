@@ -31,7 +31,6 @@ import {
   TextGenerationScope,
 } from "@/features/text-generation/TextGenerationSettings";
 import type {
-  ThreadSummary,
   AgentState,
   HarnessKind,
   ProxyAccessKey,
@@ -40,6 +39,7 @@ import type {
   ProxyModel,
   ProxyProfile,
   ProxyProfileId,
+  ThreadSummary,
 } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { HARNESS_LABELS } from "@/lib/entities";
@@ -229,9 +229,7 @@ function detailRows(capabilities: ProxyCapabilities | null): ProbeRow[] {
  * (ADR-159): a profile, its keys and its overrides are that computer's own.
  * Outside a computer's section it is the computer in front.
  */
-const ProxyScope = createContext<{ store: ProxyStore; host: string; key: string } | null>(
-  null,
-);
+const ProxyScope = createContext<{ store: ProxyStore; host: string; key: string } | null>(null);
 
 const NO_THREADS: Record<string, ThreadSummary> = {};
 

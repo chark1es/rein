@@ -160,8 +160,12 @@ function refresh<T extends object>(
 export async function saveScoped<T extends object>(
   resource: ScopedResource<T>,
   targets: readonly ScopeComputer[],
-  patch: Partial<T>,
+  change: Partial<T> | ((current: T) => Partial<T>),
 ): Promise<boolean> {
+  // A change worked out from each computer's own value (a field nested in an
+  // object, say): applied to what is shown now, then to the fresh read.
+  const patchFor = (value: T | null): Partial<T> =>
+    typeof change === "function" ? (value ? change(value) : {}) : change;
   const store = storeOf(resource);
   const failed: { computer: ScopeComputer; error: ProtoError }[] = [];
   await Promise.all(
@@ -173,7 +177,7 @@ export async function saveScoped<T extends object>(
       }
       const id = nextWrite++;
       patchEntry(store, computer.key, (latest) => ({
-        pending: [...latest.pending, { id, patch }],
+        pending: [...latest.pending, { id, patch: patchFor(shownValue(latest)) }],
       }));
       try {
         // Built on what the computer stores now, never on a copy read before
@@ -181,6 +185,7 @@ export async function saveScoped<T extends object>(
         const base = resource.partial
           ? (entryOf(store, computer.key).base ?? (await resource.read(client, computer.key)))
           : await resource.read(client, computer.key);
+        const patch = patchFor(base);
         const stored = await resource.write(client, { ...base, ...patch }, patch, computer.key);
         patchEntry(store, computer.key, (latest) => ({
           base: stored,
@@ -241,7 +246,7 @@ export type ScopedSettings<T extends object> = {
   saving: boolean;
   /** Whether the writable computers disagree on what `pick` reads. */
   mixed: (pick: (value: T) => unknown) => boolean;
-  save: (patch: Partial<T>) => Promise<boolean>;
+  save: (change: Partial<T> | ((current: T) => Partial<T>)) => Promise<boolean>;
   reload: () => void;
   /** The representative's value as the store holds it this moment, newer than this render. */
   current: () => T | null;
@@ -320,7 +325,7 @@ export function useScopedSettings<T extends object>(
       const first = JSON.stringify(pick(shown[0] as T));
       return shown.some((entry) => JSON.stringify(pick(entry)) !== first);
     },
-    save: (patch) => saveScoped(resource, writable, patch),
+    save: (change) => saveScoped(resource, writable, change),
     reload: () => refresh(resource, writable),
     current: () => (representative ? shownValue(entryOf(store, representative.key)) : null),
   };
@@ -359,7 +364,7 @@ export function useComputerSetting<T extends object>(
   value: T | null;
   error: ProtoError | null;
   saving: boolean;
-  save: (patch: Partial<T>) => Promise<boolean>;
+  save: (change: Partial<T> | ((current: T) => Partial<T>)) => Promise<boolean>;
 } {
   const store = storeOf(resource);
   const entry = useSyncExternalStore(
@@ -383,6 +388,6 @@ export function useComputerSetting<T extends object>(
     value: shownValue(entry),
     error: entry.error,
     saving: entry.pending.length > 0,
-    save: (patch) => saveScoped(resource, [computer], patch),
+    save: (change) => saveScoped(resource, [computer], change),
   };
 }

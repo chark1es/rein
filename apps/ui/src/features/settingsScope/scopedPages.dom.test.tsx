@@ -65,6 +65,7 @@ const { ensureNamespaces } = await import("@/lib/i18n");
 await ensureNamespaces(["settings", "common", "shell", "secrets", "pullRequests"]);
 const { WorktreeSettings } = await import("@/features/worktrees/WorktreeSettings");
 const { SchedulesSettings } = await import("@/features/schedules/SchedulesSettings");
+const { SourceControlSettings } = await import("@/features/source-control/SourceControlSettings");
 const { setSchedulesRequesterForTests } = await import("@/features/schedules/store");
 const { ForgeSettings } = await import("@/features/forge/ForgeSettings");
 const { createHarnessStore } = await import("@/features/harnesses/harnessStore");
@@ -95,6 +96,7 @@ const POLICY: AutoResumePolicy = {
 /** A computer's daemon: answers reads from `stored` and stores what it is sent. */
 /** What each computer keeps for the other pages: its worktree settings and forge accounts. */
 const own = {
+  textGeneration: {} as Record<string, unknown>,
   worktrees: {} as Record<string, { location: string | null; branch_prefix: string }>,
   accounts: {} as Record<string, string[]>,
 };
@@ -147,6 +149,14 @@ function daemon(key: string, settings: ThreadLifecycleSettings, hold = false) {
           return Promise.resolve({ type: "acp_agents", agents: [] });
         case "list_harness_models":
           return Promise.resolve({ type: "harness_models", catalogs: [] });
+        case "get_text_generation_settings":
+          return Promise.resolve({
+            type: "text_generation_settings",
+            settings: own.textGeneration[key],
+          });
+        case "set_text_generation_settings":
+          own.textGeneration[key] = body.settings;
+          return Promise.resolve({ type: "text_generation_settings", settings: body.settings });
         case "list_worktrees":
           return Promise.resolve({ type: "worktrees", worktrees: [] });
         case "get_project_settings":
@@ -200,6 +210,29 @@ beforeEach(() => {
     orion: { location: "/srv/worktrees", branch_prefix: "orion/" },
   };
   own.accounts = { atlas: ["ada"], orion: ["orion-bot"] };
+  const title = { mode: "coding_agent", harness: null, generator_id: null, model: null };
+  own.textGeneration = {
+    atlas: {
+      title,
+      source_control: {
+        mode: "coding_agent",
+        harness: null,
+        generator_id: null,
+        model: null,
+        instructions: null,
+      },
+    },
+    orion: {
+      title,
+      source_control: {
+        mode: "text_generator",
+        harness: null,
+        generator_id: "tg_orion",
+        model: "tiny",
+        instructions: null,
+      },
+    },
+  };
 });
 
 afterEach(() => {
@@ -588,5 +621,26 @@ describe("Settings → Scheduled tasks under the Settings scope", () => {
     expect(orion.sent.map((body) => body.type)).toContain("list_harness_versions");
     expect(atlas.sent).toEqual([]);
     expect(fake.getClient).not.toHaveBeenCalled();
+  });
+});
+
+describe("Settings → Source control under the Settings scope", () => {
+  it("shows Mixed for who writes, and Off reaches both while orion keeps its generator", async () => {
+    const atlas = daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    render(<SourceControlSettings />);
+    await waitFor(() => expect(screen.getAllByText("Mixed").length).toBeGreaterThan(0));
+    fireEvent.click(screen.getAllByRole("radio", { name: "Off" })[0] as HTMLElement);
+    const group = (screen.getAllByRole("radio", { name: "Off" })[0] as HTMLElement).closest(
+      ".q-group",
+    ) as HTMLElement;
+    fireEvent.click(within(group).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(sets(orion, "set_text_generation_settings")).toHaveLength(1));
+    expect(sets(orion, "set_text_generation_settings")[0]?.settings).toMatchObject({
+      source_control: { mode: "off", generator_id: "tg_orion", model: "tiny" },
+    });
+    expect(sets(atlas, "set_text_generation_settings")[0]?.settings).toMatchObject({
+      source_control: { mode: "off", generator_id: null },
+    });
   });
 });

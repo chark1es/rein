@@ -46,6 +46,7 @@ vi.mock("@/features/harnesses/harnessStore", () => {
   return { ...one, frontHarnessStore: one, createHarnessStore: () => one };
 });
 
+import { resetScopedResourcesForTests } from "@/features/settingsScope/resource";
 import { resetComputerStoresForTests } from "@/features/settingsScope/ScopedPage";
 import { resetTextGenerationForTests } from "@/features/text-generation/textGenerationStore";
 import { expectSkeletonLoad } from "@/test/loading";
@@ -56,6 +57,7 @@ await ensureNamespaces(["issues", "pullRequests", "settings"]);
 afterEach(() => {
   cleanup();
   resetComputerStoresForTests();
+  resetScopedResourcesForTests();
   daemon.settings = null;
 });
 

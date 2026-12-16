@@ -1,21 +1,16 @@
 import { CircleCheckIcon, KeyRoundIcon, PlusIcon, TriangleAlertIcon } from "lucide-react";
-import { createContext, type ReactNode, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, type ReactNode, useContext, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
-import {
-  createHarnessStore,
-  frontHarnessStore,
-  type HarnessStore,
-} from "@/features/harnesses/harnessStore";
+import { saveScoped, useComputerSetting } from "@/features/settingsScope/resource";
 import {
   EachComputer,
   type SettingsComputer,
   storeForComputer,
 } from "@/features/settingsScope/ScopedPage";
 import type {
-  HarnessKind,
   TextGenerationSettings,
   TextGeneratorDraft,
   TextGeneratorId,
@@ -24,14 +19,13 @@ import type {
   TitleModelSetting,
 } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
-import { HARNESS_LABELS } from "@/lib/entities";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { useApp } from "@/lib/store/appStore";
+import { SharedModelChoice, textGenerationSettingsResource } from "./SharedModelChoice";
 
 import {
   createTextGenerationStore,
   frontTextGenerationStore,
-  installedTitleAgents,
   type TextGenerationStore,
   titleModelSummary,
   validateGeneratorDraft,
@@ -53,8 +47,6 @@ export function useTextGenerationStore(): TextGenerationStore {
  * The coding-agent picker has one value the protocol does not: `thread`
  * follows each thread's own agent (a `null` harness).
  */
-type AgentChoice = HarnessKind | "thread";
-const FOLLOW_THREAD = "thread" as const;
 
 const KINDS: TextGeneratorKind[] = ["open_ai_compatible", "anthropic"];
 
@@ -457,7 +449,13 @@ export function ModePicker({
   );
 }
 
-function TitleDraftForm({ saved }: { saved: TextGenerationSettings }) {
+function TitleDraftForm({
+  saved,
+  onSave,
+}: {
+  saved: TextGenerationSettings;
+  onSave: (title: Pick<TitleModelSetting, "generator_id" | "model">) => Promise<boolean>;
+}) {
   const textGen = useTextGenerationStore();
   const { t } = useTranslation(["settings", "common"]);
   const [draft, setDraft] = useState<TitleModelSetting>(saved.title);
@@ -467,11 +465,6 @@ function TitleDraftForm({ saved }: { saved: TextGenerationSettings }) {
   const testing = textGen.useTextGeneration((state) =>
     draft.generator_id ? state.testing[draft.generator_id] === true : false,
   );
-  // The agents installed on this section's computer (ADR-159).
-  const harnesses = useContext(TextGenerationHarnessContext) ?? frontHarnessStore;
-  harnesses.useHarnessVersions();
-  const harnessRows = harnesses.useHarnesses((state) => state.rows);
-  const agents = useMemo(() => installedTitleAgents(harnessRows), [harnessRows]);
   const generator = generators.find((candidate) => candidate.id === draft.generator_id);
 
   useEffect(() => {
@@ -479,24 +472,6 @@ function TitleDraftForm({ saved }: { saved: TextGenerationSettings }) {
   }, [saved]);
 
   const patchSetting = (next: Partial<TitleModelSetting>) => setDraft({ ...draft, ...next });
-
-  const chooseMode = (mode: TitleModelMode) => {
-    if (mode === "coding_agent") {
-      // No pick means "follow the thread's agent", which is the default.
-      patchSetting({ mode, harness: draft.harness ?? null });
-      return;
-    }
-    if (mode === "text_generator") {
-      const first = generators[0];
-      patchSetting({
-        mode,
-        generator_id: draft.generator_id ?? first?.id ?? null,
-        model: draft.model ?? null,
-      });
-      return;
-    }
-    patchSetting({ mode });
-  };
 
   const model = draft.model ?? generator?.model ?? "";
   const canSave =
@@ -510,50 +485,7 @@ function TitleDraftForm({ saved }: { saved: TextGenerationSettings }) {
   return (
     <div className="q-group">
       <h2>{t("textGeneration.titleModel")}</h2>
-      <p className="desc">{t("textGeneration.titleModelHint")}</p>
-      <div className="q-field">
-        <div className="lab">
-          <div className="t">{t("textGeneration.whoWrites")}</div>
-          <div className="s">{titleModelSummary({ title: draft })}</div>
-        </div>
-        <div className="ctl">
-          <ModePicker value={draft.mode} onChange={chooseMode} />
-        </div>
-      </div>
-
-      {draft.mode === "coding_agent" ? (
-        <div className="q-field">
-          <div className="lab">
-            <div className="t">{t("sourceControl.modes.coding_agent")}</div>
-            <div className="s">{t("textGeneration.codingAgentHint")}</div>
-            {agents.length === 0 ? (
-              <div className="s q-faint">{t("sourceControl.noClaudeCode")}</div>
-            ) : null}
-          </div>
-          <div className="ctl">
-            <ChipSelect<AgentChoice>
-              label={t("textGeneration.codingAgentLabel")}
-              value={draft.harness ?? FOLLOW_THREAD}
-              options={[
-                {
-                  value: FOLLOW_THREAD,
-                  label: t("sourceControl.followThread"),
-                  hint: t("textGeneration.followThreadHint"),
-                },
-                ...agents.map((agent) => ({
-                  value: agent.harness,
-                  label: HARNESS_LABELS[agent.harness],
-                  hint: agent.installed,
-                })),
-              ]}
-              onChange={(choice) =>
-                patchSetting({ harness: choice === FOLLOW_THREAD ? null : choice })
-              }
-            />
-          </div>
-        </div>
-      ) : null}
-
+      <p className="desc">{titleModelSummary({ title: draft })}</p>
       {draft.mode === "text_generator" ? (
         <>
           <div className="q-field">
@@ -642,17 +574,11 @@ function TitleDraftForm({ saved }: { saved: TextGenerationSettings }) {
           className="q-btn primary"
           disabled={saving || !canSave || !changed}
           onClick={() => {
-            void textGen.saveTitleModel({
-              title: {
-                mode: draft.mode,
-                harness: draft.mode === "coding_agent" ? (draft.harness ?? null) : null,
-                generator_id: draft.mode === "text_generator" ? draft.generator_id : null,
-                model:
-                  draft.mode === "text_generator" && draft.model?.trim()
-                    ? draft.model.trim()
-                    : null,
-              },
-              source_control: saved.source_control,
+            // Only this computer's generator and model: who writes is
+            // saved together for every computer above it (ADR-159).
+            void onSave({
+              generator_id: draft.generator_id,
+              model: draft.model?.trim() ? draft.model.trim() : null,
             });
           }}
         >
@@ -674,10 +600,15 @@ export function ThreadSettings({ children }: { children?: ReactNode }) {
       <h1>{t("threads.title")}</h1>
       <p className="lead">{t("threads.lead")}</p>
       {children}
+      <SharedModelChoice
+        field="title"
+        heading={t("textGeneration.titleModel")}
+        hint={t("textGeneration.titleModelHint")}
+      />
       <EachComputer>
         {(part) => (
           <TextGenerationScope part={part}>
-            <ComputerTitleModel />
+            <ComputerTitleModel part={part} />
           </TextGenerationScope>
         )}
       </EachComputer>
@@ -686,9 +617,6 @@ export function ThreadSettings({ children }: { children?: ReactNode }) {
 }
 
 /** Gives a computer's section its own text-generation store. */
-/** The harness store of the computer a text-generation section is for. */
-const TextGenerationHarnessContext = createContext<HarnessStore | null>(null);
-
 /** The name of the computer a text-generation section is for. */
 const TextGenerationHostContext = createContext<string | null>(null);
 
@@ -702,65 +630,36 @@ export function TextGenerationScope({
   const store = storeForComputer("text-generation", part.computer.key, (client) =>
     createTextGenerationStore(client as () => ReinClient),
   );
-  const harnesses = part.computer.front
-    ? frontHarnessStore
-    : storeForComputer("harnesses", part.computer.key, (client) =>
-        createHarnessStore(client as () => ReinClient, false),
-      );
   return (
     <TextGenerationStoreContext.Provider value={store}>
-      <TextGenerationHarnessContext.Provider value={harnesses}>
-        <TextGenerationHostContext.Provider value={part.computer.name}>
-          {children}
-        </TextGenerationHostContext.Provider>
-      </TextGenerationHarnessContext.Provider>
+      <TextGenerationHostContext.Provider value={part.computer.name}>
+        {children}
+      </TextGenerationHostContext.Provider>
     </TextGenerationStoreContext.Provider>
   );
 }
 
 /** One computer's title model. */
-function ComputerTitleModel() {
+function ComputerTitleModel({ part }: { part: SettingsComputer }) {
   const textGen = useTextGenerationStore();
-  const { t } = useTranslation(["settings", "common"]);
-  const settings = textGen.useTextGeneration((state) => state.settings);
-  const loading = textGen.useTextGeneration((state) => state.settingsLoading);
-  const error = textGen.useTextGeneration((state) => state.settingsError);
+  const { value } = useComputerSetting(textGenerationSettingsResource, part.computer);
 
   useEffect(() => {
     void textGen.loadTextGenerators();
-    void textGen.loadTitleModel();
   }, [textGen]);
 
+  // Only a computer that writes titles with a generator has anything of its
+  // own to choose here: the generator is on it.
+  if (value?.title.mode !== "text_generator") return null;
   return (
-    <>
-      {settings ? (
-        <TitleDraftForm saved={settings} />
-      ) : (
-        <div className="q-group">
-          <h2>{t("textGeneration.titleModel")}</h2>
-          {loading ? (
-            <LoadingState label={t("common:loading")}>
-              <SkeletonFields rows={2} control="input" />
-            </LoadingState>
-          ) : error ? (
-            <div className="q-empty">
-              <p className="m-0">{error.message}</p>
-              <p className="q-faint" style={{ margin: "4px 0 12px" }}>
-                {error.hint ?? t("textGeneration.retryOnline")}
-              </p>
-              <button
-                type="button"
-                className="q-btn secondary"
-                onClick={() => void textGen.loadTitleModel()}
-              >
-                {t("common:tryAgain")}
-              </button>
-            </div>
-          ) : (
-            <p className="desc">{t("threads.connectForTitles")}</p>
-          )}
-        </div>
-      )}
-    </>
+    <TitleDraftForm
+      key={`${value.title.generator_id ?? ""}\u0000${value.title.model ?? ""}`}
+      saved={value}
+      onSave={(title) =>
+        saveScoped(textGenerationSettingsResource, [part.computer], (current) => ({
+          title: { ...current.title, ...title },
+        }))
+      }
+    />
   );
 }
