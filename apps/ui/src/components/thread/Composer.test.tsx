@@ -3618,7 +3618,7 @@ describe("Thread goals (ADR-144)", () => {
   });
 });
 
-describe("Phone thread composer like T3 Code mobile (ADR-160)", () => {
+describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
   /** A thread between turns (the shared fixture still counts as Working). */
   const idle: Partial<ThreadSummary> = { tab: "done" };
   const runningTurn: Partial<ThreadSummary> = {
@@ -3846,7 +3846,7 @@ describe("Phone thread composer like T3 Code mobile (ADR-160)", () => {
   });
 });
 
-describe("Desktop composer layout guard (ADR-160 leaves it alone)", () => {
+describe("Desktop composer layout guard (ADR-165 leaves it alone)", () => {
   it("keeps its structure: tray, input, footer with the controls and Send last", () => {
     const view = renderComposer();
     const root = view.container.querySelector("fieldset.q-composer");

@@ -446,7 +446,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   );
 
   /**
-   * The phone's two layouts (ADR-160): one row while the text fits a line,
+   * The phone's two layouts (ADR-165): one row while the text fits a line,
    * the text over a toolbar row once it wraps. The ref answers at once, the
    * state re-renders.
    */
@@ -1167,7 +1167,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   ) : null;
 
   if (isPhone) {
-    // T3 Code mobile's thread composer (ADR-160): one pill, one row while the
+    // T3 Code mobile's thread composer (ADR-165): one pill, one row while the
     // text fits a line, and the text over a toolbar row once it wraps. Send
     // is always in its slot; with nothing to send while a turn runs, the same
     // slot stops the turn.

@@ -15,7 +15,7 @@ function measure(overrides: Partial<PhoneRowMeasure>): PhoneRowMeasure {
   };
 }
 
-describe("the phone composer's layout rule (ADR-160)", () => {
+describe("the phone composer's layout rule (ADR-165)", () => {
   it("keeps one row for one line of text and for an empty box", () => {
     expect(phoneRowExpanded(measure({}))).toBe(false);
     expect(phoneRowExpanded(measure({ hasText: false, contentHeight: LINE * 2 }))).toBe(false);

@@ -13299,7 +13299,7 @@ origin, never the app's) and has no top-navigation grant.
 - The `browser` work builds on these pieces: the scanner, the tunnel, the forward crate and the
   forward plumbing in the view.
 
-## ADR-160: The phone's thread composer follows T3 Code mobile: one pill, laid out by its text, with Stop in the send slot
+## ADR-165: The phone's thread composer follows T3 Code mobile: one pill, laid out by its text, with Stop in the send slot
 
 **Status:** Accepted (2026-12-16). Amends ADR-122 (the phone pass) for the thread composer.
 

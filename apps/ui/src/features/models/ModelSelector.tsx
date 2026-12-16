@@ -129,7 +129,7 @@ export function ModelSelector({
   /**
    * What the trigger shows: the logo, model, level and Fast (`full`); the
    * logo and model (`name`); or the logo alone (`icon`), as the phone
-   * composer's rows do (ADR-160). The model's name is always its
+   * composer's rows do (ADR-165). The model's name is always its
    * accessible name.
    */
   trigger?: "full" | "name" | "icon";

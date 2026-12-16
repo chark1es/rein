@@ -520,7 +520,7 @@
 }
 
 @media (max-width: 639px) {
-  /* The thread composer, after T3 Code mobile's (ADR-160): one floating pill
+  /* The thread composer, after T3 Code mobile's (ADR-165): one floating pill
      over a fade instead of a hairline across the dock. The fade sits over the
      stream's own bottom padding, so the last message stays readable. */
   .q-dock {

@@ -12,7 +12,7 @@ The composer auto-grows 1–6 lines, keeps drafts per thread on this device (the
 
 ## On a phone
 
-Inside a thread the phone's composer looks and works like T3 Code mobile's (ADR-160). It is one
+Inside a thread the phone's composer looks and works like T3 Code mobile's (ADR-165). It is one
 rounded box floating over the bottom of the thread, which fades into the page above it instead of
 ending at a line; the last message stays readable above it.
 

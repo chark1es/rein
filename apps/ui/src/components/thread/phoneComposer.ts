@@ -1,6 +1,6 @@
 /**
  * The phone thread composer's layout rule, after T3 Code mobile's
- * (ADR-160): one row while the text fits on one line, and the text on top
+ * (ADR-165): one row while the text fits on one line, and the text on top
  * of a toolbar row once it wraps. The rule follows the text's measured
  * height, never focus, and keeps the expanded layout until the text would
  * fit the one-row slot again, so it does not flip back and forth at the

@@ -101,7 +101,7 @@ export function ThreadControls({
   /**
    * The model trigger: everything (`full`), its name without the level
    * (`name`, the phone's toolbar row) or its harness's logo (`icon`, the
-   * phone's one row, ADR-160).
+   * phone's one row, ADR-165).
    */
   modelTrigger?: "full" | "name" | "icon";
   /**
