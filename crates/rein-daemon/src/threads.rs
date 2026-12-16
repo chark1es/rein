@@ -2546,10 +2546,9 @@ struct TurnDispatch {
     turn_id: TurnId,
     /// The prompt this turn will write once it is claimed.
     ///
-    /// Interior mutability lets a failed native resume replace the plain
-    /// request with the same request behind a handoff of imported history,
-    /// still before any writer claims it.
+    /// History stays separate until the adapter chooses native or text delivery.
     input: std::sync::Mutex<UserInput>,
+    history: std::sync::Mutex<Option<crate::handoff::History>>,
     /// The request exactly as the person sent it, before any handoff block.
     ///
     /// A rate-limited write parks this, not the wrapped prompt, so a restart
@@ -3087,6 +3086,7 @@ impl TurnDispatch {
         Self {
             turn_id,
             input: std::sync::Mutex::new(input),
+            history: std::sync::Mutex::new(None),
             original_text: std::sync::Mutex::new(original_text),
             handoff_generation: AtomicU64::new(NO_SWITCH_GENERATION),
             ceiling,
@@ -3415,17 +3415,6 @@ impl TurnDispatch {
     /// Names the switch the prepared handoff belongs to.
     fn note_handoff_generation(&self, generation: u64) {
         self.handoff_generation.store(generation, Ordering::SeqCst);
-    }
-
-    /// Replaces the prompt text before any writer claims it.
-    ///
-    /// Used when a native resume failed and the turn must fall back to a
-    /// handoff of the imported history. The attachments stay as they were.
-    fn replace_text(&self, text: String) {
-        self.input
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .text = text;
     }
 }
 
@@ -4540,9 +4529,9 @@ impl ThreadRecord {
     /// journaled messages, which is the one copy rein keeps.
     fn handoff_block(
         &self,
-        request: &str,
+        input: &UserInput,
         history: &[&crate::journal::ImportedMessage],
-    ) -> Option<String> {
+    ) -> Option<crate::handoff::History> {
         let rewound = matches!(
             self.meta.pending_rewind,
             Some(rein_protocol::PendingRewind::Handoff)
@@ -4562,7 +4551,14 @@ impl ThreadRecord {
                 text: &message.text,
             })
             .collect();
-        crate::handoff::build_for(kind, &messages, crate::handoff::budget_from_env(), request)
+        let room = crate::handoff::room(
+            self.resolved_context_window(),
+            &input.text,
+            input.attachments.iter().map(|a| &a.media_type),
+        )
+        .ok()?;
+        let budget = crate::handoff::budget_from_env().saturating_sub(input.text.len());
+        crate::handoff::select(kind, &messages, room.min(budget))
     }
 
     /// Which origin supplies this thread's handoff.
@@ -17233,8 +17229,40 @@ impl Inner {
         // Which turn each sent user message belongs to, so a rewind can cut the
         // gathered history at exactly the edited prompt.
         let mut prompts: Vec<(String, TurnId)> = Vec::new();
+        // Keep one slot per stream. A completion replaces its deltas, while a
+        // process interrupted before completing still leaves its visible text.
+        let mut streams: HashMap<(TurnId, String), usize> = HashMap::new();
+        let mut outcomes: HashMap<(TurnId, String), usize> = HashMap::new();
         for wire in events {
-            match wire.event {
+            let (turn_id, item_id, role, text, at) = match wire.event {
+                Event::ThreadRewound { before_item_id, .. } => {
+                    let cut = prompts
+                        .iter()
+                        .find(|(item_id, _)| item_id == &before_item_id)
+                        .and_then(|(_, turn)| ranks.get(turn).copied());
+                    if let Some(cut) = cut {
+                        prompts.retain(|(_, turn)| ranks.get(turn).is_some_and(|rank| *rank < cut));
+                        entries.retain(|(rank, _)| *rank < cut);
+                        // The cut may have shifted indices of earlier turns.
+                        streams.clear();
+                        outcomes.clear();
+                    }
+                    continue;
+                }
+                Event::MessageDelta {
+                    turn_id,
+                    item_id,
+                    text,
+                    ..
+                } => {
+                    let key = (turn_id.clone(), item_id.clone());
+                    if let Some(&index) = streams.get(&key) {
+                        entries[index].1.message.text.push_str(&text);
+                        continue;
+                    }
+                    streams.insert(key, entries.len());
+                    (turn_id, item_id, MessageRole::Assistant, text, fallback)
+                }
                 Event::ItemCompleted {
                     item:
                         Item::Message {
@@ -17246,45 +17274,62 @@ impl Inner {
                     turn_id,
                     at,
                     ..
-                } if !pending.contains(&item_id) => {
-                    let rank = *ranks.entry(turn_id.clone()).or_insert_with(|| {
-                        let rank = next_rank;
-                        next_rank += 1;
-                        rank
-                    });
-                    if role == MessageRole::User {
-                        prompts.push((item_id.clone(), turn_id.clone()));
+                } if role != MessageRole::System && !pending.contains(&item_id) => {
+                    if role == MessageRole::Assistant
+                        && let Some(index) = streams.remove(&(turn_id.clone(), item_id.clone()))
+                    {
+                        if !text.is_empty() {
+                            entries[index].1.message.text = text;
+                        }
+                        continue;
                     }
-                    entries.push((
-                        rank,
-                        HistoryMessage {
-                            turn_id,
-                            item_id,
-                            message: crate::journal::ImportedMessage {
-                                role,
-                                text,
-                                at: at.unwrap_or(fallback),
-                            },
-                        },
-                    ));
+                    (turn_id, item_id, role, text, at.unwrap_or(fallback))
                 }
-                Event::ThreadRewound { before_item_id, .. } => {
-                    // The edited message and everything after it left the
-                    // thread, so a later handoff must not bring them back. A
-                    // kept turn whose reply arrived after the edited prompt was
-                    // journaled stays: the cut is by delivered turn, not by
-                    // message arrival.
-                    let cut = prompts
-                        .iter()
-                        .find(|(item_id, _)| item_id == &before_item_id)
-                        .and_then(|(_, turn)| ranks.get(turn).copied());
-                    if let Some(cut) = cut {
-                        prompts.retain(|(_, turn)| ranks.get(turn).is_some_and(|rank| *rank < cut));
-                        entries.retain(|(rank, _)| *rank < cut);
+                Event::ToolCall {
+                    turn_id, tool_call, ..
+                }
+                | Event::ItemCompleted {
+                    turn_id,
+                    item: Item::ToolCall { tool_call, .. },
+                    ..
+                } => {
+                    let Some(text) =
+                        crate::handoff::activity(&tool_call, self.redactor.get().map(Arc::as_ref))
+                    else {
+                        continue;
+                    };
+                    let key = (turn_id.clone(), tool_call.tool_call_id.clone());
+                    if let Some(&index) = outcomes.get(&key) {
+                        entries[index].1.message.text = text;
+                        continue;
                     }
+                    outcomes.insert(key, entries.len());
+                    (
+                        turn_id,
+                        tool_call.tool_call_id,
+                        MessageRole::System,
+                        text,
+                        tool_call.completed_at.unwrap_or(fallback),
+                    )
                 }
-                _ => {}
+                _ => continue,
+            };
+            let rank = *ranks.entry(turn_id.clone()).or_insert_with(|| {
+                let rank = next_rank;
+                next_rank += 1;
+                rank
+            });
+            if role == MessageRole::User {
+                prompts.push((item_id.clone(), turn_id.clone()));
             }
+            entries.push((
+                rank,
+                HistoryMessage {
+                    turn_id,
+                    item_id,
+                    message: crate::journal::ImportedMessage { role, text, at },
+                },
+            ));
         }
         // A stable sort keeps arrival order inside one turn, so a queued
         // prompt never jumps ahead of the reply it queued behind.
@@ -20664,10 +20709,23 @@ impl Inner {
         // and passed the check above.
         let mut input = dispatch.input();
         let attachments = input.attachments.len();
-        if let Some(prepared) = &memory {
-            input.text = rein_memory::render::with_prompt(&prepared.block, &input.text);
+        let history = dispatch
+            .history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let sent = async {
+            if let Some(history) = history
+                && !guard.inject_history(&history.0).await?
+            {
+                input.text = crate::handoff::with_request(&history.inline(), &input.text);
+            }
+            if let Some(prepared) = &memory {
+                input.text = rein_memory::render::with_prompt(&prepared.block, &input.text);
+            }
+            guard.send_tagged(input, Some(&prompt_tag)).await
         }
-        let sent = guard.send_tagged(input, Some(&prompt_tag)).await;
+        .await;
         drop(write_ticket);
         drop(guard);
         match sent {
@@ -20996,7 +21054,7 @@ impl Inner {
             return;
         }
         dispatch.note_handoff_applied();
-        let request = dispatch.input().text;
+        let input = dispatch.input();
         // A queued message has no transcript row until it is its own turn, and
         // a prompt a provider has not accepted is left out by its pending
         // marker, so the request's own item is the one this delivery must skip.
@@ -21009,9 +21067,8 @@ impl Inner {
             .filter(|entry| entry.turn_id != dispatch.turn_id && !excluded.contains(&entry.item_id))
             .map(|entry| &entry.message)
             .collect();
-        if let Some(block) = record.handoff_block(&request, &messages) {
-            dispatch.replace_text(crate::handoff::with_request(&block, &request));
-        }
+        *dispatch.history.lock().unwrap_or_else(|e| e.into_inner()) =
+            record.handoff_block(&input, &messages);
     }
 
     /// Records the acceptance of `attempt`'s prompt, and the handoff clear that
@@ -52654,6 +52711,74 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn handoff_keeps_partial_work_once_and_only_compact_tool_outcomes() {
+        let manager = open_test_manager(FakeHarness::new(), HostId::new("host_test")).await;
+        let thread_id = ThreadId::new("th_partial");
+        let turn_id = TurnId::new("turn_partial");
+        let delta = |id: &str, text: &str| Event::MessageDelta {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            item_id: id.into(),
+            text: text.into(),
+        };
+        let tool = |status| Event::ToolCall {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            tool_call: rein_protocol::ToolCall {
+                tool_call_id: "tool".into(),
+                name: "Bash".into(),
+                status,
+                input: Some(serde_json::json!({"state":"raw_state"})),
+                output: Some(format!("discard {}\nexit 7", "界".repeat(1000))),
+                summary: "cargo test".into(),
+                started_at: manager.now(),
+                completed_at: None,
+                stats: None,
+                mcp_app: None,
+            },
+        };
+        let message = |role, text: &str| Event::ItemCompleted {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            item: Item::Message {
+                role,
+                item_id: "first".into(),
+                text: text.into(),
+                attachments: Vec::new(),
+            },
+            at: None,
+        };
+        let events = [
+            delta("first", "unfinished"),
+            message(MessageRole::Assistant, "finished"),
+            message(MessageRole::System, "private reasoning"),
+            tool(ToolCallStatus::Running),
+            tool(ToolCallStatus::Failed),
+            tool(ToolCallStatus::Failed),
+            delta("second", "partial "),
+            delta("second", "work"),
+        ];
+        manager
+            .inner
+            .journal
+            .append_wire(&thread_id, &events)
+            .await
+            .unwrap();
+        let history = manager.inner.journaled_history(&thread_id).await.unwrap();
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].message.text, "finished");
+        let outcome = &history[1].message.text;
+        assert!(outcome.len() < 450 && outcome.contains("failed") && outcome.ends_with("exit 7"));
+        assert!(
+            !outcome.contains("raw_state")
+                && !outcome.contains("discard")
+                && !outcome.contains('\n')
+        );
+        assert_eq!(history[2].message.text, "partial work");
         manager.shutdown().await;
     }
 

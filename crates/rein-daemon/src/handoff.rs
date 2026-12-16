@@ -9,7 +9,7 @@
 //! The builder takes only roles and text, so the import fallback, provider
 //! switching and forking all use the same selection and budget rules.
 
-use rein_protocol::MessageRole;
+use rein_protocol::{MessageRole, ToolCall, ToolCallStatus};
 
 /// Default budget for one handoff, in UTF-8 bytes.
 ///
@@ -42,20 +42,21 @@ pub enum HandoffKind {
     Forked,
     /// The kept part of an edited conversation, continuing after a rewind.
     Rewound,
+    /// The previous session ran out of context.
+    Recovery,
 }
 
 impl HandoffKind {
     /// The line that introduces the history to the agent.
     fn header(self) -> &'static str {
         match self {
-            Self::Imported => {
-                "Earlier conversation history, imported from another harness. Older messages may be omitted.\n\n"
-            }
-            Self::Forked => {
-                "Earlier conversation history, forked from another thread. Older messages may be omitted.\n\n"
+            Self::Imported => "Earlier conversation history, imported from another harness.\n\n",
+            Self::Forked => "Earlier conversation history, forked from another thread.\n\n",
+            Self::Recovery => {
+                "Earlier conversation history, after the previous session ran out of context.\n\n"
             }
             Self::Rewound => {
-                "Earlier conversation history, after an earlier message was edited and the turns after it removed. Older messages may be omitted.\n\n"
+                "Earlier conversation history, after an earlier message was edited and the turns after it removed.\n\n"
             }
         }
     }
@@ -106,57 +107,161 @@ pub fn build_for(
     budget: usize,
     request: &str,
 ) -> Option<String> {
+    select(
+        kind,
+        messages,
+        clamp_budget(budget).saturating_sub(request.len()),
+    )
+    .map(|history| history.inline())
+}
+
+/// One selection for both the text fallback and native history injection.
+#[derive(Clone)]
+pub(crate) struct History(pub Vec<(MessageRole, String)>);
+
+impl History {
+    pub fn inline(&self) -> String {
+        let mut block = String::new();
+        for (_, text) in &self.0 {
+            block.push_str(text);
+            block.push_str("\n\n");
+        }
+        block.push_str(REQUEST_LEAD);
+        block
+    }
+}
+
+/// The amount left for history on a fresh session. This cap can fall below
+/// the configuration minimum, even to zero. Never clamp it back up.
+pub(crate) fn room(
+    window: Option<u64>,
+    request: &str,
+    media: impl Iterator<Item = impl AsRef<str>>,
+) -> Result<usize, ()> {
+    let window = window.filter(|w| *w > 0).unwrap_or(128_000);
+    let cost = media.fold(request.len() as u64, |used, mime| {
+        used.saturating_add(
+            if mime
+                .as_ref()
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case("image/"))
+            {
+                8192
+            } else {
+                4096
+            },
+        )
+    });
+    let available = window.checked_sub(cost).ok_or(())?;
+    let reserve = 16_000.max(window.div_ceil(4)).min(window.div_ceil(2));
+    Ok(available
+        .saturating_sub(reserve)
+        .min(IMPORTED_HISTORY_BYTES as u64) as usize)
+}
+
+/// A result is an observation. No arguments, application state or arbitrary
+/// structured tool output crosses sessions. Only commands get an output tail.
+pub(crate) fn activity(
+    call: &ToolCall,
+    redactor: Option<&crate::mcp_server::Redactor>,
+) -> Option<String> {
+    let status = match call.status {
+        ToolCallStatus::Running => return None,
+        ToolCallStatus::Completed => "completed",
+        ToolCallStatus::Failed => "failed",
+        ToolCallStatus::Denied => "denied",
+    };
+    let clean = |text: &str| {
+        let text = redactor.map_or_else(|| rein_forge::redact(text), |r| r.redact(text));
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let name = clean(&call.name);
+    let name = &name[..name.floor_char_boundary(60)];
+    let mut line = format!("{name} {status}");
+    let command = matches!(
+        name.to_ascii_lowercase().as_str(),
+        "bash" | "command" | "shell" | "exec_command" | "terminal"
+    );
+    if command || matches!(call.stats, Some(rein_protocol::ToolStats::Diff { .. })) {
+        let summary = clean(&call.summary);
+        line.push_str(": ");
+        line.push_str(&summary[..summary.floor_char_boundary(120)]);
+    }
+    if command && let Some(output) = call.output.as_deref() {
+        let tail = clean(output);
+        if !tail.is_empty() {
+            line.push_str(" — ");
+            line.push_str(&tail[tail.ceil_char_boundary(tail.len().saturating_sub(240))..]);
+        }
+    }
+    Some(line)
+}
+
+/// Select intact entries by priority, then return them in delivery order.
+/// System is reserved for the compact activity lines from the journal fold.
+pub(crate) fn select(
+    kind: HandoffKind,
+    messages: &[HandoffMessage<'_>],
+    budget: usize,
+) -> Option<History> {
     if messages.is_empty() {
         return None;
     }
-    let budget = clamp_budget(budget).min(IMPORTED_HISTORY_BYTES);
-    let envelope = kind.header().len() + REQUEST_LEAD.len() + request.len();
-    if envelope >= budget {
-        return None;
-    }
-    let mut indices: Vec<usize> = Vec::new();
-    let mut used = envelope;
-    let first_user = messages
-        .iter()
-        .position(|message| message.role == MessageRole::User);
-    if let Some(first) = first_user {
-        let cost = cost(messages[first]);
-        if used + cost <= budget {
-            indices.push(first);
-            used += cost;
+    let mut remaining = budget
+        .min(IMPORTED_HISTORY_BYTES)
+        .checked_sub(kind.header().len() + REQUEST_LEAD.len())?;
+    let all_fit = messages.len() <= MAX_HANDOFF_MESSAGES
+        && messages.iter().map(|m| cost(*m)).sum::<usize>() <= remaining;
+    let mut header = kind.header().trim_end().to_owned();
+    let mut selected = std::collections::BTreeSet::new();
+    if !all_fit {
+        let note = |first| {
+            format!(
+                "\nHistory omitted. Read missing entries if needed with rein__thread_read({{\"start\":{first}}}) and follow next."
+            )
+        };
+        remaining = remaining.checked_sub(note(messages.len()).len())?;
+        let mut add = |index: usize| {
+            if selected.len() == MAX_HANDOFF_MESSAGES || selected.contains(&index) {
+                return;
+            }
+            let size = cost(messages[index]);
+            if size <= remaining {
+                remaining -= size;
+                selected.insert(index);
+            }
+        };
+        for index in [
+            messages.iter().rposition(|m| m.role == MessageRole::User),
+            messages
+                .iter()
+                .rposition(|m| m.role == MessageRole::Assistant),
+            messages.iter().position(|m| m.role == MessageRole::User),
+            messages.iter().rposition(|m| m.role == MessageRole::System),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            add(index);
         }
-    }
-    for index in (0..messages.len()).rev() {
-        if indices.len() >= MAX_HANDOFF_MESSAGES {
-            break;
+        for activity in [false, true] {
+            for (i, message) in messages.iter().enumerate().rev() {
+                if (message.role == MessageRole::System) == activity {
+                    add(i);
+                }
+            }
         }
-        if Some(index) == first_user {
-            continue;
-        }
-        let cost = cost(messages[index]);
-        if used + cost > budget {
-            // The newest messages fill the budget from the end. Once one does
-            // not fit, an older one is left out too: including it would import
-            // the conversation with a hole where the skipped turns were.
-            break;
-        }
-        used += cost;
-        indices.push(index);
+        let first = (0..messages.len()).find(|i| !selected.contains(i))?;
+        header.push_str(&note(first + 1));
+    } else {
+        selected.extend(0..messages.len());
     }
-    if indices.is_empty() {
-        return None;
+    let mut items = vec![(MessageRole::User, header)];
+    for index in selected {
+        let m = messages[index];
+        items.push((m.role, format!("{}{}", label(m.role), m.text.trim_end())));
     }
-    indices.sort_unstable();
-    indices.dedup();
-    let mut block = String::from(kind.header());
-    for index in indices {
-        let message = messages[index];
-        block.push_str(label(message.role));
-        block.push_str(message.text.trim_end());
-        block.push_str("\n\n");
-    }
-    block.push_str(REQUEST_LEAD);
-    Some(block)
+    Some(History(items))
 }
 
 /// Appends the person's new request to a history block.
@@ -172,7 +277,7 @@ fn label(role: MessageRole) -> &'static str {
     match role {
         MessageRole::User => "User:\n",
         MessageRole::Assistant => "Assistant:\n",
-        MessageRole::System => "System:\n",
+        MessageRole::System => "Activity:\n",
     }
 }
 
@@ -190,12 +295,49 @@ mod tests {
     }
 
     #[test]
+    fn window_room_counts_utf8_images_and_files() {
+        assert_eq!(
+            room(Some(40_000), "界", ["IMAGE/jpeg", "text/plain"].into_iter()),
+            Ok(40_000 - 16_000 - 3 - 8192 - 4096)
+        );
+        assert_eq!(
+            room(None, &"a".repeat(80_000), ["image/png"].into_iter()),
+            Ok(7808)
+        );
+        assert_eq!(room(Some(8192), "a", ["image/png"].into_iter()), Err(()));
+        assert_eq!(
+            room(Some(8192), "a", ["application/pdf"].into_iter()),
+            Ok(0)
+        );
+    }
+
+    #[test]
+    fn the_latest_outcome_survives_a_flood_of_tools_without_crowding_out_conversation() {
+        let mut history = vec![message(MessageRole::User, "original")];
+        history.extend(std::iter::repeat_n(
+            message(MessageRole::System, "older tool"),
+            300,
+        ));
+        history.push(message(MessageRole::User, "last question"));
+        history.push(message(MessageRole::System, "last result"));
+        history.push(message(MessageRole::Assistant, "partial reply"));
+        let block = build(&history, MIN_HANDOFF_BYTES, "go").unwrap();
+        assert!(block.len() + 2 <= MIN_HANDOFF_BYTES);
+        assert!(block.contains("original"));
+        assert!(
+            block.contains("last question\n\nActivity:\nlast result\n\nAssistant:\npartial reply")
+        );
+    }
+
+    #[test]
     fn a_short_conversation_is_included_intact() {
         let history = [
             message(MessageRole::User, "Add a health check"),
             message(MessageRole::Assistant, "Added /healthz"),
         ];
         let block = build(&history, DEFAULT_HANDOFF_BYTES, "now add metrics").expect("block");
+        assert!(!block.contains("omitted"));
+        assert!(!block.contains("thread_read"));
         assert!(block.contains("User:\nAdd a health check"));
         assert!(block.contains("Assistant:\nAdded /healthz"));
         assert!(block.ends_with(REQUEST_LEAD));
@@ -220,6 +362,7 @@ mod tests {
         assert!(with_request(&block, request).len() <= MIN_HANDOFF_BYTES);
         // The newest message wins a place over older ones.
         assert!(block.contains("message 49"));
+        assert!(block.contains("thread_read"));
         assert!(!block.contains("message 0 "));
     }
 
@@ -236,7 +379,9 @@ mod tests {
         assert_eq!(with_request(&block, request).len(), envelope + message_cost);
 
         // One byte over: the prompt is left out rather than shortened.
-        assert!(build(&history, envelope + message_cost - 1, request).is_none());
+        let pointer = build(&history, envelope + message_cost - 1, request).expect("omission only");
+        assert!(pointer.contains("rein__thread_read"));
+        assert!(!pointer.contains(&text));
     }
 
     #[test]
@@ -247,9 +392,8 @@ mod tests {
     }
 
     #[test]
-    fn the_newest_messages_stop_at_the_first_one_that_does_not_fit() {
-        // Newest, then one too large, then an older small message. Including the
-        // older one would give the agent a confused history with a hole.
+    fn oversized_messages_leave_room_for_other_history() {
+        // Intact smaller messages still fit around a large item.
         let large = "x".repeat(2_000);
         let history = [
             message(MessageRole::User, "the original request"),
@@ -260,10 +404,7 @@ mod tests {
         let block = build(&history, MIN_HANDOFF_BYTES, "carry on").expect("block");
         assert!(block.contains("the newest reply"));
         assert!(block.contains("the original request"));
-        assert!(
-            !block.contains("an older small reply"),
-            "an older message must not leapfrog one that did not fit: {block}"
-        );
+        assert!(block.contains("an older small reply") && block.contains(r#""start":3"#));
         assert!(!block.contains(&large));
     }
 
