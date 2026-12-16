@@ -294,6 +294,12 @@ export function resetScopedResourcesForTests(): void {
 export type FieldSpec<T> = {
   supports?: (slice: MachineSlice) => boolean;
   present?: (value: T) => boolean;
+  /**
+   * Whether this device may change it there (the computer's answer says,
+   * e.g. admin scope). One that may not is shown only while no target can
+   * be changed, never written, and named.
+   */
+  editable?: (value: T) => boolean;
 };
 
 export type ScopedSettings<T extends object> = {
@@ -318,6 +324,10 @@ export type ScopedSettings<T extends object> = {
   skipped: ScopeComputer[];
   /** Field targets whose latest read failed, cached value or not: named in the page's note. */
   unreadable: ScopeComputer[];
+  /** Computers that answered but do not let this device change the field: named, never written. */
+  readOnly: ScopeComputer[];
+  /** Whether any target can be changed from here. */
+  canEdit: boolean;
   /** A write is on its way to at least one of the field's targets. */
   saving: boolean;
   /** Whether the field's answered targets disagree on what `pick` reads. */
@@ -354,9 +364,11 @@ export function fieldView<T extends object>(
   candidates: readonly ScopeComputer[],
   preferred: MachineKey | null,
   present?: (value: T) => boolean,
+  editable?: (value: T) => boolean,
 ): {
   targets: ScopeComputer[];
   absent: ScopeComputer[];
+  readOnly: { computer: ScopeComputer; value: T }[];
   answered: { computer: ScopeComputer; value: T }[];
   pending: ScopeComputer[];
   failed: { computer: ScopeComputer; error: ProtoError }[];
@@ -364,6 +376,7 @@ export function fieldView<T extends object>(
 } {
   const targets: ScopeComputer[] = [];
   const absent: ScopeComputer[] = [];
+  const readOnly: { computer: ScopeComputer; value: T }[] = [];
   const answered: { computer: ScopeComputer; value: T }[] = [];
   const pending: ScopeComputer[] = [];
   const failed: { computer: ScopeComputer; error: ProtoError }[] = [];
@@ -372,6 +385,10 @@ export function fieldView<T extends object>(
     const shown = entry ? shownValue(entry) : null;
     if (shown && present && !present(shown)) {
       absent.push(computer);
+      continue;
+    }
+    if (shown && editable && !editable(shown)) {
+      readOnly.push({ computer, value: shown });
       continue;
     }
     targets.push(computer);
@@ -385,7 +402,7 @@ export function fieldView<T extends object>(
     answered.find((entry) => entry.computer.key === preferred)?.computer ??
     answered[0]?.computer ??
     null;
-  return { targets, absent, answered, pending, failed, representative };
+  return { targets, absent, readOnly, answered, pending, failed, representative };
 }
 
 /**
@@ -410,7 +427,7 @@ export function useScopedSettings<T extends object>(
   );
   // Which targets have the requests, and the field, as their hellos say:
   // "1" has both, "f" has the requests but not the field, "0" neither.
-  const { supports, present } = field;
+  const { supports, present, editable } = field;
   const supportKey = useApp((state) =>
     scope.targets
       .map((computer) => {
@@ -436,9 +453,16 @@ export function useScopedSettings<T extends object>(
   }, [writable, resource]);
 
   const candidates = writable.filter((computer) => !fieldless.includes(computer));
-  const view = fieldView(entries, candidates, scope.representative?.key ?? null, present);
+  const view = fieldView(entries, candidates, scope.representative?.key ?? null, present, editable);
   const representative = view.representative;
-  const value = view.answered.find((entry) => entry.computer === representative)?.value ?? null;
+  // With no target this device may change, the read-only ones' value shows
+  // (disabled), the computer in front's first.
+  const readOnlyShown =
+    view.readOnly.find((entry) => entry.computer.key === scope.representative?.key) ??
+    view.readOnly[0];
+  const value =
+    view.answered.find((entry) => entry.computer === representative)?.value ??
+    (view.targets.length === 0 ? (readOnlyShown?.value ?? null) : null);
   const shown = view.answered.map((entry) => entry.value);
   const targets = view.targets;
 
@@ -452,6 +476,8 @@ export function useScopedSettings<T extends object>(
     targets,
     skipped: [...fieldless, ...view.absent],
     unreadable: view.failed.map((entry) => entry.computer),
+    readOnly: view.readOnly.map((entry) => entry.computer),
+    canEdit: view.targets.length > 0,
     saving: targets.some((computer) => (entries[computer.key]?.pending.length ?? 0) > 0),
     mixed: (pick) => {
       if (shown.length < 2) return false;

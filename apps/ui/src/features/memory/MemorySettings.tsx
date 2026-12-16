@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { SkeletonFields } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import {
+  type FieldSpec,
   loadScoped,
   useComputerSetting,
   useScopedSettings,
@@ -97,6 +98,9 @@ export function MemoryLabsGroup() {
   );
 }
 
+/** Memory settings, where this device may change them (admin scope). */
+const MEMORY_FIELD: FieldSpec<ScopedMemorySettings> = { editable: (value) => value.editable };
+
 /**
  * Settings → Memory (ADR-159). Retrieval, budgets, review and retention are
  * settings every computer has, edited together under All computers; which
@@ -104,7 +108,8 @@ export function MemoryLabsGroup() {
  */
 export function MemorySettingsForm() {
   const { t } = useTranslation(["memory", "common"]);
-  const scoped = useScopedSettings(memorySettingsResource);
+  // Only computers that let this device change memory settings are written.
+  const scoped = useScopedSettings(memorySettingsResource, MEMORY_FIELD);
   const view = scoped.value;
 
   return (
@@ -118,7 +123,11 @@ export function MemorySettingsForm() {
       ) : null}
       {/* The memory list is the computer in front's (ADR-166). */}
       {view?.enabled ? <OpenMemories /> : null}
-      <OutdatedNote computers={scoped.outdated} unreadable={scoped.unreadable} />
+      <OutdatedNote
+        computers={scoped.outdated}
+        unreadable={scoped.unreadable}
+        readOnly={scoped.canEdit ? scoped.readOnly : []}
+      />
       {scoped.writable.length === 0 ? null : !view ? (
         scoped.error ? null : (
           <div className="q-group">
@@ -128,7 +137,7 @@ export function MemorySettingsForm() {
       ) : (
         <Loaded
           settings={view}
-          editable={view.editable}
+          editable={scoped.canEdit}
           saving={scoped.saving}
           mixed={scoped.mixed}
           // The page only sends concrete values, never a null "leave as is".

@@ -11,7 +11,7 @@ import { Trans, useTranslation } from "react-i18next";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
 import { useOwnDaemon } from "@/features/remote/ownDaemon";
-import { useScopedSettings } from "@/features/settingsScope/resource";
+import { type FieldSpec, useScopedSettings } from "@/features/settingsScope/resource";
 import { OutdatedNote, ScopedSwitch } from "@/features/settingsScope/ScopedControls";
 import {
   EachComputer,
@@ -34,6 +34,7 @@ import {
   levelLabel,
   previewTunnelResource,
   TOOL_HARNESSES,
+  type TunnelSetting,
 } from "./store";
 
 const LEVELS: OutsideAgentLevel[] = ["read_only", "supervised", "full_access"];
@@ -191,7 +192,7 @@ export function AccessSettings() {
       <h1>{t("access.title")}</h1>
       <p className="lead">{t("access.lead")}</p>
       <ToolsSetting />
-      <TunnelSetting />
+      <PreviewTunnelSetting />
       <EachComputer>{(part) => <ComputerOutsideAgents part={part} />}</EachComputer>
     </div>
   );
@@ -260,10 +261,14 @@ function ToolsSetting() {
   );
 }
 
+/** The tunnel, where this device may change it (admin scope). */
+const TUNNEL_FIELD: FieldSpec<TunnelSetting> = { editable: (value) => value.editable };
+
 /** The preview tunnel (ADR-158) on every computer in scope that has one. */
-function TunnelSetting() {
+export function PreviewTunnelSetting() {
   const { t } = useTranslation("settings");
-  const scoped = useScopedSettings(previewTunnelResource);
+  // Only computers that let this device change it are written; the rest are named.
+  const scoped = useScopedSettings(previewTunnelResource, TUNNEL_FIELD);
   if (scoped.writable.length === 0) return null;
   const setting = scoped.value;
   const mixed = scoped.mixed((value) => value.enabled);
@@ -280,7 +285,7 @@ function TunnelSetting() {
           <div className="s">
             {mixed ? "" : enabled ? t("access.previewTunnel.on") : t("access.previewTunnel.off")}
           </div>
-          {setting && !setting.editable ? (
+          {setting && !scoped.canEdit ? (
             <div className="q-faint" style={{ fontSize: 12 }}>
               {t("access.previewTunnel.adminOnly")}
             </div>
@@ -291,12 +296,16 @@ function TunnelSetting() {
             checked={enabled}
             mixed={mixed}
             label={t("access.previewTunnel.label")}
-            disabled={scoped.saving || !setting || !setting.editable}
+            disabled={scoped.saving || !setting || !scoped.canEdit}
             onChange={(next) => void scoped.save({ enabled: next })}
           />
         </div>
       </div>
-      <OutdatedNote computers={scoped.outdated} unreadable={scoped.unreadable} />
+      <OutdatedNote
+        computers={scoped.outdated}
+        unreadable={scoped.unreadable}
+        readOnly={scoped.canEdit ? scoped.readOnly : []}
+      />
     </div>
   );
 }

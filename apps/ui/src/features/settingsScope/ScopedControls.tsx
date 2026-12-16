@@ -50,12 +50,15 @@ export function ScopedSwitch({
 export function OutdatedNote({
   computers,
   unreadable = [],
+  readOnly = [],
 }: {
   computers: readonly ScopeComputer[];
   unreadable?: readonly ScopeComputer[];
+  /** Computers that do not let this device change it: they keep their own. */
+  readOnly?: readonly ScopeComputer[];
 }) {
   const { t } = useTranslation("settings");
-  if (computers.length === 0 && unreadable.length === 0) return null;
+  if (computers.length === 0 && unreadable.length === 0 && readOnly.length === 0) return null;
   return (
     <>
       {computers.length > 0 ? (
@@ -71,6 +74,14 @@ export function OutdatedNote({
           {t("scope.unreadable", {
             computers: formatList(unreadable.map((computer) => computer.name)),
             count: unreadable.length,
+          })}
+        </p>
+      ) : null}
+      {readOnly.length > 0 ? (
+        <p className="q-field-note" role="status">
+          {t("scope.readOnly", {
+            computers: formatList(readOnly.map((computer) => computer.name)),
+            count: readOnly.length,
           })}
         </p>
       ) : null}

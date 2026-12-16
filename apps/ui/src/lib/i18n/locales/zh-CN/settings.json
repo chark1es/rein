@@ -1813,6 +1813,7 @@
     "outdated_other": "{{computers}} 需要更新才能使用这些设置，因此保留各自的设置。",
     "notSaved_other": "未能在 {{computers}} 上保存",
     "notReached": "当前未连接。",
-    "unreadable_other": "无法读取 {{computers}} 上的这些设置。更改仍会在那里尝试，失败时会指明。"
+    "unreadable_other": "无法读取 {{computers}} 上的这些设置。更改仍会在那里尝试，失败时会指明。",
+    "readOnly_other": "{{computers}} 不允许此设备更改，因此保留自己的设置。"
   }
 }

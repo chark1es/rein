@@ -88,6 +88,7 @@ const { AutoSettleSettings, SuggestionSettings } = await import(
   "@/features/threads/ThreadSettings"
 );
 const { AutoResumeSettings } = await import("@/features/usage/AutoResumeSettings");
+const { PreviewTunnelSetting } = await import("@/features/access/AccessSettings");
 const { resetScopedResourcesForTests } = await import("./resource");
 const { resetSettingsScope, setSettingsScope } = await import("./scope");
 const { SettingsScopeBar } = await import("./SettingsScopeBar");
@@ -111,6 +112,8 @@ const POLICY: AutoResumePolicy = {
 /** A computer's daemon: answers reads from `stored` and stores what it is sent. */
 /** What each computer keeps for the other pages: its worktree settings and forge accounts. */
 const own = {
+  /** Computers that answer "this device may not change it" (no admin scope). */
+  readOnly: new Set<string>(),
   textGeneration: {} as Record<string, unknown>,
   generators: {} as Record<string, { id: string; name: string; model: string }[]>,
   worktrees: {} as Record<string, { location: string | null; branch_prefix: string }>,
@@ -120,6 +123,16 @@ const own = {
 function daemon(key: string, settings: ThreadLifecycleSettings, hold = false) {
   let stored = settings;
   let policy = { ...POLICY };
+  let tunnel = true;
+  let memory: Record<string, unknown> = {
+    enabled: true,
+    automatic_retrieval: true,
+    core_budget_tokens: 800,
+    relevant_budget_tokens: 1000,
+    working_retention_days: 7,
+    archive_unused_after_days: null,
+    review_agent_project_memories: false,
+  };
   const client = {
     sent: [] as Sent[],
     request: (body: Sent): Promise<unknown> => {
@@ -140,8 +153,23 @@ function daemon(key: string, settings: ThreadLifecycleSettings, hold = false) {
           return Promise.resolve({
             type: "account_limits_settings",
             settings: { refresh_interval: "off" },
-            editable: true,
+            editable: !own.readOnly.has(key),
           });
+        case "set_account_limits_settings":
+          return Promise.resolve({
+            type: "account_limits_settings",
+            settings: body.settings,
+            editable: !own.readOnly.has(key),
+          });
+        case "local_servers": {
+          const inner = body.request as { type: string; enabled?: boolean };
+          if (inner.type === "set_tunnel_enabled") tunnel = inner.enabled === true;
+          return Promise.resolve({
+            type: "preview_tunnel_settings",
+            settings: { enabled: tunnel },
+            editable: !own.readOnly.has(key),
+          });
+        }
         case "get_worktree_settings":
           return Promise.resolve({ type: "worktree_settings", settings: own.worktrees[key] });
         case "set_worktree_settings":
@@ -188,27 +216,22 @@ function daemon(key: string, settings: ThreadLifecycleSettings, hold = false) {
         case "set_text_generation_settings":
           own.textGeneration[key] = body.settings;
           return Promise.resolve({ type: "text_generation_settings", settings: body.settings });
-        case "memory":
-          if ((body.request as { type: string }).type === "get_settings") {
+        case "memory": {
+          const inner = body.request as { type: string; update?: Record<string, unknown> };
+          if (inner.type === "set_settings") memory = { ...memory, ...inner.update };
+          if (inner.type === "get_settings" || inner.type === "set_settings") {
             return Promise.resolve({
               type: "memory_settings",
               settings: {
-                settings: {
-                  enabled: true,
-                  automatic_retrieval: true,
-                  core_budget_tokens: 800,
-                  relevant_budget_tokens: 1000,
-                  working_retention_days: 7,
-                  archive_unused_after_days: null,
-                  review_agent_project_memories: false,
-                },
+                settings: memory,
                 projects: [],
-                editable: true,
+                editable: !own.readOnly.has(key),
                 can_write: true,
               },
             });
           }
           return new Promise(() => undefined);
+        }
         case "list_worktrees":
           return Promise.resolve({ type: "worktrees", worktrees: [] });
         case "get_project_settings":
@@ -265,6 +288,7 @@ beforeEach(() => {
   };
   own.accounts = { atlas: ["ada"], orion: ["orion-bot"] };
   own.generators = {};
+  own.readOnly = new Set();
   for (const key of Object.keys(fake.lifecycle)) delete fake.lifecycle[key];
   const title = { mode: "coding_agent", harness: null, generator_id: null, model: null };
   own.textGeneration = {
@@ -1312,6 +1336,79 @@ describe("a thread setting only some computers can take", () => {
     });
     act(() => answer());
   });
+});
+
+// atlas does not let this device change these (no admin scope); orion does.
+// Whichever is in front, the control works and writes only orion.
+describe("a setting one computer does not let this device change", () => {
+  beforeEach(() => installPopupStubs());
+
+  for (const front of ["atlas", "orion"]) {
+    it(`checks account limits only on orion, naming atlas, ${front} in front`, async () => {
+      fake.state.focus = front;
+      own.readOnly = new Set(["atlas"]);
+      try {
+        const atlas = daemon("atlas", lifecycle({}));
+        const orion = daemon("orion", lifecycle({}));
+        render(<AutoResumeSettings />);
+        const trigger = await screen.findByRole("combobox", { name: /Check account limits/ });
+        await waitFor(() => expect(trigger.hasAttribute("disabled")).toBe(false));
+        expect(await screen.findByText(/atlas doesn.t let this device change this/)).toBeTruthy();
+        openChip(trigger);
+        fireEvent.click(await screen.findByRole("option", { name: "Every minute" }));
+        await waitFor(() => expect(sets(orion, "set_account_limits_settings")).toHaveLength(1));
+        expect(sets(atlas, "set_account_limits_settings")).toHaveLength(0);
+      } finally {
+        fake.state.focus = "atlas";
+      }
+    });
+
+    it(`turns the preview tunnel off only on orion, naming atlas, ${front} in front`, async () => {
+      fake.state.focus = front;
+      own.readOnly = new Set(["atlas"]);
+      try {
+        const atlas = daemon("atlas", lifecycle({}));
+        const orion = daemon("orion", lifecycle({}));
+        for (const client of [atlas, orion])
+          (client as { localServers?: boolean }).localServers = true;
+        render(<PreviewTunnelSetting />);
+        const toggle = await screen.findByRole("switch", { name: "Preview tunnel" });
+        await waitFor(() => expect(toggle.hasAttribute("disabled")).toBe(false));
+        expect(await screen.findByText(/atlas doesn.t let this device change this/)).toBeTruthy();
+        fireEvent.click(toggle);
+        const tunnelSets = (client: { sent: Sent[] }) =>
+          sets(client, "local_servers").filter(
+            (body) => (body.request as { type: string }).type === "set_tunnel_enabled",
+          );
+        await waitFor(() => expect(tunnelSets(orion)).toHaveLength(1));
+        expect(tunnelSets(atlas)).toHaveLength(0);
+      } finally {
+        fake.state.focus = "atlas";
+      }
+    });
+
+    it(`changes memory settings only on orion, naming atlas, ${front} in front`, async () => {
+      fake.state.focus = front;
+      own.readOnly = new Set(["atlas"]);
+      try {
+        const atlas = daemon("atlas", lifecycle({}));
+        const orion = daemon("orion", lifecycle({}));
+        render(<MemorySettingsForm />);
+        const toggle = await screen.findByRole("switch", { name: /Send relevant memories/ });
+        await waitFor(() => expect(toggle.hasAttribute("disabled")).toBe(false));
+        expect(await screen.findByText(/atlas doesn.t let this device change this/)).toBeTruthy();
+        fireEvent.click(toggle);
+        const memorySets = (client: { sent: Sent[] }) =>
+          sets(client, "memory").filter(
+            (body) => (body.request as { type: string }).type === "set_settings",
+          );
+        await waitFor(() => expect(memorySets(orion)).toHaveLength(1));
+        expect(memorySets(atlas)).toHaveLength(0);
+      } finally {
+        fake.state.focus = "atlas";
+      }
+    });
+  }
 });
 
 describe("Settings → Memory under the Settings scope", () => {

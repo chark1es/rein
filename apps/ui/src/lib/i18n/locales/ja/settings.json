@@ -1813,6 +1813,7 @@
     "outdated_other": "{{computers}} はこれらの設定のためにアップデートが必要なため、それぞれの設定のままです。",
     "notSaved_other": "{{computers}} に保存できませんでした",
     "notReached": "現在接続されていません。",
-    "unreadable_other": "{{computers}} でこれらの設定を読み込めませんでした。変更はそちらにも試し、失敗した場合はそのコンピューターを示します。"
+    "unreadable_other": "{{computers}} でこれらの設定を読み込めませんでした。変更はそちらにも試し、失敗した場合はそのコンピューターを示します。",
+    "readOnly_other": "{{computers}} はこのデバイスからの変更を許可していないため、今の設定のままです。"
   }
 }

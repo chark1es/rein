@@ -3,7 +3,11 @@ import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
-import { type ScopedSettings, useScopedSettings } from "@/features/settingsScope/resource";
+import {
+  type FieldSpec,
+  type ScopedSettings,
+  useScopedSettings,
+} from "@/features/settingsScope/resource";
 import { MixedLabel, OutdatedNote } from "@/features/settingsScope/ScopedControls";
 import type { AccountLimitsInterval, AutoResumePolicy } from "@/gen";
 import { errorWords } from "@/lib/client/errors";
@@ -11,6 +15,7 @@ import { formatDuration, formatNumber } from "@/lib/i18n";
 import {
   accountLimitsSettingsResource,
   autoResumePolicyResource,
+  type ScopedAccountLimitsSettings,
   type ScopedAutoResumePolicy,
 } from "./usageStore";
 
@@ -44,11 +49,13 @@ const INTERVALS: AccountLimitsInterval[] = ["off", "one_minute", "five_minutes",
  */
 function AccountLimitsCheck() {
   const { t } = useTranslation(["settings", "common"]);
-  const scoped = useScopedSettings(accountLimitsSettingsResource);
+  // Per computer: one older than account limits has no interval to set, and
+  // one that refuses this device's changes keeps its own; both are named.
+  const scoped = useScopedSettings(accountLimitsSettingsResource, ACCOUNT_LIMITS_FIELD);
   const { value: settings, saving, mixed, save } = scoped;
-  // A daemon older than account limits has no interval to set.
-  if (settings?.unsupported || scoped.writable.length === 0) return null;
-  const editable = settings?.editable ?? true;
+  if (scoped.writable.length === 0) return null;
+  if (scoped.targets.length === 0 && scoped.readOnly.length === 0) return null;
+  const editable = scoped.canEdit;
   const intervalMixed = mixed((value) => value.refresh_interval);
 
   return (
@@ -87,12 +94,23 @@ function AccountLimitsCheck() {
           )}
         </div>
       </div>
+      <OutdatedNote
+        computers={[...scoped.outdated, ...scoped.skipped]}
+        unreadable={scoped.unreadable}
+        readOnly={editable ? scoped.readOnly : []}
+      />
       {scoped.error ? (
         <p className="q-danger text-xs mt-2">{errorWords(scoped.error).message}</p>
       ) : null}
     </div>
   );
 }
+
+/** The interval, on a daemon that has account limits and lets this device change it. */
+const ACCOUNT_LIMITS_FIELD: FieldSpec<ScopedAccountLimitsSettings> = {
+  present: (value) => !value.unsupported,
+  editable: (value) => value.editable,
+};
 
 /**
  * Settings for the daemon's auto-resume policy. The form edits a draft and
