@@ -592,6 +592,30 @@ describe("bulk changes", () => {
     ]);
   });
 
+  it("does not let an older refresh put a deleted row back", async () => {
+    let reads = 0;
+    let finishRefresh: (reply: ResponseBody) => void = () => {};
+    setSkillsRequesterForTests(async (request) => {
+      if (request.type === "skills_list") {
+        reads++;
+        if (reads === 2)
+          return new Promise<ResponseBody>((resolve) => {
+            finishRefresh = resolve;
+          });
+        return { type: "skills", inventory: inventory(reads === 1 ? rows : rows.slice(1)) };
+      }
+      if (request.type === "skills_remove") return { type: "ack" };
+      return { type: "skill_conflicts", conflicts: [] };
+    });
+    await loadSkills();
+    const old = loadSkills({ force: true });
+    await changeSkills("delete", ["0"]);
+    finishRefresh({ type: "skills", inventory: inventory(rows) });
+    await old;
+    expect(reads).toBe(3);
+    expect(getSkillsState().inventory?.skills.some((row) => row.id === "0")).toBe(false);
+  });
+
   it("stops queuing changes after switching computers and ignores old replies", async () => {
     const writes: string[] = [];
     setSkillsRequesterForTests(async (request) => {
