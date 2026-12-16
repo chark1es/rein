@@ -279,10 +279,15 @@ describe("thread controls", () => {
     expect(effortLabel("high")).toBe("高");
   });
 
-  it("keeps the current model at the head of the picker", () => {
+  it("keeps an unlisted current model at the head of the picker", () => {
     const models = threadModelChoices("claude_code", "custom-model", [], ["proxy/model"]);
     expect(models[0]).toBe("custom-model");
     expect(models).toContain("proxy/model");
+  });
+
+  it("keeps the catalogue in place while choosing another model", () => {
+    const models = ["first", "second", "third"];
+    expect(threadModelChoices("codex", "second", [], [], models)).toEqual(models);
   });
 
   it("offers the live session's model catalogue before the detected list", () => {

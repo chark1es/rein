@@ -35,6 +35,7 @@ const mock = vi.hoisted(() => ({
   /** The host's harness rows; the rail lists the other harnesses once loaded. */
   rows: [] as { harness: string; installed: string | null }[],
   loaded: false,
+  proxyModels: [] as { id: string }[],
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
@@ -63,7 +64,7 @@ vi.mock("@/features/harnesses/harnessStore", () => ({
 vi.mock("@/features/proxy/proxyStore", () => ({
   useProxyCatalog: () => undefined,
   useProxy: () => undefined,
-  proxyModelsFor: () => [],
+  proxyModelsFor: () => mock.proxyModels,
 }));
 
 function summary(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
@@ -117,6 +118,8 @@ beforeAll(installPopupStubs);
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  resetModelStoreForTests({ loaded: true });
+  mock.proxyModels = [];
   mock.agents = [];
   mock.rows = [];
   mock.loaded = false;
@@ -210,7 +213,9 @@ describe("ThreadControls", () => {
     expect(speedRow()).toBeNull();
   });
 
-  it("changes the level and turns Fast on from the panel", () => {
+  it("sends a setting immediately on the confirmed model and serializes the next one", async () => {
+    const effort = Promise.withResolvers<boolean>();
+    mock.actions.setThreadReasoningEffort.mockReturnValueOnce(effort.promise);
     render(
       <ThreadControls
         summary={summary({ harness: "codex", model: "gpt-a", fast_available: true })}
@@ -219,11 +224,105 @@ describe("ThreadControls", () => {
     const panel = openModelPanel();
     fireEvent.click(level("Low"));
     expect(mock.actions.setThreadReasoningEffort).toHaveBeenCalledWith("th_1", "low");
-    // A level applies at once and leaves the panel open for the speed.
+    expect(mock.actions.setThreadModel).not.toHaveBeenCalled();
     expect(panel.isConnected).toBe(true);
     fireEvent.click(fastOption());
+    expect(mock.actions.setThreadFast).not.toHaveBeenCalled();
+    expect(fastOption().getAttribute("aria-checked")).toBe("true");
+    await act(async () => effort.resolve(true));
     expect(mock.actions.setThreadFast).toHaveBeenCalledWith("th_1", true);
   });
+
+  const codex = summary({
+    harness: "codex",
+    model: "gpt-a",
+    models: ["gpt-a", "gpt-b", "gpt-c"],
+    fast_available: false,
+    fast_models: { "gpt-b": false, "gpt-c": true },
+    reasoning_effort: "low",
+  });
+
+  it("waits for both model replies before sending Fast and effort in order", async () => {
+    const first = Promise.withResolvers<boolean>();
+    const second = Promise.withResolvers<boolean>();
+    const fast = Promise.withResolvers<boolean>();
+    mock.actions.setThreadModel
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    mock.actions.setThreadFast.mockReturnValueOnce(fast.promise);
+    const { rerender } = render(<ThreadControls summary={codex} />);
+    openModelPanel();
+    fireEvent.click(screen.getByRole("option", { name: /gpt-b/ }));
+    fireEvent.click(screen.getByRole("option", { name: /gpt-c/ }));
+    fireEvent.click(fastOption());
+    fireEvent.click(level("High"));
+    expect(mock.actions.setThreadModel.mock.calls).toEqual([["th_1", "gpt-b"]]);
+    expect(mock.actions.setThreadFast).not.toHaveBeenCalled();
+    expect(mock.actions.setThreadReasoningEffort).not.toHaveBeenCalled();
+    expect(fastOption().getAttribute("aria-checked")).toBe("true");
+    expect(level("High").getAttribute("aria-pressed")).toBe("true");
+
+    await act(async () => first.resolve(true));
+    expect(mock.actions.setThreadModel).toHaveBeenLastCalledWith("th_1", "gpt-c");
+    rerender(<ThreadControls summary={{ ...codex, model: "gpt-b" }} />);
+    expect(mock.actions.setThreadFast).not.toHaveBeenCalled();
+    expect(mock.actions.setThreadReasoningEffort).not.toHaveBeenCalled();
+    expect(fastOption().getAttribute("aria-checked")).toBe("true");
+    await act(async () => second.resolve(true));
+    expect(mock.actions.setThreadFast).toHaveBeenCalledWith("th_1", true);
+    expect(mock.actions.setThreadReasoningEffort).not.toHaveBeenCalled();
+    await act(async () => fast.resolve(true));
+    expect(mock.actions.setThreadReasoningEffort).toHaveBeenCalledWith("th_1", "high");
+
+    // An older summary must not undo either choice. Once caught up, later
+    // changes from another client are visible again.
+    const current = { ...codex, model: "gpt-c", fast_available: true };
+    rerender(<ThreadControls summary={current} />);
+    expect(fastOption().getAttribute("aria-checked")).toBe("true");
+    expect(level("High").getAttribute("aria-pressed")).toBe("true");
+    rerender(<ThreadControls summary={{ ...current, fast: true, reasoning_effort: "high" }} />);
+    rerender(<ThreadControls summary={current} />);
+    expect(fastOption().getAttribute("aria-checked")).toBe("false");
+    expect(level("Low").getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("sends only the last queued level and rolls it back if refused", async () => {
+    const pick = Promise.withResolvers<boolean>();
+    mock.actions.setThreadModel.mockReturnValueOnce(pick.promise);
+    mock.actions.setThreadReasoningEffort.mockResolvedValueOnce(false);
+    const { rerender } = render(<ThreadControls summary={codex} />);
+    openModelPanel();
+    fireEvent.click(screen.getByRole("option", { name: /gpt-c/ }));
+    fireEvent.click(level("Medium"));
+    fireEvent.click(level("High"));
+    rerender(<ThreadControls summary={{ ...codex, model: "gpt-c", fast_available: true }} />);
+    expect(level("High").getAttribute("aria-pressed")).toBe("true");
+    expect(mock.actions.setThreadReasoningEffort).not.toHaveBeenCalled();
+    await act(async () => pick.resolve(true));
+    expect(mock.actions.setThreadReasoningEffort.mock.calls).toEqual([["th_1", "high"]]);
+    expect(level("Low").getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it.each(["refused", "replaced"])(
+    "drops both settings when the pending model is %s",
+    async (outcome) => {
+      const pick = Promise.withResolvers<boolean>();
+      mock.actions.setThreadModel.mockReturnValueOnce(pick.promise);
+      render(<ThreadControls summary={codex} />);
+      openModelPanel();
+      fireEvent.click(screen.getByRole("option", { name: /gpt-c/ }));
+      fireEvent.click(level("High"));
+      fireEvent.click(fastOption());
+      if (outcome === "replaced") fireEvent.click(screen.getByRole("option", { name: /gpt-b/ }));
+      await act(async () => pick.resolve(outcome === "replaced"));
+      expect(mock.actions.setThreadFast).not.toHaveBeenCalled();
+      expect(mock.actions.setThreadReasoningEffort).not.toHaveBeenCalled();
+      expect(level("Low").getAttribute("aria-pressed")).toBe("true");
+      expect(speedRow()).toBeNull();
+      if (outcome === "replaced")
+        expect(mock.actions.setThreadModel).toHaveBeenLastCalledWith("th_1", "gpt-b");
+    },
+  );
 
   it("hides the Fast row when the model's tier is unknown", () => {
     // Nothing has described this model (an older daemon, or a model this
@@ -368,20 +467,117 @@ describe("ThreadControls", () => {
     expect(listed).toEqual([expect.stringContaining("m-1"), expect.stringContaining("m-3")]);
   });
 
-  it("switches to a listed model, or to an id typed into the search", async () => {
+  it("keeps a routed model in its group when the thread reports the choice", async () => {
+    mock.proxyModels = [{ id: "routed-x" }];
+    const { rerender } = render(<ThreadControls summary={summary()} />);
+    openModelPanel();
+    const row = screen.getByRole("option", { name: /routed-x/ });
+    await act(async () => {
+      fireEvent.click(row);
+    });
+    rerender(<ThreadControls summary={summary({ model: "routed-x" })} />);
+    expect(screen.getByRole("option", { name: /routed-x/, selected: true })).toBe(row);
+    expect(row.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("shows the pending model and its controls immediately, then restores a refused choice", async () => {
+    let answer!: (ok: boolean) => void;
+    mock.actions.setThreadModel.mockReturnValueOnce(
+      new Promise((resolve) => {
+        answer = resolve;
+      }),
+    );
+    resetModelStoreForTests({
+      loaded: true,
+      catalogs: {
+        codex: {
+          harness: "codex",
+          status: "ready",
+          source: { kind: "harness" },
+          models: [
+            {
+              id: "gpt-a",
+              display_name: null,
+              description: null,
+              is_default: true,
+              efforts: ["low"],
+            },
+            {
+              id: "gpt-b",
+              display_name: null,
+              description: null,
+              is_default: false,
+              efforts: ["high"],
+            },
+          ],
+          fetched_at: "2026-12-16T00:00:00Z",
+          error: null,
+          refreshing: false,
+          revision: 1,
+        },
+      },
+    });
     render(
+      <ThreadControls
+        summary={summary({
+          harness: "codex",
+          model: "gpt-a",
+          fast_available: false,
+          fast_models: { "gpt-b": true },
+        })}
+      />,
+    );
+    openModelPanel();
+    const row = screen.getByRole("option", { name: /gpt-b/ });
+    fireEvent.click(row);
+    expect(row.getAttribute("aria-checked")).toBe("true");
+    expect(levelsOffered()).toEqual(["High"]);
+    expect(speedRow()).toBeTruthy();
+    await act(async () => {
+      answer(false);
+    });
+    expect(row.getAttribute("aria-checked")).toBe("false");
+    expect(levelsOffered()).toEqual(["Low"]);
+    expect(speedRow()).toBeNull();
+  });
+
+  it("keeps touch focus on a filtered custom id when the summary adds its regular row", async () => {
+    const { rerender } = render(<ThreadControls summary={summary({ models: ["alias-long"] })} />);
+    openModelPanel();
+    const search = screen.getByRole("combobox");
+    await waitFor(() => expect(document.activeElement).toBe(search));
+    fireEvent.change(search, { target: { value: "alias" } });
+    const custom = screen.getByRole("option", { name: /Use “alias”/ });
+    fireEvent.pointerDown(custom, { pointerType: "touch" });
+    await act(async () => {
+      fireEvent(custom, new PointerEvent("click", { bubbles: true, pointerType: "touch" }));
+    });
+    expect(document.activeElement).toBe(custom);
+    rerender(<ThreadControls summary={summary({ model: "alias", models: ["alias-long"] })} />);
+    const selected = screen.getByRole("option", { name: /^alias(?!-)/ });
+    await waitFor(() => expect(document.activeElement).toBe(selected));
+    expect(selected.getAttribute("aria-checked")).toBe("true");
+    expect(search.getAttribute("aria-activedescendant")).toBe(selected.id);
+    expect(screen.getByDisplayValue("alias")).toBe(search);
+  });
+
+  it("switches to a listed model, or to an id typed into the search", async () => {
+    const { rerender } = render(
       <ThreadControls
         summary={summary({ harness: "codex", model: "gpt-a", models: ["gpt-a", "gpt-b"] })}
       />,
     );
     openModelPanel();
-    fireEvent.click(screen.getByRole("option", { name: /gpt-b/ }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("option", { name: /gpt-b/ }));
+    });
     expect(mock.actions.setThreadModel).toHaveBeenCalledWith("th_1", "gpt-b");
-    await waitFor(() =>
-      expect(screen.queryByRole("combobox", { name: "Search Codex models" })).toBeNull(),
+    rerender(
+      <ThreadControls
+        summary={summary({ harness: "codex", model: "gpt-b", models: ["gpt-a", "gpt-b"] })}
+      />,
     );
-
-    openModelPanel();
+    expect(screen.getByRole("option", { name: /gpt-b/, selected: true })).toBeTruthy();
     const search = screen.getByRole("combobox", { name: "Search Codex models" });
     fireEvent.change(search, { target: { value: "my-alias" } });
     fireEvent.click(screen.getByRole("option", { name: /Use “my-alias”/ }));
@@ -430,7 +626,9 @@ describe("ThreadControls", () => {
       ok: true,
       dropped: [{ setting: "fast", value: "true" }],
     });
-    render(<ThreadControls summary={summary({ model: "claude-sonnet-5-5" })} />);
+    const { rerender } = render(
+      <ThreadControls summary={summary({ model: "claude-sonnet-5-5" })} />,
+    );
     openModelPanel();
     const rail = within(screen.getByRole("toolbar", { name: "Harnesses" }));
     expect(rail.getAllByRole("button").map((tab) => tab.getAttribute("aria-label"))).toEqual([
@@ -465,6 +663,13 @@ describe("ThreadControls", () => {
       ),
     );
     expect(mock.actions.setThreadModel).not.toHaveBeenCalled();
+    rerender(
+      <ThreadControls summary={summary({ harness: "acp", agent_id: "demo", model: "d-1" })} />,
+    );
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(
+      screen.getByRole("option", { name: /d-1/, selected: true }).hasAttribute("data-current"),
+    ).toBe(true);
   });
 
   it("drops a confirmation when another thread comes into view, and never moves it", async () => {
