@@ -1528,7 +1528,7 @@ export function NewThreadView() {
       }}
       // Quiet unless it differs from the mode new threads start in, as in
       // a thread's composer.
-      showLabel={runtimeMode !== threadSettings.defaultPermissionMode}
+      showLabel={runtimeMode !== threadSettings.defaultPermissionMode && !(isPhone && modeNote)}
     />
   );
 

@@ -1162,6 +1162,7 @@ describe("NewThreadView drafts", () => {
       render(<NewThreadView />);
       await chooseModel("demo-model", "Demo agent");
       expect(shown()).toBe("Permissions: Approval required");
+      expect(screen.getByRole("button", { name: /^Permissions:/ }).textContent).toBe("");
       await chooseModel("model-r", "Claude Code");
       expect(shown()).toBe("Permissions: Full access");
       expect(screen.queryByText(/doesn’t offer Full access/)).toBeNull();
