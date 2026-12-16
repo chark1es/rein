@@ -21,7 +21,8 @@ All notable changes to rein are recorded here. The format follows
 
 - **The model picker stays open after you choose a model.** You can adjust reasoning or speed
   right away, or try another model. If you choose several in quick succession, rein keeps your
-  last choice. Press Escape, click outside or click the model control again to close it.
+  last choice and waits for the computer to accept it before applying your reasoning or speed
+  changes. Press Escape, click outside or click the model control again to close it.
   On a phone, tap Done or swipe down.
 - **A failed tool call no longer marks the thread failed, like T3 Code.** When a command exits
   non-zero, a search finds nothing or a call is denied, the agent reads the result and carries on,
