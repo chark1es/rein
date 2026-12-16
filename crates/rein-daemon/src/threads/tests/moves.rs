@@ -172,6 +172,12 @@ async fn thread_move_freezes_group_and_pin_during_and_after_departure() {
     next_turn_status(&mut events).await;
     manager.set_thread_moves_enabled(true).await.unwrap();
     manager.set_thread_groups_enabled(true).await.unwrap();
+    let group = rein_protocol::ThreadGroup {
+        id: "work".into(),
+        name: "Work".into(),
+        named_at: Utc::now(),
+    };
+    manager.set_thread_group(&id, Some(group)).await.unwrap();
     manager.pin_thread(&id, None).await.unwrap();
     manager.begin_move(&id, attempt("freeze")).await.unwrap();
     for departed in [false, true] {
@@ -207,7 +213,10 @@ async fn thread_move_freezes_group_and_pin_during_and_after_departure() {
                 .await,
             Err(ManagerError::Conflict(_))
         ));
-        assert!(manager.thread_summary(&id).await.unwrap().pinned);
+        assert_eq!(manager.ungroup_threads("work", None).await.unwrap(), 0);
+        let row = manager.pin_group_member(&id, "work", false).await.unwrap();
+        assert!(row.pinned);
+        assert_eq!(row.group.unwrap().id, "work");
     }
     manager.shutdown().await;
 }
