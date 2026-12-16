@@ -13340,26 +13340,39 @@ notice names the computers that refused while the others keep the change. An ans
 on the computer the write was sent to. A target whose daemon is too old for the requests is left
 out and named, and the page's existing "update rein on this computer" text shows when none can.
 
-**Pages each computer keeps for itself.** Where the contents are a computer's own (its harnesses,
-schedules, secrets), there is nothing to edit together: under All computers the page asks which
-computer to show. With one chosen, the page reads and writes that computer, remounted so nothing
-carries across (Secrets so far). Pages whose stores still read only the computer in front say so
-plainly for another computer ("This page shows the computer in use, atlas") with a **Use orion**
-button, instead of showing atlas's contents under orion's name.
+**A computer's own contents, grouped by computer.** What each computer keeps for itself (its
+harnesses and configured agents, projects, scheduled tasks, secrets, forge accounts, CLIProxyAPI
+profiles, text generators, worktrees, outside agents, memory projects and storage) is listed under
+All computers in one section per connected computer, headed by its face and name
+(`EachComputer` in `ScopedPage.tsx`); with one computer chosen, just that computer's. Each section
+reads and writes through its own computer's client: a store that held one computer's state is now
+a factory (`createWorktreeStore`, `createAccessStore`, `createSchedulesStore`,
+`createHarnessStore`, `createTextGenerationStore`, `createProxyStore`), and Settings makes one
+instance per computer (`storeForComputer`). The module's own exports stay the instance for the
+computer in front, so the composer, thread views and PR pages are unchanged. A value that is a path
+on a computer (a worktree location, a clone folder) or a secret is only ever saved on its own
+computer. Switching the app's computer is never how another computer's settings are edited: the
+"use it for the app" notice of the first pass is gone.
 
 **Page classification** (`SCOPED_SECTIONS` in `SettingsPage.tsx`, pinned by a test):
 
-| Page | Kind |
-| --- | --- |
-| Threads (auto-settle, restarts, suggestions, snooze options) | together |
-| Auto-resume (policy, account-limit checks) | together |
-| Secrets | each computer, follows the scope |
-| Harnesses, Projects, Scheduled tasks, Forges, Sharing & access | each computer, the computer in use only for now |
-| Worktrees (location is a path on that computer; the list is its own), Providers (CLIProxyAPI and text generators are per computer lists), Source control, Memory | each computer, the computer in use only for now |
-| General, Appearance, Notifications, Chat, Voice, Capture, Shortcuts, Account, Labs, Hosts & devices | this device's own: no picker |
+| Page | Edited together (Mixed, written to every computer) | Each computer's own (a section per computer) |
+| --- | --- | --- |
+| Threads | auto-settle, restarts, suggestions, snooze options | title model (names that computer's generators and agents) |
+| Auto-resume | policy, account-limit checks | — |
+| Worktrees | branch prefix | location (a path), clone folder (a path), the worktrees |
+| Projects | submodule default for every project | the projects, their `rein.json`, approvals and overrides |
+| Sharing & access | rein's tools per harness, preview tunnel | outside agents, sign-ins, MCP URL |
+| Memory | retrieval, budgets, review, retention | project exclusions, storage, export, delete all |
+| Harnesses | — ("Update all harnesses" across computers is All computers' own action) | CLI versions and updates, configured ACP agents |
+| Providers | — | CLIProxyAPI profiles and keys, text generators |
+| Source control | — | the message model (names that computer's agents and generators), Linear link |
+| Scheduled tasks, Forges, Secrets | — | everything on the page |
+| General, Appearance, Notifications, Chat, Voice, Capture, Shortcuts, Account, Labs, Hosts & devices | this device's own: no picker | |
 
-The Threads page also holds this device's own groups (new-thread permissions, sidebar, rows);
-they ignore the scope. Under an unreachable scope the whole page waits, those groups included.
+Harnesses no longer lists account machines that are not connected: a computer that is switched
+off, removed on this device or not paired has no section, and the scope's line names it. Task
+frames now reach Settings from every computer and go to that computer's list.
 
 **No protocol change.** Every request already exists per computer; the client picks which
 computer's client sends it. A computer older than a page's requests answers as it does today, and
@@ -13369,11 +13382,13 @@ the page names it as needing an update.
 
 - The menus' snooze options and the app's own thread-settings copy still come from the computer
   in front; a scoped write that lands there also updates that copy.
-- Follow-ups: move the remaining per-computer stores (harnesses, projects, schedules, forges,
-  access, worktrees, providers, memory, source control) onto the scope's client so a chosen
-  computer is shown without bringing it to the front, and edit their shared fields (the worktree
-  branch prefix, say) together. The old front-only resume store functions
-  (`setAutoResumePolicy`, `setAccountLimitsInterval`) are now used only by their tests.
+- Follow-ups: the text-generator choice and the source-control mode could be edited together
+  where every computer has the generator or agent they name; a harness's enable switch and default
+  model have no settings page yet, so there is nothing to bulk-edit for them. The old front-only
+  resume store functions (`setAutoResumePolicy`, `setAccountLimitsInterval`) are now used only by
+  their tests. Settings reads a non-front computer's memory, schedules and harness lists on open
+  and on its own changes; live update frames reach only the computer in front's lists, except task
+  frames.
 - Phone and the hosted web app use the same line and menu; the menu opens as a sheet on the phone.
 
 ## ADR-160: The phone says a dropped connection with a toast once reconnecting fails, not a bar

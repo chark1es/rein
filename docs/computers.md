@@ -83,17 +83,24 @@ It takes two days of running for a computer to know which kind it is.
 
 ## Settings for each computer
 
-Settings pages that belong to your computers (Threads, Auto-resume, Secrets and the others under
-Machines) start with **Settings for [All computers ▾]**, as in T3 Code (ADR-159). Under **All
-computers**, the default, a change is saved on every connected computer at once, so they stay the
-same; a setting your computers disagree on reads **Mixed** until you change it, and a computer that
-is not connected keeps its own value and is named under the menu. Choose one computer in the menu
-to see and change only its settings; the rest of the app keeps using the computer it was using. If
-that computer disconnects, the page says so and offers nothing to change until it is back. A
-computer that refuses a change is named, and the others keep it. Pages that each computer keeps
-for itself (its harnesses, schedules, secrets) ask which computer to show; some of them can show
-only the computer in use for now and offer to switch to the one you chose. The menu resets to All
-computers when you leave Settings.
+Settings pages that belong to your computers start with **Settings for [All computers ▾]**, as in
+T3 Code (ADR-159). Under **All computers**, the default:
+
+- A setting every computer has (auto-settle, auto-resume, the worktree branch prefix, the
+  submodule default, memory budgets, which harnesses get rein's tools, the preview tunnel) is
+  saved on every connected computer at once, so they stay the same. One your computers disagree
+  on reads **Mixed** until you change it.
+- What each computer keeps for itself (its harnesses and agents, projects, scheduled tasks,
+  secrets, forge accounts, CLIProxyAPI profiles, text generators, worktrees, outside agents) is
+  listed in one section per computer, under its face and name, and each section changes only that
+  computer. A path (where worktrees or clones go) or a secret is only ever saved on its own
+  computer.
+- A computer that is not connected keeps its own values and is named under the menu.
+
+Choose one computer in the menu to see and change only its settings; the rest of the app keeps
+using the computer it was using. If that computer disconnects, the page says so and offers
+nothing to change until it is back. A computer that refuses a change is named, and the others keep
+it. The menu goes back to All computers when you leave Settings.
 
 ## Adding a computer over SSH
 

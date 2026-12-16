@@ -8,11 +8,13 @@ All notable changes to rein are recorded here. The format follows
 ### Added
 
 - **Settings for every computer at once, like T3 Code.** Settings pages for your computers start
-  with "Settings for All computers": a change to thread or auto-resume settings is saved on every
-  connected computer at once, and a setting they disagree on reads Mixed. Pick one computer in the
-  same menu to change only its settings without switching the computer the app uses; a computer
-  that is offline, out of date or refuses a change is named. Secrets follow the chosen computer;
-  other per-computer pages say when they can show only the computer in use.
+  with "Settings for All computers". A setting every computer has (thread and auto-resume rules,
+  the worktree branch prefix, memory, rein's tools per harness, the preview tunnel, the submodule
+  default) is saved on every connected computer at once and reads Mixed where they differ. What
+  each computer keeps for itself (harnesses, projects, scheduled tasks, secrets, forges,
+  CLIProxyAPI, text generators, worktrees) is listed in a section per computer. Pick one computer in
+  the same menu to change only its settings without switching the computer the app uses; a computer
+  that is offline, out of date or refuses a change is named.
 
 ### Changed
 
