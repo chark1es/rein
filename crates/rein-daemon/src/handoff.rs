@@ -593,4 +593,31 @@ mod tests {
         let third = block.find("third").expect("third");
         assert!(first < second && second < third);
     }
+
+    #[test]
+    fn codex_handoff_keeps_the_redacted_verdict_after_a_long_command() {
+        let token = ["gh", "p_", &"a".repeat(40)].concat();
+        let mut parser = rein_harness::CodexParser::new();
+        let events = parser.push_value(&serde_json::json!({
+            "method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1",
+                "item":{"type":"commandExecution","id":"cmd","command":"cargo test","status":"failed","exitCode":1,
+                    "aggregatedOutput":format!("{} {token} VERDICT: failed", "界".repeat(3000))}
+            }
+        }));
+        let [rein_harness::HarnessEvent::ToolCall { tool_call }] = events.as_slice() else {
+            panic!("expected command")
+        };
+        assert!(tool_call.output.as_ref().unwrap().chars().count() <= 2000);
+        assert!(!tool_call.output.as_ref().unwrap().contains(&token));
+        let outcome = activity(tool_call, None).unwrap();
+        let block = build(
+            &[message(MessageRole::System, &outcome)],
+            MIN_HANDOFF_BYTES,
+            "go",
+        )
+        .unwrap();
+        assert!(block.contains("[redacted] VERDICT: failed"), "{block}");
+        assert!(!block.contains(&token));
+        assert!(outcome.len() <= 300);
+    }
 }

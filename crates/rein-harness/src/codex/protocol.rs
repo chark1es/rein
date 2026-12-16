@@ -400,7 +400,7 @@ impl CodexParser {
             item["aggregatedOutput"]
                 .as_str()
                 .filter(|output| !output.trim().is_empty())
-                .map(|output| truncate_chars(output.trim(), OUTPUT_PREVIEW_CHARS))
+                .map(|output| command_preview(output.trim()))
         } else {
             None
         };
@@ -1090,6 +1090,23 @@ fn value_preview(value: &Value) -> String {
         Value::String(text) => truncate_chars(text.trim(), OUTPUT_PREVIEW_CHARS),
         other => truncate_chars(&other.to_string(), OUTPUT_PREVIEW_CHARS),
     }
+}
+
+/// Keep the verdict at the end of long test runs. Redact before slicing so
+/// a token whose prefix falls outside the preview cannot leak its suffix.
+/// The daemon also applies its live-value redactor before selecting activity.
+fn command_preview(text: &str) -> String {
+    let text = rein_forge::redact(text);
+    if text.chars().nth(OUTPUT_PREVIEW_CHARS).is_none() {
+        return text;
+    }
+    const TAIL: usize = 512;
+    let mut preview: String = text.chars().take(OUTPUT_PREVIEW_CHARS - TAIL - 1).collect();
+    preview.push('…');
+    if let Some((start, _)) = text.char_indices().rev().nth(TAIL - 1) {
+        preview.push_str(&text[start..]);
+    }
+    preview
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {

@@ -3514,6 +3514,7 @@ dependencies = [
  "hex",
  "libc",
  "rand 0.9.5",
+ "rein-forge",
  "rein-protocol",
  "rein-resources",
  "reqwest 0.13.5",
