@@ -139,6 +139,15 @@ describe("harness versions store", () => {
     }
   });
 
+  it("records an unexpected probe response so the picker won’t retry it on every render", async () => {
+    request.mockResolvedValueOnce({ type: "acp_agents", agents: [] });
+    const message = await probeAcpAgent("demo");
+    expect(message).toBeTruthy();
+    expect(getHarnessState().probeErrors.demo).toBe(message);
+    expect(getHarnessState().probing.demo).toBe(false);
+    expect(getHarnessState().probes.demo).toBeUndefined();
+  });
+
   it("remembers a refused probe instead of retrying it", async () => {
     request.mockRejectedValueOnce(
       new ReinRequestError({

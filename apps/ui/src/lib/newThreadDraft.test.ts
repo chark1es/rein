@@ -32,6 +32,38 @@ function submit(session: NewThreadDraftSession, folder: string): NewThreadDraftS
 }
 
 describe("NewThreadDraftSession", () => {
+  it("keeps a pick with saved text on its own computer and clears it on send", () => {
+    const storage = memoryStorage();
+    const store = makeStore(storage);
+    const first = new NewThreadDraftSession(store);
+    first.adoptHost("host_a");
+    first.pickMode("approval_required");
+    first.setText("review");
+    store.flush();
+    const next = new NewThreadDraftSession(makeStore(storage));
+    expect(next.adoptHost("host_a").pickedMode).toBe("approval_required");
+    expect(next.selectHost("host_b").pickedMode).toBeUndefined();
+    expect(next.selectHost("host_a").pickedMode).toBe("approval_required");
+    expect(next.clearSubmitted(submit(next, DEFAULT_NEW_THREAD_WORKSPACE))).toBe(true);
+    expect(next.snapshot().pickedMode).toBeUndefined();
+  });
+
+  it("does not replace another window's newer text with a permission edit", () => {
+    const storage = memoryStorage();
+    const store = makeStore(storage);
+    const first = new NewThreadDraftSession(store);
+    first.adoptHost("host_a");
+    first.setText("old");
+    store.flush();
+    const other = makeStore(storage);
+    other.writeNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE, "new");
+    other.flush();
+    first.pickMode("full_access");
+    store.flush();
+    expect(first.reloadSlot().text).toBe("new");
+    expect(first.snapshot().pickedMode).toBeUndefined();
+  });
+
   it("loads the draft for the host once it resolves", () => {
     const store = makeStore(memoryStorage());
     store.writeNewThreadDraft("host_a", DEFAULT_NEW_THREAD_WORKSPACE, "saved prompt");
