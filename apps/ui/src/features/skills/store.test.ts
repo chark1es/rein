@@ -581,6 +581,7 @@ describe("bulk changes", () => {
     await loadSkills();
     const result = await changeSkills("disable", ["0", "1"]);
     expect(result?.failures.map((f) => f.id)).toEqual(["1"]);
+    expect(getSkillsState().bulkReports.get("atlas")).toBe(result);
     expect(getSkillsState().inventory?.skills.map(isSkillOn)).toEqual([
       false,
       true,
@@ -590,6 +591,24 @@ describe("bulk changes", () => {
       true,
       true,
     ]);
+  });
+
+  it("clears a computer's report when a retry succeeds", async () => {
+    let refuse = true;
+    setSkillsRequesterForTests(async (request) => {
+      if (request.type === "skills_list") return { type: "skills", inventory: inventory(rows) };
+      if (request.type === "skills_remove") {
+        if (refuse) throw new Error("Busy");
+        return { type: "ack" };
+      }
+      return { type: "skill_conflicts", conflicts: [] };
+    });
+    await loadSkills();
+    await changeSkills("delete", ["1"]);
+    expect(getSkillsState().bulkReports.get("atlas")?.failures[0]?.id).toBe("1");
+    refuse = false;
+    await changeSkills("delete", ["1"]);
+    expect(getSkillsState().bulkReports.has("atlas")).toBe(false);
   });
 
   it("does not let an older refresh put a deleted row back", async () => {
@@ -629,6 +648,7 @@ describe("bulk changes", () => {
       if (request.type === "skills_remove") {
         writes.push(request.host);
         await Promise.resolve();
+        if (request.skill_id === "1") throw new Error("Busy");
         return { type: "ack" };
       }
       return { type: "skill_conflicts", conflicts: [] };
@@ -645,5 +665,7 @@ describe("bulk changes", () => {
     expect(writes.length).toBeLessThan(rows.length);
     expect(new Set(writes)).toEqual(new Set(["atlas"]));
     expect(getSkillsState().inventory?.skills.map((s) => s.name)).toEqual(["other"]);
+    expect(getSkillsState().bulkReports.has("orion")).toBe(false);
+    expect(getSkillsState().bulkReports.get("atlas")?.failures[0]?.id).toBe("1");
   });
 });

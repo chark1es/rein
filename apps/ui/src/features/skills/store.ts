@@ -39,6 +39,8 @@ import { getClient, getState, pushToast } from "@/lib/store/appStore";
 export type SkillsState = {
   host: HostId | null;
   bulkBusy: boolean;
+  /** Unresolved refusals survive leaving Skills and switching computers. */
+  bulkReports: ReadonlyMap<HostId, SkillChangeResult>;
   inventory: SkillInventory | null;
   loading: boolean;
   refreshing: boolean;
@@ -61,6 +63,7 @@ export type SkillsAction = "listSkills";
 const initialState: SkillsState = {
   host: null,
   bulkBusy: false,
+  bulkReports: new Map(),
   inventory: null,
   loading: false,
   refreshing: false,
@@ -78,6 +81,9 @@ const initialState: SkillsState = {
 let state: SkillsState = initialState;
 let loadRevision = 0;
 let refreshAfterBulk = false;
+// A computer switch invalidates the inventory load, but requests already
+// sent can still fail. Only the latest batch on that computer may report.
+const bulkRevisions = new Map<HostId, number>();
 const listeners = new Set<() => void>();
 
 function set(patch: Partial<SkillsState>): void {
@@ -107,6 +113,7 @@ async function send(request: SkillsRequest): Promise<ResponseBody> {
 
 export function resetSkillsStore(): void {
   loadRevision++;
+  bulkRevisions.clear();
   state = initialState;
   for (const listener of listeners) listener();
 }
@@ -223,7 +230,7 @@ export async function loadSkills(options: { force?: boolean } = {}): Promise<voi
     });
     return;
   }
-  if (state.host !== host) set({ ...initialState, host });
+  if (state.host !== host) set({ ...initialState, host, bulkReports: state.bulkReports });
   // Each successful write emits SkillsChanged. One list after the batch
   // includes all those changes, including moved folders and conflicts.
   if (state.bulkBusy) {
@@ -367,6 +374,14 @@ export type SkillChangeResult = {
   failures: { id: string; name: string; error: ProtoError }[];
 };
 
+export function clearSkillReport(): void {
+  const host = skillsHost();
+  if (!host || state.host !== host || !state.bulkReports.has(host)) return;
+  const bulkReports = new Map(state.bulkReports);
+  bulkReports.delete(host);
+  set({ bulkReports });
+}
+
 /**
  * Pipeline a few existing requests across the relay. The daemon serializes
  * folder operations. Apply only confirmed rows together, so a refusal never
@@ -390,6 +405,7 @@ export async function changeSkills(
   if (!rows.length) return null;
 
   const revision = ++loadRevision;
+  bulkRevisions.set(host, revision);
   refreshAfterBulk = state.refreshing;
   set({ bulkBusy: true, refreshing: false });
   const changes = new Map<string, SkillSummary | null>();
@@ -417,14 +433,23 @@ export async function changeSkills(
 
   try {
     await Promise.all(Array.from({ length: Math.min(4, rows.length) }, () => worker(host)));
-    if (!current() || !state.inventory) return null;
+    if (bulkRevisions.get(host) !== revision) return null;
+    const result = { action, succeeded: changes.size, failures };
+    const bulkReports = new Map(state.bulkReports);
+    if (failures.length) bulkReports.set(host, result);
+    else bulkReports.delete(host);
+    if (!current() || !state.inventory) {
+      set({ bulkReports });
+      return null;
+    }
     const skills = state.inventory.skills.flatMap((skill) => {
       const change = changes.get(skill.id);
       return change === null ? [] : [change ?? skill];
     });
-    set({ inventory: { ...state.inventory, skills }, checkedAt: Date.now() });
-    return { action, succeeded: changes.size, failures };
+    set({ inventory: { ...state.inventory, skills }, checkedAt: Date.now(), bulkReports });
+    return result;
   } finally {
+    if (bulkRevisions.get(host) === revision) bulkRevisions.delete(host);
     if (revision === loadRevision) {
       set({ bulkBusy: false });
       if (refreshAfterBulk && current()) void loadSkills({ force: true });

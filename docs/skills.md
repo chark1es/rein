@@ -28,10 +28,12 @@ Open **Settings → Tools → Skills**. Type part of a name or description in
 Each action runs on the connected computer. If you have
 [account sync](#sync-through-connect) on, the changes reach your other
 computers too. If some changes fail, rein names each skill and gives the
-reason. Only failed skills stay selected so you can try again.
+reason. Only failed skills stay selected so you can try again. You can leave
+Skills while the changes run. When you return to that computer, rein still
+shows any failures and selects those skills for you.
 
 Use **Clear selection** or press Escape to start over. Changing the filter
-or switching computers also clears the selection.
+also clears the selection. Each computer keeps its own failure report.
 
 ## The bundle model
 

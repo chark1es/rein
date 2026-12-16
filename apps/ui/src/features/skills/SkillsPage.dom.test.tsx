@@ -393,7 +393,7 @@ describe("selecting installed skills", () => {
   const names = ["alpha", "beta", "gamma", "omega", "review", "release"];
   const checkbox = (name: string) => screen.getByRole<HTMLInputElement>("checkbox", { name });
   const button = (name: string) => screen.getByRole("button", { name });
-  async function show(fail?: string) {
+  async function show(fail?: string, beforeFailure?: Promise<void>) {
     const writes: unknown[] = [];
     let rows = names.map((name) => ({
       ...npxSkill(true),
@@ -406,8 +406,10 @@ describe("selecting installed skills", () => {
       if (request.type === "skills_conflicts") return { type: "skill_conflicts", conflicts: [] };
       writes.push(request);
       if (request.type === "skills_remove" || request.type === "skills_set_on") {
-        if (request.skill_id === `id-${fail}`)
+        if (request.skill_id === `id-${fail}`) {
+          await beforeFailure;
           throw new ReinRequestError(protoError("conflict", "Folder in use."));
+        }
         const row = rows.find((skill) => skill.id === request.skill_id);
         if (!row) throw new Error("Unknown skill");
         if (request.type === "skills_remove") rows = rows.filter((skill) => skill !== row);
@@ -454,6 +456,49 @@ describe("selecting installed skills", () => {
     });
     expect(writes).toHaveLength(3);
     expect(writes.at(-1)).toMatchObject({ skill_id: "id-gamma", on: false });
+  });
+
+  it("restores a failed removal on its computer when the page unmounts before the reply", async () => {
+    let finish!: () => void;
+    const delayed = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const writes = await show("beta", delayed);
+    fireEvent.click(checkbox("Select alpha"));
+    fireEvent.click(checkbox("Select beta"));
+    fireEvent.click(button("Delete"));
+    const dialog = await screen.findByRole("alertdialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
+    expect(writes).toHaveLength(2);
+    cleanup();
+    await act(async () => {
+      finish();
+    });
+
+    await act(async () => {
+      render(<SkillsPage />);
+    });
+    expect(screen.getByRole("alert").textContent).toContain("beta — Folder in use.");
+    expect(screen.getByText("1 selected")).toBeTruthy();
+    expect(checkbox("Select beta").checked).toBe(true);
+    expect(checkbox("Select gamma").checked).toBe(false);
+    await act(async () => {
+      store.setState({ ...getState(), localHostId: "orion" });
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(checkbox("Select beta").checked).toBe(false);
+    await act(async () => {
+      store.setState({ ...getState(), localHostId: "atlas" });
+    });
+    expect(screen.getByRole("alert").textContent).toContain("beta — Folder in use.");
+    expect(checkbox("Select beta").checked).toBe(true);
+    fireEvent.click(button("Clear selection"));
+    cleanup();
+    await act(async () => {
+      render(<SkillsPage />);
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(checkbox("Select beta").checked).toBe(false);
   });
 
   it("selects a range in display order, clears on Escape and resets on computer change", async () => {

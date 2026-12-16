@@ -414,6 +414,7 @@ export function SkillsPage() {
   const isPhone = useIsPhone();
   const localHost = useApp((state) => state.localHostId);
   const inventory = useSkills((state) => (state.host === localHost ? state.inventory : null));
+  const report = useSkills((state) => (localHost ? state.bulkReports.get(localHost) : undefined));
   const loading = useSkills((state) => state.loading);
   const error = useSkills((state) => state.error);
   const errorAction = useSkills((state) => state.errorAction);
@@ -436,6 +437,7 @@ export function SkillsPage() {
   }, [localHost]);
 
   const skills = inventory?.skills ?? [];
+  const empty = skills.length === 0 && !report;
   const detected = (inventory?.harnesses ?? [])
     .filter((entry) => entry.detected)
     .map((entry) => HARNESS_LABELS[entry.harness]);
@@ -505,14 +507,14 @@ export function SkillsPage() {
             <Duplicates duplicates={inventory?.duplicates ?? []} twins={inventory?.twins ?? []} />
 
             <div className="q-sec">
-              {skills.length === 0 ? (
+              {empty ? (
                 <div className="q-sec-h">
                   <h2>{t("skills.installed.title")}</h2>
                 </div>
               ) : null}
               {loading && !inventory ? (
                 <SkeletonList label={t("skills.loading")} />
-              ) : skills.length === 0 ? (
+              ) : empty ? (
                 <div className="q-empty">
                   <h3>{t("skills.installed.emptyTitle")}</h3>
                   <p>{t("skills.installed.emptyBody")}</p>
@@ -527,6 +529,7 @@ export function SkillsPage() {
                 <InstalledSkills
                   key={localHost}
                   skills={skills}
+                  report={report}
                   isPhone={isPhone}
                   onOpen={setDetailsId}
                 />

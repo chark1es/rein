@@ -15,6 +15,7 @@ import { cn } from "@/lib/utils";
 import { rowSource } from "./labels";
 import {
   changeSkills,
+  clearSkillReport,
   isSkillOn,
   type SkillAction,
   type SkillChangeResult,
@@ -138,10 +139,12 @@ function ChangeErrors({ result }: { result: SkillChangeResult }) {
 
 export function InstalledSkills({
   skills,
+  report,
   isPhone,
   onOpen,
 }: {
   skills: SkillSummary[];
+  report: SkillChangeResult | undefined;
   isPhone: boolean;
   onOpen: (id: string) => void;
 }) {
@@ -150,10 +153,12 @@ export function InstalledSkills({
   const pending = useSkills((state) => Object.keys(state.pending).length > 0);
   const [filter, setFilter] = useState("");
   const [phoneSelect, setPhoneSelect] = useState(false);
-  const [selected, setSelected] = useState(() => new Set<string>());
+  const [picked, setPicked] = useState(() => new Set<string>());
   const anchor = useRef<string | null>(null);
   const [confirm, setConfirm] = useState(false);
-  const [report, setReport] = useState<SkillChangeResult | null>(null);
+  // Derive the retry selection from the report even if this page was away
+  // when the daemon replied. Live rows below still decide what can be sent.
+  const selected = report ? new Set(report.failures.map(({ id }) => id)) : picked;
   const query = filter.trim().toLowerCase();
   const visible = skills.filter(
     (row) =>
@@ -169,8 +174,8 @@ export function InstalledSkills({
 
   function pick(ids: string[], last: string | null = null) {
     anchor.current = last;
-    setSelected(new Set(ids));
-    setReport(null);
+    setPicked(new Set(ids));
+    clearSkillReport();
     setConfirm(false);
   }
 
@@ -194,7 +199,7 @@ export function InstalledSkills({
   }
 
   useEffect(() => {
-    if (!count && !phoneSelect) return;
+    if (!count && !phoneSelect && !report) return;
     // Settings handles Escape on window. Let any overlaid dialog go first.
     function onEscape(event: KeyboardEvent) {
       if (
@@ -215,17 +220,15 @@ export function InstalledSkills({
   });
 
   async function run(action: SkillAction) {
-    setReport(null);
     const result = await changeSkills(
       action,
       chosen.map((skill) => skill.id),
     );
     if (!result) return;
-    if (result.failures.length) {
-      pick(result.failures.map((f) => f.id));
-      setReport(result);
-    } else {
-      clear();
+    anchor.current = null;
+    setPicked(new Set());
+    if (!result.failures.length) {
+      setPhoneSelect(false);
       pushToast({ title: t(resultKey[action], { count: result.succeeded }) });
     }
   }
@@ -285,9 +288,9 @@ export function InstalledSkills({
                 ? t("skills.bulk.selected", { count })
                 : t("skills.installed.title")}
           </h2>
-          {count || isPhone ? (
+          {count || report || isPhone ? (
             <Button variant="ghost" disabled={busy} onClick={clear}>
-              {count ? t("skills.bulk.clear") : t("common:cancel")}
+              {count || report ? t("skills.bulk.clear") : t("common:cancel")}
             </Button>
           ) : null}
           {count ? (
