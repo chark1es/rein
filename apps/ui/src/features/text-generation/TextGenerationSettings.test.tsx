@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { useState } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetComputerStoresForTests } from "@/features/settingsScope/ScopedPage";
+import type { TextGenerationSettings } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 
 const mocks = vi.hoisted(() => ({
@@ -109,7 +110,7 @@ describe("the coding-agent choice", () => {
   beforeEach(() => {
     resetComputerStoresForTests();
     mocks.request.mockReset();
-    const settings = {
+    const settings: TextGenerationSettings = {
       title: { mode: "coding_agent", harness: null, generator_id: null, model: null },
       source_control: {
         mode: "off",

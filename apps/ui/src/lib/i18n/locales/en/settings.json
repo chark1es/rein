@@ -950,7 +950,6 @@
     "timedOut": "No word from this update in 17 minutes. Check again to see how it went.",
     "timedOutRest": "Not started: the update before it didn’t finish in time. Update it again after you check.",
     "machines": {
-      "connected": "Connected",
       "connectedMachine": "the connected machine",
       "every": "All machines",
       "checking": "Checking each machine…",
@@ -967,11 +966,11 @@
         "turnedOff": "Turned off on this account.",
         "offline": "Offline. Its harnesses show here when it’s back.",
         "notPaired": "This device isn’t paired with this machine, so it can’t read its harnesses."
-      }
+      },
+      "notOnAccount": "This computer is not on your rein-connect account, so its CLI versions are shown only when it is the computer in use."
     },
     "acp": {
       "title": "Local ACP agents",
-      "titleOn": "Local ACP agents on {{name}}",
       "addButton": "Add ACP agent",
       "hint": "Any command that speaks the Agent Client Protocol over stdio. rein launches it with the arguments you write, literally, and no shell. It runs with this computer's privileges; install, sign in and update it yourself.",
       "empty": "No local ACP agents yet.",

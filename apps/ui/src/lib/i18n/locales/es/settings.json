@@ -958,7 +958,6 @@
     "timedOut": "No hay noticias de esta actualización en 17 minutos. Vuelve a comprobar para ver cómo terminó.",
     "timedOutRest": "No se inició: la actualización anterior no terminó a tiempo. Vuelve a actualizarlo después de comprobar.",
     "machines": {
-      "connected": "Conectada",
       "connectedMachine": "la máquina conectada",
       "every": "Todas las máquinas",
       "checking": "Comprobando cada máquina…",
@@ -976,11 +975,11 @@
         "turnedOff": "Desactivada en esta cuenta.",
         "offline": "Sin conexión. Sus harnesses aparecerán aquí cuando vuelva.",
         "notPaired": "Este dispositivo no está emparejado con esta máquina, así que no puede leer sus harnesses."
-      }
+      },
+      "notOnAccount": "Este ordenador no está en tu cuenta de rein-connect, así que sus versiones de CLI solo se muestran cuando es el ordenador en uso."
     },
     "acp": {
       "title": "Agentes ACP locales",
-      "titleOn": "Agentes ACP locales en {{name}}",
       "addButton": "Añadir agente ACP",
       "hint": "Cualquier comando que hable Agent Client Protocol por stdio. rein lo lanza con los argumentos que escribas, literalmente y sin shell. Se ejecuta con los privilegios de este equipo; instálalo, inicia sesión y actualízalo tú.",
       "empty": "Aún no hay agentes ACP locales.",

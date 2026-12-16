@@ -15,13 +15,57 @@ const app = vi.hoisted(() => ({
     hosts: {} as Record<string, { name: string }>,
   },
 }));
-vi.mock("@/lib/store/appStore", () => ({
-  useApp: (selector: (state: unknown) => unknown) => selector(app.state),
-  getState: () => app.state,
-  machineRef: () => null,
-  clientFor: () => null,
-  onClientChange: () => () => undefined,
-}));
+/**
+ * The computers the app keeps connected (ADR-115): the one in front, then
+ * every account machine this device reaches. One that is switched off,
+ * removed here or not paired is not connected, so Settings has no section
+ * for it (ADR-159); the scope's line names it instead.
+ */
+const connected = vi.hoisted(() => ({ keys: (): string[] => [] }));
+vi.mock("@/lib/store/appStore", () => {
+  const client = { request: () => new Promise(() => undefined) };
+  // Each connected computer's name, as the app keeps it (ADR-115).
+  const withMachines = () => ({
+    ...app.state,
+    // A connected app always has a computer in front: the account machine
+    // it signed in to, else its own daemon.
+    focus: frontOf(),
+    machines: {
+      ...Object.fromEntries(
+        (remote.state.machines as Array<{ id: string; name: string }>).map((machine) => [
+          `machine:${machine.id}`,
+          { name: machine.name },
+        ]),
+      ),
+      // This desktop's own daemon is named as the account names it.
+      ...(app.state.daemonMachineId
+        ? {
+            local: {
+              name:
+                (remote.state.machines as Array<{ id: string; name: string }>).find(
+                  (machine) => machine.id === app.state.daemonMachineId,
+                )?.name ?? "local",
+            },
+          }
+        : {}),
+    },
+  });
+  const frontOf = () =>
+    app.state.focus ??
+    (remote.state.activeMachineId ? `machine:${remote.state.activeMachineId}` : "local");
+  return {
+    useApp: (selector: (state: unknown) => unknown) => selector(withMachines()),
+    getState: () => withMachines(),
+    machineRef: () => null,
+    clientFor: (key: string | null) => (key && connected.keys().includes(key) ? client : null),
+    connectedMachines: () => connected.keys(),
+    sliceFor: (key: string) =>
+      connected.keys().includes(key)
+        ? { connection: { status: "online" }, daemonMachineId: app.state.daemonMachineId }
+        : undefined,
+    onClientChange: () => () => undefined,
+  };
+});
 
 const store = vi.hoisted(() => {
   const base = {
@@ -38,21 +82,29 @@ const store = vi.hoisted(() => {
   return { base, state: { ...base } };
 });
 
-vi.mock("./harnessStore", async (original) => ({
-  harnessUpdatable: (await original<typeof import("./harnessStore")>()).harnessUpdatable,
-  useHarnessVersions: () => undefined,
-  useAcpAgents: () => undefined,
-  useHarnesses: (selector: (state: unknown) => unknown) => selector(store.state),
-  loadHarnessVersions: () => Promise.resolve(),
-  getHarnessState: () => store.state,
-  subscribeHarnesses: () => () => undefined,
-  setFinishFollowed: () => undefined,
-  probeAcpAgent: () => Promise.resolve(null),
-  addAcpAgent: () => Promise.resolve(null),
-  updateAcpAgent: () => Promise.resolve(null),
-  removeAcpAgent: () => Promise.resolve(null),
-  loadAcpAgentSpec: () => Promise.resolve({}),
-}));
+vi.mock("./harnessStore", async (original) => {
+  // Every computer's store reads the same test state.
+  const one = {
+    useHarnessVersions: () => undefined,
+    useAcpAgents: () => undefined,
+    useHarnesses: (selector: (state: unknown) => unknown) => selector(store.state),
+    loadHarnessVersions: () => Promise.resolve(),
+    getHarnessState: () => store.state,
+    subscribeHarnesses: () => () => undefined,
+    setFinishFollowed: () => undefined,
+    probeAcpAgent: () => Promise.resolve(null),
+    addAcpAgent: () => Promise.resolve(null),
+    updateAcpAgent: () => Promise.resolve(null),
+    removeAcpAgent: () => Promise.resolve(null),
+    loadAcpAgentSpec: () => Promise.resolve({}),
+  };
+  return {
+    ...one,
+    harnessUpdatable: (await original<typeof import("./harnessStore")>()).harnessUpdatable,
+    frontHarnessStore: one,
+    createHarnessStore: () => one,
+  };
+});
 
 const remote = vi.hoisted(() => ({
   state: { machines: [] as unknown[], activeMachineId: null as string | null },
@@ -113,10 +165,22 @@ import {
   removeMachineHere,
 } from "@/features/remote/removedMachines";
 import type { HarnessVersionInfo, MachineSummary } from "@/gen";
-import { THIS_MACHINE } from "./fleetHarnessStore";
+import { providersSkip, THIS_MACHINE } from "./fleetHarnessStore";
 import { HarnessSettings, statusText } from "./HarnessSettings";
 
 await ensureNamespaces(["settings"]);
+
+connected.keys = () => {
+  const front =
+    app.state.focus ??
+    (remote.state.activeMachineId ? `machine:${remote.state.activeMachineId}` : "local");
+  const others = (remote.state.machines as MachineSummary[])
+    .filter((machine) => machine.id !== app.state.daemonMachineId)
+    .filter((machine) => `machine:${machine.id}` !== front)
+    .filter((machine) => providersSkip(machine) === null)
+    .map((machine) => `machine:${machine.id}`);
+  return [front, ...others];
+};
 
 /** One machine's controller entry, ready and answering. */
 const entry = (overrides: Record<string, unknown> = {}) => ({
@@ -404,7 +468,7 @@ describe("harnesses on every machine (ADR-138)", () => {
     store.state = { ...store.base };
   });
 
-  it("lists the connected machine first, then every other machine with its own updates", async () => {
+  it("gives each connected machine its own section, the one in front first, with its own updates", async () => {
     remote.state = {
       machines: [machine("orion"), machine("atlas")],
       activeMachineId: "atlas",
@@ -417,8 +481,9 @@ describe("harnesses on every machine (ADR-138)", () => {
     fleet.plan = { count: 2, machineIds: ["atlas", "orion"], checking: false };
     render(<HarnessSettings />);
 
-    const headings = screen.getAllByRole("heading", { level: 2 }).map((node) => node.textContent);
-    expect(headings.slice(0, 2)).toEqual(["atlasConnected", "orion"]);
+    // One section per connected computer under All computers (ADR-159).
+    const headings = screen.getAllByRole("heading", { level: 3 }).map((node) => node.textContent);
+    expect(headings).toEqual(["atlas", "orion"]);
     expect(screen.getByText("2 harness updates on atlas and orion.")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Update all harnesses" }));
     expect(fleet.updateEverywhere).toHaveBeenCalled();
@@ -431,11 +496,14 @@ describe("harnesses on every machine (ADR-138)", () => {
     );
     fireEvent.click(await screen.findByRole("button", { name: "Update now" }));
     expect(fleet.updateMachineHarness).toHaveBeenCalledWith("orion", "codex");
-    // The connected machine keeps its ACP agents, named for it.
-    expect(screen.getByRole("heading", { name: "Local ACP agents on atlas" })).toBeTruthy();
+    // Each computer keeps its own ACP agents, in its own section.
+    for (const name of ["atlas", "orion"]) {
+      const section = screen.getByRole("region", { name });
+      expect(within(section).getByRole("heading", { name: "Local ACP agents" })).toBeTruthy();
+    }
   });
 
-  it("says why a machine is not asked, and offers Retry when it could not be reached", () => {
+  it("has no section for a machine that is not connected, and offers Retry when one could not be reached", () => {
     remote.unpaired = new Set(["stranger"]);
     remote.state = {
       machines: [
@@ -451,19 +519,18 @@ describe("harnesses on every machine (ADR-138)", () => {
       everywhere: false,
     };
     render(<HarnessSettings />);
-    expect(screen.getByText("Offline. Its harnesses show here when it’s back.")).toBeTruthy();
-    expect(
-      screen.getByText(
-        "This device isn’t paired with this machine, so it can’t read its harnesses.",
-      ),
-    ).toBeTruthy();
-    expect(screen.getByText("Couldn’t reach this machine.")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    // Offline or not paired: not connected, so the scope's line names it
+    // instead of a section here (ADR-159).
+    expect(screen.queryByRole("region", { name: "away" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "stranger" })).toBeNull();
+    const lost = screen.getByRole("region", { name: "lost" });
+    expect(within(lost).getByText("Couldn’t reach this machine.")).toBeTruthy();
+    fireEvent.click(within(lost).getByRole("button", { name: "Retry" }));
     expect(fleet.retryMachine).toHaveBeenCalledWith("lost");
     expect(screen.getByText("Nothing rein can update on the machines it reaches.")).toBeTruthy();
   });
 
-  it("says a machine was removed on this device as soon as it is, and lists it again on Add back", () => {
+  it("drops a machine's section as soon as it is removed on this device, and lists it again on Add back", () => {
     remote.state = {
       machines: [machine("atlas"), machine("orion", { account_trusted: true })],
       activeMachineId: "atlas",
@@ -474,12 +541,8 @@ describe("harnesses on every machine (ADR-138)", () => {
     expect(within(orion()).getByRole("button", { name: "Update all" })).toBeTruthy();
     // Nothing else changes: the page follows the removal itself.
     act(() => removeMachineHere("orion"));
-    expect(
-      within(orion()).getByText(
-        "Removed on this device. Add it back in Settings → Hosts & devices to see its harnesses.",
-      ),
-    ).toBeTruthy();
-    expect(within(orion()).queryByRole("button", { name: "Update all" })).toBeNull();
+    // Removed here, it is no longer connected: no section, nothing to update.
+    expect(screen.queryByRole("region", { name: "orion" })).toBeNull();
     act(() => addMachineBack("orion"));
     expect(within(orion()).getByRole("button", { name: "Update all" })).toBeTruthy();
   });
@@ -543,8 +606,8 @@ describe("harnesses on every machine (ADR-138)", () => {
       everywhere: false,
     };
     render(<HarnessSettings />);
-    const headings = screen.getAllByRole("heading", { level: 2 }).map((node) => node.textContent);
-    expect(headings.filter((text) => text?.startsWith("desk"))).toEqual(["deskConnected"]);
+    const headings = screen.getAllByRole("heading", { level: 3 }).map((node) => node.textContent);
+    expect(headings.filter((text) => text?.startsWith("desk"))).toEqual(["desk"]);
     expect(screen.queryByRole("region", { name: "desk" })).not.toBeNull();
     expect(screen.getAllByRole("region", { name: "desk" })).toHaveLength(1);
   });
@@ -627,7 +690,7 @@ describe("harnesses on every machine (ADR-138)", () => {
     expect(load).toHaveBeenCalledWith("atlas");
   });
 
-  it("closes an open ACP agent editor when another machine comes to the front", async () => {
+  it("keeps an open ACP agent editor with its own computer when another comes to the front", async () => {
     remote.state = { machines: [machine("atlas"), machine("orion")], activeMachineId: "atlas" };
     app.state = { ...app.state, focus: "machine:atlas" };
     fleet.state = {
@@ -636,8 +699,9 @@ describe("harnesses on every machine (ADR-138)", () => {
     };
     try {
       const { rerender } = render(<HarnessSettings />);
-      fireEvent.click(await screen.findByRole("button", { name: /Add ACP agent/ }));
-      expect(await screen.findByLabelText("Environment name 1")).toBeTruthy();
+      const atlas = () => screen.getByRole("region", { name: "atlas" });
+      fireEvent.click(within(atlas()).getByRole("button", { name: /Add ACP agent/ }));
+      expect(await within(atlas()).findByLabelText("Environment name 1")).toBeTruthy();
       remote.state = { ...remote.state, activeMachineId: "orion" };
       app.state = { ...app.state, focus: "machine:orion" };
       fleet.state = {
@@ -645,8 +709,10 @@ describe("harnesses on every machine (ADR-138)", () => {
         everywhere: false,
       };
       rerender(<HarnessSettings />);
-      expect(screen.queryByLabelText("Environment name 1")).toBeNull();
-      expect(screen.getByRole("heading", { name: "Local ACP agents on orion" })).toBeTruthy();
+      // The editor is atlas's: it stays in atlas's section, whichever is in front.
+      expect(within(atlas()).getByLabelText("Environment name 1")).toBeTruthy();
+      const orion = screen.getByRole("region", { name: "orion" });
+      expect(within(orion).queryByLabelText("Environment name 1")).toBeNull();
     } finally {
       app.state = { ...app.state, focus: null };
     }

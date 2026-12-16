@@ -67,47 +67,6 @@ const initialState: HarnessState = {
 
 type Listener = () => void;
 
-let state = initialState;
-const listeners = new Set<Listener>();
-let unsubscribeFrames: (() => void) | null = null;
-
-function patch(next: Partial<HarnessState>): void {
-  state = { ...state, ...next };
-  for (const listener of listeners) listener();
-}
-
-export function getHarnessState(): HarnessState {
-  return state;
-}
-
-/** Hears every change to this list, for stores that follow it. */
-export function subscribeHarnesses(listener: Listener): () => void {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
-
-/**
- * Says whether a finished update on the computer in front is read back by
- * someone else: Settings → Harnesses' controller for that machine reads this
- * list again itself (ADR-138), so it is not read twice.
- */
-let finishFollowed: () => boolean = () => false;
-
-export function setFinishFollowed(check: () => boolean): void {
-  finishFollowed = check;
-}
-
-export function useHarnesses<T>(selector: (value: HarnessState) => T): T {
-  return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    () => selector(state),
-    () => selector(state),
-  );
-}
-
 /** Whether rein can run this harness's update itself (Update now). */
 export function harnessUpdatable(row: HarnessVersionInfo): boolean {
   const runnable =
@@ -120,276 +79,377 @@ export function harnessUpdateCount(value: HarnessState): number {
   return value.rows.filter((row) => row.update_available).length;
 }
 
-/**
- * An update on the computer in front finished. Its run belongs to Settings →
- * Harnesses (ADR-138); the list here is read again, so every screen that
- * counts updates sees the new version, whoever started it.
- */
-export function applyHarnessEvent(event: HarnessUpdateEvent): void {
-  if (event.type !== "finished") return;
-  // The daemon re-detected the version and dropped its cache; read it back,
-  // unless the machine's controller does.
-  if (state.loaded && !finishFollowed()) void loadHarnessVersions();
-}
-
-/**
- * Bumped when the computer in front changes: an agent list or probe asked of
- * the last one answers about that computer, so its late reply is dropped.
- */
-let agentsEpoch = 0;
-
-/**
- * Another computer came to the front: the ACP agents and their probes shown
- * are the last one's, so they are cleared, and read again from the new one
- * if they were read before.
- */
-function agentsFollowFront(): void {
-  if (state.agentsSource === null && !state.agentsLoading && !state.agentsLoaded) return;
-  if (state.agentsSource === getClient() && !state.agentsLoading) return;
-  const wanted = state.agentsLoaded || state.agentsLoading;
-  agentsEpoch += 1;
-  patch({
-    agents: [],
-    agentsSource: null,
-    agentsLoaded: false,
-    agentsLoading: false,
-    agentsError: null,
-    probes: {},
-    probing: {},
-    probeErrors: {},
-  });
-  if (wanted) void loadAcpAgents();
-}
-
-/** Subscribes to update results once, however many screens ask. */
-export function ensureHarnessEvents(): void {
-  if (unsubscribeFrames) return;
-  unsubscribeFrames = onHarnessFrame(applyHarnessEvent);
-  // Another computer came to the front (ADR-115): the versions shown are
-  // the last one's, so once read they are read again from it, and so are
-  // its ACP agents.
-  const stopClient = onClientChange(() => {
-    if (state.loaded) void loadHarnessVersions();
-    agentsFollowFront();
-  });
-  const stopFrames = unsubscribeFrames;
-  unsubscribeFrames = () => {
-    stopFrames();
-    stopClient();
-  };
-}
-
-/** Reloads the versions; resolves whether the list was refreshed. */
-export async function loadHarnessVersions(): Promise<boolean> {
-  patch({ loading: true, error: null });
-  // Read inside the `try`: no client yet (or none any more) is a failed
-  // read, never an unhandled rejection.
-  let client: ReinClient | null = null;
-  try {
-    client = getClient();
-    const response = await client.request({ type: "list_harness_versions" });
-    if (response.type !== "harness_versions") {
-      patch({ loading: false });
-      return false;
-    }
-    patch({ rows: response.harnesses, source: client, loaded: true, loading: false, error: null });
-    return true;
-  } catch (error) {
-    patch({ source: client, loaded: true, loading: false, error: toProtoError(error) });
-    return false;
-  }
-}
-
-/** Loads the list once per mount; the Settings nav and the panel both call it. */
-export function useHarnessVersions(): void {
-  useEffect(() => {
-    ensureHarnessEvents();
-    if (!state.loaded && !state.loading) void loadHarnessVersions();
-  }, []);
-}
-
-/** Loads the configured local ACP agents once per mount, and again after a switch. */
-export function useAcpAgents(): void {
-  useEffect(() => {
-    ensureHarnessEvents();
-    if (!state.agentsLoaded && !state.agentsLoading) void loadAcpAgents();
-  }, []);
-}
-
-/** The client the agents shown came from; the one in front before any were read. */
-function agentsClient(): ReinClient {
-  return state.agentsSource ?? getClient();
-}
-
-export async function loadAcpAgents(): Promise<void> {
-  const epoch = agentsEpoch;
-  patch({ agentsLoading: true, agentsError: null });
-  // Read inside the `try`, as for the versions.
-  let client: ReinClient | null = null;
-  try {
-    client = getClient();
-    const response = await client.request({ type: "list_acp_agents" });
-    // Another computer came to the front meanwhile: this is the last one's.
-    if (epoch !== agentsEpoch) return;
-    if (response.type !== "acp_agents") return;
-    patch({
-      agents: response.agents,
-      agentsSource: client,
-      agentsLoaded: true,
-      agentsLoading: false,
-      agentsError: null,
-    });
-  } catch (error) {
-    if (epoch !== agentsEpoch) return;
-    patch({
-      agentsSource: client,
-      agentsLoaded: true,
-      agentsLoading: false,
-      agentsError: toProtoError(error),
-    });
-  }
-}
-
 function protoMessage(error: unknown): string {
   const proto = toProtoError(error);
   return proto.hint ? `${proto.message} ${proto.hint}` : proto.message;
 }
 
-export async function addAcpAgent(agent: AcpAgentSpec): Promise<string | null> {
-  try {
-    const response = await agentsClient().request({ type: "add_acp_agent", agent });
-    if (response.type !== "acp_agent") return null;
-    await loadAcpAgents();
-    return null;
-  } catch (error) {
-    return protoMessage(error);
-  }
-}
-
-export async function updateAcpAgent(id: string, agent: AcpAgentSpec): Promise<string | null> {
-  try {
-    const response = await agentsClient().request({ type: "update_acp_agent", id, agent });
-    if (response.type !== "acp_agent") return null;
-    forgetProbe(id);
-    await loadAcpAgents();
-    return null;
-  } catch (error) {
-    return protoMessage(error);
-  }
-}
-
-export async function removeAcpAgent(id: string): Promise<string | null> {
-  try {
-    await agentsClient().request({ type: "remove_acp_agent", id });
-    forgetProbe(id);
-    await loadAcpAgents();
-    return null;
-  } catch (error) {
-    return protoMessage(error);
-  }
-}
-
 /**
- * Reads one configuration with its real environment values.
- *
- * Admin-only: the list masks values because a value can be a credential, so
- * only the edit form asks for this.
+ * The store for one computer (ADR-159): Settings makes one per connected
+ * computer through `storeForComputer`; the module's own exports below are the
+ * instance for the computer in front.
  */
-export async function loadAcpAgentSpec(id: string): Promise<AcpAgentSpec> {
-  const response = await agentsClient().request({ type: "get_acp_agent", id });
-  if (response.type !== "acp_agent_spec") {
-    // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
-    throw new Error("the daemon returned no configuration");
+export function createHarnessStore(clientOf: () => ReinClient, front = true) {
+  let state = initialState;
+  const listeners = new Set<Listener>();
+  let unsubscribeFrames: (() => void) | null = null;
+
+  function patch(next: Partial<HarnessState>): void {
+    state = { ...state, ...next };
+    for (const listener of listeners) listener();
   }
-  return response.agent;
-}
 
-/**
- * Bumped whenever an agent's configuration changes.
- *
- * A probe captures the generation it started under. A result from before an
- * edit describes a command that no longer exists, so it is dropped instead of
- * filling the picker with the old models.
- */
-const probeGenerations = new Map<string, number>();
+  function getHarnessState(): HarnessState {
+    return state;
+  }
 
-function probeGeneration(id: string): number {
-  return probeGenerations.get(id) ?? 0;
-}
+  /** Hears every change to this list, for stores that follow it. */
+  function subscribeHarnesses(listener: Listener): () => void {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  }
 
-/**
- * Drops what a probe learned about an agent whose configuration changed.
- *
- * The in-flight flag is not cleared here: the running probe keeps its slot
- * until it settles, so Check cannot start a second handshake against the edited
- * command while the first one is still running.
- */
-function forgetProbe(id: string): void {
-  probeGenerations.set(id, probeGeneration(id) + 1);
-  const { [id]: _probe, ...probes } = state.probes;
-  const { [id]: _error, ...probeErrors } = state.probeErrors;
-  patch({ probes, probeErrors });
-}
+  /**
+   * Says whether a finished update on the computer in front is read back by
+   * someone else: Settings → Harnesses' controller for that machine reads this
+   * list again itself (ADR-138), so it is not read twice.
+   */
+  let finishFollowed: () => boolean = () => false;
 
-/** Starts one agent once and records what it advertises. */
-export async function probeAcpAgent(id: string): Promise<string | null> {
-  // One probe per agent: a second start would run the command twice, and the
-  // later answer could describe the older handshake.
-  if (state.probing[id] === true) return null;
-  const generation = probeGeneration(id);
-  const epoch = agentsEpoch;
-  patch({ probing: { ...state.probing, [id]: true } });
-  try {
-    // The daemon bounds its own handshake at 30 s. The client's default
-    // timeout is 10 s, which would abandon a slow but healthy probe.
-    const response = await agentsClient().request(
-      { type: "probe_acp_agent", id },
-      { timeoutMs: 45_000 },
+  function setFinishFollowed(check: () => boolean): void {
+    finishFollowed = check;
+  }
+
+  // biome-ignore lint/correctness/noComponentHookFactories: made once per computer's store (ADR-159), never per render
+  function useHarnesses<T>(selector: (value: HarnessState) => T): T {
+    return useSyncExternalStore(
+      (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      () => selector(state),
+      () => selector(state),
     );
-    // Another computer came to the front: its agents were read afresh.
-    if (epoch !== agentsEpoch) return null;
-    // The agent was edited or removed while this handshake ran; its answer
-    // belongs to no configuration that exists now.
-    if (probeGeneration(id) !== generation) {
-      patch({ probing: { ...state.probing, [id]: false } });
-      return null;
-    }
-    if (response.type !== "acp_agent_probe") {
-      patch({ probing: { ...state.probing, [id]: false } });
-      return null;
-    }
-    const { [id]: _error, ...probeErrors } = state.probeErrors;
-    patch({
-      probes: { ...state.probes, [id]: response.probe },
-      probing: { ...state.probing, [id]: false },
-      probeErrors,
-    });
-    // The list carries the probe result for view-scoped devices and the
-    // installed/version row, so refresh it either way.
-    await loadAcpAgents();
-    return response.probe.error ?? null;
-  } catch (error) {
-    if (epoch !== agentsEpoch) return null;
-    if (probeGeneration(id) !== generation) {
-      patch({ probing: { ...state.probing, [id]: false } });
-      return null;
-    }
-    const message = protoMessage(error);
-    patch({
-      probing: { ...state.probing, [id]: false },
-      // Remember the failure: a device without admin cannot probe, and
-      // retrying on every picker selection would just fail again.
-      probeErrors: { ...state.probeErrors, [id]: message },
-    });
-    return message;
   }
+
+  /**
+   * An update on the computer in front finished. Its run belongs to Settings →
+   * Harnesses (ADR-138); the list here is read again, so every screen that
+   * counts updates sees the new version, whoever started it.
+   */
+  function applyHarnessEvent(event: HarnessUpdateEvent): void {
+    if (event.type !== "finished") return;
+    // The daemon re-detected the version and dropped its cache; read it back,
+    // unless the machine's controller does.
+    if (state.loaded && !finishFollowed()) void loadHarnessVersions();
+  }
+
+  /**
+   * Bumped when the computer in front changes: an agent list or probe asked of
+   * the last one answers about that computer, so its late reply is dropped.
+   */
+  let agentsEpoch = 0;
+
+  /**
+   * Another computer came to the front: the ACP agents and their probes shown
+   * are the last one's, so they are cleared, and read again from the new one
+   * if they were read before.
+   */
+  function agentsFollowFront(): void {
+    if (state.agentsSource === null && !state.agentsLoading && !state.agentsLoaded) return;
+    if (state.agentsSource === clientOf() && !state.agentsLoading) return;
+    const wanted = state.agentsLoaded || state.agentsLoading;
+    agentsEpoch += 1;
+    patch({
+      agents: [],
+      agentsSource: null,
+      agentsLoaded: false,
+      agentsLoading: false,
+      agentsError: null,
+      probes: {},
+      probing: {},
+      probeErrors: {},
+    });
+    if (wanted) void loadAcpAgents();
+  }
+
+  /** Subscribes to update results once, however many screens ask. */
+  function ensureHarnessEvents(): void {
+    // Update frames and front changes are the computer in front's; another
+    // computer's store (Settings, ADR-159) only reads its own lists.
+    if (!front || unsubscribeFrames) return;
+    unsubscribeFrames = onHarnessFrame(applyHarnessEvent);
+    // Another computer came to the front (ADR-115): the versions shown are
+    // the last one's, so once read they are read again from it, and so are
+    // its ACP agents.
+    const stopClient = onClientChange(() => {
+      if (state.loaded) void loadHarnessVersions();
+      agentsFollowFront();
+    });
+    const stopFrames = unsubscribeFrames;
+    unsubscribeFrames = () => {
+      stopFrames();
+      stopClient();
+    };
+  }
+
+  /** Reloads the versions; resolves whether the list was refreshed. */
+  async function loadHarnessVersions(): Promise<boolean> {
+    patch({ loading: true, error: null });
+    // Read inside the `try`: no client yet (or none any more) is a failed
+    // read, never an unhandled rejection.
+    let client: ReinClient | null = null;
+    try {
+      client = clientOf();
+      const response = await client.request({ type: "list_harness_versions" });
+      if (response.type !== "harness_versions") {
+        patch({ loading: false });
+        return false;
+      }
+      patch({
+        rows: response.harnesses,
+        source: client,
+        loaded: true,
+        loading: false,
+        error: null,
+      });
+      return true;
+    } catch (error) {
+      patch({ source: client, loaded: true, loading: false, error: toProtoError(error) });
+      return false;
+    }
+  }
+
+  /** Loads the list once per mount; the Settings nav and the panel both call it. */
+  // biome-ignore lint/correctness/noComponentHookFactories: made once per computer's store (ADR-159), never per render
+  function useHarnessVersions(): void {
+    useEffect(() => {
+      ensureHarnessEvents();
+      if (!state.loaded && !state.loading) void loadHarnessVersions();
+    }, []);
+  }
+
+  /** Loads the configured local ACP agents once per mount, and again after a switch. */
+  // biome-ignore lint/correctness/noComponentHookFactories: made once per computer's store (ADR-159), never per render
+  function useAcpAgents(): void {
+    useEffect(() => {
+      ensureHarnessEvents();
+      if (!state.agentsLoaded && !state.agentsLoading) void loadAcpAgents();
+    }, []);
+  }
+
+  /** The client the agents shown came from; the one in front before any were read. */
+  function agentsClient(): ReinClient {
+    return state.agentsSource ?? clientOf();
+  }
+
+  async function loadAcpAgents(): Promise<void> {
+    const epoch = agentsEpoch;
+    patch({ agentsLoading: true, agentsError: null });
+    // Read inside the `try`, as for the versions.
+    let client: ReinClient | null = null;
+    try {
+      client = clientOf();
+      const response = await client.request({ type: "list_acp_agents" });
+      // Another computer came to the front meanwhile: this is the last one's.
+      if (epoch !== agentsEpoch) return;
+      if (response.type !== "acp_agents") return;
+      patch({
+        agents: response.agents,
+        agentsSource: client,
+        agentsLoaded: true,
+        agentsLoading: false,
+        agentsError: null,
+      });
+    } catch (error) {
+      if (epoch !== agentsEpoch) return;
+      patch({
+        agentsSource: client,
+        agentsLoaded: true,
+        agentsLoading: false,
+        agentsError: toProtoError(error),
+      });
+    }
+  }
+
+  async function addAcpAgent(agent: AcpAgentSpec): Promise<string | null> {
+    try {
+      const response = await agentsClient().request({ type: "add_acp_agent", agent });
+      if (response.type !== "acp_agent") return null;
+      await loadAcpAgents();
+      return null;
+    } catch (error) {
+      return protoMessage(error);
+    }
+  }
+
+  async function updateAcpAgent(id: string, agent: AcpAgentSpec): Promise<string | null> {
+    try {
+      const response = await agentsClient().request({ type: "update_acp_agent", id, agent });
+      if (response.type !== "acp_agent") return null;
+      forgetProbe(id);
+      await loadAcpAgents();
+      return null;
+    } catch (error) {
+      return protoMessage(error);
+    }
+  }
+
+  async function removeAcpAgent(id: string): Promise<string | null> {
+    try {
+      await agentsClient().request({ type: "remove_acp_agent", id });
+      forgetProbe(id);
+      await loadAcpAgents();
+      return null;
+    } catch (error) {
+      return protoMessage(error);
+    }
+  }
+
+  /**
+   * Reads one configuration with its real environment values.
+   *
+   * Admin-only: the list masks values because a value can be a credential, so
+   * only the edit form asks for this.
+   */
+  async function loadAcpAgentSpec(id: string): Promise<AcpAgentSpec> {
+    const response = await agentsClient().request({ type: "get_acp_agent", id });
+    if (response.type !== "acp_agent_spec") {
+      // i18n-ignore-next-line: a reply of the wrong type is a bug, not a state
+      throw new Error("the daemon returned no configuration");
+    }
+    return response.agent;
+  }
+
+  /**
+   * Bumped whenever an agent's configuration changes.
+   *
+   * A probe captures the generation it started under. A result from before an
+   * edit describes a command that no longer exists, so it is dropped instead of
+   * filling the picker with the old models.
+   */
+  const probeGenerations = new Map<string, number>();
+
+  function probeGeneration(id: string): number {
+    return probeGenerations.get(id) ?? 0;
+  }
+
+  /**
+   * Drops what a probe learned about an agent whose configuration changed.
+   *
+   * The in-flight flag is not cleared here: the running probe keeps its slot
+   * until it settles, so Check cannot start a second handshake against the edited
+   * command while the first one is still running.
+   */
+  function forgetProbe(id: string): void {
+    probeGenerations.set(id, probeGeneration(id) + 1);
+    const { [id]: _probe, ...probes } = state.probes;
+    const { [id]: _error, ...probeErrors } = state.probeErrors;
+    patch({ probes, probeErrors });
+  }
+
+  /** Starts one agent once and records what it advertises. */
+  async function probeAcpAgent(id: string): Promise<string | null> {
+    // One probe per agent: a second start would run the command twice, and the
+    // later answer could describe the older handshake.
+    if (state.probing[id] === true) return null;
+    const generation = probeGeneration(id);
+    const epoch = agentsEpoch;
+    patch({ probing: { ...state.probing, [id]: true } });
+    try {
+      // The daemon bounds its own handshake at 30 s. The client's default
+      // timeout is 10 s, which would abandon a slow but healthy probe.
+      const response = await agentsClient().request(
+        { type: "probe_acp_agent", id },
+        { timeoutMs: 45_000 },
+      );
+      // Another computer came to the front: its agents were read afresh.
+      if (epoch !== agentsEpoch) return null;
+      // The agent was edited or removed while this handshake ran; its answer
+      // belongs to no configuration that exists now.
+      if (probeGeneration(id) !== generation) {
+        patch({ probing: { ...state.probing, [id]: false } });
+        return null;
+      }
+      if (response.type !== "acp_agent_probe") {
+        patch({ probing: { ...state.probing, [id]: false } });
+        return null;
+      }
+      const { [id]: _error, ...probeErrors } = state.probeErrors;
+      patch({
+        probes: { ...state.probes, [id]: response.probe },
+        probing: { ...state.probing, [id]: false },
+        probeErrors,
+      });
+      // The list carries the probe result for view-scoped devices and the
+      // installed/version row, so refresh it either way.
+      await loadAcpAgents();
+      return response.probe.error ?? null;
+    } catch (error) {
+      if (epoch !== agentsEpoch) return null;
+      if (probeGeneration(id) !== generation) {
+        patch({ probing: { ...state.probing, [id]: false } });
+        return null;
+      }
+      const message = protoMessage(error);
+      patch({
+        probing: { ...state.probing, [id]: false },
+        // Remember the failure: a device without admin cannot probe, and
+        // retrying on every picker selection would just fail again.
+        probeErrors: { ...state.probeErrors, [id]: message },
+      });
+      return message;
+    }
+  }
+
+  function resetHarnessStoreForTests(overrides: Partial<HarnessState> = {}): void {
+    unsubscribeFrames?.();
+    unsubscribeFrames = null;
+    probeGenerations.clear();
+    agentsEpoch += 1;
+    state = { ...initialState, ...overrides };
+    for (const listener of listeners) listener();
+  }
+
+  return {
+    getHarnessState,
+    subscribeHarnesses,
+    setFinishFollowed,
+    useHarnesses,
+    applyHarnessEvent,
+    ensureHarnessEvents,
+    loadHarnessVersions,
+    useHarnessVersions,
+    useAcpAgents,
+    loadAcpAgents,
+    addAcpAgent,
+    updateAcpAgent,
+    removeAcpAgent,
+    loadAcpAgentSpec,
+    probeAcpAgent,
+    resetHarnessStoreForTests,
+  };
 }
 
-export function resetHarnessStoreForTests(overrides: Partial<HarnessState> = {}): void {
-  unsubscribeFrames?.();
-  unsubscribeFrames = null;
-  probeGenerations.clear();
-  agentsEpoch += 1;
-  state = { ...initialState, ...overrides };
-  for (const listener of listeners) listener();
-}
+export type HarnessStore = ReturnType<typeof createHarnessStore>;
+
+export const frontHarnessStore = createHarnessStore(() => getClient());
+
+export const {
+  getHarnessState,
+  subscribeHarnesses,
+  setFinishFollowed,
+  useHarnesses,
+  applyHarnessEvent,
+  ensureHarnessEvents,
+  loadHarnessVersions,
+  useHarnessVersions,
+  useAcpAgents,
+  loadAcpAgents,
+  addAcpAgent,
+  updateAcpAgent,
+  removeAcpAgent,
+  loadAcpAgentSpec,
+  probeAcpAgent,
+  resetHarnessStoreForTests,
+} = frontHarnessStore;

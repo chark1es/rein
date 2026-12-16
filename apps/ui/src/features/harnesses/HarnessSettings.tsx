@@ -11,7 +11,15 @@ import {
   Trash2Icon,
   UnplugIcon,
 } from "lucide-react";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import {
+  createContext,
+  type ReactNode,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { RefreshButton } from "@/components/common/RefreshButton";
@@ -35,10 +43,18 @@ import {
 import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
 import { frontSkip, useReachInputs } from "@/features/remote/machineReach";
 import { useRemote } from "@/features/remote/remoteStore";
+import {
+  EachComputer,
+  type SettingsComputer,
+  storeForComputer,
+} from "@/features/settingsScope/ScopedPage";
+import { useResolvedSettingsScope } from "@/features/settingsScope/scope";
 import type { AcpAgent, HarnessKind, HarnessVersionInfo, MachineSummary } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { formatList, i18n } from "@/lib/i18n";
 import { useApp } from "@/lib/store/appStore";
+import { machineIdOf } from "@/lib/store/machines";
 import { cn } from "@/lib/utils";
 import {
   type AcpAgentForm,
@@ -66,15 +82,11 @@ import {
   watchProviders,
 } from "./fleetHarnessStore";
 import {
-  addAcpAgent,
+  createHarnessStore,
+  frontHarnessStore,
   type HarnessResult,
+  type HarnessStore,
   harnessUpdatable,
-  loadAcpAgentSpec,
-  probeAcpAgent,
-  removeAcpAgent,
-  updateAcpAgent,
-  useAcpAgents,
-  useHarnesses,
   useHarnessVersions,
 } from "./harnessStore";
 
@@ -352,8 +364,9 @@ export function HarnessRow({ row, source }: { row: HarnessVersionInfo; source: R
 }
 
 function AgentProbeLine({ id }: { id: string }) {
-  const probe = useHarnesses((state) => state.probes[id]);
-  const probing = useHarnesses((state) => state.probing[id] === true);
+  const harnesses = useHarnessStore();
+  const probe = harnesses.useHarnesses((state) => state.probes[id]);
+  const probing = harnesses.useHarnesses((state) => state.probing[id] === true);
   const { t } = useTranslation(["settings", "common"]);
   if (probing) {
     return (
@@ -387,8 +400,9 @@ function AgentProbeLine({ id }: { id: string }) {
 }
 
 function AgentRow({ agent, onEdit }: { agent: AcpAgent; onEdit: () => void }) {
+  const harnesses = useHarnessStore();
   const { t } = useTranslation(["settings", "common"]);
-  const probing = useHarnesses((state) => state.probing[agent.id] === true);
+  const probing = harnesses.useHarnesses((state) => state.probing[agent.id] === true);
   const [removing, setRemoving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -414,7 +428,7 @@ function AgentRow({ agent, onEdit }: { agent: AcpAgent; onEdit: () => void }) {
             className="q-btn secondary"
             disabled={probing}
             aria-busy={probing || undefined}
-            onClick={() => void probeAcpAgent(agent.id).then(setError)}
+            onClick={() => void harnesses.probeAcpAgent(agent.id).then(setError)}
           >
             <RefreshCwIcon
               className={cn("q-icon s14", probing && "q-spin")}
@@ -439,7 +453,7 @@ function AgentRow({ agent, onEdit }: { agent: AcpAgent; onEdit: () => void }) {
             aria-label={t("harnesses.acp.removeLabel", { name: agent.name })}
             onClick={() => {
               setRemoving(true);
-              void removeAcpAgent(agent.id).then((message) => {
+              void harnesses.removeAcpAgent(agent.id).then((message) => {
                 setRemoving(false);
                 setError(message);
               });
@@ -469,6 +483,7 @@ function AgentForm({
   existingIds: string[];
   onDone: () => void;
 }) {
+  const harnesses = useHarnessStore();
   const { t } = useTranslation(["settings", "common"]);
   const [form, setForm] = useState<AcpAgentForm | null>(agent === "new" ? EMPTY_ACP_FORM : null);
   const [error, setError] = useState<string | null>(null);
@@ -479,7 +494,8 @@ function AgentForm({
   useEffect(() => {
     if (agent === "new") return;
     let cancelled = false;
-    loadAcpAgentSpec(agent.id)
+    harnesses
+      .loadAcpAgentSpec(agent.id)
       .then((spec) => {
         if (!cancelled) setForm(formFromAcpAgent(spec));
       })
@@ -510,7 +526,10 @@ function AgentForm({
     }
     setSaving(true);
     const spec = acpAgentSpecFromForm(form);
-    const failed = agent === "new" ? await addAcpAgent(spec) : await updateAcpAgent(agent.id, spec);
+    const failed =
+      agent === "new"
+        ? await harnesses.addAcpAgent(spec)
+        : await harnesses.updateAcpAgent(agent.id, spec);
     setSaving(false);
     if (failed) {
       setError(failed);
@@ -833,7 +852,14 @@ function MachineHarnessRow({
  * own, or why it is not asked. Only versions, updates and their log: setup
  * and ACP agents stay with the machine the app is connected to.
  */
-function OtherMachineGroup({ machine }: { machine: MachineSummary }) {
+function OtherMachineGroup({
+  machine,
+  titled = true,
+}: {
+  machine: MachineSummary;
+  /** Named by its own heading; under a computer's section it says "CLI versions". */
+  titled?: boolean;
+}) {
   const { t } = useTranslation(["settings", "common"]);
   const entry = useFleetProviders((state) => state.machines[machine.id]);
   const skip = providersSkip(machine);
@@ -904,9 +930,9 @@ function OtherMachineGroup({ machine }: { machine: MachineSummary }) {
   }
 
   return (
-    <section className="q-group" aria-label={machine.name}>
+    <section className="q-group" aria-label={titled ? machine.name : undefined}>
       <div className="q-group-head">
-        <h2>{machine.name}</h2>
+        <h2>{titled ? machine.name : t("harnesses.cliVersions")}</h2>
         {reachable ? (
           <div className="q-harness-head">
             <UpdateAllButton
@@ -1024,26 +1050,87 @@ function useOtherMachines(): {
 }
 
 /**
- * Settings → Harnesses: installed versus latest, with an Update action, for
- * the connected machine and every other machine on the account (ADR-138).
+ * The computer whose configured agents this part of the page shows
+ * (ADR-159); outside a computer's section it is the computer in front's.
+ */
+const HarnessStoreContext = createContext<HarnessStore | null>(null);
+
+function useHarnessStore(): HarnessStore {
+  return useContext(HarnessStoreContext) ?? frontHarnessStore;
+}
+
+/**
+ * Settings → Harnesses (ADR-138, ADR-159): installed versus latest, with an
+ * Update action, and the configured agents, for each computer in the
+ * Settings scope. Under All computers each connected computer has its own
+ * section, and one action updates every computer rein reaches.
  */
 export function HarnessSettings() {
   const { t } = useTranslation(["settings", "common"]);
   useHarnessVersions();
-  useAcpAgents();
-  const agents = useHarnesses((state) => state.agents);
-  const agentsLoaded = useHarnesses((state) => state.agentsLoaded);
-  const agentsError = useHarnesses((state) => state.agentsError);
-  const [editing, setEditing] = useState<AcpAgent | "new" | null>(null);
+  const scope = useResolvedSettingsScope();
+  const machines = useOtherMachines();
+  const many = scope.computers.length > 1;
+  return (
+    <div className="q-form">
+      <h1>{t("harnesses.title")}</h1>
+      <p className="lead">{many ? t("harnesses.leadMachines") : t("harnesses.lead")}</p>
+      {/* "Every machine" is All computers' own action: one computer's
+          section updates only that computer. */}
+      {many && scope.scope.kind === "all" ? (
+        <div className="q-group">
+          <EveryMachineField frontName={machines.active?.name ?? null} />
+        </div>
+      ) : null}
+      <EachComputer>{(part) => <ComputerHarnesses part={part} machines={machines} />}</EachComputer>
+    </div>
+  );
+}
+
+/** One computer's CLI versions and configured agents. */
+function ComputerHarnesses({
+  part,
+  machines,
+}: {
+  part: SettingsComputer;
+  machines: ReturnType<typeof useOtherMachines>;
+}) {
+  const { t } = useTranslation(["settings", "common"]);
+  const own = storeForComputer("harnesses", part.computer.key, (client) =>
+    createHarnessStore(client as () => ReinClient, false),
+  );
+  const store = part.computer.front ? frontHarnessStore : own;
+  const accountId = machineIdOf(part.computer.key);
+  const machine = part.computer.front
+    ? null
+    : (machines.others.find((candidate) => candidate.id === accountId) ?? null);
+  return (
+    <HarnessStoreContext.Provider value={store}>
+      {part.computer.front ? (
+        <FrontVersions active={machines.active} frontKey={machines.key} />
+      ) : machine ? (
+        <OtherMachineGroup machine={machine} titled={false} />
+      ) : (
+        <section className="q-group">
+          <h2>{t("harnesses.cliVersions")}</h2>
+          <p className="q-muted">{t("harnesses.machines.notOnAccount")}</p>
+        </section>
+      )}
+      <AcpAgents computer={part.computer.key} />
+    </HarnessStoreContext.Provider>
+  );
+}
+
+/** The computer in front's versions, read through its controller (ADR-138). */
+function FrontVersions({
+  active,
+  frontKey: key,
+}: {
+  active: MachineSummary | null;
+  frontKey: string;
+}) {
+  const { t } = useTranslation(["settings", "common"]);
   const connection = useApp((state) => state.connection.status);
-  const { active, others, key } = useOtherMachines();
-  // Another machine came to the front: an open editor was for the last
-  // one's agents, so it closes (its list is read again from the new one).
-  const [editingOn, setEditingOn] = useState(key);
-  if (editingOn !== key) {
-    setEditingOn(key);
-    setEditing(null);
-  }
   // The machine in front reads, renders and plans from its controller's
   // list, like every other machine (ADR-138).
   const front = useFleetProviders((state) => state.machines[key]);
@@ -1053,120 +1140,110 @@ export function HarnessSettings() {
   // only the account's switch or a removal here stops new installs.
   const skip = frontSkip(active ?? undefined);
   const updatable = skip === null ? updatableOn(front) : [];
-  const many = others.length > 0;
   const frontRow = (row: HarnessVersionInfo) => (
     <MachineHarnessRow key={row.harness} machineKey={key} row={row} takesWork={skip === null} />
   );
-
   return (
-    <div className="q-form">
-      <h1>{t("harnesses.title")}</h1>
-      <p className="lead">{many ? t("harnesses.leadMachines") : t("harnesses.lead")}</p>
-      {many ? (
-        <div className="q-group">
-          <EveryMachineField frontName={active?.name ?? null} />
-        </div>
-      ) : null}
-      <section className="q-group" aria-label={many && active ? active.name : undefined}>
-        <div className="q-group-head">
-          <h2>
-            {many && active ? active.name : t("harnesses.cliVersions")}
-            {many && active ? (
-              <span className="q-group-note">{t("harnesses.machines.connected")}</span>
-            ) : null}
-          </h2>
-          <div className="q-harness-head">
-            <UpdateAllButton
-              updatable={updatable}
-              running={front?.updatingAll === true}
-              disabled={!frontOnline || skip !== null}
-              onClick={() => void updateAllOnMachine(key)}
-            />
-            {/* Always offered: a front that could not be read is asked afresh. */}
-            <RefreshButton
-              variant="ghost"
-              label={t("harnesses.checkAgain")}
-              disabled={front?.loading === true}
-              onRefresh={() => loadMachine(key)}
-            />
-          </div>
-        </div>
-        {skip !== null ? (
-          <p className="desc">{t(`harnesses.machines.skip.${skip}`)}</p>
-        ) : front?.canUpdate === false ? (
-          <p className="desc">
-            {active
-              ? t("harnesses.machines.needsAdmin", { name: active.name })
-              : t("harnesses.machines.needsAdminHere")}
-          </p>
-        ) : null}
-        {!front || (front.phase === "connecting" && rows.length === 0) ? (
-          <LoadingState label={t("common:loading")}>
-            <SkeletonFields rows={4} />
-          </LoadingState>
-        ) : front.phase === "connecting" ? (
-          rows.map(frontRow)
-        ) : front.phase === "failed" || front.phase === "unreachable" ? (
-          <p className="q-muted">{front.error ?? t("harnesses.machines.unreachable")}</p>
-        ) : (
-          <>
-            {front.error ? (
-              <p className="desc">{t("harnesses.machines.stale", { error: front.error })}</p>
-            ) : null}
-            {rows.map(frontRow)}
-          </>
-        )}
-      </section>
-
-      {others.map((machine) => (
-        <OtherMachineGroup key={machine.id} machine={machine} />
-      ))}
-
-      <div className="q-group">
-        <div className="q-group-head">
-          <h2>
-            {many && active
-              ? t("harnesses.acp.titleOn", { name: active.name })
-              : t("harnesses.acp.title")}
-          </h2>
-          {editing === null ? (
-            <button
-              type="button"
-              className="q-btn secondary"
-              onClick={() => setEditing("new")}
-              disabled={connection !== "online"}
-            >
-              <PlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-              {t("harnesses.acp.addButton")}
-            </button>
-          ) : null}
-        </div>
-        <p className="desc">{t("harnesses.acp.hint")}</p>
-        {!agentsLoaded ? (
-          <LoadingState label={t("common:loading")}>
-            <SkeletonFields rows={1} />
-          </LoadingState>
-        ) : agentsError ? (
-          <p className="q-muted">{agentsError.message}</p>
-        ) : agents.length === 0 ? (
-          <p className="q-muted flex items-center gap-2">
-            <UnplugIcon className="q-icon s14 shrink-0" strokeWidth={1.5} aria-hidden />
-            {t("harnesses.acp.empty")}
-          </p>
-        ) : (
-          agents.map((agent) => (
-            <AgentRow key={agent.id} agent={agent} onEdit={() => setEditing(agent)} />
-          ))
-        )}
-        {editing === null ? null : (
-          <AgentForm
-            key={editing === "new" ? "new" : editing.id}
-            agent={editing}
-            existingIds={agents.map((agent) => agent.id)}
-            onDone={() => setEditing(null)}
+    <section className="q-group">
+      <div className="q-group-head">
+        <h2>{t("harnesses.cliVersions")}</h2>
+        <div className="q-harness-head">
+          <UpdateAllButton
+            updatable={updatable}
+            running={front?.updatingAll === true}
+            disabled={!frontOnline || skip !== null}
+            onClick={() => void updateAllOnMachine(key)}
           />
-        )}
+          {/* Always offered: a front that could not be read is asked afresh. */}
+          <RefreshButton
+            variant="ghost"
+            label={t("harnesses.checkAgain")}
+            disabled={front?.loading === true}
+            onRefresh={() => loadMachine(key)}
+          />
+        </div>
       </div>
+      {skip !== null ? (
+        <p className="desc">{t(`harnesses.machines.skip.${skip}`)}</p>
+      ) : front?.canUpdate === false ? (
+        <p className="desc">
+          {active
+            ? t("harnesses.machines.needsAdmin", { name: active.name })
+            : t("harnesses.machines.needsAdminHere")}
+        </p>
+      ) : null}
+      {!front || (front.phase === "connecting" && rows.length === 0) ? (
+        <LoadingState label={t("common:loading")}>
+          <SkeletonFields rows={4} />
+        </LoadingState>
+      ) : front.phase === "connecting" ? (
+        rows.map(frontRow)
+      ) : front.phase === "failed" || front.phase === "unreachable" ? (
+        <p className="q-muted">{front.error ?? t("harnesses.machines.unreachable")}</p>
+      ) : (
+        <>
+          {front.error ? (
+            <p className="desc">{t("harnesses.machines.stale", { error: front.error })}</p>
+          ) : null}
+          {rows.map(frontRow)}
+        </>
+      )}
+    </section>
+  );
+}
+
+/** One computer's configured ACP agents, read and changed through its own client. */
+function AcpAgents({ computer }: { computer: string }) {
+  const harnesses = useHarnessStore();
+  const { t } = useTranslation(["settings", "common"]);
+  harnesses.useAcpAgents();
+  const agents = harnesses.useHarnesses((state) => state.agents);
+  const agentsLoaded = harnesses.useHarnesses((state) => state.agentsLoaded);
+  const agentsError = harnesses.useHarnesses((state) => state.agentsError);
+  const [editing, setEditing] = useState<AcpAgent | "new" | null>(null);
+  // Another machine came to the front: an open editor was for the last
+  // one's agents, so it closes (its list is read again from the new one).
+  const [editingOn, setEditingOn] = useState(computer);
+  if (editingOn !== computer) {
+    setEditingOn(computer);
+    setEditing(null);
+  }
+  return (
+    <div className="q-group">
+      <div className="q-group-head">
+        <h2>{t("harnesses.acp.title")}</h2>
+        {editing === null ? (
+          <button type="button" className="q-btn secondary" onClick={() => setEditing("new")}>
+            <PlusIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+            {t("harnesses.acp.addButton")}
+          </button>
+        ) : null}
+      </div>
+      <p className="desc">{t("harnesses.acp.hint")}</p>
+      {!agentsLoaded ? (
+        <LoadingState label={t("common:loading")}>
+          <SkeletonFields rows={1} />
+        </LoadingState>
+      ) : agentsError ? (
+        <p className="q-muted">{agentsError.message}</p>
+      ) : agents.length === 0 ? (
+        <p className="q-muted flex items-center gap-2">
+          <UnplugIcon className="q-icon s14 shrink-0" strokeWidth={1.5} aria-hidden />
+          {t("harnesses.acp.empty")}
+        </p>
+      ) : (
+        agents.map((agent) => (
+          <AgentRow key={agent.id} agent={agent} onEdit={() => setEditing(agent)} />
+        ))
+      )}
+      {editing === null ? null : (
+        <AgentForm
+          key={editing === "new" ? "new" : editing.id}
+          agent={editing}
+          existingIds={agents.map((agent) => agent.id)}
+          onDone={() => setEditing(null)}
+        />
+      )}
     </div>
   );
 }
