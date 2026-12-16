@@ -3808,14 +3808,21 @@ dl.q-tool-io-in {
   }
 }
 /* Then the memory chip keeps only its icon (and count; its name stays in
-   its label) and the meter's hairline shortens, so the harness keeps its
-   name in a narrow window beside a wide sidebar, in any language. */
+   its label), the meter's hairline shortens and the meter leaves the window
+   to its tooltip, so the harness keeps its name in a narrow window beside a
+   wide sidebar, in any language. */
 @container q-foot (max-width: 480px) {
   .q-ctx-foot > .q-mem-ind > .lbl {
     display: none;
   }
   .q-ctx-foot .q-ctxbar {
     width: 20px;
+  }
+  .q-ctx-foot .q-ctxmeter > .full {
+    display: none;
+  }
+  .q-ctx-foot .q-ctxmeter > .short {
+    display: inline;
   }
 }
 /* The phone's footer: the stats, then the context meter at the far edge. */
@@ -3844,7 +3851,6 @@ dl.q-tool-io-in {
 .q-foot-stats {
   display: flex;
   flex: 1 1 auto;
-  min-width: 0;
   appearance: none;
   background: none;
   border: 0;
@@ -3899,6 +3905,9 @@ dl.q-tool-io-in {
   color: var(--fg-3);
 }
 /* Context meter: label, a hairline that fills, tokens against the window. */
+.q-ctxmeter > .short {
+  display: none;
+}
 .q-ctxmeter {
   --ctx-tone: var(--fg-3);
   color: var(--fg-3);

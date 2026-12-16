@@ -203,7 +203,10 @@ export function ContextMeter({ context }: { context: ContextFill }) {
             <i style={{ "--ctx-fill": `${context.percent}%` } as CSSProperties} />
           </span>
         ) : null}
-        <span>{value}</span>
+        <span className="full">{value}</span>
+        {/* A narrow footer keeps the hairline and the tokens held; the window
+            is in the tooltip. Only one of the two is ever displayed. */}
+        {context.window !== null ? <span className="short">{used}</span> : null}
       </span>
     </Tip>
   );
