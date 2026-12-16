@@ -95,6 +95,33 @@ describe("two daemon rows that share one machine id (ADR-141)", () => {
     expect(calls.renameComputer).not.toHaveBeenCalled();
   });
 
+  it("saves a blank name to reset a computer, but not an old device", async () => {
+    renderDevices();
+    const { save } = await rename("Old atlas", "  ");
+    expect(save.disabled).toBe(true);
+    expect(calls.renameDevice).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await rename("Studio", "  ");
+    expect(calls.renameComputer).toHaveBeenCalledWith(
+      expect.objectContaining({ machineId: "m1" }),
+      "  ",
+      "Studio",
+    );
+  });
+
+  it("restores the computer name if saving with Enter fails", async () => {
+    renderDevices();
+    calls.renameComputer.mockResolvedValueOnce(false);
+    fireEvent.click(screen.getByRole("button", { name: "Rename Studio" }));
+    const input = screen.getByRole("textbox") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "Desk" } });
+    await act(async () => {
+      fireEvent.keyDown(input, { key: "Enter" });
+    });
+    expect(calls.renameComputer).toHaveBeenCalledTimes(1);
+    expect(input.value).toBe("Studio");
+  });
+
   it("renames the computer from its current daemon's row, by the computer's rules", async () => {
     renderDevices();
     const { input, save } = await rename("Studio", "A".repeat(100));
