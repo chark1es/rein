@@ -233,15 +233,17 @@ pub(crate) fn unpack(
     for tree in [&head, &staged, &working] {
         validate_tree(dir, tree)?;
     }
-    let branch = if git::succeeds(
+    let branch = if run(
         dir,
-        [
+        &[
             "show-ref",
             "--verify",
             "--quiet",
             &format!("refs/heads/{branch}"),
         ],
-    ) {
+    )
+    .is_ok()
+    {
         format!(
             "rein/moved-{}-{branch}",
             &uuid::Uuid::now_v7().simple().to_string()[24..]
