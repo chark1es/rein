@@ -14,14 +14,7 @@
 import { useMemo, useSyncExternalStore } from "react";
 
 import { machineName } from "@/hooks/use-inbox-input";
-import type { ReinClient } from "@/lib/client/client";
-import {
-  type AppState,
-  clientFor,
-  connectedMachines,
-  sliceFor,
-  useApp,
-} from "@/lib/store/appStore";
+import { type AppState, connectedMachines, sliceFor, useApp } from "@/lib/store/appStore";
 import { type MachineKey, machineIdOf } from "@/lib/store/machines";
 
 export type SettingsScope = { kind: "all" } | { kind: "computer"; key: MachineKey; name: string };
@@ -174,19 +167,4 @@ export function useResolvedSettingsScope(): ResolvedSettingsScope {
     () => resolveSettingsScope(scope, parseSignature(signature, focus)),
     [scope, signature, focus],
   );
-}
-
-/**
- * The one computer a per-computer page shows (its secrets, its harnesses):
- * the chosen one, or the only one connected. `null` under All computers with
- * several connected, or when the chosen one cannot be reached.
- */
-export function useScopeComputer(): { computer: ScopeComputer; client: ReinClient } | null {
-  const scope = useResolvedSettingsScope();
-  const computer =
-    scope.scope.kind === "computer" || scope.computers.length < 2
-      ? (scope.targets[0] ?? null)
-      : null;
-  const client = useApp(() => (computer ? clientFor(computer.key) : null));
-  return computer && client ? { computer, client } : null;
 }

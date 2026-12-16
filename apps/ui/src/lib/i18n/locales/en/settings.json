@@ -1828,9 +1828,6 @@
     "outdated_one": "{{computers}} needs an update for these settings, so it keeps its own.",
     "outdated_other": "{{computers}} need an update for these settings, so they keep their own.",
     "notSaved_one": "Not saved on {{computers}}",
-    "notSaved_other": "Not saved on {{computers}}",
-    "perComputer": "Each computer keeps its own here. Choose a computer to see and change them.",
-    "frontOnly": "This page shows the computer in use, {{front}}. To change {{computer}} here, use it for the app.",
-    "useComputer": "Use {{computer}}"
+    "notSaved_other": "Not saved on {{computers}}"
   }
 }

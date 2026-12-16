@@ -138,34 +138,3 @@ function ScopeNotice({ scope }: { scope: ResolvedSettingsScope }) {
   }
   return null;
 }
-
-/**
- * For a page whose contents each computer keeps on its own (its harnesses,
- * schedules, secrets…): under All computers there is nothing to edit
- * together, so the page asks which computer to show instead.
- */
-export function ChooseComputer({ inline = false }: { inline?: boolean }) {
-  const { t } = useTranslation("settings");
-  const scope = useResolvedSettingsScope();
-  const body = (
-    <div className="q-scope-choose">
-      <p className="m-0">{t("scope.perComputer")}</p>
-      <div className="list">
-        {scope.targets.map((computer) => (
-          <button
-            key={computer.key}
-            type="button"
-            className="q-btn secondary"
-            onClick={() =>
-              setSettingsScope({ kind: "computer", key: computer.key, name: computer.name })
-            }
-          >
-            <Face computer={computer} />
-            <span className="truncate">{computer.name}</span>
-          </button>
-        ))}
-      </div>
-    </div>
-  );
-  return inline ? body : <div className="q-form">{body}</div>;
-}

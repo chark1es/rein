@@ -1800,9 +1800,6 @@
     "skipped_other": "{{computers}} は接続されていないため、それぞれの設定のままです。",
     "unreachable": "{{computer}} に接続できません。再接続するまで設定の読み込みも変更もできません。",
     "outdated_other": "{{computers}} はこれらの設定のためにアップデートが必要なため、それぞれの設定のままです。",
-    "notSaved_other": "{{computers}} に保存できませんでした",
-    "perComputer": "ここはコンピューターごとに保存されます。表示して変更するコンピューターを選んでください。",
-    "frontOnly": "このページには使用中のコンピューター {{front}} が表示されます。ここで {{computer}} を変更するには、アプリでそのコンピューターを使用してください。",
-    "useComputer": "{{computer}} を使用"
+    "notSaved_other": "{{computers}} に保存できませんでした"
   }
 }

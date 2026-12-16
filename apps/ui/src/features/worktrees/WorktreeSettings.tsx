@@ -4,31 +4,31 @@ import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { RefreshButton } from "@/components/common/RefreshButton";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import { ManagedFolderSettings } from "@/features/projects/ManagedFolderSettings";
+import { useComputerSetting, useScopedSettings } from "@/features/settingsScope/resource";
+import { MixedLabel } from "@/features/settingsScope/ScopedControls";
+import {
+  EachComputer,
+  type SettingsComputer,
+  storeForComputer,
+} from "@/features/settingsScope/ScopedPage";
+import type { ScopeComputer } from "@/features/settingsScope/scope";
 import type { TrackedWorktree } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { tildePath } from "@/lib/format";
-import { useApp } from "@/lib/store/appStore";
 
 import {
   type ClearConfirmation,
-  captureClear,
   clearAllDescription,
   clearableWorktrees,
-  clearWorktrees,
-  dismissWorktreeOutcome,
+  createWorktreeStore,
   forceCanFix,
   forceRemoveDescription,
   inUseWorktrees,
-  loadWorktreeSettings,
-  loadWorktrees,
   removeDescription,
-  saveWorktreeSettings,
   settledWorktrees,
   splitMiddlePath,
-  useWorktreeList,
-  useWorktrees,
-  worktreeClientCurrent,
-  worktreeOutcomeForClient,
   worktreePage,
+  worktreeSettingsResource,
   worktreeSubline,
 } from "./worktreeStore";
 
@@ -92,48 +92,165 @@ function WorktreeRow({
 }
 
 /** Settings → Worktrees: what rein tracks, what is in use, and a way to clear the rest. */
+/**
+ * Settings → Worktrees (ADR-159). The branch prefix is a setting every
+ * computer has, edited together under All computers. Where new worktrees go
+ * (a path), the folder clones go, and the worktrees themselves are each
+ * computer's own: one section per computer.
+ */
 export function WorktreeSettings() {
   const { t } = useTranslation(["settings", "common"]);
-  const online = useApp((state) => state.connection.status) === "online";
-  useWorktreeList(online);
+  return (
+    <div className="q-form">
+      <h1>{t("worktrees.title")}</h1>
+      <p className="lead">{t("worktrees.lead")}</p>
+      <BranchPrefixSetting />
+      <EachComputer>{(part) => <ComputerWorktrees part={part} />}</EachComputer>
+    </div>
+  );
+}
+
+/** The branch prefix on every computer in scope, Mixed while they differ. */
+function BranchPrefixSetting() {
+  const { t } = useTranslation(["settings", "common"]);
+  const scoped = useScopedSettings(worktreeSettingsResource);
+  const saved = scoped.value?.branch_prefix ?? null;
+  const mixed = scoped.mixed((value) => value.branch_prefix);
+  const shown = mixed ? "" : (saved ?? "");
+  const [prefix, setPrefix] = useState(shown);
+  useEffect(() => setPrefix(shown), [shown]);
+  if (scoped.writable.length === 0) return null;
+  const dirty = saved !== null && (mixed ? prefix !== "" : prefix !== saved);
+  return (
+    <div className="q-group">
+      <div className="q-group-head">
+        <h2>{t("worktrees.newWorktrees")}</h2>
+      </div>
+      <p className="desc">{t("worktrees.newWorktreesHint")}</p>
+      <div className="q-field">
+        <div className="lab">
+          <label className="t" htmlFor="worktree-branch-prefix">
+            {t("worktrees.branchPrefix")}
+          </label>
+          <div className="s">{t("worktrees.branchPrefixHint")}</div>
+        </div>
+        <div className="ctl">
+          {mixed && prefix === "" ? <MixedLabel /> : null}
+          <input
+            id="worktree-branch-prefix"
+            className="q-input q-mono"
+            value={prefix}
+            disabled={saved === null || scoped.saving}
+            placeholder={mixed ? "" : "rein/"}
+            spellCheck={false}
+            onChange={(event) => setPrefix(event.target.value)}
+          />
+        </div>
+      </div>
+      <div className="q-savebar">
+        {scoped.error ? (
+          <span className="note err" role="alert">
+            {scoped.error.message}
+          </span>
+        ) : (
+          <span className="note" role="status">
+            {dirty ? t("common:unsavedChanges") : saved !== null ? t("worktrees.saved") : ""}
+          </span>
+        )}
+        <button
+          type="button"
+          className="q-btn primary"
+          disabled={saved === null || scoped.saving || !dirty}
+          onClick={() => void scoped.save({ branch_prefix: prefix })}
+        >
+          {scoped.saving ? t("common:saving") : t("common:save")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** Where new worktrees go on one computer: a path there, saved there alone. */
+function WorktreeLocation({ computer }: { computer: ScopeComputer }) {
+  const { t } = useTranslation(["settings", "common"]);
+  const { value, error, saving, save } = useComputerSetting(worktreeSettingsResource, computer);
+  const saved = value?.location ?? "";
+  const [location, setLocation] = useState(saved);
+  useEffect(() => setLocation(saved), [saved]);
+  const dirty = value !== null && location.trim() !== saved;
+  const id = `worktree-location-${computer.key}`;
+  return (
+    <div className="q-group">
+      <div className="q-field">
+        <div className="lab">
+          <label className="t" htmlFor={id}>
+            {t("worktrees.location")}
+          </label>
+          <div className="s">
+            <Trans
+              t={t}
+              i18nKey="worktrees.locationHint"
+              components={{ code: <span className="q-mono" /> }}
+            />
+          </div>
+        </div>
+        <div className="ctl">
+          <input
+            id={id}
+            className="q-input q-mono"
+            value={location}
+            disabled={value === null || saving}
+            placeholder="~/worktrees"
+            spellCheck={false}
+            onChange={(event) => setLocation(event.target.value)}
+          />
+        </div>
+      </div>
+      <div className="q-savebar">
+        {error ? (
+          <span className="note err" role="alert">
+            {error.message}
+            {error.hint ? ` ${error.hint}` : ""}
+          </span>
+        ) : (
+          <span className="note" role="status">
+            {dirty ? t("common:unsavedChanges") : value !== null ? t("worktrees.saved") : ""}
+          </span>
+        )}
+        <button
+          type="button"
+          className="q-btn primary"
+          disabled={value === null || saving || !dirty}
+          onClick={() => void save({ location: location.trim() === "" ? null : location.trim() })}
+        >
+          {saving ? t("common:saving") : t("common:save")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** One computer's worktree location, clone folder and worktrees. */
+function ComputerWorktrees({ part }: { part: SettingsComputer }) {
+  const { t } = useTranslation(["settings", "common"]);
+  const store = storeForComputer("worktrees", part.computer.key, (client) =>
+    createWorktreeStore(client as () => ReinClient),
+  );
+  const online = part.computer.online;
+  store.useWorktreeList(online);
   // Intentionally discard the last clear's result when the page is left.
-  useEffect(() => dismissWorktreeOutcome, []);
+  useEffect(() => store.dismissWorktreeOutcome, [store]);
 
-  const source = useWorktrees((state) => state.source);
-  const current = worktreeClientCurrent(source);
-  const storedRows = useWorktrees((state) => state.rows);
+  const source = store.useWorktrees((state) => state.source);
+  const current = store.worktreeClientCurrent(source);
+  const storedRows = store.useWorktrees((state) => state.rows);
   const rows = current ? storedRows : [];
-  const loaded = useWorktrees((state) => state.loaded) && current;
-  const loading = useWorktrees((state) => state.loading);
-  const clearing = useWorktrees((state) => state.clearing);
-  const error = useWorktrees((state) => state.error);
-  const outcome = useWorktrees(worktreeOutcomeForClient);
-  const clearError = useWorktrees((state) => state.clearError);
-  const settings = useWorktrees((state) => state.settings);
-  const settingsSource = useWorktrees((state) => state.settingsSource);
-  const settingsLoading = useWorktrees((state) => state.settingsLoading);
-  const settingsSaving = useWorktrees((state) => state.settingsSaving);
-  const settingsError = useWorktrees((state) => state.settingsError);
-  const settingsCurrent = worktreeClientCurrent(settingsSource);
-
-  const [location, setLocation] = useState(settings?.location ?? "");
-  const [prefix, setPrefix] = useState(settings?.branch_prefix ?? "rein/");
-
-  useEffect(() => {
-    if (online) void loadWorktreeSettings();
-  }, [online]);
-
-  // The daemon is the source of truth: adopt what it returned, including the
-  // default prefix it substitutes for an empty one.
-  useEffect(() => {
-    if (!settings) return;
-    setLocation(settings.location ?? "");
-    setPrefix(settings.branch_prefix);
-  }, [settings]);
-
-  const settingsDirty =
-    settings !== null &&
-    (location.trim() !== (settings.location ?? "") || prefix !== settings.branch_prefix);
+  const loaded = store.useWorktrees((state) => state.loaded) && current;
+  const loading = store.useWorktrees((state) => state.loading);
+  const clearing = store.useWorktrees((state) => state.clearing);
+  const error = store.useWorktrees((state) => state.error);
+  const outcome = store.useWorktrees(store.worktreeOutcomeForClient);
+  const clearError = store.useWorktrees((state) => state.clearError);
 
   // Each confirmation keeps the machine and paths it was opened for, so a
   // refresh behind the dialog cannot change its targets.
@@ -151,8 +268,8 @@ export function WorktreeSettings() {
     setConfirmAll(null);
     setRemoving(null);
     setForcing(null);
-    dismissWorktreeOutcome();
-  }, [current]);
+    store.dismissWorktreeOutcome();
+  }, [current, store]);
 
   const inUse = inUseWorktrees(rows);
   const settled = settledWorktrees(rows);
@@ -178,97 +295,11 @@ export function WorktreeSettings() {
       : t("worktrees.force.threadNote", { count: forceableThreads.length });
 
   return (
-    <div className="q-form">
-      <h1>{t("worktrees.title")}</h1>
-      <p className="lead">{t("worktrees.lead")}</p>
-
-      <div className="q-group">
-        <div className="q-group-head">
-          <h2>{t("worktrees.newWorktrees")}</h2>
-        </div>
-        <p className="desc">{t("worktrees.newWorktreesHint")}</p>
-        <div className="q-field">
-          <div className="lab">
-            <label className="t" htmlFor="worktree-location">
-              {t("worktrees.location")}
-            </label>
-            <div className="s">
-              <Trans
-                t={t}
-                i18nKey="worktrees.locationHint"
-                components={{ code: <span className="q-mono" /> }}
-              />
-            </div>
-          </div>
-          <div className="ctl">
-            <input
-              id="worktree-location"
-              className="q-input q-mono"
-              value={location}
-              disabled={!online || !settingsCurrent || settingsLoading || settingsSaving}
-              placeholder="~/worktrees"
-              spellCheck={false}
-              onChange={(event) => setLocation(event.target.value)}
-            />
-          </div>
-        </div>
-        <div className="q-field">
-          <div className="lab">
-            <label className="t" htmlFor="worktree-branch-prefix">
-              {t("worktrees.branchPrefix")}
-            </label>
-            <div className="s">{t("worktrees.branchPrefixHint")}</div>
-          </div>
-          <div className="ctl">
-            <input
-              id="worktree-branch-prefix"
-              className="q-input q-mono"
-              value={prefix}
-              disabled={!online || !settingsCurrent || settingsLoading || settingsSaving}
-              placeholder="rein/"
-              spellCheck={false}
-              onChange={(event) => setPrefix(event.target.value)}
-            />
-          </div>
-        </div>
-        <div className="q-savebar">
-          {settingsError ? (
-            <span className="note err" role="alert">
-              {settingsError.message}
-              {settingsError.hint ? ` ${settingsError.hint}` : ""}
-            </span>
-          ) : (
-            <span className="note" role="status">
-              {settingsDirty
-                ? t("common:unsavedChanges")
-                : settings !== null
-                  ? t("worktrees.saved")
-                  : ""}
-            </span>
-          )}
-          <button
-            type="button"
-            className="q-btn primary"
-            disabled={
-              !online || !settingsCurrent || settingsLoading || settingsSaving || !settingsDirty
-            }
-            onClick={() =>
-              void saveWorktreeSettings(
-                {
-                  location: location.trim() === "" ? null : location.trim(),
-                  branch_prefix: prefix,
-                },
-                settingsSource ?? undefined,
-              )
-            }
-          >
-            {settingsSaving ? t("common:saving") : t("common:save")}
-          </button>
-        </div>
-      </div>
+    <>
+      <WorktreeLocation computer={part.computer} />
 
       {/* The other folder rein manages on this machine: where clones go. */}
-      <ManagedFolderSettings />
+      <ManagedFolderSettings computer={part.computer} />
 
       {page.kind === "groups" && inUse.length > 0 ? (
         <div className="q-group">
@@ -288,7 +319,7 @@ export function WorktreeSettings() {
             <RefreshButton
               variant="ghost"
               disabled={loading || !online || !current}
-              onRefresh={loadWorktrees}
+              onRefresh={store.loadWorktrees}
             />
             <button
               type="button"
@@ -296,7 +327,7 @@ export function WorktreeSettings() {
               disabled={busy || clearable.length === 0}
               onClick={() =>
                 setConfirmAll(
-                  captureClear(
+                  store.captureClear(
                     clearable.map((row) => row.path),
                     true,
                   ),
@@ -341,7 +372,7 @@ export function WorktreeSettings() {
                     disabled={busy}
                     onClick={() =>
                       setForcing(
-                        captureClear(
+                        store.captureClear(
                           forceable.map((item) => item.path),
                           outcome?.bulk ?? false,
                         ),
@@ -367,7 +398,8 @@ export function WorktreeSettings() {
                   row={row}
                   action={{
                     disabled: busy,
-                    onClick: () => setRemoving({ row, confirmation: captureClear([row.path]) }),
+                    onClick: () =>
+                      setRemoving({ row, confirmation: store.captureClear([row.path]) }),
                   }}
                 />
               ))
@@ -386,7 +418,7 @@ export function WorktreeSettings() {
         }}
         onConfirm={() => {
           if (confirmAll) {
-            void clearWorktrees(confirmAll.paths, false, confirmAll.client, confirmAll.bulk);
+            void store.clearWorktrees(confirmAll.paths, false, confirmAll.client, confirmAll.bulk);
           }
           setConfirmAll(null);
         }}
@@ -402,7 +434,7 @@ export function WorktreeSettings() {
         }}
         onConfirm={() => {
           if (removing) {
-            void clearWorktrees(
+            void store.clearWorktrees(
               removing.confirmation.paths,
               false,
               removing.confirmation.client,
@@ -423,11 +455,11 @@ export function WorktreeSettings() {
         }}
         onConfirm={() => {
           if (forcing) {
-            void clearWorktrees(forcing.paths, true, forcing.client, forcing.bulk);
+            void store.clearWorktrees(forcing.paths, true, forcing.client, forcing.bulk);
           }
           setForcing(null);
         }}
       />
-    </div>
+    </>
   );
 }

@@ -4,7 +4,7 @@ import { CircleAlertIcon, CircleCheckIcon, ExternalLinkIcon } from "lucide-react
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
-import { useScopeComputer } from "@/features/settingsScope/scope";
+import { EachComputer } from "@/features/settingsScope/ScopedPage";
 import type { OnePasswordStatus, SecretReferenceCheck, SecretsStatus } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { errorWords, ReinRequestError } from "@/lib/client/errors";
@@ -37,14 +37,24 @@ function words(error: unknown): string {
  */
 export function SecretsSettings() {
   const { t } = useTranslation("secrets");
-  // The computer Settings shows (ADR-159); Settings remounts the page for another.
-  const client = useScopeComputer()?.client ?? null;
+  return (
+    <div className="q-form">
+      <h1>{t("settings.title")}</h1>
+      <p className="lead">{t("settings.lead")}</p>
+      {/* Each computer keeps its own secrets: one section per computer (ADR-159). */}
+      <EachComputer>{({ client }) => <ComputerSecrets client={client} />}</EachComputer>
+    </div>
+  );
+}
+
+/** One computer's secret sources, read and checked through its own client. */
+function ComputerSecrets({ client }: { client: ReinClient }) {
+  const { t } = useTranslation("secrets");
   const [status, setStatus] = useState<SecretsStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
-    if (!client) return;
     setLoading(true);
     setError(null);
     try {
@@ -66,10 +76,7 @@ export function SecretsSettings() {
   }, [load]);
 
   return (
-    <div className="q-form">
-      <h1>{t("settings.title")}</h1>
-      <p className="lead">{t("settings.lead")}</p>
-
+    <>
       {error ? (
         <div className="q-banner err" role="alert">
           {error}
@@ -105,7 +112,7 @@ export function SecretsSettings() {
       <div className="q-group">
         <h2>{t("settings.references")}</h2>
         <p className="desc">{t("settings.referencesBody")}</p>
-        {client ? <ReferenceTest client={client} disabled={!status} /> : null}
+        <ReferenceTest client={client} disabled={!status} />
       </div>
 
       <div className="q-group">
@@ -128,7 +135,7 @@ export function SecretsSettings() {
           </div>
         ) : null}
       </div>
-    </div>
+    </>
   );
 }
 

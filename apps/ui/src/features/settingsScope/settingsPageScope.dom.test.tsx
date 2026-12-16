@@ -52,7 +52,7 @@ function twoComputers() {
 describe("which Settings pages take the computer picker", () => {
   it("classifies every page: this device's own, or backed by the computers", () => {
     for (const section of SETTINGS_SECTIONS) {
-      const scoped = SCOPED_SECTIONS[section.key] !== undefined;
+      const scoped = SCOPED_SECTIONS.has(section.key);
       expect(scoped || DEVICE_ONLY.includes(section.key), section.key).toBe(true);
       expect(scoped && DEVICE_ONLY.includes(section.key), section.key).toBe(false);
     }

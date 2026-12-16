@@ -6607,29 +6607,28 @@ dl.q-tool-io-in {
 .q-scope-bar + .q-form {
   padding-top: 16px;
 }
-/* A page each computer keeps for itself, under All computers: which one? */
-.q-scope-choose {
+/* A computer's own contents under All computers (ADR-159): one section per
+   connected computer, headed by its face and name, between the page title
+   and the page's own groups. */
+.q-scope-section {
+  margin-top: 28px;
+}
+.q-scope-section + .q-scope-section {
+  margin-top: 36px;
+  padding-top: 28px;
+  border-top: 1px solid var(--line);
+}
+.q-scope-section-h {
   display: flex;
-  flex-direction: column;
-  gap: 12px;
-  padding: 16px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  font-size: 13px;
-  line-height: 20px;
-  color: var(--fg-2);
-}
-.q-scope-choose > .list {
-  display: flex;
-  flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
-}
-.q-scope-choose .q-btn {
-  gap: 8px;
-  max-width: 100%;
-}
-.q-form .q-group > .q-scope-choose {
-  margin-top: 8px;
+  min-width: 0;
+  margin: 0 0 4px;
+  font-size: 15px;
+  line-height: 22px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--fg-1);
 }
 /* Where the computers in scope disagree (T3 Code's "Mixed"). */
 .q-mixed {

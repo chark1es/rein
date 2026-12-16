@@ -1856,9 +1856,6 @@
     "outdated_many": "{{computers}} necesitan una actualización para estos ajustes, así que conservan los suyos.",
     "notSaved_one": "No se guardó en {{computers}}",
     "notSaved_other": "No se guardó en {{computers}}",
-    "notSaved_many": "No se guardó en {{computers}}",
-    "perComputer": "Aquí cada ordenador guarda lo suyo. Elige un ordenador para verlo y cambiarlo.",
-    "frontOnly": "Esta página muestra el ordenador en uso, {{front}}. Para cambiar {{computer}} aquí, úsalo en la app.",
-    "useComputer": "Usar {{computer}}"
+    "notSaved_many": "No se guardó en {{computers}}"
   }
 }

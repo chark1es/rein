@@ -30,9 +30,9 @@ export type ScopedResource<T extends object> = {
   /** Whether this computer's daemon has the requests at all (an older one does not). */
   supported: (slice: MachineSlice) => boolean;
   /** Reads the computer's value. */
-  read: (client: ReinClient) => Promise<T>;
+  read: (client: ReinClient, key: MachineKey) => Promise<T>;
   /** Saves `next` (the computer's own value with the change); answers with what it stored. */
-  write: (client: ReinClient, next: T, patch: Partial<T>) => Promise<T>;
+  write: (client: ReinClient, next: T, patch: Partial<T>, key: MachineKey) => Promise<T>;
   /** After a computer stored a change, e.g. to keep the app's own copy for the computer in front. */
   saved?: (key: MachineKey, value: T) => void;
 };
@@ -115,7 +115,7 @@ export async function loadScoped<T extends object>(
   if (!client || entryOf(store, key).loading) return;
   patchEntry(store, key, () => ({ loading: true }));
   try {
-    const value = await resource.read(client);
+    const value = await resource.read(client, key);
     patchEntry(store, key, () => ({ base: value, loading: false, error: null, source: client }));
   } catch (error) {
     patchEntry(store, key, () => ({ loading: false, error: toProtoError(error), source: client }));
@@ -145,7 +145,7 @@ export async function saveScoped<T extends object>(
         pending: [...latest.pending, { id, patch }],
       }));
       try {
-        const stored = await resource.write(client, { ...current, ...patch }, patch);
+        const stored = await resource.write(client, { ...current, ...patch }, patch, computer.key);
         patchEntry(store, computer.key, (latest) => ({
           base: stored,
           error: null,
@@ -301,4 +301,41 @@ export function useRepresentativeSlice<R>(
     const slice = sliceFor(key, state);
     return slice ? select(slice) : fallback;
   });
+}
+
+/**
+ * One computer's value of a scoped setting, for a field that is that
+ * computer's alone (a path on it): read through its own client, saved on it
+ * alone, never written to the others.
+ */
+export function useComputerSetting<T extends object>(
+  resource: ScopedResource<T>,
+  computer: ScopeComputer,
+): {
+  value: T | null;
+  error: ProtoError | null;
+  saving: boolean;
+  save: (patch: Partial<T>) => Promise<boolean>;
+} {
+  const store = storeOf(resource);
+  const entry = useSyncExternalStore(
+    (listener) => {
+      store.listeners.add(listener);
+      return () => store.listeners.delete(listener);
+    },
+    () => entryOf(store, computer.key),
+    () => entryOf(store, computer.key),
+  );
+  useEffect(() => {
+    const now = entryOf(store, computer.key);
+    if (!now.loading && (now.source === null || now.source !== clientFor(computer.key))) {
+      void loadScoped(resource, computer.key);
+    }
+  }, [store, resource, computer.key]);
+  return {
+    value: shownValue(entry),
+    error: entry.error,
+    saving: entry.pending.length > 0,
+    save: (patch) => saveScoped(resource, [computer], patch),
+  };
 }

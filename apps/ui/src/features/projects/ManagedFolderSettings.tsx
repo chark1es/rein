@@ -1,25 +1,65 @@
 import { useEffect, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 
-import { useApp } from "@/lib/store/appStore";
-import { cloneErrorText, loadProjectSettings, saveManagedRoot, useClones } from "./cloneStore";
+import { type ScopedResource, useComputerSetting } from "@/features/settingsScope/resource";
+import type { ScopeComputer } from "@/features/settingsScope/scope";
+import type { ProjectSettings, ResponseBody } from "@/gen";
+import { sliceFor } from "@/lib/store/appStore";
+import { cloneErrorText } from "./cloneStore";
 import { shortPath, useProjects } from "./store";
 
-/** Where repositories cloned by URL go on this machine (`~/rein` by default). */
-export function ManagedFolderSettings() {
-  const { t } = useTranslation(["settings", "common"]);
-  const online = useApp((state) => state.connection.status === "online");
-  const localHostId = useApp((state) => state.localHostId);
-  const settings = useClones((state) => state.settings);
-  const loading = useClones((state) => state.settingsLoading);
-  const saving = useClones((state) => state.settingsSaving);
-  const error = useClones((state) => state.settingsError);
-  const home = useProjects((state) => state.home);
-  const [draft, setDraft] = useState("");
+/** The computer's own daemon host, which the project settings requests name. */
+function hostOf(key: string): string {
+  const host = sliceFor(key)?.localHostId;
+  // i18n-ignore-next-line: a computer with no host yet has not said hello, a bug if reached
+  if (!host) throw new Error("This computer has not said which host it is yet.");
+  return host;
+}
 
-  useEffect(() => {
-    if (online && localHostId) void loadProjectSettings();
-  }, [online, localHostId]);
+/**
+ * Where a computer clones repositories (ADR-159): a path on that computer, so
+ * Settings reads and saves it on each computer alone, never across them.
+ */
+export const managedFolderResource: ScopedResource<ProjectSettings> = {
+  id: "project-settings",
+  supported: (slice) => slice.localHostId !== null,
+  read: async (client, key) => {
+    // Typed loosely on the client, as the clone store sends it.
+    const response = (await client.request({
+      type: "get_project_settings",
+      host: hostOf(key),
+    } as never)) as unknown as ResponseBody;
+    if (response.type !== "project_settings") throw new Error(response.type);
+    return response.settings;
+  },
+  write: async (client, next, _patch, key) => {
+    const response = (await client.request({
+      type: "set_project_settings",
+      host: hostOf(key),
+      managed_root: next.managed_root.trim() ? next.managed_root.trim() : null,
+    } as never)) as unknown as ResponseBody;
+    if (response.type !== "project_settings") throw new Error(response.type);
+    return response.settings;
+  },
+};
+
+/** Where repositories cloned by URL go on one computer (`~/rein` by default). */
+export function ManagedFolderSettings({ computer }: { computer: ScopeComputer }) {
+  const { t } = useTranslation(["settings", "common"]);
+  const online = computer.online;
+  const {
+    value: settings,
+    error,
+    saving,
+    save,
+  } = useComputerSetting(managedFolderResource, computer);
+  const loading = settings === null && error === null;
+  // `~` is the computer in front's home; another computer's paths stay whole.
+  const frontHome = useProjects((state) => state.home);
+  const home = computer.front ? frontHome : null;
+  const [draft, setDraft] = useState("");
+  const saveManagedRoot = (root: string | null) =>
+    save({ managed_root: root?.trim() ? root.trim() : "" });
 
   const isDefault = settings !== null && settings.managed_root === settings.default_managed_root;
   const saved = settings === null || isDefault ? "" : shortPath(settings.managed_root, home);

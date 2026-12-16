@@ -1,89 +1,127 @@
-import { Fragment } from "react";
-import { useTranslation } from "react-i18next";
+import { createContext, type ReactNode, useContext } from "react";
 
-import { bringMachineToFront, useApp } from "@/lib/store/appStore";
+import { EntityAvatar } from "@/components/agent/EntityAvatar";
+import type { ReinClient } from "@/lib/client/client";
+import { machineSeed } from "@/lib/entities";
+import { clientFor, getState, type MachineSlice, sliceFor, useApp } from "@/lib/store/appStore";
+import type { MachineKey } from "@/lib/store/machines";
 
-import { ChooseComputer } from "./SettingsScopeBar";
-import { useResolvedSettingsScope } from "./scope";
-
-/**
- * How a Settings page relates to the Settings scope (ADR-159):
- * - `together`: settings every computer has, edited on all of them at once
- *   under All computers, or on the one chosen.
- * - `each`: what each computer keeps for itself (its harnesses, schedules,
- *   secrets…). Under All computers the page asks which one to show.
- */
-export type ScopedPageKind = "together" | "each";
+import { type ScopeComputer, useResolvedSettingsScope } from "./scope";
 
 /**
- * A computer-backed page under the Settings scope. Nothing is drawn for a
- * chosen computer that cannot be reached (the scope bar says so): no control
- * is left that could write somewhere else. A per-computer page that still
- * reads the computer in front (`front` only) says so for any other computer
- * instead of showing the front's contents under that computer's name.
+ * A computer-backed Settings page under the Settings scope (ADR-159). Nothing
+ * is drawn for a chosen computer that cannot be reached (the scope bar says
+ * so): no control is left that could write somewhere else.
  */
-export function ScopedPage({
-  kind,
-  frontOnly = false,
-  children,
-}: {
-  kind: ScopedPageKind;
-  /** The page reads and writes only the computer in front. */
-  frontOnly?: boolean;
-  children: React.ReactNode;
-}) {
+export function ScopedPage({ children }: { children: ReactNode }) {
   const scope = useResolvedSettingsScope();
   if (scope.unreachable) return null;
-  if (kind === "together") return <>{children}</>;
-  if (scope.scope.kind === "all" && scope.computers.length > 1) return <ChooseComputer />;
-  const target = scope.targets[0] ?? null;
-  if (frontOnly && target && !target.front) return <FrontOnly computer={target} />;
-  // A page of its own per computer: nothing it holds carries to another one.
-  return <Fragment key={target?.key ?? ""}>{children}</Fragment>;
-}
-
-/** A per-computer part inside a page edited together (the worktree list, CLIProxyAPI). */
-export function PerComputerPart({
-  frontOnly = false,
-  children,
-}: {
-  frontOnly?: boolean;
-  children: React.ReactNode;
-}) {
-  const scope = useResolvedSettingsScope();
-  if (scope.unreachable) return null;
-  if (scope.scope.kind === "all" && scope.computers.length > 1) {
-    return <ChooseComputer inline />;
-  }
-  const target = scope.targets[0] ?? null;
-  if (frontOnly && target && !target.front) return <FrontOnly computer={target} inline />;
   return <>{children}</>;
 }
 
-function FrontOnly({
-  computer,
-  inline = false,
+/** The computer a part of a Settings page reads and writes. */
+export type SettingsComputer = {
+  computer: ScopeComputer;
+  client: ReinClient;
+  /** Its connection fields now (version gates, its local host id). */
+  slice: () => MachineSlice | undefined;
+};
+
+const ComputerContext = createContext<SettingsComputer | null>(null);
+
+/**
+ * The computer this part of the page belongs to. Outside Settings' own
+ * sections (a test, a dialog opened elsewhere) it is the computer in front.
+ */
+export function useSettingsComputer(): SettingsComputer | null {
+  const own = useContext(ComputerContext);
+  const front = useApp((state) => state.focus);
+  if (own) return own;
+  const frontClient = front === null ? null : clientFor(front);
+  if (front === null || !frontClient) return null;
+  return {
+    computer: { key: front, name: front, seed: front, online: true, front: true },
+    client: frontClient,
+    slice: () => sliceFor(front),
+  };
+}
+
+/**
+ * A computer's own contents (its harnesses, schedules, secrets, projects),
+ * under the scope: grouped by computer under All computers, one section per
+ * connected computer headed by its face and name, each reading and writing
+ * its own computer; just the chosen computer's otherwise. Each section is
+ * its own subtree, so nothing it holds carries to another computer.
+ */
+export function EachComputer({
+  children,
 }: {
-  computer: { key: string; name: string };
-  inline?: boolean;
+  children: (computer: SettingsComputer) => ReactNode;
 }) {
-  const { t } = useTranslation("settings");
-  const front = useApp((state) =>
-    state.focus === null ? "" : (state.machines[state.focus]?.name ?? state.focus),
-  );
-  const body = (
-    <div className="q-scope-choose">
-      <p className="m-0">{t("scope.frontOnly", { front, computer: computer.name })}</p>
-      <div className="list">
-        <button
-          type="button"
-          className="q-btn secondary"
-          onClick={() => bringMachineToFront(computer.key)}
+  const scope = useResolvedSettingsScope();
+  if (scope.unreachable) return null;
+  const grouped = scope.scope.kind === "all" && scope.computers.length > 1;
+  // The scope re-renders this when a computer connects, drops or reconnects.
+  const parts = scope.targets.flatMap((computer) => {
+    const client = clientFor(computer.key);
+    return client ? [{ computer, client, slice: () => sliceFor(computer.key, getState()) }] : [];
+  });
+  if (!grouped) {
+    const part = parts[0];
+    if (!part) return null;
+    return (
+      <ComputerContext.Provider key={part.computer.key} value={part}>
+        {children(part)}
+      </ComputerContext.Provider>
+    );
+  }
+  return (
+    <>
+      {parts.map((part) => (
+        <section
+          key={part.computer.key}
+          className="q-scope-section"
+          aria-label={part.computer.name}
         >
-          {t("scope.useComputer", { computer: computer.name })}
-        </button>
-      </div>
-    </div>
+          <h3 className="q-scope-section-h">
+            <EntityAvatar
+              seed={machineSeed(part.computer.seed)}
+              kind="machine"
+              label={part.computer.name}
+              size={18}
+            />
+            <span className="truncate">{part.computer.name}</span>
+          </h3>
+          <ComputerContext.Provider value={part}>{children(part)}</ComputerContext.Provider>
+        </section>
+      ))}
+    </>
   );
-  return inline ? body : <div className="q-form">{body}</div>;
+}
+
+/**
+ * One instance of a per-computer store for each computer (ADR-159): a store
+ * written as a factory over "the client to use" gets an instance per
+ * computer key, so two computers' lists never share state. The instance for
+ * the computer in front is whatever the store's own module exports.
+ */
+const instances = new Map<string, unknown>();
+
+export function storeForComputer<T>(
+  id: string,
+  key: MachineKey,
+  create: (client: () => ReinClient | null) => T,
+): T {
+  const name = `${id}\u0000${key}`;
+  let instance = instances.get(name) as T | undefined;
+  if (instance === undefined) {
+    instance = create(() => clientFor(key));
+    instances.set(name, instance);
+  }
+  return instance;
+}
+
+/** Forgets every per-computer store instance, between tests. */
+export function resetComputerStoresForTests(): void {
+  instances.clear();
 }

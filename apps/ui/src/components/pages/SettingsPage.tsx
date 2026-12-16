@@ -68,7 +68,7 @@ import { useRemote } from "@/features/remote/remoteStore";
 import { LiveAccountForm, LiveHostsForm } from "@/features/remote/SettingsRemote";
 import { SchedulesSettings } from "@/features/schedules/SchedulesSettings";
 import { SecretsSettings } from "@/features/secrets/SecretsSettings";
-import { ScopedPage, type ScopedPageKind } from "@/features/settingsScope/ScopedPage";
+import { ScopedPage } from "@/features/settingsScope/ScopedPage";
 import { SettingsScopeBar } from "@/features/settingsScope/SettingsScopeBar";
 import { resetSettingsScope } from "@/features/settingsScope/scope";
 import { SourceControlSettings } from "@/features/source-control/SourceControlSettings";
@@ -1144,21 +1144,20 @@ const FORMS: Record<string, () => React.ReactNode> = {
  * account and labs, plus hosts and devices, which list the computers
  * themselves.
  */
-export const SCOPED_SECTIONS: Partial<Record<string, { kind: ScopedPageKind; frontOnly?: true }>> =
-  {
-    threads: { kind: "together" },
-    worktrees: { kind: "each", frontOnly: true },
-    "source-control": { kind: "each", frontOnly: true },
-    providers: { kind: "each", frontOnly: true },
-    memory: { kind: "each", frontOnly: true },
-    resume: { kind: "together" },
-    harnesses: { kind: "each", frontOnly: true },
-    projects: { kind: "each", frontOnly: true },
-    schedules: { kind: "each", frontOnly: true },
-    forges: { kind: "each", frontOnly: true },
-    secrets: { kind: "each" },
-    access: { kind: "each", frontOnly: true },
-  };
+export const SCOPED_SECTIONS: ReadonlySet<string> = new Set([
+  "threads",
+  "resume",
+  "harnesses",
+  "worktrees",
+  "projects",
+  "providers",
+  "source-control",
+  "schedules",
+  "forges",
+  "memory",
+  "secrets",
+  "access",
+]);
 
 /**
  * Static settings surfaces, ported from the approved prototype. With no
@@ -1173,7 +1172,7 @@ export function SettingsPage({ section }: { section?: string | undefined }) {
   if (isPhone && !section) return <PhoneSettingsIndex />;
   const key = section && FORMS[section] ? section : "hosts";
   const Form = FORMS[key] ?? (() => <LiveHostsForm />);
-  const scoped = SCOPED_SECTIONS[key];
+  const scoped = SCOPED_SECTIONS.has(key);
 
   return (
     <main className="q-main" aria-label={t("page.label")}>
@@ -1189,7 +1188,7 @@ export function SettingsPage({ section }: { section?: string | undefined }) {
         {scoped ? (
           <>
             <SettingsScopeBar />
-            <ScopedPage kind={scoped.kind} frontOnly={scoped.frontOnly === true}>
+            <ScopedPage>
               <Form />
             </ScopedPage>
           </>

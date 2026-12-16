@@ -1800,9 +1800,6 @@
     "skipped_other": "{{computers}} 未连接，保留各自的设置。",
     "unreachable": "无法连接 {{computer}}。在它重新连接前，无法读取或更改它的设置。",
     "outdated_other": "{{computers}} 需要更新才能使用这些设置，因此保留各自的设置。",
-    "notSaved_other": "未能在 {{computers}} 上保存",
-    "perComputer": "这里的内容由每台电脑各自保存。请选择一台电脑来查看和更改。",
-    "frontOnly": "此页面显示正在使用的电脑 {{front}}。要在这里更改 {{computer}}，请在应用中使用它。",
-    "useComputer": "使用 {{computer}}"
+    "notSaved_other": "未能在 {{computers}} 上保存"
   }
 }
