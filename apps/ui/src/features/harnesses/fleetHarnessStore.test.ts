@@ -29,6 +29,7 @@ const remote = vi.hoisted(() => ({
   unlinked: new Set<string>(),
   teardowns: [] as Array<() => void>,
   device: { id: "dev_phone" },
+  shell: "phone" as "phone" | "desktop",
   /** This device's allowlist: every machine but the unpaired ones. */
   verified: {
     deviceId: "dev_phone",
@@ -78,8 +79,26 @@ vi.mock("@/features/remote/remoteStore", () => ({
     remote.teardowns.push(teardown);
     return () => undefined;
   },
-  shellKind: () => "phone",
+  shellKind: () => remote.shell,
   useRemote: () => null,
+}));
+/** This desktop app's own downloaded update, for Update all's last step. */
+const appUpdate = vi.hoisted(() => ({ ready: null as string | null, restarts: 0 }));
+vi.mock("@/features/updates/appUpdateStore", () => ({
+  getAppUpdateView: () => ({
+    update: appUpdate.ready
+      ? {
+          currentVersion: "2.1.0",
+          availableVersion: appUpdate.ready,
+          downloadedVersion: appUpdate.ready,
+          status: "downloaded",
+        }
+      : null,
+  }),
+  holdAppRestart: () => () => undefined,
+  requestAppRestart: async () => {
+    appUpdate.restarts += 1;
+  },
 }));
 vi.mock("@/lib/store/appStore", () => ({
   getState: () => ({
@@ -168,7 +187,7 @@ import {
   updateMachineHarness,
   watchProviders,
 } from "./fleetHarnessStore";
-import { harnessLog } from "./harnessLogs";
+import { harnessLog, logFinished } from "./harnessLogs";
 
 await ensureNamespaces(["settings"]);
 
@@ -270,7 +289,11 @@ class FakeHost implements HostSession {
   async request(body: any): Promise<any> {
     this.sent.push(body);
     if (body.type === "list_harness_versions") {
-      return { type: "harness_versions", harnesses: this.rows };
+      return {
+        type: "harness_versions",
+        harnesses: this.rows,
+        ...(this.installsRunning === undefined ? {} : { installs_running: this.installsRunning }),
+      };
     }
     if (body.type === "install_harness") {
       if (this.refuseInstall) {
@@ -317,6 +340,8 @@ class FakeHost implements HostSession {
   }
   /** Installs the daemon's setup state reports running. */
   setupRunning = new Set<HarnessKind>();
+  /** What the daemon counts running or waiting, whoever started it; absent from an older one. */
+  installsRunning: number | undefined = undefined;
   /** `get_harness_setup` does not answer. */
   noSetup = false;
   onHostUpdate() {
@@ -474,6 +499,9 @@ beforeEach(() => {
   remote.activeMachineId = null;
   remote.unpaired = new Set();
   remote.unlinked = new Set();
+  remote.shell = "phone";
+  appUpdate.ready = null;
+  appUpdate.restarts = 0;
   app.focus = null;
   app.daemonMachineId = null;
   app.allowed = true;
@@ -2023,5 +2051,158 @@ describe("Update all harnesses", () => {
     release = watchProviders();
     await ready("atlas");
     expect(everywherePlan().count).toBe(0);
+  });
+});
+
+describe("Update all reports this run only (ADR-161)", () => {
+  it("names a machine that answers while the others update", async () => {
+    const atlas = new FakeHost([row("codex")]);
+    const slow = new FakeHost([row("opencode")]);
+    slow.hold = true;
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("slow"), slow],
+    ]);
+    release = watchProviders();
+    await ready("atlas");
+    const run = updateEverywhere(new Set(["atlas", "slow"]));
+    await until(() => atlas.updates().length === 1);
+    // Slow answers, with an update, while Atlas updates.
+    slow.answer();
+    await ready("slow");
+    atlas.finish("codex");
+    const result = await run;
+    expect(result.machines.map((entry) => entry.key)).toEqual(["atlas"]);
+    expect(result.unresolved).toEqual(["slow"]);
+    expect(slow.updates()).toEqual([]);
+  });
+
+  it("never reports an earlier run's result as this one's", async () => {
+    logFinished("orion", "claude_code", "update", { ok: false, message: "an earlier failure" });
+    const orion = new FakeHost([row("codex"), row("claude_code")]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    const run = updateEverywhere(new Set(["orion"]));
+    await until(() => orion.updates().length === 1);
+    // Another tool updates Claude Code meanwhile: the queue skips it.
+    orion.rows = orion.rows.map((entry) =>
+      entry.harness === "claude_code"
+        ? { ...entry, installed: "1.1.0", update_available: false }
+        : entry,
+    );
+    orion.finish("codex");
+    const result = await run;
+    expect(orion.updates()).toEqual(["codex"]);
+    expect(Object.keys(result.machines[0]?.results ?? {})).toEqual(["codex"]);
+  });
+
+  it("keeps the log of a run on a machine that moved behind the front", async () => {
+    const atlas = new FakeHost([row("codex")]);
+    const orion = new FakeHost([row("opencode", false)]);
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("orion"), orion],
+    ]);
+    release = watchProviders();
+    await ready("atlas", "orion");
+    const run = updateMachineHarness("atlas", "codex");
+    await until(() => atlas.updates().length === 1);
+    // Orion comes to the front; Atlas's client stays connected behind it,
+    // and the sidebar's activity follows Orion's frames now.
+    switchTo("orion");
+    atlas.output("codex", "after the switch");
+    atlas.finish("codex");
+    await run;
+    expect(harnessLog("atlas", "codex")?.lines).toContain("after the switch");
+    expect(harnessLog("atlas", "codex")?.result?.ok).toBe(true);
+  });
+});
+
+describe("an install the machine still runs (ADR-161)", () => {
+  it("is asked about once until its recheck comes, whatever Check again reads", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const missing: HarnessVersionInfo = {
+      ...row("codex", false),
+      installed: null,
+      install: { kind: "available", command: "curl … | sh" },
+    };
+    const orion = new FakeHost([missing]);
+    account(null, [[summary("orion"), orion]]);
+    release = watchProviders();
+    await ready("orion");
+    await installMachineHarness("orion", "codex");
+    // The installer puts its executable in place before its step ends.
+    orion.rows = [row("codex", false)];
+    orion.setupRunning.add("codex");
+    const asked = () => orion.sent.filter((body) => body.type === "get_harness_setup").length;
+    await loadMachine("orion");
+    await until(() => asked() === 1);
+    for (let index = 0; index < 20; index += 1) await tick();
+    await loadMachine("orion");
+    for (let index = 0; index < 20; index += 1) await tick();
+    expect(asked()).toBe(1);
+    expect(machine("orion")?.installing.codex).toBe(true);
+    // The recheck comes.
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    await until(() => asked() === 2);
+  });
+});
+
+describe("Update all and this app's restart (ADR-161)", () => {
+  async function hostStore() {
+    const store = await import("../hostUpdates/hostUpdateStore");
+    store.resetHostUpdatesForTests();
+    store.setLoopbackForTests(async () => ({ machineId: "desk", version: "2.1.0" }));
+    return store;
+  }
+
+  it("leaves the restart to the person while a queued install outlasts the wait", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    remote.shell = "desktop";
+    appUpdate.ready = "2.2.0";
+    const missing: HarnessVersionInfo = {
+      ...row("codex", false),
+      installed: null,
+      install: { kind: "available", command: "curl … | sh" },
+    };
+    const desk = new FakeHost([missing]);
+    desk.installsRunning = 1;
+    account("desk", [[summary("desk"), desk]]);
+    const store = await hostStore();
+    const all = store.updateAll();
+    // An install started from another device; it waits behind another one
+    // for the machine's slot, so it runs past Update all's wait.
+    await eventually(() => desk.setupEvents.size > 0);
+    desk.setup({ type: "started", harness: "codex", step: "install", command: "curl … | sh" });
+    desk.setupRunning.add("codex");
+    await vi.advanceTimersByTimeAsync(UPDATE_STEP_MS + CHECK_LIMIT_MS);
+    expect(await all).toBe("done");
+    expect(appUpdate.restarts).toBe(0);
+    expect(store.getHostUpdates().harnessRun).toMatchObject({
+      stillRunning: ["desk"],
+      restartWaiting: true,
+    });
+    // The person restarts once they read it.
+    await store.restartAfterUpdateAll();
+    expect(appUpdate.restarts).toBe(1);
+  });
+
+  it("asks this app's machine itself right before the restart", async () => {
+    remote.shell = "desktop";
+    appUpdate.ready = "2.2.0";
+    const desk = new FakeHost([row("codex", false)]);
+    // An update another device started there: this app never saw it begin.
+    desk.installsRunning = 1;
+    account("desk", [[summary("desk"), desk]]);
+    const store = await hostStore();
+    await store.updateAll();
+    expect(appUpdate.restarts).toBe(0);
+    expect(store.getHostUpdates().harnessRun?.restartWaiting).toBe(true);
+
+    // Nothing runs there: Update all restarts this app by itself.
+    desk.installsRunning = 0;
+    await store.updateAll();
+    expect(appUpdate.restarts).toBe(1);
   });
 });

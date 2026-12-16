@@ -472,6 +472,14 @@ class Controller {
   private allRun: Promise<void> | null = null;
   /** Installs waiting for their `finished`, with the timer that stops waiting. */
   private readonly installWaits = new Map<HarnessKind, ReturnType<typeof setTimeout>>();
+  /** Installs the machine is being asked about now: one question at a time each. */
+  private readonly reconciling = new Set<HarnessKind>();
+  /**
+   * Installs the machine said still run: the next question waits for the
+   * recheck timer, whatever a list read shows meanwhile (an installer can
+   * put its executable in place before it finishes).
+   */
+  private readonly rechecking = new Set<HarnessKind>();
 
   constructor(
     readonly key: string,
@@ -713,9 +721,14 @@ class Controller {
     }
   }
 
-  /** Writes to the kept logs for a side machine; the front's are its frames' (`harnessActivity`). */
+  /**
+   * Writes to the kept logs for a machine whose frames the sidebar's
+   * activity does not follow: a side machine, or a borrowed client that is
+   * no longer in front (it stays connected behind the new front, ADR-115).
+   * The front's own are its frames' (`harnessActivity`).
+   */
   private keep(write: (machine: string) => void): void {
-    if (this.kind === "side" && this.current()) write(this.key);
+    if (this.current() && (this.kind === "side" || !this.followsApp())) write(this.key);
   }
 
   /** Starts (or restarts) the bounded wait for `harness`'s install to finish. */
@@ -738,6 +751,7 @@ class Controller {
     const timer = this.installWaits.get(harness);
     if (timer) clearTimeout(timer);
     this.installWaits.delete(harness);
+    this.rechecking.delete(harness);
   }
 
   /**
@@ -746,8 +760,19 @@ class Controller {
    * (done), or neither (lost track). With no answer, the versions decide.
    */
   async reconcileInstalls(harnesses: HarnessKind[], rechecks = 0): Promise<void> {
-    const waiting = harnesses.filter((harness) => this.entry()?.installing[harness] === true);
+    const waiting = harnesses.filter(
+      (harness) => this.entry()?.installing[harness] === true && !this.reconciling.has(harness),
+    );
     if (waiting.length === 0) return;
+    for (const harness of waiting) this.reconciling.add(harness);
+    try {
+      await this.askWhereInstallsAre(waiting, rechecks);
+    } finally {
+      for (const harness of waiting) this.reconciling.delete(harness);
+    }
+  }
+
+  private async askWhereInstallsAre(waiting: HarnessKind[], rechecks: number): Promise<void> {
     let setup: Array<{
       harness: HarnessKind;
       installed: boolean;
@@ -761,7 +786,7 @@ class Controller {
       setup = null;
     }
     if (!this.current()) return;
-    if (setup === null) await this.load();
+    if (setup === null) await this.load({ reconcile: false });
     const entry = this.entry();
     if (!entry) return;
     const installing = { ...entry.installing };
@@ -771,8 +796,10 @@ class Controller {
       const info = setup?.find((candidate) => candidate.harness === harness);
       if (info?.running === "install" && rechecks > 0) {
         this.waitForInstall(harness, rechecks - 1, INSTALL_RECHECK_MS);
+        this.rechecking.add(harness);
         continue;
       }
+      this.rechecking.delete(harness);
       const row = entry.rows.find((candidate) => candidate.harness === harness);
       const installed = info ? info.installed : row?.installed != null;
       const version = info?.version ?? row?.installed ?? null;
@@ -793,7 +820,8 @@ class Controller {
       );
     }
     this.patch({ installing, results });
-    if (setup !== null) void this.load().finally(() => releaseIfIdle(this));
+    // This read is the reconcile's own: it asks nothing more.
+    if (setup !== null) void this.load({ reconcile: false }).finally(() => releaseIfIdle(this));
     else releaseIfIdle(this);
   }
 
@@ -823,9 +851,14 @@ class Controller {
     }
   }
 
-  /** Reads this machine's versions again. Resolves whether the list was read. */
-  async load(): Promise<boolean> {
+  /**
+   * Reads this machine's versions again. Resolves whether the list was read.
+   * `reconcile: false` for a reconcile's own read, which must not start
+   * another.
+   */
+  async load(options: { reconcile?: boolean } = {}): Promise<boolean> {
     if (!this.entry()) return false;
+    const reconcile = options.reconcile !== false;
     this.patch({ loading: true });
     // The front's list is the app's own (the sidebar counts it too), read
     // through the same client this controller borrowed.
@@ -834,7 +867,7 @@ class Controller {
       if (!this.entry()) return false;
       this.follow();
       this.patch({ loading: false });
-      this.reconcileInstalled();
+      if (reconcile) this.reconcileInstalled();
       return read;
     }
     try {
@@ -845,7 +878,7 @@ class Controller {
         return false;
       }
       this.patch({ phase: "ready", rows: response.harnesses, error: null, loading: false });
-      this.reconcileInstalled();
+      if (reconcile) this.reconcileInstalled();
       return true;
     } catch (error) {
       if (!this.entry()) return false;
@@ -867,7 +900,12 @@ class Controller {
     const entry = this.entry();
     if (!entry) return;
     const done = entry.rows
-      .filter((row) => entry.installing[row.harness] === true && row.installed !== null)
+      .filter(
+        (row) =>
+          entry.installing[row.harness] === true &&
+          row.installed !== null &&
+          !this.rechecking.has(row.harness),
+      )
       .map((row) => row.harness);
     if (done.length > 0) void this.reconcileInstalls(done, INSTALL_RECHECKS);
   }
@@ -1078,21 +1116,43 @@ class Controller {
     return run;
   }
 
-  /** Resolves once nothing runs or waits here, or after `limit` ms. */
-  whenSettled(limit: number): Promise<void> {
+  /**
+   * Resolves `true` once nothing runs or waits here, or `false` when `limit`
+   * ms passed first: the work may still run there.
+   */
+  whenSettled(limit: number): Promise<boolean> {
     return new Promise((resolve) => {
-      const done = () => {
+      const done = (settled: boolean) => {
         listeners.delete(check);
         clearTimeout(timer);
-        resolve();
+        resolve(settled);
       };
       const check = () => {
-        if (!this.current() || !this.busy()) done();
+        if (!this.current() || !this.busy()) done(true);
       };
-      const timer = setTimeout(done, limit);
+      const timer = setTimeout(() => done(false), limit);
       listeners.add(check);
       check();
     });
+  }
+
+  /**
+   * Whether any install or update runs or waits on this machine now,
+   * whoever started it (ADR-161): this controller's own work, then what the
+   * daemon itself counts. `null` when that is unknown (no answer, or a
+   * daemon too old to say).
+   */
+  async installsRunning(): Promise<boolean | null> {
+    if (!this.current()) return null;
+    if (this.busy()) return true;
+    try {
+      const response = await this.session.request({ type: "list_harness_versions" });
+      if (response.type !== "harness_versions") return null;
+      const running = response.installs_running;
+      return running === undefined ? null : running > 0;
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -1172,6 +1232,7 @@ class Controller {
     if (this.checkTimer) clearTimeout(this.checkTimer);
     for (const timer of this.installWaits.values()) clearTimeout(timer);
     this.installWaits.clear();
+    this.rechecking.clear();
     for (const stop of this.stops.splice(0)) stop();
     this.session.close();
     if (controllers.get(this.key) === this) controllers.delete(this.key);
@@ -1454,6 +1515,17 @@ export type EverywhereResult = {
   machines: MachineHarnessRun[];
   /** Machines that had not answered by the deadline, so nothing was sent to them. */
   unresolved: string[];
+  /**
+   * Machines whose harness work had not settled when the wait ended: it may
+   * still run there (`updateHarnessesEverywhere`).
+   */
+  stillRunning?: string[];
+  /**
+   * Whether work runs or waits on this app's own machine right before the
+   * wait ended (`updateHarnessesEverywhere`'s `localKey`): `null` when that
+   * is unknown, absent when not asked.
+   */
+  localBusy?: boolean | null;
 };
 
 /** "Update all harnesses" calls running now; the flag shows while any does. */
@@ -1466,6 +1538,21 @@ export function eligibleHarnessMachines(): string[] {
     if (providersSkip(machine) === null) keys.push(machine.id);
   }
   return keys;
+}
+
+/** Machine `key`'s latest result per harness: its row's, else its kept log's. */
+function resultsOf(key: string): MachineHarnessRun["results"] {
+  const entry = state.machines[key];
+  const kept = logsOn(key);
+  const results: MachineHarnessRun["results"] = {};
+  for (const harness of new Set([
+    ...(Object.keys(entry?.results ?? {}) as HarnessKind[]),
+    ...(Object.keys(kept) as HarnessKind[]),
+  ])) {
+    const result = entry?.results[harness] ?? kept[harness]?.result;
+    if (result) results[harness] = result;
+  }
+  return results;
 }
 
 /** Of `keys`, the machines whose first list is not in (or never came). */
@@ -1500,19 +1587,26 @@ export async function updateEverywhere(only?: ReadonlySet<string>): Promise<Ever
         controller.entry()?.phase === "ready",
     );
     const asked = new Map(eligible.map((controller) => [controller.key, controller.updatable()]));
+    // Which machines had not answered, as of now: one that answers while
+    // the others update is still named, not dropped from the report.
+    const unresolved = unanswered(only ? [...only] : eligibleHarnessMachines());
+    // A result already there is an earlier run's: only one this run wrote
+    // is its own.
+    const before = new Map(
+      eligible.map((controller) => [controller.key, resultsOf(controller.key)]),
+    );
     await Promise.all(eligible.map((controller) => controller.updateAll()));
     const machines = eligible.map((controller) => {
-      const entry = state.machines[controller.key];
-      const kept = logsOn(controller.key);
+      const now = resultsOf(controller.key);
+      const earlier = before.get(controller.key) ?? {};
       const results: MachineHarnessRun["results"] = {};
       for (const harness of asked.get(controller.key) ?? []) {
-        const result = entry?.results[harness] ?? kept[harness]?.result ?? undefined;
-        if (result) results[harness] = result;
+        const result = now[harness];
+        if (result && result !== earlier[harness]) results[harness] = result;
       }
       return { key: controller.key, results };
     });
-    const keys = only ? [...only] : eligibleHarnessMachines();
-    return { machines, unresolved: unanswered(keys) };
+    return { machines, unresolved };
   } finally {
     everywhere.delete(token);
     if (everywhere.size === 0) patch({ everywhere: false });
@@ -1528,12 +1622,16 @@ export async function updateEverywhere(only?: ReadonlySet<string>): Promise<Ever
  * answer, up to `CHECK_LIMIT_MS`; past that it runs on the machines that
  * did and names the rest. It resolves only once every harness run on those
  * machines has settled (one started from the Harnesses page included), so
- * this app is not restarted under one. `stillCurrent` is asked before
- * anything is sent: false (the account was left) sends nothing.
+ * this app is not restarted under one; a machine whose work outlasts the
+ * wait is named in `stillRunning`. `localKey` is this app's own machine:
+ * whether work runs there right at the end is in `localBusy`, for the
+ * restart that follows. `stillCurrent` is asked before anything is sent:
+ * false (the account was left) sends nothing.
  */
 export async function updateHarnessesEverywhere(
   only?: ReadonlySet<string>,
   stillCurrent: () => boolean = () => true,
+  localKey?: string | null,
 ): Promise<EverywhereResult> {
   const release = watchProviders();
   try {
@@ -1551,12 +1649,17 @@ export async function updateHarnessesEverywhere(
     }
     if (!stillCurrent()) return { machines: [], unresolved: [] };
     const result = await updateEverywhere(new Set(keys));
-    await Promise.all(
-      [...controllers.values()]
-        .filter((controller) => keys.includes(controller.key))
-        .map((controller) => controller.whenSettled(UPDATE_STEP_MS)),
+    const waited = [...controllers.values()].filter((controller) => keys.includes(controller.key));
+    const settled = await Promise.all(
+      waited.map((controller) => controller.whenSettled(UPDATE_STEP_MS)),
     );
-    return result;
+    const stillRunning = waited
+      .filter((_controller, index) => !settled[index])
+      .map((controller) => controller.key);
+    if (localKey === undefined) return { ...result, stillRunning };
+    const local = localKey === null ? undefined : controllers.get(localKey);
+    const localBusy = local ? await local.installsRunning() : null;
+    return { ...result, stillRunning, localBusy };
   } finally {
     release();
   }
