@@ -216,8 +216,12 @@ pub const SESSION_EXPIRED_REASON: &str = "session expired";
 /// relay.
 pub const RELAY_RESTARTING_DETAIL: &str = "relay_restarting";
 
-/// The longest wait before re-dialing a restarting relay.
-const RELAY_RESTART_JITTER_MS: u64 = 3_000;
+/// Shortest wait before re-dialing a restarting relay, giving daemons time to
+/// re-register first so clients do not trip `daemon_offline` (ADR-163).
+const RELAY_RESTART_MIN_JITTER_MS: u64 = 300;
+
+/// Longest wait before re-dialing a restarting relay.
+const RELAY_RESTART_MAX_JITTER_MS: u64 = 1_200;
 
 /// While a better path is waiting for its switch-back confirmations, how soon
 /// the next evaluation runs.
@@ -578,7 +582,8 @@ impl TransportEngine {
         if self.closed {
             return effects;
         }
-        let jitter = self.next_random() % (RELAY_RESTART_JITTER_MS + 1);
+        let span = RELAY_RESTART_MAX_JITTER_MS - RELAY_RESTART_MIN_JITTER_MS + 1;
+        let jitter = RELAY_RESTART_MIN_JITTER_MS + (self.next_random() % span);
         if let Some(runtime) = self.paths.get_mut(&path)
             && runtime.state == TransportPathState::Failed
         {

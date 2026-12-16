@@ -64,11 +64,11 @@ const STABLE_AFTER: Duration = Duration::from_secs(30);
 ///
 /// Close code 1012 means the relay is restarting on purpose: every daemon
 /// comes back within this window, spread so they do not arrive at once, and
-/// the first restart since the link was last stable is not counted as a
-/// failure. Another one before the link is stable again (the new relay is
-/// still starting and answers 503) counts as a failure and backs off, so a
-/// relay stuck restarting is not dialled every couple of seconds (ADR-127).
-const RESTART_JITTER: Duration = Duration::from_secs(5);
+/// ahead of client reconnect jitter so clients find the daemon already online
+/// (ADR-127, ADR-163). The first restart since the link was last stable is not
+/// counted as a failure; another one before the link is stable again counts as
+/// a failure and backs off.
+const RESTART_JITTER: Duration = Duration::from_millis(800);
 
 /// The shortest wait after a failed token refresh. Connect being down or
 /// slow is not helped by asking again within a second.

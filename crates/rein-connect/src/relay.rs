@@ -2434,7 +2434,15 @@ where
         return SocketEnd::Released;
     }
 
-    let _ = state.store.touch_device(device.id).await;
+    // Update `last_seen_at` off the hot path so client `Open` + `Noise msg1`
+    // frames are read without waiting on a synchronous DB write (ADR-163).
+    {
+        let store = state.store.clone();
+        let device_id = device.id;
+        tokio::spawn(async move {
+            let _ = store.touch_device(device_id).await;
+        });
+    }
     if is_daemon {
         // The presence write is serialized per device and checks the
         // connection's generation, so a socket a reconnect already replaced
@@ -2735,13 +2743,21 @@ async fn dispatch(
                 }
                 _ => {}
             }
-            let machine = state.store.machine(machine_id).await?;
+            let own_machine = if is_daemon {
+                authed.device.machine_id
+            } else {
+                None
+            };
+            let auth = state
+                .store
+                .authorize_relay_open(authed.user.id, authed.device.id, machine_id, own_machine)
+                .await?;
             if is_daemon {
                 // Cross-machine sharing is between two machines of the same
                 // account. The owner's `/secure-mcp` still authorises the
                 // caller by its registered peer key, so this relay check only
                 // narrows who may ask.
-                if machine.user_id != authed.user.id {
+                if auth.user_id != authed.user.id {
                     return Err(AppError::forbidden(
                         "machine_forbidden",
                         "the machine belongs to another account",
@@ -2753,38 +2769,29 @@ async fn dispatch(
                         "a daemon may not open a peer session to its own machine",
                     ));
                 }
-            } else {
-                let allowed = state
-                    .store
-                    .device_may_reach(authed.user.id, authed.device.id, machine_id)
-                    .await?;
-                if !allowed {
-                    return Err(AppError::forbidden(
-                        "machine_forbidden",
-                        "this device is not paired with the machine",
-                    ));
-                }
+            } else if !auth.device_allowed {
+                return Err(AppError::forbidden(
+                    "machine_forbidden",
+                    "this device is not paired with the machine",
+                ));
             }
             // A switched-off machine takes no sessions, from a person's device
             // or a peer daemon, and a switched-off daemon opens none (ADR-057).
             // Checked after ownership, so another account learns nothing.
-            if !state.store.machine_enabled(machine_id).await? {
+            if !auth.target_enabled {
                 return Err(AppError::forbidden_hint(
                     "host_disabled",
                     "the machine's host is switched off",
                     "Turn the host back on in Settings → Hosts.",
                 ));
             }
-            if is_daemon
-                && let Some(own) = authed.device.machine_id
-                && !state.store.machine_enabled(own).await?
-            {
+            if is_daemon && !auth.own_enabled {
                 return Err(AppError::forbidden(
                     "host_disabled",
                     "this machine's host is switched off",
                 ));
             }
-            let daemon_device_id = machine.daemon_device_id.ok_or_else(|| {
+            let daemon_device_id = auth.daemon_device_id.ok_or_else(|| {
                 AppError::unavailable("daemon_missing", "the machine has no daemon")
             })?;
             // Answered under the open's conn_id by the caller, so the client
@@ -2819,21 +2826,31 @@ async fn dispatch(
                     frame,
                 )
                 .await?;
-            state
-                .store
-                .audit(
-                    Some(authed.user.id),
-                    Some(authed.device.id),
-                    "relay.opened",
-                    Some("machine"),
-                    Some(&machine_id.to_string()),
-                    serde_json::json!({
-                        "conn_id": conn_id,
-                        "service": open.service.as_str(),
-                    }),
-                )
-                .await
-                .ok();
+            // Write the audit row off the socket read loop so the pipelined
+            // `Data(Noise msg1)` frame behind `Open` forwards immediately
+            // (ADR-163).
+            {
+                let store = state.store.clone();
+                let user_id = authed.user.id;
+                let device_id = authed.device.id;
+                let target_id = machine_id.to_string();
+                let service = open.service.as_str().to_owned();
+                tokio::spawn(async move {
+                    let _ = store
+                        .audit(
+                            Some(user_id),
+                            Some(device_id),
+                            "relay.opened",
+                            Some("machine"),
+                            Some(&target_id),
+                            serde_json::json!({
+                                "conn_id": conn_id,
+                                "service": service,
+                            }),
+                        )
+                        .await;
+                });
+            }
             Ok(())
         }
         RelayFrameKind::Data | RelayFrameKind::Close => {

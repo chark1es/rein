@@ -230,6 +230,21 @@ pub struct MachineRow {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Combined authorisation result for a relay `Open` frame (ADR-163).
+#[derive(Debug, Clone, FromRow)]
+pub struct RelayOpenAuth {
+    /// Owning user id of the target machine.
+    pub user_id: Uuid,
+    /// Owning daemon device id of the target machine, if registered.
+    pub daemon_device_id: Option<Uuid>,
+    /// Whether the requesting client device may reach the target machine.
+    pub device_allowed: bool,
+    /// Whether the target machine's primary host is enabled.
+    pub target_enabled: bool,
+    /// Whether the calling daemon's own machine host is enabled (true when N/A).
+    pub own_enabled: bool,
+}
+
 /// A host row.
 #[derive(Clone, Debug, FromRow)]
 pub struct HostRow {
@@ -2311,6 +2326,63 @@ impl Store {
         .bind(machine_id)
         .fetch_all(&self.pool)
         .await?)
+    }
+
+    /// Authorises a relay `Open` in one database round-trip: checks that the
+    /// machine exists, whether `device_id` may reach it, and whether the target
+    /// (and optional calling daemon's own) machine host is enabled (ADR-163).
+    pub async fn authorize_relay_open(
+        &self,
+        user_id: Uuid,
+        device_id: Uuid,
+        machine_id: Uuid,
+        own_machine_id: Option<Uuid>,
+    ) -> Result<RelayOpenAuth> {
+        let row = sqlx::query_as::<_, RelayOpenAuth>(&format!(
+            "SELECT
+                 m.user_id,
+                 m.daemon_device_id,
+                 (
+                     EXISTS (
+                         SELECT 1 FROM machine_devices md
+                         JOIN devices d ON d.id = md.device_id
+                         WHERE md.machine_id = m.id AND md.device_id = $2 AND m.user_id = $3
+                           AND d.user_id = $3 AND d.revoked_at IS NULL AND {LINK_IN_EFFECT}
+                     ) OR EXISTS (
+                         SELECT 1 FROM devices d
+                         WHERE d.id = m.daemon_device_id AND m.user_id = $3 AND d.id = $2
+                           AND d.revoked_at IS NULL
+                     )
+                 ) AS device_allowed,
+                 COALESCE((
+                     SELECT COALESCE(s.enabled, TRUE)
+                     FROM machine_hosts h
+                     LEFT JOIN machine_host_settings s
+                       ON s.machine_id = h.machine_id AND s.name = h.name
+                     WHERE h.machine_id = m.id
+                     ORDER BY (h.kind = 'host') DESC, h.ordinal ASC, h.created_at ASC, h.id ASC
+                     LIMIT 1
+                 ), TRUE) AS target_enabled,
+                 CASE WHEN $4::uuid IS NULL THEN TRUE ELSE COALESCE((
+                     SELECT COALESCE(s.enabled, TRUE)
+                     FROM machine_hosts h
+                     LEFT JOIN machine_host_settings s
+                       ON s.machine_id = h.machine_id AND s.name = h.name
+                     WHERE h.machine_id = $4
+                     ORDER BY (h.kind = 'host') DESC, h.ordinal ASC, h.created_at ASC, h.id ASC
+                     LIMIT 1
+                 ), TRUE) END AS own_enabled
+             FROM machines m
+             WHERE m.id = $1"
+        ))
+        .bind(machine_id)
+        .bind(device_id)
+        .bind(user_id)
+        .bind(own_machine_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| AppError::not_found("machine_not_found", "machine does not exist"))?;
+        Ok(row)
     }
 
     /// Checks that a client device may reach a machine.
