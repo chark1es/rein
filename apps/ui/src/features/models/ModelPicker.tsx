@@ -7,7 +7,15 @@ import {
   createCommandController,
 } from "@ui-sdk/react/command";
 import { CheckIcon, SearchIcon, TextCursorInputIcon } from "lucide-react";
-import { type ReactNode, type Ref, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  type ReactNode,
+  type Ref,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 
 import { CommandEmpty, CommandItem, CommandList, CommandSeparator } from "@/components/ui/command";
