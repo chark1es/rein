@@ -293,6 +293,14 @@ impl Drop for Group {
 }
 
 impl Tree {
+    /// Capture known descendants before a graceful hangup reparents them.
+    /// Kernel groups already retain membership across reparenting.
+    pub fn capture_descendants(&self) {
+        if self.group.sampled() {
+            super::lock(&self.tracked).refresh();
+        }
+    }
+
     /// Install a pre-exec hook. Only async-signal-safe calls are allowed
     /// after fork. Joining must succeed before any user code can run.
     pub fn configure(&self, command: &mut std::process::Command) -> io::Result<()> {

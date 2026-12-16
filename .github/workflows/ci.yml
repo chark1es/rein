@@ -367,6 +367,7 @@ jobs:
 
       - run: cargo test --locked -p rein-daemon --test terminal windows_interrupt_keeps_the_packaged_terminal_alive
       - name: Verify a Playwright browser and its workers in nested jobs
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $version = (Get-Content apps/ui/package.json -Raw | ConvertFrom-Json).devDependencies.'playwright-core'

@@ -2245,6 +2245,23 @@ struct GoalControlTurn {
     wire: Vec<Event>,
 }
 
+/// Stop may promote a new prompt without changing the session generation.
+/// Each promoted turn gets its own full admission window.
+#[derive(Default)]
+struct AdmissionClock(Option<(TurnId, tokio::time::Instant)>);
+
+impl AdmissionClock {
+    fn elapsed(&mut self, turn: &TurnId, now: tokio::time::Instant) -> Duration {
+        if let Some((waiting, since)) = &self.0
+            && waiting == turn
+        {
+            return now.duration_since(*since);
+        }
+        self.0 = Some((turn.clone(), now));
+        Duration::ZERO
+    }
+}
+
 /// The thread's harness session, or the fact that one is being started.
 ///
 /// Every startup gets its own generation ([`ThreadRecord::session_gen`]). A
@@ -18659,14 +18676,14 @@ impl Inner {
         // Keep the durable turn in its startup slot under host pressure.
         // No fork window, MCP token, session lock or process is held while
         // waiting. A Stop, restart or shutdown still invalidates this claim.
-        use rein_harness::resources::{Admission, session_admission};
-        let waiting_since = tokio::time::Instant::now();
-        let mut admission = session_admission(Duration::ZERO);
-        if admission == Admission::Wait {
+        use rein_harness::resources::{Admission, session_pressure};
+        if session_pressure().admission(Duration::ZERO) == Admission::Wait {
             tracing::warn!(%thread_id, "waiting for workload CPU or memory capacity");
-            while admission == Admission::Wait {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                admission = session_admission(waiting_since.elapsed());
+            let mut clock = AdmissionClock::default();
+            loop {
+                // Read system counters outside the record lock. Only decide
+                // whether this turn timed out after rechecking its identity.
+                let pressure = session_pressure();
                 let mut record = handle.lock().await;
                 if record.closed
                     || self.closed.load(Ordering::Relaxed)
@@ -18682,19 +18699,29 @@ impl Inner {
                     record.session = SessionSlot::None;
                     return;
                 };
-                if admission == Admission::LowMemory {
-                    record.session = SessionSlot::None;
-                    let end = TurnEnd::failed(
-                        "Rein waited 15 seconds for memory. This turn did not start.".into(),
-                        Some(
-                            "Close other workloads or free memory, then retry the message.".into(),
-                        ),
-                        true,
-                    );
-                    self.settle_turn_locked(&mut record, &turn_id, end).await;
-                    drop(record);
-                    self.spawn_advance(handle);
-                    return;
+                let waited = clock.elapsed(&turn_id, tokio::time::Instant::now());
+                match pressure.admission(waited) {
+                    Admission::Start => break,
+                    Admission::Wait => {
+                        drop(record);
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
+                    }
+                    Admission::LowMemory => {
+                        record.session = SessionSlot::None;
+                        let end = TurnEnd::failed(
+                            "Rein waited 15 seconds for memory. This turn did not start.".into(),
+                            Some(
+                                "Close other workloads or free memory, then retry the message."
+                                    .into(),
+                            ),
+                            true,
+                        );
+                        self.settle_turn_locked(&mut record, &turn_id, end).await;
+                        drop(record);
+                        self.spawn_advance(handle);
+                        return;
+                    }
                 }
             }
         }
@@ -26105,6 +26132,20 @@ mod tests {
     use crate::harnesses::StaticHarnessCatalog;
     use crate::journal::SqliteJournal;
     use crate::text_generation::{TextGeneration, TextGenerationError};
+
+    #[test]
+    fn a_promoted_turn_gets_its_own_admission_deadline() {
+        let mut clock = AdmissionClock::default();
+        let start = tokio::time::Instant::now();
+        let first = TurnId::new("first");
+        let next = TurnId::new("next");
+        assert_eq!(clock.elapsed(&first, start), Duration::ZERO);
+        let late = Duration::from_millis(14900);
+        assert_eq!(clock.elapsed(&first, start + late), late);
+        let promoted = start + Duration::from_secs(15);
+        assert_eq!(clock.elapsed(&next, promoted), Duration::ZERO);
+        assert_eq!(clock.elapsed(&next, promoted + late), late);
+    }
 
     /// Spawns `work` and returns when it is parked on the thread's record lock.
     ///

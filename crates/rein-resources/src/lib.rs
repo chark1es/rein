@@ -144,27 +144,34 @@ pub enum Admission {
     LowMemory,
 }
 
-fn admission(cpu_busy: bool, low_memory: bool, waited: Duration) -> Admission {
-    if (cpu_busy || low_memory) && waited < Duration::from_secs(15) {
-        Admission::Wait
-    } else if low_memory {
-        Admission::LowMemory
-    } else {
-        Admission::Start
+#[derive(Default)]
+pub struct Pressure {
+    cpu_busy: bool,
+    low_memory: bool,
+}
+
+impl Pressure {
+    pub fn admission(&self, waited: Duration) -> Admission {
+        if (self.cpu_busy || self.low_memory) && waited < Duration::from_secs(15) {
+            Admission::Wait
+        } else if self.low_memory {
+            Admission::LowMemory
+        } else {
+            Admission::Start
+        }
     }
 }
 
 /// A permanent backend error is reported by prepare, never queued forever.
-pub fn session_admission(waited: Duration) -> Admission {
+pub fn session_pressure() -> Pressure {
     let Some(Ok(device)) = DEVICE.get() else {
-        return Admission::Start;
+        return Pressure::default();
     };
-    admission(
-        BUSY.load(Ordering::Acquire),
-        device.group.pressure(device.budget)
+    Pressure {
+        cpu_busy: BUSY.load(Ordering::Acquire),
+        low_memory: device.group.pressure(device.budget)
             || platform::available().is_some_and(|available| available < device.budget.margin()),
-        waited,
-    )
+    }
 }
 
 /// Close admission and end any trees whose async supervisors are still alive.
@@ -366,6 +373,13 @@ mod tests {
 
     #[test]
     fn session_waits_are_bounded_and_cpu_alone_never_refuses_a_launch() {
+        let admission = |cpu_busy, low_memory, waited| {
+            Pressure {
+                cpu_busy,
+                low_memory,
+            }
+            .admission(waited)
+        };
         for busy in [false, true] {
             assert_eq!(admission(busy, true, Duration::ZERO), Admission::Wait);
             assert_eq!(

@@ -1106,6 +1106,12 @@ impl Session {
     /// SIGHUP/SIGTERM steps are no-ops there. Its handle kill owns a process
     /// handle rather than a bare pid, so it is untouched by this rule.
     pub async fn kill_with_grace(&self) {
+        // Own the guard before signalling. The shell's exit notification can
+        // arrive during either grace period and must not kill its jobs early.
+        let workload = lock(&self.workload).take();
+        if let Some(workload) = &workload {
+            workload.prepare_close();
+        }
         // Hang up first and wait, so the shell can run its hangup path and
         // its jobs hear SIGHUP; only then fall back to TERM and KILL for the
         // shell's group.
@@ -1125,7 +1131,7 @@ impl Session {
         // own pid on Unix, so the close never waits for the child lock the
         // reader thread may take inside `finish`'s reap.
         self.end_shell();
-        lock(&self.workload).take();
+        drop(workload);
         if let Some(pgid) = self.process_group {
             self.signals.group(pgid, Signal::Kill);
         }

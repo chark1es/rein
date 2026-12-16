@@ -80,6 +80,11 @@ impl Workload {
         Ok((command, Some(Self { tree, gate })))
     }
 
+    pub(super) fn prepare_close(&self) {
+        #[cfg(unix)]
+        self.tree.capture_descendants();
+    }
+
     pub(super) fn release(&self, child: &dyn Child) -> io::Result<()> {
         let pid = child
             .process_id()

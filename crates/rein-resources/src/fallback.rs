@@ -197,11 +197,14 @@ impl Tracked {
         (bytes, delta)
     }
 
-    pub(super) fn end(&mut self) {
-        if self.0.is_empty() {
-            return;
+    pub(super) fn refresh(&mut self) {
+        if !self.0.is_empty() {
+            self.update(&table());
         }
-        self.update(&table());
+    }
+
+    pub(super) fn end(&mut self) {
+        self.refresh();
         for p in self.0.values() {
             if p.pid > 1
                 && p.pid != std::process::id()
