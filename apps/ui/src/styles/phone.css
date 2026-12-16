@@ -643,6 +643,16 @@
   .q-ph-text textarea::placeholder {
     color: var(--fg-3);
   }
+  /* A plain placeholder ("Reply to Codex", a reason the box is off) stays on
+     one line and ends in an ellipsis, so the empty pill is one row in every
+     language and at 320 px. An offered suggestion wraps instead: it is laid
+     out like the words it would become. */
+  .q-ph-text textarea:placeholder-shown:not([data-suggestion]),
+  .q-ph-text textarea:not([data-suggestion])::placeholder {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
   /* Focus shows on the pill's edge, as the desktop composer's does, not as a
      square ring inside it. */
   .q-ph-text textarea:focus-visible {

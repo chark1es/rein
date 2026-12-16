@@ -42,6 +42,7 @@ import { sendAsSideChat } from "@/features/sideChats/composerSideChat";
 import {
   clampToLines,
   placeholderHeight,
+  placeholderWidth,
   suggestionKeyAction,
   suggestionToAccept,
   useOfferedSuggestion,
@@ -103,6 +104,7 @@ import {
   boxMetrics,
   type PhoneBoxWidth,
   phoneBoxCap,
+  phoneBoxLine,
   phoneRowExpanded,
   resizedCompactWidth,
   unwrappedWidth,
@@ -462,32 +464,41 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const phoneExpandedRef = useRef(false);
   /** The text's width in the one-row slot, measured while the row is one. */
   const compactWidth = useRef(0);
-  /** The text that last expanded the row. */
+  /** The text (or offered suggestion) that last expanded the row. */
   const expandedFor = useRef<string | null>(null);
   const layoutPhoneRow = (element: HTMLTextAreaElement) => {
     const { lineHeight, padX, padY } = boxMetrics(element);
     const expanded = phoneExpandedRef.current;
     if (!expanded) compactWidth.current = Math.max(0, element.clientWidth - padX);
-    const contentHeight = element.scrollHeight - padY;
+    // An offered suggestion counts as the text it would become, as in T3: a
+    // short one keeps the row, a long one expands it. A plain placeholder
+    // never does.
+    const empty = element.value.length === 0;
+    const offered = empty && suggestionShown.current && element.placeholder.length > 0;
+    const contentHeight = (offered ? placeholderHeight(element) : element.scrollHeight) - padY;
     // The unwrapped width only matters for one line in the expanded row:
     // text that wraps (or a long paste) is decided by its height alone, and
     // the measurement is skipped rather than run for nothing.
-    const needsWidth =
-      expanded && element.value.length > 0 && !wrapsByHeight(contentHeight, lineHeight);
+    const needsWidth = expanded && (!empty || offered) && !wrapsByHeight(contentHeight, lineHeight);
     const next = phoneRowExpanded({
-      hasText: element.value.length > 0,
+      hasText: !empty || offered,
       expanded,
       lineHeight,
       contentHeight,
-      naturalWidth: needsWidth ? unwrappedWidth(element) : 0,
+      naturalWidth: needsWidth
+        ? offered
+          ? placeholderWidth(element)
+          : unwrappedWidth(element)
+        : 0,
       compactWidth: compactWidth.current,
     });
     if (next === expanded) return;
     // Belt and braces: a text that just expanded the row never collapses it
     // again by itself, so a measurement that disagrees between the two
     // layouts can't make them trade places.
-    if (!next && expandedFor.current === element.value) return;
-    expandedFor.current = next ? element.value : null;
+    const shown = empty ? (offered ? `\u0000${element.placeholder}` : "") : element.value;
+    if (!next && expandedFor.current === shown) return;
+    expandedFor.current = next ? shown : null;
     phoneExpandedRef.current = next;
     setPhoneExpanded(next);
   };
@@ -497,10 +508,16 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     if (!element) return;
     element.style.height = "auto";
     // An empty box showing a suggestion is as tall as the suggestion's words.
+    // On a phone an empty box with a plain placeholder is one line, however
+    // a browser measures a placeholder that would wrap (it is cut with an
+    // ellipsis instead).
+    const empty = element.value.length === 0;
     const shown =
-      element.value.length === 0 && suggestionShown.current
+      empty && suggestionShown.current
         ? Math.max(element.scrollHeight, placeholderHeight(element))
-        : element.scrollHeight;
+        : empty && isPhone
+          ? phoneBoxLine(element)
+          : element.scrollHeight;
     if (isPhone) layoutPhoneRow(element);
     element.style.height = `${Math.min(shown, boxCap(element, isPhone))}px`;
   };
@@ -560,6 +577,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // fills in. Measured against the box once it is laid out, and again when the
   // screen turns.
   const [phoneGhost, setPhoneGhost] = useState<string | null>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the layout changes the box's width, which the words are cut for.
   useLayoutEffect(() => {
     const words = suggestion.text;
     const element = ref.current;
@@ -571,7 +589,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     measure();
     window.addEventListener("resize", measure);
     return () => window.removeEventListener("resize", measure);
-  }, [isPhone, suggestion.text]);
+  }, [isPhone, suggestion.text, phoneExpanded]);
+  // The cut words are the placeholder the layout rule measures.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: autosize reads the box itself; the ghost text is what changed.
+  useLayoutEffect(() => {
+    if (isPhone) autosize();
+  }, [phoneGhost]);
   const suggestionAnnouncement = useSuggestionAnnouncement(suggestion, announceWords);
   // biome-ignore lint/correctness/useExhaustiveDependencies: the box resizes whenever the offered words change.
   useEffect(() => {

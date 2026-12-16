@@ -17,7 +17,9 @@ rounded box floating over the bottom of the thread, which fades into the page ab
 ending at a line; the last message stays readable above it.
 
 - **One row** while the text fits on a line, and while the box is empty: **+** (attach), the box,
-  the model as its harness's logo, the microphone and **Send**.
+  the model as its harness's logo, the microphone and **Send**. A placeholder too long for the row
+  ends in an ellipsis rather than making the empty box taller. An offered suggestion counts as the
+  words it would become: a short one keeps the one row, one that wraps brings the two rows.
 - **Two rows** once the text wraps: the text takes the whole width on top, up to four lines and
   then it scrolls, and a row of controls sits under it: **+** and **Enhance prompt** on the left;
   the model with its name, the permission mode as its glyph, the microphone and **Send** on the

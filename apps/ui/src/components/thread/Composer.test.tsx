@@ -3857,6 +3857,79 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
     expect(screen.queryByRole("menuitemradio", { name: "Plan" })).toBeNull();
   });
 
+  it("keeps an empty box one line high however its placeholder would wrap", () => {
+    // A browser counts a placeholder that wraps in an empty box's height.
+    vi.spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get").mockImplementation(function (
+      this: HTMLTextAreaElement,
+    ) {
+      return this.value.length === 0 ? 44 : Math.max(1, this.value.split("\n").length) * 22;
+    });
+    const view = renderComposer();
+    runAnimationFrames();
+    expect(textarea().placeholder).toBe("Reply to Claude Code");
+    expect(textarea().hasAttribute("data-suggestion")).toBe(false);
+    expect(textarea().style.height).toBe("22px");
+    expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+  });
+
+  describe("with a suggestion offered in the empty box", () => {
+    /** 8 px a character; the one-row slot is 200 px wide, wrapped text 380 px. */
+    const widthOf = (box: HTMLTextAreaElement) => {
+      const set = Number.parseFloat(box.style.width);
+      if (Number.isFinite(set) && set > 0) return set;
+      return box.closest(".q-ph-pill")?.hasAttribute("data-expanded") ? 380 : 200;
+    };
+    const offering = (text: string): Partial<ThreadSummary> => ({
+      ...idle,
+      suggested_prompt: { text, turn_id: "turn_9" },
+    });
+
+    beforeEach(() => {
+      resetDismissedSuggestions();
+      vi.spyOn(HTMLTextAreaElement.prototype, "getBoundingClientRect").mockImplementation(function (
+        this: HTMLTextAreaElement,
+      ) {
+        return { width: widthOf(this), height: 22 } as DOMRect;
+      });
+      vi.spyOn(HTMLTextAreaElement.prototype, "clientWidth", "get").mockImplementation(function (
+        this: HTMLTextAreaElement,
+      ) {
+        return widthOf(this);
+      });
+      vi.spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get").mockImplementation(function (
+        this: HTMLTextAreaElement,
+      ) {
+        return Math.max(1, Math.ceil((this.value.length * 8) / widthOf(this))) * 22;
+      });
+      vi.spyOn(HTMLTextAreaElement.prototype, "scrollWidth", "get").mockImplementation(function (
+        this: HTMLTextAreaElement,
+      ) {
+        return this.style.whiteSpace === "pre" ? this.value.length * 8 : widthOf(this);
+      });
+    });
+
+    it("keeps one row for a short one", () => {
+      const view = renderComposer(offering("Run the full test suite"));
+      runAnimationFrames();
+      expect(textarea().getAttribute("data-suggestion")).toBe("");
+      expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+    });
+
+    it("expands for one that wraps, like the words it would become", () => {
+      const long = "Run the full test suite again and fix whatever breaks first";
+      const view = renderComposer(offering(long));
+      runAnimationFrames();
+      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+      // Laid out again at the full width, the words still wrap: it stays.
+      runAnimationFrames();
+      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+      // A short reply typed over it decides the layout again.
+      fireEvent.change(textarea(), { target: { value: "ok" } });
+      runAnimationFrames();
+      expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+    });
+  });
+
   it("stays one row for an empty box", () => {
     const view = renderComposer();
     fireEvent.change(textarea(), { target: { value: "a\nb" } });

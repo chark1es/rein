@@ -13322,7 +13322,13 @@ stop a turn or change the model, and its layout shifted as text came and went.
   focus, and collapses only when the text, laid out on one line, is at least 8 px narrower than the
   one-row slot it was measured in, so the two layouts cannot trade places at the boundary. As a
   last guard, a text that just expanded the row never collapses it by itself. The layouts are one
-  grid, so the box is never remounted and keeps focus, selection and IME state.
+  grid, so the box is never remounted and keeps focus, selection and IME state. An offered
+  suggestion is measured as the text it would become, as T3 does, so a long one expands the row;
+  a plain placeholder stays one line with an ellipsis, so the empty pill is one row at 320 px and in
+  every language. The rule is decided again whenever the box's width changes without its text (the
+  screen turns, the microphone widens while it listens): under wrapped text the hidden one-row slot
+  moves by the same amount as the row, and a width change caused by the switch itself is only
+  noted.
 - **Send is always in its slot**, a 30 px circle in a 44 px target: faint when there is nothing to
   send, the accent when there is, with the queue, steer, goal or save glyph the desktop button
   shows.

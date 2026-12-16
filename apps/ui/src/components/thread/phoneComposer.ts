@@ -21,12 +21,16 @@ export const COLLAPSE_SLACK = 8;
 const FALLBACK_LINE = 22;
 
 export type PhoneRowMeasure = {
-  /** The box holds text (an empty box, even showing a suggestion, stays one row). */
+  /**
+   * The box holds text, or offers a suggestion in its place (as in T3, an
+   * offered suggestion is laid out like the text it would become). An empty
+   * box with a plain placeholder always stays one row.
+   */
   hasText: boolean;
   /** Whether the row is expanded now. */
   expanded: boolean;
   lineHeight: number;
-  /** The text's height in the box at its current width, without padding. */
+  /** The text's (or the suggestion's) height at the box's width, without padding. */
   contentHeight: number;
   /** The text's width laid out on one line, without padding (0 when unknown). */
   naturalWidth: number;
@@ -92,6 +96,12 @@ export function boxMetrics(element: HTMLTextAreaElement): {
     padX: px(style.paddingLeft) + px(style.paddingRight),
     padY: px(style.paddingTop) + px(style.paddingBottom),
   };
+}
+
+/** One line and the box's padding: an empty phone box's height. */
+export function phoneBoxLine(element: HTMLTextAreaElement): number {
+  const { lineHeight, padY } = boxMetrics(element);
+  return lineHeight + padY;
 }
 
 /** The tallest the phone box grows: four lines and its padding. */
