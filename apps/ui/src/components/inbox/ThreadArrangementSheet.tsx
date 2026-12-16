@@ -1,5 +1,4 @@
 import { ChevronDownIcon, GripVerticalIcon } from "lucide-react";
-import { moveClosed } from "@/lib/threadMenu";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
@@ -9,7 +8,6 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
-
 import { Sheet, SheetClose, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { closeArrange, useArrangeOpen } from "@/features/threads/arrange";
 import { useThreadSettings } from "@/features/threads/settings";
@@ -36,6 +34,7 @@ import {
   orderAfterMove,
   planDrop,
 } from "@/lib/threadDrop";
+import { moveClosed } from "@/lib/threadMenu";
 import { cn } from "@/lib/utils";
 
 type Section = "pinned" | "active" | "snoozed" | "settled";

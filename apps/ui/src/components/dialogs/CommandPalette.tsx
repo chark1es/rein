@@ -602,14 +602,23 @@ export function CommandPalette() {
               }),
             ]
           : []),
-        ...(!moveClosed(current) ? [paletteRow({
-          key: "pin",
-          row: currentMenu?.pin === "unpin" ? item("unpin") : item("pin"),
-          synonyms: "pin unpin keep top",
-          icon: currentMenu?.pin === "unpin" ? <PinOffIcon aria-hidden /> : <PinIcon aria-hidden />,
-          command: "thread.pin",
-          onSelect: () => close(() => togglePin(current.thread_id)),
-        })] : []),
+        ...(!moveClosed(current)
+          ? [
+              paletteRow({
+                key: "pin",
+                row: currentMenu?.pin === "unpin" ? item("unpin") : item("pin"),
+                synonyms: "pin unpin keep top",
+                icon:
+                  currentMenu?.pin === "unpin" ? (
+                    <PinOffIcon aria-hidden />
+                  ) : (
+                    <PinIcon aria-hidden />
+                  ),
+                command: "thread.pin",
+                onSelect: () => close(() => togglePin(current.thread_id)),
+              }),
+            ]
+          : []),
         paletteRow({
           key: "settle",
           row: currentMenu?.settle === "unsettle" ? item("unsettle") : item("settle"),

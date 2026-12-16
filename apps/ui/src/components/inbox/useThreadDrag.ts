@@ -24,7 +24,6 @@
  * pointer, unmounting) cancels, through the shared drag session.
  */
 
-import { moveClosed } from "@/lib/threadMenu";
 import {
   type PointerEvent as ReactPointerEvent,
   type RefObject,
@@ -54,6 +53,7 @@ import {
   resolveSweepKeys,
   slotAt,
 } from "@/lib/threadDrop";
+import { moveClosed } from "@/lib/threadMenu";
 
 /** How far the pointer moves before a press becomes a drag (T3's activation distance). */
 const DRAG_DISTANCE = 4;

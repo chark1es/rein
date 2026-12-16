@@ -1,5 +1,4 @@
 import { useEffect } from "react";
-import { moveClosed } from "@/lib/threadMenu";
 import { openGuestShare } from "@/features/guest/guestStore";
 import { focusTerminalControls } from "@/features/terminal/focus-controls";
 import { openThreadFind } from "@/features/threadFind/store";
@@ -51,6 +50,7 @@ import {
   wakeThread,
 } from "@/lib/store/appStore";
 import { resetAppearance } from "@/lib/theme/appearance";
+import { moveClosed } from "@/lib/threadMenu";
 import { releaseUndoShortcut, undoClaimsShortcut, undoLatestThreadAction } from "@/lib/threadUndo";
 
 function isTypingTarget(target: EventTarget | null): boolean {

@@ -103,9 +103,16 @@ describe("planBulk", () => {
       { now: NOW },
     );
 
-  it("leaves closed source copies out of pin and unpin",()=>{
-    const move={id:"m",name:"Studio",computer:"studio",project_id:"repo"};
-    const result=plan([idle({thread_id:"a",computer_move:{...move,phase:{state:"departing"}}}),idle({thread_id:"b",pinned:true,computer_move:{...move,phase:{state:"departed",thread_id:"there"}}})]);
+  it("leaves closed source copies out of pin and unpin", () => {
+    const move = { id: "m", name: "Studio", computer: "studio", project_id: "repo" };
+    const result = plan([
+      idle({ thread_id: "a", computer_move: { ...move, phase: { state: "departing" } } }),
+      idle({
+        thread_id: "b",
+        pinned: true,
+        computer_move: { ...move, phase: { state: "departed", thread_id: "there" } },
+      }),
+    ]);
     expect(result.pin).toEqual([]);
     expect(result.unpin).toEqual([]);
   });

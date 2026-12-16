@@ -515,20 +515,34 @@ describe("ThreadRow on a daemon with thread lifecycle", () => {
     );
   }
 
-  it.each(["departing","departed"] as const)("disables source pin and group actions when %s", async (state) => {
-    const initial=getState();
-    store.setState({...initial, focus:"local", threadGroups:true});
-    try {
-      renderRow({pinned:state==="departed",computer_move:{id:"move",name:"Studio",computer:"studio",project_id:"repo",phase: state==="departed"?{state,thread_id:"next"}:{state}}});
-      await act(async()=>{fireEvent.contextMenu(screen.getByRole("option"));});
-      for (const name of [/pin thread/i,/Add to group/]) {
-        expect(screen.getByRole("menuitem",{name}).getAttribute("aria-disabled")).toBe("true");
+  it.each(["departing", "departed"] as const)(
+    "disables source pin and group actions when %s",
+    async (state) => {
+      const initial = getState();
+      store.setState({ ...initial, focus: "local", threadGroups: true });
+      try {
+        renderRow({
+          pinned: state === "departed",
+          computer_move: {
+            id: "move",
+            name: "Studio",
+            computer: "studio",
+            project_id: "repo",
+            phase: state === "departed" ? { state, thread_id: "next" } : { state },
+          },
+        });
+        await act(async () => {
+          fireEvent.contextMenu(screen.getByRole("option"));
+        });
+        for (const name of [/pin thread/i, /Add to group/]) {
+          expect(screen.getByRole("menuitem", { name }).getAttribute("aria-disabled")).toBe("true");
+        }
+      } finally {
+        cleanup();
+        store.setState(initial);
       }
-    } finally {
-      cleanup();
-      store.setState(initial);
-    }
-  });
+    },
+  );
 
   it("has no hover Settle on a working row, but its menu still offers Settle", async () => {
     renderRow({ working: true, section: "working", agent_state: "thinking" });

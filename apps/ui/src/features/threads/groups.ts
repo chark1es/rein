@@ -8,10 +8,9 @@
  * group is one request per computer that has a member. Every reply's rows
  * arrive as ordinary `thread_upserted` events.
  */
-import { moveClosed } from "@/lib/threadMenu";
+
 import { useMemo, useSyncExternalStore } from "react";
 import type { ContinueInto } from "@/features/newThread/continueAfterAdd";
-
 import type { ThreadGroup, ThreadId, ThreadSummary } from "@/gen";
 import { useInboxInput } from "@/hooks/use-inbox-input";
 import { toProtoError } from "@/lib/client/errors";
@@ -49,6 +48,7 @@ import {
   newGroup,
   staleGroupNames,
 } from "@/lib/threadGroups";
+import { moveClosed } from "@/lib/threadMenu";
 import { showUndoNotices, type UndoEntry } from "@/lib/threadUndo";
 import { pushToast } from "@/lib/toast";
 import { draftGroupDropped } from "./draftGroupDrop";
