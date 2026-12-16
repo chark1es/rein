@@ -162,8 +162,16 @@ impl HarnessFiles {
             Some(saved),
             Some(updated),
             self.restrict,
+            false,
         );
-        changes.push(kind, &path, Some(current), Some(content), self.restrict);
+        changes.push(
+            kind,
+            &path,
+            Some(current),
+            Some(content),
+            self.restrict,
+            false,
+        );
         changes.apply(|| Ok(())).map(drop)
     }
 
@@ -191,7 +199,7 @@ impl HarnessFiles {
         let digest = hex::encode(Sha256::digest(&text));
         let retired = dir.join(format!("{}-retired-{digest}.json", kind.slug()));
         let before = read(&retired).map_err(|_| failure(kind, "cannot read a retired backup"))?;
-        changes.push(kind, &retired, before, Some(text), self.restrict);
+        changes.push(kind, &retired, before, Some(text), self.restrict, true);
         changes.notices.push((kind, reason.note()));
         Ok(())
     }
@@ -366,13 +374,21 @@ impl HarnessFiles {
                 .map_err(|error| edit_error(kind, file, error))?;
             edits.push((path, current[i].take(), content));
         }
+        let adopting = active.is_none();
         if route.is_some() {
             let text = serde_json::to_string(&backup)
                 .map_err(|_| failure(kind, "cannot save the sign-in backup"))?;
-            changes.push(kind, &backup_path, saved.clone(), Some(text), self.restrict);
+            changes.push(
+                kind,
+                &backup_path,
+                saved.clone(),
+                Some(text),
+                self.restrict,
+                adopting,
+            );
         }
         for (path, before, after) in edits {
-            changes.push(kind, path, before, after, self.restrict);
+            changes.push(kind, path, before, after, self.restrict, adopting);
         }
         if pause {
             changes.push(
@@ -381,6 +397,7 @@ impl HarnessFiles {
                 saved,
                 Some(PAUSED.into()),
                 self.restrict,
+                false,
             );
         } else if route.is_none() {
             changes.retire(kind, &backup_path, saved, self.restrict);

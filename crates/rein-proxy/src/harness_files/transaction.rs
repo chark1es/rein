@@ -36,8 +36,9 @@ impl Changes {
         before: Option<String>,
         after: Option<String>,
         restrict: Restrict,
+        adopting: bool,
     ) {
-        if before != after || !private(path) {
+        if before != after || (before.is_some() && !can_skip_unchanged(mode(path), adopting)) {
             self.edits.push(Change {
                 kind,
                 path: path.into(),
@@ -57,7 +58,7 @@ impl Changes {
     ) {
         // Replace the original atomically before committing the toggle. If
         // metadata fails, reverse-order rollback reactivates it first.
-        self.push(kind, path, before, Some(RETIRED.into()), restrict);
+        self.push(kind, path, before, Some(RETIRED.into()), restrict, false);
         self.retired.push(Change {
             kind,
             path: path.into(),
@@ -106,16 +107,34 @@ impl Changes {
     }
 }
 
-fn private(path: &Path) -> bool {
+// On Windows we have no Unix mode to check. Stage even byte-identical
+// files on first adoption so restrict() installs the daemon's private ACL.
+fn can_skip_unchanged(mode: Option<u32>, adopting: bool) -> bool {
+    mode.map_or(!adopting, |mode| mode & 0o777 == 0o600)
+}
+
+#[test]
+fn unverified_windows_acl_requires_a_restricted_write_on_adoption() {
+    assert!(!can_skip_unchanged(None, true));
+    assert!(can_skip_unchanged(None, false));
+    assert!(can_skip_unchanged(Some(0o600), true));
+    assert!(!can_skip_unchanged(Some(0o644), false));
+}
+
+fn mode(path: &Path) -> Option<u32> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::symlink_metadata(path).is_ok_and(|m| m.permissions().mode() & 0o777 == 0o600)
+        Some(
+            fs::symlink_metadata(path)
+                .map(|m| m.permissions().mode())
+                .unwrap_or_default(),
+        )
     }
     #[cfg(not(unix))]
     {
         let _ = path;
-        true
+        None
     }
 }
 
