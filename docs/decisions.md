@@ -13316,7 +13316,7 @@ sidebar beside them.
   Usage and Settings; the phone keeps Inbox, PRs, Usage, Hosts and Settings.
 - **Settings → Memory is the way in.** Its "Open Memory" button opens the memory list; it moves
   from the bottom of the page (under Storage) to the top, above the settings, since it is now the
-  only button that leads there. The ⌘K
+  main way there (a thread's memory panel still links to it). The ⌘K
   "Memory" row stays as a search result (still only while memory is on) and opens the same page.
   Thread links, the memory notification and deep links are unchanged.
 - **The memory pages are Settings pages.** `isSettingsRoute` in `lib/router.ts` names every route

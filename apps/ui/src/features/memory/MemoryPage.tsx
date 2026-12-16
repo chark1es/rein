@@ -2,7 +2,12 @@ import { BookMarkedIcon, ChevronDownIcon, PinIcon, PlusIcon, SearchIcon } from "
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { PhoneBackButton, PhoneLargeTitle, PhoneNavButton } from "@/components/shell/PhoneNav";
+import {
+  PhoneBackButton,
+  PhoneLargeTitle,
+  PhoneNavButton,
+  PhoneSettingsBack,
+} from "@/components/shell/PhoneNav";
 import { Button } from "@/components/ui/button";
 import {
   Menu,
@@ -97,7 +102,8 @@ function MemoryUnavailable({ kind }: { kind: "off" | "unsupported" | "error" }) 
     <main className="q-main" aria-label={t("title")}>
       {isPhone ? (
         <div className="q-ph-nav">
-          <MemorySettingsBack />
+          {/* A daemon without memory has no Settings → Memory page to return to. */}
+          {kind === "unsupported" ? <PhoneSettingsBack /> : <MemorySettingsBack />}
           <span className="ttl" />
           <span />
         </div>

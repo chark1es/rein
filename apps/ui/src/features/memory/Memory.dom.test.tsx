@@ -6,6 +6,7 @@ import type { MemoryPatch, MemoryRequest, ResponseBody } from "@/gen";
 import { clientProto, ReinRequestError } from "@/lib/client/errors";
 import { MockMemory } from "@/lib/client/mockMemory";
 import { ensureNamespaces } from "@/lib/i18n";
+import { SETTINGS_ROUTE } from "@/lib/router";
 
 const navigate = vi.fn();
 
@@ -34,7 +35,7 @@ import {
 } from "./store";
 import { ThreadMemoryPanel } from "./ThreadMemory";
 
-await ensureNamespaces(["memory"]);
+await ensureNamespaces(["memory", "sidebar"]);
 
 let backend: MockMemory;
 let requests: MemoryRequest[];
@@ -190,6 +191,17 @@ describe("the Memory page on a phone", () => {
       surface: "settings",
       path: "/settings/memory",
     });
+  });
+
+  it("goes back to Settings itself on a daemon without memory", async () => {
+    setMemoryRequesterForTests(() =>
+      Promise.reject(new ReinRequestError(clientProto("unsupported", "memoryUnsupported"))),
+    );
+    render(<MemoryPage path="/memory" />);
+    await screen.findByText("This daemon has no memory");
+    expect(screen.queryByRole("button", { name: "Memory settings" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Back to Settings" }));
+    expect(navigate).toHaveBeenCalledWith(SETTINGS_ROUTE);
   });
 
   it("goes back to the list from a memory's detail", async () => {
