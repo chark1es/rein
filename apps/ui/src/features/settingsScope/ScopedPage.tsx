@@ -1,3 +1,4 @@
+import { Fragment } from "react";
 import { useTranslation } from "react-i18next";
 
 import { bringMachineToFront, useApp } from "@/lib/store/appStore";
@@ -37,7 +38,8 @@ export function ScopedPage({
   if (scope.scope.kind === "all" && scope.computers.length > 1) return <ChooseComputer />;
   const target = scope.targets[0] ?? null;
   if (frontOnly && target && !target.front) return <FrontOnly computer={target} />;
-  return <>{children}</>;
+  // A page of its own per computer: nothing it holds carries to another one.
+  return <Fragment key={target?.key ?? ""}>{children}</Fragment>;
 }
 
 /** A per-computer part inside a page edited together (the worktree list, CLIProxyAPI). */

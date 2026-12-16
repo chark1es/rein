@@ -7,7 +7,8 @@ import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
 import type { OnePasswordStatus, SecretReferenceCheck, SecretsStatus } from "@/gen";
 import { errorWords, ReinRequestError } from "@/lib/client/errors";
 import { openExternalUrl } from "@/lib/platform/openExternal";
-import { getClient, useApp } from "@/lib/store/appStore";
+import { useScopeComputer } from "@/features/settingsScope/scope";
+import type { ReinClient } from "@/lib/client/client";
 
 const CLI_INSTALL_URL = "https://developer.1password.com/docs/cli/get-started/";
 /** Reference syntax, the same in every language. */
@@ -36,16 +37,18 @@ function words(error: unknown): string {
  */
 export function SecretsSettings() {
   const { t } = useTranslation("secrets");
-  const focus = useApp((state) => state.focus);
+  // The computer Settings shows (ADR-159); Settings remounts the page for another.
+  const client = useScopeComputer()?.client ?? null;
   const [status, setStatus] = useState<SecretsStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
+    if (!client) return;
     setLoading(true);
     setError(null);
     try {
-      const response = await getClient().request(
+      const response = await client.request(
         { type: "get_secrets_status" },
         { timeoutMs: SECRET_STATUS_TIMEOUT_MS },
       );
@@ -56,12 +59,11 @@ export function SecretsSettings() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [client]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: read again for each computer brought to the front.
   useEffect(() => {
     void load();
-  }, [load, focus]);
+  }, [load]);
 
   return (
     <div className="q-form">
@@ -103,7 +105,7 @@ export function SecretsSettings() {
       <div className="q-group">
         <h2>{t("settings.references")}</h2>
         <p className="desc">{t("settings.referencesBody")}</p>
-        <ReferenceTest disabled={!status} />
+        {client ? <ReferenceTest client={client} disabled={!status} /> : null}
       </div>
 
       <div className="q-group">
@@ -217,7 +219,7 @@ function OnePasswordRows({ status }: { status: OnePasswordStatus }) {
   );
 }
 
-function ReferenceTest({ disabled }: { disabled: boolean }) {
+function ReferenceTest({ client, disabled }: { client: ReinClient; disabled: boolean }) {
   const { t } = useTranslation("secrets");
   const [reference, setReference] = useState("");
   const [busy, setBusy] = useState(false);
@@ -230,7 +232,7 @@ function ReferenceTest({ disabled }: { disabled: boolean }) {
     setBusy(true);
     setResult(null);
     try {
-      const response = await getClient().request(
+      const response = await client.request(
         { type: "check_secret_reference", reference: trimmed },
         { timeoutMs: SECRET_CHECK_TIMEOUT_MS },
       );

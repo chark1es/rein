@@ -58,7 +58,8 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
 });
 
 const { ensureNamespaces } = await import("@/lib/i18n");
-await ensureNamespaces(["settings", "common", "shell"]);
+await ensureNamespaces(["settings", "common", "shell", "secrets"]);
+const { SecretsSettings } = await import("@/features/secrets/SecretsSettings");
 const { AutoSettleSettings } = await import("@/features/threads/ThreadSettings");
 const { AutoResumeSettings } = await import("@/features/usage/AutoResumeSettings");
 const { resetScopedResourcesForTests } = await import("./resource");
@@ -269,5 +270,19 @@ describe("Settings → Auto-resume under the Settings scope", () => {
     expect(sets(atlas, "set_auto_resume_policy")).toHaveLength(1);
     // The count read with the policy is never sent back.
     expect(sets(orion, "set_auto_resume_policy")[0]?.policy).not.toHaveProperty("observed");
+  });
+});
+
+describe("Settings → Secrets, which each computer keeps for itself", () => {
+  it("reads the chosen computer's secrets, not the one in front", async () => {
+    const atlas = daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    act(() => setSettingsScope({ kind: "computer", key: "orion", name: "orion" }));
+    render(<SecretsSettings />);
+    await waitFor(() =>
+      expect(orion.sent.map((body) => body.type)).toContain("get_secrets_status"),
+    );
+    expect(atlas.sent).toEqual([]);
+    expect(fake.getClient).not.toHaveBeenCalled();
   });
 });

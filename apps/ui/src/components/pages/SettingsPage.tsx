@@ -1156,7 +1156,7 @@ export const SCOPED_SECTIONS: Partial<Record<string, { kind: ScopedPageKind; fro
     projects: { kind: "each", frontOnly: true },
     schedules: { kind: "each", frontOnly: true },
     forges: { kind: "each", frontOnly: true },
-    secrets: { kind: "each", frontOnly: true },
+    secrets: { kind: "each" },
     access: { kind: "each", frontOnly: true },
   };
 
