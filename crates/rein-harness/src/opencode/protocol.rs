@@ -605,10 +605,7 @@ impl OpenCodeParser {
         }
 
         self.state = AgentState::Error;
-        let message = error["message"]
-            .as_str()
-            .or_else(|| error.as_str())
-            .unwrap_or("opencode reported an error");
+        let message = crate::context::provider_error(error, "opencode reported an error");
         let status = error["status"].as_u64();
         let retryable = status
             .map(|status| status >= 500 || status == 408 || status == 429)
@@ -616,7 +613,7 @@ impl OpenCodeParser {
         let usage = self.finish_turn(TurnStatus::Failed, created);
         vec![
             HarnessEvent::Error {
-                message: truncate_chars(message, OUTPUT_PREVIEW_CHARS),
+                message: truncate_chars(&message, OUTPUT_PREVIEW_CHARS),
                 retryable,
             },
             HarnessEvent::TurnCompleted {

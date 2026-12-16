@@ -1498,10 +1498,7 @@ fn resolve_response(pending: &Pending, value: &Value) {
         return;
     };
     if let Some(error) = value.get("error") {
-        let message = error["message"]
-            .as_str()
-            .unwrap_or("unspecified JSON-RPC error")
-            .to_string();
+        let message = crate::context::provider_error(error, "unspecified JSON-RPC error");
         let _ = sender.send(Err((error["code"].as_i64(), message)));
     } else {
         let _ = sender.send(Ok(value.get("result").cloned().unwrap_or(Value::Null)));

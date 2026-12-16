@@ -314,11 +314,12 @@ impl CodexParser {
     }
 
     fn on_error(&mut self, params: &Value) -> Vec<HarnessEvent> {
-        let message = params["error"]["message"]
-            .as_str()
-            .unwrap_or("codex reported an error")
-            .to_string();
+        let message = crate::context::provider_error(&params["error"], "codex reported an error");
         let retryable = params["willRetry"].as_bool().unwrap_or(false);
+        if retryable && crate::is_context_overflow(&message) {
+            // Codex owns this retry. A terminal refusal follows if it fails.
+            return Vec::new();
+        }
         if let Some(signal) = limit::detect_limit(&message, Utc::now()) {
             if self.limit_seen {
                 return Vec::new();
@@ -584,7 +585,10 @@ impl CodexParser {
     fn on_turn_completed(&mut self, params: &Value) -> Vec<HarnessEvent> {
         let turn = &params["turn"];
         let status_text = turn["status"].as_str().unwrap_or("failed");
-        let error_message = turn["error"]["message"].as_str().map(str::to_string);
+        let error_message = turn
+            .get("error")
+            .filter(|error| !error.is_null())
+            .map(|error| crate::context::provider_error(error, ""));
         let duration_ms = turn["durationMs"]
             .as_u64()
             .or_else(|| duration_from_timestamps(turn))

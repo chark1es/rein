@@ -35,6 +35,8 @@ mod attachments;
 mod claude_code;
 mod codex;
 pub mod commands;
+mod context;
+pub use context::is_context_overflow;
 mod controls;
 mod fake;
 mod goals;

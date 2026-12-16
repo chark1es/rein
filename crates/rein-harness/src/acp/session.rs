@@ -989,7 +989,17 @@ impl HarnessSession for AcpSession {
                     let exit = exit
                         .as_ref()
                         .map(|report| exit_detail(&policy.label, &report.status, &report.stderr));
-                    let mut detail = error.to_string();
+                    let mut detail = match &error {
+                        AcpError::Rpc {
+                            data: Some(data), ..
+                        } if crate::is_context_overflow(&crate::context::provider_error(
+                            data, "",
+                        )) =>
+                        {
+                            "Context window exceeded".to_owned()
+                        }
+                        _ => error.to_string(),
+                    };
                     match &exit {
                         // The exit report is this death's specific account: it
                         // wins over the generic close notice even when its text
