@@ -890,7 +890,7 @@ export function MemoryPage({ path }: { path: string }) {
     <LazyMainPage
       pane={memory}
       props={{ path }}
-      label={t("footer.memory")}
+      label={t("settingsNav.sections.memory")}
       skeleton={<ListPageArriving />}
     />
   );
