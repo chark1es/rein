@@ -2629,7 +2629,7 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
    the meta names the failure in the usual meta colour. A real error of the
    turn keeps its own loud row. */
 .q-tool[data-failed] .st {
-  color: color-mix(in oklch, var(--danger) 55%, var(--fg-3));
+  color: color-mix(in srgb, var(--danger) 60%, transparent);
 }
 .q-tool .add {
   color: var(--add-tx);

@@ -10,8 +10,7 @@ use rein_harness::{FakeHarness, Harness, HarnessEvent};
 use rein_protocol::{
     AgentState, HarnessKind, HostId, RuntimeMode, ScheduleRun, ScheduleRunOutcome, SubagentBudget,
     SubagentContext, SubagentCredential, SubagentId, SubagentIsolation, SubagentState,
-    SubagentView, ThreadId, TrackedWorktree, WorktreeAccess,
-    WorktreeOrigin, WorktreeStatus,
+    SubagentView, ThreadId, TrackedWorktree, WorktreeAccess, WorktreeOrigin, WorktreeStatus,
 };
 use serde_json::json;
 
@@ -1701,8 +1700,7 @@ fn erroring_turn() -> FakeHarness {
 async fn an_error_during_a_turn_keeps_the_worktree_busy() {
     let fixture = Fixture::new();
     let linked = fixture.add_worktree("wt-error", "error-branch");
-    let (tracker, threads, _subagents) =
-        managers(&fixture, vec![Arc::new(erroring_turn())]).await;
+    let (tracker, threads, _subagents) = managers(&fixture, vec![Arc::new(erroring_turn())]).await;
     let thread = start_thread(&threads, &linked, "hit the error").await;
 
     let mut title = None;
