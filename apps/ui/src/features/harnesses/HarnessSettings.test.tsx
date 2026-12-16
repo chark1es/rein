@@ -156,6 +156,8 @@ const fleet = vi.hoisted(() => ({
   retryMachine: vi.fn(),
   loadMachine: vi.fn((_key: string) => Promise.resolve(true)),
   scopes: [] as Array<ReadonlySet<string> | null>,
+  /** "scope" and "watch" calls, in the order the page makes them. */
+  calls: [] as string[],
 }));
 vi.mock("./fleetHarnessStore", async (original) => {
   const real = await original<typeof import("./fleetHarnessStore")>();
@@ -167,7 +169,10 @@ vi.mock("./fleetHarnessStore", async (original) => {
     providersSignature: () => "",
     updatableOn: real.updatableOn,
     useFleetProviders: (selector: (state: unknown) => unknown) => selector(fleet.state),
-    watchProviders: () => () => {},
+    watchProviders: () => {
+      fleet.calls.push("watch");
+      return () => {};
+    },
     syncProviderSessions: () => {},
     loadMachine: fleet.loadMachine,
     everywherePlan: () => fleet.plan,
@@ -175,7 +180,10 @@ vi.mock("./fleetHarnessStore", async (original) => {
     updateAllOnMachine: fleet.updateAllOnMachine,
     updateEverywhere: fleet.updateEverywhere,
     retryMachine: fleet.retryMachine,
-    setProviderScope: (ids: ReadonlySet<string> | null) => fleet.scopes.push(ids),
+    setProviderScope: (ids: ReadonlySet<string> | null) => {
+      fleet.calls.push("scope");
+      fleet.scopes.push(ids);
+    },
   };
 });
 
@@ -828,10 +836,13 @@ describe("harnesses on every machine (ADR-138)", () => {
     remote.state = { machines: [machine("atlas"), machine("orion")], activeMachineId: "atlas" };
     fleet.state = { machines: { atlas: entry(), orion: other() }, everywhere: false };
     fleet.scopes.length = 0;
+    fleet.calls.length = 0;
     act(() => setSettingsScope({ kind: "computer", key: "machine:orion", name: "orion" }));
     try {
       const { unmount } = render(<HarnessSettings />);
       expect([...(fleet.scopes.at(-1) ?? [])]).toEqual(["orion"]);
+      // The scope is in place before watching starts, so atlas is never asked.
+      expect(fleet.calls.slice(0, 2)).toEqual(["scope", "watch"]);
       unmount();
       // Leaving the page lifts the limit for the rest of the app.
       expect(fleet.scopes.at(-1)).toBeNull();

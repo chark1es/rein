@@ -968,6 +968,21 @@ function sideFailed(key: string): boolean {
 }
 
 /**
+ * The machines this page asks, and how: the machine in front over the app's
+ * own client, and every reachable other one, within the Settings scope. One
+ * set for which controllers run, which the page waits for, and what Update
+ * all plans (ADR-159).
+ */
+function wantedMachines(): Map<string, "borrowed" | "side"> {
+  const wanted = new Map<string, "borrowed" | "side">();
+  if (machineRef() && inScope(frontKey())) wanted.set(frontKey(), "borrowed");
+  for (const machine of otherMachines(getRemoteState().machines)) {
+    if (providersSkip(machine) === null && inScope(machine.id)) wanted.set(machine.id, "side");
+  }
+  return wanted;
+}
+
+/**
  * Starts a controller for the machine in front and every reachable other
  * machine, and ends the idle ones nobody needs. A busy controller always
  * runs to its end, whatever changed meanwhile. Does nothing while no page
@@ -975,11 +990,7 @@ function sideFailed(key: string): boolean {
  */
 export function syncProviderSessions(): void {
   if (watchers === 0) return;
-  const wanted = new Map<string, "borrowed" | "side">();
-  if (machineRef() && inScope(frontKey())) wanted.set(frontKey(), "borrowed");
-  for (const machine of otherMachines(getRemoteState().machines)) {
-    if (providersSkip(machine) === null && inScope(machine.id)) wanted.set(machine.id, "side");
-  }
+  const wanted = wantedMachines();
   for (const controller of [...controllers.values()]) {
     if (!controller.busy() && !controller.wanted()) retire(controller);
   }
@@ -1104,12 +1115,9 @@ export function updatableOn(entry: MachineProviders | undefined): HarnessKind[] 
  * first list is not in, and it has neither failed nor run out of time.
  */
 export function fleetChecking(): boolean {
-  // The machine in front counts once there is a connection to it to read.
-  const keys = machineRef() ? [frontKey()] : [];
-  for (const machine of otherMachines(getRemoteState().machines)) {
-    if (providersSkip(machine) === null) keys.push(machine.id);
-  }
-  return keys.some((key) => {
+  // The machines asked, and no other: one outside the Settings scope, or the
+  // machine in front with no connection to read, is never waited for.
+  return [...wantedMachines().keys()].some((key) => {
     const entry = state.machines[key];
     return !entry || entry.phase === "connecting";
   });

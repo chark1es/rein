@@ -156,6 +156,7 @@ import {
   providersSkip,
   resetFleetProvidersForTests,
   retryMachine,
+  setProviderScope,
   syncProviderSessions,
   THIS_MACHINE,
   UPDATE_STEP_MS,
@@ -657,6 +658,45 @@ describe("which machines are asked", () => {
     orion.silent = false;
     expect(await loadMachine("orion")).toBe(false);
     await ready("orion");
+  });
+});
+
+describe("the Settings scope (ADR-159)", () => {
+  it("asks only the computer Settings picked, from the first controller on", async () => {
+    const atlas = new FakeHost([row("opencode")]);
+    const orion = new FakeHost([row("codex")]);
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("orion"), orion],
+    ]);
+    // Settings installs its scope before it starts watching.
+    setProviderScope(new Set(["orion"]));
+    release = watchProviders();
+    await ready("orion");
+    expect(opened).toEqual(["orion:providers"]);
+    // The computer in front is never read for this page.
+    expect(local.reads).toBe(0);
+    expect(machine("atlas")).toBeUndefined();
+    expect(everywherePlan()).toEqual({ count: 1, machineIds: ["orion"], checking: false });
+  });
+
+  it("does not wait for a computer in front that is out of scope (offline), so Update all can run", async () => {
+    const atlas = new FakeHost([row("opencode")]);
+    const orion = new FakeHost([row("codex")]);
+    account("atlas", [
+      [summary("atlas"), atlas],
+      [summary("orion"), orion],
+    ]);
+    // Under All computers the offline front is not a target: only orion is.
+    setProviderScope(new Set(["orion"]));
+    release = watchProviders();
+    await ready("orion");
+    expect(everywherePlan().checking).toBe(false);
+    const run = updateEverywhere();
+    await until(() => orion.updates().length === 1);
+    orion.finish("codex");
+    await run;
+    expect(atlas.updates()).toEqual([]);
   });
 });
 

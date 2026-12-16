@@ -1016,7 +1016,7 @@ function EveryMachineField({ frontName }: { frontName: string | null }) {
  * the account lists it: over loopback on a desktop that is its own daemon,
  * which its hello names, so it is never listed a second time.
  */
-function useOtherMachines(): {
+function useOtherMachines(scopeIds: (key: string) => string): {
   active: MachineSummary | null;
   others: MachineSummary[];
   key: string;
@@ -1029,7 +1029,14 @@ function useOtherMachines(): {
   // the eligibility rule reads them too (`machineReach.ts`), and each group
   // re-reads its skip reason on the render this causes.
   const reach = useReachInputs();
+  // The Settings scope is in place before the page starts watching, so the
+  // first controllers already go only to the computers in scope (ADR-159).
+  const ids = scopeIds(key);
+  useEffect(() => {
+    setProviderScope(new Set(ids === "" ? [] : ids.split("\u0000")));
+  }, [ids]);
   useEffect(() => watchProviders(), []);
+  useEffect(() => () => setProviderScope(null), []);
   // biome-ignore lint/correctness/useExhaustiveDependencies: these decide which machines a controller goes to.
   const signature = useMemo(
     () => providersSignature(machines),
@@ -1068,18 +1075,15 @@ function useHarnessStore(): HarnessStore {
 export function HarnessSettings() {
   const { t } = useTranslation(["settings", "common"]);
   const scope = useResolvedSettingsScope();
-  const machines = useOtherMachines();
-  const many = scope.computers.length > 1;
   // Only the computers in scope are asked for their versions (ADR-159): one
-  // chosen computer is the only one read.
-  const scopeIds = scope.targets
-    .map((computer) => (computer.front ? machines.key : machineIdOf(computer.key)))
-    .filter((id): id is string => id !== null)
-    .join("\u0000");
-  useEffect(() => {
-    setProviderScope(new Set(scopeIds === "" ? [] : scopeIds.split("\u0000")));
-    return () => setProviderScope(null);
-  }, [scopeIds]);
+  // chosen computer is the only one read, and an offline one is not waited for.
+  const machines = useOtherMachines((frontKey) =>
+    scope.targets
+      .map((computer) => (computer.front ? frontKey : machineIdOf(computer.key)))
+      .filter((id): id is string => id !== null)
+      .join("\u0000"),
+  );
+  const many = scope.computers.length > 1;
   return (
     <div className="q-form">
       <h1>{t("harnesses.title")}</h1>
