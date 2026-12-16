@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetHarnessStoreForTests } from "@/features/harnesses/harnessStore";
 import { resetModelStoreForTests } from "@/features/models/modelStore";
+import { resetComputerStoresForTests } from "@/features/settingsScope/ScopedPage";
 import type {
   AcpAgent,
   HarnessModelCatalog,
@@ -68,8 +69,11 @@ function ok(response: ResponseBody): Promise<ResponseBody> {
 
 beforeEach(() => {
   resetSchedulesStore();
+  resetComputerStoresForTests();
   store.setState({
     ...getState(),
+    // One computer, in front: Settings shows its section (ADR-159).
+    focus: "local",
     localHostId: "host_1",
     daemonTimezone: "Asia/Tokyo",
     connection: {

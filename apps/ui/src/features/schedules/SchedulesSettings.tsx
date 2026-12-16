@@ -6,7 +6,7 @@ import {
   RotateCwIcon,
   Trash2Icon,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
@@ -28,18 +28,23 @@ import {
 } from "@/features/models/modelChoice";
 import { catalogKey, useModels } from "@/features/models/modelStore";
 import { useProjects } from "@/features/projects/store";
+import {
+  EachComputer,
+  type SettingsComputer,
+  storeForComputer,
+} from "@/features/settingsScope/ScopedPage";
 import type { HarnessKind, ScheduleDraft, ScheduleRun, ScheduleTask, ScheduleTaskId } from "@/gen";
-import { onScheduleFrame } from "@/lib/client/frames";
+import type { ReinClient } from "@/lib/client/client";
+import { frameMachine, onScheduleFrame } from "@/lib/client/frames";
 import { HARNESS_LABELS, harnessLabel } from "@/lib/entities";
 import { i18n } from "@/lib/i18n";
 import { HARNESS_DEFAULT_MODEL } from "@/lib/models";
-import { openThread, pushToast, useApp } from "@/lib/store/appStore";
+import { getState, openThread, pushToast, sliceFor, useApp } from "@/lib/store/appStore";
+import type { MachineKey } from "@/lib/store/machines";
 import { MODE_CHOICES } from "@/lib/threadControls";
 import {
-  applyScheduleEvent,
-  createSchedule,
+  createSchedulesStore,
   DESTINATIONS,
-  deleteSchedule,
   describeDestination,
   describeRun,
   describeSchedule,
@@ -47,30 +52,34 @@ import {
   draftOf,
   emptyDraft,
   formatDateTime,
-  getSchedulesState,
-  loadScheduleRuns,
-  loadSchedules,
-  loadScheduleWebhookUrl,
+  frontSchedulesStore,
   localTimezone,
   nextRunText,
   outcomeWord,
   placeholderHint,
-  rotateScheduleWebhook,
-  runScheduleNow,
   SCHEDULE_KINDS,
   type ScheduleFormErrors,
   type ScheduleKind,
+  type SchedulesStore,
   scheduleKindLabel,
-  setScheduleEnabled,
   unitLabel,
-  updateSchedule,
-  useSchedules,
   validateDraft,
   WEBHOOK_PLACEHOLDERS,
   WEEKDAYS,
   weekdayName,
   withKind,
 } from "./index";
+
+/**
+ * The computer whose tasks this part of the page shows (ADR-159): each
+ * computer's section provides its own store; outside one it is the computer
+ * in front's.
+ */
+const SchedulesStoreContext = createContext<SchedulesStore | null>(null);
+
+function useSchedulesStore(): SchedulesStore {
+  return useContext(SchedulesStoreContext) ?? frontSchedulesStore;
+}
 
 /** A row's error line under a field. */
 function FieldError({ message }: { message?: string | undefined }) {
@@ -261,15 +270,18 @@ function ScheduleFields({
 
 /** The webhook URL, copy and rotate controls. */
 function WebhookPanel({ task }: { task: ScheduleTask | null }) {
+  const schedules = useSchedulesStore();
   const { t } = useTranslation(["settings", "common"]);
-  const live = useSchedules((state) =>
+  const live = schedules.useSchedules((state) =>
     task ? (state.tasks.find((entry) => entry.task_id === task.task_id) ?? task) : null,
   );
-  const path = useSchedules((state) => (task ? (state.webhookPaths[task.task_id] ?? null) : null));
-  const loading = useSchedules((state) =>
+  const path = schedules.useSchedules((state) =>
+    task ? (state.webhookPaths[task.task_id] ?? null) : null,
+  );
+  const loading = schedules.useSchedules((state) =>
     task ? state.webhookPathLoading === task.task_id : false,
   );
-  const revealError = useSchedules((state) =>
+  const revealError = schedules.useSchedules((state) =>
     task && state.webhookPathError?.task_id === task.task_id
       ? state.webhookPathError.message
       : null,
@@ -281,7 +293,7 @@ function WebhookPanel({ task }: { task: ScheduleTask | null }) {
   const taskId = task?.task_id ?? null;
   useEffect(() => {
     if (!taskId) return;
-    void loadScheduleWebhookUrl(taskId);
+    void schedules.loadScheduleWebhookUrl(taskId);
   }, [taskId]);
 
   const copy = async () => {
@@ -341,7 +353,7 @@ function WebhookPanel({ task }: { task: ScheduleTask | null }) {
             onClick={() => {
               if (!live) return;
               setRotating(true);
-              void rotateScheduleWebhook(live.task_id).finally(() => setRotating(false));
+              void schedules.rotateScheduleWebhook(live.task_id).finally(() => setRotating(false));
             }}
           >
             <RotateCwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
@@ -387,13 +399,14 @@ function ScheduleEditor({
   timezone: string;
   onClose: () => void;
 }) {
+  const schedules = useSchedulesStore();
   const { t } = useTranslation(["settings", "common", "dialogs"]);
   const [draft, setDraft] = useState<ScheduleDraft>(() =>
     task ? draftOf(task) : emptyDraft(host, timezone),
   );
   const [errors, setErrors] = useState<ScheduleFormErrors>({});
-  const saving = useSchedules((state) => state.saving);
-  const saveError = useSchedules((state) => state.saveError);
+  const saving = schedules.useSchedules((state) => state.saving);
+  const saveError = schedules.useSchedules((state) => state.saveError);
   const harnessesLoaded = useHarnesses((state) => state.loaded);
   const harnessRows = useHarnesses((state) => state.rows);
   const agents = useHarnesses((state) => state.agents);
@@ -479,8 +492,8 @@ function ScheduleEditor({
     setErrors(found);
     if (Object.keys(found).length > 0) return;
     const saved = task
-      ? await updateSchedule(task.task_id, current)
-      : await createSchedule(current);
+      ? await schedules.updateSchedule(task.task_id, current)
+      : await schedules.createSchedule(current);
     if (saved) onClose();
   };
 
@@ -786,20 +799,21 @@ function TaskRow({
   onHistory: () => void;
   onDelete: () => void;
 }) {
+  const schedules = useSchedulesStore();
   const { t } = useTranslation(["settings", "common"]);
-  const busy = useSchedules((state) => state.saving);
+  const busy = schedules.useSchedules((state) => state.saving);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const toggle = async () => {
     setError(null);
-    const ok = await setScheduleEnabled(task.task_id, !task.enabled);
-    if (!ok) setError(getSchedulesState().saveError ?? t("schedules.task.toggleFailed"));
+    const ok = await schedules.setScheduleEnabled(task.task_id, !task.enabled);
+    if (!ok) setError(schedules.getSchedulesState().saveError ?? t("schedules.task.toggleFailed"));
   };
   const run = async () => {
     setRunning(true);
     setError(null);
-    const ok = await runScheduleNow(task.task_id);
-    if (!ok) setError(getSchedulesState().saveError ?? t("schedules.task.runFailed"));
+    const ok = await schedules.runScheduleNow(task.task_id);
+    if (!ok) setError(schedules.getSchedulesState().saveError ?? t("schedules.task.runFailed"));
     setRunning(false);
   };
   return (
@@ -873,50 +887,86 @@ function TaskRow({
   );
 }
 
-/** Settings → Scheduled tasks. */
+/**
+ * Settings → Scheduled tasks (ADR-159): each computer runs its own tasks, so
+ * each connected computer has its own section, read and changed through its
+ * own client.
+ */
 export function SchedulesSettings() {
   const { t } = useTranslation(["settings", "common"]);
-  const online = useApp((state) => state.connection.status) === "online";
-  const host = useApp((state) => state.localHostId);
-  const daemonTimezone = useApp((state) => state.daemonTimezone);
+  return (
+    <div className="q-form">
+      <h1>{t("schedules.title")}</h1>
+      <p className="lead">{t("schedules.lead")}</p>
+      <EachComputer>{(part) => <ComputerSchedules part={part} />}</EachComputer>
+    </div>
+  );
+}
+
+function ComputerSchedules({ part }: { part: SettingsComputer }) {
+  const store = storeForComputer("schedules", part.computer.key, (client) =>
+    createSchedulesStore(client as () => ReinClient),
+  );
+  return (
+    <SchedulesStoreContext.Provider value={store}>
+      <ComputerTasks computer={part.computer.key} />
+    </SchedulesStoreContext.Provider>
+  );
+}
+
+/** One computer's tasks, their editor and their runs. */
+function ComputerTasks({ computer }: { computer: MachineKey }) {
+  const schedules = useSchedulesStore();
+  const { t } = useTranslation(["settings", "common"]);
+  // A computer's section exists only while it is online.
+  const online = true;
+  const host = useApp((state) => sliceFor(computer, state)?.localHostId ?? null);
+  const daemonTimezone = useApp((state) => sliceFor(computer, state)?.daemonTimezone ?? null);
   const timezone = daemonTimezone || localTimezone();
-  const tasks = useSchedules((state) => state.tasks);
-  const loaded = useSchedules((state) => state.loaded);
-  const loading = useSchedules((state) => state.loading);
-  const error = useSchedules((state) => state.error);
-  const saveError = useSchedules((state) => state.saveError);
-  const runsLoading = useSchedules((state) => state.runsLoading);
-  const runsError = useSchedules((state) => state.runsError);
-  const runs = useSchedules((state) => state.runs);
+  const tasks = schedules.useSchedules((state) => state.tasks);
+  const loaded = schedules.useSchedules((state) => state.loaded);
+  const loading = schedules.useSchedules((state) => state.loading);
+  const error = schedules.useSchedules((state) => state.error);
+  const saveError = schedules.useSchedules((state) => state.saveError);
+  const runsLoading = schedules.useSchedules((state) => state.runsLoading);
+  const runsError = schedules.useSchedules((state) => state.runsError);
+  const runs = schedules.useSchedules((state) => state.runs);
 
   const [editing, setEditing] = useState<ScheduleTask | "new" | null>(null);
   const [historyFor, setHistoryFor] = useState<ScheduleTaskId | null>(null);
   const [removing, setRemoving] = useState<ScheduleTask | null>(null);
 
-  const focus = useApp((state) => state.focus);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: another computer coming to the front (ADR-115) stays online, and its own tasks are read then too.
   useEffect(() => {
-    if (online) void loadSchedules();
-  }, [online, focus]);
-  useEffect(() => onScheduleFrame(applyScheduleEvent), []);
+    void schedules.loadSchedules();
+  }, [schedules]);
+  // Every computer's task frames arrive; each list takes its own computer's.
+  useEffect(
+    () =>
+      onScheduleFrame((event, source) => {
+        if (frameMachine(source, getState().focus ?? "") === computer) {
+          schedules.applyScheduleEvent(event);
+        }
+      }),
+    [schedules, computer],
+  );
 
   const historyTask = historyFor
     ? (tasks.find((task) => task.task_id === historyFor) ?? null)
     : null;
   const openHistory = (taskId: ScheduleTaskId) => {
     setHistoryFor(taskId);
-    void loadScheduleRuns(taskId);
+    void schedules.loadScheduleRuns(taskId);
   };
 
   return (
-    <div className="q-form">
-      <div className="q-form-head">
-        <div>
-          <h1>{t("schedules.title")}</h1>
-          <p className="lead">{t("schedules.lead")}</p>
-        </div>
+    <>
+      <div className="q-scope-actions">
         <div style={{ display: "flex", gap: 8 }}>
-          <RefreshButton variant="ghost" disabled={loading || !online} onRefresh={loadSchedules} />
+          <RefreshButton
+            variant="ghost"
+            disabled={loading || !online}
+            onRefresh={schedules.loadSchedules}
+          />
           <button
             type="button"
             className="q-btn primary"
@@ -951,9 +1001,6 @@ export function SchedulesSettings() {
       ) : null}
 
       <div className="q-group">
-        <div className="q-group-head">
-          <h2>{t("schedules.tasks")}</h2>
-        </div>
         {!loaded && online ? (
           <LoadingState label={t("common:loading")}>
             <SkeletonFields rows={3} />
@@ -1009,10 +1056,10 @@ export function SchedulesSettings() {
           if (!open) setRemoving(null);
         }}
         onConfirm={() => {
-          if (removing) void deleteSchedule(removing.task_id);
+          if (removing) void schedules.deleteSchedule(removing.task_id);
           setRemoving(null);
         }}
       />
-    </div>
+    </>
   );
 }

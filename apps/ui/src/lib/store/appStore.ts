@@ -2840,7 +2840,9 @@ export function connectedMachines(state: AppState = getState()): MachineKey[] {
 
 /** The client of a connected computer, or null when it is not connected. */
 export function clientFor(key: MachineKey | null): ReinClient | null {
-  if (key === null || key === getState().focus) return client;
+  if (key === null) return client;
+  // The computer in front always has the app's own client.
+  if (key === getState().focus) return getClient();
   return background.get(key)?.client ?? null;
 }
 
