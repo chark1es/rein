@@ -95,6 +95,20 @@ describe("two daemon rows that share one machine id (ADR-141)", () => {
     expect(calls.renameComputer).not.toHaveBeenCalled();
   });
 
+  it("saves a blank name to reset a computer, but not an old device", async () => {
+    renderDevices();
+    const { save } = await rename("Old atlas", "  ");
+    expect(save.disabled).toBe(true);
+    expect(calls.renameDevice).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await rename("Studio", "  ");
+    expect(calls.renameComputer).toHaveBeenCalledWith(
+      expect.objectContaining({ machineId: "m1" }),
+      "  ",
+      "Studio",
+    );
+  });
+
   it("renames the computer from its current daemon's row, by the computer's rules", async () => {
     renderDevices();
     const { input, save } = await rename("Studio", "A".repeat(100));
