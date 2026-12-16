@@ -35,6 +35,8 @@ vi.mock("@/lib/store/appStore", () => ({
 vi.mock("@/features/harnesses/harnessStore", () => {
   const state = {
     loaded: true,
+    // Read through this computer's own client, so the form counts it.
+    source: client,
     rows: [
       { harness: "claude_code", installed: "2.1.0" },
       { harness: "codex", installed: "0.171.0" },

@@ -20,6 +20,12 @@ export type TextGenerationState = {
   generators: TextGenerator[];
   /** The list was read, even when the daemon reported none. */
   loaded: boolean;
+  /**
+   * The client the list (or its error) was read through. The app's own
+   * store follows the computer in front, so a list read through another
+   * client is that other computer's and is read again.
+   */
+  source: ReinClient | null;
   loading: boolean;
   error: ProtoError | null;
   settings: TextGenerationSettings | null;
@@ -36,6 +42,7 @@ export type TextGenerationState = {
 const initialState: TextGenerationState = {
   generators: [],
   loaded: false,
+  source: null,
   loading: false,
   error: null,
   settings: null,
@@ -164,13 +171,35 @@ export function createTextGenerationStore(clientOf: () => ReinClient) {
 
   async function loadTextGenerators(): Promise<void> {
     patch({ loading: true, error: null });
+    let client: ReinClient | null = null;
     try {
-      const response = await clientOf().request({ type: "list_text_generators" });
+      client = clientOf();
+      const response = await client.request({ type: "list_text_generators" });
+      // Another computer came to the front meanwhile: this list is not its.
+      if (clientOf() !== client) {
+        patch({ loading: false });
+        return;
+      }
       if (response.type !== "text_generators") return;
-      patch({ generators: response.generators, loaded: true, loading: false, error: null });
+      patch({
+        generators: response.generators,
+        loaded: true,
+        loading: false,
+        error: null,
+        source: client,
+      });
     } catch (error) {
-      patch({ loaded: true, loading: false, error: toProtoError(error) });
+      if (client !== null && clientOf() !== client) {
+        patch({ loading: false });
+        return;
+      }
+      patch({ loaded: true, loading: false, error: toProtoError(error), source: client });
     }
+  }
+
+  /** Whether the list is this store's computer's now: read through the client it uses now. */
+  function generatorsCurrent(): boolean {
+    return state.loaded && (state.source === null || state.source === clientOf());
   }
 
   async function loadTitleModel(): Promise<void> {
@@ -195,7 +224,8 @@ export function createTextGenerationStore(clientOf: () => ReinClient) {
     const connection = useApp((app) => app.connection.status);
     useEffect(() => {
       if (connection !== "online") return;
-      if (!state.loaded && !state.loading) void loadTextGenerators();
+      // Read again after another computer came to the front (Voice follows it).
+      if (!generatorsCurrent() && !state.loading) void loadTextGenerators();
       if (options.settings && !state.settingsLoaded && !state.settingsLoading)
         void loadTitleModel();
     }, [connection, options.settings]);

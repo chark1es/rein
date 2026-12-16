@@ -1036,6 +1036,160 @@ describe("the coding agent that writes messages, per computer", () => {
   });
 });
 
+/** The computer in front changes, as the app does it: no store is reset. */
+function bringToFront(key: string) {
+  act(() => {
+    fake.state.focus = key;
+    notify();
+  });
+}
+
+describe("the lists behind who writes, across a change of the computer in front", () => {
+  beforeEach(() => installPopupStubs());
+  afterEach(() => {
+    fake.state.focus = "atlas";
+  });
+
+  it("shows each computer's own generators after orion comes to the front", async () => {
+    own.generators = {
+      atlas: [{ id: "tg_a", name: "Atlas gen", model: "a-model" }],
+      orion: [{ id: "tg_o", name: "Orion gen", model: "o-model" }],
+    };
+    for (const [key, id] of [
+      ["atlas", "tg_a"],
+      ["orion", "tg_o"],
+    ] as const) {
+      own.textGeneration[key] = {
+        ...(own.textGeneration[key] as object),
+        title: { mode: "text_generator", harness: null, generator_id: id, model: null },
+      };
+    }
+    daemon("atlas", lifecycle({}));
+    daemon("orion", lifecycle({}));
+    const first = render(<TitleSettings />);
+    await waitFor(() =>
+      expect(screen.getByRole("combobox", { name: /^Generator on orion/ }).textContent).toContain(
+        "Orion gen",
+      ),
+    );
+    first.unmount();
+    // orion comes to the front: the app's own lists (atlas's until now) are
+    // not orion's, whatever "the front" meant when they were read.
+    bringToFront("orion");
+    render(<TitleSettings />);
+    await waitFor(() =>
+      expect(screen.getByRole("combobox", { name: /^Generator on orion/ }).textContent).toContain(
+        "Orion gen",
+      ),
+    );
+    expect(screen.queryByText(/No text generator on orion/)).toBeNull();
+    expect(screen.getByRole("combobox", { name: /^Generator on atlas/ }).textContent).toContain(
+      "Atlas gen",
+    );
+  });
+
+  it("never counts an agent from rows a failed refresh left, after a change of front", async () => {
+    const atlas = daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    // With atlas in front, the app's harness list is atlas's (Claude Code).
+    const first = render(<SourceControlSettings />);
+    await screen.findByRole("heading", { name: "Commit & PR messages" });
+    await waitFor(() => expect(sets(atlas, "list_harness_versions").length).toBeGreaterThan(0));
+    first.unmount();
+    // orion's harness list cannot be read; orion comes to the front.
+    const request = orion.request;
+    orion.request = (body) => {
+      if (body.type !== "list_harness_versions") return request(body);
+      orion.sent.push(body);
+      return Promise.reject(new Error("no answer"));
+    };
+    bringToFront("orion");
+    render(<SourceControlSettings />);
+    await screen.findByRole("heading", { name: "Commit & PR messages" });
+    fireEvent.click(within(messagesGroup()).getByRole("radio", { name: "Coding agent" }));
+    const trigger = await within(messagesGroup()).findByRole("combobox", {
+      name: /Coding agent for messages/,
+    });
+    await waitFor(() => {
+      openChip(trigger);
+      expect(screen.getByRole("option", { name: /^Claude Code/ })).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("option", { name: /^Claude Code/ }));
+    expect(
+      await within(messagesGroup()).findByText(
+        "Couldn’t check orion for Claude Code, so it keeps its own agent.",
+      ),
+    ).toBeTruthy();
+    fireEvent.click(within(messagesGroup()).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(sets(orion, "set_text_generation_settings")).toHaveLength(1));
+    expect(sets(orion, "set_text_generation_settings")[0]?.settings).toMatchObject({
+      source_control: { harness: null },
+    });
+  });
+});
+
+describe("a save of who writes that a computer refuses", () => {
+  function instructions(): HTMLTextAreaElement {
+    return within(messagesGroup()).getByRole("textbox", {
+      name: /instructions/i,
+    }) as HTMLTextAreaElement;
+  }
+
+  it("keeps the refused edit, with Save still usable", async () => {
+    const atlas = daemon("atlas", lifecycle({}));
+    daemon("orion", lifecycle({}));
+    const request = atlas.request;
+    let refuse = true;
+    atlas.request = (body) => {
+      if (body.type === "set_text_generation_settings" && refuse) {
+        atlas.sent.push(body);
+        refuse = false;
+        return Promise.reject(new Error("refused"));
+      }
+      return request(body);
+    };
+    render(<SourceControlSettings />);
+    await screen.findByRole("heading", { name: "Commit & PR messages" });
+    fireEvent.change(instructions(), { target: { value: "Use the imperative mood." } });
+    const save = within(messagesGroup()).getByRole("button", { name: "Save" });
+    fireEvent.click(save);
+    await waitFor(() => expect(sets(atlas, "set_text_generation_settings")).toHaveLength(1));
+    await waitFor(() => expect(save.hasAttribute("disabled")).toBe(false));
+    expect(instructions().value).toBe("Use the imperative mood.");
+    // Trying again stores it.
+    fireEvent.click(save);
+    await waitFor(() => expect(sets(atlas, "set_text_generation_settings")).toHaveLength(2));
+    await waitFor(() => expect(save.hasAttribute("disabled")).toBe(true));
+  });
+
+  it("keeps an edit made while the save was on its way", async () => {
+    const atlas = daemon("atlas", lifecycle({}));
+    daemon("orion", lifecycle({}));
+    let release: () => void = () => undefined;
+    const late = new Promise<void>((resolve) => (release = resolve));
+    const request = atlas.request;
+    atlas.request = async (body) => {
+      if (body.type === "set_text_generation_settings") await late;
+      return request(body);
+    };
+    render(<SourceControlSettings />);
+    await screen.findByRole("heading", { name: "Commit & PR messages" });
+    fireEvent.change(instructions(), { target: { value: "Short." } });
+    fireEvent.click(within(messagesGroup()).getByRole("button", { name: "Save" }));
+    // Typed further while atlas is still saving "Short.".
+    fireEvent.change(instructions(), { target: { value: "Short and plain." } });
+    act(() => release());
+    await waitFor(() => expect(sets(atlas, "set_text_generation_settings")).toHaveLength(1));
+    await waitFor(() =>
+      expect(
+        within(messagesGroup()).getByRole("button", { name: "Save" }).hasAttribute("disabled"),
+      ).toBe(false),
+    );
+    expect(instructions().value).toBe("Short and plain.");
+    expect(within(messagesGroup()).getByText("Unsaved changes")).toBeTruthy();
+  });
+});
+
 describe("Text generator, chosen for every computer at once", () => {
   beforeEach(() => {
     installPopupStubs();

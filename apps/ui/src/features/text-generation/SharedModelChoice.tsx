@@ -30,7 +30,7 @@ import type { ReinClient } from "@/lib/client/client";
 import { errorWords } from "@/lib/client/errors";
 import { HARNESS_LABELS, machineSeed } from "@/lib/entities";
 import { formatList } from "@/lib/i18n";
-import { getState } from "@/lib/store/appStore";
+import { clientFor, getState } from "@/lib/store/appStore";
 import {
   ModePicker,
   TestResult,
@@ -119,12 +119,19 @@ function useTargetFacts(targets: readonly ScopeComputer[]): Record<string, Facts
     [keys],
   );
   useEffect(() => {
-    for (const { harness, textGen } of stores) {
-      // Once per list: a read on its way is not asked again.
+    for (const { computer, harness, textGen } of stores) {
+      // Once per list: a read on its way is not asked again. A list read
+      // through another client (the app's own store, before this computer
+      // came to the front) is another computer's: it is read again.
+      const client = clientFor(computer.key);
       const harnesses = harness.getHarnessState();
-      if (!harnesses.loaded && !harnesses.loading) void harness.loadHarnessVersions();
+      if (!harnesses.loading && (!harnesses.loaded || harnesses.source !== client)) {
+        void harness.loadHarnessVersions();
+      }
       const generators = textGen.getTextGenerationState();
-      if (!generators.loaded && !generators.loading) void textGen.loadTextGenerators();
+      if (!generators.loading && (!generators.loaded || generators.source !== client)) {
+        void textGen.loadTextGenerators();
+      }
     }
   }, [stores]);
   const snapshot = useSyncExternalStore(
@@ -140,30 +147,35 @@ function useTargetFacts(targets: readonly ScopeComputer[]): Record<string, Facts
     () =>
       JSON.stringify(
         stores.map(({ computer, harness, textGen }) => {
+          // A list counts for this computer only when its latest read, through
+          // this computer's own client, succeeded: a read through another
+          // client is pending a new one, and a failed refresh is failed,
+          // never the rows an earlier read left.
+          const client = clientFor(computer.key);
           const harnesses = harness.getHarnessState();
           const generators = textGen.getTextGenerationState();
-          const agents: ListState<HarnessKind[]> = harnesses.loaded
-            ? harnesses.error && harnesses.rows.length === 0
-              ? { state: "failed" }
-              : {
-                  state: "read",
-                  items: installedTitleAgents(harnesses.rows).map((agent) => agent.harness),
-                }
-            : harnesses.error && !harnesses.loading
-              ? { state: "failed" }
-              : { state: "pending" };
-          const listed: ListState<TextGenerator[]> = generators.loaded
-            ? generators.error
-              ? { state: "failed" }
-              : {
-                  state: "read",
-                  items: generators.generators.map(({ id, name, model }) => ({
-                    id,
-                    name,
-                    model,
-                  })) as TextGenerator[],
-                }
-            : { state: "pending" };
+          const agents: ListState<HarnessKind[]> =
+            !harnesses.loaded || harnesses.loading || harnesses.source !== client
+              ? { state: "pending" }
+              : harnesses.error
+                ? { state: "failed" }
+                : {
+                    state: "read",
+                    items: installedTitleAgents(harnesses.rows).map((agent) => agent.harness),
+                  };
+          const listed: ListState<TextGenerator[]> =
+            !generators.loaded || generators.loading || generators.source !== client
+              ? { state: "pending" }
+              : generators.error
+                ? { state: "failed" }
+                : {
+                    state: "read",
+                    items: generators.generators.map(({ id, name, model }) => ({
+                      id,
+                      name,
+                      model,
+                    })) as TextGenerator[],
+                  };
           return [computer.key, { agents, generators: listed }];
         }),
       ),
@@ -336,7 +348,13 @@ function SharedModelForm({
     agentChosen === null || (agentHomes.get(agentChosen) ?? []).includes(computer);
 
   const edited = Object.keys(draft).length > 0 || Object.keys(picks).length > 0;
-  const save = () =>
+  const save = () => {
+    // What this save sends: what is cleared afterwards is only what it stored
+    // and nobody changed since.
+    const sentDraft = { ...draft };
+    const sentPicks = Object.fromEntries(
+      Object.entries(picks).map(([key, pick]) => [key, { ...pick }]),
+    );
     void scoped
       .save((current, computer) => {
         const touched = Object.keys(draft).length > 0 || picks[computer.key] !== undefined;
@@ -369,10 +387,31 @@ function SharedModelForm({
         if (JSON.stringify(next) === JSON.stringify(mine)) return null;
         return { [field]: next } as Partial<TextGenerationSettings>;
       })
-      .then(() => {
-        setDraft({});
-        setPicks({});
+      .then((stored) => {
+        // A computer refused (named in the notice): every edit stays, so
+        // Save tries again and Reset drops them.
+        if (!stored) return;
+        setDraft((now) => {
+          const rest = { ...now };
+          for (const key of Object.keys(sentDraft) as (keyof Shared)[]) {
+            if (rest[key] === sentDraft[key]) delete rest[key];
+          }
+          return rest;
+        });
+        setPicks((now) => {
+          const rest: Record<string, Partial<Pick>> = {};
+          for (const [key, pick] of Object.entries(now)) {
+            const sent = sentPicks[key] ?? {};
+            const left = { ...pick };
+            for (const field of Object.keys(sent) as (keyof Pick)[]) {
+              if (left[field] === sent[field]) delete left[field];
+            }
+            if (Object.keys(left).length > 0) rest[key] = left;
+          }
+          return rest;
+        });
       });
+  };
 
   return (
     <div className="q-group">
