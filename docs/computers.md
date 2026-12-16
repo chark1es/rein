@@ -5,8 +5,9 @@ rein connects to all your computers at the same time and lists their threads in 
 
 ## What is connected
 
-- **Desktop app:** this computer's own daemon, plus every enabled computer on your rein-connect
-  account.
+- **Desktop app:** this computer's own daemon (or your chosen WSL distribution when **Use WSL
+  only** is on; see [wsl.md](wsl.md)), plus every enabled computer on your rein-connect account and
+  each installed WSL distribution directly over loopback.
 - **Phone and web app:** every enabled computer on your account, plus a computer paired directly
   over your LAN or Tailscale, if you have one.
 

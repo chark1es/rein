@@ -3,6 +3,20 @@
 All notable changes to rein are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses semantic versioning.
 
+## Unreleased
+
+### Added
+
+- **WSL headless install across distributions and Use WSL only mode on Windows.** On a Windows
+  desktop with WSL, Settings → Hosts (and the Welcome page) detect installed user distributions
+  (skipping Docker, Rancher and Podman helper distros), offer one-click **Install rein in WSL**
+  into every distribution with per-distro loopback ports (`47801`–`47899`), passwordless Connect
+  sign-in (ADR-096), systemd service installation (or desktop supervision without systemd), and
+  updates hooked into ADR-095. Turning on **Use WSL only** runs the chosen WSL distribution as this
+  computer without starting the Windows `reind` sidecar, translates Windows drive and `\\wsl$` /
+  `\\wsl.localhost` paths in folder pickers and drag-and-drop, and falls back to Windows with a
+  plain notice if WSL or the distribution is unavailable. See [docs/wsl.md](docs/wsl.md) (ADR-164).
+
 ## 2.7.0 — 2026-12-15
 
 The right panel gets a real browser and a device viewer, and you can add another computer over
