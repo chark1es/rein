@@ -742,24 +742,24 @@ export function McpImportDialog({ open, onClose }: { open: boolean; onClose: () 
                 const whyId = `mcp-import-why-${row.key}`;
                 return (
                   <div key={row.key} className="q-li flex-wrap">
-                    <div className="grow min-w-0">
-                      <div className="t truncate">{name}</div>
+                    <div className="min-w-0 flex-[1_1_14rem] wrap-anywhere">
+                      <div className="t">{name}</div>
                       {/* A rejected new name says why in place of the subtitle. */}
                       {why ? (
-                        <div className="s truncate">
+                        <div className="s">
                           <span id={whyId} style={{ color: "var(--danger)" }}>
                             {t(`mcp.import.${why}`)}
                           </span>{" "}
                           · {sources(row.harnesses)}
                         </div>
                       ) : (
-                        <div className="s truncate">
+                        <div className="s">
                           {t("mcp.import.conflict", { harnesses: sources(row.harnesses) })} ·{" "}
                           <span className="q-mono">{origin(row.conflict.incoming)}</span>
                         </div>
                       )}
                     </div>
-                    <fieldset className="flex flex-wrap gap-x-3 gap-y-1" disabled={busy}>
+                    <fieldset className="flex min-w-0 flex-wrap gap-x-3 gap-y-1" disabled={busy}>
                       <legend className="sr-only">
                         {t("mcp.import.resolutionFor", { name, harnesses: sources(row.harnesses) })}
                       </legend>

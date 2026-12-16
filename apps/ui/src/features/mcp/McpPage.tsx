@@ -102,7 +102,7 @@ function Health({ server }: { server: McpServerView }) {
       ) : status.tone === "danger" || status.tone === "warn" ? (
         <TriangleAlertIcon className="q-icon s14" aria-hidden />
       ) : null}
-      {status.label}
+      <span>{status.label}</span>
     </span>
   );
 }
@@ -180,6 +180,7 @@ function ResolvePanel({ server, close }: { server: McpServerView; close: () => v
 
   return (
     <form
+      className="mt-3"
       onSubmit={(event) => {
         event.preventDefault();
         void settle();
