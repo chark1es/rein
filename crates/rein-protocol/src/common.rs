@@ -108,6 +108,21 @@ pub enum MoveFailure {
     Busy,
     /// Import interrupted before commitment.
     Interrupted,
+    /// The source computer stopped allowing moves.
+    SourceDisabled,
+    /// The destination has no free upload slots.
+    DestinationBusy,
+    /// The workspace is not a Git checkout root.
+    NotRoot,
+    /// Git took too long to prepare or restore the snapshot.
+    GitTimeout,
+    /// The destination could not find the selected CLI.
+    HarnessMissing,
+    /// The destination could not confirm the CLI version in time.
+    HarnessTimeout,
+    /// A newer peer refused the move for a reason this version does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Eligible projects on one authenticated account computer.
