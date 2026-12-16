@@ -23,6 +23,7 @@ pub struct ThreadLifecycleSettingsStore {
     /// Each change of the Thread groups switch (ADR-145), for every
     /// connection to pass on.
     thread_groups: tokio::sync::broadcast::Sender<bool>,
+    thread_moves: tokio::sync::broadcast::Sender<bool>,
     /// `suggest_next_prompt`, readable without waiting: a harness adapter
     /// asks it from its reader task (ADR-143).
     suggest_next_prompt: std::sync::atomic::AtomicBool,
@@ -47,6 +48,7 @@ impl ThreadLifecycleSettingsStore {
             suggest_next_prompt: std::sync::atomic::AtomicBool::new(value.suggests_next_prompt()),
             value: RwLock::new(with_stored_defaults(value, None)),
             thread_groups: tokio::sync::broadcast::channel(8).0,
+            thread_moves: tokio::sync::broadcast::channel(8).0,
         }
     }
 
@@ -57,6 +59,7 @@ impl ThreadLifecycleSettingsStore {
             suggest_next_prompt: std::sync::atomic::AtomicBool::new(value.suggests_next_prompt()),
             value: RwLock::new(with_stored_defaults(value, None)),
             thread_groups: tokio::sync::broadcast::channel(8).0,
+            thread_moves: tokio::sync::broadcast::channel(8).0,
         }
     }
 
@@ -126,6 +129,22 @@ impl ThreadLifecycleSettingsStore {
         self.store(&mut value, settings).await
     }
 
+    pub(crate) fn subscribe_thread_moves(&self) -> tokio::sync::broadcast::Receiver<bool> {
+        self.thread_moves.subscribe()
+    }
+
+    pub(crate) async fn set_thread_moves(
+        &self,
+        enabled: bool,
+    ) -> Result<ThreadLifecycleSettings, String> {
+        let mut value = self.value.write().await;
+        let settings = ThreadLifecycleSettings {
+            thread_moves: Some(enabled),
+            ..value.clone()
+        };
+        self.store(&mut value, settings).await
+    }
+
     /// Saves `settings` over `value` (whose write lock the caller holds) and
     /// announces a change of the Thread groups switch.
     async fn store(
@@ -155,6 +174,9 @@ impl ThreadLifecycleSettingsStore {
             settings.suggests_next_prompt(),
             std::sync::atomic::Ordering::SeqCst,
         );
+        if settings.thread_moves != value.thread_moves {
+            let _ = self.thread_moves.send(settings.thread_moves == Some(true));
+        }
         *value = settings.clone();
         if groups_changed {
             // No connection listening is not an error.
@@ -188,6 +210,9 @@ fn with_stored_defaults(
                 .map(ThreadLifecycleSettings::suggests_next_prompt)
                 .unwrap_or(true),
         );
+    }
+    if settings.thread_moves.is_none() {
+        settings.thread_moves = Some(previous.and_then(|s| s.thread_moves) == Some(true));
     }
     if settings.thread_groups.is_none() {
         settings.thread_groups =
@@ -282,6 +307,23 @@ pub fn lifecycle_v2_events(
 mod tests {
     use super::*;
     use rein_protocol::{HarnessKind, HostId, SettledOverride, ThreadId, TurnStatus};
+
+    #[tokio::test]
+    async fn thread_moves_are_opt_in_and_survive_an_older_save() {
+        let store = ThreadLifecycleSettingsStore::in_memory(Default::default());
+        let mut events = store.subscribe_thread_moves();
+        assert_eq!(store.get().await.thread_moves, Some(false));
+        store.set_thread_moves(true).await.unwrap();
+        assert!(events.recv().await.unwrap());
+        store
+            .set(ThreadLifecycleSettings {
+                thread_moves: None,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.get().await.thread_moves, Some(true));
+    }
 
     #[tokio::test]
     async fn settings_save_twice_over_an_existing_file_and_leave_no_temp() {
@@ -752,6 +794,7 @@ mod tests {
             snooze_presets: Some(rein_protocol::default_snooze_presets()),
             continue_after_restart: true,
             thread_groups: Some(false),
+            thread_moves: Some(false),
             suggest_next_prompt: Some(false),
         };
         store.set(never.clone()).await.unwrap();

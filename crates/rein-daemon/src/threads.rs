@@ -642,6 +642,7 @@ impl Drop for WorktreeRollback {
 mod extras;
 mod goals;
 mod groups;
+mod moves;
 mod native_scrub;
 mod native_tails;
 pub use extras::MAX_SIDE_QUESTION_CHARS;
@@ -4294,6 +4295,7 @@ impl ThreadRecord {
         let working = rein_core::working_with_grace(state, now, settings);
         let snoozed = is_snoozed(state, now);
         ThreadSummary {
+            computer_move: None,
             thread_id: self.meta.thread_id.clone(),
             parent_thread_id: self.meta.parent_thread_id.clone(),
             host: self.meta.host.clone(),

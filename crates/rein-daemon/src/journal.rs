@@ -5957,6 +5957,7 @@ mod tests {
 
     fn summary() -> ThreadSummary {
         ThreadSummary {
+            computer_move: None,
             lifecycle: Default::default(),
             thread_id: ThreadId::new("th_one"),
             parent_thread_id: None,

@@ -318,7 +318,34 @@ pub fn authorize_scopes(
     origin: &SessionOrigin,
     request: &rein_protocol::ClientRequest,
 ) -> Result<(), rein_protocol::ProtoError> {
-    authorize_scope(devices, origin, request.required_scope())
+    use rein_protocol::ClientRequest::*;
+    authorize_scope(devices, origin, request.required_scope())?;
+    if matches!(
+        request,
+        ThreadMoveOptions { .. }
+            | MoveThreadToComputer { .. }
+            | CancelThreadMove { .. }
+            | SetThreadMovesEnabled { .. }
+    ) && !account_or_admin(devices, origin)
+    {
+        return Err(rein_protocol::ProtoError::new(
+            rein_protocol::ProtoErrorCode::Forbidden,
+            "moving threads needs an app signed in to this computer's account",
+            "Sign in to the same account on both computers",
+        ));
+    }
+    Ok(())
+}
+
+fn account_or_admin(devices: &DeviceRegistry, origin: &SessionOrigin) -> bool {
+    !origin.is_remote()
+        || origin
+            .device_key
+            .and_then(|key| devices.authorization(&key))
+            .is_some_and(|auth| {
+                auth.role == Role::Client
+                    && (auth.account || auth.scopes.contains(&rein_protocol::PairScope::Admin))
+            })
 }
 
 /// Who may rename this computer (ADR-141): a loopback client, or a device
@@ -329,17 +356,8 @@ pub fn authorize_computer_rename(
     devices: &DeviceRegistry,
     origin: &SessionOrigin,
 ) -> Result<(), rein_protocol::ProtoError> {
-    use rein_protocol::{PairScope, ProtoError, ProtoErrorCode};
-    if !origin.is_remote() {
-        return Ok(());
-    }
-    let allowed = origin
-        .device_key
-        .and_then(|key| devices.authorization(&key))
-        .is_some_and(|auth| {
-            auth.role == Role::Client && (auth.account || auth.scopes.contains(&PairScope::Admin))
-        });
-    if allowed {
+    use rein_protocol::{ProtoError, ProtoErrorCode};
+    if account_or_admin(devices, origin) {
         return Ok(());
     }
     Err(ProtoError::new(
@@ -417,6 +435,25 @@ mod tests {
         assert_eq!(denied.code, ProtoErrorCode::Forbidden);
         assert!(denied.message.contains("approve"), "{}", denied.message);
         assert!(authorize_scopes(&devices, &origin, &ClientRequest::ListHosts).is_ok());
+    }
+
+    #[test]
+    fn thread_moves_are_unavailable_to_a_scoped_pairing() {
+        let devices = DeviceRegistry::in_memory();
+        devices
+            .insert_scoped(
+                "shared",
+                [1u8; KEY_LEN],
+                vec![PairScope::View, PairScope::Approve, PairScope::Files],
+            )
+            .unwrap();
+        let request = ClientRequest::ThreadMoveOptions {
+            thread_id: ThreadId::new("t1"),
+        };
+        assert!(
+            authorize_scopes(&devices, &SessionOrigin::secure([1u8; KEY_LEN]), &request).is_err()
+        );
+        assert!(authorize_scopes(&devices, &SessionOrigin::local(), &request).is_ok());
     }
 
     #[test]

@@ -35,6 +35,7 @@ pub(super) fn matches(request: &ClientRequest) -> bool {
             | ClientRequest::UngroupThreads { .. }
             | ClientRequest::PinGroupMember { .. }
             | ClientRequest::SetThreadGroupsEnabled { .. }
+            | ClientRequest::SetThreadMovesEnabled { .. }
     )
 }
 
@@ -186,6 +187,13 @@ pub(super) async fn handle(
         } => ack(manager
             .pin_group_member(&thread_id, &group_id, pinned)
             .await),
+        ClientRequest::SetThreadMovesEnabled { enabled } => {
+            let settings = manager
+                .set_thread_moves_enabled(enabled)
+                .await
+                .map_err(ManagerError::into_proto)?;
+            Ok(ResponseBody::ThreadLifecycleSettings { settings })
+        }
         ClientRequest::SetThreadGroupsEnabled { enabled } => {
             let settings = manager
                 .set_thread_groups_enabled(enabled)
@@ -228,7 +236,7 @@ pub(crate) async fn arrange_into_active(
 /// (ADR-145), which every connection hears at once so each device lists
 /// this machine's threads in or out of their groups.
 pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
-    tokio::spawn(forward_loop(
+    let groups = forward_loop(
         conn.state.manager.subscribe_thread_groups(),
         ForwardContext::for_connection(conn),
         ForwardConfig {
@@ -243,5 +251,24 @@ pub(super) fn spawn(conn: &Connection) -> JoinHandle<()> {
                 enabled,
             }))
         },
-    ))
+    );
+    let moves = forward_loop(
+        conn.state.manager.subscribe_thread_moves(),
+        ForwardContext::for_connection(conn),
+        ForwardConfig {
+            label: "thread moves switch",
+            topic: Some(Topic::Threads),
+            lag: LagPolicy::Skip,
+            full: FullPolicy::Drop,
+            after_replay: false,
+        },
+        |enabled: bool, _last| {
+            Some(ForwardFrame::transient(ServerFrame::ThreadMovesChanged {
+                enabled,
+            }))
+        },
+    );
+    tokio::spawn(async move {
+        tokio::select! { _ = groups => (), _ = moves => () }
+    })
 }

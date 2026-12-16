@@ -2232,6 +2232,7 @@ impl Connection {
                             devices: Some(self.state.device_hub.settings().enabled),
                             host_load: Some(self.state.host_load.current()),
                             thread_groups: Some(self.state.manager.thread_groups_enabled().await),
+                            thread_moves: Some(self.state.manager.thread_moves_enabled().await),
                             computer_name: Some(self.state.hosts.computer_name()),
                             machine_appearance: true,
                             appearance: self.state.machine_appearance.get(),
@@ -4077,6 +4078,7 @@ mod tests {
         use rein_protocol::{AgentState, HarnessKind, HostId, ThreadId, ThreadSummary, ThreadTab};
 
         ThreadSummary {
+            computer_move: None,
             lifecycle: Default::default(),
             thread_id: ThreadId::new("th_large"),
             parent_thread_id: None,
