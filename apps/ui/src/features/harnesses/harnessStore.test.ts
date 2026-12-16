@@ -10,6 +10,8 @@ const { request, front, noClient } = vi.hoisted(() => {
     /** The client in front, and who hears when another comes. */
     front: {
       current: { request } as { request: typeof request },
+      /** Which computer is in front: each has its own store (ADR-159). */
+      key: "local",
       changes: new Set<() => void>(),
     },
     /** `getClient` throws, as before any client exists. */
@@ -26,6 +28,9 @@ vi.mock("@/lib/store/appStore", () => ({
     front.changes.add(listener);
     return () => front.changes.delete(listener);
   },
+  getState: () => ({ focus: front.key }),
+  // A computer behind the front has no connection in these tests.
+  clientFor: () => null,
   useApp: () => undefined,
 }));
 
@@ -58,6 +63,7 @@ function row(overrides: Partial<HarnessVersionInfo> = {}): HarnessVersionInfo {
 
 describe("harness versions store", () => {
   beforeEach(() => {
+    front.key = "local";
     resetHarnessStoreForTests();
     request.mockReset();
     front.current = { request };
@@ -320,6 +326,7 @@ describe("harness versions store", () => {
       }),
     );
     front.current = { request: orion };
+    front.key = "machine:orion";
     for (const listener of [...front.changes]) listener();
     // Atlas's agents are gone at once, never shown under Orion's name.
     expect(getHarnessState().agents).toEqual([]);

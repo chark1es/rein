@@ -43,14 +43,9 @@ import {
 import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
 import { frontSkip, useReachInputs } from "@/features/remote/machineReach";
 import { useRemote } from "@/features/remote/remoteStore";
-import {
-  EachComputer,
-  type SettingsComputer,
-  storeForComputer,
-} from "@/features/settingsScope/ScopedPage";
+import { EachComputer, type SettingsComputer } from "@/features/settingsScope/ScopedPage";
 import { useResolvedSettingsScope } from "@/features/settingsScope/scope";
 import type { AcpAgent, HarnessKind, HarnessVersionInfo, MachineSummary } from "@/gen";
-import type { ReinClient } from "@/lib/client/client";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { formatList, i18n } from "@/lib/i18n";
 import { useApp } from "@/lib/store/appStore";
@@ -83,10 +78,10 @@ import {
   watchProviders,
 } from "./fleetHarnessStore";
 import {
-  createHarnessStore,
   frontHarnessStore,
   type HarnessResult,
   type HarnessStore,
+  harnessStoreOf,
   harnessUpdatable,
 } from "./harnessStore";
 
@@ -1108,12 +1103,9 @@ function ComputerHarnesses({
   part: SettingsComputer;
   machines: ReturnType<typeof useOtherMachines>;
 }) {
-  // The computer in front reads through the app's own store.
-  const store = part.computer.front
-    ? frontHarnessStore
-    : storeForComputer("harnesses", part.computer.key, (client) =>
-        createHarnessStore(client as () => ReinClient, false),
-      );
+  // The computer's one store, the same the app's own screens use for it
+  // while it is in front.
+  const store = harnessStoreOf(part.computer.key);
   const accountId = machineIdOf(part.computer.key);
   const machine = part.computer.front
     ? null

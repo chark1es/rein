@@ -4,11 +4,7 @@ import { useTranslation } from "react-i18next";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
-import {
-  createHarnessStore,
-  frontHarnessStore,
-  type HarnessStore,
-} from "@/features/harnesses/harnessStore";
+import { type HarnessStore, harnessStoreOf } from "@/features/harnesses/harnessStore";
 import {
   type ScopedResource,
   type ScopedSettings,
@@ -16,7 +12,6 @@ import {
   useScopedSettings,
 } from "@/features/settingsScope/resource";
 import { MixedLabel, OutdatedNote } from "@/features/settingsScope/ScopedControls";
-import { storeForComputer } from "@/features/settingsScope/ScopedPage";
 import type { ScopeComputer } from "@/features/settingsScope/scope";
 import { SourceModePicker } from "@/features/source-control/SourceControlSettings";
 import type {
@@ -26,11 +21,10 @@ import type {
   TextGeneratorId,
   TitleModelMode,
 } from "@/gen";
-import type { ReinClient } from "@/lib/client/client";
 import { errorWords } from "@/lib/client/errors";
 import { HARNESS_LABELS, machineSeed } from "@/lib/entities";
 import { formatList } from "@/lib/i18n";
-import { clientFor, getState } from "@/lib/store/appStore";
+import { clientFor } from "@/lib/store/appStore";
 import {
   ModePicker,
   TestResult,
@@ -38,9 +32,9 @@ import {
   textGenerationStoreFor,
 } from "./TextGenerationSettings";
 import {
-  frontTextGenerationStore,
   installedTitleAgents,
   type TextGenerationStore,
+  textGenerationStoreOf,
 } from "./textGenerationStore";
 
 /**
@@ -65,8 +59,8 @@ export const textGenerationSettingsResource: ScopedResource<TextGenerationSettin
     return response.settings;
   },
   saved: (key) => {
-    // The app's own copy (the composer's Generate) is the computer in front's.
-    if (key === getState().focus) void frontTextGenerationStore.loadTitleModel();
+    // That computer's own copy: the composer's Generate reads the front's.
+    void textGenerationStoreOf(key).loadTitleModel();
   },
 };
 
@@ -78,13 +72,9 @@ type Setting = TextGenerationSettings[Field];
 
 const FOLLOW_THREAD = "thread";
 
-/** A computer's own harness list: the app's for the computer in front. */
-function harnessStoreOf(computer: ScopeComputer): HarnessStore {
-  return computer.front
-    ? frontHarnessStore
-    : storeForComputer("harnesses", computer.key, (client) =>
-        createHarnessStore(client as () => ReinClient, false),
-      );
+/** A computer's own harness list: its one store, in front or not. */
+function harnessStoreFor(computer: ScopeComputer): HarnessStore {
+  return harnessStoreOf(computer.key);
 }
 
 /** How a target's list stands: still on its way, failed, or read. */
@@ -113,7 +103,7 @@ function useTargetFacts(targets: readonly ScopeComputer[]): Record<string, Facts
     () =>
       targets.map((computer) => ({
         computer,
-        harness: harnessStoreOf(computer),
+        harness: harnessStoreFor(computer),
         textGen: textGenerationStoreFor(computer) as TextGenerationStore,
       })),
     [keys],

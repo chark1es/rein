@@ -1,4 +1,9 @@
 import { useEffect, useSyncExternalStore } from "react";
+import {
+  frontComputerKey,
+  perComputer,
+  useFrontComputerKey,
+} from "@/features/settingsScope/perComputer";
 import type {
   ProtoError,
   TextGenerationSettings,
@@ -12,7 +17,8 @@ import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { i18n } from "@/lib/i18n";
-import { getClient, useApp } from "@/lib/store/appStore";
+import { useApp } from "@/lib/store/appStore";
+import type { MachineKey } from "@/lib/store/machines";
 
 export type GeneratorFieldErrors = Partial<Record<"name" | "base_url" | "model", string>>;
 
@@ -224,11 +230,14 @@ export function createTextGenerationStore(clientOf: () => ReinClient) {
     const connection = useApp((app) => app.connection.status);
     useEffect(() => {
       if (connection !== "online") return;
-      // Read again after another computer came to the front (Voice follows it).
-      if (!generatorsCurrent() && !state.loading) void loadTextGenerators();
-      if (options.settings && !state.settingsLoaded && !state.settingsLoading)
-        void loadTitleModel();
-    }, [connection, options.settings]);
+      ensureTextGenerationData(options);
+    }, [connection, options.settings, options]);
+  }
+
+  /** Reads the list (and the title model, when asked) unless this computer's are in. */
+  function ensureTextGenerationData(options: { settings?: boolean } = {}): void {
+    if (!generatorsCurrent() && !state.loading) void loadTextGenerators();
+    if (options.settings && !state.settingsLoaded && !state.settingsLoading) void loadTitleModel();
   }
 
   /** Drops a save error, for example when the add form is closed or reset. */
@@ -353,6 +362,8 @@ export function createTextGenerationStore(clientOf: () => ReinClient) {
     loadTextGenerators,
     loadTitleModel,
     useTextGenerationData,
+    ensureTextGenerationData,
+    generatorsCurrent,
     clearGeneratorSaveError,
     addTextGenerator,
     updateTextGenerator,
@@ -364,7 +375,64 @@ export function createTextGenerationStore(clientOf: () => ReinClient) {
 
 export type TextGenerationStore = ReturnType<typeof createTextGenerationStore>;
 
-export const frontTextGenerationStore = createTextGenerationStore(() => getClient());
+/**
+ * One generator store per computer (ADR-159), kept across changes of the
+ * computer in front: Providers, Voice and who writes titles and messages all
+ * read a computer's list from its one store, so an add, edit or removal shows
+ * in every view of it, and no list is ever shown under another computer.
+ */
+const stores = perComputer((key, clientOf) => {
+  const store = createTextGenerationStore(clientOf);
+  store.subscribeTextGeneration(() => {
+    if (key === frontComputerKey()) for (const listener of [...frontListeners]) listener();
+  });
+  return store;
+});
+
+/** A computer's own generator store. */
+export function textGenerationStoreOf(key: MachineKey): TextGenerationStore {
+  return stores.of(key);
+}
+
+const frontListeners = new Set<Listener>();
+
+/**
+ * The computer in front's store, as the app's own screens (Voice, the
+ * composer) use it: every call goes to that computer's entry of the map, and
+ * the hooks follow it when another computer comes to the front.
+ */
+export const frontTextGenerationStore: TextGenerationStore = {
+  getTextGenerationState: () => stores.front().getTextGenerationState(),
+  subscribeTextGeneration: (listener) => {
+    frontListeners.add(listener);
+    return () => frontListeners.delete(listener);
+  },
+  useTextGeneration: <T>(selector: (value: TextGenerationState) => T): T =>
+    stores.of(useFrontComputerKey()).useTextGeneration(selector),
+  resetTextGenerationForTests: (next) => {
+    stores.forget();
+    stores.front().resetTextGenerationForTests(next);
+  },
+  loadTextGenerators: () => stores.front().loadTextGenerators(),
+  loadTitleModel: () => stores.front().loadTitleModel(),
+  useTextGenerationData: (options = {}) => {
+    const key = useFrontComputerKey();
+    const connection = useApp((app) => app.connection.status);
+    // biome-ignore lint/correctness/useExhaustiveDependencies: a computer coming to the front reads its own list.
+    useEffect(() => {
+      if (connection !== "online") return;
+      stores.of(key).ensureTextGenerationData(options);
+    }, [connection, options.settings, key]);
+  },
+  ensureTextGenerationData: (options) => stores.front().ensureTextGenerationData(options),
+  generatorsCurrent: () => stores.front().generatorsCurrent(),
+  clearGeneratorSaveError: () => stores.front().clearGeneratorSaveError(),
+  addTextGenerator: (draft) => stores.front().addTextGenerator(draft),
+  updateTextGenerator: (...args) => stores.front().updateTextGenerator(...args),
+  removeTextGenerator: (...args) => stores.front().removeTextGenerator(...args),
+  testTextGenerator: (...args) => stores.front().testTextGenerator(...args),
+  saveTitleModel: (settings) => stores.front().saveTitleModel(settings),
+};
 
 export const {
   getTextGenerationState,

@@ -1,5 +1,9 @@
 import { useEffect, useSyncExternalStore } from "react";
-
+import {
+  frontComputerKey,
+  perComputer,
+  useFrontComputerKey,
+} from "@/features/settingsScope/perComputer";
 import type {
   AcpAgent,
   AcpAgentProbe,
@@ -11,7 +15,8 @@ import type {
 import type { ReinClient } from "@/lib/client/client";
 import { clientProto, ReinRequestError, toProtoError } from "@/lib/client/errors";
 import { onHarnessFrame } from "@/lib/client/frames";
-import { getClient, onClientChange } from "@/lib/store/appStore";
+import { onClientChange } from "@/lib/store/appStore";
+import type { MachineKey } from "@/lib/store/machines";
 
 export type HarnessResult = {
   ok: boolean;
@@ -433,7 +438,115 @@ export function createHarnessStore(clientOf: () => ReinClient, front = true) {
 
 export type HarnessStore = ReturnType<typeof createHarnessStore>;
 
-export const frontHarnessStore = createHarnessStore(() => getClient());
+/**
+ * One harness store per computer (ADR-159), kept across changes of the
+ * computer in front: Settings' section for a computer and the app's own
+ * screens read the same list for it, so an update finished while it was in
+ * front is in the list Settings shows once it is behind another, and no
+ * computer's list is ever shown under another one.
+ */
+const stores = perComputer((key, clientOf) => {
+  // Update frames and front changes are wired once, below, for whichever
+  // store is in front: this one takes none of its own.
+  const store = createHarnessStore(clientOf, false);
+  store.setFinishFollowed(() => key === frontComputerKey() && frontFinishFollowed());
+  store.subscribeHarnesses(() => {
+    if (key === frontComputerKey()) for (const listener of [...frontListeners]) listener();
+  });
+  return store;
+});
+
+/** A computer's own harness store. */
+export function harnessStoreOf(key: MachineKey): HarnessStore {
+  return stores.of(key);
+}
+
+const frontListeners = new Set<Listener>();
+let frontFinishFollowed: () => boolean = () => false;
+/** Whether a screen asked for the versions or the agents, so a new front reads its own. */
+let versionsWanted = false;
+let agentsWanted = false;
+let stopFrontEvents: (() => void) | null = null;
+
+/** Update frames go to the computer in front's store; a new front reads its own lists. */
+function ensureFrontEvents(): void {
+  if (stopFrontEvents) return;
+  const stopFrames = onHarnessFrame((event) => stores.front().applyHarnessEvent(event));
+  // Another computer came to the front (ADR-115): its own store is shown now,
+  // and read again, as the front's list always was.
+  const stopClient = onClientChange(() => {
+    const store = stores.front();
+    const state = store.getHarnessState();
+    if (versionsWanted && !state.loading) void store.loadHarnessVersions();
+    if (agentsWanted && !state.agentsLoading) void store.loadAcpAgents();
+    for (const listener of [...frontListeners]) listener();
+  });
+  stopFrontEvents = () => {
+    stopFrames();
+    stopClient();
+  };
+}
+
+/**
+ * The computer in front's store, as the app's own screens use it: every call
+ * goes to that computer's entry of the map, and the hooks follow it when
+ * another computer comes to the front.
+ */
+export const frontHarnessStore: HarnessStore = {
+  getHarnessState: () => stores.front().getHarnessState(),
+  subscribeHarnesses: (listener) => {
+    frontListeners.add(listener);
+    return () => frontListeners.delete(listener);
+  },
+  setFinishFollowed: (check) => {
+    frontFinishFollowed = check;
+  },
+  useHarnesses: <T>(selector: (value: HarnessState) => T): T =>
+    stores.of(useFrontComputerKey()).useHarnesses(selector),
+  applyHarnessEvent: (event) => stores.front().applyHarnessEvent(event),
+  ensureHarnessEvents: ensureFrontEvents,
+  loadHarnessVersions: () => {
+    versionsWanted = true;
+    return stores.front().loadHarnessVersions();
+  },
+  useHarnessVersions: () => {
+    const key = useFrontComputerKey();
+    useEffect(() => {
+      ensureFrontEvents();
+      versionsWanted = true;
+      const store = stores.of(key);
+      const state = store.getHarnessState();
+      if (!state.loaded && !state.loading) void store.loadHarnessVersions();
+    }, [key]);
+  },
+  useAcpAgents: () => {
+    const key = useFrontComputerKey();
+    useEffect(() => {
+      ensureFrontEvents();
+      agentsWanted = true;
+      const store = stores.of(key);
+      const state = store.getHarnessState();
+      if (!state.agentsLoaded && !state.agentsLoading) void store.loadAcpAgents();
+    }, [key]);
+  },
+  loadAcpAgents: () => {
+    agentsWanted = true;
+    return stores.front().loadAcpAgents();
+  },
+  addAcpAgent: (agent) => stores.front().addAcpAgent(agent),
+  updateAcpAgent: (id, agent) => stores.front().updateAcpAgent(id, agent),
+  removeAcpAgent: (id) => stores.front().removeAcpAgent(id),
+  loadAcpAgentSpec: (id) => stores.front().loadAcpAgentSpec(id),
+  probeAcpAgent: (id) => stores.front().probeAcpAgent(id),
+  resetHarnessStoreForTests: (overrides) => {
+    stopFrontEvents?.();
+    stopFrontEvents = null;
+    versionsWanted = false;
+    agentsWanted = false;
+    stores.forget();
+    stores.front().resetHarnessStoreForTests(overrides);
+  },
+};
 
 export const {
   getHarnessState,

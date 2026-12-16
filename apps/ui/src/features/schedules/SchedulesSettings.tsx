@@ -15,9 +15,9 @@ import { SuggestInput } from "@/components/ui/autocomplete";
 import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import {
-  createHarnessStore,
   frontHarnessStore,
   type HarnessStore,
+  harnessStoreOf,
 } from "@/features/harnesses/harnessStore";
 import { ModelField, type RemoteModels } from "@/features/models/ModelField";
 import {
@@ -1002,11 +1002,7 @@ function ComputerSchedules({ part }: { part: SettingsComputer }) {
   const store = storeForComputer("schedules", part.computer.key, (client) =>
     createSchedulesStore(client as () => ReinClient),
   );
-  const harnesses = part.computer.front
-    ? frontHarnessStore
-    : storeForComputer("harnesses", part.computer.key, (client) =>
-        createHarnessStore(client as () => ReinClient, false),
-      );
+  const harnesses = harnessStoreOf(part.computer.key);
   return (
     <SchedulesStoreContext.Provider value={store}>
       <ScheduleComputerContext.Provider

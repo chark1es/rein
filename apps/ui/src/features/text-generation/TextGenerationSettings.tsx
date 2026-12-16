@@ -4,17 +4,16 @@ import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
-import { type SettingsComputer, storeForComputer } from "@/features/settingsScope/ScopedPage";
+import type { SettingsComputer } from "@/features/settingsScope/ScopedPage";
 import type { TextGeneratorDraft, TextGeneratorId, TextGeneratorKind, TitleModelMode } from "@/gen";
-import type { ReinClient } from "@/lib/client/client";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { useApp } from "@/lib/store/appStore";
 import { SharedModelChoice } from "./SharedModelChoice";
 
 import {
-  createTextGenerationStore,
   frontTextGenerationStore,
   type TextGenerationStore,
+  textGenerationStoreOf,
   validateGeneratorDraft,
 } from "./textGenerationStore";
 
@@ -35,15 +34,8 @@ export function useTextGenerationStore(): TextGenerationStore {
  * app's own (Voice and the composer read them), so a generator added or
  * removed in Settings shows there at once; another computer has its own.
  */
-export function textGenerationStoreFor(computer: {
-  key: string;
-  front: boolean;
-}): TextGenerationStore {
-  return computer.front
-    ? frontTextGenerationStore
-    : storeForComputer("text-generation", computer.key, (client) =>
-        createTextGenerationStore(client as () => ReinClient),
-      );
+export function textGenerationStoreFor(computer: { key: string }): TextGenerationStore {
+  return textGenerationStoreOf(computer.key);
 }
 
 /** Lets a part of Settings show one computer's generator state (a test's result, say). */
@@ -140,7 +132,7 @@ export function TestResult({ generatorId }: { generatorId: TextGeneratorId }) {
   );
 }
 
-function GeneratorRow({ id }: { id: TextGeneratorId }) {
+function GeneratorRow({ id, testable }: { id: TextGeneratorId; testable: boolean }) {
   const textGen = useTextGenerationStore();
   const generator = textGen.useTextGeneration((state) =>
     state.generators.find((candidate) => candidate.id === id),
@@ -171,7 +163,7 @@ function GeneratorRow({ id }: { id: TextGeneratorId }) {
           <button
             type="button"
             className="q-btn secondary"
-            disabled={testing}
+            disabled={testing || !testable}
             onClick={() => void textGen.testTextGenerator(generator.id)}
           >
             {testing ? t("textGeneration.testing") : t("textGeneration.test")}
@@ -389,6 +381,11 @@ export function ComputerGenerators({ hostName }: { hostName: string }) {
   const loaded = textGen.useTextGeneration((state) => state.loaded);
   const loading = textGen.useTextGeneration((state) => state.loading);
   const error = textGen.useTextGeneration((state) => state.error);
+  // Only a successful read of this computer, through the client it uses now,
+  // can be tested: a generator id is sent to the computer it came from.
+  const current = textGen.useTextGeneration(
+    (state) => state.loaded && !state.error && textGen.generatorsCurrent(),
+  );
   const host = hostName;
 
   useEffect(() => {
@@ -404,7 +401,8 @@ export function ComputerGenerators({ hostName }: { hostName: string }) {
         <LoadingState label={t("common:loading")}>
           <SkeletonFields rows={1} />
         </LoadingState>
-      ) : error && generators.length === 0 ? (
+      ) : error ? (
+        // A failed read shows the failure, never rows read before it.
         <div className="q-empty">
           <p className="m-0">{error.message}</p>
           <p className="q-faint" style={{ margin: "4px 0 12px" }}>
@@ -426,7 +424,7 @@ export function ComputerGenerators({ hostName }: { hostName: string }) {
       ) : (
         <>
           {generators.map((generator) => (
-            <GeneratorRow key={generator.id} id={generator.id} />
+            <GeneratorRow key={generator.id} id={generator.id} testable={current} />
           ))}
           <AddGenerator />
         </>

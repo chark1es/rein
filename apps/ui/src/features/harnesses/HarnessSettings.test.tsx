@@ -80,7 +80,8 @@ vi.mock("@/lib/store/appStore", () => {
 });
 
 /** The client each per-computer harness store was made to read through. */
-const created = vi.hoisted(() => [] as Array<() => { key: string } | null>);
+/** The computers whose own harness store a section asked for. */
+const asked = vi.hoisted(() => [] as string[]);
 
 const store = vi.hoisted(() => {
   const base = {
@@ -117,8 +118,9 @@ vi.mock("./harnessStore", async (original) => {
     ...one,
     harnessUpdatable: (await original<typeof import("./harnessStore")>()).harnessUpdatable,
     frontHarnessStore: one,
-    createHarnessStore: (clientOf: () => { key: string } | null) => {
-      created.push(clientOf);
+    // Each computer's one store (ADR-159), asked for by its key.
+    harnessStoreOf: (key: string) => {
+      asked.push(key);
       return one;
     },
   };
@@ -821,15 +823,14 @@ describe("harnesses on every machine (ADR-138)", () => {
     expect(screen.queryByText("All computers")).toBeNull();
   });
 
-  it("gives each computer's section a store that reads through that computer's own client", () => {
+  it("gives each computer's section that computer's own store", () => {
     remote.state = { machines: [machine("atlas"), machine("orion")], activeMachineId: "atlas" };
     fleet.state = { machines: { atlas: entry(), orion: other() }, everywhere: false };
-    created.length = 0;
+    asked.length = 0;
     resetComputerStoresForTests();
     render(<HarnessSettings />);
-    // The front reads through the app's own store; orion gets one of its own.
-    expect(created.map((clientOf) => clientOf()?.key)).toContain("machine:orion");
-    expect(created.map((clientOf) => clientOf()?.key)).not.toContain("machine:atlas");
+    // Each section asks for its own computer's store, the front's included.
+    expect(new Set(asked)).toEqual(new Set(["machine:atlas", "machine:orion"]));
   });
 
   it("asks only the computer chosen in the scope for its versions", () => {

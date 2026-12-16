@@ -5,6 +5,7 @@ import type { ReinClient } from "@/lib/client/client";
 import { machineSeed } from "@/lib/entities";
 import { clientFor, getState, type MachineSlice, sliceFor, useApp } from "@/lib/store/appStore";
 import type { MachineKey } from "@/lib/store/machines";
+import { resetPerComputerStoresForTests } from "./perComputer";
 
 import { type ScopeComputer, useResolvedSettingsScope } from "./scope";
 
@@ -124,4 +125,5 @@ export function storeForComputer<T>(
 /** Forgets every per-computer store instance, between tests. */
 export function resetComputerStoresForTests(): void {
   instances.clear();
+  resetPerComputerStoresForTests();
 }

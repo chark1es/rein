@@ -47,7 +47,12 @@ vi.mock("@/features/harnesses/harnessStore", () => {
     subscribeHarnesses: () => () => undefined,
     loadHarnessVersions: async () => undefined,
   };
-  return { ...one, frontHarnessStore: one, createHarnessStore: () => one };
+  return {
+    ...one,
+    frontHarnessStore: one,
+    createHarnessStore: () => one,
+    harnessStoreOf: () => one,
+  };
 });
 
 import { resetScopedResourcesForTests } from "@/features/settingsScope/resource";

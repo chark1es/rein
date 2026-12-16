@@ -19,6 +19,8 @@ const fake = vi.hoisted(() => {
       { name: string }
     >,
     online: { atlas: true, orion: true } as Record<string, boolean>,
+    // The computer in front's connection, as the store keeps it.
+    connection: { status: "online" },
   };
   const listeners = new Set<() => void>();
   const clients: Record<string, { sent: Sent[]; request: (body: Sent) => Promise<unknown> }> = {};
@@ -90,6 +92,7 @@ const { AutoSettleSettings, SuggestionSettings } = await import(
 );
 const { AutoResumeSettings } = await import("@/features/usage/AutoResumeSettings");
 const { PreviewTunnelSetting } = await import("@/features/access/AccessSettings");
+const { ProxySettings } = await import("@/features/proxy/ProxySettings");
 const { resetScopedResourcesForTests } = await import("./resource");
 const { resetSettingsScope, setSettingsScope } = await import("./scope");
 const { SettingsScopeBar } = await import("./SettingsScopeBar");
@@ -214,6 +217,20 @@ function daemon(key: string, settings: ThreadLifecycleSettings, hold = false) {
             type: "text_generation_settings",
             settings: own.textGeneration[key],
           });
+        case "add_text_generator": {
+          const draft = body.generator as { name: string; model: string };
+          const added = { id: `tg_${key}_new`, name: draft.name, model: draft.model };
+          own.generators[key] = [...(own.generators[key] ?? []), added];
+          return Promise.resolve({
+            type: "text_generator",
+            generator: {
+              ...added,
+              kind: "open_ai_compatible",
+              base_url: "https://example.invalid/v1",
+              has_api_key: true,
+            },
+          });
+        }
         case "list_text_generators":
           return Promise.resolve({
             type: "text_generators",
@@ -1088,21 +1105,21 @@ describe("the lists behind who writes, across a change of the computer in front"
     );
   });
 
-  it("never counts an agent from rows a failed refresh left, after a change of front", async () => {
+  it("never counts an agent for orion from another list when orion's own read fails", async () => {
     const atlas = daemon("atlas", lifecycle({}));
     const orion = daemon("orion", lifecycle({}));
-    // With atlas in front, the app's harness list is atlas's (Claude Code).
-    const first = render(<SourceControlSettings />);
-    await screen.findByRole("heading", { name: "Commit & PR messages" });
-    await waitFor(() => expect(sets(atlas, "list_harness_versions").length).toBeGreaterThan(0));
-    first.unmount();
-    // orion's harness list cannot be read; orion comes to the front.
+    // orion's harness list cannot be read at all.
     const request = orion.request;
     orion.request = (body) => {
       if (body.type !== "list_harness_versions") return request(body);
       orion.sent.push(body);
       return Promise.reject(new Error("no answer"));
     };
+    // With atlas in front, the app's own screens read atlas's list (Claude Code).
+    const first = render(<SourceControlSettings />);
+    await screen.findByRole("heading", { name: "Commit & PR messages" });
+    await waitFor(() => expect(sets(atlas, "list_harness_versions").length).toBeGreaterThan(0));
+    first.unmount();
     bringToFront("orion");
     render(<SourceControlSettings />);
     await screen.findByRole("heading", { name: "Commit & PR messages" });
@@ -1125,6 +1142,77 @@ describe("the lists behind who writes, across a change of the computer in front"
     expect(sets(orion, "set_text_generation_settings")[0]?.settings).toMatchObject({
       source_control: { harness: null },
     });
+  });
+
+  it("Providers shows orion's failed read under orion, and atlas's generator only under atlas", async () => {
+    own.generators = { atlas: [{ id: "tg_a", name: "Atlas gen", model: "a-model" }] };
+    const atlas = daemon("atlas", lifecycle({}));
+    const orion = daemon("orion", lifecycle({}));
+    const first = render(<ProxySettings />);
+    await within(screen.getByRole("region", { name: "atlas" })).findByText("Atlas gen");
+    first.unmount();
+    // orion comes to the front, and its generators cannot be read.
+    const request = orion.request;
+    orion.request = (body) => {
+      if (body.type !== "list_text_generators") return request(body);
+      orion.sent.push(body);
+      return Promise.reject(new Error("orion did not answer"));
+    };
+    bringToFront("orion");
+    render(<ProxySettings />);
+    const orionSection = screen.getByRole("region", { name: "orion" });
+    const atlasSection = screen.getByRole("region", { name: "atlas" });
+    expect(await within(orionSection).findByText("orion did not answer")).toBeTruthy();
+    expect(within(orionSection).queryByText("Atlas gen")).toBeNull();
+    expect(within(orionSection).queryByRole("button", { name: "Test" })).toBeNull();
+    expect(await within(atlasSection).findByText("Atlas gen")).toBeTruthy();
+    fireEvent.click(within(atlasSection).getByRole("button", { name: "Test" }));
+    await waitFor(() => expect(sets(atlas, "test_text_generator")).toHaveLength(1));
+    expect(sets(orion, "test_text_generator")).toEqual([]);
+  });
+
+  it("lists a generator added on orion while it was in front, once atlas is back in front", async () => {
+    installPopupStubs();
+    own.generators = { atlas: [{ id: "tg_a", name: "Atlas gen", model: "a-model" }] };
+    own.textGeneration.orion = {
+      ...(own.textGeneration.orion as object),
+      title: { mode: "text_generator", harness: null, generator_id: "tg_orion_new", model: null },
+    };
+    daemon("atlas", lifecycle({}));
+    daemon("orion", lifecycle({}));
+    // Threads first, with atlas in front: orion has no generator yet.
+    const first = render(<TitleSettings />);
+    expect(await screen.findByText(/No text generator on orion yet/)).toBeTruthy();
+    first.unmount();
+    // orion comes to the front and a generator is added on it in Providers.
+    bringToFront("orion");
+    const providers = render(<ProxySettings />);
+    const orionSection = await screen.findByRole("region", { name: "orion" });
+    fireEvent.click(await within(orionSection).findByRole("button", { name: /Add generator/ }));
+    fireEvent.change(within(orionSection).getByLabelText("Generator name"), {
+      target: { value: "Orion new" },
+    });
+    fireEvent.change(within(orionSection).getByLabelText("Generator base URL"), {
+      target: { value: "https://example.com/v1" },
+    });
+    fireEvent.change(within(orionSection).getByLabelText("Generator model"), {
+      target: { value: "o-new" },
+    });
+    fireEvent.change(within(orionSection).getByLabelText("Generator API key"), {
+      target: { value: ["not", "a", "real", "key"].join("-") },
+    });
+    fireEvent.click(within(orionSection).getByRole("button", { name: "Save generator" }));
+    await within(orionSection).findByText("Orion new");
+    providers.unmount();
+    // Back to atlas in front: Threads lists orion's new generator under orion.
+    bringToFront("atlas");
+    render(<TitleSettings />);
+    await waitFor(() =>
+      expect(screen.getByRole("combobox", { name: /^Generator on orion/ }).textContent).toContain(
+        "Orion new",
+      ),
+    );
+    expect(screen.queryByText(/No text generator on orion/)).toBeNull();
   });
 });
 
