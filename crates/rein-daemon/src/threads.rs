@@ -4549,7 +4549,7 @@ impl ThreadRecord {
                 )
             })
             .collect();
-        let room = crate::handoff::room(
+        let mut room = crate::handoff::room(
             self.resolved_context_window(),
             &input.text,
             input.attachments.iter().map(|a| &a.media_type),
@@ -4563,10 +4563,11 @@ impl ThreadRecord {
         } else {
             budget.saturating_sub(input.text.len())
         };
+        room.history = room.history.min(budget);
         crate::handoff::select_numbered(
             kind,
             &messages,
-            room.min(budget),
+            room,
             self.meta.harness == HarnessKind::Codex,
         )
     }

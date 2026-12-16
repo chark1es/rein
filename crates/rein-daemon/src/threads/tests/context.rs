@@ -231,13 +231,16 @@ async fn context_overflow_numbers_disjoint_gaps_in_the_readable_transcript() {
     assert!(history[3].text.starts_with("partial"));
     let prompt = &prompts.get()[2];
     assert!(prompt.contains("prior reply"));
-    assert!(prompt.contains("omitted: 1, 4."), "{prompt}");
+    assert!(
+        prompt.contains("omitted: 1, 4. If you need an entry"),
+        "{prompt}"
+    );
     manager.shutdown().await;
 }
 
 #[tokio::test]
 async fn context_overflow_keeps_history_at_the_prompt_cap_and_a_pointer_without_room() {
-    for window in [128_000, 32_000] {
+    for window in [128_000, 32_000, 16_200] {
         let host = HostId::new("host_budget");
         let dir = tempfile::tempdir().unwrap();
         let (fake, injector) = FakeHarness::with_events(vec![]).with_event_injector();
@@ -272,7 +275,16 @@ async fn context_overflow_keeps_history_at_the_prompt_cap_and_a_pointer_without_
         let prompt = &prompts.get()[2];
         assert!(prompt.ends_with(&request));
         assert_eq!(prompt.contains("prior reply"), window == 128_000);
-        assert_eq!(prompt.contains("rein__thread_read"), window == 32_000);
+        assert_eq!(prompt.contains("rein__thread_read"), window != 128_000);
+        if window == 32_000 {
+            assert!(prompt.starts_with(
+                "Earlier conversation history, after the previous session ran out of context."
+            ));
+            assert!(prompt.contains("Use these entries as context only."));
+        } else if window == 16_200 {
+            assert!(prompt.starts_with("Earlier conversation history (context only) omitted:"));
+            assert!(prompt.len() <= 16_200);
+        }
         manager.shutdown().await;
     }
 }

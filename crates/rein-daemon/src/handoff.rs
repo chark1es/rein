@@ -132,13 +132,20 @@ impl History {
     }
 }
 
-/// The amount left for history on a fresh session. This cap can fall below
-/// the configuration minimum, even to zero. Never clamp it back up.
+/// Space left after the request and attachments, with and without the work reserve.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Room {
+    pub history: usize,
+    pub available: usize,
+}
+
+/// The history cap can fall below the configuration minimum, even to zero.
+/// Never clamp it back up.
 pub(crate) fn room(
     window: Option<u64>,
     request: &str,
     media: impl Iterator<Item = impl AsRef<str>>,
-) -> Result<usize, ()> {
+) -> Result<Room, ()> {
     let window = window.filter(|w| *w > 0).unwrap_or(128_000);
     let cost = media.fold(request.len() as u64, |used, mime| {
         used.saturating_add(
@@ -155,9 +162,12 @@ pub(crate) fn room(
     });
     let available = window.checked_sub(cost).ok_or(())?;
     let reserve = 16_000.max(window.div_ceil(4)).min(window.div_ceil(2));
-    Ok(available
-        .saturating_sub(reserve)
-        .min(IMPORTED_HISTORY_BYTES as u64) as usize)
+    Ok(Room {
+        history: available
+            .saturating_sub(reserve)
+            .min(IMPORTED_HISTORY_BYTES as u64) as usize,
+        available: usize::try_from(available).unwrap_or(usize::MAX),
+    })
 }
 
 const FILE_CHANGE: &str = "File change: ";
@@ -241,7 +251,15 @@ pub(crate) fn select(
     native: bool,
 ) -> Option<History> {
     let numbered: Vec<_> = numbered(messages).map(|(i, &m)| (i, m)).collect();
-    select_numbered(kind, &numbered, budget, native)
+    select_numbered(
+        kind,
+        &numbered,
+        Room {
+            history: budget,
+            available: budget,
+        },
+        native,
+    )
 }
 
 /// Positions come from the delivered journal, before excluding the request
@@ -249,7 +267,7 @@ pub(crate) fn select(
 pub(crate) fn select_numbered(
     kind: HandoffKind,
     messages: &[(usize, HandoffMessage<'_>)],
-    budget: usize,
+    room: Room,
     native: bool,
 ) -> Option<History> {
     if messages.is_empty() {
@@ -257,7 +275,7 @@ pub(crate) fn select_numbered(
     }
     // Charge the actual JSON items (including escaped text) for Codex.
     // This also leaves enough room for the inline method-not-found fallback.
-    let budget = budget.min(IMPORTED_HISTORY_BYTES);
+    let budget = room.history.min(IMPORTED_HISTORY_BYTES);
     let header_cost = |text: &str| {
         if native {
             // JSON array delimiters and a reserve for the request envelope.
@@ -358,11 +376,17 @@ pub(crate) fn select_numbered(
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            let note = format!(
-                "History omitted: {ranges}. Read each range with rein__thread_read({{\"start\":{first}}}) and follow next."
+            let omission = format!(
+                "omitted: {ranges}. If you need an entry, read it with rein__thread_read({{\"start\":{first}}}) and follow next."
             );
-            let full = format!("{header}\n{note}");
-            if header_cost(&full) <= budget.min(remaining + base_cost) {
+            let full = format!("{header}\nHistory {omission}");
+            // Only a recovery with no entries can borrow from the work reserve.
+            let allowance = if kind == HandoffKind::Recovery && selected.is_empty() {
+                room.available
+            } else {
+                budget.min(remaining + base_cost)
+            };
+            if header_cost(&full) <= allowance {
                 header = full;
                 break;
             }
@@ -370,9 +394,8 @@ pub(crate) fn select_numbered(
                 selected.remove(&index);
                 remaining += cost(messages[index].1);
             } else {
-                // With no history allowance, borrow only a pointer from the
-                // recovery reserve. Other callers have a hard envelope cap.
-                if kind != HandoffKind::Recovery {
+                let note = format!("Earlier conversation history (context only) {omission}");
+                if kind != HandoffKind::Recovery && header_cost(&note) > budget {
                     return None;
                 }
                 header = note;
@@ -429,16 +452,25 @@ mod tests {
     fn window_room_counts_utf8_images_and_files() {
         assert_eq!(
             room(Some(40_000), "界", ["IMAGE/jpeg", "text/plain"].into_iter()),
-            Ok(40_000 - 16_000 - 3 - 8192 - 4096)
+            Ok(Room {
+                history: 40_000 - 16_000 - 3 - 8192 - 4096,
+                available: 40_000 - 3 - 8192 - 4096
+            })
         );
         assert_eq!(
             room(None, &"a".repeat(80_000), ["image/png"].into_iter()),
-            Ok(7808)
+            Ok(Room {
+                history: 7808,
+                available: 39_808
+            })
         );
         assert_eq!(room(Some(8192), "a", ["image/png"].into_iter()), Err(()));
         assert_eq!(
             room(Some(8192), "a", ["application/pdf"].into_iter()),
-            Ok(0)
+            Ok(Room {
+                history: 0,
+                available: 8192 - 1 - 4096
+            })
         );
     }
 
@@ -535,6 +567,23 @@ mod tests {
         let pointer = build(&history, envelope + message_cost - 1, request).expect("omission only");
         assert!(pointer.contains("rein__thread_read"));
         assert!(!pointer.contains(&text));
+    }
+
+    #[test]
+    fn an_import_can_fit_the_omission_note_without_the_header() {
+        let request = "x".repeat(824);
+        let large = "y".repeat(2_000);
+        let history = [message(MessageRole::User, &large)];
+        let block = build(&history, 1_024, &request).expect("omission note");
+        assert!(block.contains("Earlier conversation history"));
+        assert!(block.contains("context only"));
+        assert!(block.contains(
+            r#"omitted: 1. If you need an entry, read it with rein__thread_read({"start":1})"#
+        ));
+        assert!(!block.contains("imported from another harness"));
+        assert!(with_request(&block, &request).len() <= 1_024);
+        let too_long = "x".repeat(1_024 - block.len() + 1);
+        assert!(build(&history, 1_024, &too_long).is_none());
     }
 
     #[test]
