@@ -162,6 +162,22 @@ pub(crate) fn room(
 
 const FILE_CHANGE: &str = "File change: ";
 
+fn prefix(text: &str, bytes: usize) -> &str {
+    let mut end = bytes.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn suffix(text: &str, bytes: usize) -> &str {
+    let mut start = text.len().saturating_sub(bytes);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
 /// A result is an observation. No arguments, application state or arbitrary
 /// structured tool output crosses sessions. Only commands get an output tail.
 pub(crate) fn activity(
@@ -179,7 +195,7 @@ pub(crate) fn activity(
         text.split_whitespace().collect::<Vec<_>>().join(" ")
     };
     let name = clean(&call.name);
-    let name = &name[..name.floor_char_boundary(60)];
+    let name = prefix(&name, 60);
     let mut line = format!("{name} {status}");
     let command = matches!(
         name.to_ascii_lowercase().as_str(),
@@ -196,13 +212,13 @@ pub(crate) fn activity(
     if command || file_change {
         let summary = clean(&call.summary);
         line.push_str(": ");
-        line.push_str(&summary[..summary.floor_char_boundary(120)]);
+        line.push_str(prefix(&summary, 120));
     }
     if command && let Some(output) = call.output.as_deref() {
         let tail = clean(output);
         if !tail.is_empty() {
             line.push_str(" — ");
-            line.push_str(&tail[tail.ceil_char_boundary(tail.len().saturating_sub(240))..]);
+            line.push_str(suffix(&tail, 240));
         }
     }
     Some(line)
@@ -329,6 +345,15 @@ mod tests {
 
     fn message(role: MessageRole, text: &str) -> HandoffMessage<'_> {
         HandoffMessage { role, text }
+    }
+
+    #[test]
+    fn activity_limits_leave_multibyte_characters_intact() {
+        assert_eq!(prefix("a界b", 3), "a");
+        assert_eq!(suffix("a界b", 3), "b");
+        assert_eq!(prefix("a界b", 4), "a界");
+        assert_eq!(suffix("a界b", 4), "界b");
+        assert_eq!(suffix("界", 240), "界");
     }
 
     #[test]
