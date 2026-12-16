@@ -24,7 +24,14 @@
     "saveTitle": "保存排队的消息",
     "steerTitle": "引导到正在运行的回合（Enter）",
     "queueTitle": "排队到下一回合（Enter）",
-    "sendTitle": "发送（Enter）"
+    "sendTitle": "发送（Enter）",
+    "choice": "选择发送方式",
+    "queue": "排队",
+    "queueHint": "在当前回合之后运行",
+    "steer": "引导",
+    "steerHint": "立即进入正在运行的回合",
+    "choiceDefault": "当前默认",
+    "choiceHold": "长按可选择排队或引导"
   },
   "edit": {
     "title": "正在编辑排队的消息",
@@ -260,7 +267,7 @@
     "use": "使用建议",
     "useTitle": "使用建议的提示词（Tab）",
     "announce": "建议的下一条提示词：{{text}}。按 Tab 使用，按 Escape 忽略。",
-    "announcePhone": "建议的下一条提示词：{{text}}。轻点“使用建议”即可填入。"
+    "announcePhone": "建议的下一条提示词：{{text}}。轻点“使用建议”或输入一个空格即可填入。"
   },
   "goal": {
     "label": "目标",

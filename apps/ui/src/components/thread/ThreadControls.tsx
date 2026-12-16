@@ -92,7 +92,26 @@ function providerGroups(
  * thread's current model: a model with no tier, or one nothing has described,
  * hides the row unless Fast is already on, so it can be turned off.
  */
-export function ThreadControls({ summary }: { summary: ThreadSummary }) {
+export function ThreadControls({
+  summary,
+  modelTrigger = "full",
+  permission = "full",
+}: {
+  summary: ThreadSummary;
+  /**
+   * The model trigger: everything (`full`), its name without the level
+   * (`name`, the phone's toolbar row) or its harness's logo (`icon`, the
+   * phone's one row, ADR-165).
+   */
+  modelTrigger?: "full" | "name" | "icon";
+  /**
+   * The permission picker beside the model: with its mode's name when it
+   * differs from the default (`full`), as its glyph alone (`icon`, the
+   * phone's toolbar row), or out of sight (`hidden`, the phone's one row),
+   * where the permission shortcut still opens its menu at once.
+   */
+  permission?: "full" | "icon" | "hidden";
+}) {
   const { t } = useTranslation(["composer", "common", "thread", "dialogs"]);
   useProxyCatalog();
   useHarnessVersions();
@@ -313,6 +332,7 @@ export function ThreadControls({ summary }: { summary: ThreadSummary }) {
         // The thread's picker answers the chords unless a new-thread draft
         // is open over it.
         chordActive={!newThreadOpen}
+        trigger={modelTrigger}
         label={t("controls.model")}
         providers={providers}
         provider={providerKey}
@@ -367,7 +387,8 @@ export function ThreadControls({ summary }: { summary: ThreadSummary }) {
         modes={modes}
         value={mode}
         // Quiet unless it differs from the mode new threads start in.
-        showLabel={mode !== threadSettings.defaultPermissionMode}
+        showLabel={permission === "full" && mode !== threadSettings.defaultPermissionMode}
+        hiddenTrigger={permission === "hidden"}
         open={permissionsOpen}
         onOpenChange={setPermissionsOpen}
         onChange={(next) => void setThreadRuntimeMode(summary.thread_id, next)}

@@ -24,7 +24,14 @@
     "saveTitle": "Save the queued message",
     "steerTitle": "Steer into the running turn (Enter)",
     "queueTitle": "Queue for the next turn (Enter)",
-    "sendTitle": "Send (Enter)"
+    "sendTitle": "Send (Enter)",
+    "choice": "Choose how to send",
+    "queue": "Queue",
+    "queueHint": "Runs after the current turn",
+    "steer": "Steer",
+    "steerHint": "Goes into the running turn now",
+    "choiceDefault": "Current default",
+    "choiceHold": "Hold for Queue or Steer"
   },
   "edit": {
     "title": "Editing a queued message",
@@ -262,7 +269,7 @@
     "use": "Use suggestion",
     "useTitle": "Use the suggested prompt (Tab)",
     "announce": "Suggested next prompt: {{text}}. Press Tab to use it, or Escape to dismiss it.",
-    "announcePhone": "Suggested next prompt: {{text}}. Tap Use suggestion to fill it in."
+    "announcePhone": "Suggested next prompt: {{text}}. Tap Use suggestion, or type a space, to fill it in."
   },
   "goal": {
     "label": "Goal",

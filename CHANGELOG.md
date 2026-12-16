@@ -7,6 +7,11 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **The phone's reply box works like T3 Code mobile's.** In a thread it is one rounded box that
+  stays a single row (attach, text, model, microphone, Send) until your text wraps, then puts the
+  text on top with the controls under it. Send is always there; with an empty box while the agent
+  works, the same button stops the turn. Hold Send to choose Queue or Steer, and type a space in
+  an empty box to take the suggested prompt.
 - **Memory lives in Settings.** Memory (Labs) no longer has a button in the sidebar footer or a tab
   on the phone. Open it from Settings → Memory → Open Memory, or ⌘K → Memory; the Settings
   sidebar stays beside it with Memory marked, and on a phone it opens from the Settings tab with a

@@ -10,6 +10,40 @@ while the agent is working or the computer is out of reach. The keys are listed 
 
 The composer auto-grows 1–6 lines, keeps drafts per thread on this device (they survive a reload, an app restart or Android killing the webview; each draft is its own key, so one tab never erases another thread's draft, and for the same thread the most recent edit wins, including when two tabs type within one debounce window: the tab whose queued edit lost shows the winning text instead of a stale box; drafts untouched for 30 days are dropped, a write that failed on a full quota does not count against the 200-draft cap; attachments are kept with the draft too, so leaving the thread or reloading keeps a pasted image: a committed file comes back as a reference and is sent without uploading it again, a small file still uploading comes back with its bytes and finishes, and pressing Send takes a snapshot of the chips (and, for a steer, the turn on screen): a committed file the daemon has not confirmed in the last 10 minutes is checked then, so one it has since swept shows as not attached and nothing is sent; a chip removed during the check is not sent; and a send clears exactly the chips it carried, even after switching threads, keeping a second copy of the same screenshot pasted meanwhile, ADR-075), shows attachments as removable chips, and states the target (“Reply to Claude Code on atlas”). With the caret on the first line, `↑` recalls an earlier prompt sent in this thread and `↓` walks forward to the text you were typing; recalling never replaces the stored draft, so a reload keeps what you were writing, and sending a recalled prompt unedited puts that preserved draft back when the send finishes unless you recalled again while the send waited, in which case the newer recall stays on screen. Anything else that changes the box while a recall shows (typing, a rewound prompt, a quote, dictation, a stash, opening or cancelling a queued-message edit) makes the box the draft again, so sending it clears it like any other draft. A draft for a thread the daemon is still creating stays in memory under its temporary id and moves to the real id when the daemon returns it. Send is disabled only with a reason (“Attachments need atlas to be connected”); while atlas is offline a text reply still sends, through the outbox (ADR-093).
 
+## On a phone
+
+Inside a thread the phone's composer looks and works like T3 Code mobile's (ADR-165). It is one
+rounded box floating over the bottom of the thread, which fades into the page above it instead of
+ending at a line; the last message stays readable above it.
+
+- **One row** while the text fits on a line, and while the box is empty: **+** (attach), the box,
+  the model as its harness's logo, the microphone and **Send**. A placeholder too long for the row
+  ends in an ellipsis rather than making the empty box taller. An offered suggestion counts as the
+  words it would become: a short one keeps the one row, one that wraps brings the two rows. So
+  does the reason the box can't send now (the computer is out of reach and the reply waits to be
+  sent), which is never cut short.
+- **Two rows** once the text wraps: the text takes the whole width on top, up to four lines and
+  then it scrolls, and a row of controls sits under it: **+** and **Enhance prompt** on the left;
+  the model with its name, the permission mode as its glyph, the microphone and **Send** on the
+  right. In one row `⌘⇧A` still opens the permission menu straight away. The text alone decides
+  which layout shows, never focus, and the box goes back to one row only when the text would fit
+  it with room to spare, so it does not jump back and forth while you type. A change of width
+  (the screen turning, the microphone's timer coming and going) is weighed again the same way.
+  After **Enhance prompt**, the two rows stay until your next edit so **Undo prompt
+  enhancement** stays in reach. Enhance needs the second row: a one-line reply has no room for it.
+- **Send is always there**, a filled circle that stays faint until there is something to send.
+  While a turn runs it queues or steers as the follow-up setting says, and shows which. Editing a
+  queued message turns it into a check that saves.
+- **Stop** takes the same place while a turn runs and the box is empty, when the thread's header
+  would offer Stop too (the computer is reachable and the turn can be stopped). It is a dark
+  circle with a square, not red: red means something failed.
+- **Hold Send** (or right-click it) while a turn runs on a harness that can steer: a small menu
+  offers **Queue** and **Steer**, with the current choice marked, like the opposite chord on a
+  keyboard.
+- Files you add sit inside the box above the text, with their × to remove them. Goals, the
+  suggestion pill, the `@` and `/` sheet (above the composer) and editing a queued message work as
+  before.
+
 ## Drawing on an image before sending
 
 Click (or tap) an image chip in the tray to draw on it: pen, arrow, box and text, in five calm
@@ -126,8 +160,8 @@ Chips are kept with the draft on this device like its text and files, so a reloa
 After a Claude Code or Codex turn completes, the empty composer shows the message you are likely to send next, where its placeholder would be (T3 Code's **Suggested next prompt**, ADR-143). It is as tall as its words, like the same text typed.
 
 - **Tab** or **→** takes it into the box, with the caret at the end, ready to edit or send. **Esc** dismisses it. These keys act only while the box is empty, focused and showing a suggestion; anything typed, or a modifier held (Shift+Tab still moves focus back), leaves them as they always are. The shortcuts dialog lists them under **While typing**.
-- On a desktop a small **Tab** keycap beside the composer's controls does the same for a pointer. On a phone, where there is no Tab, a small **Use suggestion** pill sits on its own line above the box, and the suggestion in the box stops at two lines with an ellipsis (the pill fills in all of it).
-- A screen reader hears each suggestion once, politely, after whatever it is reading. On a phone it is told to tap **Use suggestion**, not to press Tab.
+- On a desktop a small **Tab** keycap beside the composer's controls does the same for a pointer. On a phone, where there is no Tab, a small **Use suggestion** pill sits on its own line above the box, and the suggestion in the box stops at two lines with an ellipsis (the pill fills in all of it). Typing a space into the empty box takes it too, as T3 Code mobile does: a leading space has no other use in a reply.
+- A screen reader hears each suggestion once, politely, after whatever it is reading. On a phone it is told to tap **Use suggestion** or type a space, not to press Tab.
 - Nothing is sent: a suggestion only fills the box.
 - A dismissal is this device's and lasts until rein reloads; the next turn's suggestion shows again.
 - It is offered only while no turn runs, nothing waits in the queue, no queued message is open for editing and the computer is reachable. The next turn (your send, a queued message, a turn the harness starts itself), a rewind and a harness switch take it down. A suggestion that only repeats your last message, when that message (or a steer) had attachments, is not offered: taking it would send the words without the files.

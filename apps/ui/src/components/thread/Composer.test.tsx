@@ -39,6 +39,14 @@ const mock = vi.hoisted(() => {
     calls: [] as string[],
     hold: null as Promise<void> | null,
   };
+  /**
+   * Files still in the tray but not done: uploading or failed tasks, and the
+   * reason the tray then gives for blocking a send.
+   */
+  const tray = {
+    pending: [] as { key: string; phase: "uploading" | "failed"; name: string }[],
+    blockedReason: null as string | null,
+  };
   const state: {
     connection: { status: string };
     hosts: Record<string, { online: boolean; name: string }>;
@@ -96,29 +104,47 @@ const mock = vi.hoisted(() => {
     restoreAttachments,
     discarded,
     prepare,
+    tray,
     /** What the daemon answers a request other than a file listing. */
     request: vi.fn(async (_request: { type: string }): Promise<unknown> => {
       throw new Error("Tests inject a workspace file lister.");
     }),
     attachments: (threadId: string) => ({
       attachments: restoredAttachments,
-      tasks: restoredAttachments.map((attachment, index) => ({
-        key: `restored-${index}`,
-        file: { name: attachment.name, size: attachment.size },
-        snapshot: {
-          phase: "done",
-          totalBytes: attachment.size,
-          sentBytes: attachment.size,
-          blob: { ...attachment, created_at: "", has_thumbnail: false },
-        },
-        failure: null,
-        invalid: null,
-        previewUrl: null,
-        restored: attachment,
-      })),
-      uploading: false,
-      failed: false,
-      blockedReason: null,
+      tasks: restoredAttachments
+        .map((attachment, index) => ({
+          key: `restored-${index}`,
+          file: { name: attachment.name, size: attachment.size },
+          snapshot: {
+            phase: "done",
+            totalBytes: attachment.size,
+            sentBytes: attachment.size,
+            blob: { ...attachment, created_at: "", has_thumbnail: false },
+          },
+          failure: null,
+          invalid: null,
+          previewUrl: null,
+          restored: attachment,
+        }))
+        .concat(
+          tray.pending.map((task) => ({
+            key: task.key,
+            file: { name: task.name, size: 400_000 },
+            snapshot: {
+              phase: task.phase === "uploading" ? "uploading" : "failed",
+              totalBytes: 400_000,
+              sentBytes: task.phase === "uploading" ? 100_000 : 0,
+              blob: null,
+            },
+            failure: task.phase === "failed" ? "The file is empty." : null,
+            invalid: null,
+            previewUrl: null,
+            restored: null,
+          })) as never[],
+        ),
+      uploading: tray.pending.some((task) => task.phase === "uploading"),
+      failed: tray.pending.some((task) => task.phase === "failed"),
+      blockedReason: tray.blockedReason,
       inputRef: { current: null },
       addFiles: () => undefined,
       addPastedText: () => false,
@@ -447,6 +473,8 @@ beforeEach(() => {
   mock.prepare.gone = false;
   mock.prepare.hold = null;
   mock.prepare.calls.length = 0;
+  mock.tray.pending.length = 0;
+  mock.tray.blockedReason = null;
   mock.state.connection.status = "online";
   mock.state.ui.phone = false;
   mock.state.ui.layout = { terminalOpen: false, view: "thread" };
@@ -592,11 +620,21 @@ describe("Prompt enhancement", () => {
     expect(mock.sendMessage).not.toHaveBeenCalled();
   });
 
+  /** jsdom has no layout: one 22 px line per line of text. */
+  const measurePhoneLines = () =>
+    vi.spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get").mockImplementation(function (
+      this: HTMLTextAreaElement,
+    ) {
+      return Math.max(1, this.value.split("\n").length) * 22;
+    });
+
   it("keeps the original after a failed phone rewrite", async () => {
     mock.state.ui.phone = true;
+    measurePhoneLines();
     renderComposer();
     mock.request.mockRejectedValue(new Error("model unavailable"));
-    fireEvent.change(textarea(), { target: { value: "keep this" } });
+    // On a phone the rewrite sits in the toolbar row text that wraps brings.
+    fireEvent.change(textarea(), { target: { value: "keep\nthis" } });
     fireEvent.click(screen.getByRole("button", { name: "Enhance prompt" }));
     await waitFor(() =>
       expect(mock.pushToast).toHaveBeenCalledWith(
@@ -606,10 +644,27 @@ describe("Prompt enhancement", () => {
         }),
       ),
     );
-    expect(textarea().value).toBe("keep this");
+    expect(textarea().value).toBe("keep\nthis");
     expect(screen.getByRole("button", { name: "Retry prompt enhancement" })).toBeTruthy();
-    fireEvent.change(textarea(), { target: { value: "new draft" } });
+    fireEvent.change(textarea(), { target: { value: "new\ndraft" } });
     expect(screen.getByRole("button", { name: "Enhance prompt" })).toBeTruthy();
+  });
+
+  it("keeps the phone's toolbar row, and Undo, when the rewrite fits one line", async () => {
+    mock.state.ui.phone = true;
+    measurePhoneLines();
+    const view = renderComposer();
+    fireEvent.change(textarea(), { target: { value: "fix\nit" } });
+    mock.request.mockResolvedValue({ type: "prompt_enhanced", text: "Fix this issue." });
+    fireEvent.click(screen.getByRole("button", { name: "Enhance prompt" }));
+    await waitFor(() => expect(textarea().value).toBe("Fix this issue."));
+    runAnimationFrames();
+    expect(view.container.querySelector(".q-ph-pill[data-expanded]")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Undo prompt enhancement" }));
+    expect(textarea().value).toBe("fix\nit");
+    // The next edit decides the layout again.
+    fireEvent.change(textarea(), { target: { value: "fix it" } });
+    expect(view.container.querySelector(".q-ph-pill[data-expanded]")).toBeNull();
   });
 });
 
@@ -3259,7 +3314,7 @@ describe("Suggested next prompt (ADR-143)", () => {
     expect(use.classList.contains("q-suggest-use")).toBe(true);
     expect(use.textContent).toBe("Use suggestion");
     expect(use.querySelector("kbd, svg")).toBeNull();
-    expect(use.closest(".q-ph-comp")).toBeNull();
+    expect(use.closest(".q-ph-pill")).toBeNull();
     // A screen reader hears about the button, not keys a phone lacks.
     const live = view.container.querySelector("[aria-live='polite']")?.textContent ?? "";
     expect(live).toContain("Suggested next prompt: Run the full test suite");
@@ -3270,6 +3325,29 @@ describe("Suggested next prompt (ADR-143)", () => {
     expect(textarea().value).toBe("Run the full test suite");
     // The send button takes the slot back once there is something to send.
     expect(screen.getByRole("button", { name: "Send reply" })).toBeTruthy();
+  });
+
+  it("takes it on the phone when a space is typed into the empty box", () => {
+    mock.state.ui.phone = true;
+    renderComposer(offered);
+    const input = textarea();
+    // A phone has no Tab key: T3 Code mobile's space takes the suggestion.
+    typeInto(input, " ");
+    runAnimationFrames();
+    expect(input.value).toBe("Run the full test suite");
+    expect(readThreadDraft(HOST, THREAD)).toBe("Run the full test suite");
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("keeps a typed space on a desktop and in a phone box without a suggestion", () => {
+    renderComposer(offered);
+    typeInto(textarea(), " ");
+    expect(textarea().value).toBe(" ");
+    cleanup();
+    mock.state.ui.phone = true;
+    renderComposer();
+    typeInto(textarea(), " ");
+    expect(textarea().value).toBe(" ");
   });
 
   it("announces each suggestion once to screen readers", () => {
@@ -3565,5 +3643,580 @@ describe("Thread goals (ADR-144)", () => {
     expect(within(claude).queryByRole("button", { name: "Pause the goal" })).toBeNull();
     expect(claude.textContent).not.toContain("turns");
     expect(within(claude).getByRole("button", { name: "Clear the goal" })).toBeTruthy();
+  });
+});
+
+describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
+  /** A thread between turns (the shared fixture still counts as Working). */
+  const idle: Partial<ThreadSummary> = { tab: "done" };
+  const runningTurn: Partial<ThreadSummary> = {
+    agent_state: "thinking",
+    active_turn_id: "turn_running",
+    steer: true,
+  };
+
+  /**
+   * jsdom has no layout: the box reports one 22 px line per line of text, as
+   * a browser would for text that does not wrap.
+   */
+  function measureLines(): void {
+    vi.spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get").mockImplementation(function (
+      this: HTMLTextAreaElement,
+    ) {
+      return Math.max(1, this.value.split("\n").length) * 22;
+    });
+  }
+
+  function pill(view: ReturnType<typeof render>): HTMLElement {
+    const element = view.container.querySelector<HTMLElement>(".q-ph-pill");
+    if (!element) throw new Error("No phone pill");
+    return element;
+  }
+
+  /** The send slot: Send, or Stop while a turn runs and the box is empty. */
+  function sendSlot(view: ReturnType<typeof render>): HTMLButtonElement {
+    const button = view.container.querySelector<HTMLButtonElement>(".q-ph-tools .q-send");
+    if (!button) throw new Error("No send slot");
+    return button;
+  }
+
+  beforeEach(() => {
+    mock.state.ui.phone = true;
+    mock.sendMessage.mockResolvedValue("sent");
+    setFollowUpBehavior("queue");
+    measureLines();
+  });
+
+  it("lays out one row: + then the text, the model, the mic and Send", () => {
+    const view = renderComposer();
+    const row = view.container.querySelector(".q-ph-row");
+    if (!row) throw new Error("No phone row");
+    const parts = [
+      within(row as HTMLElement).getByRole("button", { name: "Attach files" }),
+      textarea(),
+      row.querySelector("[data-model-picker-trigger]"),
+      within(row as HTMLElement).getByRole("button", { name: "Test dictation" }),
+      sendSlot(view),
+    ];
+    for (const [index, part] of parts.entries()) {
+      expect(part, `part ${index}`).toBeTruthy();
+      const next = parts[index + 1];
+      if (next) {
+        expect(
+          (part as Node).compareDocumentPosition(next as Node) & Node.DOCUMENT_POSITION_FOLLOWING,
+        ).toBeTruthy();
+      }
+    }
+    expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+    // The model is its harness's logo alone; its name stays its accessible name.
+    const model = row.querySelector("[data-model-picker-trigger]") as HTMLElement;
+    expect(model.textContent).toContain("claude-sonnet-4-5");
+    expect(model.querySelector(".truncate")).toBeNull();
+    // No room in one row for the rewrite or the permission picker, whose
+    // trigger is only an anchor for its shortcut, out of sight and reach.
+    const permission = row.querySelector("[data-permission-trigger]") as HTMLElement;
+    expect(permission.classList.contains("q-perm-anchor")).toBe(true);
+    expect(permission.getAttribute("aria-hidden")).toBe("true");
+    expect(permission.tabIndex).toBe(-1);
+    expect(row.querySelector(".q-ph-enhance")).toBeNull();
+  });
+
+  it("moves the text above a toolbar row once it wraps, and back when it fits", () => {
+    const view = renderComposer();
+    const input = textarea();
+    fireEvent.change(input, { target: { value: "first line\nsecond line" } });
+    expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+    const row = view.container.querySelector(".q-ph-row") as HTMLElement;
+    // The toolbar row adds the model's name, the permission picker and the rewrite.
+    const model = row.querySelector("[data-model-picker-trigger]") as HTMLElement;
+    expect(model.querySelector(".truncate")?.textContent).toBe("claude-sonnet-4-5");
+    const permission = row.querySelector("[data-permission-trigger]") as HTMLElement;
+    expect(permission.classList.contains("q-perm-anchor")).toBe(false);
+    expect(permission.getAttribute("aria-hidden")).toBeNull();
+    expect(view.container.querySelector(".q-ph-enhance button")).toBeTruthy();
+    // The same box all along: the layout never remounts what is being typed.
+    expect(textarea()).toBe(input);
+
+    fireEvent.change(input, { target: { value: "one line" } });
+    expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+    expect(textarea()).toBe(input);
+  });
+
+  it("keeps a long paste scrolled to its end in the expanded row", () => {
+    const view = renderComposer();
+    const input = textarea();
+    fireEvent.change(input, { target: { value: "first line\nsecond line" } });
+    expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+    // Measuring the unwrapped width squeezes the box, which a browser
+    // answers by scrolling it back to its first line.
+    const squeezed = vi
+      .spyOn(HTMLTextAreaElement.prototype, "scrollWidth", "get")
+      .mockImplementation(function (this: HTMLTextAreaElement) {
+        this.scrollTop = 0;
+        return 0;
+      });
+    const pasted = ["one", "two", "three", "four", "five", "six"].join("\n");
+    // The browser has scrolled the caret's line (the last) into view.
+    input.scrollTop = 44;
+    fireEvent.change(input, { target: { value: pasted } });
+    runAnimationFrames();
+    expect(input.scrollTop).toBe(44);
+    // Six lines wrap by their height alone: nothing squeezes the box.
+    expect(squeezed).not.toHaveBeenCalled();
+    expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+  });
+
+  describe("when the box's width changes without its text", () => {
+    /** 8 px a character; the one-row slot is `slot` wide, wrapped text 180 px more. */
+    let slot = 200;
+    /** The mic's width: 44 px, wider while it listens (its timer). */
+    let mic = 44;
+    type Report = (entries: { contentRect: { width: number } }[]) => void;
+    /** Each observer's callback, by the element it watches. */
+    let observers: { target: Element; callback: Report }[] = [];
+    const boxWidth = (box: HTMLTextAreaElement) =>
+      box.closest(".q-ph-pill")?.hasAttribute("data-expanded") ? slot + 180 : slot;
+    /**
+     * The observers report the box's and the mic's widths as a browser would
+     * after layout; the composer re-lays itself out on the next frame.
+     */
+    const reportWidth = () => {
+      act(() => {
+        for (const { target, callback } of observers) {
+          const width =
+            target instanceof HTMLTextAreaElement
+              ? boxWidth(target)
+              : target.classList.contains("q-ph-mic")
+                ? mic
+                : 0;
+          callback([{ contentRect: { width } }]);
+        }
+      });
+      runAnimationFrames();
+    };
+
+    beforeEach(() => {
+      slot = 200;
+      mic = 44;
+      observers = [];
+      vi.stubGlobal(
+        "ResizeObserver",
+        class {
+          callback: Report;
+          constructor(callback: Report) {
+            this.callback = callback;
+          }
+          observe(target: Element) {
+            observers.push({ target, callback: this.callback });
+          }
+          disconnect() {
+            observers = observers.filter((entry) => entry.callback !== this.callback);
+          }
+        },
+      );
+      vi.spyOn(HTMLTextAreaElement.prototype, "clientWidth", "get").mockImplementation(function (
+        this: HTMLTextAreaElement,
+      ) {
+        return boxWidth(this);
+      });
+      vi.spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get").mockImplementation(function (
+        this: HTMLTextAreaElement,
+      ) {
+        return Math.max(1, Math.ceil((this.value.length * 8) / boxWidth(this))) * 22;
+      });
+      vi.spyOn(HTMLTextAreaElement.prototype, "scrollWidth", "get").mockImplementation(function (
+        this: HTMLTextAreaElement,
+      ) {
+        return this.style.whiteSpace === "pre" ? this.value.length * 8 : boxWidth(this);
+      });
+    });
+
+    it("expands once a narrower screen wraps the line", () => {
+      const view = renderComposer();
+      reportWidth();
+      // 19 characters, 152 px: one line in a 200 px slot.
+      fireEvent.change(textarea(), { target: { value: "Run the tests again" } });
+      expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+      slot = 120;
+      reportWidth();
+      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+      // The switch's own width change is only noted: no flip back.
+      reportWidth();
+      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+    });
+
+    it("goes back to one row once a wider screen fits the line", () => {
+      slot = 120;
+      const view = renderComposer();
+      reportWidth();
+      fireEvent.change(textarea(), { target: { value: "Run the tests again" } });
+      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+      // Still too wide for the 120 px slot: the row keeps its layout.
+      reportWidth();
+      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+      slot = 200;
+      reportWidth();
+      expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+      reportWidth();
+      expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+    });
+
+    it("goes back to one row when dictation ends without an edit", () => {
+      const view = renderComposer();
+      reportWidth();
+      // 19 characters, 152 px: one line in the 200 px slot.
+      fireEvent.change(textarea(), { target: { value: "Run the tests again" } });
+      expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+      // Dictation starts: the mic's timer takes 60 px from the one row.
+      mic = 104;
+      slot = 140;
+      reportWidth();
+      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+      // Under wrapped text the box keeps its width; only the mic shrinks back.
+      mic = 44;
+      slot = 200;
+      reportWidth();
+      expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+    });
+
+    it("lays out once a frame, never inside the observers' callbacks", () => {
+      const view = renderComposer();
+      reportWidth();
+      fireEvent.change(textarea(), { target: { value: "Run the tests again" } });
+      slot = 120;
+      act(() => {
+        for (const { target, callback } of observers) {
+          if (target instanceof HTMLTextAreaElement) callback([{ contentRect: { width: 120 } }]);
+        }
+      });
+      // Still the old layout until the frame runs.
+      expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+      runAnimationFrames();
+      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+    });
+  });
+
+  it("opens the permission menu from its shortcut in the one row, at once", async () => {
+    const view = renderComposer();
+    textarea().focus();
+    expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent("rein:permissions"));
+    });
+    expect(screen.getByRole("menuitemradio", { name: "Plan" })).toBeTruthy();
+    await act(async () => {
+      fireEvent.keyDown(screen.getByRole("menuitemradio", { name: "Plan" }), { key: "Escape" });
+    });
+    await waitFor(() => expect(screen.queryByRole("menuitemradio", { name: "Plan" })).toBeNull());
+    // Focus goes back to the box, not to the hidden trigger.
+    expect(document.activeElement).toBe(textarea());
+    // Nothing is left waiting to open once the text wraps.
+    fireEvent.change(textarea(), { target: { value: "first line\nsecond line" } });
+    expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+    expect(screen.queryByRole("menuitemradio", { name: "Plan" })).toBeNull();
+  });
+
+  it("keeps an empty box one line high however its placeholder would wrap", () => {
+    // A browser counts a placeholder that wraps in an empty box's height.
+    vi.spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get").mockImplementation(function (
+      this: HTMLTextAreaElement,
+    ) {
+      return this.value.length === 0 ? 44 : Math.max(1, this.value.split("\n").length) * 22;
+    });
+    const view = renderComposer();
+    runAnimationFrames();
+    expect(textarea().placeholder).toBe("Reply to Claude Code");
+    expect(textarea().hasAttribute("data-suggestion")).toBe(false);
+    expect(textarea().style.height).toBe("22px");
+    expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+  });
+
+  it("lets the offline reason wrap and expand the row, so it can be read", () => {
+    // A browser counts a placeholder that wraps in an empty box's height; the
+    // reason is long enough to wrap in the one-row slot.
+    vi.spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get").mockImplementation(function (
+      this: HTMLTextAreaElement,
+    ) {
+      if (this.value.length === 0) return 44;
+      return this.value.length > 40 ? 44 : Math.max(1, this.value.split("\n").length) * 22;
+    });
+    mock.state.hosts.host_ui = { online: false, name: "atlas" };
+    try {
+      const view = renderComposer(idle);
+      runAnimationFrames();
+      const input = textarea();
+      expect(input.placeholder).toContain("atlas");
+      expect(input.hasAttribute("data-reason")).toBe(true);
+      // Not cut to one line: the box is as tall as the reason's words.
+      expect(input.style.height).toBe("44px");
+      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+    } finally {
+      mock.state.hosts.host_ui = { online: true, name: "atlas" };
+    }
+  });
+
+  describe("with a suggestion offered in the empty box", () => {
+    /** 8 px a character; the one-row slot is 200 px wide, wrapped text 380 px. */
+    const widthOf = (box: HTMLTextAreaElement) => {
+      const set = Number.parseFloat(box.style.width);
+      if (Number.isFinite(set) && set > 0) return set;
+      return box.closest(".q-ph-pill")?.hasAttribute("data-expanded") ? 380 : 200;
+    };
+    const offering = (text: string): Partial<ThreadSummary> => ({
+      ...idle,
+      suggested_prompt: { text, turn_id: "turn_9" },
+    });
+
+    beforeEach(() => {
+      resetDismissedSuggestions();
+      vi.spyOn(HTMLTextAreaElement.prototype, "getBoundingClientRect").mockImplementation(function (
+        this: HTMLTextAreaElement,
+      ) {
+        return { width: widthOf(this), height: 22 } as DOMRect;
+      });
+      vi.spyOn(HTMLTextAreaElement.prototype, "clientWidth", "get").mockImplementation(function (
+        this: HTMLTextAreaElement,
+      ) {
+        return widthOf(this);
+      });
+      vi.spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get").mockImplementation(function (
+        this: HTMLTextAreaElement,
+      ) {
+        return Math.max(1, Math.ceil((this.value.length * 8) / widthOf(this))) * 22;
+      });
+      vi.spyOn(HTMLTextAreaElement.prototype, "scrollWidth", "get").mockImplementation(function (
+        this: HTMLTextAreaElement,
+      ) {
+        return this.style.whiteSpace === "pre" ? this.value.length * 8 : widthOf(this);
+      });
+    });
+
+    it("keeps one row for a short one", () => {
+      const view = renderComposer(offering("Run the full test suite"));
+      runAnimationFrames();
+      expect(textarea().getAttribute("data-suggestion")).toBe("");
+      expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+    });
+
+    it("expands for one that wraps, like the words it would become", () => {
+      const long = "Run the full test suite again and fix whatever breaks first";
+      const view = renderComposer(offering(long));
+      runAnimationFrames();
+      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+      // Laid out again at the full width, the words still wrap: it stays.
+      runAnimationFrames();
+      expect(pill(view).hasAttribute("data-expanded")).toBe(true);
+      // A short reply typed over it decides the layout again.
+      fireEvent.change(textarea(), { target: { value: "ok" } });
+      runAnimationFrames();
+      expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+    });
+  });
+
+  it("stays one row for an empty box", () => {
+    const view = renderComposer();
+    fireEvent.change(textarea(), { target: { value: "a\nb" } });
+    fireEvent.change(textarea(), { target: { value: "" } });
+    expect(pill(view).hasAttribute("data-expanded")).toBe(false);
+  });
+
+  it("always shows Send, disabled while there is nothing to send", () => {
+    const view = renderComposer(idle);
+    const send = sendSlot(view);
+    expect(send.getAttribute("aria-label")).toBe("Send reply");
+    expect(send.disabled).toBe(true);
+    fireEvent.change(textarea(), { target: { value: "hello" } });
+    expect(sendSlot(view).disabled).toBe(false);
+    expect(sendSlot(view).classList.contains("ready")).toBe(true);
+  });
+
+  it("stops the running turn from the send slot when the box is empty", () => {
+    const view = renderComposer(runningTurn);
+    const stop = screen.getByRole("button", { name: "Stop" });
+    expect(stop).toBe(sendSlot(view));
+    fireEvent.click(stop);
+    expect(mock.interruptThread).toHaveBeenCalledWith(THREAD);
+    expect(mock.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("keeps Send, disabled with the tray's reason, while a file uploads or failed", () => {
+    for (const phase of ["uploading", "failed"] as const) {
+      mock.tray.pending.splice(0, mock.tray.pending.length, {
+        key: `pending-${phase}`,
+        phase,
+        name: "notes.txt",
+      });
+      mock.tray.blockedReason =
+        phase === "uploading"
+          ? "Wait for the files to finish uploading."
+          : "Remove the failed file.";
+      const view = renderComposer(runningTurn);
+      expect(screen.queryByRole("button", { name: "Stop" }), phase).toBeNull();
+      const send = sendSlot(view);
+      expect(send.getAttribute("data-action"), phase).toBe("queue");
+      expect(send.disabled, phase).toBe(true);
+      expect(send.title, phase).toBe(mock.tray.blockedReason);
+      cleanup();
+    }
+  });
+
+  it("turns the slot back into Queue or Steer once there is text", () => {
+    const view = renderComposer(runningTurn);
+    fireEvent.change(textarea(), { target: { value: "also check the docs" } });
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+    expect(sendSlot(view).getAttribute("data-action")).toBe("queue");
+    cleanup();
+    setFollowUpBehavior("steer");
+    const steering = renderComposer(runningTurn);
+    fireEvent.change(textarea(), { target: { value: "also check the docs" } });
+    expect(sendSlot(steering).getAttribute("data-action")).toBe("steer");
+  });
+
+  it("offers Stop only where the header would: not offline, nor while idle", () => {
+    const between = renderComposer(idle);
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+    expect(sendSlot(between).getAttribute("aria-label")).toBe("Send reply");
+    cleanup();
+    mock.state.connection.status = "offline";
+    const offline = renderComposer(runningTurn);
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+    expect(sendSlot(offline).disabled).toBe(true);
+    cleanup();
+    mock.state.connection.status = "online";
+    mock.state.hosts.host_ui = { online: false, name: "atlas" };
+    try {
+      renderComposer(runningTurn);
+      expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+    } finally {
+      mock.state.hosts.host_ui = { online: true, name: "atlas" };
+    }
+  });
+
+  it("keeps the queued message's check in the slot while editing it", () => {
+    mock.state.queues = {
+      [THREAD]: {
+        queued: [
+          {
+            message_id: "queued-1",
+            text: "queued words",
+            attachments: [],
+            queued_at: "2026-01-01T00:00:00.000Z",
+            steerable: true,
+            delivery_unknown: false,
+          },
+        ],
+        total: 1,
+        revision: 1,
+      },
+    };
+    const view = renderComposer({ ...runningTurn, queued_count: 1 });
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent("rein:edit-queued", {
+          detail: {
+            threadId: THREAD,
+            message: (mock.state.queues[THREAD]?.queued ?? [])[0],
+          },
+        }),
+      );
+    });
+    // Emptied while editing: still Save, never Stop.
+    fireEvent.change(textarea(), { target: { value: "" } });
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+    expect(sendSlot(view).getAttribute("data-action")).toBe("save");
+  });
+
+  it("offers Queue and Steer on a long press only while a steerable turn runs", async () => {
+    // The menu scrolls its highlighted row into view; jsdom has no layout.
+    Element.prototype.scrollIntoView = vi.fn();
+    const between = renderComposer(idle);
+    fireEvent.change(textarea(), { target: { value: "words" } });
+    expect(between.container.querySelector(".q-ph-send-hold")).toBeNull();
+    expect(sendSlot(between).hasAttribute("aria-describedby")).toBe(false);
+    cleanup();
+    const noSteer = renderComposer({ ...runningTurn, steer: false });
+    fireEvent.change(textarea(), { target: { value: "words" } });
+    expect(noSteer.container.querySelector(".q-ph-send-hold")).toBeNull();
+    cleanup();
+    mock.state.connection.status = "offline";
+    const offline = renderComposer(runningTurn);
+    fireEvent.change(textarea(), { target: { value: "words" } });
+    expect(offline.container.querySelector(".q-ph-send-hold")).toBeNull();
+    cleanup();
+    mock.state.connection.status = "online";
+    // The words above wait as the thread's draft; this composer starts empty.
+    writeThreadDraft(HOST, THREAD, "");
+    flushDrafts();
+
+    const view = renderComposer(runningTurn);
+    // Empty: the slot is Stop, which has no choice to offer.
+    expect(view.container.querySelector(".q-ph-send-hold")).toBeNull();
+    fireEvent.change(textarea(), { target: { value: "steer this way" } });
+    const hold = view.container.querySelector(".q-ph-send-hold");
+    expect(hold).toBeTruthy();
+    // A role-less wrapper carries no name; Send itself says it can be held.
+    expect(hold?.hasAttribute("aria-label")).toBe(false);
+    const holdHint = sendSlot(view).getAttribute("aria-describedby") ?? "";
+    expect(document.getElementById(holdHint)?.textContent).toBe("Hold for Queue or Steer");
+    // A plain tap still queues, the default.
+    expect(sendSlot(view).getAttribute("data-action")).toBe("queue");
+    await act(async () => {
+      fireEvent.contextMenu(sendSlot(view), { clientX: 300, clientY: 700 });
+    });
+    expect(screen.getByRole("menuitem", { name: /Queue/ })).toBeTruthy();
+    // The default is said, not only drawn as a check.
+    const described = (name: RegExp) => {
+      const ids = screen.getByRole("menuitem", { name }).getAttribute("aria-describedby") ?? "";
+      return ids
+        .split(/\s+/)
+        .filter(Boolean)
+        .map((id) => document.getElementById(id)?.textContent ?? "")
+        .join(" ");
+    };
+    expect(described(/Queue/)).toContain("Current default");
+    expect(described(/Steer/)).not.toContain("Current default");
+    await act(async () => {
+      fireEvent.click(screen.getByRole("menuitem", { name: /Steer/ }));
+    });
+    await waitFor(() => expect(mock.sendMessage).toHaveBeenCalledTimes(1));
+    expect(mock.sendMessage).toHaveBeenLastCalledWith(
+      THREAD,
+      "steer this way",
+      [],
+      expect.objectContaining({ steer: true }),
+    );
+  });
+});
+
+describe("Desktop composer layout guard (ADR-165 leaves it alone)", () => {
+  it("keeps its structure: tray, input, footer with the controls and Send last", () => {
+    const view = renderComposer();
+    const root = view.container.querySelector("fieldset.q-composer");
+    if (!root) throw new Error("No desktop composer");
+    expect(view.container.querySelector(".q-ph-pill, .q-ph-row")).toBeNull();
+    const footer = root.querySelector(":scope > .q-comp-f");
+    if (!footer) throw new Error("No footer");
+    const labels = Array.from(footer.children).map(
+      (child) =>
+        child.getAttribute("aria-label") ??
+        child.querySelector("button")?.getAttribute("aria-label") ??
+        child.className,
+    );
+    expect(labels).toEqual([
+      "Attach files",
+      "Mention a file, thread, project or model",
+      "Test dictation",
+      expect.any(String),
+      "grow",
+      "q-tctrls",
+      "Send reply",
+    ]);
+    // The model keeps its name and the permission picker its place.
+    const model = footer.querySelector("[data-model-picker-trigger]") as HTMLElement;
+    expect(model.querySelector(".truncate")?.textContent).toBe("claude-sonnet-4-5");
+    expect(footer.querySelector("[data-permission-trigger]")).toBeTruthy();
+    // No Stop in the desktop's send slot, even while working: the header has it.
+    expect(footer.lastElementChild?.classList.contains("q-send")).toBe(true);
+    expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
   });
 });
