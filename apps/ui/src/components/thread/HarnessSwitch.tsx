@@ -12,15 +12,17 @@ import {
 import { agentNamesNoModels } from "@/features/models/modelChoice";
 import { catalogKey, useModels } from "@/features/models/modelStore";
 import { proxyModelsFor, useProxyCatalog } from "@/features/proxy/proxyStore";
-import type { DroppedSetting, HarnessKind, RuntimeMode, ThreadSummary } from "@/gen";
+import type { HarnessKind, ThreadSummary } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { harnessLabel, threadHarnessLabel } from "@/lib/entities";
-import { formatList, i18n } from "@/lib/i18n";
+import { formatList } from "@/lib/i18n";
 import { HARNESS_DEFAULT_MODEL } from "@/lib/models";
-import { pushToast, setThreadModel, switchThreadHarness, useApp } from "@/lib/store/appStore";
+import { useApp } from "@/lib/store/appStore";
 import { activeThread } from "@/lib/thread-selection";
-import { modeLabel, threadModelChoices } from "@/lib/threadControls";
+import { threadModelChoices } from "@/lib/threadControls";
 import { cn } from "@/lib/utils";
+
+import { useThreadModelChoice } from "./useThreadModelChoice";
 
 type SwitchTarget = {
   key: string;
@@ -28,20 +30,6 @@ type SwitchTarget = {
   agentId: string | null;
   label: string;
 };
-
-/** A dropped value in the words the thread control already uses. */
-export function droppedLabel(dropped: DroppedSetting): string {
-  switch (dropped.setting) {
-    case "runtime_mode":
-      // The same labels the permission picker shows, so "plan" reads as the
-      // "Plan" the person chose rather than a slug with a suffix.
-      return modeLabel(dropped.value as RuntimeMode);
-    case "reasoning_effort":
-      return i18n.t("thread:harnessSwitch.droppedEffort", { value: dropped.value });
-    case "fast":
-      return i18n.t("thread:harnessSwitch.droppedFast");
-  }
-}
 
 /** Models the host's threads on `harness` already reported to this daemon. */
 export function reportedModels(
@@ -109,7 +97,8 @@ function SwitchPanel({ summary, onClose }: { summary: ThreadSummary; onClose: ()
 
   // Initially offer only other harnesses. Once the thread moves, keep its
   // new group mounted (including on a switch back) for the next choice.
-  const current = summary.harness === "acp" ? `acp:${summary.agent_id}` : summary.harness;
+  const current = catalogKey(summary.harness, summary.agent_id);
+  const { choice, pickModel } = useThreadModelChoice(summary);
   const [excluded, setExcluded] = useState<string | null>(current);
   if (excluded !== null && excluded !== current) setExcluded(null);
   const targets = useMemo(() => targetsFor(excluded, rows, agents), [rows, agents, excluded]);
@@ -151,34 +140,11 @@ function SwitchPanel({ summary, onClose }: { summary: ThreadSummary; onClose: ()
   );
   const unlisted = groups.filter((group) => group.options.length === 0 && !picksOwn.has(group.key));
 
-  const pick = async (model: string, key: string) => {
+  const pick = (model: string, key: string) => {
     const target = targets.find((candidate) => candidate.key === key);
-    if (!target || !model.trim()) return false;
+    if (!target || !model.trim()) return;
     setError(null);
-    if (key === current) {
-      // Another model on the same harness needs no new handoff.
-      return model === summary.model || setThreadModel(summary.thread_id, model);
-    }
-    const result = await switchThreadHarness(
-      summary.thread_id,
-      target.harness,
-      model.trim(),
-      target.agentId,
-    );
-    if (!result.ok) {
-      setError(result.hint ? `${result.message} ${result.hint}` : result.message);
-      return false;
-    }
-    if (result.dropped.length > 0) {
-      pushToast({
-        variant: "success",
-        title: t("harnessSwitch.switched", { harness: target.label }),
-        description: t("harnessSwitch.dropped", {
-          settings: formatList(result.dropped.map(droppedLabel)),
-        }),
-      });
-    }
-    return true;
+    pickModel({ ...target, model: model.trim(), onRefusal: setError });
   };
 
   if (targets.length === 0) {
@@ -192,8 +158,8 @@ function SwitchPanel({ summary, onClose }: { summary: ThreadSummary; onClose: ()
     <div className="flex min-h-0 flex-col whitespace-normal">
       <ModelPickerList
         groups={groups}
-        value={excluded === null ? summary.model : ""}
-        selectedGroup={current}
+        value={choice.model}
+        selectedGroup={choice.key}
         onPick={pick}
         onEscape={onClose}
         label={t("harnessSwitch.modelLabel")}
@@ -212,7 +178,7 @@ function SwitchPanel({ summary, onClose }: { summary: ThreadSummary; onClose: ()
               type="button"
               size="sm"
               variant="secondary"
-              aria-pressed={target.key === current}
+              aria-pressed={target.key === choice.key}
               onClick={() => void pick(HARNESS_DEFAULT_MODEL, target.key)}
             >
               {t("composer:picker.useProvider", { provider: target.label })}
