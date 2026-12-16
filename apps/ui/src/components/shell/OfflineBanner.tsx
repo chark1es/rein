@@ -2,7 +2,7 @@ import { ChevronDownIcon, HistoryIcon } from "lucide-react";
 import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { problemAction } from "@/lib/client/connectionStatus";
+import { problemAction, problemNeedsPerson } from "@/lib/client/connectionStatus";
 import { useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import {
@@ -23,13 +23,18 @@ import { sidebarSpeaksFor, useConnectionProblem, useSavedAt } from "./useConnect
  * `beside` names where it sits: next to the thread list, a stopped
  * connection retrying could fix is the sidebar notice's to say; a blocked
  * reason is always said here (`sidebarSpeaksFor`).
+ *
+ * `needsPersonOnly` is the phone's: it shows only a problem the person must
+ * fix, and the reconnect toast speaks for the rest (ADR-160).
  */
 export function OfflineBanner({
   inline = false,
   beside = "surface",
+  needsPersonOnly = false,
 }: {
   inline?: boolean;
   beside?: "surface" | "threads";
+  needsPersonOnly?: boolean;
 }) {
   const { problem, name } = useConnectionProblem();
   // Saved threads are worth a word only where threads are on screen, not
@@ -44,6 +49,7 @@ export function OfflineBanner({
   const detailsId = useId();
 
   if (beside === "threads" && sidebarOpen && sidebarSpeaksFor(problem, status)) return null;
+  if (needsPersonOnly && !(problem && problemNeedsPerson(problem))) return null;
   if (!problem) {
     // Nothing wrong (yet), but the threads on screen are this device's saved
     // copy: say so, quietly, until a live daemon has reconciled them.

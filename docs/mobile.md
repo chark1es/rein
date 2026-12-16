@@ -25,11 +25,13 @@ setup screen in front of it:
 
 - A phone signed in to rein-connect with a computer it may use, a direct LAN/Tailscale pairing or
   a stored daemon pairing goes straight to home, connected to all of them at once
-  ([computers.md](computers.md), ADR-115). The transport reconnects on its own, and one quiet line under the
-  title says what it is doing: "Connecting to atlas" during the first connect, then, once
-  something has failed for a second, what is wrong ("atlas is offline · since 14:02", "Can't reach
-  rein-connect", "Sign in again to reach atlas", "This device is offline · showing saved threads")
-  with the one action that helps and **Details** (docs/ux.md, ADR-092).
+  ([computers.md](computers.md), ADR-115). The transport reconnects on its own and the phone stays
+  quiet while it does: no "Connecting to atlas", no bar. If it still can't reconnect after 10 s, a
+  toast says so ("Can't reconnect to atlas", with the cause when it says more, such as "This device
+  is offline") and offers **Retry now**; it goes away when the connection comes back (ADR-160).
+  Only a problem the person must fix shows as a line under the title, with the one action that
+  helps and **Details** ("Sign in again to reach atlas", "atlas no longer accepts this device";
+  docs/ux.md, ADR-092).
 - When the app comes back to the foreground, the shell's Tauri `Resumed` window event dispatches
   `rein-app-resumed` into the webview. The client treats it like the network returning: it asks
   the transport to re-dial, sends a cheap request with a 3 s deadline, and reconnects only if

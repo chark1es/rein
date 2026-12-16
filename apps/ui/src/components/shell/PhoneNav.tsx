@@ -142,7 +142,7 @@ export function PhoneLargeTitle({
   /** A back control for the nav bar's leading slot, such as `PhoneSettingsBack`. */
   back?: React.ReactNode;
   /**
-   * A passing status for the nav bar's middle ("Connecting to atlas"). The
+   * A passing status for the nav bar's middle ("Showing saved threads from 13:58"). The
    * bar's height is fixed, so the status coming and going moves nothing.
    */
   status?: React.ReactNode;

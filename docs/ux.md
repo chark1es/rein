@@ -584,7 +584,10 @@ The desktop banner and the phone's line under Inbox read the same model and say 
 | `unsupported_version` | blocked | “**atlas** runs a rein version this app can't use” | Retry now (after updating) |
 
 A transient problem waits about a second before it shows, so a blip never flashes; a blocked one,
-this device being offline, or a client that stopped retrying shows at once. **Details** opens the
+this device being offline, or a client that stopped retrying shows at once. On the phone only a
+problem that needs the person (a blocked reason, or approval pending) shows as a line; the rest is
+a "Can't reconnect to **atlas**" toast with Retry now, raised after 10 s of failing to reconnect
+or at once when the client stopped retrying, and cleared when the link is back (ADR-160). **Details** opens the
 steps that fix it, the hops with where it stopped (“This device ✓ › rein-connect ✓ › atlas ✕”), and
 the facts (reason, last error, attempts, next retry, down since, route, app version) with **Copy
 details**. While a rein-connect computer is unreachable the app re-reads its presence every 15 s, and

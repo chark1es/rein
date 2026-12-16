@@ -16,6 +16,8 @@ export type ToastInput = {
   ttlMs?: number;
   /** A follow-up the person can take from the toast, like Undo. */
   action?: ToastAction;
+  /** A fixed id, for a toast its owner dismisses later; by default the words are the id. */
+  id?: ToastId;
 };
 
 const SHOW = { error: toast.error, info: toast.info, success: toast.success } as const;
@@ -31,7 +33,7 @@ export function pushToast(input: ToastInput): ToastId {
   const variant = input.variant ?? "info";
   const duration = input.ttlMs ?? (variant === "error" ? ERROR_DURATION : undefined);
   return SHOW[variant](input.title, {
-    id: `${variant}\u0000${input.title}\u0000${input.description ?? ""}`,
+    id: input.id ?? `${variant}\u0000${input.title}\u0000${input.description ?? ""}`,
     ...(input.description ? { description: input.description } : {}),
     ...(duration === undefined ? {} : { duration }),
     ...(action ? { action: { label: action.label, onClick: () => action.onClick() } } : {}),

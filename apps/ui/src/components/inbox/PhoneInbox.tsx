@@ -18,7 +18,6 @@ import {
   connectionHeadline,
   connectionSecondary,
   savedThreadsLine,
-  savedThreadsPart,
 } from "@/components/shell/connectionCopy";
 import { PhoneLargeTitle } from "@/components/shell/PhoneNav";
 import { useConnectionProblem, useSavedAt } from "@/components/shell/useConnectionProblem";
@@ -41,7 +40,7 @@ import { useThreadSettings } from "@/features/threads/settings";
 import type { HostSummary } from "@/gen";
 import { useInboxInput } from "@/hooks/use-inbox-input";
 import { useInboxNow } from "@/hooks/use-now";
-import { problemAction } from "@/lib/client/connectionStatus";
+import { problemAction, problemNeedsPerson } from "@/lib/client/connectionStatus";
 import { monogram } from "@/lib/grouping";
 import { formatNumber } from "@/lib/i18n";
 import { inboxForState, needsAttention, routeThreadId, shelfRows } from "@/lib/inbox";
@@ -50,46 +49,32 @@ import { groupOf } from "@/lib/threadGroups";
 import { cn } from "@/lib/utils";
 
 /**
- * The connection while it is coming up and nothing is wrong yet (ADR-092):
- * "Connecting to {name}", as T3's header does, and when saved threads are on
- * screen, when they were saved (ADR-094). It sits in the nav bar's middle,
- * whose height is fixed, so the list does not jump up when it goes away a
- * moment later.
+ * When the threads on screen are this phone's saved copy (ADR-094), in the
+ * nav bar's middle, whose height is fixed, so the list does not jump when it
+ * goes away. Connecting says nothing here: a connection rein is still
+ * bringing up, or reconnecting on its own, is quiet on the phone, and a toast
+ * says when it can't reconnect (ADR-160).
  */
-function HomeConnecting() {
-  const { t } = useTranslation(["sidebar", "shell"]);
+function HomeSaved() {
   const { t: shell } = useTranslation("shell");
   const status = useApp((state) => state.connection.status);
-  const { problem, name } = useConnectionProblem();
+  const { problem } = useConnectionProblem({ effects: false });
   const savedAt = useSavedAt();
-  if (status === "online" || problem) return null;
-  // The first handshake, or a blip still inside its grace second.
-  const connecting =
-    status === "connecting"
-      ? name
-        ? t("homeStatus.connecting", { name })
-        : t("homeStatus.connectingUnnamed")
-      : null;
-  if (connecting === null && savedAt === null) return null;
+  // A problem the bar under the title names says when its threads were saved.
+  if (status === "online" || savedAt === null || (problem && problemNeedsPerson(problem))) {
+    return null;
+  }
   return (
     <span className="q-nav-status" role="status">
-      {connecting !== null ? <span className="q-home-status-head">{connecting}</span> : null}
-      {connecting !== null && savedAt !== null ? <LineBreak /> : null}
-      {savedAt !== null ? (
-        <span className="q-home-status-sub">
-          {connecting !== null
-            ? savedThreadsPart(savedAt, shell)
-            : savedThreadsLine(savedAt, shell)}
-        </span>
-      ) : null}
+      <span className="q-home-status-sub">{savedThreadsLine(savedAt, shell)}</span>
     </span>
   );
 }
 
 /**
- * What is wrong once something has failed for a second (ADR-092), under the
- * title: the problem in words, the one action that helps, and a Details
- * disclosure with the steps and facts.
+ * A problem the person must fix (ADR-092), under the title: the problem in
+ * words, the one action that helps, and a Details disclosure with the steps
+ * and facts. One rein is still retrying is the reconnect toast's (ADR-160).
  */
 function HomeProblem() {
   const { t } = useTranslation(["sidebar", "shell"]);
@@ -100,7 +85,7 @@ function HomeProblem() {
   const savedAt = useSavedAt();
   const [open, setOpen] = useState(false);
   const detailsId = useId();
-  if (status === "online" || !problem) return null;
+  if (status === "online" || !problem || !problemNeedsPerson(problem)) return null;
   const secondary = connectionSecondary(problem, lastSyncAt, shell, savedAt);
   const action = problemAction(problem);
   const label = actionLabel(action, shell);
@@ -222,7 +207,7 @@ export function PhoneInbox() {
             </button>
           )
         }
-        status={noComputer ? null : <HomeConnecting />}
+        status={noComputer ? null : <HomeSaved />}
       >
         {noComputer ? null : <HomeProblem />}
       </PhoneLargeTitle>
