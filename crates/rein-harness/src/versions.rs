@@ -1280,6 +1280,12 @@ pub fn reason_text(
             "{manager} could not write to its global folder (permission denied). It likely belongs to another user, such as root, and rein does not use sudo. Give your user that folder, or reinstall {harness} without sudo."
         ),
         HarnessUpdateReason::RegistryUnreachable => "The package registry could not be reached. Check this machine's network, then try again.".to_string(),
+        HarnessUpdateReason::LatestUnknown => format!(
+            "rein could not read the newest {harness} from the package registry, so it could not check that the update moves forward. Try again in a moment."
+        ),
+        HarnessUpdateReason::Downgraded => format!(
+            "{manager} left an older {harness} than was installed. Update it again, or reinstall it."
+        ),
         HarnessUpdateReason::HomebrewBehind => format!(
             "Homebrew has no newer {harness} yet; it often follows npm by a few days."
         ),

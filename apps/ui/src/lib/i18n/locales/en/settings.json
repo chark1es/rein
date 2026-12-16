@@ -1070,6 +1070,8 @@
       "pnpm_bin_not_on_path": "pnpm 11 keeps global commands in PNPM_HOME/bin, which isn't on the PATH rein runs with there. Run pnpm setup once as the user rein runs as, then restart rein.",
       "pnpm_release_age": "pnpm installs a release only once it's older than its minimumReleaseAge, and this one is newer. Try again later.",
       "registry_unreachable": "The package registry couldn't be reached. Check that machine's network, then try again.",
+      "latest_unknown": "rein couldn't read the newest version from the package registry, so it couldn't check that the update moves forward. Try again in a moment.",
+      "downgraded": "The package manager left an older version than was installed. Update it again, or reinstall it.",
       "timed_out": "The update ran too long, so rein stopped it. Check again, then try once more.",
       "turn_running": "A turn started on it while the update waited. Finish or stop the turn, then try again.",
       "not_runnable": "rein can't update it on that machine."

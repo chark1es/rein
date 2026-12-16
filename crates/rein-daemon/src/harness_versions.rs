@@ -712,7 +712,22 @@ impl HarnessVersionService {
                 to_version: Some(from),
             };
         }
-        let command = if matches!(method, HarnessUpdateMethod::Pnpm { .. }) {
+        let pnpm = matches!(method, HarnessUpdateMethod::Pnpm { .. });
+        // pnpm resolves `latest` through its own mirror, cache and release
+        // age, which can name an older release than the one installed: it
+        // runs only towards a newer version rein read itself.
+        if pnpm && newer.is_none() {
+            let reason = HarnessUpdateReason::LatestUnknown;
+            return fail(
+                Some(from),
+                Some(reason),
+                format!(
+                    "rein did not run pnpm for {name}. {}",
+                    reason_text(name, &method, reason)
+                ),
+            );
+        }
+        let command = if pnpm {
             let version = self.pnpm_version(&command).await;
             with_pnpm_version(
                 command,
@@ -796,6 +811,20 @@ impl HarnessVersionService {
                     from_version: Some(from),
                     to_version: None,
                 },
+                // A package manager that went backwards did not update it.
+                Some(to) if is_newer(&from, &to) => {
+                    let reason = Some(HarnessUpdateReason::Downgraded);
+                    UpdateEnd {
+                        outcome: HarnessUpdateOutcome::Failed,
+                        reason,
+                        message: explain(
+                            reason,
+                            format!("{name} went from {from} back to {to}."),
+                        ),
+                        from_version: Some(from),
+                        to_version: Some(to),
+                    }
+                }
                 Some(to) if to != from => UpdateEnd {
                     outcome: HarnessUpdateOutcome::Updated,
                     reason: None,
@@ -822,13 +851,26 @@ impl HarnessVersionService {
                             to_version: Some(to),
                         }
                     }
-                    None => UpdateEnd {
+                    // Nothing newer than what is there, by the registry.
+                    None if latest.is_some() => UpdateEnd {
                         outcome: HarnessUpdateOutcome::AlreadyCurrent,
                         reason: None,
                         message: format!("{name} is up to date at {to}."),
                         from_version: Some(from),
                         to_version: Some(to),
                     },
+                    // Nothing changed, and rein cannot tell whether that is
+                    // the newest: not proof that it is up to date.
+                    None => {
+                        let reason = Some(HarnessUpdateReason::LatestUnknown);
+                        UpdateEnd {
+                            outcome: HarnessUpdateOutcome::StillOutdated,
+                            reason,
+                            message: explain(reason, format!("{name} is still at {to}.")),
+                            from_version: Some(from),
+                            to_version: Some(to),
+                        }
+                    }
                 },
             },
         }
@@ -2061,7 +2103,13 @@ mod tests {
     /// Codex at `path`, 0.168.0, with a registry at 0.169.0; no install
     /// changes what is detected unless the test (or `answer`) moves it.
     fn moving(path: &str, answer: Answer) -> Moving {
+        moving_by(path, |_| answer)
+    }
+
+    /// [`moving`], with an answer that can move the detected version.
+    fn moving_by(path: &str, answer: impl FnOnce(Arc<StdMutex<Option<String>>>) -> Answer) -> Moving {
         let version = Arc::new(StdMutex::new(Some("0.168.0".to_string())));
+        let answer = answer(Arc::clone(&version));
         let catalog = StaticHarnessCatalog::with(Arc::new(MovableHarness {
             kind: HarnessKind::Codex,
             path: PathBuf::from(path),
@@ -2175,6 +2223,77 @@ mod tests {
                 .map(String::as_str),
             Some("@openai/codex@0.171.0")
         );
+    }
+
+    /// GPT r2 P1-2: with no registry answer, pnpm's own `latest` (a mirror,
+    /// its cache, its release age) may be older than what is installed. pnpm
+    /// does not run, and the update ends retryable.
+    #[tokio::test]
+    async fn pnpm_never_runs_without_a_newer_version_rein_read_itself() {
+        let mut moving = moving(
+            "/home/me/.local/share/pnpm/codex",
+            Box::new(|_| (vec!["11.28.12"], 0)),
+        );
+        *moving.registry.0.lock().unwrap() = None;
+        moving
+            .service
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("accepted");
+        let (ok, outcome, reason, message) = finished_with(&mut moving.events).await;
+        assert!(!ok, "{message}");
+        assert_eq!(outcome, Some(HarnessUpdateOutcome::Failed));
+        assert_eq!(reason, Some(HarnessUpdateReason::LatestUnknown));
+        assert!(
+            moving.runner.calls.lock().unwrap().is_empty(),
+            "pnpm did not run"
+        );
+    }
+
+    /// A package manager that leaves an older version did not update it.
+    #[tokio::test]
+    async fn a_run_that_leaves_an_older_version_is_a_failure() {
+        let mut moving = moving_by("/home/me/.local/share/pnpm/codex", |version| {
+            Box::new(move |command| {
+                if command.args == ["--version"] {
+                    (vec!["11.28.12"], 0)
+                } else {
+                    *version.lock().unwrap() = Some("0.167.0".into());
+                    (vec![], 0)
+                }
+            })
+        });
+        moving
+            .service
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("accepted");
+        let (ok, outcome, reason, message) = finished_with(&mut moving.events).await;
+        assert!(!ok, "{message}");
+        assert_eq!(outcome, Some(HarnessUpdateOutcome::Failed));
+        assert_eq!(reason, Some(HarnessUpdateReason::Downgraded));
+        assert!(!message.contains("Updated"), "{message}");
+    }
+
+    /// With no registry answer, an update that changed nothing proves
+    /// nothing: it is not "up to date".
+    #[tokio::test]
+    async fn no_change_with_an_unknown_newest_is_not_up_to_date() {
+        let mut moving = moving(
+            "/usr/lib/node_modules/@openai/codex/bin/codex",
+            Box::new(|_| (vec![], 0)),
+        );
+        *moving.registry.0.lock().unwrap() = None;
+        moving
+            .service
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("accepted");
+        let (ok, outcome, reason, message) = finished_with(&mut moving.events).await;
+        assert!(!ok, "{message}");
+        assert_eq!(outcome, Some(HarnessUpdateOutcome::StillOutdated));
+        assert_eq!(reason, Some(HarnessUpdateReason::LatestUnknown));
+        assert_eq!(moving.runner.calls.lock().unwrap().len(), 1, "npm ran");
     }
 
     /// A pnpm 11 that waits for a release to age says so, as "still needs

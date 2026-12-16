@@ -1080,6 +1080,8 @@
       "pnpm_bin_not_on_path": "pnpm 11 guarda los comandos globales en PNPM_HOME/bin, que no está en el PATH con el que se ejecuta rein allí. Ejecuta pnpm setup una vez como ese usuario y reinicia rein.",
       "pnpm_release_age": "pnpm instala una versión solo cuando es más antigua que su minimumReleaseAge, y esta es más reciente. Vuelve a intentarlo más tarde.",
       "registry_unreachable": "No se pudo acceder al registro de paquetes. Revisa la red de esa máquina y vuelve a intentarlo.",
+      "latest_unknown": "rein no pudo leer la versión más reciente del registro de paquetes, así que no pudo comprobar que la actualización avance. Vuelve a intentarlo en un momento.",
+      "downgraded": "El gestor de paquetes dejó una versión más antigua que la instalada. Actualízalo de nuevo o reinstálalo.",
       "timed_out": "La actualización tardó demasiado y rein la detuvo. Vuelve a comprobar e inténtalo otra vez.",
       "turn_running": "Empezó un turno mientras la actualización esperaba. Termina o detén el turno y vuelve a intentarlo.",
       "not_runnable": "rein no puede actualizarlo en esa máquina."

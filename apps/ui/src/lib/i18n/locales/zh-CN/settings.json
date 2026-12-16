@@ -1060,6 +1060,8 @@
       "pnpm_bin_not_on_path": "pnpm 11 把全局命令放在 PNPM_HOME/bin，而它不在 rein 运行时的 PATH 中。请以运行 rein 的用户执行一次 pnpm setup，然后重启 rein。",
       "pnpm_release_age": "pnpm 只安装早于 minimumReleaseAge 的版本，而这个版本太新。请稍后再试。",
       "registry_unreachable": "无法连接软件包仓库。请检查那台机器的网络，然后重试。",
+      "latest_unknown": "rein 无法从软件包仓库读取最新版本，因此无法确认这次更新会升级。请稍后重试。",
+      "downgraded": "包管理器留下了比原先更旧的版本。请再更新一次，或重新安装。",
       "timed_out": "更新运行时间过长，rein 已将其停止。请重新检查后再试一次。",
       "turn_running": "更新等待期间有轮次开始了。请完成或停止该轮次，然后重试。",
       "not_runnable": "rein 无法在那台机器上更新它。"

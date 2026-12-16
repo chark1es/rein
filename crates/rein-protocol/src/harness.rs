@@ -229,6 +229,12 @@ pub enum HarnessUpdateReason {
     PnpmReleaseAge,
     /// The package registry could not be reached.
     RegistryUnreachable,
+    /// rein could not read the newest version from the registry, so it
+    /// cannot tell whether the update would move forward (pnpm can resolve
+    /// `latest` to an older release). Retryable.
+    LatestUnknown,
+    /// The package manager left an older version than was installed.
+    Downgraded,
     /// The update ran past rein's time limit and was stopped.
     TimedOut,
     /// A turn started on the harness while the update waited.

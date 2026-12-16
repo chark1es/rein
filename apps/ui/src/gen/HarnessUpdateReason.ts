@@ -3,4 +3,4 @@
 /**
  * Why a harness update did not update (ADR-161).
  */
-export type HarnessUpdateReason = "permission_denied" | "password_prompt" | "homebrew_as_root" | "homebrew_behind" | "yarn_berry" | "pnpm_no_global_bin" | "pnpm_bin_not_on_path" | "pnpm_release_age" | "registry_unreachable" | "timed_out" | "turn_running" | "not_runnable";
+export type HarnessUpdateReason = "permission_denied" | "password_prompt" | "homebrew_as_root" | "homebrew_behind" | "yarn_berry" | "pnpm_no_global_bin" | "pnpm_bin_not_on_path" | "pnpm_release_age" | "registry_unreachable" | "latest_unknown" | "downgraded" | "timed_out" | "turn_running" | "not_runnable";
