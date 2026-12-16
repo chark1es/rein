@@ -695,7 +695,13 @@ export function ThreadSettings({ children }: { children?: ReactNode }) {
 }
 
 /** Gives a computer's section its own text-generation store. */
-function TextGenerationScope({ part, children }: { part: SettingsComputer; children: ReactNode }) {
+export function TextGenerationScope({
+  part,
+  children,
+}: {
+  part: SettingsComputer;
+  children: ReactNode;
+}) {
   const store = storeForComputer("text-generation", part.computer.key, (client) =>
     createTextGenerationStore(client as () => ReinClient),
   );

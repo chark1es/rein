@@ -3,15 +3,20 @@ import { useTranslation } from "react-i18next";
 import { ChipSelect } from "@/components/common/ChipSelect";
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, Skeleton, SkeletonFields } from "@/components/ui/skeleton";
-import { useHarnesses, useHarnessVersions } from "@/features/harnesses/harnessStore";
+import { createHarnessStore, frontHarnessStore } from "@/features/harnesses/harnessStore";
 import { LinearSettings } from "@/features/issues/LinearSettings";
 import {
-  installedTitleAgents,
-  saveTitleModel,
-  useTextGeneration,
-  useTextGenerationData,
-} from "@/features/text-generation/textGenerationStore";
+  EachComputer,
+  type SettingsComputer,
+  storeForComputer,
+} from "@/features/settingsScope/ScopedPage";
+import {
+  TextGenerationScope,
+  useTextGenerationStore,
+} from "@/features/text-generation/TextGenerationSettings";
+import { installedTitleAgents } from "@/features/text-generation/textGenerationStore";
 import type { HarnessKind, SourceControlModelMode, SourceControlModelSetting } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { i18n } from "@/lib/i18n";
 
@@ -69,15 +74,41 @@ export function sourceControlSummary(setting: SourceControlModelSetting): string
  */
 export function SourceControlSettings() {
   const { t } = useTranslation(["settings", "common"]);
-  useTextGenerationData({ settings: true });
-  useHarnessVersions();
-  const settings = useTextGeneration((state) => state.settings);
-  const settingsLoading = useTextGeneration((state) => state.settingsLoading);
-  const settingsError = useTextGeneration((state) => state.settingsError);
-  const generators = useTextGeneration((state) => state.generators);
-  const saving = useTextGeneration((state) => state.savingSettings);
-  const saveError = useTextGeneration((state) => state.saveError);
-  const harnessRows = useHarnesses((state) => state.rows);
+  return (
+    <div className="q-form">
+      <h1>{t("sourceControl.title")}</h1>
+      <p className="lead">{t("sourceControl.lead")}</p>
+      {/* The model names a computer's own agents and generators, and each
+          computer keeps its own Linear link: one section per computer
+          (ADR-159). */}
+      <EachComputer>
+        {(part) => (
+          <TextGenerationScope part={part}>
+            <ComputerSourceControl part={part} />
+          </TextGenerationScope>
+        )}
+      </EachComputer>
+    </div>
+  );
+}
+
+/** One computer's source-control model and Linear link. */
+function ComputerSourceControl({ part }: { part: SettingsComputer }) {
+  const { t } = useTranslation(["settings", "common"]);
+  const textGen = useTextGenerationStore();
+  const own = storeForComputer("harnesses", part.computer.key, (client) =>
+    createHarnessStore(client as () => ReinClient, false),
+  );
+  const harnesses = part.computer.front ? frontHarnessStore : own;
+  textGen.useTextGenerationData({ settings: true });
+  harnesses.useHarnessVersions();
+  const settings = textGen.useTextGeneration((state) => state.settings);
+  const settingsLoading = textGen.useTextGeneration((state) => state.settingsLoading);
+  const settingsError = textGen.useTextGeneration((state) => state.settingsError);
+  const generators = textGen.useTextGeneration((state) => state.generators);
+  const saving = textGen.useTextGeneration((state) => state.savingSettings);
+  const saveError = textGen.useTextGeneration((state) => state.saveError);
+  const harnessRows = harnesses.useHarnesses((state) => state.rows);
   const agents = useMemo(() => installedTitleAgents(harnessRows), [harnessRows]);
   const [draft, setDraft] = useState<SourceControlModelSetting | null>(
     settings?.source_control ?? null,
@@ -120,14 +151,11 @@ export function SourceControlSettings() {
 
   const save = async () => {
     if (!settings || !draft) return;
-    await saveTitleModel({ ...settings, source_control: draft });
+    await textGen.saveTitleModel({ ...settings, source_control: draft });
   };
 
   return (
-    <div className="q-form">
-      <h1>{t("sourceControl.title")}</h1>
-      <p className="lead">{t("sourceControl.lead")}</p>
-
+    <>
       {settingsError ? (
         <div className="q-banner err" role="alert">
           {settingsError.message}
@@ -276,7 +304,7 @@ export function SourceControlSettings() {
           </div>
         </div>
       ) : null}
-      <LinearSettings />
-    </div>
+      <LinearSettings request={(body) => part.client.request(body)} />
+    </>
   );
 }

@@ -1,49 +1,81 @@
 // @vitest-environment jsdom
 
-import { cleanup, render } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ensureNamespaces } from "@/lib/i18n";
 
+/** What the computer's daemon answers: its settings, or nothing yet. */
+const daemon = vi.hoisted(() => ({
+  settings: null as unknown,
+  client: {
+    request: (body: { type: string }): Promise<unknown> => {
+      if (daemon.settings === null) return new Promise(() => undefined);
+      if (body.type === "get_text_generation_settings") {
+        return Promise.resolve({ type: "text_generation_settings", settings: daemon.settings });
+      }
+      if (body.type === "list_text_generators") {
+        return Promise.resolve({ type: "text_generators", generators: [] });
+      }
+      return new Promise(() => undefined);
+    },
+  },
+}));
+
 vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({ request: vi.fn() }),
+  getClient: () => daemon.client,
+  // One computer, in front: Settings reaches it through the scope (ADR-159).
+  clientFor: () => daemon.client,
+  connectedMachines: () => ["local"],
+  sliceFor: () => ({ connection: { status: "online" }, daemonMachineId: null }),
+  getState: () => ({ focus: "local", machines: {} }),
   useApp: (selector: (state: unknown) => unknown) =>
-    selector({ localHostId: null, hosts: {}, connection: { status: "online" } }),
+    selector({
+      localHostId: null,
+      hosts: {},
+      connection: { status: "online" },
+      focus: "local",
+      machines: {},
+    }),
 }));
 
-vi.mock("@/features/harnesses/harnessStore", () => ({
-  useHarnessVersions: () => undefined,
-  useHarnesses: (selector: (state: unknown) => unknown) => selector({ rows: [] }),
-}));
+vi.mock("@/features/harnesses/harnessStore", () => {
+  const one = {
+    useHarnessVersions: () => undefined,
+    useHarnesses: (selector: (state: unknown) => unknown) => selector({ rows: [] }),
+  };
+  return { ...one, frontHarnessStore: one, createHarnessStore: () => one };
+});
 
+import { resetComputerStoresForTests } from "@/features/settingsScope/ScopedPage";
 import { resetTextGenerationForTests } from "@/features/text-generation/textGenerationStore";
 import { expectSkeletonLoad } from "@/test/loading";
 import { SourceControlSettings, sourceControlSummary } from "./SourceControlSettings";
 
 await ensureNamespaces(["issues", "pullRequests", "settings"]);
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  resetComputerStoresForTests();
+  daemon.settings = null;
+});
 
 describe("the Source control settings page", () => {
   beforeEach(() => {
-    resetTextGenerationForTests({
-      settings: {
-        title: { mode: "coding_agent", harness: null, generator_id: null, model: null },
-        source_control: {
-          mode: "text_generator",
-          harness: null,
-          generator_id: "tg_1",
-          model: "tiny-model",
-          instructions: null,
-        },
+    daemon.settings = {
+      title: { mode: "coding_agent", harness: null, generator_id: null, model: null },
+      source_control: {
+        mode: "text_generator",
+        harness: null,
+        generator_id: "tg_1",
+        model: "tiny-model",
+        instructions: null,
       },
-      settingsLoaded: true,
-      loaded: true,
-      generators: [],
-    });
+    };
   });
 
-  it("describes the message model under its heading, not the title model", () => {
+  it("describes the message model under its heading, not the title model", async () => {
     render(<SourceControlSettings />);
+    await screen.findByText("Messages are written by a text generator with tiny-model.");
     const summaries = [...document.querySelectorAll(".q-group > p.desc")].map(
       (node) => node.textContent,
     );
