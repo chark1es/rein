@@ -86,6 +86,11 @@ pub const HANDOVER_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// How long the watcher has to say it watches before the commit gives up.
 pub const ACK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long the `--detach` launcher waits for its watcher: well inside
+/// [`ACK_TIMEOUT`], so the launcher ends a watcher that is late itself and
+/// exits before the commit gives up on it, and leaves no stray watcher.
+pub const LAUNCH_ACK_TIMEOUT: Duration = Duration::from_secs(6);
+
 /// How long a watched process that ended gets to have been ended by a stop:
 /// Ctrl+C reaches the watcher and the daemon together, and the daemon may go
 /// first.
@@ -144,8 +149,12 @@ pub struct Handoff {
     pub handover: PathBuf,
     /// Where the watcher says it watches ([`WATCHER_FILE`]).
     pub ack: PathBuf,
-    /// The watcher's process id, once it said it watches (Unix).
-    pub watcher: Option<u32>,
+    /// The watcher, once it said it watches (Unix).
+    pub watcher: Option<WatcherNote>,
+    /// Set in the watcher itself: it gives the previous binary back only
+    /// while the acknowledgement still names this process, so a watcher a
+    /// later commit replaced never undoes that commit's install.
+    pub owner: Option<u32>,
 }
 
 impl Handoff {
@@ -168,6 +177,7 @@ impl Handoff {
             target_sha256,
             record,
             watcher: None,
+            owner: None,
         }
     }
 
@@ -229,6 +239,52 @@ pub struct HandoverNote {
 pub struct WatcherNote {
     /// The watcher's own process id.
     pub pid: u32,
+    /// When that process started ([`process_start`]), where the system says:
+    /// a process id reused by another process does not pass for the watcher.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<u64>,
+}
+
+impl WatcherNote {
+    /// This process's note.
+    pub fn own() -> Self {
+        let pid = std::process::id();
+        Self {
+            pid,
+            started: process_start(pid),
+        }
+    }
+}
+
+/// When process `pid` started, in clock ticks since boot (Linux). `None`
+/// elsewhere, where the watcher is known by its process id alone.
+pub fn process_start(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // After the command name (which may hold spaces), the fields from
+        // the state on; the start time is the 22nd field, the 20th here.
+        let (_, rest) = stat.rsplit_once(')')?;
+        rest.split_whitespace().nth(19)?.parse().ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Whether the watcher `note` names still runs: the same process id and,
+/// where known, the same start.
+#[cfg(unix)]
+pub fn watcher_alive(note: &WatcherNote) -> bool {
+    if PidWatched(note.pid).exited() {
+        return false;
+    }
+    match note.started {
+        Some(started) => process_start(note.pid) == Some(started),
+        None => true,
+    }
 }
 
 /// Says that this daemon holds its data folder, when it was started to take
@@ -495,6 +551,13 @@ pub fn give_back(handoff: &Handoff) -> anyhow::Result<GaveBack> {
         }
         std::thread::sleep(POLL);
     };
+    // Read under the lock: a later commit of the same target (whose own
+    // watcher replaced this one's acknowledgement) is not undone.
+    if let Some(owner) = handoff.owner
+        && read_note::<WatcherNote>(&handoff.ack).is_none_or(|note| note.pid != owner)
+    {
+        return Ok(GaveBack::NotOurs);
+    }
     let installed = std::fs::read(&handoff.current)
         .with_context(|| format!("could not read {}", handoff.current.display()))?;
     if crate::update::sha256_hex(&installed) != handoff.target_sha256 {
@@ -793,8 +856,8 @@ pub fn restart(handoff: &Handoff, signal: &super::RestartSignal) -> ! {
             std::process::exit(crate::service::RESTART_EXIT_CODE);
         };
         // Only a watched update is started: the watcher said it watches at
-        // the commit, and must still be there.
-        let watched = handoff.watcher.is_some_and(|pid| !PidWatched(pid).exited());
+        // the commit, and must still be that process.
+        let watched = handoff.watcher.as_ref().is_some_and(watcher_alive);
         match next_step(signal.stopping(), watched) {
             Step::Stop => stop(),
             Step::Previous => previous("the restart watcher is gone"),
@@ -931,6 +994,7 @@ impl WatchArgs {
             handover: self.handover.clone(),
             ack: self.ack.clone(),
             watcher: None,
+            owner: None,
         }
     }
 
@@ -970,12 +1034,12 @@ impl WatchArgs {
 
 /// Starts the watcher for a restart in place, from the backup of the
 /// running binary (the previous version's code), while this daemon still
-/// serves. Returns the watcher's process id once the watcher itself said it
+/// serves. Returns the watcher's note once the watcher itself said it
 /// watches; `None` where nothing watches before the restart (Windows).
 ///
 /// A failure leaves no watcher behind; the caller puts the previous binary
 /// back and keeps serving.
-pub fn start_watcher(handoff: &Handoff) -> anyhow::Result<Option<u32>> {
+pub fn start_watcher(handoff: &Handoff) -> anyhow::Result<Option<WatcherNote>> {
     #[cfg(unix)]
     {
         let args: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -993,7 +1057,7 @@ fn start_watcher_within(
     handoff: &Handoff,
     args: &[OsString],
     wait: Duration,
-) -> anyhow::Result<u32> {
+) -> anyhow::Result<WatcherNote> {
     for stale in [&handoff.handover, &handoff.ack, &handoff.ready] {
         let _ = std::fs::remove_file(stale);
     }
@@ -1004,11 +1068,7 @@ fn start_watcher_within(
         .stdin(std::process::Stdio::null())
         .spawn()
         .with_context(|| format!("could not run {}", previous.display()))?;
-    let acknowledged = || {
-        read_note::<WatcherNote>(&handoff.ack)
-            .map(|note| note.pid)
-            .filter(|pid| !PidWatched(*pid).exited())
-    };
+    let acknowledged = || read_note::<WatcherNote>(&handoff.ack).filter(watcher_alive);
     let deadline = Instant::now() + wait;
     let result = loop {
         match launcher.try_wait() {
@@ -1056,12 +1116,15 @@ pub async fn watch_main(args: WatchArgs) -> anyhow::Result<()> {
         // handoff ends the update: the previous binary goes back and nothing
         // is started. Listened for before saying it watches, for the whole
         // watch.
+        // A hangup stops it as it stops the daemon, unless the daemon was
+        // started to ignore one (`nohup`): then the watcher ignores it too,
+        // and a closed terminal never stops a healthy update.
         let stopped = Arc::new(AtomicBool::new(false));
-        for kind in [
-            SignalKind::terminate(),
-            SignalKind::interrupt(),
-            SignalKind::hangup(),
-        ] {
+        let mut kinds = vec![SignalKind::terminate(), SignalKind::interrupt()];
+        if !hangup_ignored() {
+            kinds.push(SignalKind::hangup());
+        }
+        for kind in kinds {
             let mut stream = signal(kind).context("could not listen for a stop")?;
             let stopped = Arc::clone(&stopped);
             tokio::spawn(async move {
@@ -1069,10 +1132,12 @@ pub async fn watch_main(args: WatchArgs) -> anyhow::Result<()> {
                 stopped.store(true, Ordering::SeqCst);
             });
         }
-        let me = std::process::id();
-        write_note(&args.ack, &WatcherNote { pid: me })
+        let note = WatcherNote::own();
+        let me = note.pid;
+        write_note(&args.ack, &note)
             .with_context(|| format!("could not write {}", args.ack.display()))?;
-        let handoff = args.handoff();
+        let mut handoff = args.handoff();
+        handoff.owner = Some(me);
         let limits = Limits {
             ready: Duration::from_secs(args.timeout_secs),
             started: Duration::from_secs(args.started_timeout_secs),
@@ -1080,9 +1145,12 @@ pub async fn watch_main(args: WatchArgs) -> anyhow::Result<()> {
         let handover_timeout = Duration::from_secs(args.handover_timeout_secs);
         let pid = args.pid;
         let daemon_args = args.args.clone();
+        let ack = args.ack.clone();
+        let mine = move || read_note::<WatcherNote>(&ack).is_some_and(|note| note.pid == me);
+        let watching = mine.clone();
         tokio::task::spawn_blocking(move || {
+            let mine = watching;
             // Another commit's watcher took over: this one does nothing.
-            let mine = || read_note::<WatcherNote>(&handoff.ack).is_some_and(|note| note.pid == me);
             let stopped = || stopped.load(Ordering::SeqCst);
             let mut watched = PidWatched(pid);
             let handover = await_handover(&handoff, &mut watched, handover_timeout, &stopped);
@@ -1111,12 +1179,25 @@ pub async fn watch_main(args: WatchArgs) -> anyhow::Result<()> {
             follow(&handoff, &mut watched, &daemon_args, limits, &stopped);
         })
         .await?;
-        let _ = std::fs::remove_file(&args.ack);
+        if mine() {
+            let _ = std::fs::remove_file(&args.ack);
+        }
         Ok(())
     }
     #[cfg(not(unix))]
     {
         anyhow::bail!("only Unix restarts in place through a watcher")
+    }
+}
+
+/// Whether this process started with hangups ignored (`nohup`).
+#[cfg(unix)]
+fn hangup_ignored() -> bool {
+    // SAFETY: reads the current disposition only; nothing is changed.
+    unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut current) == 0
+            && current.sa_sigaction == libc::SIG_IGN
     }
 }
 
@@ -1129,7 +1210,7 @@ fn launch_watcher(args: &WatchArgs) -> anyhow::Result<()> {
         .stdin(std::process::Stdio::null())
         .spawn()
         .context("could not start the watcher")?;
-    let deadline = Instant::now() + ACK_TIMEOUT;
+    let deadline = Instant::now() + LAUNCH_ACK_TIMEOUT;
     loop {
         if read_note::<WatcherNote>(&args.ack).is_some_and(|note| note.pid == child.id()) {
             return Ok(());
@@ -1699,7 +1780,8 @@ mod tests {
              printf '{\"pid\":%s}' $! > \"$ack\"",
         );
         let watcher = start(5_000).expect("the watcher said it watches");
-        let mut process = PidWatched(watcher);
+        assert!(watcher_alive(&watcher));
+        let mut process = PidWatched(watcher.pid);
         assert!(!process.exited());
         process.end();
 
@@ -1785,6 +1867,78 @@ mod tests {
             Some(Recovery::Failed),
             "nothing started"
         );
+    }
+
+    /// Opus r3 nit: a watcher is known by its process id and, where the
+    /// system says, its start: a reused id does not pass for it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_watcher_is_its_process_not_just_its_id() {
+        let own = WatcherNote::own();
+        assert!(own.started.is_some());
+        assert!(watcher_alive(&own));
+        let reused = WatcherNote {
+            pid: own.pid,
+            started: own.started.map(|started| started + 1),
+        };
+        assert!(!watcher_alive(&reused), "another start under the same id");
+    }
+
+    /// Opus r3 nit: a watcher whose commit gave up (or that a retry
+    /// replaced) waits for the update lock while a retry of the same target
+    /// installs; once it gets the lock the acknowledgement names the retry's
+    /// watcher, and it leaves the retry's install alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_watcher_never_undoes_a_retrys_install() {
+        let (_install, mut handoff) = Install::new("exit 0");
+        handoff.owner = Some(77);
+        write_note(
+            &handoff.ack,
+            &WatcherNote {
+                pid: 77,
+                started: None,
+            },
+        )
+        .unwrap();
+        let retry = crate::update::UpdateLock::try_acquire(&handoff.current)
+            .unwrap()
+            .expect("the retry holds the lock");
+        let stray = {
+            let handoff = handoff.clone();
+            std::thread::spawn(move || give_back(&handoff))
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        // The retry's watcher says it watches, and the retry lets go.
+        write_note(
+            &handoff.ack,
+            &WatcherNote {
+                pid: 88,
+                started: None,
+            },
+        )
+        .unwrap();
+        drop(retry);
+        assert_eq!(stray.join().unwrap().unwrap(), GaveBack::NotOurs);
+        verify(&handoff.current, "2.0.0").expect("the retry's install stays");
+
+        // Its own acknowledgement still there: it gives back as before.
+        write_note(
+            &handoff.ack,
+            &WatcherNote {
+                pid: 77,
+                started: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(give_back(&handoff).unwrap(), GaveBack::RolledBack);
+    }
+
+    /// The launcher ends its own late watcher before the commit gives up on
+    /// the launcher, so no watcher outlives a commit that gave up.
+    #[test]
+    fn the_launcher_gives_up_before_the_commit_does() {
+        assert!(LAUNCH_ACK_TIMEOUT + Duration::from_secs(2) < ACK_TIMEOUT);
     }
 
     /// The smoke test reads the version the binary prints.

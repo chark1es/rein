@@ -170,7 +170,7 @@ pub trait Installer: Send + Sync {
     /// Starts what puts the previous version back if the new one never
     /// serves, while this daemon still serves, and returns its process id
     /// once it said it watches ([`in_place::start_watcher`]).
-    fn watch(&self, handoff: &in_place::Handoff) -> anyhow::Result<Option<u32>> {
+    fn watch(&self, handoff: &in_place::Handoff) -> anyhow::Result<Option<in_place::WatcherNote>> {
         in_place::start_watcher(handoff)
     }
 }
@@ -928,7 +928,7 @@ mod tests {
     /// what the commit asked of it.
     struct InPlace {
         verify: Result<(), String>,
-        watch: Result<Option<u32>, String>,
+        watch: Result<Option<in_place::WatcherNote>, String>,
         log: Arc<Mutex<Vec<String>>>,
         gate: Option<Gate>,
     }
@@ -974,13 +974,23 @@ mod tests {
             Ok(())
         }
 
-        fn watch(&self, handoff: &in_place::Handoff) -> anyhow::Result<Option<u32>> {
+        fn watch(
+            &self,
+            handoff: &in_place::Handoff,
+        ) -> anyhow::Result<Option<in_place::WatcherNote>> {
             self.log
                 .lock()
                 .unwrap()
                 .push(format!("watch {}", handoff.target_version));
             self.pause("watch");
             self.watch.clone().map_err(anyhow::Error::msg)
+        }
+    }
+
+    fn watcher_note() -> in_place::WatcherNote {
+        in_place::WatcherNote {
+            pid: 4242,
+            started: Some(7),
         }
     }
 
@@ -992,13 +1002,13 @@ mod tests {
         Arc<RestartSignal>,
         Arc<Mutex<Vec<String>>>,
     ) {
-        watched_backend(dir, verify, Ok(Some(4242)))
+        watched_backend(dir, verify, Ok(Some(watcher_note())))
     }
 
     fn watched_backend(
         dir: &Path,
         verify: Result<(), String>,
-        watch: Result<Option<u32>, String>,
+        watch: Result<Option<in_place::WatcherNote>, String>,
     ) -> (
         StandaloneBackend,
         Arc<RestartSignal>,
@@ -1010,7 +1020,7 @@ mod tests {
     fn gated_backend(
         dir: &Path,
         verify: Result<(), String>,
-        watch: Result<Option<u32>, String>,
+        watch: Result<Option<in_place::WatcherNote>, String>,
         gate: Option<Gate>,
     ) -> (
         StandaloneBackend,
@@ -1058,7 +1068,11 @@ mod tests {
         );
         assert!(restart.requested());
         let handoff = restart.in_place().expect("a restart in place");
-        assert_eq!(handoff.watcher, Some(4242), "the watcher said it watches");
+        assert_eq!(
+            handoff.watcher,
+            Some(watcher_note()),
+            "the watcher said it watches"
+        );
         assert_eq!(handoff.handover, dir.path().join(in_place::HANDOVER_FILE));
         assert_eq!(handoff.ack, dir.path().join(in_place::WATCHER_FILE));
         assert_eq!(handoff.current, dir.path().join("reind"));
@@ -1138,7 +1152,7 @@ mod tests {
             let (backend, restart, log) = gated_backend(
                 dir.path(),
                 Ok(()),
-                Ok(Some(4242)),
+                Ok(Some(watcher_note())),
                 Some(Gate {
                     step,
                     reached,

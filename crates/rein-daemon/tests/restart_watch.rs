@@ -378,3 +378,50 @@ fn a_stop_sent_only_to_the_update_before_it_serves_starts_nothing() {
     );
     drop(lock);
 }
+
+/// Opus r3 nit: a daemon started with `nohup` ignores a hangup, and so does
+/// its watcher, so a closed terminal never makes the watcher stop a healthy
+/// update. Without `nohup` a hangup stops both, as before.
+#[test]
+fn a_watcher_ignores_a_hangup_its_daemon_ignores() {
+    for ignored in [true, false] {
+        let install = Install::new();
+        let daemon = Ended(Command::new("sleep").arg("600").spawn().unwrap());
+        let mut command = install.watcher(daemon.0.id());
+        if ignored {
+            // SAFETY: only async-signal-safe calls between fork and exec.
+            unsafe {
+                command.pre_exec(|| {
+                    libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                    Ok(())
+                });
+            }
+        }
+        let status = command.status().unwrap();
+        assert!(status.success(), "{status}");
+        let watcher = install.watcher_pid();
+        // SAFETY: a signal to the watcher this test started.
+        assert_eq!(unsafe { libc::kill(watcher, libc::SIGHUP) }, 0);
+        if ignored {
+            std::thread::sleep(Duration::from_millis(1_000));
+            assert!(alive(watcher), "the hangup was ignored");
+            assert!(install.installed() == install.update, "nothing touched");
+            // SAFETY: ends the watcher this test started.
+            unsafe { libc::kill(watcher, libc::SIGKILL) };
+        } else {
+            install.wait_for("the watcher to stop", || !alive(watcher));
+            assert!(install.installed() == install.previous, "a stop");
+        }
+        assert_eq!(install.relaunched(), None, "nothing started");
+    }
+}
+
+/// A child ended when the test ends, failed or not.
+struct Ended(Child);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
