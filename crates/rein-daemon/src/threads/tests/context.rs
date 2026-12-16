@@ -276,3 +276,110 @@ async fn context_overflow_keeps_history_at_the_prompt_cap_and_a_pointer_without_
         manager.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn context_overflow_survives_stream_end_before_completion() {
+    let host = HostId::new("host_eof");
+    let dir = tempfile::tempdir().unwrap();
+    let (fake, gate) = FakeHarness::with_events(vec![
+        overflow().remove(0),
+        HarnessEvent::TextDelta {
+            text: "last output".into(),
+        },
+    ])
+    .with_stream_end_gate();
+    let manager = open_test_manager(fake, host.clone()).await;
+    let mut events = manager.subscribe();
+    manager
+        .create_thread(new_thread(host, dir.path(), "original"))
+        .await
+        .unwrap();
+    while !matches!(
+        next_event(&mut events).await.event,
+        Event::MessageDelta { .. }
+    ) {}
+    gate.release();
+    assert_eq!(next_error(&mut events).await, "Prompt is too long");
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Failed);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn context_overflow_distinguishes_pending_approval_from_background_work() {
+    let host = HostId::new("host_approval");
+    let dir = tempfile::tempdir().unwrap();
+    let (fake, injector) = FakeHarness::with_events(vec![]).with_event_injector();
+    let (fake, prompts) = fake.with_sent_prompts();
+    let manager = open_test_manager(fake, host.clone()).await;
+    let mut events = manager.subscribe();
+    manager
+        .create_thread(new_thread(host, dir.path(), "original"))
+        .await
+        .unwrap();
+    assert!(wait_until(|| prompts.get().len() == 1).await);
+    injector.emit(HarnessEvent::ApprovalRequested {
+        approval_id: "approval_1".into(),
+        kind: ApprovalKind::Command,
+        prompt: "run the tests".into(),
+        options: Vec::new(),
+        native_subagent: None,
+        questions: Vec::new(),
+    });
+    for event in overflow() {
+        injector.emit(event);
+    }
+    assert_eq!(
+        next_error(&mut events).await,
+        "The context is full. Answer or dismiss the pending request before trying again."
+    );
+    assert_eq!(next_turn_status(&mut events).await, TurnStatus::Failed);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn context_overflow_stop_before_requeue_preserves_the_old_session_metadata() {
+    let host = HostId::new("host_stop");
+    let dir = tempfile::tempdir().unwrap();
+    let (fake, injector) = FakeHarness::with_events(vec![]).with_event_injector();
+    let (fake, prompts) = fake.with_sent_prompts();
+    let manager = open_test_manager(fake, host.clone()).await;
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread(new_thread(host, dir.path(), "original"))
+        .await
+        .unwrap();
+    let handle = manager.inner.handle(&created.thread_id).await.unwrap();
+    assert!(
+        wait_until(|| prompts.get().len() == 1
+            && handle.try_lock().is_ok_and(|r| r.meta.resume_id.is_some()))
+        .await
+    );
+    let dispatch = handle
+        .lock()
+        .await
+        .active
+        .as_ref()
+        .unwrap()
+        .dispatch
+        .clone();
+    let pause = Arc::new(RecoverPause::default());
+    dispatch.pause_recovery_at(pause.clone());
+    for event in overflow() {
+        injector.emit(event);
+    }
+    tokio::time::timeout(Duration::from_secs(10), pause.inspected.notified())
+        .await
+        .unwrap();
+    assert!(matches!(dispatch.stop(), StopOutcome::AlreadySent));
+    pause.resume.notify_one();
+    next_turn_status(&mut events).await;
+    {
+        let record = handle.lock().await;
+        assert!(record.live_session().is_some());
+        assert!(record.meta.resume_id.is_some());
+        assert!(!record.meta.handoff_pending);
+    }
+    let saved = manager.inner.journal.list_threads().await.unwrap();
+    assert!(saved[0].resume_id.is_some() && !saved[0].handoff_pending);
+    manager.shutdown().await;
+}

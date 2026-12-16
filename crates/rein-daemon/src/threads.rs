@@ -2818,10 +2818,7 @@ enum RecoveryOutcome {
 }
 
 /// What one turn's ended stream leaves behind, before settlement.
-///
-/// The turn id, the failure message, the retry hint, and whether a Stop owns
-/// the turn (so it ends interrupted rather than as a transport failure).
-type StreamEndTurn = (TurnId, &'static str, String, bool);
+type StreamEndTurn = (TurnId, TurnEnd);
 
 /// What retrying a failed imported native resume did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6250,12 +6247,12 @@ impl ThreadRecord {
                     return None;
                 }
             };
-            Some((
-                active.turn_id.clone(),
-                message,
-                hint.to_owned(),
-                interrupted,
-            ))
+            let end = if interrupted {
+                TurnEnd::new(TurnStatus::Interrupted, Usage::default())
+            } else {
+                TurnEnd::transport_failed(message.into(), Some(hint.to_owned()), true)
+            };
+            Some((active.turn_id.clone(), end))
         })
     }
 
@@ -23239,7 +23236,18 @@ impl Inner {
             // advance, because replacing the session would just repeat the same
             // death forever. If the session belonged to an earlier turn, this
             // one is still waiting for a session and gets one fresh startup.
-            let turn = record.stream_end_turn(generation, &hint);
+            let mut turn = record.stream_end_turn(generation, &hint);
+            // No failed completion followed the refusal. Preserve its detail
+            // in the one settlement row, only for the dispatch that raised it.
+            if let Some((dispatch, message, retryable)) = overflow
+                && let Some((id, end)) = &mut turn
+                && end.status == TurnStatus::Failed
+                && record
+                    .dispatch_for(id)
+                    .is_some_and(|active| Arc::ptr_eq(&active, &dispatch))
+            {
+                *end = TurnEnd::failed(message, None, retryable);
+            }
             // A death reported between turns has no settlement to wait for, so
             // its held report is published here as the session's one row. Only
             // this pump's own generation is finalized: another generation's
@@ -23341,12 +23349,12 @@ impl Inner {
         self.release_fork_copy(&fork_id, generation).await;
         let has_turn = turn.is_some();
         let settled = match turn {
-            Some((turn_id, message, hint, interrupted)) => {
+            Some((turn_id, end)) => {
                 // Detach and settlement are one lock scope. A delivery that
                 // saw the empty slot in between would otherwise start a
                 // replacement and write the prompt before this turn is
                 // marked failed, running a turn that never can.
-                let end = if interrupted {
+                if end.status == TurnStatus::Interrupted {
                     // A Stop owns this turn: it ends interrupted, not as a
                     // failure. The death the transport reported behind the
                     // Stop is incidental (the agent went away while its
@@ -23355,10 +23363,7 @@ impl Inner {
                     // the report carried was applied on its own event and
                     // keeps its schedule.
                     record.take_transport_report(&turn_id);
-                    TurnEnd::new(TurnStatus::Interrupted, Usage::default())
-                } else {
-                    TurnEnd::transport_failed(message.into(), Some(hint), true)
-                };
+                }
                 self.settle_turn_locked(record, &turn_id, end).await
             }
             None => {

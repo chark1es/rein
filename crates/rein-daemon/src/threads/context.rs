@@ -5,6 +5,8 @@ use super::*;
 
 pub(super) const NOTE: &str = "Started a fresh session with recent history: the context was full";
 pub(super) const TOO_LARGE: &str = "Your message and attachments are too large. Shorten the message, remove attachments, or choose a model with a larger context window.";
+pub(super) const APPROVAL: &str =
+    "The context is full. Answer or dismiss the pending request before trying again.";
 pub(super) const BUSY: &str =
     "The context is full. Let background work finish or stop it before trying again.";
 
@@ -41,9 +43,11 @@ impl Inner {
         {
             return Err(TOO_LARGE);
         }
+        if !record.pending_approvals.is_empty() {
+            return Err(APPROVAL);
+        }
         if record.waits.holds_session(generation)
             || !record.native_live.is_empty()
-            || !record.pending_approvals.is_empty()
             || record
                 .active
                 .as_ref()
@@ -51,7 +55,14 @@ impl Inner {
         {
             return Err(BUSY);
         }
-        // Fence the old native id durably before releasing this session.
+        #[cfg(test)]
+        turn.pause_recovery().await;
+        // Stop and requeue compete under the dispatch lock. Once requeued,
+        // retire this generation even if Stop cancels the pending retry while
+        // the journal write is in flight.
+        if !matches!(turn.recover_lost_session().await, RecoveryOutcome::Requeue) {
+            return Ok(false);
+        }
         let mut next = record.meta.clone();
         next.resume_id = None;
         next.agent_fingerprint = None;
@@ -68,13 +79,13 @@ impl Inner {
             next.pending_rewind = Some(rein_protocol::PendingRewind::Handoff);
         }
         if let Err(error) = self.journal.upsert_thread(&next).await {
+            // Restore the claim for ordinary failure settlement unless Stop
+            // already took the pending turn.
+            turn.claim();
             tracing::warn!(%error, "could not save the context handoff");
             return Ok(false);
         }
         record.meta = next;
-        if !matches!(turn.recover_lost_session().await, RecoveryOutcome::Requeue) {
-            return Ok(false);
-        }
         turn.recovered.store(true, Ordering::SeqCst);
         turn.handoff_applied.store(false, Ordering::SeqCst);
         record.context_window = window;
