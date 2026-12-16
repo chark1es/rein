@@ -1202,15 +1202,10 @@ export function NewThreadView() {
       // showing the recall, but the slot is not free.
       !draft.keepDraft
     ) {
-      if (pickedMode && !snapshot.pickedMode) {
-        session.pickMode(pickedMode);
-        setPickedMode(pickedMode);
-      }
-      session.setText(draft.text);
       // A recall the person opened while the start was in flight is closed:
       // the box now shows the slot's own text, and a retry must start it as
       // the draft (cleared on success), not as a recall that keeps it.
-      showText(draft.text);
+      showDraft(session.replaceDraft(draft.text, snapshot.pickedMode ?? pickedMode));
       attachments.restore(sent.attachments ?? []);
       writeReferences(refsKey, mergeReferences(sentReferences, readReferences(refsKey)));
       // The refused prompt is back in the box, so the offer to start it from
@@ -1221,6 +1216,7 @@ export function NewThreadView() {
     const title = draft.text.trim().split("\n")[0]?.slice(0, 56) ?? "";
     const kept = pushStash(stashKey("new-thread", draft.host, draft.slotWorkspace), {
       text: draft.text,
+      ...(pickedMode ? { pickedMode } : {}),
       attachments: sent.attachments ?? [],
       references: [...sentReferences],
       at: Date.now(),
@@ -1237,18 +1233,21 @@ export function NewThreadView() {
     }
     // A full stash: the prompt goes under the slot's text instead, so it is
     // never lost.
-    const stored = drafts.readNewThreadDraft(draft.host, draft.slotWorkspace);
-    const merged = stored.trim() ? `${stored.trimEnd()}\n\n${draft.text}` : draft.text;
+    const stored = drafts.readNewThreadDraftEntry(draft.host, draft.slotWorkspace);
+    const existing = stored.text.trimEnd();
+    const merged = existing ? `${existing}\n\n${draft.text}` : draft.text;
+    // An append belongs to the destination draft. Only an empty slot takes
+    // the refused prompt's choice along with its text.
+    const mergedMode = existing ? stored.pickedMode : pickedMode;
     if (session && snapshot?.host === draft.host && snapshot.workspace === draft.slotWorkspace) {
-      session.setText(merged);
       // The toast says the prompt is under the draft, so the box shows it,
       // after a recalled start too. A recall the person opened since is
       // closed: typing over it would replace the slot's text, and with it the
       // refused prompt the toast just promised was kept.
-      showText(merged);
+      showDraft(session.replaceDraft(merged, mergedMode));
       attachments.restore(sent.attachments ?? []);
     } else {
-      drafts.writeNewThreadDraft(draft.host, draft.slotWorkspace, merged);
+      drafts.writeNewThreadDraft(draft.host, draft.slotWorkspace, merged, mergedMode);
     }
     writeReferences(refsKey, mergeReferences(sentReferences, readReferences(refsKey)));
     pushToast({ variant: "info", title: t("newThread.backgroundAppended", { title }) });
@@ -1274,6 +1273,7 @@ export function NewThreadView() {
       if (!recalled && (attachments.uploading || attachments.failed)) return;
       const kept = pushStash(draftStashKey, {
         text: prompt,
+        ...(!recalled && pickedMode ? { pickedMode } : {}),
         attachments: recalled ? [] : attachments.attachments,
         references: recalled ? [] : [...references],
         at: Date.now(),
@@ -1294,8 +1294,7 @@ export function NewThreadView() {
         // and chips untouched.
         showText(draftSession().snapshot().text);
       } else {
-        showText("");
-        draftSession().setText("");
+        showDraft(draftSession().replaceDraft(""));
         attachments.clear();
         setReferences([]);
       }
@@ -1303,8 +1302,7 @@ export function NewThreadView() {
     }
     const saved = popStash(draftStashKey);
     if (!saved) return;
-    showText(saved.text);
-    draftSession().setText(saved.text);
+    showDraft(draftSession().replaceDraft(saved.text, saved.pickedMode));
     attachments.restore(saved.attachments);
     setReferences(saved.references);
     requestAnimationFrame(() => {

@@ -153,6 +153,13 @@ export class NewThreadDraftSession {
     return this.store.readNewThreadDraftEntry(this.host, next).text.length === 0;
   }
 
+  /** Putting a prompt aside or bringing it back replaces both fields in one write. */
+  replaceDraft(text: string, pickedMode?: RuntimeMode): NewThreadDraftSnapshot {
+    this.pickedMode = pickedMode;
+    this.setText(text);
+    return this.snapshot();
+  }
+
   /** The user typed in the prompt box. */
   setText(text: string): void {
     this.text = text;
