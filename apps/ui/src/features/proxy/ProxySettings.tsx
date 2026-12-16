@@ -31,6 +31,7 @@ import {
   TextGenerationScope,
 } from "@/features/text-generation/TextGenerationSettings";
 import type {
+  ThreadSummary,
   AgentState,
   HarnessKind,
   ProxyAccessKey,
@@ -43,7 +44,7 @@ import type {
 import type { ReinClient } from "@/lib/client/client";
 import { HARNESS_LABELS } from "@/lib/entities";
 import { formatList, formatNumber, formatRelativeTime, i18n } from "@/lib/i18n";
-import { useApp } from "@/lib/store/appStore";
+import { sliceFor, useApp } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import {
   accessKeysOf,
@@ -228,7 +229,11 @@ function detailRows(capabilities: ProxyCapabilities | null): ProbeRow[] {
  * (ADR-159): a profile, its keys and its overrides are that computer's own.
  * Outside a computer's section it is the computer in front.
  */
-const ProxyScope = createContext<{ store: ProxyStore; host: string } | null>(null);
+const ProxyScope = createContext<{ store: ProxyStore; host: string; key: string } | null>(
+  null,
+);
+
+const NO_THREADS: Record<string, ThreadSummary> = {};
 
 function useProxyStore(): ProxyStore {
   return useContext(ProxyScope)?.store ?? frontProxyStore;
@@ -1052,8 +1057,14 @@ function ApplyBar({ profile }: { profile: ProxyProfile }) {
   const dirty = proxy.useProxy((state) => state.overridesDirty[profile.id] ?? false);
   const applying = proxy.useProxy((state) => state.applying[profile.id] ?? false);
   const applied = proxy.useProxy((state) => state.applied[profile.id]);
-  const threads = useApp((state) => state.threads);
-  const localHostId = useApp((state) => state.localHostId);
+  // The section's own computer: its running threads are the ones an apply interrupts.
+  const key = useContext(ProxyScope)?.key ?? null;
+  const threads = useApp((state) =>
+    key === null ? state.threads : (sliceFor(key, state)?.threads ?? NO_THREADS),
+  );
+  const localHostId = useApp((state) =>
+    key === null ? state.localHostId : (sliceFor(key, state)?.localHostId ?? null),
+  );
   const routed = new Set(profile.harnesses.filter((row) => row.enabled).map((row) => row.harness));
   const live = Object.values(threads).filter(
     (thread) =>
@@ -1396,7 +1407,7 @@ function ComputerProviders({ part }: { part: SettingsComputer }) {
         createProxyStore(client as () => ReinClient),
       );
   return (
-    <ProxyScope.Provider value={{ store, host: part.computer.name }}>
+    <ProxyScope.Provider value={{ store, host: part.computer.name, key: part.computer.key }}>
       <ComputerProxy />
       <TextGenerationScope part={part}>
         <ComputerGenerators hostName={part.computer.name} />
@@ -1415,7 +1426,10 @@ function ComputerProxy() {
   const loading = proxy.useProxy((state) => state.loading);
   const error = proxy.useProxy((state) => state.error);
   const saveError = proxy.useProxy((state) => state.saveError);
-  const connection = useApp((state) => state.connection.status);
+  const key = useContext(ProxyScope)?.key ?? null;
+  const connection = useApp((state) =>
+    key === null ? state.connection.status : sliceFor(key, state)?.connection.status,
+  );
   const host = useHostName();
 
   useEffect(() => {
