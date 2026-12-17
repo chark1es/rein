@@ -1080,17 +1080,22 @@ async fn loopback_proof(
 
     let active_turns = state.manager.active_turn_count().await;
     let running_installs = state.harness_versions.machine_installs().in_flight();
-    let payload = format!("rein-loopback-proof-v1:{nonce}:{journal_id}");
+    let version = crate::version();
+    let uptime_ms = state.started.elapsed().as_millis() as u64;
+    // Include the exact observation used for the desktop's idle decision.
+    let payload = format!(
+        "rein-loopback-proof-v1:{nonce}:{journal_id}:{version}:{active_turns}:{running_installs}:{uptime_ms}"
+    );
     let proof = hmac_sha256_hex(token.as_bytes(), payload.as_bytes());
     (
         StatusCode::OK,
         Json(json!({
             "status": "ok",
-            "version": crate::version(),
+            "version": version,
             "journal_id": journal_id,
             "active_turns": active_turns,
             "running_installs": running_installs,
-            "uptime_ms": state.started.elapsed().as_millis() as u64,
+            "uptime_ms": uptime_ms,
             "proof": proof,
         })),
     )
@@ -5918,7 +5923,14 @@ mod tests {
         assert_eq!(body["running_installs"], 0);
         let expected = hmac_sha256_hex(
             token.as_bytes(),
-            format!("rein-loopback-proof-v1:{nonce}:{journal_id}").as_bytes(),
+            format!(
+                "rein-loopback-proof-v1:{nonce}:{journal_id}:{}:{}:{}:{}",
+                crate::version(),
+                body["active_turns"],
+                body["running_installs"],
+                body["uptime_ms"]
+            )
+            .as_bytes(),
         );
         assert_eq!(body["proof"], expected);
 
