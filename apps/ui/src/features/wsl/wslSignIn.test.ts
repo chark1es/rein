@@ -242,25 +242,52 @@ describe("WSL automatic ADR-096 enrolment and identity binding (ADR-179)", () =>
     vi.restoreAllMocks();
   });
 
-  it("enrols when WSL client is ready first and login happens afterwards (ready-then-login)", async () => {
-    const client = makeFakeClient({ journalId: "jrn_ubuntu_trusted" });
-    hoisted.clients.set("wsl:Ubuntu", client);
+  it.each(["running", "update_available"] as const)(
+    "enrols an already-ready verified %s client after login",
+    async (state) => {
+      const snapshot = makeSnapshot();
+      for (const entry of snapshot.distros) Object.assign(entry, { state, verified: true });
+      installFakeShell(snapshot);
+      await refreshWslState();
+      const client = makeFakeClient({ journalId: "jrn_ubuntu_trusted" });
+      hoisted.clients.set("wsl:Ubuntu", client);
 
-    startWslAutoSignIn();
-    // Ready while signed out -> zero attempts.
-    hoisted.emitReady("wsl:Ubuntu");
-    await flushMicrotasks();
-    expect(hoisted.approveDeviceGrant).not.toHaveBeenCalled();
+      startWslAutoSignIn();
+      // Ready while signed out -> zero attempts.
+      hoisted.emitReady("wsl:Ubuntu");
+      await flushMicrotasks();
+      expect(hoisted.approveDeviceGrant).not.toHaveBeenCalled();
 
-    // User signs in -> enumerates already-ready WSL clients and enrols automatically.
+      // User signs in -> enumerates already-ready WSL clients and enrols automatically.
+      hoisted.setRemoteState({
+        phase: "signed_in",
+        user: { id: "user_1", email: "a@example.com" } as RemoteState["user"],
+        device: { id: "dev_desktop" } as RemoteState["device"],
+        waiting: [],
+      });
+      await vi.waitFor(() => expect(hoisted.approveDeviceGrant).toHaveBeenCalledTimes(1));
+      expect(hoisted.approveDeviceGrant).toHaveBeenCalledWith("grant_1", "ABCD-1234");
+    },
+  );
+
+  it("refuses an unverified old binary even if its journal matches", async () => {
+    const snapshot = makeSnapshot();
+    for (const entry of snapshot.distros)
+      Object.assign(entry, { state: "update_available", verified: false });
+    installFakeShell(snapshot);
+    await refreshWslState();
     hoisted.setRemoteState({
       phase: "signed_in",
-      user: { id: "user_1", email: "a@example.com" } as RemoteState["user"],
+      user: { id: "user_1" } as RemoteState["user"],
       device: { id: "dev_desktop" } as RemoteState["device"],
-      waiting: [],
     });
-    await vi.waitFor(() => expect(hoisted.approveDeviceGrant).toHaveBeenCalledTimes(1));
-    expect(hoisted.approveDeviceGrant).toHaveBeenCalledWith("grant_1", "ABCD-1234");
+    const client = makeFakeClient({ journalId: "jrn_ubuntu_trusted" });
+    hoisted.clients.set("wsl:Ubuntu", client);
+    startWslAutoSignIn();
+    hoisted.emitReady("wsl:Ubuntu");
+    await flushMicrotasks();
+    expect(client.request).not.toHaveBeenCalled();
+    expect(hoisted.approveDeviceGrant).not.toHaveBeenCalled();
   });
 
   it("enrols when login happens first and WSL client becomes ready afterwards (login-then-ready)", async () => {

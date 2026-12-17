@@ -138,18 +138,14 @@ fn health_from_json(parsed: &serde_json::Value) -> Option<HealthInfo> {
         .map(str::trim)
         .filter(|v| !v.is_empty())?
         .to_owned();
-    let active_turns = parsed
-        .get("active_turns")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
+    let active_turns = parsed.get("active_turns")?.as_u64()?;
+    // A legacy daemon without an install count can serve connections, but
+    // cannot prove that it is safe to interrupt an installation.
     let running_installs = parsed
         .get("running_installs")
         .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let uptime_ms = parsed
-        .get("uptime_ms")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
+        .unwrap_or(u64::MAX);
+    let uptime_ms = parsed.get("uptime_ms")?.as_u64()?;
     Some(HealthInfo {
         version,
         active_turns,
@@ -203,7 +199,11 @@ pub fn parse_loopback_proof_response(
     };
     let expected = hmac_sha256_hex(
         expected_token.as_bytes(),
-        format!("rein-loopback-proof-v1:{nonce}:{expected_journal_id}").as_bytes(),
+        format!(
+            "rein-loopback-proof-v1:{nonce}:{expected_journal_id}:{}:{}:{}:{}",
+            health.version, health.active_turns, health.running_installs, health.uptime_ms
+        )
+        .as_bytes(),
     );
     if constant_time_eq(resp_proof.as_bytes(), expected.as_bytes()) {
         ProofOutcome::Verified(health)
@@ -259,7 +259,9 @@ pub fn fetch_loopback_proof(
     if expected_token.trim().is_empty() || expected_journal_id.trim().is_empty() {
         return ProofOutcome::Failed;
     }
-    let nonce = generate_nonce_hex();
+    let Some(nonce) = generate_nonce_hex() else {
+        return ProofOutcome::Failed;
+    };
     let Some(text) = fetch_loopback_http(port, &format!("/loopback-proof?nonce={nonce}"), timeout)
     else {
         return ProofOutcome::Failed;
@@ -268,22 +270,15 @@ pub fn fetch_loopback_proof(
 }
 
 /// Generates a 128-bit lowercase hex challenge nonce from the OS CSPRNG.
-pub fn generate_nonce_hex() -> String {
+pub fn generate_nonce_hex() -> Option<String> {
     let mut bytes = [0_u8; 16];
-    if getrandom::fill(&mut bytes).is_err() {
-        // Fallback mixing time + stack address if OS RNG is unavailable.
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        bytes.copy_from_slice(&now.to_le_bytes());
-    }
+    getrandom::fill(&mut bytes).ok()?;
     let mut out = String::with_capacity(32);
     for b in bytes {
         use std::fmt::Write;
         let _ = write!(&mut out, "{b:02x}");
     }
-    out
+    Some(out)
 }
 
 /// Pluggable boundary for running WSL commands and probing loopback ports.
@@ -397,7 +392,7 @@ fn wsl_service_registered() -> bool {
 }
 
 #[cfg(windows)]
-fn wsl_exe_path() -> std::path::PathBuf {
+pub(super) fn wsl_exe_path() -> std::path::PathBuf {
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_owned());
     std::path::PathBuf::from(windir)
         .join("System32")
@@ -916,7 +911,7 @@ mod tests {
         let journal = "jrn_distro_1";
         let good_hmac = hmac_sha256_hex(
             token.as_bytes(),
-            format!("rein-loopback-proof-v1:{nonce}:{journal}").as_bytes(),
+            format!("rein-loopback-proof-v1:{nonce}:{journal}:2.7.0:0:0:500").as_bytes(),
         );
         let ok = format!(
             "HTTP/1.1 200 OK\r\n\r\n\
@@ -932,6 +927,10 @@ mod tests {
             })
         );
 
+        assert_eq!(
+            parse_loopback_proof_response(&ok.replace("500", "501"), nonce, token, journal),
+            ProofOutcome::Failed
+        );
         // Wrong token (e.g. Windows daemon on the same port with its own token) -> Failed!
         assert_eq!(
             parse_loopback_proof_response(&ok, nonce, "tok_other", journal),

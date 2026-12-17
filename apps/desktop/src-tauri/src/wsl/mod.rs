@@ -15,6 +15,8 @@
 //!   unavailable
 //! - Windows-to-WSL path translation (`paths`, `wslpath -u`)
 
+#[cfg(windows)]
+mod bridge;
 pub mod parse;
 pub mod paths;
 pub mod runner;
@@ -521,8 +523,13 @@ impl WslManager {
         // journal_id are non-empty.
         let (ws_url, token) = if verified_healthy {
             match (port, token_opt, journal_opt.as_ref()) {
-                (Some(p), Some(tok), Some(_)) => {
-                    (Some(format!("ws://127.0.0.1:{p}/ws")), Some(tok))
+                (Some(p), Some(_), Some(journal)) => {
+                    // The UI uses this opaque handle for machine reconciliation. The
+                    // daemon bearer stays in the shell, including during primary boot.
+                    (
+                        Some(format!("ws://127.0.0.1:{p}/ws")),
+                        Some(format!("wsl:{}:{journal}", info.name)),
+                    )
                 }
                 _ => (None, None),
             }
@@ -1558,7 +1565,7 @@ impl WslManager {
                 rt.verified_healthy = false;
                 rt.health = None;
                 rt.backoff.note_unhealthy();
-                let snap = was_verified.then(|| self.build_snapshot(&inner));
+
                 let allowed = if rt.installing {
                     false
                 } else if rt.backoff.can_attempt(now) {
@@ -1567,7 +1574,7 @@ impl WslManager {
                 } else {
                     false
                 };
-                (allowed, snap)
+                (allowed, was_verified.then(|| self.build_snapshot(&inner)))
             };
             if let Some(snap) = invalidated_snap {
                 on_change(&snap);
@@ -2135,7 +2142,16 @@ pub async fn wsl_connect_endpoint(
     let manager = state.manager.clone();
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        manager.connect_endpoint(&distro, &|snap| emit_state(&handle, snap))
+        let endpoint = manager.connect_endpoint(&distro, &|snap| emit_state(&handle, snap))?;
+        #[cfg(windows)]
+        {
+            bridge::open(endpoint)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = endpoint;
+            Err("WSL requires Windows".to_owned())
+        }
     })
     .await
     .map_err(|error| format!("WSL endpoint verification interrupted: {error}"))?
@@ -2694,7 +2710,7 @@ mod tests {
         assert_eq!(started.state, DistroInstallState::Running);
         assert_eq!(started.port, Some(47802));
         assert_eq!(started.ws_url.as_deref(), Some("ws://127.0.0.1:47802/ws"));
-        assert_eq!(started.token.as_deref(), Some("tok_rein-test-1"));
+        assert_ne!(started.token.as_deref(), Some("tok_rein-test-1"));
         mgr.stop_supervised();
     }
 
@@ -3510,6 +3526,11 @@ mod tests {
             false,
         );
 
+        assert_eq!(
+            std::env::var("REIN_WSL_DISTRO_FILTER").as_deref(),
+            Ok("rein-test-")
+        );
+        assert!(std::env::var_os("REIN_WSL_LOCAL_REIND").is_some());
         // 1. Discovery sees ONLY throwaway `rein-test-*` distros (via REIN_WSL_DISTRO_FILTER).
         let initial = mgr.refresh();
         let names: Vec<&str> = initial.distros.iter().map(|d| d.name.as_str()).collect();
@@ -3534,8 +3555,10 @@ mod tests {
             .iter()
             .find(|d| d.name == "rein-test-nosysd")
             .expect("rein-test-nosysd");
-        eprintln!("E2E sysd={sysd:?}");
-        eprintln!("E2E nosysd={nosysd:?}");
+        eprintln!(
+            "E2E systemd={:?} {:?}, supervised={:?} {:?}",
+            sysd.state, sysd.error, nosysd.state, nosysd.error
+        );
         assert_eq!(sysd.state, DistroInstallState::Running);
         assert_eq!(nosysd.state, DistroInstallState::Running);
         assert!(sysd.systemd, "rein-test-sysd must report systemd=true");
@@ -3598,6 +3621,33 @@ mod tests {
             "wrong token must fail /loopback-proof"
         );
 
+        #[cfg(windows)]
+        for ep in [&sysd_ep, &nosysd_ep] {
+            let grant = bridge::open(ep.clone()).unwrap();
+            assert_ne!(grant.token, ep.token);
+            let mut socket = std::net::TcpStream::connect(
+                grant
+                    .ws_url
+                    .trim_start_matches("ws://")
+                    .trim_end_matches("/ws"),
+            )
+            .unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(8)))
+                .unwrap();
+            write!(socket, "GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: rein.v1, bearer, {}\r\n\r\n",grant.token).unwrap();
+            let mut buf = [0u8; 1024];
+            let n = socket.read(&mut buf).unwrap();
+            assert!(
+                buf[..n].starts_with(b"HTTP/1.1 101"),
+                "WebSocket upgrade through {} bridge failed: {n} bytes",
+                ep.distro
+            );
+            eprintln!(
+                "E2E {} WebSocket authenticated via one-shot bridge",
+                ep.distro
+            );
+        }
         // 3. Login-shell PATH propagation (Opus P2-3): both distros' running `reind`
         //    processes must see `~/.nvm/versions/node/v22.0.0/bin` in their environment PATH.
         for (distro, port) in [
@@ -3666,8 +3716,8 @@ mod tests {
             .run_script(
                 "rein-test-nosysd",
                 &format!(
-                    "nohup sh -c 'sleep 120' _ '/home/tester/.local/bin/reind serve --bind 127.0.0.1:{nosysd_port}' >/dev/null 2>&1 </dev/null & p1=$!\n\
-                     nohup sh -c 'exec sleep 120' _ 'reind' 'serve' '--bind' '127.0.0.1:{nosysd_port}' >/dev/null 2>&1 </dev/null & p2=$!\n\
+                    "nohup sh -c 'sleep 120; :' _ '/home/tester/.local/bin/reind serve --bind 127.0.0.1:{nosysd_port}' >/dev/null 2>&1 </dev/null & p1=$!\n\
+                     nohup sh -c 'sleep 120; :' _ 'reind' 'serve' '--bind' '127.0.0.1:{nosysd_port}' >/dev/null 2>&1 </dev/null & p2=$!\n\
                      printf '%s %s\\n' \"$p1\" \"$p2\"\n"
                 ),
                 Duration::from_secs(10),

@@ -57,6 +57,7 @@ function reconcileDistroEndpoints(snapshot: WslStatusSnapshot | null): void {
     for (const key of [...lastDistroEndpoints.keys()]) {
       invalidateWslEndpoint(key);
     }
+    syncWslDistroEndpoints([]);
     lastDistroEndpoints.clear();
     return;
   }
