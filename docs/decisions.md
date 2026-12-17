@@ -14336,7 +14336,8 @@ into a WSL computer were not translated.
    UTF-8 and skipping internal helper distributions (`docker-desktop`, `docker-desktop-data`,
    `rancher-desktop*`, `podman-machine*`). The daemon's Windows host discovery (`hosts.rs`) applies
    the same filter. Refreshing status never boots a stopped distribution that rein does not manage.
-   Unavailability and list failures trigger capped rediscovery. A successful empty list ends retries.
+   Inconclusive checks and list failures trigger capped rediscovery. Confirmed absence and
+   successful empty lists end retries, including after WSL-only startup falls back to Windows.
 2. **Per-distro stable loopback ports (`47801`–`47899`) and listener verification.** Persisted in
    `<app_config_dir>/wsl.json`. Port `47800` remains reserved for the Windows sidecar. Each WSL
    distribution receives its own non-colliding port, passed to `reind serve --bind 127.0.0.1:<port>`
@@ -14352,6 +14353,8 @@ into a WSL computer were not translated.
    single-use loopback capability. A shell bridge opens the actual socket inside the distribution,
    matches both ends in `/proc/net/tcp` and checks the accepted descriptor against the installed
    executable, PID and process start time before forwarding the upgrade with the daemon token.
+   A bridge that closes before the upgrade flags that owner for a bounded identity probe on
+   the next dial. The version and uptime alone cannot detect a quick same-version restart.
    The same accepted-socket check runs with a bounded health request before publishing a
    verified endpoint or selecting the WSL primary. The host update store uses the same per-dial
    bridge when learning this computer's machine ID. This also covers legacy
@@ -14372,6 +14375,8 @@ into a WSL computer were not translated.
    moving from another port uses the in-distro socket so a Windows listener cannot speak for it.
    A pre-proof daemon without an install count requires separate per-distribution user confirmation
    after staging and a fresh zero turn count from that exact process. Automatic updates defer.
+   The original 2.7.0 installer ignores the requested bind. A same-version migration prompts
+   for a newer release instead of offering a restart that cannot move the service.
    The serving version drives retries while the installed version controls downloads.
    Unsigned local builds support
    `REIN_WSL_LOCAL_REIND` (SHA-256 verified across the copy) and `REIN_WSL_DISTRO_FILTER` for
@@ -14381,8 +14386,11 @@ into a WSL computer were not translated.
    drop-in (`~/.config/systemd/user/reind.service.d/10-wsl-path.conf`) or supervised wrapper export
    so `nvm`/npm/bun harnesses are found. When systemd runs in a distribution, `reind service install`
    is paired with passwordless `loginctl enable-linger` (best-effort) and a lightweight desktop
-   keepalive session. Otherwise the desktop supervises `reind serve`. Healthy ticks use only
-   child status and loopback HTTP. A failed health check needs a second miss before invalidation.
+   keepalive session. An unreachable user manager skips the cold-start wait. Desktop supervision
+   is allowed when no service unit exists. An unresolved existing unit still blocks changes.
+   Healthy ticks use only child status and loopback HTTP. A timeout fails that dial immediately.
+   A second miss confirms the outage before invalidating other sessions. Refresh and supervisor
+   checks retry transient failures once. A definite identity mismatch invalidates immediately.
    Restart delays cap at 30 seconds and reset on sustained health
    or explicit Retry. Each supervised signal requires the wrapper's launch record, matching PID,
    start time, executable, exact arguments and listening socket. Each distribution gets a
