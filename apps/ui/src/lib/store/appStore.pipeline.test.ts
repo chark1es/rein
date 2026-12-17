@@ -132,7 +132,7 @@ describe("appStore production connect pipelining and replay ordering (ADR-178)",
               server_version: "2.8.0",
               device_id: "dev_1",
               daemon_machine_id: "m_1",
-              daemon_boot_id: "boot_1",
+              daemon_boot_id: transports.length === 3 ? "boot_2" : "boot_1",
               local_host: "host_local",
               hosts: [],
               daemon_timezone: "UTC",
@@ -140,6 +140,16 @@ describe("appStore production connect pipelining and replay ordering (ADR-178)",
               thread_watch: true,
             });
           } else if (frame.body.type === "subscribe") {
+            if (transports.length === 3) {
+              held.push(() =>
+                current.reply(frame.id, {
+                  type: "subscribed",
+                  replay_through: 12,
+                  snapshot_required: false,
+                }),
+              );
+              return;
+            }
             // Replay seq 12 before Subscribed so warm resume folds the gap.
             current.deliver({
               kind: "event",
@@ -233,6 +243,18 @@ describe("appStore production connect pipelining and replay ordering (ADR-178)",
       thread_ids: [],
     });
     expect(store.getState().threads.thr_1?.title).toBe("After drop");
+
+    // On a changed boot id the warm list survives until Hello. Match the
+    // two flights measured in connect_timing's daemon restart benchmark.
+    held.length = 0;
+    transports[1]?.drop();
+    await vi.waitFor(() => expect(held).toHaveLength(1));
+    await settle();
+    const restartRequests = () => transports[2]?.sent.map((frame) => frame.body.type);
+    expect(restartRequests()).toEqual(["hello", "subscribe"]);
+    held[0]?.();
+    await settle();
+    expect(restartRequests()).toEqual(["hello", "subscribe", "watch_threads", "list_threads"]);
 
     client.stop();
   });

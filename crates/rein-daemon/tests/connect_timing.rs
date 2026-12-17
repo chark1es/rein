@@ -396,54 +396,14 @@ async fn wait_established(client: &mut Client) -> rein_transport::session::Resum
 /// sequence (`Hello` → wait → `Subscribe` → wait → `ListThreads`) with the exact
 /// same harness for apples-to-apples comparisons.
 async fn run_app_handshake_and_list(client: &mut Client) {
-    let sequential = std::env::var("REIN_BENCH_SEQ").as_deref() == Ok("sequential");
-    if sequential {
-        client
-            .send(encode_frame(
-                1,
-                ClientRequest::Hello {
-                    protocol_version: PROTOCOL_VERSION,
-                    device: test_device(),
-                },
-            ))
-            .await
-            .expect("send hello");
-        assert!(matches!(
-            recv_response(client, 1).await,
-            ResponseBody::Hello { .. }
-        ));
-        client
-            .send(encode_frame(
-                2,
-                ClientRequest::Subscribe {
-                    topics: vec![Topic::All],
-                    since_seq: None,
-                    accepts_snapshot: true,
-                    thread_ids: None,
-                },
-            ))
-            .await
-            .expect("send subscribe");
-        assert!(matches!(
-            recv_response(client, 2).await,
-            ResponseBody::Subscribed { .. }
-        ));
-        client
-            .send(encode_frame(
-                3,
-                ClientRequest::ListThreads {
-                    filter: Default::default(),
-                },
-            ))
-            .await
-            .expect("send list_threads");
-        assert!(matches!(
-            recv_response(client, 3).await,
-            ResponseBody::Threads { .. }
-        ));
-        return;
-    }
+    run_bootstrap(client, false).await;
+}
 
+/// A changed boot id invalidates the store's warm list only after Hello.
+/// Wait for subscription readiness before sending WatchThreads and ListThreads
+/// together. The old client also waited for Hello before sending Subscribe.
+async fn run_bootstrap(client: &mut Client, boot_changed: bool) {
+    let sequential = std::env::var("REIN_BENCH_SEQ").as_deref() == Ok("sequential");
     client
         .send(encode_frame(
             1,
@@ -454,6 +414,12 @@ async fn run_app_handshake_and_list(client: &mut Client) {
         ))
         .await
         .expect("send hello");
+    if sequential {
+        assert!(matches!(
+            recv_response(client, 1).await,
+            ResponseBody::Hello { .. }
+        ));
+    }
     client
         .send(encode_frame(
             2,
@@ -461,11 +427,33 @@ async fn run_app_handshake_and_list(client: &mut Client) {
                 topics: vec![Topic::All],
                 since_seq: None,
                 accepts_snapshot: true,
-                thread_ids: None,
+                thread_ids: Some(vec![]),
             },
         ))
         .await
         .expect("send subscribe");
+    let wait_ready = sequential || boot_changed;
+    if wait_ready {
+        if !sequential {
+            assert!(matches!(
+                recv_response(client, 1).await,
+                ResponseBody::Hello { .. }
+            ));
+        }
+        assert!(matches!(
+            recv_response(client, 2).await,
+            ResponseBody::Subscribed { .. }
+        ));
+    }
+    if boot_changed {
+        client
+            .send(encode_frame(
+                4,
+                ClientRequest::WatchThreads { thread_ids: vec![] },
+            ))
+            .await
+            .expect("send watch_threads");
+    }
     client
         .send(encode_frame(
             3,
@@ -476,11 +464,12 @@ async fn run_app_handshake_and_list(client: &mut Client) {
         .await
         .expect("send list_threads");
 
-    let mut got_hello = false;
-    let mut got_sub = false;
+    let mut got_hello = wait_ready;
+    let mut got_sub = wait_ready;
+    let mut got_watch = !boot_changed;
     let mut got_list = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    while !(got_hello && got_sub && got_list) {
+    while !(got_hello && got_sub && got_watch && got_list) {
         let event = tokio::time::timeout_at(deadline, client.recv())
             .await
             .expect("timed out waiting for pipelined connect responses")
@@ -504,6 +493,10 @@ async fn run_app_handshake_and_list(client: &mut Client) {
                         3 => {
                             assert!(matches!(body, ResponseBody::Threads { .. }));
                             got_list = true;
+                        }
+                        4 => {
+                            assert!(matches!(body, ResponseBody::Ack));
+                            got_watch = true;
                         }
                         _ => {}
                     }
@@ -928,8 +921,8 @@ async fn t3b_daemon_restart_reconnect_timing() {
 
             // Measure from when the old socket drops against the restarted
             // daemon until the client detects SessionExpired, opens a fresh
-            // session, completes Hello+Subscribe+ListThreads and receives the
-            // first RPC answer.
+            // session, completes Hello + Subscribe, then receives both
+            // WatchThreads and ListThreads responses.
             let t0 = Instant::now();
             proxy.drop_active();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -960,7 +953,7 @@ async fn t3b_daemon_restart_reconnect_timing() {
             let mut fresh = Client::connect(ClientConfig::new(fresh_cfg, vec![fresh_path]))
                 .expect("fresh connect");
             let _ = wait_established(&mut fresh).await;
-            run_app_handshake_and_list(&mut fresh).await;
+            run_bootstrap(&mut fresh, true).await;
             samples.push(t0.elapsed().as_secs_f64() * 1000.0);
             fresh.close().await;
         }
