@@ -325,6 +325,7 @@ mod tests {
                 latency_ms: None,
                 path: None,
                 enabled: true,
+                harnesses_detecting: false,
             }],
             harnesses: vec![HarnessStatus {
                 kind: HarnessKind::Codex,

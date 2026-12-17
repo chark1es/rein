@@ -48,4 +48,11 @@ path: TransportPathKind | null,
  * disabled local host is reported with `false` and clients hide it. An
  * older daemon does not send the field, so a missing value reads as on.
  */
-enabled: boolean, };
+enabled: boolean, 
+/**
+ * True while this host's initial harness CLI detection is still running
+ * in the background after a fast startup (ADR-178). Clients show a
+ * loading skeleton instead of "no harness" until `hosts_changed` delivers
+ * the detected list. Older daemons omit the field (defaults to `false`).
+ */
+harnesses_detecting?: boolean, };

@@ -68,6 +68,7 @@ impl HostInventory {
             latency_ms: None,
             path: None,
             enabled: true,
+            harnesses_detecting: false,
         };
 
         let mut extra = Vec::new();
@@ -89,6 +90,7 @@ impl HostInventory {
                     latency_ms: None,
                     path: None,
                     enabled: true,
+                    harnesses_detecting: false,
                 });
             }
         }
@@ -193,10 +195,16 @@ impl HostInventory {
         let now = Utc::now();
         let disabled = self.disabled_set();
         let mut local = self.local.clone();
+        let installed_known = self
+            .installed
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
         local.online = true;
         local.last_seen = now;
         local.harnesses = self.local_harnesses();
         local.enabled = !disabled.contains(&local.host_id);
+        local.harnesses_detecting = !installed_known;
 
         let mut summaries = Vec::with_capacity(1 + self.extra.len());
         summaries.push(local);
@@ -286,6 +294,7 @@ impl HostInventory {
             latency_ms: None,
             path: None,
             enabled: true,
+            harnesses_detecting: false,
         });
         self
     }
@@ -861,5 +870,30 @@ mod tests {
         assert_eq!(hosts.len(), 1, "the daemon never drops its own host");
         assert_eq!(hosts[0].host_id, inventory.local_id());
         assert!(!hosts[0].enabled);
+    }
+
+    #[test]
+    fn host_summary_reports_harnesses_detecting_until_first_detection_settles() {
+        let catalog = std::sync::Arc::new(StaticHarnessCatalog::new());
+        let inventory =
+            HostInventory::detect(catalog).with_local(HostId::new("host_atlas"), "atlas");
+        let mut notices = inventory.subscribe();
+
+        let before = inventory.client_summaries();
+        assert_eq!(before.len(), 1);
+        assert!(before[0].harnesses.is_empty());
+        assert!(
+            before[0].harnesses_detecting,
+            "before initial detection settles, harnesses_detecting must be true"
+        );
+
+        // Even when zero harnesses are installed, the first answer clears
+        // `harnesses_detecting` and broadcasts a change so clients leave their
+        // loading skeleton cleanly.
+        assert!(inventory.set_installed(std::iter::empty()));
+        assert!(notices.try_recv().is_ok());
+        let after = inventory.client_summaries();
+        assert!(after[0].harnesses.is_empty());
+        assert!(!after[0].harnesses_detecting);
     }
 }

@@ -580,7 +580,12 @@ export function NewThreadView() {
   }, [open, preset, chat, hosts, draftSession, showDraft, pickedMode]);
 
   const selectedHost = boundHost ? hosts[boundHost] : undefined;
-  const harnessChoices = detectedHarnesses(HARNESSES, installed, selectedHost?.harnesses);
+  const hostDetecting = selectedHost?.harnesses_detecting === true;
+  const harnessChoices = detectedHarnesses(
+    HARNESSES,
+    hostDetecting ? null : installed,
+    selectedHost?.harnesses,
+  );
   const selectedAgent = agentId ? agents.find((agent) => agent.id === agentId) : undefined;
   const probe = agentId ? probes[agentId] : undefined;
   const probeError = agentId ? probeErrors[agentId] : undefined;
@@ -614,7 +619,7 @@ export function NewThreadView() {
   // With no built-in harness installed, a configured agent that can run here
   // is the choice: the draft starts on it rather than on nothing.
   const firstAgent = agents.find((agent) => agent.installed && !agentCannotChat(agent))?.id;
-  const noBuiltIn = installed !== null && harnessChoices.length === 0;
+  const noBuiltIn = installed !== null && !hostDetecting && harnessChoices.length === 0;
   useEffect(() => {
     if (!open) return;
     // Also when the agent in use stops being one (removed, or it cannot
@@ -969,7 +974,7 @@ export function NewThreadView() {
         : savedStart
           ? null
           : !harnessReady
-            ? installed === null
+            ? installed === null || hostDetecting
               ? t("newThread.detectingHarnesses")
               : t("newThread.installHarnessFirst")
             : !preset
@@ -1578,8 +1583,10 @@ export function NewThreadView() {
               ? t("common:models.choose")
               : t("newThread.noHarness")
         }
-        // While the harnesses are read, a skeleton stands in for the model.
-        loading={installed === null}
+        // While the harnesses are read (or initial daemon CLI detection is
+        // still running in the background, ADR-178), a skeleton stands in for
+        // the model instead of flashing "No harness".
+        loading={installed === null || hostDetecting}
         providers={providers}
         // With no harness installed there is nothing to choose.
         disabled={providers.length === 0}
