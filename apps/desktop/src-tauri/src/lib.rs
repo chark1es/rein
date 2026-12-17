@@ -329,10 +329,10 @@ pub fn run() {
                 let drop_handle = handle.clone();
                 window.on_window_event(move |event| {
                     if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop {
-                        paths, ..
+                        paths, position
                     }) = event
                     {
-                        wsl::emit_native_drop(&drop_handle, paths);
+                        wsl::emit_native_drop(&drop_handle, paths, position.x, position.y);
                     }
                 });
             }

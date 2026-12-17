@@ -145,11 +145,13 @@ pub struct WslVerifiedEndpoint {
 /// One OS-dropped file or directory delivered over `rein://native-drop`,
 /// carrying `is_dir` from the OS filesystem so the composer distinguishes
 /// typeless Explorer folders from genuine 0-byte empty files (GPT P2-12).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeDropEntry {
     pub path: String,
     pub is_dir: bool,
+    pub x: f64,
+    pub y: f64,
 }
 
 /// Snapshot returned by `wsl_*` commands and emitted on `rein://wsl-state`.
@@ -1918,7 +1920,7 @@ fn emit_state(app: &AppHandle, snapshot: &WslStatusSnapshot) {
 /// Emits native OS dropped file/folder entries (including `is_dir` from the OS
 /// filesystem) to the main webview so Add project and WSL composers can handle
 /// Files-only Explorer folder drops without misclassifying genuine 0-byte files.
-pub fn emit_native_drop(app: &AppHandle, paths: &[PathBuf]) {
+pub fn emit_native_drop(app: &AppHandle, paths: &[PathBuf], x: f64, y: f64) {
     let entries: Vec<NativeDropEntry> = paths
         .iter()
         .filter_map(|p| {
@@ -1929,6 +1931,8 @@ pub fn emit_native_drop(app: &AppHandle, paths: &[PathBuf]) {
             Some(NativeDropEntry {
                 path,
                 is_dir: p.is_dir(),
+                x,
+                y,
             })
         })
         .collect();

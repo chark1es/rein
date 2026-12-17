@@ -9,12 +9,8 @@
  * reaching the composer. Non-WSL hosts keep the exact native attachment
  * behaviour unchanged.
  */
-import { type DragEvent, useEffect, useRef, useState } from "react";
-import {
-  noteDomPathDropHandled,
-  registerNativeDropTarget,
-  wasNativeDropHandledRecently,
-} from "@/features/wsl/nativeDrop";
+import { type DragEvent, useEffect, useId, useRef, useState } from "react";
+import { DROP_WINDOW_MS, duplicateDrop, registerNativeDropTarget } from "@/features/wsl/nativeDrop";
 import { isWindowsPath, translateWindowsPathForWsl } from "@/features/wsl/wslPaths";
 import { wslShell } from "@/lib/platform/wslShell";
 
@@ -111,8 +107,6 @@ export type FileDropOptions = {
   onDropPaths?: ((paths: string[]) => void) | undefined;
 };
 
-const NATIVE_DROP_GRACE_MS = 50;
-
 export function useFileDrop(
   enabled: boolean,
   addFiles: (files: File[]) => void,
@@ -126,55 +120,36 @@ export function useFileDrop(
   addFilesRef.current = addFiles;
   const onDropPathsRef = useRef(options.onDropPaths);
   onDropPathsRef.current = options.onDropPaths;
-  const pendingEmptyRef = useRef<{
-    files: File[];
-    timer: ReturnType<typeof setTimeout>;
-  } | null>(null);
-
-  const clearPendingEmpty = () => {
-    const pending = pendingEmptyRef.current;
-    if (!pending) return;
-    clearTimeout(pending.timer);
-    pendingEmptyRef.current = null;
-  };
-
-  // Register active WSL composers with the priority-ordered native drop router
-  // so Files-only Explorer folder drops (which WebView2 delivers as 0-byte
-  // typeless File entries with no text path) are translated and inserted as
-  // paths, while genuine empty files (`isDir: false`, e.g. `.gitkeep`) still
-  // attach via `addFiles` (GPT P2-12).
+  const dropId = useId();
+  const acceptsPaths = Boolean(options.onDropPaths);
+  const pending = useRef(new Map<File, ReturnType<typeof setTimeout>>());
   useEffect(() => {
-    if (!isWsl || !enabled || !wslDistro || !options.onDropPaths) return;
-    return registerNativeDropTarget({
-      priority: "composer",
-      onDrop: (entries) => {
-        const dirs = entries.filter((entry) => entry.isDir);
-        if (dirs.length === 0) {
-          // Confirmed file drop (including genuine 0-byte files like `.gitkeep`):
-          // flush any waiting 0-byte DOM drop immediately and do not swallow it.
-          const pending = pendingEmptyRef.current;
-          if (pending) {
-            clearTimeout(pending.timer);
-            pendingEmptyRef.current = null;
-            addFilesRef.current(pending.files);
-          }
-          return false;
-        }
-        // Confirmed folder drop: discard any bogus 0-byte DOM folder placeholder
-        // and pass the translated, shell-quoted Linux paths to the composer.
-        clearPendingEmpty();
-        const translated = dirs.map((entry) =>
-          formatDroppedPath(translateWindowsPathForWsl(entry.path, wslDistro)),
+    if (!enabled || !wslDistro || !acceptsPaths) return;
+    const queue = pending.current;
+    const stop = registerNativeDropTarget(dropId, (entries) => {
+      for (const [file, timer] of queue) {
+        const match = entries.find((e) => e.path.split(/[\\/]/).pop() === file.name);
+        if (!match) continue;
+        clearTimeout(timer);
+        queue.delete(file);
+        if (!match.isDir) addFilesRef.current([file]);
+      }
+      const dirs = entries.filter((e) => e.isDir).map((e) => e.path);
+      if (dirs.length && !duplicateDrop(dropId, dirs, true)) {
+        onDropPathsRef.current?.(
+          dirs.map((path) => formatDroppedPath(translateWindowsPathForWsl(path, wslDistro))),
         );
-        onDropPathsRef.current?.(translated);
-        return true;
-      },
+      }
     });
-  }, [isWsl, enabled, wslDistro, Boolean(options.onDropPaths)]);
-
-  useEffect(() => () => clearPendingEmpty(), []);
+    return () => {
+      stop();
+      for (const timer of queue.values()) clearTimeout(timer);
+      queue.clear();
+    };
+  }, [dropId, enabled, wslDistro, acceptsPaths]);
 
   const handlers = {
+    "data-wsl-drop": isWsl && enabled && acceptsPaths ? dropId : undefined,
     onDragEnter: (event: DragEvent<HTMLElement>) => {
       if (!enabled) return;
       if (carriesFiles(event)) {
@@ -237,33 +212,32 @@ export function useFileDrop(
         if (!enabled) return;
         const files = Array.from(event.dataTransfer.files);
         const droppedPaths = extractDroppedPaths(event.dataTransfer, wslDistro);
-        // Dropped folders appear as 0-byte typeless File entries in WebView2;
-        // hand their translated Linux paths to `onDropPaths` when available.
-        const attachable = files.filter((file) => file.size > 0 || file.type !== "");
-        if (attachable.length > 0) {
-          addFiles(attachable);
-        } else if (droppedPaths.length > 0 && options.onDropPaths) {
-          noteDomPathDropHandled();
-          if (!wasNativeDropHandledRecently()) {
+        const attached = files.filter((file) => file.size || file.type);
+        if (attached.length) addFiles(attached);
+        if (!attached.length && droppedPaths.length && options.onDropPaths) {
+          if (!duplicateDrop(dropId, droppedPaths))
             options.onDropPaths(droppedPaths.map(formatDroppedPath));
-          }
-        } else if (files.length > 0) {
-          if (wasNativeDropHandledRecently()) {
-            // Tauri `rein://native-drop` already delivered this folder path.
+        } else {
+          const empty = files.filter((file) => !file.size && !file.type);
+          if (
+            !empty.length ||
+            duplicateDrop(
+              dropId,
+              empty.map((file) => file.name),
+              false,
+              false,
+            )
+          )
             return;
-          }
-          if (options.onDropPaths && wslShell()?.onNativeDrop) {
-            clearPendingEmpty();
-            const timer = setTimeout(() => {
-              pendingEmptyRef.current = null;
-              if (!wasNativeDropHandledRecently()) {
-                addFilesRef.current(files);
-              }
-            }, NATIVE_DROP_GRACE_MS);
-            pendingEmptyRef.current = { files, timer };
-          } else {
-            addFiles(files);
-          }
+          if (!acceptsPaths || !wslShell()?.onNativeDrop) addFiles(empty);
+          else
+            for (const file of empty) {
+              const timer = setTimeout(() => {
+                pending.current.delete(file);
+                addFilesRef.current([file]);
+              }, DROP_WINDOW_MS);
+              pending.current.set(file, timer);
+            }
         }
         return;
       }
@@ -276,8 +250,18 @@ export function useFileDrop(
       const droppedPaths = extractDroppedPaths(event.dataTransfer, wslDistro);
       if (droppedPaths.length === 0) return;
       event.preventDefault();
-      noteDomPathDropHandled();
-      options.onDropPaths(droppedPaths.map(formatDroppedPath));
+      if (duplicateDrop(dropId, droppedPaths)) return;
+      const paths = droppedPaths.map(formatDroppedPath);
+      const editor = event.target;
+      if (
+        editor instanceof HTMLTextAreaElement &&
+        editor.value &&
+        !editor.readOnly &&
+        !editor.disabled
+      ) {
+        editor.setRangeText(paths.join(" "), editor.selectionStart, editor.selectionEnd, "end");
+        editor.dispatchEvent(new Event("input", { bubbles: true }));
+      } else options.onDropPaths(paths);
     },
   };
   return { dragging, handlers };

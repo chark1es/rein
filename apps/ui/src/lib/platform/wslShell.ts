@@ -54,6 +54,8 @@ export type WslVerifiedEndpoint = {
 export type NativeDropEntry = {
   path: string;
   isDir: boolean;
+  x?: number;
+  y?: number;
 };
 
 export type WslFallbackNotice =
@@ -90,7 +92,7 @@ export type WslShell = {
   connectEndpoint?(distro: string): Promise<WslVerifiedEndpoint>;
   onState(listener: (snapshot: WslStatusSnapshot) => void): () => void;
   /** Native OS drag-and-drop entries delivered by the Tauri window (`rein://native-drop`). */
-  onNativeDrop?(listener: (entries: NativeDropEntry[]) => void): () => void;
+  onNativeDrop?(listener: (paths: string[], entries?: NativeDropEntry[]) => void): () => void;
 };
 
 const EVENT_WSL_STATE = "rein://wsl-state";
@@ -129,7 +131,8 @@ export function wslShell(): WslShell | null {
     relaunch: () => shell.invoke<void>("wsl_relaunch"),
     translatePath: (distro, path) => shell.invoke<string>("wsl_translate_path", { distro, path }),
     dismissFallback: () => shell.invoke<WslStatusSnapshot>("wsl_dismiss_fallback"),
-    connectEndpoint: (distro) => shell.invoke<WslVerifiedEndpoint>("wsl_connect_endpoint", { distro }),
+    connectEndpoint: (distro) =>
+      shell.invoke<WslVerifiedEndpoint>("wsl_connect_endpoint", { distro }),
     onState: (listener) => {
       let disposed = false;
       let unlisten: (() => void) | null = null;
@@ -147,13 +150,13 @@ export function wslShell(): WslShell | null {
       let unlisten: (() => void) | null = null;
       void listenOnShell<Array<NativeDropEntry | string>>(EVENT_NATIVE_DROP, (raw) => {
         const entries: NativeDropEntry[] = raw
-          .map((item) =>
-            typeof item === "string"
-              ? { path: item, isDir: false }
-              : { path: item.path, isDir: Boolean(item.isDir) },
-          )
+          .map((item) => (typeof item === "string" ? { path: item, isDir: false } : item))
           .filter((entry) => entry.path.trim().length > 0);
-        if (entries.length > 0) listener(entries);
+        if (entries.length > 0)
+          listener(
+            entries.map((e) => e.path),
+            entries,
+          );
       }).then((fn) => {
         if (disposed) fn();
         else unlisten = fn;

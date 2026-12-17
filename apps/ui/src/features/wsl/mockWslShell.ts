@@ -163,7 +163,7 @@ export function installMockWslShell(): void {
     },
     connectEndpoint: async (distro) => {
       const entry = snapshot.distros.find((d) => d.name.toLowerCase() === distro.toLowerCase());
-      if (!entry || !entry.verified || !entry.port) {
+      if (!entry?.verified || !entry.port) {
         throw new Error(`WSL distribution ${distro} is not verified`);
       }
       return {

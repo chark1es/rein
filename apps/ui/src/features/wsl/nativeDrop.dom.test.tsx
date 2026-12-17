@@ -1,0 +1,100 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { useFileDrop } from "@/components/thread/useFileDrop";
+import { setWslShellForTests, type WslShell } from "@/lib/platform/wslShell";
+
+function Target({
+  name,
+  insert,
+  attach,
+}: {
+  name: string;
+  insert: (paths: string[]) => void;
+  attach: (files: File[]) => void;
+}) {
+  const { handlers } = useFileDrop(true, attach, { wslDistro: name, onDropPaths: insert });
+  return (
+    <div {...handlers}>
+      <textarea aria-label={name} />
+    </div>
+  );
+}
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  setWslShellForTests(null);
+  Reflect.deleteProperty(document, "elementFromPoint");
+});
+
+it.each([true, false])(
+  "routes Explorer folders by position, once, and attaches real empty files (native first %s)",
+  (nativeFirst) => {
+    vi.useFakeTimers();
+    let drop: Parameters<NonNullable<WslShell["onNativeDrop"]>>[0] = vi.fn();
+    setWslShellForTests({
+      onNativeDrop: (listener) => {
+        drop = listener;
+        return () => {};
+      },
+    } as WslShell);
+    const attach = vi.fn(),
+      insert = vi.fn(),
+      other = vi.fn();
+    render(
+      <>
+        <Target name="Ubuntu" attach={attach} insert={insert} />
+        <Target name="Debian" attach={attach} insert={other} />
+      </>,
+    );
+    const editor = screen.getByLabelText("Ubuntu");
+    document.elementFromPoint = () => editor;
+    const native = (name: string, isDir: boolean) =>
+      drop([], [{ path: `C:\\Users\\${name}`, isDir, x: 20, y: 10 }]);
+    const dom = (name: string) =>
+      fireEvent.drop(editor, {
+        dataTransfer: { types: ["Files"], files: [new File([], name)], getData: () => "" },
+      });
+    if (nativeFirst) native("My Project", true);
+    dom("My Project");
+    if (!nativeFirst) native("My Project", true);
+    dom(".gitkeep");
+    native(".gitkeep", false);
+    vi.advanceTimersByTime(500);
+    expect(other).not.toHaveBeenCalled();
+    expect(insert).toHaveBeenCalledExactlyOnceWith(["'/mnt/c/Users/My Project'"]);
+    expect(attach).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ name: ".gitkeep" })]);
+  },
+);
+
+it.each(["file:///C:/My%20Project", "C:\\My Project"])(
+  "translates a path dropped onto the textarea (%s)",
+  (value) => {
+    const insert = vi.fn();
+    render(<Target name="Ubuntu" attach={vi.fn()} insert={insert} />);
+    const type = value.startsWith("file:") ? "text/uri-list" : "text/plain";
+    const claimed = !fireEvent.drop(screen.getByLabelText("Ubuntu"), {
+      dataTransfer: { types: [type], getData: (t: string) => (t === type ? value : "") },
+    });
+    expect(claimed).toBe(true);
+    expect(insert).toHaveBeenCalledExactlyOnceWith(["'/mnt/c/My Project'"]);
+  },
+);
+
+it("inserts translated text at the textarea selection and emits input", () => {
+  render(<Target name="Ubuntu" attach={vi.fn()} insert={vi.fn()} />);
+  const editor = screen.getByLabelText<HTMLTextAreaElement>("Ubuntu");
+  editor.value = "check X now";
+  editor.setSelectionRange(6, 7);
+  const input = vi.fn();
+  editor.addEventListener("input", input);
+  fireEvent.drop(editor, {
+    dataTransfer: {
+      types: ["text/plain"],
+      getData: (type: string) => (type === "text/plain" ? "C:\\work" : ""),
+    },
+  });
+  expect(editor.value).toBe("check /mnt/c/work now");
+  expect(input).toHaveBeenCalledOnce();
+});

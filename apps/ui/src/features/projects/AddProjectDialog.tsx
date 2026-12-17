@@ -10,7 +10,7 @@ import {
   GitBranchIcon,
   HomeIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { CompactPicker } from "@/components/thread/CompactPicker";
 import { extractDroppedPaths } from "@/components/thread/useFileDrop";
@@ -28,7 +28,7 @@ import {
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import { clearPendingAdd, markAdded } from "@/features/newThread/continueAfterAdd";
-import { noteDomPathDropHandled, registerNativeDropTarget } from "@/features/wsl/nativeDrop";
+import { duplicateDrop, registerNativeDropTarget } from "@/features/wsl/nativeDrop";
 import { isWindowsPath, wslDistroFromPlatform } from "@/features/wsl/wslPaths";
 import { translatePathForWsl } from "@/features/wsl/wslStore";
 import type { DirectoryListing, ProjectSource } from "@/gen";
@@ -102,7 +102,7 @@ function FolderBrowser({
 }) {
   const { t } = useTranslation("dialogs");
   const [draft, setDraft] = useState("");
-  const lastDropRef = useRef<{ raw: string; at: number } | null>(null);
+  const dropId = useId();
   const home = listing?.home ?? null;
   useEffect(() => {
     if (listing) setDraft(shortPath(listing.path, home));
@@ -122,28 +122,19 @@ function FolderBrowser({
     [onOpen, wslDistro],
   );
 
-  // Desktop shell fallback for Files-only Explorer folder drops where WebView2
-  // withholds the folder path from HTML5 `DataTransfer` (ADR-179). Registered
-  // at `"dialog"` priority so an open Add Project dialog wins over the composer.
-  useEffect(() => {
-    return registerNativeDropTarget({
-      priority: "dialog",
-      onDrop: (entries) => {
-        const first = entries[0]?.path.trim();
-        if (!first) return false;
-        const now = Date.now();
-        const prev = lastDropRef.current;
-        if (prev && prev.raw === first && now - prev.at < 250) return true;
-        lastDropRef.current = { raw: first, at: now };
-        openPath(first);
-        return true;
-      },
-    });
-  }, [openPath]);
+  useEffect(
+    () =>
+      registerNativeDropTarget(dropId, (entries) => {
+        const first = entries[0]?.path;
+        if (first && !duplicateDrop(dropId, [first], true)) openPath(first);
+      }),
+    [dropId, openPath],
+  );
 
   return (
     <section
       className="q-fb"
+      data-wsl-drop={dropId}
       aria-label={t("addProject.folders")}
       onDragOver={(event) => {
         const types = Array.from(event.dataTransfer?.types ?? []);
@@ -164,9 +155,7 @@ function FolderBrowser({
         event.preventDefault();
         const first = dropped[0];
         if (first) {
-          lastDropRef.current = { raw: first, at: Date.now() };
-          noteDomPathDropHandled();
-          openPath(first);
+          if (!duplicateDrop(dropId, [first])) openPath(first);
         }
       }}
     >
