@@ -2545,13 +2545,13 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     models.start();
     // Listening for SIGTERM before saying it is ready: from that line on, a
     // stop is graceful (a signal before the listener would kill it outright).
-    let shutdown = crate::supervisor::ShutdownSignal::install();
-    if crate::host_update::launch_env().desktop_control {
-        crate::host_update::desktop::emit_ready(bound.local_addr().port(), journal_id);
     if !stops.listening() {
         stops
             .listen(crate::supervisor::ShutdownSignal::install())
             .await;
+    }
+    if crate::host_update::launch_env().desktop_control {
+        crate::host_update::desktop::emit_ready(bound.local_addr().port(), journal_id);
     }
     tracing::info!(addr = %bound.local_addr(), "reind ready");
     // A restart in place hands over only once this daemon serves (ADR-161).
