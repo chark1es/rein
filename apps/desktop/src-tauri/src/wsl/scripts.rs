@@ -42,11 +42,8 @@ pub fn sanitize_login_path(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-/// Verified identity of a `reind` process owned by rein inside one WSL distro
-/// PID + `/proc/<pid>/stat` start ticks + canonical executable path
-/// + loopback listening port. Shutdown revalidates this exact identity before
-/// `SIGTERM` and again before `SIGKILL` so unrelated processes, wrapper shells,
-/// or reused PIDs are never signalled.
+/// Shutdown checks the recorded PID, start ticks, canonical executable and
+/// listening port against the distro's procfs before both TERM and KILL.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnedProcess {
     pub pid: u32,
