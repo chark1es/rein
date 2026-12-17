@@ -161,6 +161,7 @@ pub struct NativeDropEntry {
 #[serde(rename_all = "camelCase")]
 pub struct WslStatusSnapshot {
     pub available: bool,
+    pub discovery_failed: bool,
     pub wsl_only: bool,
     pub wsl_only_distro: Option<String>,
     pub active_primary_distro: Option<String>,
@@ -235,6 +236,8 @@ struct DistroRuntime {
 
 struct Inner {
     available: bool,
+    discovery: RestartBackoff,
+    seen_wsl: bool,
     config: WslConfig,
     /// The distro serving as the desktop's primary daemon in this session, if
     /// WSL-only mode succeeded at launch.
@@ -321,6 +324,8 @@ impl WslManager {
             stopping: AtomicBool::new(false),
             inner: Mutex::new(Inner {
                 available,
+                discovery: RestartBackoff::default(),
+                seen_wsl: available || !config.distros.is_empty(),
                 config,
                 active_primary_distro: None,
                 restart_required: false,
@@ -347,23 +352,33 @@ impl WslManager {
     /// stopped distribution that rein does not manage, and never trusts an
     /// unverified listener on a persisted port).
     pub fn refresh(&self) -> WslStatusSnapshot {
+        self.refresh_at(Instant::now())
+    }
+
+    fn refresh_at(&self, now: Instant) -> WslStatusSnapshot {
         let available = self.runner.is_available();
-        let discovered = if available {
-            match self.runner.list_distros() {
-                Ok(list) => list,
-                Err(error) => {
+        let discovered = available.then(|| self.runner.list_distros()).transpose();
+        let discovered = match discovered {
+            Ok(Some(list)) => list,
+            failure => {
+                if let Err(error) = failure {
                     diagnostics::warn(&format!("could not list WSL distributions: {error}"));
-                    Vec::new()
                 }
+                let mut inner = self.lock();
+                inner.seen_wsl |= available;
+                inner.available = false;
+                inner.discovery.record_attempt(now);
+                inner.discovered.clear();
+                return self.build_snapshot(&inner);
             }
-        } else {
-            Vec::new()
         };
 
         // Decide which distros to probe without booting stopped unknown distros.
         let to_probe: Vec<(WslDistroInfo, Option<u16>)> = {
             let mut inner = self.lock();
-            inner.available = available;
+            inner.seen_wsl = true;
+            inner.discovery.reset();
+            inner.available = true;
             inner.discovered = discovered.clone();
             discovered
                 .iter()
@@ -476,6 +491,7 @@ impl WslManager {
             .collect();
         WslStatusSnapshot {
             available: inner.available,
+            discovery_failed: inner.seen_wsl && inner.discovery.attempts > 0,
             wsl_only: inner.config.wsl_only,
             wsl_only_distro: inner.config.wsl_only_distro.clone(),
             active_primary_distro: inner.active_primary_distro.clone(),
@@ -1279,15 +1295,27 @@ impl WslManager {
         }
 
         let available = self.runner.is_available();
-        let distros = if available {
-            self.runner.list_distros().unwrap_or_default()
-        } else {
-            Vec::new()
+        let listed = available.then(|| self.runner.list_distros()).transpose();
+        let distros = match listed {
+            Ok(Some(distros)) => distros,
+            _ => {
+                let mut inner = self.lock();
+                inner.discovery.record_attempt(Instant::now());
+                inner.available = false;
+                inner.fallback_notice = Some(WslFallbackNotice::WslUnavailable);
+                inner.active_primary_distro = None;
+                let snap = self.build_snapshot(&inner);
+                drop(inner);
+                on_change(&snap);
+                return None;
+            }
         };
 
         let target = {
             let mut inner = self.lock();
             inner.available = available;
+            inner.discovery.reset();
+            inner.seen_wsl = true;
             inner.discovered = distros.clone();
             match resolve_wsl_only_target(available, &inner.config, &distros) {
                 Ok(target) => target,
@@ -1396,6 +1424,13 @@ impl WslManager {
         if self.stopping.load(Ordering::SeqCst) {
             return;
         }
+        let retry_discovery = {
+            let inner = self.lock();
+            inner.discovery.attempts > 0 && inner.discovery.can_attempt(now)
+        };
+        if retry_discovery {
+            on_change(&self.refresh_at(now));
+        }
         let managed: Vec<_> = {
             let mut inner = self.lock();
             if !inner.available {
@@ -1438,7 +1473,10 @@ impl WslManager {
             // An unchanged live process needs only one authenticated HTTP
             // observation. Changes go through StartOnly, subject to backoff.
             if let Some((probe, previous)) = cached {
-                if let Some(health) = resolve_verified_health(self.runner.as_ref(), port, &probe) {
+                // A single 800 ms timeout must not invalidate every live socket.
+                // Confirm a miss with a second fresh challenge before recovery.
+                let check = || resolve_verified_health(self.runner.as_ref(), port, &probe);
+                if let Some(health) = check().or_else(check) {
                     if health.version == previous.version && health.uptime_ms >= previous.uptime_ms
                     {
                         if probe.systemd {
@@ -2027,6 +2065,8 @@ mod tests {
     type DownloadHook = Box<dyn Fn(&str) + Send>;
     struct FakeWslRunner {
         available: Mutex<bool>,
+        list_error: AtomicBool,
+        proof_timeout: AtomicBool,
         distros: Mutex<Vec<WslDistroInfo>>,
         installed: Mutex<HashMap<String, String>>,
         systemd: Mutex<HashSet<String>>,
@@ -2058,6 +2098,8 @@ mod tests {
         fn new(distros: Vec<WslDistroInfo>) -> Arc<Self> {
             Arc::new(Self {
                 available: Mutex::new(true),
+                list_error: AtomicBool::new(false),
+                proof_timeout: AtomicBool::new(false),
                 distros: Mutex::new(distros),
                 installed: Mutex::new(HashMap::new()),
                 systemd: Mutex::new(HashSet::new()),
@@ -2102,6 +2144,9 @@ mod tests {
         }
 
         fn list_distros(&self) -> Result<Vec<WslDistroInfo>, String> {
+            if self.list_error.load(Ordering::SeqCst) {
+                return Err("list failed".into());
+            }
             Ok(self.distros.lock().unwrap().clone())
         }
 
@@ -2400,6 +2445,9 @@ mod tests {
             expected_token: &str,
             expected_journal_id: &str,
         ) -> ProofOutcome {
+            if self.proof_timeout.swap(false, Ordering::SeqCst) {
+                return ProofOutcome::Failed;
+            }
             if self.legacy.load(Ordering::SeqCst) {
                 return ProofOutcome::Unsupported;
             }
@@ -2446,6 +2494,62 @@ mod tests {
                 wsl_version: 2,
             },
         ]
+    }
+
+    #[test]
+    fn discovery_retries_unavailability_and_errors_but_not_empty_success() {
+        let runner = FakeWslRunner::new(sample_distros());
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = WslManager::new(
+            runner.clone(),
+            dir.path().join(FILE_NAME),
+            "2.7.0".into(),
+            "PC".into(),
+            true,
+        );
+        mgr.install_distro("rein-test-1", &|_| {}).unwrap();
+        runner.distro_listeners.lock().unwrap().clear();
+        *runner.available.lock().unwrap() = false;
+        let now = Instant::now();
+        assert!(mgr.refresh_at(now).discovery_failed);
+        *runner.available.lock().unwrap() = true;
+        runner.list_error.store(true, Ordering::SeqCst);
+        for seconds in [2, 6, 14, 30, 60] {
+            mgr.supervise_managed_once(now + Duration::from_secs(seconds), &|_| {});
+            assert!(mgr.snapshot().discovery_failed);
+        }
+        runner.list_error.store(false, Ordering::SeqCst);
+        mgr.supervise_managed_once(now + Duration::from_secs(89), &|_| {});
+        assert!(!mgr.snapshot().available);
+        mgr.supervise_managed_once(now + Duration::from_secs(90), &|_| {});
+        assert!(mgr.snapshot().distros[0].verified);
+        runner.distros.lock().unwrap().clear();
+        let empty = mgr.refresh();
+        assert!(empty.available && !empty.discovery_failed && empty.distros.is_empty());
+        runner.list_error.store(true, Ordering::SeqCst);
+        mgr.supervise_managed_once(now + Duration::from_secs(150), &|_| {});
+        assert!(mgr.snapshot().available);
+        mgr.stop_supervised();
+    }
+
+    #[test]
+    fn single_proof_timeout_keeps_sessions_and_skips_shells() {
+        let runner = FakeWslRunner::new(sample_distros());
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = WslManager::new(
+            runner.clone(),
+            dir.path().join(FILE_NAME),
+            "2.7.0".into(),
+            "PC".into(),
+            true,
+        );
+        mgr.install_distro("rein-test-1", &|_| {}).unwrap();
+        let scripts = runner.scripts_run.lock().unwrap().len();
+        runner.proof_timeout.store(true, Ordering::SeqCst);
+        mgr.supervise_managed_once(Instant::now(), &|_| panic!("unexpected invalidation"));
+        assert!(mgr.snapshot().distros[0].verified);
+        assert_eq!(runner.scripts_run.lock().unwrap().len(), scripts);
+        mgr.stop_supervised();
     }
 
     #[test]

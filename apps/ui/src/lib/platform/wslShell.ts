@@ -66,6 +66,7 @@ export type WslFallbackNotice =
 
 export type WslStatusSnapshot = {
   available: boolean;
+  discoveryFailed?: boolean;
   wslOnly: boolean;
   wslOnlyDistro: string | null;
   activePrimaryDistro: string | null;

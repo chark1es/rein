@@ -96,6 +96,25 @@ describe("WslSection", () => {
     await waitFor(() => expect(container.textContent).toBe(""));
   });
 
+  it("keeps Refresh available after a failed distribution listing", async () => {
+    const shell = createShell({
+      available: false,
+      discoveryFailed: true,
+      wslOnly: false,
+      wslOnlyDistro: null,
+      activePrimaryDistro: null,
+      restartRequired: false,
+      fallbackNotice: null,
+      desktopVersion: "2.7.0",
+      distros: [],
+    });
+    setWslShellForTests(shell);
+    render(<WslSection />);
+    expect((await screen.findByRole("alert")).textContent).toMatch(/retry/i);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(shell.state).toHaveBeenCalledTimes(2);
+  });
+
   it("shows distros, lets the user install all, retry failed, and toggle WSL-only", async () => {
     const shell = createShell({
       available: true,

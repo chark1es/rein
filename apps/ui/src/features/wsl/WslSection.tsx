@@ -155,7 +155,13 @@ export function WslSection() {
     startWslStore();
   }, []);
 
-  if (!snapshot || (!snapshot.available && !snapshot.wslOnly && !snapshot.fallbackNotice)) {
+  if (
+    !snapshot ||
+    (!snapshot.available &&
+      !snapshot.discoveryFailed &&
+      !snapshot.wslOnly &&
+      !snapshot.fallbackNotice)
+  ) {
     return null;
   }
 
@@ -195,10 +201,16 @@ export function WslSection() {
               {t("wsl.updateAll")}
             </button>
           ) : null}
-          <RefreshButton onRefresh={async () => (await refreshWslState()) !== null} />
+          <RefreshButton onRefresh={async () => (await refreshWslState())?.available === true} />
         </div>
       </div>
       <p className="desc">{t("wsl.lead")}</p>
+
+      {snapshot.discoveryFailed ? (
+        <p role="alert" className="q-danger text-xs">
+          {t("wsl.discoveryFailed")}
+        </p>
+      ) : null}
 
       {snapshot.fallbackNotice ? (
         <div className="q-banner mb-3" role="status">

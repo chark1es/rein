@@ -1913,6 +1913,7 @@
     "restartTitle": "Reinicia para aplicar el modo WSL",
     "restartDesc": "Vuelve a abrir rein para que este equipo cambie al daemon seleccionado.",
     "restartNow": "Reiniciar ahora",
+    "discoveryFailed": "No se pudieron listar las distribuciones de WSL. rein volverá a intentarlo automáticamente.",
     "noDistros": "No se encontraron distribuciones WSL de usuario.",
     "status": {
       "notInstalled": "Sin instalar",
