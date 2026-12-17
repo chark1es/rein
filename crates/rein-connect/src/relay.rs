@@ -34,7 +34,7 @@ use rein_protocol::{
     RelayService,
 };
 use serde::Deserialize;
-use tokio::sync::{Notify, RwLock, oneshot, watch};
+use tokio::sync::{Notify, RwLock, mpsc, oneshot, watch};
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -2434,15 +2434,12 @@ where
         return SocketEnd::Released;
     }
 
-    // Update `last_seen_at` off the hot path so client `Open` + `Noise msg1`
-    // frames are read without waiting on a synchronous DB write (ADR-178).
-    {
-        let store = state.store.clone();
-        let device_id = device.id;
-        tokio::spawn(async move {
-            let _ = store.touch_device(device_id).await;
-        });
-    }
+    // Serialize `touch_device` and `relay.opened` audit writes onto one bounded
+    // per-socket writer task so pipelined `Open` + `Data(Noise msg1)` never
+    // blocks on a synchronous DB write, DB load stays bounded, and every
+    // `relay.opened` commits strictly before socket disconnect (ADR-178).
+    let (log_tx, log_writer) = spawn_relay_log_writer(state.store.clone());
+    let _ = log_tx.try_send(RelayLogOp::TouchDevice(device.id));
     if is_daemon {
         // The presence write is serialized per device and checks the
         // connection's generation, so a socket a reconnect already replaced
@@ -2508,7 +2505,9 @@ where
     let mut reader = PeerReader::new(stream, writer, overloaded, liveness, is_daemon);
     let end = loop {
         match reader.next().await {
-            Inbound::Text(text) => handle_text(&state, &authed, connection, text.as_str()).await,
+            Inbound::Text(text) => {
+                handle_text(&state, &authed, connection, &log_tx, text.as_str()).await
+            }
             Inbound::Binary => {
                 state
                     .relay
@@ -2568,6 +2567,10 @@ where
         .relay
         .close_partners(connection, closed.sessions)
         .await;
+    // Drain all queued `touch_device` / `relay.opened` writes before returning
+    // or recording `relay.disconnected`, preserving audit order.
+    drop(log_tx);
+    let _ = log_writer.await;
     if !closed.live || !is_daemon {
         return end;
     }
@@ -2621,11 +2624,67 @@ where
     end
 }
 
+/// Bounded per-socket background DB write queue for relay metadata.
+const RELAY_LOG_QUEUE_CAPACITY: usize = 64;
+
+enum RelayLogOp {
+    TouchDevice(Uuid),
+    Audit {
+        user_id: Option<Uuid>,
+        device_id: Option<Uuid>,
+        event: &'static str,
+        target_kind: Option<&'static str>,
+        target_id: Option<String>,
+        details: serde_json::Value,
+    },
+}
+
+fn spawn_relay_log_writer(
+    store: crate::store::Store,
+) -> (mpsc::Sender<RelayLogOp>, tokio::task::JoinHandle<()>) {
+    let (tx, mut rx) = mpsc::channel::<RelayLogOp>(RELAY_LOG_QUEUE_CAPACITY);
+    let handle = tokio::spawn(async move {
+        while let Some(op) = rx.recv().await {
+            match op {
+                RelayLogOp::TouchDevice(device_id) => {
+                    let _ = store.touch_device(device_id).await;
+                }
+                RelayLogOp::Audit {
+                    user_id,
+                    device_id,
+                    event,
+                    target_kind,
+                    target_id,
+                    details,
+                } => {
+                    let _ = store
+                        .audit(
+                            user_id,
+                            device_id,
+                            event,
+                            target_kind,
+                            target_id.as_deref(),
+                            details,
+                        )
+                        .await;
+                }
+            }
+        }
+    });
+    (tx, handle)
+}
+
 /// Handles one text frame from a socket.
 ///
 /// A refused `open` is answered under its own `conn_id` (ADR-089): the client
 /// fails that relay path at once instead of waiting out its open timeout.
-async fn handle_text(state: &AppState, authed: &Authed, connection: Uuid, text: &str) {
+async fn handle_text(
+    state: &AppState,
+    authed: &Authed,
+    connection: Uuid,
+    log_tx: &mpsc::Sender<RelayLogOp>,
+    text: &str,
+) {
     let Ok(frame) = serde_json::from_str::<RelayFrame>(text) else {
         state
             .relay
@@ -2665,7 +2724,7 @@ async fn handle_text(state: &AppState, authed: &Authed, connection: Uuid, text: 
             .await;
         return;
     }
-    if let Err(error) = dispatch(state, authed, frame, connection).await {
+    if let Err(error) = dispatch(state, authed, frame, connection, log_tx).await {
         state
             .relay
             .send_error_to(connection, scope, &error.body().code, &error.body().message)
@@ -2699,6 +2758,7 @@ async fn dispatch(
     authed: &Authed,
     mut frame: RelayFrame,
     connection: Uuid,
+    log_tx: &mpsc::Sender<RelayLogOp>,
 ) -> Result<()> {
     match frame.kind {
         RelayFrameKind::Ping => {
@@ -2826,31 +2886,23 @@ async fn dispatch(
                     frame,
                 )
                 .await?;
-            // Write the audit row off the socket read loop so the pipelined
-            // `Data(Noise msg1)` frame behind `Open` forwards immediately
-            // (ADR-178).
-            {
-                let store = state.store.clone();
-                let user_id = authed.user.id;
-                let device_id = authed.device.id;
-                let target_id = machine_id.to_string();
-                let service = open.service.as_str().to_owned();
-                tokio::spawn(async move {
-                    let _ = store
-                        .audit(
-                            Some(user_id),
-                            Some(device_id),
-                            "relay.opened",
-                            Some("machine"),
-                            Some(&target_id),
-                            serde_json::json!({
-                                "conn_id": conn_id,
-                                "service": service,
-                            }),
-                        )
-                        .await;
-                });
-            }
+            // Queue the audit row onto this socket's bounded ordered writer so
+            // the pipelined `Data(Noise msg1)` frame behind `Open` forwards
+            // immediately while preserving `relay.opened` before close/disconnect
+            // and applying backpressure under DB saturation (ADR-178).
+            let _ = log_tx
+                .send(RelayLogOp::Audit {
+                    user_id: Some(authed.user.id),
+                    device_id: Some(authed.device.id),
+                    event: "relay.opened",
+                    target_kind: Some("machine"),
+                    target_id: Some(machine_id.to_string()),
+                    details: serde_json::json!({
+                        "conn_id": conn_id,
+                        "service": open.service.as_str(),
+                    }),
+                })
+                .await;
             Ok(())
         }
         RelayFrameKind::Data | RelayFrameKind::Close => {
@@ -4424,9 +4476,16 @@ mod tests {
         };
         let payload = serde_json::to_vec(&activity).expect("serialise activity");
 
-        dispatch(&state, &authed("mobile"), frame(payload), Uuid::now_v7())
-            .await
-            .expect("a phone's activity frame is ignored, not an error");
+        let (log_tx, _log_rx) = mpsc::channel(RELAY_LOG_QUEUE_CAPACITY);
+        dispatch(
+            &state,
+            &authed("mobile"),
+            frame(payload),
+            Uuid::now_v7(),
+            &log_tx,
+        )
+        .await
+        .expect("a phone's activity frame is ignored, not an error");
         assert_eq!(
             state
                 .alerts
@@ -4441,6 +4500,7 @@ mod tests {
             &authed("daemon"),
             frame(b"{ not json".to_vec()),
             Uuid::now_v7(),
+            &log_tx,
         )
         .await
         .expect_err("a malformed daemon payload is refused");
@@ -4846,10 +4906,12 @@ mod tests {
             kind: RelayFrameKind::Open,
             payload: b"not json".to_vec(),
         };
+        let (log_tx, _log_rx) = mpsc::channel(RELAY_LOG_QUEUE_CAPACITY);
         handle_text(
             &state,
             &client,
             connection,
+            &log_tx,
             &serde_json::to_string(&open).unwrap(),
         )
         .await;
@@ -4952,10 +5014,12 @@ mod tests {
             kind: RelayFrameKind::Open,
             payload: b"not json".to_vec(),
         };
+        let (log_tx, _log_rx) = mpsc::channel(RELAY_LOG_QUEUE_CAPACITY);
         handle_text(
             &state,
             &client,
             connection,
+            &log_tx,
             &serde_json::to_string(&open).unwrap(),
         )
         .await;
@@ -4967,7 +5031,7 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
         // Other refusals stay unscoped: they end no session.
-        handle_text(&state, &client, connection, "{ not a frame").await;
+        handle_text(&state, &client, connection, &log_tx, "{ not a frame").await;
         assert!(matches!(
             rx.recv().await.expect("an answer"),
             RelayServerEvent::Error { conn_id: None, .. }
@@ -4982,10 +5046,12 @@ mod tests {
         let connection = client_peer.connection_id;
         state.relay.register(client_peer).await;
         let frame = RelayFrame::data("c1", vec![0; 9]);
+        let (log_tx, _log_rx) = mpsc::channel(RELAY_LOG_QUEUE_CAPACITY);
         handle_text(
             &state,
             &client,
             connection,
+            &log_tx,
             &serde_json::to_string(&frame).unwrap(),
         )
         .await;
@@ -5961,6 +6027,7 @@ mod tests {
         let connection = client_peer.connection_id;
         state.relay.register(client_peer).await;
         let long = "c".repeat(outbox::MAX_CONN_ID_BYTES + 1);
+        let (log_tx, _log_rx) = mpsc::channel(RELAY_LOG_QUEUE_CAPACITY);
         for kind in [
             RelayFrameKind::Open,
             RelayFrameKind::Data,
@@ -5976,6 +6043,7 @@ mod tests {
                 &state,
                 &client,
                 connection,
+                &log_tx,
                 &serde_json::to_string(&frame).unwrap(),
             )
             .await;

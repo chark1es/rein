@@ -68,7 +68,7 @@ const STABLE_AFTER: Duration = Duration::from_secs(30);
 /// (ADR-127, ADR-178). The first restart since the link was last stable is not
 /// counted as a failure; another one before the link is stable again counts as
 /// a failure and backs off.
-const RESTART_JITTER: Duration = Duration::from_millis(800);
+const RESTART_JITTER: Duration = Duration::from_millis(1_500);
 
 /// The shortest wait after a failed token refresh. Connect being down or
 /// slow is not helped by asking again within a second.
