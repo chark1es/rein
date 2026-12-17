@@ -43,10 +43,10 @@ use self::runner::{
     PROBE_TIMEOUT, ProofOutcome, SystemWslRunner, WslRunner, sha256_hex,
 };
 use self::scripts::{
-    DistroProbe, OwnedProcess, build_configure_script, build_install_local_binary_script,
-    build_install_via_install_sh, build_login_path_script, build_minimal_identity_probe_script,
-    build_probe_script, build_stop_daemon_script, build_systemd_restart_script, checked_probe,
-    parse_login_path_output,
+    DistroProbe, OwnedProcess, ServiceState, build_configure_script,
+    build_install_local_binary_script, build_install_via_install_sh, build_login_path_script,
+    build_minimal_identity_probe_script, build_probe_script, build_stop_daemon_script,
+    build_systemd_commit_script, checked_probe, parse_login_path_output,
 };
 use self::store::{
     FILE_NAME, WslConfig, WslFallbackNotice, allocate_port, load_from, reallocate_port,
@@ -292,6 +292,10 @@ fn resolve_verified_health(
     }
 }
 
+const SERVICE_UNKNOWN: &str =
+    "Cannot verify reind.service. Check systemctl --user status reind.service and retry.";
+const SERVICE_MIGRATION: &str =
+    "After work finishes, use Retry in WSL settings to move reind.service to the assigned port.";
 const BRIDGE_ERROR: &str = "WSL bridge requires Bash 4.3+ with /dev/tcp and readable procfs";
 
 /// Injectable WSL manager (tested directly with a fake [`WslRunner`]).
@@ -786,6 +790,48 @@ impl WslManager {
         }
     }
 
+    fn check_idle(
+        &self,
+        distro: &str,
+        port: u16,
+        probe: &DistroProbe,
+        owner: &OwnedProcess,
+    ) -> Result<(), String> {
+        // The socket inside the distro must have been accepted by this exact
+        // process. In particular, the Windows sidecar can shadow port 47800.
+        let local = self.bridge_health(distro, owner)?;
+        let h = if owner.port == port {
+            resolve_verified_health(self.runner.as_ref(), port, probe).ok_or(SERVICE_UNKNOWN)?
+        } else {
+            local.clone()
+        };
+        let Some(installs) = h.running_installs else {
+            return Err(format!(
+                "cannot restart {distro} while daemon health is unknown"
+            ));
+        };
+        if h.active_turns > 0
+            || installs > 0
+            || local.active_turns > 0
+            || local.running_installs.is_some_and(|count| count > 0)
+        {
+            if owner.port != port {
+                return Err(SERVICE_MIGRATION.into());
+            }
+            let reason = format!(
+                "cannot update {distro} while {} turn(s) and {installs} install(s) are active",
+                h.active_turns
+            );
+            let mut inner = self.lock();
+            let rt = inner.runtime.entry(distro.to_owned()).or_default();
+            rt.verified_healthy = true;
+            rt.health = Some(h);
+            rt.probe = Some(probe.clone());
+            return Err(reason);
+        }
+        Ok(())
+    }
+
     fn apply_distro_inner(
         &self,
         distro: &str,
@@ -804,12 +850,16 @@ impl WslManager {
 
         // An existing Linux daemon may be busy or shadowed by a Windows
         // listener. Never move or restart it when its identity is uncertain.
-        if !initial_verified
-            && (initial_probe.listening_pid.is_some() || initial_probe.service_active)
-        {
+        if !initial_verified && initial_probe.listening_pid.is_some() {
             return Err(format!(
                 "cannot verify the running reind in {distro} on 127.0.0.1:{port}"
             ));
+        }
+        if initial_probe.systemd
+            && initial_probe.service == ServiceState::Unknown
+            && !initial_verified
+        {
+            return Err(SERVICE_UNKNOWN.into());
         }
         if !initial_verified && !self.runner.is_port_free(port) {
             let new_port = {
@@ -886,104 +936,63 @@ impl WslManager {
         // Profile hooks and downloads can take seconds. Finish both before
         // deciding whether the running process is safe to interrupt.
         let login_path = self.capture_login_path(distro);
-        let running = initial_verified || probe_after_install.listening_pid.is_some();
-        let check_idle = || -> Result<(), String> {
-            let health = resolve_verified_health(self.runner.as_ref(), port, &probe_after_install);
-            let Some(
-                h @ HealthInfo {
-                    running_installs: Some(installs),
-                    ..
-                },
-            ) = health
-            else {
-                return Err(format!(
-                    "cannot restart {distro} while daemon health is unknown"
-                ));
+        let configure = build_configure_script(
+            &reind_bin,
+            desired_name.as_deref(),
+            probe_after_install.systemd,
+            login_path.as_deref(),
+        );
+        let out = self
+            .runner
+            .run_script(distro, &configure, CONFIGURE_TIMEOUT)?;
+        if !out.success() {
+            return Err(format!(
+                "could not configure reind in {distro}: {}",
+                out.failure_reason()
+            ));
+        }
+        // A service can start during download, profile capture or daemon-reload.
+        // The minimal retry cannot determine service state. Never use it to
+        // authorize a unit write, even on what looked like a fresh install.
+        let current = self.probe_distro_with_retry(distro, Some(port))?;
+        if current.systemd != probe_after_install.systemd
+            || current.reind_path.as_deref() != Some(&reind_bin)
+        {
+            return Err(SERVICE_UNKNOWN.into());
+        }
+        if current.systemd {
+            let owner = match &current.service {
+                ServiceState::Unknown => return Err(SERVICE_UNKNOWN.into()),
+                ServiceState::Inactive if current.listening_pid.is_none() => None,
+                ServiceState::Inactive => return Err(SERVICE_UNKNOWN.into()),
+                ServiceState::Active(owner) => {
+                    if current.owned_process(port).as_ref() != (owner.port == port).then_some(owner)
+                    {
+                        return Err(SERVICE_UNKNOWN.into());
+                    }
+                    if policy == InstallPolicy::StartOnly {
+                        return Err(SERVICE_MIGRATION.into());
+                    }
+                    self.check_idle(distro, port, &current, owner)?;
+                    Some(owner)
+                }
             };
-            if h.active_turns > 0 || installs > 0 {
-                let reason = format!(
-                    "cannot update {distro} while {} turn(s) and {installs} install(s) are active",
-                    h.active_turns
-                );
-                let mut inner = self.lock();
-                let rt = inner.runtime.entry(distro.to_owned()).or_default();
-                rt.verified_healthy = true;
-                rt.health = Some(h);
-                rt.probe = Some(probe_after_install.clone());
-                return Err(reason);
-            }
-            Ok(())
-        };
-        if probe_after_install.systemd {
-            if running {
-                let owner = probe_after_install
-                    .owned_process(port)
-                    .ok_or("unverified systemd owner")?;
-                if !probe_after_install.service_active {
-                    return Err(format!("reind in {distro} is not managed by systemd"));
-                }
-                let prepared = self.runner.run_script(
-                    distro,
-                    &scripts::build_systemd_prepare_script(login_path.as_deref()),
-                    CONFIGURE_TIMEOUT,
-                )?;
-                if !prepared.success() {
-                    return Err(prepared.failure_reason());
-                }
-                let restart = build_systemd_restart_script(&owner);
-                check_idle()?;
-                let out = self
-                    .runner
-                    .run_script(distro, &restart, CONFIGURE_TIMEOUT)?;
-                if !out.success() {
-                    return Err(format!(
-                        "could not restart reind service in {distro}: {}",
-                        out.failure_reason()
-                    ));
-                }
-            } else {
-                let configure = build_configure_script(
-                    &reind_bin,
-                    port,
-                    desired_name.as_deref(),
-                    true,
-                    login_path.as_deref(),
-                );
-                let out = self
-                    .runner
-                    .run_script(distro, &configure, CONFIGURE_TIMEOUT)?;
-                if !out.success() {
-                    return Err(format!(
-                        "could not install reind service in {distro}: {}",
-                        out.failure_reason()
-                    ));
-                }
-            }
-            // Hold the distro open while the desktop runs so WSL never
-            // idle-terminates the distro and its user systemd service.
-            self.ensure_keepalive(distro);
-        } else {
-            let configure = build_configure_script(
-                &reind_bin,
-                port,
-                desired_name.as_deref(),
-                false,
-                login_path.as_deref(),
-            );
-            let out = self
-                .runner
-                .run_script(distro, &configure, CONFIGURE_TIMEOUT)?;
+            let commit = build_systemd_commit_script(&reind_bin, port, owner);
+            let out = self.runner.run_script(distro, &commit, CONFIGURE_TIMEOUT)?;
             if !out.success() {
                 return Err(format!(
-                    "could not configure reind in {distro}: {}",
+                    "could not configure reind service in {distro}: {}",
                     out.failure_reason()
                 ));
             }
+            self.ensure_keepalive(distro);
+        } else {
+            let running = initial_verified || current.listening_pid.is_some();
             if running {
-                let owned = probe_after_install.owned_process(port).ok_or_else(|| {
+                let owned = current.owned_process(port).ok_or_else(|| {
                     format!("could not verify the owner of port {port} in {distro}")
                 })?;
-                check_idle()?;
+                self.check_idle(distro, port, &current, &owned)?;
                 self.stop_supervised_one(distro, &owned)?;
                 if !self.wait_for_port_stopped(port, WSL_STOP_WAIT_TIMEOUT) {
                     return Err(format!(
@@ -2178,7 +2187,7 @@ mod tests {
                     }),
                     stdout: format!(
                         "HTTP/1.1 200 OK\r\n\r\n{}",
-                        serde_json::json!({"status":"ok","version":live.version,"active_turns":live.active_turns,"uptime_ms":live.uptime_ms})
+                        serde_json::json!({"status":"ok","version":live.version,"active_turns":live.active_turns,"running_installs": (!self.legacy.load(Ordering::SeqCst)).then_some(live.running_installs),"uptime_ms":live.uptime_ms})
                     ),
                     ..Default::default()
                 });
@@ -2223,13 +2232,21 @@ mod tests {
                     line.strip_prefix("port=")
                         .and_then(|p| p.trim().parse::<u16>().ok())
                 });
-                let listener = self
-                    .distro_listeners
-                    .lock()
-                    .unwrap()
-                    .get(distro)
-                    .filter(|r| expected_port.is_none_or(|p| p == r.port))
-                    .cloned();
+                let live = self.distro_listeners.lock().unwrap().get(distro).cloned();
+                let service = if has_systemd && script.contains("service_identity()") {
+                    live.as_ref().map_or_else(
+                        || "inactive".into(),
+                        |r| {
+                            format!(
+                                "{} {} {} /home/user/.local/bin/reind",
+                                r.pid, r.start_ticks, r.port
+                            )
+                        },
+                    )
+                } else {
+                    "unknown".into()
+                };
+                let listener = live.filter(|r| expected_port == Some(r.port));
                 let (pid_str, ticks_str, exe_str) = match listener {
                     Some(r) => (
                         r.pid.to_string(),
@@ -2245,7 +2262,7 @@ mod tests {
                          journal_id=jrn_{distro}\n\
                          token={}\n\
                          systemd={}\n\
-                         service_active={}\n\
+                         service={service}\n\
                          linger=yes\n\
                          has_custom_name=no\n\
                          listening_pid={pid_str}\n\
@@ -2257,12 +2274,11 @@ mod tests {
                             format!("tok_{distro}")
                         },
                         if has_systemd { "yes" } else { "no" },
-                        if !pid_str.is_empty() { "yes" } else { "no" },
                     ),
                     None => format!(
                         "reind_path=\n\
                          systemd={}\n\
-                         service_active=no\n\
+                         service={service}\n\
                          linger=no\n\
                          has_custom_name=no\n\
                          listening_pid={pid_str}\n\
@@ -2337,9 +2353,21 @@ mod tests {
                 });
             }
 
-            if script.contains("systemctl --user restart reind.service") {
+            if script.contains("systemctl --user restart reind.service")
+                || script.contains(" service install")
+            {
                 let ver = self.installed.lock().unwrap().get(distro).cloned().unwrap();
                 let mut listeners = self.distro_listeners.lock().unwrap();
+                let identity = listeners.get(distro).map_or_else(
+                    || "inactive".into(),
+                    |r| {
+                        format!(
+                            "{} {} {} /home/user/.local/bin/reind",
+                            r.pid, r.start_ticks, r.port
+                        )
+                    },
+                );
+                assert!(script.contains(&format!("= '{identity}'")));
                 let port = if script.contains("service install") {
                     let (_, rest) = script.split_once("127.0.0.1:").unwrap();
                     rest.split_whitespace()
@@ -2349,7 +2377,6 @@ mod tests {
                         .unwrap()
                 } else {
                     let serving = &listeners[distro];
-                    assert!(script.contains(&format!("= \"{}\"", serving.pid)));
                     serving.port
                 };
                 listeners.insert(
@@ -3262,6 +3289,72 @@ mod tests {
             "10 healthy supervisor ticks must spawn 0 wsl.exe scripts / login shells"
         );
         mgr.stop_supervised();
+    }
+
+    #[test]
+    fn service_on_another_port_requires_verified_idle_after_staging() {
+        for timing in ["full_probe_timeout", "during_download", "busy", "idle"] {
+            let runner = FakeWslRunner::new(sample_distros());
+            let name = "rein-test-1";
+            runner.systemd.lock().unwrap().insert(name.into());
+            runner
+                .installed
+                .lock()
+                .unwrap()
+                .insert(name.into(), "2.6.0".into());
+            let mut old = RunningFake::new(47800, 1234, "2.6.0");
+            old.active_turns = u64::from(timing != "idle");
+            if timing == "during_download" {
+                let weak = Arc::downgrade(&runner);
+                *runner.on_download.lock().unwrap() = Some(Box::new(move |n| {
+                    weak.upgrade()
+                        .unwrap()
+                        .distro_listeners
+                        .lock()
+                        .unwrap()
+                        .insert(n.into(), old.clone());
+                }));
+            } else {
+                runner
+                    .distro_listeners
+                    .lock()
+                    .unwrap()
+                    .insert(name.into(), old);
+                if timing == "full_probe_timeout" {
+                    runner
+                        .fail_probes_remaining
+                        .lock()
+                        .unwrap()
+                        .insert(name.into(), 1);
+                }
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let mgr = WslManager::new(
+                runner.clone(),
+                dir.path().join(FILE_NAME),
+                "2.7.0".into(),
+                "PC".into(),
+                true,
+            );
+            let result = mgr.install_distro(name, &|_| {});
+            if timing == "idle" {
+                assert_eq!(result.unwrap().port, Some(47801));
+                assert!(runner.probe_port_health(47800).is_none());
+            } else {
+                assert!(result.is_err(), "{timing}");
+                assert_eq!(runner.distro_listeners.lock().unwrap()[name].pid, 1234);
+                assert!(
+                    !runner
+                        .scripts_run
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|(_, s)| s.contains(" service install")
+                            || s.contains("systemctl --user restart"))
+                );
+            }
+            mgr.stop_supervised();
+        }
     }
 
     #[test]
