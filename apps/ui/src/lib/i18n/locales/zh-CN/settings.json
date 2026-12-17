@@ -1863,6 +1863,8 @@
     "restartTitle": "重启以应用 WSL 模式",
     "restartDesc": "重新启动 rein，以将本机切换到所选守护进程。",
     "restartNow": "立即重启",
+    "confirmRestart": "重启并更新",
+    "discoveryFailed": "无法列出 WSL 发行版。rein 将自动重试。",
     "noDistros": "未找到可用的 WSL 发行版。",
     "status": {
       "notInstalled": "未安装",

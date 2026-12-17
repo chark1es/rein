@@ -10,9 +10,28 @@ import type { WslFallbackNotice as FallbackKind } from "@/lib/platform/wslShell"
 import { navigate } from "@/lib/store/appStore";
 import { dismissWslFallback, useWsl } from "./wslStore";
 
+export function useWslDetail() {
+  const { t } = useTranslation("shell");
+  return (detail: string) => {
+    switch (detail) {
+      case "wsl_bridge_Bash_required":
+        return t("wslFallback.bridge");
+      case "wsl_service_unknown":
+        return t("wslFallback.service");
+      case "wsl_service_migration":
+        return t("wslFallback.migrate");
+      case "wsl_confirm_legacy_restart":
+        return t("wslFallback.legacy");
+      default:
+        return detail;
+    }
+  };
+}
+
 /** Plain single-sentence reason for a WSL-only fallback notice. */
 export function useWslFallbackReason(notice: FallbackKind | null): string {
   const { t } = useTranslation("shell");
+  const detail = useWslDetail();
   if (!notice) return "";
   switch (notice.kind) {
     case "wsl_unavailable":
@@ -22,7 +41,7 @@ export function useWslFallbackReason(notice: FallbackKind | null): string {
     case "distro_missing":
       return t("wslFallback.distroMissing", { distro: notice.distro });
     case "start_failed":
-      return t("wslFallback.startFailed", { distro: notice.distro, detail: notice.detail });
+      return t("wslFallback.startFailed", { distro: notice.distro, detail: detail(notice.detail) });
   }
 }
 

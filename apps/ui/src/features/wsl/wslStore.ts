@@ -220,12 +220,17 @@ export async function installAllWsl(): Promise<WslStatusSnapshot | null> {
   }
 }
 
-export async function installWslDistro(distro: string): Promise<WslStatusSnapshot | null> {
+export async function installWslDistro(
+  distro: string,
+  confirmLegacyRestart = false,
+): Promise<WslStatusSnapshot | null> {
   const shell = wslShell();
   if (!shell) return null;
   setState({ busy: true, error: null });
   try {
-    const snapshot = await shell.installDistro(distro);
+    const snapshot = confirmLegacyRestart
+      ? await shell.installDistro(distro, true)
+      : await shell.installDistro(distro);
     setState({ snapshot, loaded: true, busy: false, error: null });
     return snapshot;
   } catch (error) {

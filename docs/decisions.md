@@ -14336,6 +14336,7 @@ into a WSL computer were not translated.
    UTF-8 and skipping internal helper distributions (`docker-desktop`, `docker-desktop-data`,
    `rancher-desktop*`, `podman-machine*`). The daemon's Windows host discovery (`hosts.rs`) applies
    the same filter. Refreshing status never boots a stopped distribution that rein does not manage.
+   Unavailability and list failures trigger capped rediscovery. A successful empty list ends retries.
 2. **Per-distro stable loopback ports (`47801`–`47899`) and listener verification.** Persisted in
    `<app_config_dir>/wsl.json`. Port `47800` remains reserved for the Windows sidecar. Each WSL
    distribution receives its own non-colliding port, passed to `reind serve --bind 127.0.0.1:<port>`
@@ -14350,7 +14351,10 @@ into a WSL computer were not translated.
    A successful HTTP probe cannot authenticate the next TCP socket. The WebView receives a
    single-use loopback capability. A shell bridge opens the actual socket inside the distribution,
    matches both ends in `/proc/net/tcp` and checks the accepted descriptor against the installed
-   executable before forwarding the upgrade with the daemon token. This also covers legacy
+   executable, PID and process start time before forwarding the upgrade with the daemon token.
+   The same accepted-socket check runs with a bounded health request before publishing a
+   verified endpoint or selecting the WSL primary. The host update store uses the same per-dial
+   bridge when learning this computer's machine ID. This also covers legacy
    daemons, port reuse and distinct Windows and Linux listeners on the same port. An endpoint
    change invalidates existing clients and pending dials.
 3. **One-click headless install reusing `install.sh`, with startup separated from upgrades.**
@@ -14360,9 +14364,15 @@ into a WSL computer were not translated.
    `apps/site/public/install.sh` (`REIN_VERSION=<desktop>`, `REIN_NO_UP=1`) rather than duplicating
    a second downloader. WSL-only startup only starts/adopts an already-installed compatible `reind`
    (installing synchronously only if the binary is missing). Upgrades for managed distros run in the
-   background. After staging and preparing the launch environment, a fresh authenticated sample
-   must show zero active turns and zero running harness installs before restart. Unknown counts
-   defer restart. The serving version drives retries while the installed version controls downloads.
+   background. After staging and preparing the launch environment, rein reads systemd's MainPID
+   and resolves its actual loopback bind through the process's listening descriptors, independently
+   of the desktop port. Unknown unit state defers changes. The committing shell rechecks the
+   service identity before either restart or `service install`, which can itself restart the unit.
+   A fresh sample from the verified process must show zero turns and harness installs. A service
+   moving from another port uses the in-distro socket so a Windows listener cannot speak for it.
+   A pre-proof daemon without an install count requires separate per-distribution user confirmation
+   after staging and a fresh zero turn count from that exact process. Automatic updates defer.
+   The serving version drives retries while the installed version controls downloads.
    Unsigned local builds support
    `REIN_WSL_LOCAL_REIND` (SHA-256 verified across the copy) and `REIN_WSL_DISTRO_FILTER` for
    testing against throwaway imported distributions; signed release builds ignore both.
@@ -14372,7 +14382,8 @@ into a WSL computer were not translated.
    so `nvm`/npm/bun harnesses are found. When systemd runs in a distribution, `reind service install`
    is paired with passwordless `loginctl enable-linger` (best-effort) and a lightweight desktop
    keepalive session. Otherwise the desktop supervises `reind serve`. Healthy ticks use only
-   child status and loopback HTTP. Restart delays cap at 30 seconds and reset on sustained health
+   child status and loopback HTTP. A failed health check needs a second miss before invalidation.
+   Restart delays cap at 30 seconds and reset on sustained health
    or explicit Retry. Each supervised signal requires the wrapper's launch record, matching PID,
    start time, executable, exact arguments and listening socket. Each distribution gets a
    default name `<distro> (<Windows host>)` when unnamed (ADR-141), connects via the local bridge
@@ -14396,8 +14407,9 @@ into a WSL computer were not translated.
    WSL composers accept recognized path-only drops and shell-quote paths containing spaces without
    changing non-WSL `useFileDrop` behaviour. The desktop forwards native paths, directory flags
    and coordinates so only the target composer or Add project handles a Files-only Explorer drop.
-   The UI deduplicates browser events, preserves empty files and translates textarea drops at
-   the caret.
+   The composer pairs native and browser reports for 250 ms. Native-only files and folders
+   become translated paths. Matching browser files attach once, including empty files.
+   Textarea path drops insert at the caret.
 
 ### Consequences
 

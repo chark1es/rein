@@ -18,7 +18,7 @@ import { RefreshButton } from "@/components/common/RefreshButton";
 import { Switch } from "@/components/ui/switch";
 import type { DistroInstallState, WslDistroStatus } from "@/lib/platform/wslShell";
 import { cn } from "@/lib/utils";
-import { useWslFallbackReason } from "./WslFallbackNotice";
+import { useWslDetail, useWslFallbackReason } from "./WslFallbackNotice";
 import {
   dismissWslFallback,
   installAllWsl,
@@ -73,6 +73,7 @@ function DistroRow({
   busy: boolean;
 }) {
   const { t } = useTranslation(["settings", "common"]);
+  const detail = useWslDetail();
   const installing = distro.state === "installing";
   const actionDisabled = busy || installing;
 
@@ -96,8 +97,8 @@ function DistroRow({
         <div className="s flex flex-wrap items-center gap-1.5">
           <span className={cn("q-dot", dotClass(distro.state))} aria-hidden />
           <span>{stateLabel(distro.state, (key) => t(key as never))}</span>
-          {distro.state === "failed" && distro.error ? (
-            <span className="q-danger">{`· ${distro.error}`}</span>
+          {(distro.state === "failed" || distro.state === "update_available") && distro.error ? (
+            <span className="q-danger">{`· ${detail(distro.error)}`}</span>
           ) : null}
         </div>
       </div>
@@ -112,6 +113,15 @@ function DistroRow({
             onClick={() => void installWslDistro(distro.name)}
           >
             {t("wsl.installOne")}
+          </button>
+        ) : distro.error === "wsl_confirm_legacy_restart" ? (
+          <button
+            type="button"
+            className="q-btn secondary sm"
+            disabled={busy}
+            onClick={() => void installWslDistro(distro.name, true)}
+          >
+            {t("settings:wsl.confirmRestart")}
           </button>
         ) : distro.state === "failed" ? (
           <button
@@ -149,13 +159,20 @@ function DistroRow({
 export function WslSection() {
   const { t } = useTranslation(["settings", "shell", "common"]);
   const { snapshot, busy, error } = useWsl();
+  const detail = useWslDetail();
   const fallbackReason = useWslFallbackReason(snapshot?.fallbackNotice ?? null);
 
   useEffect(() => {
     startWslStore();
   }, []);
 
-  if (!snapshot || (!snapshot.available && !snapshot.wslOnly && !snapshot.fallbackNotice)) {
+  if (
+    !snapshot ||
+    (!snapshot.available &&
+      !snapshot.discoveryFailed &&
+      !snapshot.wslOnly &&
+      !snapshot.fallbackNotice)
+  ) {
     return null;
   }
 
@@ -195,10 +212,16 @@ export function WslSection() {
               {t("wsl.updateAll")}
             </button>
           ) : null}
-          <RefreshButton onRefresh={async () => (await refreshWslState()) !== null} />
+          <RefreshButton onRefresh={async () => (await refreshWslState())?.available === true} />
         </div>
       </div>
       <p className="desc">{t("wsl.lead")}</p>
+
+      {snapshot.discoveryFailed ? (
+        <p role="alert" className="q-danger text-xs">
+          {t("wsl.discoveryFailed")}
+        </p>
+      ) : null}
 
       {snapshot.fallbackNotice ? (
         <div className="q-banner mb-3" role="status">
@@ -227,7 +250,7 @@ export function WslSection() {
 
       {error ? (
         <p className="q-danger text-xs mt-0 mb-3" role="alert">
-          {error}
+          {detail(error)}
         </p>
       ) : null}
 

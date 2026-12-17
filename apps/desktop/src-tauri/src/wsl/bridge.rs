@@ -13,39 +13,14 @@ use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(6);
 
-// Bind the accepted socket (not just the listening socket) to the installed
-// executable. procfs inside this distro can only see its own PIDs. During a
-// staged upgrade Linux appends " (deleted)" to the original executable path.
 const FORWARD: &str = r#"
-set -eu
-export PATH="$HOME/.local/bin:$HOME/.rein/bin:$PATH"
-bin=$(command -v reind || command -v h4rnd)
-exe=$(readlink -f "$bin")
-exec 3<>/dev/tcp/127.0.0.1/$1
-sock=$(readlink /proc/$$/fd/3)
-client=$(awk -v sock="$sock" '$4=="01" && "socket:[" $10 "]"==sock {print $2}' /proc/net/tcp)
-[ -n "$client" ]
-server=$(printf '0100007F:%04X' "$1")
-for attempt in {1..10}; do
-    inode=$(awk -v c="$client" -v s="$server" '$2==s && $3==c && $4=="01" && $10!=0 {print $10}' /proc/net/tcp)
-    [ -z "$inode" ] || break
-    sleep 0.02
-done
-[ -n "$inode" ]
-for p in /proc/[0-9]*; do
-    actual=$(readlink "$p/exe" 2>/dev/null) || continue
-    [ "${actual% (deleted)}" = "$exe" ] || continue
-    readlink "$p"/fd/* 2>/dev/null | grep -Fxq "socket:[$inode]" || continue
-    cat <&3 &
-    reader=$!
-    exec 4<&0
-    cat <&4 >&3 &
-    writer=$!
-    wait -n || true
-    kill "$reader" "$writer" 2>/dev/null || true
-    exit 0
-done
-exit 1
+cat <&3 &
+reader=$!
+exec 4<&0
+cat <&4 >&3 &
+writer=$!
+wait -n || true
+kill "$reader" "$writer" 2>/dev/null || true
 "#;
 
 pub(super) fn open(mut endpoint: WslVerifiedEndpoint) -> Result<WslVerifiedEndpoint, String> {
@@ -131,9 +106,11 @@ fn forward(
         "--noprofile",
         "--norc",
         "-c",
-        FORWARD,
+        &format!("{}{}", super::scripts::BRIDGE_CHECK, FORWARD),
         "rein",
         &endpoint.port.to_string(),
+        &endpoint.owner.pid.to_string(),
+        &endpoint.owner.start_ticks.to_string(),
     ])
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())

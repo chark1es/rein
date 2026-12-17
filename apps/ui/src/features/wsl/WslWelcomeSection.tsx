@@ -6,12 +6,13 @@
 import { CheckIcon, LoaderCircleIcon } from "lucide-react";
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
-
 import { cn } from "@/lib/utils";
+import { useWslDetail } from "./WslFallbackNotice";
 import { installAllWsl, installWslDistro, startWslStore, useWsl } from "./wslStore";
 
 export function WslWelcomeSection() {
   const { t } = useTranslation(["welcome", "settings", "common"]);
+  const detail = useWslDetail();
   const { snapshot, busy } = useWsl();
 
   useEffect(() => {
@@ -84,8 +85,9 @@ export function WslWelcomeSection() {
                             ? t("settings:wsl.status.stopped")
                             : t("settings:wsl.status.notInstalled")}
                 </span>
-                {distro.state === "failed" && distro.error ? (
-                  <span className="q-danger">{`· ${distro.error}`}</span>
+                {(distro.state === "failed" || distro.state === "update_available") &&
+                distro.error ? (
+                  <span className="q-danger">{`· ${detail(distro.error)}`}</span>
                 ) : null}
               </div>
             </div>
@@ -94,6 +96,15 @@ export function WslWelcomeSection() {
                 <span className="q-welcome-ok">
                   <CheckIcon className="q-icon s14" strokeWidth={1.75} aria-hidden />
                 </span>
+              ) : distro.error === "wsl_confirm_legacy_restart" ? (
+                <button
+                  type="button"
+                  className="q-btn secondary sm"
+                  disabled={busy}
+                  onClick={() => void installWslDistro(distro.name, true)}
+                >
+                  {t("settings:wsl.confirmRestart")}
+                </button>
               ) : distro.state === "failed" ? (
                 <button
                   type="button"

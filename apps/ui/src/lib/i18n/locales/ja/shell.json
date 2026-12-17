@@ -721,6 +721,10 @@
     "textTurnedOff": "アプリのテキストがオフになったため、画像だけを添付しました。"
   },
   "wslFallback": {
+    "bridge": "/dev/tcp に対応した Bash 4.3 以降をインストールし、/proc へのアクセスを確認してください。",
+    "service": "このディストリビューションで systemctl --user status reind.service を確認し、再試行してください。",
+    "migrate": "作業が終わったら WSL 設定で再試行し、reind.service を割り当てられたポートに移動してください。",
+    "legacy": "更新の準備ができました。このバージョンではハーネスのインストール状況を確認できません。すべて完了してから rein を再起動してください。",
     "region": "WSL フォールバック通知",
     "openSettings": "ホスト設定",
     "wslUnavailable": "このコンピューターでは WSL を利用できないため、代わりに Windows で rein を起動しました。",

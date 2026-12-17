@@ -52,6 +52,55 @@ pub struct OwnedProcess {
     pub port: u16,
 }
 
+// Bind the accepted socket (not just the listening socket) to the installed
+// executable. procfs inside this distro can only see its own PIDs. During a
+// staged upgrade Linux appends " (deleted)" to the original executable path.
+pub(super) const BRIDGE_CHECK: &str = r#"
+set -eu
+(( BASH_VERSINFO[0] > 4 || BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 3 ))
+export PATH="$HOME/.local/bin:$HOME/.rein/bin:$PATH"
+bin=$(command -v reind || command -v h4rnd)
+exe=$(readlink -f "$bin")
+exec 3<>/dev/tcp/127.0.0.1/$1
+sock=$(readlink /proc/$$/fd/3)
+client=$(awk -v sock="$sock" '$4=="01" && "socket:[" $10 "]"==sock {print $2}' /proc/net/tcp)
+[ -n "$client" ]
+server=$(printf '0100007F:%04X' "$1")
+for attempt in {1..10}; do
+    inode=$(awk -v c="$client" -v s="$server" '$2==s && $3==c && $4=="01" && $10!=0 {print $10}' /proc/net/tcp)
+    [ -z "$inode" ] || break
+    sleep 0.02
+done
+[ -n "$inode" ]
+p=/proc/$2
+actual=$(readlink "$p/exe")
+[ "${actual% (deleted)}" = "$exe" ]
+[ "$(awk '{ sub(/^.*\) /, ""); print $20 }' "$p/stat")" = "$3" ]
+readlink "$p"/fd/* 2>/dev/null | grep -Fxq "socket:[$inode]"
+"#;
+
+/// Exercise the real bridge through the accepted socket, including /dev/tcp.
+/// The uncredentialed health sample also supports confirmed legacy updates.
+pub fn build_bridge_health_script(owner: &OwnedProcess) -> String {
+    format!(
+        r#"exec bash --noprofile --norc -s -- {} {} {} <<'REIN_BRIDGE'
+{BRIDGE_CHECK}
+printf 'GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3
+cat <&3
+REIN_BRIDGE
+"#,
+        owner.port, owner.pid, owner.start_ticks
+    )
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ServiceState {
+    #[default]
+    Unknown,
+    Inactive,
+    Active(OwnedProcess),
+}
+
 /// Result of probing one WSL distribution (side-effect-free: never runs a login
 /// shell or sources `.profile` / `.bashrc`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -59,7 +108,8 @@ pub struct DistroProbe {
     pub reind_path: Option<String>,
     pub reind_version: Option<String>,
     pub systemd: bool,
-    pub service_active: bool,
+    pub missing_bash: bool,
+    pub service: ServiceState,
     pub linger: bool,
     pub has_custom_name: bool,
     pub journal_id: Option<String>,
@@ -122,6 +172,59 @@ printf 'listening_pid=%s\nlistening_start_ticks=%s\nlistening_exe=%s\n' "$listen
     )
 }
 
+// Inspect the unit independently of the desktop port. A manager failure,
+// transition, unrelated executable or ambiguous bind never means "inactive".
+// Repeat this same check in the committing shell to catch a changed owner.
+const SERVICE_IDENTITY: &str = r#"
+service_identity() {
+  props=$(systemctl --user show reind.service -p ActiveState -p MainPID) || return 1
+  pid=$(printf '%s\n' "$props" | awk -F= '$1=="MainPID" {print $2}')
+  state=$(printf '%s\n' "$props" | awk -F= '$1=="ActiveState" {print $2}')
+  case "$state:$pid" in
+    inactive:0|failed:0) echo inactive; return ;;
+    active:*) [ "$pid" -gt 0 ] || return 1 ;;
+    *) return 1 ;;
+  esac
+  p=/proc/$pid
+  exe=$(readlink "$p/exe") || return 1
+  expected=$(readlink -f "$bin") || return 1
+  [ "${exe% (deleted)}" = "$expected" ] || return 1
+  ticks=$(awk '{sub(/^.*\) /,""); print $20}' "$p/stat") || return 1
+  hex=$(readlink "$p"/fd/* 2>/dev/null | awk '
+    FILENAME=="-" {fd[$0]=1; next}
+    $4=="0A" && $2~/^0100007F:/ && ("socket:[" $10 "]") in fd {print substr($2,10)}
+  ' - /proc/net/tcp) || return 1
+  [ "${#hex}" = 4 ] || return 1
+  printf '%s %s %d %s\n' "$pid" "$ticks" "0x$hex" "$expected"
+}
+"#;
+
+fn service_state(value: &str) -> ServiceState {
+    if value == "inactive" {
+        return ServiceState::Inactive;
+    }
+    let mut fields = value.splitn(4, ' ');
+    let owner = (|| {
+        Some(OwnedProcess {
+            pid: fields.next()?.parse().ok()?,
+            start_ticks: fields.next()?.parse().ok()?,
+            port: fields.next()?.parse().ok()?,
+            exe_path: fields.next()?.to_owned(),
+        })
+    })();
+    match owner {
+        Some(owner)
+            if owner.pid > 0
+                && owner.start_ticks > 0
+                && owner.port > 0
+                && owner.exe_path.starts_with('/') =>
+        {
+            ServiceState::Active(owner)
+        }
+        _ => ServiceState::Unknown,
+    }
+}
+
 /// Builds a side-effect-free POSIX `sh` script that inspects a WSL
 /// distribution's `reind` installation, systemd user manager, linger status,
 /// computer name, journal id, token, and (when `expected_port` is given)
@@ -131,22 +234,23 @@ printf 'listening_pid=%s\nlistening_start_ticks=%s\nlistening_exe=%s\n' "$listen
 /// / `.bashrc` hooks (like `nvm` init or `ssh-agent`) never run on probes.
 /// Use [`build_login_path_script`] only before configure/spawn.
 pub fn build_probe_script(expected_port: Option<u16>) -> String {
-    let identity = build_minimal_identity_probe_script(expected_port);
+    let identity = binary_identity();
+    let port_check = port_check(expected_port);
     format!(
         r#"{identity}
+{SERVICE_IDENTITY}
 systemd="no"
-service_active="no"
+service="unknown"
 linger="no"
-if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-  st="$(systemctl --user is-system-running 2>/dev/null || true)"
-  case "$st" in
-    running|degraded|starting) systemd="yes" ;;
-  esac
-  if [ "$systemd" = "yes" ]; then
-    act="$(systemctl --user is-active reind.service 2>/dev/null || true)"
-    if [ "$act" = "active" ]; then
-      service_active="yes"
-    fi
+if [ -d /run/systemd/system ]; then
+    systemd="yes"
+    # On cold WSL boot systemd can mark a unit active several seconds
+    # before its daemon binds. Sample the candidate port after that wait.
+    for delay in 0 1 1 1 1 1; do
+      [ "$delay" = 0 ] || sleep "$delay"
+      service=$(service_identity) && break
+      service=unknown
+    done
     me="$(id -un 2>/dev/null || true)"
     if [ -n "$me" ] && [ -f "/var/lib/systemd/linger/$me" ]; then
       linger="yes"
@@ -154,10 +258,9 @@ if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
       lg="$(loginctl show-user "$me" -p Linger --value 2>/dev/null || true)"
       [ "$lg" = "yes" ] && linger="yes"
     fi
-  fi
 fi
 printf 'systemd=%s\n' "$systemd"
-printf 'service_active=%s\n' "$service_active"
+printf 'service=%s\n' "$service"
 printf 'linger=%s\n' "$linger"
 name_file="${{XDG_DATA_HOME:-$HOME/.local/share}}/rein/computer-name.json"
 if [ -f "$name_file" ] && grep -q '"name"[[:space:]]*:[[:space:]]*"' "$name_file" 2>/dev/null; then
@@ -165,7 +268,7 @@ if [ -f "$name_file" ] && grep -q '"name"[[:space:]]*:[[:space:]]*"' "$name_file
 else
   printf 'has_custom_name=no\n'
 fi
-"#
+{port_check}"#
     )
 }
 
@@ -173,12 +276,18 @@ fi
 /// linger, computer name, and login shells; checks only `reind` binary/version,
 /// `journal_id`, `token`, and `/proc` socket owner.
 pub fn build_minimal_identity_probe_script(expected_port: Option<u16>) -> String {
-    let port_check = match expected_port {
+    format!("{}{}", binary_identity(), port_check(expected_port))
+}
+
+fn port_check(expected_port: Option<u16>) -> String {
+    match expected_port {
         Some(port) => proc_owner_check_snippet(port),
         None => "printf 'listening_pid=\\nlistening_start_ticks=\\nlistening_exe=\\n'\n".to_owned(),
-    };
-    format!(
-        r#"set -u
+    }
+}
+
+fn binary_identity() -> &'static str {
+    r#"set -u
 export PATH="$HOME/.local/bin:$HOME/.rein/bin:$PATH"
 bin=""
 if [ -x "$HOME/.local/bin/reind" ]; then
@@ -189,6 +298,7 @@ elif command -v h4rnd >/dev/null 2>&1; then
   bin="$(command -v h4rnd)"
 fi
 if [ -d /run/systemd/system ]; then printf 'systemd=yes\n'; fi
+command -v bash >/dev/null 2>&1 || printf 'missing_bash=yes\n'
 printf 'reind_path=%s\n' "$bin"
 if [ -n "$bin" ]; then
   ver="$("$bin" --version 2>/dev/null | head -n 1 || true)"
@@ -198,8 +308,7 @@ if [ -n "$bin" ]; then
   tok="$("$bin" token 2>/dev/null | head -n 1 || true)"
   printf 'token=%s\n' "$tok"
 fi
-{port_check}"#
-    )
+"#
 }
 
 /// Captures the distribution's login-shell `PATH` once right before configure
@@ -267,8 +376,9 @@ pub fn parse_probe_output(stdout: &str) -> DistroProbe {
             "reind_version" if !value.is_empty() => {
                 probe.reind_version = parse_reind_version(value);
             }
+            "missing_bash" => probe.missing_bash = value == "yes",
             "systemd" => probe.systemd = value == "yes",
-            "service_active" => probe.service_active = value == "yes",
+            "service" => probe.service = service_state(value),
             "linger" => probe.linger = value == "yes",
             "has_custom_name" => probe.has_custom_name = value == "yes",
             "journal_id" => {
@@ -361,12 +471,9 @@ fn systemd_path_dropin_lines(login_path: Option<&str>) -> Vec<String> {
     ]
 }
 
-/// Builds the script that configures a distro's computer name (when unset) and
-/// installs/starts `reind.service` via `reind --bind 127.0.0.1:<port> service install`
-/// when systemd is running.
+/// Finish potentially slow setup before observing service ownership and work.
 pub fn build_configure_script(
     reind_bin: &str,
-    port: u16,
     computer_name: Option<&str>,
     has_systemd: bool,
     login_path: Option<&str>,
@@ -376,39 +483,40 @@ pub fn build_configure_script(
         lines.push(format!("\"$bin\" name {}", sh_quote(name)));
     }
     if has_systemd {
-        // Best-effort lingering without sudo so the user manager survives after
-        // short `wsl.exe` commands exit (the desktop also holds a keepalive).
         lines.push(
             "if command -v loginctl >/dev/null 2>&1; then loginctl enable-linger \"$(id -un)\" >/dev/null 2>&1 || true; fi"
                 .to_owned(),
         );
         lines.extend(systemd_path_dropin_lines(login_path));
-        lines.push(format!("\"$bin\" --bind 127.0.0.1:{port} service install"));
-        lines.push("systemctl --user daemon-reload >/dev/null 2>&1 || true".to_owned());
-        lines.push("systemctl --user restart reind.service".to_owned());
+        lines.push("systemctl --user daemon-reload".to_owned());
     } else {
-        // Materialize the local token before launching so `reind token` answers immediately.
         lines.push("\"$bin\" token >/dev/null".to_owned());
     }
     lines.join("\n") + "\n"
 }
 
-/// Finish updating the environment before the final idle observation.
-pub fn build_systemd_prepare_script(login_path: Option<&str>) -> String {
-    let mut lines = vec!["set -eu".to_owned()];
-    lines.extend(systemd_path_dropin_lines(login_path));
-    lines.push("systemctl --user daemon-reload".to_owned());
-    lines.join("\n") + "\n"
-}
-
-/// Restart only the service currently serving the verified socket.
-pub fn build_systemd_restart_script(owner: &OwnedProcess) -> String {
+/// A changed unit can restart inside service install. Never follow it with
+/// a second unconditional restart of the newly started process.
+pub fn build_systemd_commit_script(bin: &str, port: u16, owner: Option<&OwnedProcess>) -> String {
+    let expected = owner.map_or_else(
+        || "inactive".into(),
+        |p| format!("{} {} {} {}", p.pid, p.start_ticks, p.port, p.exe_path),
+    );
+    let command = if owner.is_some_and(|p| p.port == port) {
+        "systemctl --user restart reind.service".to_owned()
+    } else {
+        format!("\"$bin\" --bind 127.0.0.1:{port} service install")
+    };
     format!(
         r#"set -eu
-[ "$(systemctl --user show reind.service -p MainPID --value)" = "{}" ]
-systemctl --user restart reind.service
+bin={}
+{SERVICE_IDENTITY}
+identity=$(service_identity)
+[ "$identity" = {} ] || exit 2
+{command}
 "#,
-        owner.pid
+        sh_quote(bin),
+        sh_quote(&expected)
     )
 }
 
@@ -521,6 +629,10 @@ mod tests {
             !script.contains(" -lc "),
             "steady-state / identity probes must never invoke a login shell"
         );
+        assert!(
+            script.find("service=$(service_identity)").unwrap()
+                < script.find("port=47801").unwrap()
+        );
         assert!(!build_minimal_identity_probe_script(Some(47801)).contains(" -lc "));
         assert!(build_login_path_script().contains(" -lc "));
 
@@ -530,7 +642,7 @@ reind_version=reind 2.7.0\r\n\
 journal_id=jrn_abc123\r\n\
 token=tok_secret\r\n\
 systemd=yes\r\n\
-service_active=yes\r\n\
+service=4242 987654 47800 /home/alice/.local/bin/reind\r\n\
 linger=yes\r\n\
 has_custom_name=no\r\n\
 listening_pid=4242\r\n\
@@ -545,7 +657,15 @@ listening_exe=/home/alice/.local/bin/reind\r\n";
         assert_eq!(probe.journal_id.as_deref(), Some("jrn_abc123"));
         assert_eq!(probe.token.as_deref(), Some("tok_secret"));
         assert!(probe.systemd);
-        assert!(probe.service_active);
+        assert_eq!(
+            probe.service,
+            ServiceState::Active(probe.owned_process(47800).unwrap())
+        );
+        assert_eq!(
+            parse_probe_output("systemd=yes").service,
+            ServiceState::Unknown
+        );
+        assert_eq!(service_state("invalid"), ServiceState::Unknown);
         assert!(probe.linger);
         assert!(!probe.has_custom_name);
         assert_eq!(
@@ -580,7 +700,6 @@ listening_exe=/home/alice/.local/bin/reind\r\n";
     fn configure_script_sets_name_linger_path_dropin_and_systemd_port() {
         let script = build_configure_script(
             "/home/alice/.local/bin/reind",
-            47802,
             Some("Ubuntu (WORKSTATION)"),
             true,
             Some("/home/alice/.nvm/bin:/usr/bin"),
@@ -589,10 +708,13 @@ listening_exe=/home/alice/.local/bin/reind\r\n";
         assert!(script.contains("loginctl enable-linger"));
         assert!(script.contains("10-wsl-path.conf"));
         assert!(script.contains("Environment=\"PATH=/home/alice/.nvm/bin:/usr/bin\""));
+        assert!(!script.contains("service install"));
+        let script = build_systemd_commit_script("/bin/reind", 47802, None);
+        assert!(script.contains("identity=$(service_identity)"));
+        assert!(!script.contains("restart reind.service"));
         assert!(script.contains("\"$bin\" --bind 127.0.0.1:47802 service install"));
 
-        let no_systemd =
-            build_configure_script("/home/alice/.local/bin/reind", 47802, None, false, None);
+        let no_systemd = build_configure_script("/home/alice/.local/bin/reind", None, false, None);
         assert!(!no_systemd.contains("service install"));
         assert!(no_systemd.contains("\"$bin\" token"));
     }

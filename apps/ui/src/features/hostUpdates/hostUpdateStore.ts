@@ -34,6 +34,7 @@ import {
   requestAppRestart,
   restartWhenFree,
 } from "@/features/updates/appUpdateStore";
+import { createWslPrimaryClient } from "@/features/wsl/wslClient";
 import type { HarnessKind, MachineSummary, SelfUpdate } from "@/gen";
 import { CLIENT_VERSION, ReinClient } from "@/lib/client/client";
 import { DEFAULT_WS_URL, readBootConfig } from "@/lib/client/config";
@@ -271,13 +272,17 @@ export type LoopbackHello = { machineId: string | null; version: string };
 async function askLoopback(): Promise<LoopbackHello | null> {
   const config = readBootConfig();
   if (!config.token) return null;
-  const client = new ReinClient({
-    url: config.daemonUrl ?? DEFAULT_WS_URL,
-    token: config.token,
-    transportLabel: "direct",
-    requestTimeoutMs: LOOPBACK_TIMEOUT_MS,
-    reconnect: { baseMs: 500, maxMs: 1_000, jitter: 0, maxAttempts: 3 },
-  });
+  const url = config.daemonUrl ?? DEFAULT_WS_URL;
+  // The WSL boot token identifies a distro. Only the shell can authorize a dial.
+  const client = config.wslPrimary
+    ? createWslPrimaryClient(config.wslPrimary, url, config.token)
+    : new ReinClient({
+        url,
+        token: config.token,
+        transportLabel: "direct",
+        requestTimeoutMs: LOOPBACK_TIMEOUT_MS,
+        reconnect: { baseMs: 500, maxMs: 1_000, jitter: 0, maxAttempts: 3 },
+      });
   try {
     return await new Promise<LoopbackHello | null>((resolve) => {
       const timer = setTimeout(() => {

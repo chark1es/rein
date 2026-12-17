@@ -10,12 +10,7 @@
  * behaviour unchanged.
  */
 import { type DragEvent, useEffect, useId, useRef, useState } from "react";
-import {
-  DROP_WINDOW_MS,
-  duplicateDrop,
-  registerNativeDropTarget,
-  withoutNativeFolders,
-} from "@/features/wsl/nativeDrop";
+import { composerDrops, duplicateDrop, registerNativeDropTarget } from "@/features/wsl/nativeDrop";
 import { isWindowsPath, translateWindowsPathForWsl } from "@/features/wsl/wslPaths";
 import { wslShell } from "@/lib/platform/wslShell";
 
@@ -127,29 +122,31 @@ export function useFileDrop(
   onDropPathsRef.current = options.onDropPaths;
   const dropId = useId();
   const acceptsPaths = Boolean(options.onDropPaths);
-  const pending = useRef(new Map<File, ReturnType<typeof setTimeout>>());
+  const pending = useRef<ReturnType<typeof composerDrops> | null>(null);
   useEffect(() => {
-    if (!enabled || !wslDistro || !acceptsPaths) return;
-    const queue = pending.current;
-    const stop = registerNativeDropTarget(dropId, (entries) => {
-      for (const [file, timer] of queue) {
-        const match = entries.find((e) => e.path.split(/[\\/]/).pop() === file.name);
-        if (!match) continue;
-        clearTimeout(timer);
-        queue.delete(file);
-        if (!match.isDir) addFilesRef.current([file]);
-      }
-      const dirs = entries.filter((e) => e.isDir).map((e) => e.path);
-      if (dirs.length && !duplicateDrop(dropId, dirs, true)) {
+    if (!enabled || !wslDistro || !acceptsPaths || !wslShell()?.onNativeDrop) return;
+    const drops = composerDrops(
+      (paths) =>
         onDropPathsRef.current?.(
-          dirs.map((path) => formatDroppedPath(translateWindowsPathForWsl(path, wslDistro))),
-        );
-      }
+          paths.map((path) => formatDroppedPath(translateWindowsPathForWsl(path, wslDistro))),
+        ),
+      (files) => addFilesRef.current(files),
+    );
+    pending.current = drops;
+    const stop = registerNativeDropTarget(dropId, (entries) => {
+      if (
+        !duplicateDrop(
+          dropId,
+          entries.map((entry) => entry.path),
+          true,
+        )
+      )
+        drops.native(entries);
     });
     return () => {
       stop();
-      for (const timer of queue.values()) clearTimeout(timer);
-      queue.clear();
+      drops.dispose();
+      pending.current = null;
     };
   }, [dropId, enabled, wslDistro, acceptsPaths]);
 
@@ -218,25 +215,12 @@ export function useFileDrop(
         const files = Array.from(event.dataTransfer.files);
         const droppedPaths = extractDroppedPaths(event.dataTransfer, wslDistro);
         const attached = files.filter((file) => file.size || file.type);
-        if (attached.length) addFiles(attached);
         if (!attached.length && droppedPaths.length && options.onDropPaths) {
           if (!duplicateDrop(dropId, droppedPaths))
             options.onDropPaths(droppedPaths.map(formatDroppedPath));
-        } else {
-          const empty = withoutNativeFolders(
-            dropId,
-            files.filter((file) => !file.size && !file.type),
-          );
-          if (!empty.length) return;
-          if (!acceptsPaths || !wslShell()?.onNativeDrop) addFiles(empty);
-          else
-            for (const file of empty) {
-              const timer = setTimeout(() => {
-                pending.current.delete(file);
-                addFilesRef.current([file]);
-              }, DROP_WINDOW_MS);
-              pending.current.set(file, timer);
-            }
+        } else if (files.length) {
+          if (pending.current) pending.current.files(files);
+          else addFiles(files);
         }
         return;
       }

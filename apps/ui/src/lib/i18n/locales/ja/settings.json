@@ -1863,6 +1863,8 @@
     "restartTitle": "再起動して WSL モードを適用",
     "restartDesc": "選択したデーモンへ切り替えるため rein を再起動します。",
     "restartNow": "今すぐ再起動",
+    "confirmRestart": "再起動して更新",
+    "discoveryFailed": "WSL ディストリビューションの一覧を取得できませんでした。rein は自動的に再試行します。",
     "noDistros": "利用可能な WSL ディストリビューションが見つかりませんでした。",
     "status": {
       "notInstalled": "未インストール",

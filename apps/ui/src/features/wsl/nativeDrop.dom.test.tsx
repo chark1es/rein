@@ -13,7 +13,7 @@ function Target({
   insert: (paths: string[]) => void;
   attach: (files: File[]) => void;
 }) {
-  const { handlers } = useFileDrop(true, attach, { wslDistro: name, onDropPaths: insert });
+  const { handlers } = useFileDrop(true, attach, { wslDistro: name || null, onDropPaths: insert });
   return (
     <div {...handlers}>
       <textarea aria-label={name} />
@@ -56,13 +56,21 @@ it.each([true, false])(
         [
           { path: "C:\\Users\\My Project", isDir: true, x: 20, y: 10 },
           { path: "C:\\Users\\.gitkeep", isDir: false, x: 20, y: 10 },
+          { path: "C:\\Users\\hello.txt", isDir: false, x: 20, y: 10 },
         ],
       );
-    if (nativeFirst) native();
+    if (nativeFirst) {
+      native();
+      vi.advanceTimersByTime(100);
+    }
     fireEvent.drop(editor, {
       dataTransfer: {
         types: ["Files"],
-        files: [new File([], "My Project"), new File([], ".gitkeep")],
+        files: [
+          new File([], "My Project"),
+          new File([], ".gitkeep"),
+          new File(["hello"], "hello.txt"),
+        ],
         getData: () => "",
       },
     });
@@ -70,7 +78,10 @@ it.each([true, false])(
     vi.advanceTimersByTime(500);
     expect(other).not.toHaveBeenCalled();
     expect(insert).toHaveBeenCalledExactlyOnceWith(["'/mnt/c/Users/My Project'"]);
-    expect(attach).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ name: ".gitkeep" })]);
+    expect(attach).toHaveBeenCalledExactlyOnceWith([
+      expect.objectContaining({ name: ".gitkeep" }),
+      expect.objectContaining({ name: "hello.txt", size: 5 }),
+    ]);
   },
 );
 
@@ -103,4 +114,45 @@ it("inserts translated text at the textarea selection and emits input", () => {
   });
   expect(editor.value).toBe("check /mnt/c/work now");
   expect(input).toHaveBeenCalledOnce();
+});
+
+it("inserts regular files, empty files and folders when Explorer delivers only a native drop", () => {
+  vi.useFakeTimers();
+  let drop: Parameters<NonNullable<WslShell["onNativeDrop"]>>[0] = vi.fn();
+  setWslShellForTests({
+    onNativeDrop(listener) {
+      drop = listener;
+      return () => {};
+    },
+  } as WslShell);
+  const attach = vi.fn(),
+    insert = vi.fn();
+  render(<Target name="Ubuntu" attach={attach} insert={insert} />);
+  drop(
+    [],
+    [
+      { path: "C:/work/My Project", isDir: true },
+      { path: "C:/work/.gitkeep", isDir: false },
+      { path: "C:/work/info.txt", isDir: false },
+    ],
+  );
+  vi.advanceTimersByTime(500);
+  expect(insert).toHaveBeenCalledExactlyOnceWith([
+    "'/mnt/c/work/My Project'",
+    "/mnt/c/work/.gitkeep",
+    "/mnt/c/work/info.txt",
+  ]);
+  expect(attach).not.toHaveBeenCalled();
+});
+
+it("attaches empty files and folder entries immediately outside WSL even with the native shell", () => {
+  vi.useFakeTimers();
+  setWslShellForTests({ onNativeDrop: vi.fn() } as unknown as WslShell);
+  const attach = vi.fn(),
+    insert = vi.fn();
+  render(<Target name="" attach={attach} insert={insert} />);
+  const files = [new File([], ".gitkeep"), new File([], "folder"), new File(["text"], "file")];
+  fireEvent.drop(screen.getByRole("textbox"), { dataTransfer: { types: ["Files"], files } });
+  expect(attach).toHaveBeenCalledExactlyOnceWith(files);
+  expect(insert).not.toHaveBeenCalled();
 });
