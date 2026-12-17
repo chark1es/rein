@@ -160,6 +160,7 @@ export function installMockWslShell(): void {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
+    onNativeDrop: () => () => {},
   };
 
   setWslShellForTests(shell);

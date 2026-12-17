@@ -25,28 +25,52 @@ For each distribution, rein runs as that distribution's default user without `su
 1. **Install `reind`** matching the desktop app's version, reusing the same SHA-256 checksum-verified
    release download as `install.sh` (`~/.local/bin/reind`, atomic replacement). Re-running is
    idempotent: a distribution already at the desktop's version or newer skips downloading.
-2. **Dedicated loopback port.** Each distribution gets its own stable port in `127.0.0.1:47801`–`47899`
-   (saved in `wsl.json`), so multiple distributions never collide on a shared port.
-3. **Name the computer.** If the distribution has no custom name yet, rein sets it to
+2. **Dedicated loopback port and listener verification.** Each distribution gets its own stable port
+   in `127.0.0.1:47801`–`47899` (saved in `wsl.json`), so multiple distributions never collide on a
+   shared port. Before trusting a running listener or disclosing a distro's access token, the
+   desktop verifies inside the distribution's own PID namespace (`/proc/net/tcp` + `/proc/<pid>/fd`)
+   that this distribution's `reind` owns the socket and answers valid `reind` JSON on `/healthz`.
+   If a saved port is occupied by another process, rein reallocates to a free port (or fails
+   explicitly into the failed state with **Retry** if all 99 ports are exhausted).
+3. **Login-shell `PATH`.** Rein captures the distribution's login-shell `PATH` (`$SHELL -lc`) so
+   harnesses and CLIs installed through `nvm`, `npm`, `bun`, or `cargo` are visible to `reind`
+   (written to `~/.config/systemd/user/reind.service.d/10-wsl-path.conf` on systemd distros and
+   exported in the supervised wrapper otherwise).
+4. **Name the computer.** If the distribution has no custom name yet, rein sets it to
    `<distro> (<Windows computer>)` via `reind name` (ADR-141).
-4. **Keep it running.** Where `systemd` is active in the distribution, rein runs
-   `reind --bind 127.0.0.1:<port> service install` so `reind.service` stays enabled and restarts
-   itself. Where `systemd` is not running, the desktop app starts `reind serve` and keeps it alive
-   while the desktop runs.
-5. **Connect and sign in.** The desktop connects directly over loopback (fast path). When you are
-   signed in to rein-connect, the desktop signs each WSL daemon in to your account without a code
-   (ADR-096), so each distribution becomes its own computer reachable from your phone and the hosted
-   web app over the relay.
+5. **Keep it running.**
+   - Where `systemd` is active in the distribution, rein runs
+     `reind --bind 127.0.0.1:<port> service install`, attempts passwordless `loginctl enable-linger`
+     so the user manager survives after shell exit, and keeps a lightweight keepalive session while
+     the desktop runs so WSL does not idle-terminate the distribution. If the distribution is
+     terminated (for example via `wsl --terminate`), the desktop supervisor automatically brings
+     `reind.service` back up with bounded backoff.
+   - Where `systemd` is not running, the desktop supervises `reind serve` with periodic health
+     checks and bounded-backoff restarts, and performs a coordinated Linux `SIGTERM`/`SIGKILL`
+     shutdown before killing the `wsl.exe` wrapper on update or quit so no orphaned daemon lingers.
+6. **Connect and sign in.** The desktop connects directly over loopback (fast path). When you are
+   signed in to rein-connect (including if you installed from Welcome before signing in, or once a
+   waiting device is approved), the desktop signs each verified WSL daemon in to your account
+   without a code (ADR-096), binding approval to the active client, the distro-side probed
+   `journal_id`, and the current session. Each distribution becomes its own computer reachable from
+   your phone and the hosted web app over the relay.
 
-If one distribution fails (for example, missing `curl`), the other distributions still finish; the
-failed row shows the reason and a **Retry** button.
+If one distribution fails (for example, missing `curl` or port exhaustion), the other distributions
+still finish; the failed row shows the reason and a **Retry** button.
 
 ## Keeping WSL daemons updated
 
-- **Systemd distributions** advertise `reind`'s standalone updater (ADR-095), so **Update** and
+- **Startup never blocks on downloads or interrupts active turns.** Launching the desktop starts or
+  adopts an already-installed compatible `reind` immediately.
+- **Coordinated idle upgrades after desktop updates.** In the background after launch (and
+  periodically every minute), rein checks managed WSL distributions whose serving version lags the
+  desktop's version. If `/healthz` reports `active_turns == 0`, rein downloads and verifies the new
+  binary before stopping the old process, restarts it, and verifies the serving `/healthz` version
+  and journal id. If a daemon is busy (`active_turns > 0`) or offline, the running daemon stays up
+  and uninterrupted; the row shows **Update available** until it becomes idle or you press
+  **Update** / **Update all** in **Settings → Hosts → WSL**.
+- **Systemd distributions** also advertise `reind`'s standalone updater (ADR-095), so **Update** and
   **Update all** in Settings → Hosts work from any device.
-- **After a desktop update**, any installed WSL distribution behind the desktop's version shows
-  **Update available** in Settings → Hosts → WSL with **Update** and **Update all**.
 
 ## Use WSL only
 
@@ -54,22 +78,30 @@ In **Settings → Hosts → WSL**, turn on **Use WSL only** and choose a distrib
 WSL distribution is preselected), then choose **Restart now**:
 
 - The desktop app does **not** start the Windows `reind` sidecar.
-- The chosen WSL distribution's `reind` (installed automatically if missing) acts as "this computer"
-  for new chats, Add project, terminals, and harnesses.
+- The chosen WSL distribution's `reind` (installed automatically only if missing; started
+  immediately if already installed) acts as "this computer" (`LOCAL_MACHINE`, carried via
+  `?wsl_primary=<distro>` so a saved direct LAN pairing is never deleted and never displaces the
+  WSL-only primary).
 - **Fallback:** if WSL is unavailable, no distributions are installed, or the chosen distribution
-  is missing or fails to start at launch, rein falls back to the Windows daemon and shows a single
-  notice explaining why, with a one-click **Switch to Windows** action in Settings → Hosts → WSL.
-- Turning **Use WSL only** off and restarting returns to the Windows daemon without reinstalling.
+  is missing, fails to start, or produces no verified token at launch, rein falls back to the
+  Windows daemon and shows a single notice explaining why, with a one-click **Switch to Windows**
+  action in Settings → Hosts → WSL.
+- Turning **Use WSL only** off and restarting returns to the Windows daemon (and restores any saved
+  direct pairing) without reinstalling.
 
 ## Path translation
 
 When you hand a Windows path to a WSL computer — typing or pasting a path in **Add project**, or
-dragging and dropping files or folders onto a WSL composer or folder browser — rein translates it
-to the distribution's Linux path:
+dragging and dropping files, folders, or path URIs onto a WSL composer or folder browser — rein
+translates it to the distribution's Linux path:
 
 - `C:\Users\alice\repo` → `/mnt/c/Users/alice/repo` (using `wslpath -u` inside the distribution when
   available, with a pure `/mnt/<drive>/...` fallback)
 - `\\wsl$\Distro\home\alice\repo` and `\\wsl.localhost\Distro\home\alice\repo` → `/home/alice/repo`
+- In WSL composers, dropped paths containing spaces are single-quoted (`'/mnt/c/My Projects/app'`)
+  while ordinary text editing and non-WSL drag-and-drop remain unchanged. In **Add project**,
+  Explorer folder drops that withhold paths from WebView2 receive their OS path from the desktop
+  window (`rein://native-drop`).
 
 ## Development overrides (unsigned builds only)
 

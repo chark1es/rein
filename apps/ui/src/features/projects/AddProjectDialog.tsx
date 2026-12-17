@@ -32,6 +32,7 @@ import { isWindowsPath, wslDistroFromPlatform } from "@/features/wsl/wslPaths";
 import { translatePathForWsl } from "@/features/wsl/wslStore";
 import type { DirectoryListing, ProjectSource } from "@/gen";
 import { machineName } from "@/hooks/use-inbox-input";
+import { wslShell } from "@/lib/platform/wslShell";
 import {
   closeAddProject,
   connectedMachines,
@@ -101,21 +102,41 @@ function FolderBrowser({
 }) {
   const { t } = useTranslation("dialogs");
   const [draft, setDraft] = useState("");
+  const lastDropRef = useRef<{ raw: string; at: number } | null>(null);
   const home = listing?.home ?? null;
   useEffect(() => {
     if (listing) setDraft(shortPath(listing.path, home));
   }, [listing, home]);
 
-  const openPath = (raw: string | null) => {
-    if (raw && wslDistro && isWindowsPath(raw)) {
-      void translatePathForWsl(wslDistro, raw).then((translated) => {
-        setDraft(translated);
-        onOpen(translated);
-      });
-      return;
-    }
-    onOpen(raw);
-  };
+  const openPath = useCallback(
+    (raw: string | null) => {
+      if (raw && wslDistro && isWindowsPath(raw)) {
+        void translatePathForWsl(wslDistro, raw).then((translated) => {
+          setDraft(translated);
+          onOpen(translated);
+        });
+        return;
+      }
+      onOpen(raw);
+    },
+    [onOpen, wslDistro],
+  );
+
+  // Desktop shell fallback for Files-only Explorer folder drops where WebView2
+  // withholds the folder path from HTML5 `DataTransfer` (ADR-179).
+  useEffect(() => {
+    const shell = wslShell();
+    if (!shell?.onNativeDrop) return;
+    return shell.onNativeDrop((paths) => {
+      const first = paths[0]?.trim();
+      if (!first) return;
+      const now = Date.now();
+      const prev = lastDropRef.current;
+      if (prev && prev.raw === first && now - prev.at < 250) return;
+      lastDropRef.current = { raw: first, at: now };
+      openPath(first);
+    });
+  }, [openPath]);
 
   return (
     <section
@@ -129,11 +150,20 @@ function FolderBrowser({
         }
       }}
       onDrop={(event) => {
+        const types = Array.from(event.dataTransfer?.types ?? []);
         const dropped = extractDroppedPaths(event.dataTransfer, wslDistro ?? null);
-        if (dropped.length === 0) return;
+        if (dropped.length === 0) {
+          // Keep the webview from navigating away on Files-only folder drops
+          // while `onNativeDrop` delivers the native OS path from the shell.
+          if (types.includes("Files")) event.preventDefault();
+          return;
+        }
         event.preventDefault();
         const first = dropped[0];
-        if (first) openPath(first);
+        if (first) {
+          lastDropRef.current = { raw: first, at: Date.now() };
+          openPath(first);
+        }
       }}
     >
       <div className="q-fb-bar">

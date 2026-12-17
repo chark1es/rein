@@ -325,6 +325,15 @@ pub fn run() {
                 if let Err(error) = window_chrome::install_drag_monitor(&window) {
                     diagnostics::warn(&format!("could not watch window drags: {error}"));
                 }
+                let drop_handle = handle.clone();
+                window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop {
+                        paths, ..
+                    }) = event
+                    {
+                        wsl::emit_native_drop(&drop_handle, paths);
+                    }
+                });
             }
             // Reads the install record, so it needs the app's paths.
             app.manage(UpdateState::new(&handle));

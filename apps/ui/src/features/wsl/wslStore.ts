@@ -89,6 +89,26 @@ export function onWslComputersChange(listener: () => void): () => void {
   return () => computerListeners.delete(listener);
 }
 
+/** Subscribes to every WSL store update (including fresh distro probes). */
+export function onWslStoreChange(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+/**
+ * Trusted distro-side journal id reported directly by the desktop shell's
+ * `wsl.exe` probe for `distro`, or `null` unless the distro is currently
+ * verified running with a non-empty journal id (ADR-096, ADR-179).
+ */
+export function trustedWslJournalId(distro: string): string | null {
+  const snap = state.snapshot;
+  if (!snap?.available) return null;
+  const entry = snap.distros.find((d) => d.name.toLowerCase() === distro.toLowerCase());
+  if (entry?.state !== "running") return null;
+  const journalId = entry.journalId?.trim() ?? "";
+  return journalId.length > 0 ? journalId : null;
+}
+
 let started = false;
 let unsubscribeShell: (() => void) | null = null;
 

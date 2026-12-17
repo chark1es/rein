@@ -34,6 +34,11 @@ export type BootConfig = {
    * Noise: a direct pairing waiting or pinned, or `?secure=1` (ADR-115).
    */
   localSecure: boolean;
+  /**
+   * Explicit WSL distribution selected by the desktop shell as this computer's
+   * primary loopback daemon (`?wsl_primary=<distro>`, ADR-179).
+   */
+  wslPrimary?: string | null;
 };
 
 /**
@@ -59,6 +64,7 @@ export function readBootConfig(): BootConfig {
       connectUrl: null,
       remote: false,
       localSecure: false,
+      wslPrimary: null,
     };
   }
 
@@ -81,6 +87,7 @@ export function readBootConfig(): BootConfig {
       connectUrl: null,
       remote: false,
       localSecure: false,
+      wslPrimary: null,
     };
   }
   // The hosted web app (ADR-098) selects only a pairing in the store, which
@@ -94,15 +101,26 @@ export function readBootConfig(): BootConfig {
       (uri) => uri !== null && !hostedRefusesPairing(uri),
     ) ?? null;
   const active = readActiveRemote();
-  const localSecure = Boolean(pairing) || params.get("secure") === "1" || hasStoredSecurity();
+  const token = hosted ? null : (peekSecret(TOKEN_KEY) ?? params.get("token"));
+  const daemonUrl = hosted ? null : readDaemonUrl(params.get("daemon"));
+  const wslPrimaryRaw = hosted ? null : params.get("wsl_primary")?.trim() || null;
+  // An explicit shell-provided WSL-only primary over loopback wins over a
+  // previously saved direct pairing while keeping that pairing intact in the
+  // secret store so switching back restores it (ADR-179).
+  const wslPrimary =
+    wslPrimaryRaw && token && daemonUrl && isLoopbackWsUrl(daemonUrl) ? wslPrimaryRaw : null;
+  const localSecure =
+    wslPrimary !== null
+      ? false
+      : Boolean(pairing) || params.get("secure") === "1" || hasStoredSecurity();
   return {
     mock: MOCK_ALLOWED && params.get("mock") === "1",
     scenario: params.get("scenario") ?? "default",
     // `preparePlatform()` moves a `?token=` bootstrap value into the platform
     // secret store and strips it from the address bar before this runs. The
     // query fallback keeps non-browser callers and tests working.
-    token: hosted ? null : (peekSecret(TOKEN_KEY) ?? params.get("token")),
-    daemonUrl: hosted ? null : readDaemonUrl(params.get("daemon")),
+    token,
+    daemonUrl,
     theme:
       queryTheme === "light" || queryTheme === "dark" || queryTheme === "system"
         ? queryTheme
@@ -115,6 +133,7 @@ export function readBootConfig(): BootConfig {
     connectUrl: params.get("connect"),
     remote: active !== null,
     localSecure,
+    wslPrimary,
   };
 }
 
