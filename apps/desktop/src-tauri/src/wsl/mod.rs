@@ -3435,7 +3435,7 @@ mod tests {
         );
 
         #[cfg(windows)]
-        for ep in [&sysd_ep, &nosysd_ep] {
+        let upgrade = |ep: &WslVerifiedEndpoint| {
             let grant = bridge::open(ep.clone()).unwrap();
             assert_ne!(grant.token, ep.token);
             let mut socket = std::net::TcpStream::connect(
@@ -3450,10 +3450,17 @@ mod tests {
                 .unwrap();
             write!(socket, "GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: rein.v1, bearer, {}\r\n\r\n",grant.token).unwrap();
             let mut buf = [0u8; 1024];
-            let n = socket.read(&mut buf).unwrap();
+            let n = socket.read(&mut buf).unwrap_or_else(|err| {
+                assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+                0
+            });
+            buf[..n].to_vec()
+        };
+        #[cfg(windows)]
+        for ep in [&sysd_ep, &nosysd_ep] {
             assert!(
-                buf[..n].starts_with(b"HTTP/1.1 101"),
-                "WebSocket upgrade through {} bridge failed: {n} bytes",
+                upgrade(ep).starts_with(b"HTTP/1.1 101"),
+                "WebSocket upgrade through {} bridge failed",
                 ep.distro
             );
             eprintln!(
@@ -3597,8 +3604,9 @@ mod tests {
         let fake_thread = std::thread::spawn(move || {
             while !stop_fake_bg.load(Ordering::SeqCst) {
                 if let Ok((mut stream, _)) = fake_listener.accept() {
-                    let mut buf = [0_u8; 256];
-                    let _ = stream.read(&mut buf);
+                    let mut buf = [0_u8; 1024];
+                    let n = stream.read(&mut buf).unwrap_or_default();
+                    assert!(!buf[..n].starts_with(b"GET /ws "));
                     let body = r#"{"status":"ok","version":"2.7.0","active_turns":0,"running_installs":0,"uptime_ms":50}"#;
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
@@ -3611,6 +3619,11 @@ mod tests {
                 }
             }
         });
+
+        // Simulate a swap after proof but before the browser upgrade. Even
+        // this already-authorized dial cannot send a bearer to the impostor.
+        #[cfg(windows)]
+        assert!(upgrade(&nosysd_ep).is_empty());
 
         // (a) Redial on the original manager after listener swap MUST fail closed!
         let redial_after_swap = mgr.connect_endpoint("rein-test-nosysd", &|_| {});
@@ -3670,7 +3683,7 @@ mod tests {
         );
 
         stop_fake.store(true, Ordering::SeqCst);
-        let _ = fake_thread.join();
+        fake_thread.join().unwrap();
 
         // 7. WSL-only startup on systemd distro + wslpath translation with spaces & Unicode.
         mgr2.set_wsl_only(true, Some("rein-test-sysd".into()), &|_| {})
