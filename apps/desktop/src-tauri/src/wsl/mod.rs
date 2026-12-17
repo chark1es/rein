@@ -229,6 +229,7 @@ struct DistroRuntime {
     health: Option<HealthInfo>,
     /// Exact Linux process identity owned by rein for fail-closed shutdown.
     owned_process: Option<OwnedProcess>,
+    recheck_owner: bool,
     /// True only when Windows loopback verified THIS distro's `reind` (via
     /// HMAC `/loopback-proof`, or legacy `/healthz` + `/proc` owner fallback on
     /// HTTP 404) AND both token and journal id are non-empty.
@@ -1546,6 +1547,21 @@ impl WslManager {
         }
     }
 
+    #[cfg(any(windows, test))]
+    fn recheck_bridge_owner(&self, distro: &str, rejected: &OwnedProcess) {
+        if let Some(rt) = self.lock().runtime.get_mut(distro) {
+            if rt
+                .probe
+                .as_ref()
+                .and_then(|p| p.owned_process(rejected.port))
+                .as_ref()
+                == Some(rejected)
+            {
+                rt.recheck_owner = true;
+            }
+        }
+    }
+
     /// Fetch the current assignment on every dial, including the primary.
     /// A 404 permits a legacy health check only. The socket bridge independently
     /// checks the accepted peer in the requested distro before forwarding data.
@@ -1554,7 +1570,7 @@ impl WslManager {
         distro: &str,
         on_change: &(dyn Fn(&WslStatusSnapshot) + Send + Sync),
     ) -> Result<WslVerifiedEndpoint, String> {
-        let (name, port, probe) = {
+        let (name, port, cached, recheck) = {
             let inner = self.lock();
             let (name, managed) = inner
                 .config
@@ -1564,15 +1580,26 @@ impl WslManager {
                     name.eq_ignore_ascii_case(distro) && rec.installed && rec.port > 0
                 })
                 .ok_or_else(|| format!("WSL distribution {distro} has no assigned port"))?;
-            let probe = inner
+            let rt = inner
                 .runtime
                 .get(name)
                 .filter(|r| r.verified_healthy)
-                .and_then(|r| r.probe.clone())
                 .ok_or("unverified WSL listener")?;
-            (name.clone(), managed.port, probe)
+            let probe = rt.probe.clone().ok_or("missing WSL probe")?;
+            (name.clone(), managed.port, probe, rt.recheck_owner)
         };
-        let health = resolve_verified_health(self.runner.as_ref(), port, &probe);
+        // A quick restart can outlive the previous uptime sample. Re-read
+        // the owner only on a bridge miss, without changing the dial's identity.
+        let probe = if recheck {
+            self.probe_distro(&name, Some(port))?
+        } else {
+            cached.clone()
+        };
+        let health = if probe.token == cached.token && probe.journal_id == cached.journal_id {
+            resolve_verified_health(self.runner.as_ref(), port, &probe)
+        } else {
+            None
+        };
         let mut inner = self.lock();
         if inner
             .config
@@ -1583,11 +1610,7 @@ impl WslManager {
             return Err("WSL port changed".into());
         }
         let rt = inner.runtime.entry(name.clone()).or_default();
-        if !rt.verified_healthy
-            || rt
-                .probe
-                .as_ref()
-                .is_none_or(|p| p.journal_id != probe.journal_id || p.token != probe.token)
+        if !rt.verified_healthy || rt.probe.as_ref() != Some(&cached) || rt.recheck_owner != recheck
         {
             return Err("WSL identity changed".into());
         }
@@ -1602,10 +1625,16 @@ impl WslManager {
                 "listener on 127.0.0.1:{port} failed identity proof for WSL {name}"
             ));
         }
+        let owner = probe
+            .owned_process(port)
+            .ok_or("missing WSL listener owner")?;
+        if recheck {
+            rt.owned_process = Some(owner.clone());
+            rt.probe = Some(probe.clone());
+            rt.recheck_owner = false;
+        }
         Ok(WslVerifiedEndpoint {
-            owner: probe
-                .owned_process(port)
-                .ok_or("missing WSL listener owner")?,
+            owner,
             distro: name,
             port,
             ws_url: format!("ws://127.0.0.1:{port}/ws"),
@@ -2043,7 +2072,7 @@ pub async fn wsl_connect_endpoint(
         let endpoint = manager.connect_endpoint(&distro, &|snap| emit_state(&handle, snap))?;
         #[cfg(windows)]
         {
-            bridge::open(endpoint)
+            bridge::open(endpoint, manager)
         }
         #[cfg(not(windows))]
         {
@@ -2571,6 +2600,46 @@ mod tests {
         runner.list_error.store(true, Ordering::SeqCst);
         mgr.supervise_managed_once(now + Duration::from_secs(150), &|_| {});
         assert!(mgr.snapshot().available);
+        mgr.stop_supervised();
+    }
+
+    #[test]
+    fn rapid_same_version_restart_recovers_on_retry_after_bridge_rejects_stale_pid() {
+        let name = "rein-test-1";
+        let runner = FakeWslRunner::new(sample_distros());
+        runner.systemd.lock().unwrap().insert(name.into());
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = WslManager::new(
+            runner.clone(),
+            dir.path().join(FILE_NAME),
+            "2.7.0".into(),
+            "PC".into(),
+            true,
+        );
+        mgr.install_distro(name, &|_| {}).unwrap();
+        let dial = || mgr.connect_endpoint(name, &|_| {}).unwrap().owner;
+        let old = dial();
+        let mut new = RunningFake::new(old.port, 879, "2.7.0");
+        new.uptime_ms = 3000;
+        runner
+            .distro_listeners
+            .lock()
+            .unwrap()
+            .insert(name.into(), new.clone());
+        let scripts = || runner.scripts_run.lock().unwrap().len();
+        let before = scripts();
+        mgr.supervise_managed_once(Instant::now() + SUPERVISOR_TICK, &|_| {});
+        let stale = dial();
+        assert_eq!(stale, old);
+        assert_eq!(scripts(), before);
+        mgr.recheck_bridge_owner(name, &stale);
+        let retry = dial();
+        assert_eq!((retry.pid, retry.start_ticks), (new.pid, new.start_ticks));
+        assert_eq!(scripts(), before + 1);
+        // A late failure from another old connection cannot evict the new owner.
+        mgr.recheck_bridge_owner(name, &stale);
+        assert_eq!(dial(), retry);
+        assert_eq!(scripts(), before + 1);
         mgr.stop_supervised();
     }
 
@@ -3721,13 +3790,13 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join(FILE_NAME);
-        let mgr = WslManager::new(
+        let mgr = Arc::new(WslManager::new(
             runner.clone(),
             config_path.clone(),
             "2.7.0".into(),
             "WORKBOX".into(),
             false,
-        );
+        ));
 
         assert_eq!(
             std::env::var("REIN_WSL_DISTRO_FILTER").as_deref(),
@@ -3834,7 +3903,7 @@ mod tests {
 
         #[cfg(windows)]
         let upgrade = |ep: &WslVerifiedEndpoint| {
-            let grant = bridge::open(ep.clone()).unwrap();
+            let grant = bridge::open(ep.clone(), mgr.clone()).unwrap();
             assert_ne!(grant.token, ep.token);
             let mut socket = std::net::TcpStream::connect(
                 grant
@@ -3865,6 +3934,26 @@ mod tests {
                 "E2E {} WebSocket authenticated via one-shot bridge",
                 ep.distro
             );
+        }
+        #[cfg(windows)]
+        {
+            // The old owner must not authorize the replacement's accepted
+            // socket. A redial should recover without a manual list refresh.
+            let restart = runner
+                .run_script(
+                    &sysd_ep.distro,
+                    "systemctl --user restart reind.service",
+                    CONFIGURE_TIMEOUT,
+                )
+                .unwrap();
+            assert!(restart.success(), "{}", restart.failure_reason());
+            mgr.wait_for_port_health(sysd_port, WSL_START_TIMEOUT)
+                .unwrap();
+            assert!(upgrade(&sysd_ep).is_empty());
+            let retry = mgr.connect_endpoint(&sysd_ep.distro, &|_| {}).unwrap();
+            assert_ne!(retry.owner, sysd_ep.owner);
+            assert!(upgrade(&retry).starts_with(b"HTTP/1.1 101"));
+            eprintln!("E2E stale owner refused and retry authenticated after service restart");
         }
         // 3. Login-shell PATH propagation: both distros' running `reind`
         //    processes must see `~/.nvm/versions/node/v22.0.0/bin` in their environment PATH.
