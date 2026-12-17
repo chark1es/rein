@@ -4,6 +4,7 @@ import { ReinClient } from "@/lib/client/client";
 import type { Transport, TransportHandlers } from "@/lib/client/types";
 
 class OrderedTestTransport implements Transport {
+  readonly kind = "mock" as const;
   handlers: TransportHandlers | null = null;
   sent: ClientFrame[] = [];
   closed = false;
@@ -19,7 +20,8 @@ class OrderedTestTransport implements Transport {
     });
   }
 
-  send(data: string): void {
+  send(data: string | ArrayBuffer | Uint8Array): void {
+    if (typeof data !== "string") return;
     const frame = JSON.parse(data) as ClientFrame;
     this.sent.push(frame);
     this.onSend?.(frame, this);
@@ -142,7 +144,6 @@ describe("appStore production connect pipelining and replay ordering (ADR-178)",
             current.deliver({
               kind: "event",
               seq: 12,
-              at: "2026-12-17T00:00:02Z",
               event: {
                 type: "thread_upserted",
                 ...sampleThread("thr_1", "After drop"),
@@ -203,7 +204,6 @@ describe("appStore production connect pipelining and replay ordering (ADR-178)",
     transports[0]?.deliver({
       kind: "event",
       seq: 11,
-      at: "2026-12-17T00:00:01Z",
       event: {
         type: "thread_upserted",
         ...sampleThread("thr_1", "Live update"),
