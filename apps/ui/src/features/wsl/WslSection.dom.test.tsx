@@ -115,6 +115,43 @@ describe("WslSection", () => {
     expect(shell.state).toHaveBeenCalledTimes(2);
   });
 
+  it("explains the missing bridge and requires a separate legacy restart action", async () => {
+    const shell = createShell({
+      available: true,
+      discoveryFailed: false,
+      wslOnly: true,
+      wslOnlyDistro: "Alpine",
+      activePrimaryDistro: null,
+      restartRequired: false,
+      fallbackNotice: {
+        kind: "start_failed",
+        distro: "Alpine",
+        detail: "wsl_bridge_Bash_required",
+      },
+      desktopVersion: "2.7.0",
+      distros: [
+        {
+          name: "Ubuntu",
+          isDefault: true,
+          running: true,
+          wslVersion: 2,
+          state: "update_available",
+          systemd: true,
+          error: "wsl_confirm_legacy_restart",
+        },
+      ],
+    });
+    setWslShellForTests(shell);
+    render(<WslSection />);
+    expect(await screen.findByText(/Alpine.*Bash/)).toBeTruthy();
+    expect(screen.getByText(/harness installs/)).toBeTruthy();
+    expect(shell.installDistro).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Restart and update" }));
+    await waitFor(() =>
+      expect(shell.installDistro).toHaveBeenCalledExactlyOnceWith("Ubuntu", true),
+    );
+  });
+
   it("shows distros, lets the user install all, retry failed, and toggle WSL-only", async () => {
     const shell = createShell({
       available: true,

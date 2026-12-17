@@ -763,6 +763,10 @@
     "textTurnedOff": "El texto de la app se desactivó, así que solo se adjuntó la imagen."
   },
   "wslFallback": {
+    "bridge": "Instala Bash 4.3 o posterior con /dev/tcp y comprueba el acceso a /proc.",
+    "service": "Comprueba systemctl --user status reind.service en esta distribución y vuelve a intentarlo.",
+    "migrate": "Cuando termines de trabajar, elige Reintentar en los ajustes de WSL para mover reind.service al puerto asignado.",
+    "legacy": "La actualización está lista. Esta versión no puede informar de las instalaciones de agentes. Confirma que todas hayan terminado antes de reiniciar rein.",
     "region": "Aviso de respaldo de WSL",
     "openSettings": "Ajustes de hosts",
     "wslUnavailable": "WSL no está disponible en este equipo, así que rein se inició en Windows.",

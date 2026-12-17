@@ -99,6 +99,8 @@ enum InstallPolicy {
     /// the matching `desktop_version` (checking `active_turns == 0` before
     /// restarting a running daemon).
     InstallOrUpgrade,
+    /// Explicit second action on a staged pre-proof daemon only.
+    ConfirmLegacyRestart,
 }
 
 /// Live status of one WSL distribution, sent to the UI.
@@ -292,11 +294,10 @@ fn resolve_verified_health(
     }
 }
 
-const SERVICE_UNKNOWN: &str =
-    "Cannot verify reind.service. Check systemctl --user status reind.service and retry.";
-const SERVICE_MIGRATION: &str =
-    "After work finishes, use Retry in WSL settings to move reind.service to the assigned port.";
-const BRIDGE_ERROR: &str = "WSL bridge requires Bash 4.3+ with /dev/tcp and readable procfs";
+const SERVICE_UNKNOWN: &str = "wsl_service_unknown";
+const SERVICE_MIGRATION: &str = "wsl_service_migration";
+const BRIDGE_ERROR: &str = "wsl_bridge_Bash_required";
+const LEGACY_RESTART: &str = "wsl_confirm_legacy_restart";
 
 /// Injectable WSL manager (tested directly with a fake [`WslRunner`]).
 pub struct WslManager {
@@ -796,6 +797,7 @@ impl WslManager {
         port: u16,
         probe: &DistroProbe,
         owner: &OwnedProcess,
+        policy: InstallPolicy,
     ) -> Result<(), String> {
         // The socket inside the distro must have been accepted by this exact
         // process. In particular, the Windows sidecar can shadow port 47800.
@@ -805,22 +807,18 @@ impl WslManager {
         } else {
             local.clone()
         };
-        let Some(installs) = h.running_installs else {
-            return Err(format!(
-                "cannot restart {distro} while daemon health is unknown"
-            ));
-        };
-        if h.active_turns > 0
-            || installs > 0
-            || local.active_turns > 0
-            || local.running_installs.is_some_and(|count| count > 0)
-        {
+        // A pre-proof daemon has no install count. Only the per-row
+        // confirmation can cover that missing count. The accepted socket
+        // must still report zero turns, even after confirmation.
+        let turns = h.active_turns.max(local.active_turns);
+        let installs = h.running_installs.max(local.running_installs).unwrap_or(0);
+        if turns > 0 || installs > 0 {
             if owner.port != port {
                 return Err(SERVICE_MIGRATION.into());
             }
             let reason = format!(
                 "cannot update {distro} while {} turn(s) and {installs} install(s) are active",
-                h.active_turns
+                turns
             );
             let mut inner = self.lock();
             let rt = inner.runtime.entry(distro.to_owned()).or_default();
@@ -828,6 +826,17 @@ impl WslManager {
             rt.health = Some(h);
             rt.probe = Some(probe.clone());
             return Err(reason);
+        }
+        if h.running_installs.is_none() || local.running_installs.is_none() {
+            if local.running_installs.is_some()
+                || h.running_installs.is_some()
+                || !is_version_older(&local.version, &self.desktop_version)
+            {
+                return Err(SERVICE_UNKNOWN.into());
+            }
+            if policy != InstallPolicy::ConfirmLegacyRestart {
+                return Err(LEGACY_RESTART.into());
+            }
         }
         Ok(())
     }
@@ -894,12 +903,12 @@ impl WslManager {
         let has_binary = initial_probe.reind_path.is_some();
         let disk_needs_download = match policy {
             InstallPolicy::StartOnly => !has_binary,
-            InstallPolicy::InstallOrUpgrade => !matches!(
+            InstallPolicy::InstallOrUpgrade | InstallPolicy::ConfirmLegacyRestart => !matches!(
                 initial_probe.reind_version.as_deref(),
                 Some(ver) if !is_version_older(ver, &self.desktop_version)
             ),
         };
-        let serving_needs_restart = policy == InstallPolicy::InstallOrUpgrade
+        let serving_needs_restart = policy != InstallPolicy::StartOnly
             && initial_verified_health
                 .as_ref()
                 .is_some_and(|h| is_version_older(&h.version, &self.desktop_version));
@@ -973,7 +982,7 @@ impl WslManager {
                     if policy == InstallPolicy::StartOnly {
                         return Err(SERVICE_MIGRATION.into());
                     }
-                    self.check_idle(distro, port, &current, owner)?;
+                    self.check_idle(distro, port, &current, owner, policy)?;
                     Some(owner)
                 }
             };
@@ -992,7 +1001,7 @@ impl WslManager {
                 let owned = current.owned_process(port).ok_or_else(|| {
                     format!("could not verify the owner of port {port} in {distro}")
                 })?;
-                self.check_idle(distro, port, &current, &owned)?;
+                self.check_idle(distro, port, &current, &owned, policy)?;
                 self.stop_supervised_one(distro, &owned)?;
                 if !self.wait_for_port_stopped(port, WSL_STOP_WAIT_TIMEOUT) {
                     return Err(format!(
@@ -1941,11 +1950,17 @@ pub async fn wsl_install_distro(
     app: AppHandle,
     state: State<'_, WslState>,
     distro: String,
+    confirm_legacy_restart: Option<bool>,
 ) -> Result<WslStatusSnapshot, String> {
     let manager = state.manager.clone();
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let _ = manager.install_distro(&distro, &|snap| emit_state(&handle, snap));
+        let on_change = |snap: &WslStatusSnapshot| emit_state(&handle, snap);
+        if confirm_legacy_restart == Some(true) {
+            let _ = manager.apply_distro(&distro, InstallPolicy::ConfirmLegacyRestart, &on_change);
+        } else {
+            let _ = manager.install_distro(&distro, &on_change);
+        }
         manager.snapshot()
     })
     .await
@@ -3358,6 +3373,60 @@ mod tests {
     }
 
     #[test]
+    fn legacy_update_requires_confirmation_and_a_fresh_idle_owner() {
+        let runner = FakeWslRunner::new(sample_distros());
+        let name = "rein-test-1";
+        runner.systemd.lock().unwrap().insert(name.into());
+        runner
+            .installed
+            .lock()
+            .unwrap()
+            .insert(name.into(), "2.6.0".into());
+        runner
+            .distro_listeners
+            .lock()
+            .unwrap()
+            .insert(name.into(), RunningFake::new(47800, 1234, "2.6.0"));
+        runner.legacy.store(true, Ordering::SeqCst);
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = WslManager::new(
+            runner.clone(),
+            dir.path().join(FILE_NAME),
+            "2.7.0".into(),
+            "PC".into(),
+            true,
+        );
+        assert_eq!(
+            mgr.install_distro(name, &|_| {}).unwrap_err(),
+            LEGACY_RESTART
+        );
+        let confirm = || mgr.apply_distro(name, InstallPolicy::ConfirmLegacyRestart, &|_| {});
+        runner
+            .distro_listeners
+            .lock()
+            .unwrap()
+            .get_mut(name)
+            .unwrap()
+            .active_turns = 1;
+        assert!(confirm().is_err());
+        assert_eq!(runner.distro_listeners.lock().unwrap()[name].pid, 1234);
+        runner
+            .distro_listeners
+            .lock()
+            .unwrap()
+            .get_mut(name)
+            .unwrap()
+            .active_turns = 0;
+        runner.bridge_unavailable.store(true, Ordering::SeqCst);
+        assert!(confirm().is_err());
+        assert_eq!(runner.distro_listeners.lock().unwrap()[name].pid, 1234);
+        runner.bridge_unavailable.store(false, Ordering::SeqCst);
+        assert_eq!(confirm().unwrap().state, DistroInstallState::Running);
+        assert_eq!(runner.probe_port_health(47801).unwrap().version, "2.7.0");
+        mgr.stop_supervised();
+    }
+
+    #[test]
     fn upgrade_defers_commit_when_turn_or_install_starts_during_download_and_retries_staged() {
         // daemon is idle when download begins, then a
         // phone turn (or harness install) starts DURING the download. Commit
@@ -3449,7 +3518,7 @@ mod tests {
         assert!(
             mgr.install_distro("rein-test-1", &|_| {})
                 .unwrap_err()
-                .contains("health is unknown")
+                .contains(LEGACY_RESTART)
         );
         assert_eq!(runner.probe_port_health(47801).unwrap().version, "2.6.0");
         assert!(mgr.connect_endpoint("rein-test-1", &|_| {}).is_ok());

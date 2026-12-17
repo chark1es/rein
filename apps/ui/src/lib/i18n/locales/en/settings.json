@@ -1888,6 +1888,7 @@
     "restartTitle": "Restart to apply WSL mode",
     "restartDesc": "Relaunch rein so this computer switches to the selected daemon.",
     "restartNow": "Restart now",
+    "confirmRestart": "Restart and update",
     "discoveryFailed": "Could not list WSL distributions. rein will retry automatically.",
     "noDistros": "No user WSL distributions were found.",
     "status": {

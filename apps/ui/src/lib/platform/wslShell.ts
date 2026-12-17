@@ -79,7 +79,7 @@ export type WslStatusSnapshot = {
 export type WslShell = {
   state(): Promise<WslStatusSnapshot>;
   installAll(): Promise<WslStatusSnapshot>;
-  installDistro(distro: string): Promise<WslStatusSnapshot>;
+  installDistro(distro: string, confirmLegacyRestart?: boolean): Promise<WslStatusSnapshot>;
   updateAll(): Promise<WslStatusSnapshot>;
   setWslOnly(enabled: boolean, distro: string | null): Promise<WslStatusSnapshot>;
   relaunch(): Promise<void>;
@@ -124,7 +124,8 @@ export function wslShell(): WslShell | null {
   return {
     state: () => shell.invoke<WslStatusSnapshot>("wsl_state"),
     installAll: () => shell.invoke<WslStatusSnapshot>("wsl_install_all"),
-    installDistro: (distro) => shell.invoke<WslStatusSnapshot>("wsl_install_distro", { distro }),
+    installDistro: (distro, confirmLegacyRestart = false) =>
+      shell.invoke<WslStatusSnapshot>("wsl_install_distro", { distro, confirmLegacyRestart }),
     updateAll: () => shell.invoke<WslStatusSnapshot>("wsl_update_all"),
     setWslOnly: (enabled, distro) =>
       shell.invoke<WslStatusSnapshot>("wsl_set_only", { enabled, distro }),
