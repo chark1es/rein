@@ -116,6 +116,7 @@ describe("WslSection", () => {
   });
 
   it.each([
+    ["wsl_legacy_upgrade", /Update rein in this distribution.*service port/],
     ["wsl_bridge_failed", /Could not verify the connection/],
     ["wsl_bridge_timeout", /connection check timed out/],
   ] as const)(

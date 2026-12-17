@@ -20,6 +20,8 @@ export function useWslDetail() {
         return t("wslFallback.bridgeFailed");
       case "wsl_bridge_timeout":
         return t("wslFallback.bridgeTimeout");
+      case "wsl_legacy_upgrade":
+        return t("wslFallback.legacyUpgrade");
       case "wsl_service_unknown":
         return t("wslFallback.service");
       case "wsl_service_migration":

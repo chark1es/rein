@@ -333,6 +333,7 @@ const SERVICE_MIGRATION: &str = "wsl_service_migration";
 const MISSING_BASH: &str = "wsl_bridge_Bash_required";
 const BRIDGE_ERROR: &str = "wsl_bridge_failed";
 const BRIDGE_TIMEOUT: &str = "wsl_bridge_timeout";
+const LEGACY_UPGRADE: &str = "wsl_legacy_upgrade";
 const LEGACY_RESTART: &str = "wsl_confirm_legacy_restart";
 
 /// Injectable WSL manager (tested directly with a fake [`WslRunner`]).
@@ -883,6 +884,11 @@ impl WslManager {
             return Err(reason);
         }
         if h.running_installs.is_none() || local.running_installs.is_none() {
+            // A same-version pre-proof installer ignores --bind. Even
+            // explicit restart confirmation cannot make it move the unit.
+            if owner.port != port && local.version == self.desktop_version {
+                return Err(LEGACY_UPGRADE.into());
+            }
             if local.running_installs.is_some()
                 || h.running_installs.is_some()
                 || !is_version_older(&local.version, &self.desktop_version)
@@ -3582,6 +3588,56 @@ mod tests {
             }
             mgr.stop_supervised();
         }
+    }
+
+    #[test]
+    fn same_version_legacy_service_needs_an_upgrade_before_port_migration() {
+        let name = "rein-test-1";
+        let runner = FakeWslRunner::new(sample_distros());
+        runner.systemd.lock().unwrap().insert(name.into());
+        runner
+            .installed
+            .lock()
+            .unwrap()
+            .insert(name.into(), "2.7.0".into());
+        runner
+            .distro_listeners
+            .lock()
+            .unwrap()
+            .insert(name.into(), RunningFake::new(47800, 1234, "2.7.0"));
+        runner.legacy.store(true, Ordering::SeqCst);
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = WslManager::new(
+            runner.clone(),
+            dir.path().join(FILE_NAME),
+            "2.7.0".into(),
+            "PC".into(),
+            true,
+        );
+        assert_eq!(
+            mgr.install_distro(name, &|_| {}).unwrap_err(),
+            LEGACY_UPGRADE
+        );
+        assert_eq!(
+            mgr.snapshot().distros[0].error.as_deref(),
+            Some(LEGACY_UPGRADE)
+        );
+        assert_eq!(
+            mgr.apply_distro(name, InstallPolicy::ConfirmLegacyRestart, &|_| {})
+                .unwrap_err(),
+            LEGACY_UPGRADE
+        );
+        assert_eq!(runner.distro_listeners.lock().unwrap()[name].pid, 1234);
+        assert!(
+            !runner
+                .scripts_run
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, script)| script.contains("service install")
+                    || script.contains("restart reind.service"))
+        );
+        mgr.stop_supervised();
     }
 
     #[test]

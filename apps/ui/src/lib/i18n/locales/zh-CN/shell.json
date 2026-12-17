@@ -724,6 +724,7 @@
     "bridge": "请安装支持 /dev/tcp 的 Bash 4.3 或更高版本，并检查 /proc 的访问权限。",
     "bridgeFailed": "无法验证与此发行版中的 rein 的连接。请检查对 /proc 的访问权限，然后重试。",
     "bridgeTimeout": "WSL 连接检查超时。请重试。",
+    "legacyUpgrade": "请将此发行版中的 rein 更新到支持更改服务端口的较新版本，然后选择重试。",
     "service": "请在此发行版中运行 systemctl --user status reind.service 检查状态，然后重试。",
     "migrate": "工作完成后，在 WSL 设置中选择重试，将 reind.service 移至分配的端口。",
     "legacy": "更新已就绪。此版本无法报告代理工具的安装状态。请确认所有安装均已完成后再重启 rein。",
