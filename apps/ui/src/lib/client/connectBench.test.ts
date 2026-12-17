@@ -123,6 +123,16 @@ class DelayedMockTransport implements Transport {
   }
 }
 
+const EMPTY_FILTER = {
+  tabs: [],
+  host: null,
+  harness: null,
+  search: null,
+  include_snoozed: false,
+  include_children: false,
+  include_side_chats: false,
+};
+
 describe.skipIf(!ENABLED)("ReinClient connect timing benchmark", () => {
   it("measures initial connect and socket-drop reconnect at 50ms one-way RTT", async () => {
     const runs = Number(process.env.REIN_BENCH_RUNS ?? "20");
@@ -152,7 +162,10 @@ describe.skipIf(!ENABLED)("ReinClient connect timing benchmark", () => {
         new Promise<void>((resolve) => {
           client.onReady(() => resolve());
         }),
-        client.request({ type: "list_threads", filter: {} }, { pipelineAfterHello: true }),
+        client.request(
+          { type: "list_threads", filter: EMPTY_FILTER },
+          { pipelineAfterHello: true },
+        ),
       ]);
       initialSamples.push(performance.now() - t0);
       client.stop();
@@ -163,12 +176,13 @@ describe.skipIf(!ENABLED)("ReinClient connect timing benchmark", () => {
     // 2. Socket drop -> reconnect -> ready + list_threads (independent drops)
     const reconnectSamples: number[] = [];
     for (let i = 0; i < runs; i += 1) {
-      let currentTransport: DelayedMockTransport | null = null;
+      const ref: { transport: DelayedMockTransport | null } = { transport: null };
       const client = new ReinClient({
         url: "ws://127.0.0.1:1/ws",
         transportFactory: () => {
-          currentTransport = new DelayedMockTransport(oneWayMs);
-          return currentTransport;
+          const next = new DelayedMockTransport(oneWayMs);
+          ref.transport = next;
+          return next;
         },
         device: {
           device_id: "dev_bench",
@@ -190,10 +204,13 @@ describe.skipIf(!ENABLED)("ReinClient connect timing benchmark", () => {
       const readyAgain = new Promise<void>((resolve) => {
         onNextReady = resolve;
       });
-      currentTransport?.dropNow();
+      ref.transport?.dropNow();
       await Promise.all([
         readyAgain,
-        client.request({ type: "list_threads", filter: {} }, { pipelineAfterHello: true }),
+        client.request(
+          { type: "list_threads", filter: EMPTY_FILTER },
+          { pipelineAfterHello: true },
+        ),
       ]);
       reconnectSamples.push(performance.now() - t0);
       client.stop();

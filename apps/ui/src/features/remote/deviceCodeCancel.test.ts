@@ -82,24 +82,25 @@ describe("cancelling a device-code sign-in", () => {
   });
 
   it("ignores a slow startDeviceGrant that resolves after cancel", async () => {
-    let resolveStart: ((value: unknown) => void) | null = null;
+    type StartResp = Awaited<ReturnType<typeof startDeviceGrant>>;
+    const gate: { resolve: ((value: StartResp) => void) | null } = { resolve: null };
     vi.mocked(startDeviceGrant).mockImplementationOnce(
       () =>
-        new Promise((resolve) => {
-          resolveStart = resolve;
-        }) as ReturnType<typeof startDeviceGrant>,
+        new Promise<StartResp>((resolve) => {
+          gate.resolve = resolve;
+        }),
     );
     const pending = signInWithDeviceCode("orbit");
     await vi.advanceTimersByTimeAsync(0);
-    expect(resolveStart).not.toBeNull();
+    expect(gate.resolve).not.toBeNull();
     cancelLogin();
-    resolveStart?.({
+    gate.resolve?.({
       grant_id: "grant_late",
       user_code: "LATE-CODE",
       verification_uri: "https://id.example/device",
       verification_uri_complete: "https://id.example/device?user_code=LATE-CODE",
-      expires_in: 600,
-      interval: 1,
+      expires_in: 600n,
+      interval: 1n,
     });
     expect(await pending).toBeNull();
     await vi.advanceTimersByTimeAsync(5_000);

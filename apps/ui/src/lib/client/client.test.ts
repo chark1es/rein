@@ -3828,9 +3828,8 @@ describe("connect pipelining (ADR-163)", () => {
     client.start();
     const info = await ready;
     const subscribes = transports[0]?.sent.filter((frame) => frame.body.type === "subscribe") ?? [];
-    expect(subscribes.length).toBe(2);
-    expect(subscribes[0]?.body).toMatchObject({ since_seq: 42 });
-    expect(subscribes[1]?.body).toMatchObject({ since_seq: null });
+    expect(subscribes.length).toBe(1);
+    expect(subscribes[0]?.body).toMatchObject({ since_seq: null });
     expect(info.journalId).toBe("jrn_new");
     expect(info.resumedFrom).toBeNull();
     client.stop();

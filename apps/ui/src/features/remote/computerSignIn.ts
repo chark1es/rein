@@ -195,7 +195,7 @@ export function createComputerSignIn(deps: ComputerSignInDeps): ComputerSignIn {
       const pollSteps = [200, 500, SIGN_IN_POLL_MS];
       let pollIndex = 0;
       while (deps.now() < deadline) {
-        const waitMs = pollSteps[Math.min(pollIndex, pollSteps.length - 1)];
+        const waitMs = pollSteps[Math.min(pollIndex, pollSteps.length - 1)] ?? SIGN_IN_POLL_MS;
         pollIndex += 1;
         await settle(deps.delay(waitMs));
         let status: RelayLinkStatus | null;

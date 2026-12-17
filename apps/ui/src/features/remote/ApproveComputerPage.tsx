@@ -96,13 +96,12 @@ export function ApproveComputerPage() {
     try {
       const client = currentConnectClient() ?? (await loadConnectClient());
       if (!client) throw new RemoteFailure({ kind: "connectStatus", params: { status: 401 } });
-      const approved = await approve(client, grant.user_code);
+      const approvedMachineId = await approve(client, grant.user_code);
       if (!mounted.current || seq !== requestSeq.current) return;
       void refreshMachines();
       // `reind up` finishes its relay dial shortly after approval lands; follow
       // up a few bounded times so the new computer appears connected without a
       // reload, stopping as soon as it is already online.
-      const approvedMachineId = approved.device?.machine_id ?? null;
       for (const timer of followUpTimers.current) clearTimeout(timer);
       followUpTimers.current = [800, 2_000, 4_000].map((delayMs) =>
         setTimeout(() => {

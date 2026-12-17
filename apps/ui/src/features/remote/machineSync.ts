@@ -251,8 +251,8 @@ export function syncMachines(): void {
   const own = ownMachineId();
   const localAnswered =
     app.focus === LOCAL_MACHINE
-      ? app.connection.status === "online"
-      : app.elsewhere[LOCAL_MACHINE]?.connection.status === "online";
+      ? app.connection?.status === "online"
+      : app.elsewhere?.[LOCAL_MACHINE]?.connection?.status === "online";
   if (local && own === null && hasLocalDaemon() && !waitedForOwn && !localAnswered) {
     ownTimer ??= setTimeout(() => {
       waitedForOwn = true;

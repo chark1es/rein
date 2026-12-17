@@ -662,13 +662,13 @@ describe("a desktop that waits for approval (ADR-121)", () => {
   });
 
   it("starts a fresh attempt when replace=true is requested during an in-flight non-replacing run", async () => {
-    let releaseFirst: (() => void) | null = null;
+    const gate: { release: (() => void) | null } = { release: null };
     const relayStatus = vi
       .fn()
       .mockImplementationOnce(
         () =>
           new Promise((resolve) => {
-            releaseFirst = () => resolve(status({ state: "not_signed_in" }));
+            gate.release = () => resolve(status({ state: "not_signed_in" }));
           }),
       )
       .mockResolvedValueOnce(status({ state: "not_signed_in" }))
@@ -681,7 +681,7 @@ describe("a desktop that waits for approval (ADR-121)", () => {
     const second = runner.run({ replace: true });
     expect(second).not.toBe(first);
 
-    releaseFirst?.();
+    gate.release?.();
     const [firstResult, secondResult] = await Promise.all([first, second]);
     expect(firstResult).toBe("stale");
     expect(secondResult).toBe("done");

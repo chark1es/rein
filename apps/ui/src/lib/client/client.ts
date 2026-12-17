@@ -1869,34 +1869,25 @@ export class ReinClient {
         { timeoutMs: 6_000 },
       );
 
-      // Pipeline `subscribe` immediately behind `hello` when its parameters are
-      // already known (no unprobed `followedThreads` filter and no unsettled
-      // `cursorSeed`). The daemon processes WebSocket frames strictly in order,
-      // so both complete in one RTT even against 2.7.0 daemons (ADR-163).
+      // Pipeline `subscribe` immediately behind `hello` when there is no
+      // non-zero cursor to check against `hello.journal_id` (ADR-094) and no
+      // unprobed `followedThreads` filter. Reset `snapshotRequired` before
+      // sending so an immediate pipelined `subscribed` response is never
+      // clobbered after `await helloPromise` (ADR-163).
+      this.snapshotRequired = false;
       let pipelinedSubscribe: {
         promise: Promise<ResponseOf<"subscribe">>;
-        resumeFrom: number;
-        expectedJournalId: string | null;
-        usedSeed: boolean;
         followedThreads: string[] | null;
       } | null = null;
 
+      const hasExistingCursor = Math.max(this.lastSeq, this.ackSeq) > 0;
+      const hasPendingSeed =
+        this.cursorSeed !== null &&
+        (!this.cursorSeedState.settled || (this.cursorSeedState.value?.seq ?? 0) > 0);
       const canPipelineSubscribe =
-        (!this.followedThreads || this.everReady) &&
-        (this.cursorSeed === null || this.cursorSeedState.settled);
+        !hasExistingCursor && !hasPendingSeed && (!this.followedThreads || this.everReady);
 
       if (canPipelineSubscribe && this.transport === transport && this.socketOpen) {
-        let resumeFrom = Math.max(this.lastSeq, this.ackSeq);
-        let expectedJournalId = this.journalId;
-        let usedSeed = false;
-        if (resumeFrom === 0 && this.cursorSeed !== null && this.cursorSeedState.settled) {
-          const saved = this.cursorSeedState.value;
-          if (saved && saved.seq > 0) {
-            resumeFrom = saved.seq;
-            expectedJournalId = saved.journalId;
-            usedSeed = true;
-          }
-        }
         const followedThreads =
           this.everReady && this.threadWatchSupported && this.followedThreads
             ? [...this.followedThreads()].sort()
@@ -1905,7 +1896,7 @@ export class ReinClient {
           {
             type: "subscribe",
             topics: this.options.topics ?? ["all"],
-            since_seq: resumeFrom > 0 ? resumeFrom : null,
+            since_seq: null,
             accepts_snapshot: true,
             ...(followedThreads ? { thread_ids: followedThreads } : {}),
           },
@@ -1915,9 +1906,6 @@ export class ReinClient {
         void promise.catch(() => undefined);
         pipelinedSubscribe = {
           promise,
-          resumeFrom,
-          expectedJournalId,
-          usedSeed,
           followedThreads,
         };
       }
@@ -1976,7 +1964,6 @@ export class ReinClient {
         journalChanged = true;
       }
       if (journalId !== null) this.journalId = journalId;
-      this.snapshotRequired = false;
       // The cursor the daemon accepted and replayed from on this socket; null
       // for a live-edge start, a refused or timed-out subscribe, or a skip.
       let resumedFrom: number | null = null;
@@ -2006,8 +1993,8 @@ export class ReinClient {
         const seed = this.cursorSeed;
         this.cursorSeed = null;
 
-        // Check whether the pipelined subscribe's assumptions still match what
-        // `hello` reported (journal id and `thread_watch` support).
+        // Check whether the pipelined subscribe's `thread_watch` filter still
+        // matches what `hello` reported.
         const desiredFollowed =
           this.threadWatchSupported && this.followedThreads
             ? [...this.followedThreads()].sort()
@@ -2015,18 +2002,11 @@ export class ReinClient {
         const pipelinedMatches =
           pipelinedSubscribe !== null &&
           !journalChanged &&
-          (pipelinedSubscribe.resumeFrom === 0 ||
-            !pipelinedSubscribe.usedSeed ||
-            (journalId !== null && journalId === pipelinedSubscribe.expectedJournalId)) &&
           JSON.stringify(pipelinedSubscribe.followedThreads) === JSON.stringify(desiredFollowed);
 
         let answer: ResponseOf<"subscribe">;
         if (pipelinedSubscribe && pipelinedMatches) {
-          if (pipelinedSubscribe.usedSeed && pipelinedSubscribe.resumeFrom > 0) {
-            this.lastSeq = pipelinedSubscribe.resumeFrom;
-            this.ackSeq = pipelinedSubscribe.resumeFrom;
-          }
-          resumeFrom = pipelinedSubscribe.resumeFrom;
+          resumeFrom = 0;
           followedThreads = pipelinedSubscribe.followedThreads;
           answer = await pipelinedSubscribe.promise;
         } else {
