@@ -10,7 +10,12 @@
  * behaviour unchanged.
  */
 import { type DragEvent, useEffect, useId, useRef, useState } from "react";
-import { DROP_WINDOW_MS, duplicateDrop, registerNativeDropTarget } from "@/features/wsl/nativeDrop";
+import {
+  DROP_WINDOW_MS,
+  duplicateDrop,
+  registerNativeDropTarget,
+  withoutNativeFolders,
+} from "@/features/wsl/nativeDrop";
 import { isWindowsPath, translateWindowsPathForWsl } from "@/features/wsl/wslPaths";
 import { wslShell } from "@/lib/platform/wslShell";
 
@@ -218,17 +223,11 @@ export function useFileDrop(
           if (!duplicateDrop(dropId, droppedPaths))
             options.onDropPaths(droppedPaths.map(formatDroppedPath));
         } else {
-          const empty = files.filter((file) => !file.size && !file.type);
-          if (
-            !empty.length ||
-            duplicateDrop(
-              dropId,
-              empty.map((file) => file.name),
-              false,
-              false,
-            )
-          )
-            return;
+          const empty = withoutNativeFolders(
+            dropId,
+            files.filter((file) => !file.size && !file.type),
+          );
+          if (!empty.length) return;
           if (!acceptsPaths || !wslShell()?.onNativeDrop) addFiles(empty);
           else
             for (const file of empty) {

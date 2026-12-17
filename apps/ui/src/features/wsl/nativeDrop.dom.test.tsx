@@ -50,17 +50,23 @@ it.each([true, false])(
     );
     const editor = screen.getByLabelText("Ubuntu");
     document.elementFromPoint = () => editor;
-    const native = (name: string, isDir: boolean) =>
-      drop([], [{ path: `C:\\Users\\${name}`, isDir, x: 20, y: 10 }]);
-    const dom = (name: string) =>
-      fireEvent.drop(editor, {
-        dataTransfer: { types: ["Files"], files: [new File([], name)], getData: () => "" },
-      });
-    if (nativeFirst) native("My Project", true);
-    dom("My Project");
-    if (!nativeFirst) native("My Project", true);
-    dom(".gitkeep");
-    native(".gitkeep", false);
+    const native = () =>
+      drop(
+        [],
+        [
+          { path: "C:\\Users\\My Project", isDir: true, x: 20, y: 10 },
+          { path: "C:\\Users\\.gitkeep", isDir: false, x: 20, y: 10 },
+        ],
+      );
+    if (nativeFirst) native();
+    fireEvent.drop(editor, {
+      dataTransfer: {
+        types: ["Files"],
+        files: [new File([], "My Project"), new File([], ".gitkeep")],
+        getData: () => "",
+      },
+    });
+    if (!nativeFirst) native();
     vi.advanceTimersByTime(500);
     expect(other).not.toHaveBeenCalled();
     expect(insert).toHaveBeenCalledExactlyOnceWith(["'/mnt/c/Users/My Project'"]);

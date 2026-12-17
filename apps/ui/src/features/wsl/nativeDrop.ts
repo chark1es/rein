@@ -7,7 +7,7 @@ let unsubscribe: (() => void) | undefined;
 let last: { id: string; names: string[]; native: boolean; at: number } | undefined;
 export const DROP_WINDOW_MS = 250;
 
-export function duplicateDrop(id: string, paths: string[], native = false, record = true): boolean {
+export function duplicateDrop(id: string, paths: string[], native = false): boolean {
   const names = paths.map((path) => path.split(/[\\/]/).pop() ?? "");
   const at = Date.now();
   if (
@@ -20,8 +20,23 @@ export function duplicateDrop(id: string, paths: string[], native = false, recor
     last = undefined;
     return true;
   }
-  if (record) last = { id, names, native, at };
+  last = { id, names, native, at };
   return false;
+}
+
+// When native arrives first, only discard directory placeholders. The same
+// gesture can also contain genuine empty files that still need attaching.
+export function withoutNativeFolders(id: string, files: File[]) {
+  if (!last?.native || last.id !== id || Date.now() - last.at >= DROP_WINDOW_MS) return files;
+  const names = [...last.names];
+  const remaining = files.filter((file) => {
+    const index = names.indexOf(file.name);
+    if (index === -1) return true;
+    names.splice(index, 1);
+    return false;
+  });
+  if (remaining.length !== files.length) last = undefined;
+  return remaining;
 }
 
 export function registerNativeDropTarget(id: string, onDrop: (entries: NativeDropEntry[]) => void) {
