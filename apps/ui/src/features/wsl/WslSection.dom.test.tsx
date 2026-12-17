@@ -111,7 +111,7 @@ describe("WslSection", () => {
     setWslShellForTests(shell);
     render(<WslSection />);
     expect((await screen.findByRole("alert")).textContent).toMatch(/retry/i);
-    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Refresh/ }));
     expect(shell.state).toHaveBeenCalledTimes(2);
   });
 

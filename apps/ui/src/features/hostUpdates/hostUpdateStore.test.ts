@@ -24,8 +24,8 @@ const app = vi.hoisted(() => ({
   /** Holds on this app's restart. */
   held: 0,
   order: [] as string[],
-  /** The page's own client is an encrypted one (a saved remote). */
   wslPrimary: null as string | null,
+  /** The page's own client is an encrypted one (a saved remote). */
   secure: false,
   daemonMachineId: null as string | null,
   /** The page's own client is connected, to a daemon on this version. */

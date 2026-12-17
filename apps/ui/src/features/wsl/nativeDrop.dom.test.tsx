@@ -56,13 +56,21 @@ it.each([true, false])(
         [
           { path: "C:\\Users\\My Project", isDir: true, x: 20, y: 10 },
           { path: "C:\\Users\\.gitkeep", isDir: false, x: 20, y: 10 },
+          { path: "C:\\Users\\hello.txt", isDir: false, x: 20, y: 10 },
         ],
       );
-    if (nativeFirst) native();
+    if (nativeFirst) {
+      native();
+      vi.advanceTimersByTime(100);
+    }
     fireEvent.drop(editor, {
       dataTransfer: {
         types: ["Files"],
-        files: [new File([], "My Project"), new File([], ".gitkeep")],
+        files: [
+          new File([], "My Project"),
+          new File([], ".gitkeep"),
+          new File(["hello"], "hello.txt"),
+        ],
         getData: () => "",
       },
     });
@@ -70,7 +78,10 @@ it.each([true, false])(
     vi.advanceTimersByTime(500);
     expect(other).not.toHaveBeenCalled();
     expect(insert).toHaveBeenCalledExactlyOnceWith(["'/mnt/c/Users/My Project'"]);
-    expect(attach).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ name: ".gitkeep" })]);
+    expect(attach).toHaveBeenCalledExactlyOnceWith([
+      expect.objectContaining({ name: ".gitkeep" }),
+      expect.objectContaining({ name: "hello.txt", size: 5 }),
+    ]);
   },
 );
 
