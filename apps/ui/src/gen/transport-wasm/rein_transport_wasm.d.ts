@@ -91,6 +91,11 @@ export class SecureTransport {
      */
     resume_token_hex(): string;
     /**
+     * Seeds a path's initial smoothed RTT from an out-of-band estimate
+     * (e.g. the browser `/secure?hs=` WebSocket upgrade span, ADR-178).
+     */
+    seed_path_rtt(index: number, sample_ms: number): void;
+    /**
      * Queues one application frame.
      */
     send(bytes: Uint8Array | number[], binary: boolean, now_ms: number): void;
@@ -186,6 +191,7 @@ export interface InitOutput {
     readonly securetransport_redial_now: (a: number, b: number) => void;
     readonly securetransport_remove_path: (a: number, b: number, c: number) => [number, number];
     readonly securetransport_resume_token_hex: (a: number) => [number, number];
+    readonly securetransport_seed_path_rtt: (a: number, b: number, c: number) => [number, number];
     readonly securetransport_send: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly securetransport_start: (a: number, b: number) => [number, number];
     readonly securetransport_status_json: (a: number) => [number, number];

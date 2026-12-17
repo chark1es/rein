@@ -218,6 +218,18 @@ export class SecureTransport {
         }
     }
     /**
+     * Seeds a path's initial smoothed RTT from an out-of-band estimate
+     * (e.g. the browser `/secure?hs=` WebSocket upgrade span, ADR-178).
+     * @param {number} index
+     * @param {number} sample_ms
+     */
+    seed_path_rtt(index, sample_ms) {
+        const ret = wasm.securetransport_seed_path_rtt(this.__wbg_ptr, index, sample_ms);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * Queues one application frame.
      * @param {Uint8Array | number[]} bytes
      * @param {boolean} binary

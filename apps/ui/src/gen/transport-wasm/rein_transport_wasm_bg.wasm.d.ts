@@ -25,6 +25,7 @@ export const securetransport_receive: (a: number, b: number, c: number, d: numbe
 export const securetransport_redial_now: (a: number, b: number) => void;
 export const securetransport_remove_path: (a: number, b: number, c: number) => [number, number];
 export const securetransport_resume_token_hex: (a: number) => [number, number];
+export const securetransport_seed_path_rtt: (a: number, b: number, c: number) => [number, number];
 export const securetransport_send: (a: number, b: number, c: number, d: number, e: number) => [number, number];
 export const securetransport_start: (a: number, b: number) => [number, number];
 export const securetransport_status_json: (a: number) => [number, number];

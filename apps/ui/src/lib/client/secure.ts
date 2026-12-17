@@ -990,6 +990,7 @@ export class SecureTransport implements Transport {
       }
     }
 
+    const dialStarted = nowMs();
     let socket: WebSocket;
     try {
       socket = new WebSocket(dialUrl);
@@ -1027,6 +1028,13 @@ export class SecureTransport implements Transport {
         this.sendRelayOpen(index, socket);
       }
       if (upgradeHandshake) {
+        // Message 2 can arrive in the same flight as the upgrade, so
+        // timing from onopen would give a near-zero sample. Browsers hide
+        // TCP/TLS timings. Estimate one RTT from TCP + upgrade (+ TLS 1.3)
+        // until the engine has authenticated ping samples.
+        const flights = dialUrl.startsWith("wss:") ? 3 : 2;
+        const estimate = Math.max(1, Math.round((nowMs() - dialStarted) / flights));
+        this.wasm?.seed_path_rtt(index, estimate);
         // Harmless 2.7.0 fallback: an older daemon ignores `?hs=` and expects
         // message 1 as the first binary frame; a newer daemon drops this one
         // duplicate after already sending message 2 behind `101`.
