@@ -13,8 +13,9 @@ When the Windows desktop app starts, it checks whether WSL is installed (`WSLSer
 
 Internal container and VM helper distributions are skipped automatically (`docker-desktop`,
 `docker-desktop-data`, `rancher-desktop*`, `podman-machine*`). Refreshing the list never boots a
-stopped distribution that rein does not already manage. If WSL becomes unavailable or the list
-cannot load, rein retries automatically with a delay of up to 30 seconds. You can also choose
+stopped distribution that rein does not already manage. If a check times out or the list cannot
+load, rein retries automatically with a delay of up to 30 seconds. If WSL is absent or the list
+is empty, automatic checks stop. You can also choose
 **Refresh** in Settings → Hosts → WSL.
 
 ## Installing rein in every WSL distribution
@@ -48,20 +49,29 @@ For each distribution, rein runs as that distribution's default user without `su
      port such as 47800, rein checks the running service before moving it to its assigned port.
      Finish any turns and harness installs, then choose **Retry**. If rein cannot identify the
      service, check `systemctl --user status reind.service` in that distribution.
-   - Where `systemd` is not running, the desktop supervises `reind serve` with periodic health
-     checks. Before sending either `SIGTERM` or `SIGKILL`, rein checks the launch record, PID,
-     start time, executable, command and listening socket. If ownership is unclear, it leaves
-     the process running.
-   - Healthy checks run over loopback without starting a shell. A single missed check gets a
-     second attempt before rein disconnects sessions. Repeated failures slow retries
+   - The original 2.7.0 service installer ignores the port setting. If that service uses 47800
+     and the desktop also runs 2.7.0, retrying the same installer cannot move it. Once work
+     finishes, update rein in the distribution to a newer release that supports changing the
+     service port, then choose **Retry**. You can also update the desktop to a newer release
+     and use **Install rein in WSL** to stage the upgrade.
+   - Where `systemd` is not running, or the user manager is unreachable and there is no existing
+     service unit, the desktop supervises `reind serve` with periodic health checks. Before
+     sending either `SIGTERM` or `SIGKILL`, rein checks the launch record, PID, start time,
+     executable, command and listening socket. If ownership is unclear, it leaves the process
+     running.
+   - Healthy checks run over loopback without starting a shell. A timeout blocks that connection
+     attempt. Rein confirms the failure before disconnecting other sessions, including during
+     **Refresh**. An identity mismatch disconnects sessions immediately. Repeated failures slow retries
      to once every 30 seconds. Thirty seconds of continuous health or **Retry** resets the delay.
 6. **Connect and sign in.** For every connection and reconnection the desktop opens a socket
    inside the selected distribution and checks that the installed `reind` accepted it before
    sending credentials. This needs Bash 4.3+ with `/dev/tcp`, readable Linux `/proc`, `awk` and
    standard command-line tools including GNU `readlink`. Rein tests the bridge before showing
-   **Running** or using a distribution as this computer. If Bash is missing, install it in that
-   distribution and choose **Retry**. The WebView gets a one-use connection
-   key. The daemon token stays out of the WebView and off Windows loopback. When you are
+   **Running** or using a distribution as this computer. If the daemon restarts and the bridge
+   rejects the old process, the next connection attempt checks the new process automatically.
+   If Bash is missing, install it in that distribution and choose **Retry**. The WebView gets a
+   one-use connection key. The daemon token stays out of the WebView and off Windows loopback.
+   When you are
    signed in to rein-connect (including if you installed from Welcome before signing in, or once a
    waiting device is approved), the desktop signs each verified WSL daemon in to your account
    without a code (ADR-096), binding approval to the active client, the distro-side probed

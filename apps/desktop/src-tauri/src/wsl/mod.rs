@@ -229,6 +229,8 @@ struct DistroRuntime {
     health: Option<HealthInfo>,
     /// Exact Linux process identity owned by rein for fail-closed shutdown.
     owned_process: Option<OwnedProcess>,
+    recheck_owner: bool,
+    dial_missed: bool,
     /// True only when Windows loopback verified THIS distro's `reind` (via
     /// HMAC `/loopback-proof`, or legacy `/healthz` + `/proc` owner fallback on
     /// HTTP 404) AND both token and journal id are non-empty.
@@ -260,43 +262,78 @@ struct Inner {
     keepalives: BTreeMap<String, Child>,
 }
 
+impl Inner {
+    fn discovery_unavailable(&mut self, available: Option<bool>, now: Instant) {
+        self.seen_wsl |= available == Some(true);
+        self.available = false;
+        self.discovered.clear();
+        if available == Some(false) {
+            self.discovery.reset();
+        } else {
+            self.discovery.record_attempt(now);
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum HealthFailure {
+    Unreachable,
+    Invalid,
+}
+
 /// Verify a health observation for a known distro process. A legacy response
 /// may establish liveness but is never sufficient to authorize a restart.
 fn resolve_verified_health(
     runner: &dyn WslRunner,
     port: u16,
     probe: &DistroProbe,
-) -> Option<HealthInfo> {
+) -> Result<HealthInfo, HealthFailure> {
     let token = probe
         .token
         .as_deref()
         .map(str::trim)
-        .filter(|tok| !tok.is_empty())?;
+        .filter(|tok| !tok.is_empty())
+        .ok_or(HealthFailure::Invalid)?;
     let journal = probe
         .journal_id
         .as_deref()
         .map(str::trim)
-        .filter(|jid| !jid.is_empty())?;
-    probe.owned_process(port)?;
+        .filter(|jid| !jid.is_empty())
+        .ok_or(HealthFailure::Invalid)?;
+    probe.owned_process(port).ok_or(HealthFailure::Invalid)?;
     match runner.verify_loopback_proof(port, token, journal) {
-        ProofOutcome::Verified(health) => Some(health),
+        ProofOutcome::Verified(health) => Ok(health),
         // Legacy fallback only when `/loopback-proof` returned HTTP 404.
         ProofOutcome::Unsupported => {
-            let mut health = runner.probe_port_health(port)?;
+            let mut health = runner
+                .probe_port_health(port)
+                .ok_or(HealthFailure::Unreachable)?;
             // The legacy /healthz response is useful for liveness only.
             // A shadow listener cannot authorize interrupting real work.
             health.running_installs = None;
-            Some(health)
+            Ok(health)
         }
         // Any failed proof (e.g. Windows process shadowing the same port in
         // NAT mode) MUST fail closed even when Linux `listening_pid` is set!
-        ProofOutcome::Failed => None,
+        ProofOutcome::Failed => Err(HealthFailure::Invalid),
+        ProofOutcome::Unreachable => Err(HealthFailure::Unreachable),
+    }
+}
+
+fn confirmed_health(runner: &dyn WslRunner, port: u16, probe: &DistroProbe) -> Option<HealthInfo> {
+    let check = || resolve_verified_health(runner, port, probe);
+    match check() {
+        Err(HealthFailure::Unreachable) => check().ok(),
+        result => result.ok(),
     }
 }
 
 const SERVICE_UNKNOWN: &str = "wsl_service_unknown";
 const SERVICE_MIGRATION: &str = "wsl_service_migration";
-const BRIDGE_ERROR: &str = "wsl_bridge_Bash_required";
+const MISSING_BASH: &str = "wsl_bridge_Bash_required";
+const BRIDGE_ERROR: &str = "wsl_bridge_failed";
+const BRIDGE_TIMEOUT: &str = "wsl_bridge_timeout";
+const LEGACY_UPGRADE: &str = "wsl_legacy_upgrade";
 const LEGACY_RESTART: &str = "wsl_confirm_legacy_restart";
 
 /// Injectable WSL manager (tested directly with a fake [`WslRunner`]).
@@ -319,7 +356,7 @@ impl WslManager {
         signed_release: bool,
     ) -> Self {
         let config = load_from(&config_path);
-        let available = runner.is_available();
+        let available = runner.is_available() == Some(true);
         Self {
             runner,
             config_path,
@@ -362,7 +399,9 @@ impl WslManager {
 
     fn refresh_at(&self, now: Instant) -> WslStatusSnapshot {
         let available = self.runner.is_available();
-        let discovered = available.then(|| self.runner.list_distros()).transpose();
+        let discovered = (available == Some(true))
+            .then(|| self.runner.list_distros())
+            .transpose();
         let discovered = match discovered {
             Ok(Some(list)) => list,
             failure => {
@@ -370,10 +409,7 @@ impl WslManager {
                     diagnostics::warn(&format!("could not list WSL distributions: {error}"));
                 }
                 let mut inner = self.lock();
-                inner.seen_wsl |= available;
-                inner.available = false;
-                inner.discovery.record_attempt(now);
-                inner.discovered.clear();
+                inner.discovery_unavailable(available, now);
                 return self.build_snapshot(&inner);
             }
         };
@@ -402,32 +438,33 @@ impl WslManager {
             // stopped distro just because an unrelated process answers on its
             // saved port!
             let probe = if distro.running {
-                self.probe_distro(&distro.name, port).ok()
+                self.probe_distro_with_retry(&distro.name, port).ok()
             } else {
                 None
             };
-            let verified_health = match (port, probe.as_ref()) {
-                (Some(p), Some(pr)) => resolve_verified_health(self.runner.as_ref(), p, pr),
-                _ => None,
+            let (health, error) = match (port, probe.as_ref()) {
+                (Some(_), Some(pr)) if pr.missing_bash => (None, Some(MISSING_BASH)),
+                (Some(p), Some(pr)) => {
+                    let health = confirmed_health(self.runner.as_ref(), p, pr);
+                    if let (Some(health), Some(owner)) = (health, pr.owned_process(p)) {
+                        let check = || self.bridge_health(&distro.name, &owner);
+                        match check().or_else(|_| check()) {
+                            Ok(_) => (Some(health), None),
+                            Err(error) => (None, Some(error)),
+                        }
+                    } else {
+                        (None, None)
+                    }
+                }
+                _ => (None, None),
             };
-            let bridge_failed = verified_health.is_some()
-                && probe
-                    .as_ref()
-                    .and_then(|p| p.owned_process(port?))
-                    .is_none_or(|owner| self.bridge_health(&distro.name, &owner).is_err());
-            results.push((
-                distro.name,
-                verified_health.filter(|_| !bridge_failed),
-                probe,
-                port,
-                bridge_failed,
-            ));
+            results.push((distro.name, health, probe, port, error));
         }
 
         let now = Instant::now();
         let mut inner = self.lock();
         let mut config_dirty = false;
-        for (name, health, probe, port, bridge_failed) in results {
+        for (name, health, probe, port, bridge_error) in results {
             let verified = health.is_some();
             if inner.runtime.get(&name).is_some_and(|r| r.installing)
                 || inner
@@ -454,14 +491,20 @@ impl WslManager {
                 }
             }
             let rt = inner.runtime.entry(name).or_default();
-            if bridge_failed {
-                rt.error = Some(BRIDGE_ERROR.into());
-            } else if verified && rt.error.as_deref() == Some(BRIDGE_ERROR) {
+            if let Some(error) = bridge_error {
+                rt.error = Some(error.into());
+            } else if matches!(
+                rt.error.as_deref(),
+                Some(BRIDGE_ERROR | MISSING_BASH | BRIDGE_TIMEOUT)
+            ) && probe.is_some()
+            {
                 rt.error = None;
             }
             rt.health = health;
             rt.verified_healthy = verified;
             if verified {
+                rt.dial_missed = false;
+                rt.recheck_owner = false;
                 rt.backoff.note_healthy(now);
             } else {
                 rt.backoff.note_unhealthy();
@@ -640,16 +683,26 @@ impl WslManager {
         }
     }
 
-    fn bridge_health(&self, distro: &str, owner: &OwnedProcess) -> Result<HealthInfo, String> {
-        let output = self.runner.run_script(
-            distro,
-            &scripts::build_bridge_health_script(owner),
-            FAST_PROBE_TIMEOUT,
-        )?;
-        if !output.success() {
-            return Err(BRIDGE_ERROR.into());
+    fn bridge_health(
+        &self,
+        distro: &str,
+        owner: &OwnedProcess,
+    ) -> Result<HealthInfo, &'static str> {
+        let output = self
+            .runner
+            .run_script(
+                distro,
+                &scripts::build_bridge_health_script(owner),
+                FAST_PROBE_TIMEOUT,
+            )
+            .map_err(|_| BRIDGE_ERROR)?;
+        if output.timed_out {
+            return Err(BRIDGE_TIMEOUT);
         }
-        runner::parse_healthz_response(&output.stdout).ok_or_else(|| BRIDGE_ERROR.into())
+        if !output.success() {
+            return Err(BRIDGE_ERROR);
+        }
+        runner::parse_healthz_response(&output.stdout).ok_or(BRIDGE_ERROR)
     }
 
     /// Captures the distro's login-shell `PATH` only right before configuring
@@ -757,6 +810,8 @@ impl WslManager {
                 Ok((final_port, probe, health)) => {
                     rt.error = None;
                     rt.verified_healthy = true;
+                    rt.dial_missed = false;
+                    rt.recheck_owner = false;
                     rt.health = Some(health.clone());
                     rt.owned_process = probe.owned_process(*final_port);
                     rt.probe = Some(probe.clone());
@@ -770,7 +825,7 @@ impl WslManager {
                     let _ = self.persist(&cfg);
                 }
                 Err(reason) => {
-                    if reason == BRIDGE_ERROR {
+                    if reason == MISSING_BASH {
                         rt.verified_healthy = false;
                         rt.health = None;
                     }
@@ -803,7 +858,8 @@ impl WslManager {
         // process. In particular, the Windows sidecar can shadow port 47800.
         let local = self.bridge_health(distro, owner)?;
         let h = if owner.port == port {
-            resolve_verified_health(self.runner.as_ref(), port, probe).ok_or(SERVICE_UNKNOWN)?
+            resolve_verified_health(self.runner.as_ref(), port, probe)
+                .map_err(|_| SERVICE_UNKNOWN)?
         } else {
             local.clone()
         };
@@ -828,6 +884,11 @@ impl WslManager {
             return Err(reason);
         }
         if h.running_installs.is_none() || local.running_installs.is_none() {
+            // A same-version pre-proof installer ignores --bind. Even
+            // explicit restart confirmation cannot make it move the unit.
+            if owner.port != port && local.version == self.desktop_version {
+                return Err(LEGACY_UPGRADE.into());
+            }
             if local.running_installs.is_some()
                 || h.running_installs.is_some()
                 || !is_version_older(&local.version, &self.desktop_version)
@@ -851,10 +912,10 @@ impl WslManager {
         // An inconclusive probe cannot authorize install, port changes or restart.
         let initial_probe = self.probe_distro_with_retry(distro, Some(port))?;
         if initial_probe.missing_bash {
-            return Err(BRIDGE_ERROR.into());
+            return Err(MISSING_BASH.into());
         }
         let initial_verified_health =
-            resolve_verified_health(self.runner.as_ref(), port, &initial_probe);
+            resolve_verified_health(self.runner.as_ref(), port, &initial_probe).ok();
         let initial_verified = initial_verified_health.is_some();
 
         // An existing Linux daemon may be busy or shadowed by a Windows
@@ -1030,7 +1091,7 @@ impl WslManager {
         // loopback listener against that distro's identity.
         let final_probe = self.probe_distro_with_retry(distro, Some(port))?;
         let health =
-            resolve_verified_health(self.runner.as_ref(), port, &final_probe).ok_or_else(|| {
+            resolve_verified_health(self.runner.as_ref(), port, &final_probe).map_err(|_| {
                 format!(
                     "listener on 127.0.0.1:{port} failed identity proof for WSL distribution {distro}"
                 )
@@ -1313,13 +1374,14 @@ impl WslManager {
         }
 
         let available = self.runner.is_available();
-        let listed = available.then(|| self.runner.list_distros()).transpose();
+        let listed = (available == Some(true))
+            .then(|| self.runner.list_distros())
+            .transpose();
         let distros = match listed {
             Ok(Some(distros)) => distros,
             _ => {
                 let mut inner = self.lock();
-                inner.discovery.record_attempt(Instant::now());
-                inner.available = false;
+                inner.discovery_unavailable(available, Instant::now());
                 inner.fallback_notice = Some(WslFallbackNotice::WslUnavailable);
                 inner.active_primary_distro = None;
                 let snap = self.build_snapshot(&inner);
@@ -1331,11 +1393,11 @@ impl WslManager {
 
         let target = {
             let mut inner = self.lock();
-            inner.available = available;
+            inner.available = true;
             inner.discovery.reset();
             inner.seen_wsl = true;
             inner.discovered = distros.clone();
-            match resolve_wsl_only_target(available, &inner.config, &distros) {
+            match resolve_wsl_only_target(true, &inner.config, &distros) {
                 Ok(target) => target,
                 Err(notice) => {
                     diagnostics::warn(&format!(
@@ -1493,8 +1555,7 @@ impl WslManager {
             if let Some((probe, previous)) = cached {
                 // A single 800 ms timeout must not invalidate every live socket.
                 // Confirm a miss with a second fresh challenge before recovery.
-                let check = || resolve_verified_health(self.runner.as_ref(), port, &probe);
-                if let Some(health) = check().or_else(check) {
+                if let Some(health) = confirmed_health(self.runner.as_ref(), port, &probe) {
                     if health.version == previous.version && health.uptime_ms >= previous.uptime_ms
                     {
                         if probe.systemd {
@@ -1504,6 +1565,7 @@ impl WslManager {
                         if let Some(rt) = inner.runtime.get_mut(&distro) {
                             if rt.verified_healthy && !rt.installing {
                                 rt.health = Some(health);
+                                rt.dial_missed = false;
                                 rt.backoff.note_healthy(now);
                             }
                         }
@@ -1546,6 +1608,21 @@ impl WslManager {
         }
     }
 
+    #[cfg(any(windows, test))]
+    fn recheck_bridge_owner(&self, distro: &str, rejected: &OwnedProcess) {
+        if let Some(rt) = self.lock().runtime.get_mut(distro) {
+            if rt
+                .probe
+                .as_ref()
+                .and_then(|p| p.owned_process(rejected.port))
+                .as_ref()
+                == Some(rejected)
+            {
+                rt.recheck_owner = true;
+            }
+        }
+    }
+
     /// Fetch the current assignment on every dial, including the primary.
     /// A 404 permits a legacy health check only. The socket bridge independently
     /// checks the accepted peer in the requested distro before forwarding data.
@@ -1554,7 +1631,7 @@ impl WslManager {
         distro: &str,
         on_change: &(dyn Fn(&WslStatusSnapshot) + Send + Sync),
     ) -> Result<WslVerifiedEndpoint, String> {
-        let (name, port, probe) = {
+        let (name, port, cached, recheck) = {
             let inner = self.lock();
             let (name, managed) = inner
                 .config
@@ -1564,15 +1641,26 @@ impl WslManager {
                     name.eq_ignore_ascii_case(distro) && rec.installed && rec.port > 0
                 })
                 .ok_or_else(|| format!("WSL distribution {distro} has no assigned port"))?;
-            let probe = inner
+            let rt = inner
                 .runtime
                 .get(name)
                 .filter(|r| r.verified_healthy)
-                .and_then(|r| r.probe.clone())
                 .ok_or("unverified WSL listener")?;
-            (name.clone(), managed.port, probe)
+            let probe = rt.probe.clone().ok_or("missing WSL probe")?;
+            (name.clone(), managed.port, probe, rt.recheck_owner)
         };
-        let health = resolve_verified_health(self.runner.as_ref(), port, &probe);
+        // A quick restart can outlive the previous uptime sample. Re-read
+        // the owner only on a bridge miss, without changing the dial's identity.
+        let probe = if recheck {
+            self.probe_distro(&name, Some(port))?
+        } else {
+            cached.clone()
+        };
+        let health = if probe.token == cached.token && probe.journal_id == cached.journal_id {
+            resolve_verified_health(self.runner.as_ref(), port, &probe)
+        } else {
+            Err(HealthFailure::Invalid)
+        };
         let mut inner = self.lock();
         if inner
             .config
@@ -1583,15 +1671,18 @@ impl WslManager {
             return Err("WSL port changed".into());
         }
         let rt = inner.runtime.entry(name.clone()).or_default();
-        if !rt.verified_healthy
-            || rt
-                .probe
-                .as_ref()
-                .is_none_or(|p| p.journal_id != probe.journal_id || p.token != probe.token)
+        if !rt.verified_healthy || rt.probe.as_ref() != Some(&cached) || rt.recheck_owner != recheck
         {
             return Err("WSL identity changed".into());
         }
-        if health.is_none() {
+        // Refuse this dial immediately. Another miss confirms an outage;
+        // a successful dial, refresh or supervisor check clears the first.
+        if health == Err(HealthFailure::Unreachable) && !rt.dial_missed {
+            rt.dial_missed = true;
+            return Err("WSL listener did not respond".into());
+        }
+        rt.dial_missed = false;
+        if health.is_err() {
             rt.verified_healthy = false;
             rt.health = None;
             rt.backoff.note_unhealthy();
@@ -1602,10 +1693,16 @@ impl WslManager {
                 "listener on 127.0.0.1:{port} failed identity proof for WSL {name}"
             ));
         }
+        let owner = probe
+            .owned_process(port)
+            .ok_or("missing WSL listener owner")?;
+        if recheck {
+            rt.owned_process = Some(owner.clone());
+            rt.probe = Some(probe.clone());
+            rt.recheck_owner = false;
+        }
         Ok(WslVerifiedEndpoint {
-            owner: probe
-                .owned_process(port)
-                .ok_or("missing WSL listener owner")?,
+            owner,
             distro: name,
             port,
             ws_url: format!("ws://127.0.0.1:{port}/ws"),
@@ -2043,7 +2140,7 @@ pub async fn wsl_connect_endpoint(
         let endpoint = manager.connect_endpoint(&distro, &|snap| emit_state(&handle, snap))?;
         #[cfg(windows)]
         {
-            bridge::open(endpoint)
+            bridge::open(endpoint, manager)
         }
         #[cfg(not(windows))]
         {
@@ -2088,7 +2185,7 @@ mod tests {
 
     type DownloadHook = Box<dyn Fn(&str) + Send>;
     struct FakeWslRunner {
-        available: Mutex<bool>,
+        available: Mutex<Option<bool>>,
         list_error: AtomicBool,
         proof_timeout: AtomicBool,
         distros: Mutex<Vec<WslDistroInfo>>,
@@ -2104,6 +2201,7 @@ mod tests {
         fail_install: Mutex<HashSet<String>>,
         legacy: AtomicBool,
         bridge_unavailable: AtomicBool,
+        bridge_timeout: AtomicBool,
         /// Number of upcoming probe scripts to time out/fail per distro.
         fail_probes_remaining: Mutex<HashMap<String, usize>>,
         /// Optional hook invoked right when `REIN_VERSION=` download runs (lets
@@ -2121,7 +2219,7 @@ mod tests {
     impl FakeWslRunner {
         fn new(distros: Vec<WslDistroInfo>) -> Arc<Self> {
             Arc::new(Self {
-                available: Mutex::new(true),
+                available: Mutex::new(Some(true)),
                 list_error: AtomicBool::new(false),
                 proof_timeout: AtomicBool::new(false),
                 distros: Mutex::new(distros),
@@ -2133,6 +2231,7 @@ mod tests {
                 fail_install: Mutex::new(HashSet::new()),
                 legacy: AtomicBool::new(false),
                 bridge_unavailable: AtomicBool::new(false),
+                bridge_timeout: AtomicBool::new(false),
                 fail_probes_remaining: Mutex::new(HashMap::new()),
                 on_download: Mutex::new(None),
                 sticky_ports: Mutex::new(HashSet::new()),
@@ -2163,7 +2262,7 @@ mod tests {
     }
 
     impl WslRunner for FakeWslRunner {
-        fn is_available(&self) -> bool {
+        fn is_available(&self) -> Option<bool> {
             *self.available.lock().unwrap()
         }
 
@@ -2195,6 +2294,7 @@ mod tests {
                     live.port, live.pid, live.start_ticks
                 )));
                 return Ok(ScriptOutput {
+                    timed_out: self.bridge_timeout.swap(false, Ordering::SeqCst),
                     code: Some(if self.bridge_unavailable.load(Ordering::SeqCst) {
                         1
                     } else {
@@ -2488,7 +2588,7 @@ mod tests {
             expected_journal_id: &str,
         ) -> ProofOutcome {
             if self.proof_timeout.swap(false, Ordering::SeqCst) {
-                return ProofOutcome::Failed;
+                return ProofOutcome::Unreachable;
             }
             if self.legacy.load(Ordering::SeqCst) {
                 return ProofOutcome::Unsupported;
@@ -2539,6 +2639,37 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_absence_stops_discovery_even_after_an_error_or_primary_fallback() {
+        let runner = FakeWslRunner::new(sample_distros());
+        *runner.available.lock().unwrap() = Some(false);
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = WslManager::new(
+            runner.clone(),
+            dir.path().join(FILE_NAME),
+            "2.7.0".into(),
+            "PC".into(),
+            true,
+        );
+        let now = Instant::now();
+        let no_retry = || {
+            mgr.supervise_managed_once(now + Duration::from_secs(60), &|_| {
+                panic!("unexpected discovery")
+            })
+        };
+        assert!(!mgr.refresh_at(now).available);
+        no_retry();
+        *runner.available.lock().unwrap() = Some(true);
+        runner.list_error.store(true, Ordering::SeqCst);
+        assert!(mgr.refresh_at(now).discovery_failed);
+        *runner.available.lock().unwrap() = Some(false);
+        assert!(!mgr.refresh_at(now).discovery_failed);
+        no_retry();
+        mgr.lock().config.wsl_only = true;
+        assert!(mgr.startup_primary_endpoint(&|_| {}).is_none());
+        no_retry();
+    }
+
+    #[test]
     fn discovery_retries_unavailability_and_errors_but_not_empty_success() {
         let runner = FakeWslRunner::new(sample_distros());
         let dir = tempfile::tempdir().unwrap();
@@ -2551,10 +2682,10 @@ mod tests {
         );
         mgr.install_distro("rein-test-1", &|_| {}).unwrap();
         runner.distro_listeners.lock().unwrap().clear();
-        *runner.available.lock().unwrap() = false;
+        *runner.available.lock().unwrap() = None;
         let now = Instant::now();
         assert!(mgr.refresh_at(now).discovery_failed);
-        *runner.available.lock().unwrap() = true;
+        *runner.available.lock().unwrap() = Some(true);
         runner.list_error.store(true, Ordering::SeqCst);
         for seconds in [2, 6, 14, 30, 60] {
             mgr.supervise_managed_once(now + Duration::from_secs(seconds), &|_| {});
@@ -2571,6 +2702,80 @@ mod tests {
         runner.list_error.store(true, Ordering::SeqCst);
         mgr.supervise_managed_once(now + Duration::from_secs(150), &|_| {});
         assert!(mgr.snapshot().available);
+        mgr.stop_supervised();
+    }
+
+    #[test]
+    fn rapid_same_version_restart_recovers_on_retry_after_bridge_rejects_stale_pid() {
+        let name = "rein-test-1";
+        let runner = FakeWslRunner::new(sample_distros());
+        runner.systemd.lock().unwrap().insert(name.into());
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = WslManager::new(
+            runner.clone(),
+            dir.path().join(FILE_NAME),
+            "2.7.0".into(),
+            "PC".into(),
+            true,
+        );
+        mgr.install_distro(name, &|_| {}).unwrap();
+        let dial = || mgr.connect_endpoint(name, &|_| {}).unwrap().owner;
+        let old = dial();
+        let mut new = RunningFake::new(old.port, 879, "2.7.0");
+        new.uptime_ms = 3000;
+        runner
+            .distro_listeners
+            .lock()
+            .unwrap()
+            .insert(name.into(), new.clone());
+        let scripts = || runner.scripts_run.lock().unwrap().len();
+        let before = scripts();
+        mgr.supervise_managed_once(Instant::now() + SUPERVISOR_TICK, &|_| {});
+        let stale = dial();
+        assert_eq!(stale, old);
+        assert_eq!(scripts(), before);
+        mgr.recheck_bridge_owner(name, &stale);
+        let retry = dial();
+        assert_eq!((retry.pid, retry.start_ticks), (new.pid, new.start_ticks));
+        assert_eq!(scripts(), before + 1);
+        // A late failure from another old connection cannot evict the new owner.
+        mgr.recheck_bridge_owner(name, &stale);
+        assert_eq!(dial(), retry);
+        assert_eq!(scripts(), before + 1);
+        mgr.stop_supervised();
+    }
+
+    #[test]
+    fn one_slow_dial_refuses_only_that_grant_and_refresh_confirms_misses() {
+        let mut distros = sample_distros();
+        distros[0].running = true;
+        let runner = FakeWslRunner::new(distros);
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = WslManager::new(
+            runner.clone(),
+            dir.path().join(FILE_NAME),
+            "2.7.0".into(),
+            "PC".into(),
+            true,
+        );
+        let name = "rein-test-1";
+        mgr.install_distro(name, &|_| {}).unwrap();
+        let dial = || mgr.connect_endpoint(name, &|_| panic!("unexpected invalidation"));
+        let first = dial().unwrap();
+        let timeout = || runner.proof_timeout.store(true, Ordering::SeqCst);
+        timeout();
+        assert!(dial().is_err());
+        assert!(mgr.snapshot().distros[0].verified);
+        assert_eq!(dial().unwrap(), first);
+        timeout();
+        assert!(dial().is_err());
+        timeout();
+        assert!(mgr.refresh().distros[0].verified);
+        timeout();
+        assert!(dial().is_err());
+        timeout();
+        assert!(mgr.connect_endpoint(name, &|_| {}).is_err());
+        assert!(!mgr.snapshot().distros[0].verified);
         mgr.stop_supervised();
     }
 
@@ -2746,10 +2951,23 @@ mod tests {
         assert!(mgr.startup_primary_endpoint(&|_| {}).is_none());
         let snap = mgr.refresh();
         assert!(
-            matches!(snap.fallback_notice,Some(WslFallbackNotice::StartFailed{detail,..}) if detail.contains("Bash"))
+            matches!(snap.fallback_notice,Some(WslFallbackNotice::StartFailed{detail,..}) if detail == BRIDGE_ERROR)
         );
         assert_eq!(snap.distros[0].state, DistroInstallState::Failed);
+        assert_eq!(snap.distros[0].error.as_deref(), Some(BRIDGE_ERROR));
         assert!(!snap.distros[0].verified);
+        runner.bridge_unavailable.store(false, Ordering::SeqCst);
+        mgr.install_distro("rein-test-1", &|_| {}).unwrap();
+        runner.bridge_timeout.store(true, Ordering::SeqCst);
+        let refreshed = mgr.refresh();
+        assert!(refreshed.distros[0].verified);
+        assert_eq!(refreshed.distros[0].error, None);
+        runner
+            .fail_probes_remaining
+            .lock()
+            .unwrap()
+            .insert("rein-test-1".into(), 1);
+        assert!(mgr.refresh().distros[0].verified);
         mgr.stop_supervised();
     }
 
@@ -3373,6 +3591,56 @@ mod tests {
     }
 
     #[test]
+    fn same_version_legacy_service_needs_an_upgrade_before_port_migration() {
+        let name = "rein-test-1";
+        let runner = FakeWslRunner::new(sample_distros());
+        runner.systemd.lock().unwrap().insert(name.into());
+        runner
+            .installed
+            .lock()
+            .unwrap()
+            .insert(name.into(), "2.7.0".into());
+        runner
+            .distro_listeners
+            .lock()
+            .unwrap()
+            .insert(name.into(), RunningFake::new(47800, 1234, "2.7.0"));
+        runner.legacy.store(true, Ordering::SeqCst);
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = WslManager::new(
+            runner.clone(),
+            dir.path().join(FILE_NAME),
+            "2.7.0".into(),
+            "PC".into(),
+            true,
+        );
+        assert_eq!(
+            mgr.install_distro(name, &|_| {}).unwrap_err(),
+            LEGACY_UPGRADE
+        );
+        assert_eq!(
+            mgr.snapshot().distros[0].error.as_deref(),
+            Some(LEGACY_UPGRADE)
+        );
+        assert_eq!(
+            mgr.apply_distro(name, InstallPolicy::ConfirmLegacyRestart, &|_| {})
+                .unwrap_err(),
+            LEGACY_UPGRADE
+        );
+        assert_eq!(runner.distro_listeners.lock().unwrap()[name].pid, 1234);
+        assert!(
+            !runner
+                .scripts_run
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, script)| script.contains("service install")
+                    || script.contains("restart reind.service"))
+        );
+        mgr.stop_supervised();
+    }
+
+    #[test]
     fn legacy_update_requires_confirmation_and_a_fresh_idle_owner() {
         let runner = FakeWslRunner::new(sample_distros());
         let name = "rein-test-1";
@@ -3717,17 +3985,21 @@ mod tests {
         let runner = Arc::new(SystemWslRunner {
             signed_release: false,
         });
-        assert!(runner.is_available(), "WSL must be available on Windows");
+        assert_eq!(
+            runner.is_available(),
+            Some(true),
+            "WSL must be available on Windows"
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join(FILE_NAME);
-        let mgr = WslManager::new(
+        let mgr = Arc::new(WslManager::new(
             runner.clone(),
             config_path.clone(),
             "2.7.0".into(),
             "WORKBOX".into(),
             false,
-        );
+        ));
 
         assert_eq!(
             std::env::var("REIN_WSL_DISTRO_FILTER").as_deref(),
@@ -3834,7 +4106,7 @@ mod tests {
 
         #[cfg(windows)]
         let upgrade = |ep: &WslVerifiedEndpoint| {
-            let grant = bridge::open(ep.clone()).unwrap();
+            let grant = bridge::open(ep.clone(), mgr.clone()).unwrap();
             assert_ne!(grant.token, ep.token);
             let mut socket = std::net::TcpStream::connect(
                 grant
@@ -3865,6 +4137,26 @@ mod tests {
                 "E2E {} WebSocket authenticated via one-shot bridge",
                 ep.distro
             );
+        }
+        #[cfg(windows)]
+        {
+            // The old owner must not authorize the replacement's accepted
+            // socket. A redial should recover without a manual list refresh.
+            let restart = runner
+                .run_script(
+                    &sysd_ep.distro,
+                    "systemctl --user restart reind.service",
+                    CONFIGURE_TIMEOUT,
+                )
+                .unwrap();
+            assert!(restart.success(), "{}", restart.failure_reason());
+            mgr.wait_for_port_health(sysd_port, WSL_START_TIMEOUT)
+                .unwrap();
+            assert!(upgrade(&sysd_ep).is_empty());
+            let retry = mgr.connect_endpoint(&sysd_ep.distro, &|_| {}).unwrap();
+            assert_ne!(retry.owner, sysd_ep.owner);
+            assert!(upgrade(&retry).starts_with(b"HTTP/1.1 101"));
+            eprintln!("E2E stale owner refused and retry authenticated after service restart");
         }
         // 3. Login-shell PATH propagation: both distros' running `reind`
         //    processes must see `~/.nvm/versions/node/v22.0.0/bin` in their environment PATH.
@@ -4000,8 +4292,20 @@ mod tests {
         //        manager MUST fail closed (token never disclosed, verified=false).
         //    (b) Fresh `mgr2.refresh` also refuses to disclose token, and
         //        `mgr2.start_distro` reallocates to a fresh port passing HMAC proof.
-        let fake_listener =
-            TcpListener::bind(("127.0.0.1", nosysd_port)).expect("bind fake listener");
+        // wslrelay can hold the Windows bind briefly after Linux has
+        // stopped accepting connections. Wait only for this exact port.
+        let deadline = Instant::now() + WSL_START_TIMEOUT;
+        let fake_listener = loop {
+            match TcpListener::bind(("127.0.0.1", nosysd_port)) {
+                Ok(listener) => break listener,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(WSL_POLL_INTERVAL);
+                }
+                Err(e) => panic!("bind fake listener on {nosysd_port}: {e}"),
+            }
+        };
         let stop_fake = Arc::new(AtomicBool::new(false));
         let stop_fake_bg = stop_fake.clone();
         fake_listener.set_nonblocking(true).unwrap();

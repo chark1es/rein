@@ -4,10 +4,11 @@
 //! Open the actual socket in the selected distro and check its accepted peer
 //! before copying the upgrade request, including on pre-proof daemons.
 
-use super::{WslVerifiedEndpoint, runner};
-use std::io::{self, Read, Write};
+use super::{WslManager, WslVerifiedEndpoint, runner};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,7 +24,10 @@ wait -n || true
 kill "$reader" "$writer" 2>/dev/null || true
 "#;
 
-pub(super) fn open(mut endpoint: WslVerifiedEndpoint) -> Result<WslVerifiedEndpoint, String> {
+pub(super) fn open(
+    mut endpoint: WslVerifiedEndpoint,
+    manager: Arc<WslManager>,
+) -> Result<WslVerifiedEndpoint, String> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
@@ -41,7 +45,7 @@ pub(super) fn open(mut endpoint: WslVerifiedEndpoint) -> Result<WslVerifiedEndpo
             match listener.accept() {
                 Ok((stream, _)) => {
                     drop(listener);
-                    let _ = forward(stream, &endpoint, &capability, &bearer);
+                    let _ = forward(stream, &endpoint, &capability, &bearer, manager);
                     return;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -59,6 +63,7 @@ fn forward(
     endpoint: &WslVerifiedEndpoint,
     capability: &str,
     bearer: &str,
+    manager: Arc<WslManager>,
 ) -> io::Result<()> {
     // Winsock inherits the listener's nonblocking mode. A WouldBlock while
     // waiting for the browser's first frame would tear down the WSL pipe.
@@ -119,9 +124,19 @@ fn forward(
     let mut writer = stream.try_clone()?;
     let mut child = cmd.spawn()?;
     let mut input = child.stdin.take().unwrap();
-    let mut output = child.stdout.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let distro = endpoint.distro.clone();
+    let owner = endpoint.owner.clone();
     thread::spawn(move || {
-        let _ = io::copy(&mut output, &mut writer);
+        // A failed accepted-socket check exits before forwarding any bytes.
+        // Mark this generation before the browser sees EOF and can redial.
+        if matches!(output.fill_buf(), Ok([]) | Err(_)) {
+            manager.recheck_bridge_owner(&distro, &owner);
+        } else {
+            // Errors after the upgrade began say nothing about ownership.
+            drop(manager);
+            let _ = io::copy(&mut output, &mut writer);
+        }
         let _ = writer.shutdown(Shutdown::Both);
     });
     if input
