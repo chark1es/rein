@@ -162,14 +162,20 @@ For already-paired plain `IK` connections (never `IKpsk2`), new peers fold
 `Control::Open` and `Control::Welcome` into the `IK` message 1 and message 2
 payloads (`b"RO"` / `b"RW"` tags, [ADR-178](decisions.md#adr-178-one-rtt-plain-ik-openwelcome-upgrade-handshake-piggyback-pipelined-bootstrap-and-non-blocking-daemon-startup))
 so session establishment completes in one handshake RTT. Because plain `IK`
-message 1 is replayable, a 1-RTT resume validates the session read-only and
-defers attaching or mutating session state until the initiator's first encrypted
-transport record decrypts under the new ephemeral keys (on an idle resume, the
-client sends a bare `Ack` in the same flight). Native WebSocket dials also
-carry the hex-encoded message 1 packet in the `x-rein-handshake` HTTP upgrade
-header; a daemon that accepts it echoes `x-rein-handshake: 1` on `101 Switching
-Protocols` and emits message 2 immediately, while a 2.7.0 daemon ignores the
-header and receives the exact same message 1 as the first binary frame.
+message 1 is replayable, both 1-RTT resume and 1-RTT new sessions defer session
+mutation, registration, and creating the application handle until the
+initiator's first encrypted transport record decrypts under the new ephemeral
+keys (on an idle connect or resume, the client sends a bare `Ack` in the same
+flight); a path joining a live session keeps sequence positions monotonic and
+never rewinds counters or clears the outbound window, and resumed sockets wrap
+their first replay flush in `BoundedWrites`. Native WebSocket dials carry the
+hex-encoded message 1 packet in the `x-rein-handshake` HTTP upgrade header, and
+browser/WASM WebSocket dials carry it in `/secure?hs=<hex>` while still sending
+the byte-identical binary frame on `onopen` (a supporting daemon echoes
+`x-rein-handshake: 1` on `101 Switching Protocols`, emits message 2
+immediately, and drops at most one byte-identical leading binary duplicate on
+`?hs=`; a 2.7.0 daemon ignores both the header and query parameter and reads the
+binary frame normally).
 
 The prologue is `rein-transport/1 || session_id`, binding each Noise channel
 to one logical session. A channel from another session cannot be replayed onto
@@ -860,8 +866,9 @@ standby's trouble is never shown while another path carries the session.
 
 When the relay closes its socket with 1012 (`relay_restarting`): if another
 path carries the session nothing shows. With a session and no usable path the
-transport stays open, `degraded` with detail `relay_restarting`, while the
-engine re-dials the relay in 0–3 s and resumes it. Before a session exists, if
+transport stays open, `degraded` with detail `relay_restarting`, while daemons
+re-register in 0–1.5 s and the client engine re-dials the relay in 0.8–2.2 s
+(ADR-178) and resumes it. Before a session exists, if
 other paths are still dialing the status says the same; if nothing else is
 left the transport closes with code 1012, reason `relay_restarting` and kind
 `relayRestarting`, keeping the stored resume ticket, and the client reconnects

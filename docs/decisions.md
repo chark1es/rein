@@ -14181,64 +14181,117 @@ and fixed sleeps than the protocol required:
 
 ### Decision
 
-1. **1-RTT plain `Noise_IK` with replay-safe deferred resume.** Plain `Noise_IK` (never `IKpsk2`,
-   whose message 1 does not prove PSK possession) piggybacks `b"RO" || Open` in message 1 and
-   `b"RW" || ack || ack_bits || Welcome` in message 2. Older 2.7.0 daemons ignore the message 1
-   payload and send an empty message 2, causing new clients to fall back automatically to the 2-RTT
-   `Open`/`Welcome` flow; older 2.7.0 clients send an empty message 1 and are served identically.
-   Because plain `Noise_IK` message 1 is replayable without proving ephemeral-key (`ee`) liveness,
-   1-RTT `Resume` validates the session read-only on message 1 and defers `attach`, state mutation,
-   and `LivePath` registration until the initiator's first encrypted transport record decrypts under
-   the new channel (on an idle resume, the client sends a bare `Ack` in the same flight). Unconfirmed
-   1-RTT `New` sessions get only `handshake_timeout` grace and sort below confirmed sessions in
-   `max_detached_per_device`.
-2. **Optional `x-rein-handshake` HTTP upgrade header.** Native WebSocket clients attach hex-encoded
-   plain `IK` message 1 on `GET /secure` (`x-rein-handshake`, bounded to 4 KiB on the daemon). A
-   supporting daemon echoes `x-rein-handshake: 1` on `101 Switching Protocols` and immediately
-   produces message 2 without waiting for a binary frame; against a 2.7.0 daemon that omits the
-   response header, the client sends the exact same message 1 binary frame upon upgrade.
-3. **Strict `active_path` outbound routing, `TCP_NODELAY`, and immediate first redial.**
+1. **1-RTT plain `Noise_IK` with replay-safe deferred handles, monotonic multipath resume, and bounded first flush.**
+   Plain `Noise_IK` (never `IKpsk2`, whose message 1 does not prove PSK possession) piggybacks
+   `b"RO" || Open` in message 1 and `b"RW" || ack || ack_bits || Welcome` in message 2. Older 2.7.0
+   daemons ignore the message 1 payload and send an empty message 2, causing new clients to fall back
+   automatically to the 2-RTT `Open`/`Welcome` flow; older 2.7.0 clients send an empty message 1 and
+   are served identically.
+   - Because plain `Noise_IK` message 1 is replayable without proving ephemeral-key (`ee`) liveness,
+     both 1-RTT `Resume` and 1-RTT `New` defer session mutation, registration, `LivePath` creation,
+     and returning `AcceptOutcome::New` until the initiator's first encrypted transport record
+     decrypts under the new channel inside `handshake_timeout` (when idle, the client emits a bare
+     `Ack` ahead of `Effect::Established` in the same flight).
+   - **Monotonic multipath resume:** `ServerSession` tracks a monotonic `state_epoch` alongside its
+     attached paths. A path joining a session that already has a live attached path — or whose
+     1-RTT `Open` snapshot became stale while another path advanced during the handshake — only
+     advances peer acknowledgements (`apply_peer_position`) and never calls `reset_incoming` /
+     `reset_outgoing` or clears the outbound retransmit window. Only a genuinely detached session
+     resuming from a real client restart may reset positions. On the client, `Control::Welcome`
+     likewise never rewinds `recv_next` once the session is established.
+   - **Bounded first flush on resume:** `serve_pending_resume` wraps the socket in `BoundedWrites`
+     (`path_timeout * 2`) before flushing any replayed or queued output, with guaranteed `detach`
+     and waiter notification on write timeout.
+2. **Upgrade handshake piggyback for both native (`x-rein-handshake`) and browser (`/secure?hs=`) clients.**
+   - Native WebSocket clients attach hex-encoded plain `IK` message 1 on `GET /secure` via
+     `x-rein-handshake` (bounded to 4 KiB on the daemon). A supporting daemon echoes
+     `x-rein-handshake: 1` on `101 Switching Protocols` and immediately emits message 2; against a
+     2.7.0 daemon that omits the response header, the client sends the exact same message 1 binary
+     frame upon upgrade. Native dials open TCP first with `TCP_NODELAY` and seed initial path RTT
+     from the 1-RTT upgrade (`ws://`) or TCP (`wss://`) interval rather than the full 2-RTT
+     connect+upgrade+Noise span.
+   - Browser/WASM clients (`apps/ui/src/lib/client/secure.ts` on desktop, phone, and web, which
+     cannot set custom WebSocket request headers) piggyback the same hex-encoded plain `IK` message 1
+     on `GET /secure?hs=<hex>` and still send the byte-identical binary frame on `onopen` as a
+     zero-negotiation 2.7.0 fallback. Supporting daemons process `?hs=` during the HTTP upgrade,
+     emit message 2 behind `101`, and drop at most one byte-identical leading binary frame
+     (`DropDuplicateInitialLink`), giving browser clients the same −1 RTT saving as native clients.
+3. **Strict `active_path` outbound routing and stable-uptime backoff reset.**
    `ServerSession` updates `active_path` when a confirmed path delivers records and `server.rs`
-   flushes outbound records strictly on `active_path`. Native WebSocket dials set `TCP_NODELAY`.
-   `TransportEngine` seeds initial RTT from handshake duration and performs the first redial on a
-   degraded session immediately (rate-limited by `last_redial_ms`).
-4. **Single-query relay open and aligned restart jitter.** `rein-connect` authorizes a relay open
-   (`machine` + `device_may_reach` + `machine_enabled` for target and own machine) in one Postgres
-   query and moves `touch_device` and `audit("relay.opened")` off the hot read loop. On relay
-   restart (`1012`), daemons re-register within `0..800 ms` and clients re-dial in `300..1200 ms`,
-   so daemons reconnect first.
-5. **Pipelined client bootstrap and parallel startup.** `ReinClient` tracks its sequence cursor
-   eagerly, pipelines `Hello` + `Subscribe` (and read-only core bootstrap RPCs) in one flight with
-   automatic fallback on journal change or older daemons, and starts reconnect retry at 25 ms.
-   `SecureTransport` overlaps WASM load, storage reads, and relay URL minting. `machineSync` stops
-   waiting `OWN_MACHINE_WAIT_MS` as soon as the local daemon answers `hello` online with
-   `daemonMachineId: null`.
-6. **Non-blocking harness detection, `ToShell::Ready`, and direct token read.**
+   flushes outbound records strictly on `active_path`. `TransportEngine` performs the first redial
+   on a degraded session immediately (rate-limited by `last_redial_ms`), and clears
+   `redial_attempts` / `last_redial_ms` only after a path stays established for
+   `STABLE_CONNECTION_MS` (5 s) or on explicit `redial_now`, so flapping peers keep exponential
+   backoff.
+4. **Single-query relay open, bounded ordered audit writer, and sized restart jitter.**
+   `rein-connect` authorizes a relay open (`machine` + `device_may_reach` + `machine_enabled` for
+   target and own machine) in one Postgres query (`Store::authorize_relay_open`) and serializes
+   `touch_device` and `audit("relay.opened")` onto one bounded per-socket writer task
+   (`RELAY_LOG_QUEUE_CAPACITY = 64`), drained before socket teardown / `relay.disconnected`, keeping
+   pipelined `Open` + `Data(Noise msg1)` off synchronous DB waits while preserving backpressure and
+   audit order.
+   - **Relay-restart (`1012`) herd sizing:** Production `rein-connect` defaults to
+     `database_max_connections = 16` (`crates/rein-connect/src/config.rs`). Each reconnecting daemon
+     executes three indexed queries (~4 ms total DB work), giving ~1,000 daemon reconnects/s pool
+     headroom. Widening daemon restart jitter to **`0..1.5 s`** (`RESTART_JITTER = 1_500 ms`)
+     absorbs ~1,500 reconnecting daemons cleanly without pool starvation, while client restart
+     jitter of **`0.8..2.2 s`** (`RELAY_RESTART_MIN/MAX_JITTER_MS` in `engine.rs` and `client.ts`)
+     stays strictly within the 3 s restart budget, splits the DB wave into two staggered halves, and
+     lets >80% of clients find their daemon already online on the first open (where each client open
+     now costs one hot-path query instead of six).
+5. **Production pipelined client bootstrap and parallel startup.**
+   `ReinClient` tracks its sequence cursor eagerly, pipelines `Hello` + `Subscribe` in production
+   even with a `followedThreads` provider and non-zero cursors (`lastSeq > 0` or settled
+   `cursorSeed`) by holding `finishSubscribe` until `Hello` verifies `journal_id` and `thread_watch`
+   (re-subscribing cleanly on mismatch per ADR-094), and lowers `FIRST_RETRY_MS` to 25 ms.
+   `appStore.wireClient` subscribes to `app.onHelloSent` to pipeline `list_threads`
+   (`{ pipelineAfterHello: true }`) on cold starts and full reloads while keeping ADR-114's skip on
+   warm resumes. `SecureTransport` overlaps WASM load, storage reads, and relay URL minting.
+   `machineSync` tracks the local daemon's `online` transition explicitly so `OWN_MACHINE_WAIT_MS`
+   stops immediately when the local daemon answers `hello` online with `daemonMachineId: null`.
+6. **Non-blocking harness detection (`harnesses_detecting`), `ToShell::Ready`, and direct token read.**
    `DaemonBuilder::build` starts `hosts.detect_installed()` concurrently with opening stores and
    binds after a 75 ms grace (slow CLIs finish in the background and push via `hosts.changes`).
-   Under `REIN_DESKTOP_CONTROL=stdio`, `reind serve` emits `ToShell::Ready { port, journal_id }` on
-   stdout right after binding. The desktop shell collapses duplicate `/healthz` probes into one
-   `probe_health` call, wakes `wait_for_start` immediately on `ToShell::Ready` (with adaptive
-   15→100 ms fallback for older daemons), caches `journal_id`, and reads `<data_dir>/access_token`
-   directly before falling back to `reind token`.
+   `HostSummary` exposes `harnesses_detecting: bool` (`#[serde(default, skip_serializing_if = "std::ops::Not::not")]`,
+   wire-compatible with 2.7.0) while initial detection is still in flight; `NewThreadView` and
+   `DelegateDialog` keep their loading skeleton until detection settles instead of flashing an empty
+   harness state. Under `REIN_DESKTOP_CONTROL=stdio`, `reind serve` emits
+   `ToShell::Ready { port, journal_id }` on stdout right after binding. The desktop shell collapses
+   duplicate `/healthz` probes into one `probe_health` call, wakes `wait_for_start` immediately on
+   `ToShell::Ready` (with adaptive 15→100 ms fallback for older daemons), caches `journal_id`, and
+   reads `<data_dir>/access_token` directly before falling back to `reind token`.
 7. **Hardened add-a-computer flows.** `remoteStore` guards `signInWithDeviceCode` with
    `signInAttempt` (bumped on `cancelLogin`), retries transient device-grant poll errors with
    backoff, clears `login` on terminal failure, and wakes `waitForHostApproval` immediately on
-   connection readiness or abandonment. `ApproveComputerPage` adds request-sequence/unmount guards
-   and bounded follow-up machine refreshes. `computerSignIn` uses adaptive 200→500→1000 ms polling
-   and never coalesces `replace: true` into a non-replacing run. SSH forward startup polls
-   adaptively (25→50→100→250 ms) and wakes immediately on stop.
+   connection readiness or abandonment. `ApproveComputerPage` adds StrictMode-safe link-code
+   auto-lookup cleanup, request-sequence/unmount guards, and bounded follow-up machine refreshes.
+   `computerSignIn` uses adaptive 200→500→1000 ms polling and never coalesces `replace: true` into a
+   non-replacing run. SSH forward startup polls adaptively (25→50→100→250 ms) and wakes immediately
+   on stop.
 
 ### Consequences
 
-- Direct connect, relay connect, socket-drop/half-open/daemon-restart/relay-restart reconnect, and
-  desktop cold/warm start are all >50% faster at p50 without regressing p95.
+- Measured app-path p50 latencies at 100 ms RTT (50 ms one-way) improve >50% with zero p95
+  regressions on direct connect (browser `/secure?hs=` + `appStore` pipelining: 857 ms → 317 ms,
+  −63%; transport-only with sequential RPCs: −39%), relay connect (1047 ms → 482 ms, −54%; both
+  native and browser `ConnectClient` sign relay URLs locally via DPoP when the access token is valid,
+  hitting HTTP only on refresh), socket-drop reconnect (752 ms → 315 ms direct, −58%; 559 ms →
+  226 ms `ReinClient` warm reconnect, −60%), daemon-restart reconnect (1436 ms → 528 ms, −63%),
+  and desktop local start (5362 ms → 668 ms cold, −88%; 156 ms → 52 ms warm, −67%).
+- **Qualified bounds:**
+  - *Half-open socket recovery* improves −18% vs the ordinary baseline (2201 ms → 1798 ms p50;
+    physically bounded by the deliberate 1.5 s `path_timeout_ms` + 3 RTTs = 1.8 s) and −66% vs the
+    pre-fix daemon outbound path-theft stall (5262 ms → 1798 ms).
+  - *Relay-restart (`1012`) recovery* improves −41% at p50 (3838 ms → 2265 ms) and −59% at p95
+    (6126 ms → 2505 ms) after widening daemon jitter to `0..1.5 s` and client jitter to `0.8..2.2 s`
+    to protect the 16-connection production Postgres pool during fleet-wide restarts.
 - Wire compatibility with rein 2.7.0 daemons, clients, desktop shells, and relays is preserved in
   both directions with zero schema migrations.
-- Replayed plain `IK` message 1 packets cannot disrupt or take over a live session, and `IKpsk2`
-  pairing proof-of-possession semantics remain unchanged.
-- Connected clients on a cold-started daemon may briefly see an empty harness list until the
-  background `--version` probes finish and push their `hosts.changes` update.
+- Replayed plain `IK` message 1 packets cannot mutate a live session or create a phantom app handle,
+  a delayed multipath resume cannot rewind a live session's sequence counters or clear its outbound
+  window, and `IKpsk2` pairing proof-of-possession semantics remain unchanged.
+- Cold-started daemons keep the UI's existing harness loading skeleton (`harnesses_detecting: true`)
+  until the background `--version` probes settle and push their `hosts.changes` update.
 
 ## ADR-179: WSL headless install across distributions and WSL-only mode
 

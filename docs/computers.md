@@ -277,8 +277,10 @@ device the live text of only the threads you have open on it, so one you are not
 just each turn's start and end and its thread list changes, never the words. A quick reconnect to
 a computer that has not restarted keeps its thread list instead of reading it again.
 
-Connecting and reconnecting to a computer pipelines `Hello`, `Subscribe`, and initial reads into a
-single round trip on top of the 1-RTT plain `Noise_IK` handshake, and desktop cold start binds the
-local daemon without waiting for slow harness `--version` probes (harnesses appear as soon as the
-background probes finish) while signalling readiness directly over the desktop control channel
+Connecting and reconnecting to a computer pipelines `Hello`, `Subscribe`, and cold-start
+`ListThreads` into a single round trip on top of the 1-RTT plain `Noise_IK` handshake (using
+`x-rein-handshake` on native dials and `/secure?hs=<hex>` on browser/WASM dials), and desktop cold
+start binds the local daemon without waiting for slow harness `--version` probes (showing the
+loading state via `harnesses_detecting` until background probes finish) while signalling readiness
+directly over the desktop control channel
 ([ADR-178](decisions.md#adr-178-one-rtt-plain-ik-openwelcome-upgrade-handshake-piggyback-pipelined-bootstrap-and-non-blocking-daemon-startup)).

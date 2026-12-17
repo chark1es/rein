@@ -34,11 +34,13 @@ All notable changes to rein are recorded here. The format follows
 ### Changed
 
 - **Faster, more reliable computer connect, reconnect, and desktop startup.** Folded plain
-  `Noise_IK` `Open`/`Welcome` into a single replay-safe RTT (with optional `x-rein-handshake`
-  upgrade piggyback and full 2.7.0 fallback), pipelined `Hello`/`Subscribe`/bootstrap reads,
-  combined relay open authorization into one Postgres query with aligned relay-restart jitter,
-  fixed half-open path outbound frame theft on the daemon, made local daemon harness detection
-  non-blocking with a direct desktop `Ready` signal and token file read, and hardened
+  `Noise_IK` `Open`/`Welcome` into a single replay-safe RTT (with `x-rein-handshake` on native
+  dials, `/secure?hs=<hex>` on browser/WASM dials, monotonic multipath resume, bounded first-flush
+  replays, and full 2.7.0 fallback), wired production `Hello`/`Subscribe`/`ListThreads` pipelining
+  into the app store, combined relay open authorization into one Postgres query with a bounded
+  ordered audit writer and staggered relay-restart jitter, fixed half-open path outbound frame theft
+  on the daemon, made local daemon harness detection non-blocking (with `harnesses_detecting`
+  loading state) plus a direct desktop `Ready` signal and token file read, and hardened
   add-a-computer sign-in, approval, and SSH forward startup (ADR-178).
 - **One row under the composer.** A thread's computer, harness, stats, context meter and branch now
   share one line under the composer instead of two. When the thread pane is narrow, the stats give
