@@ -29,8 +29,6 @@ pub const LOCAL_PORT: u16 = 47800;
 
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(800);
 const START_TIMEOUT: Duration = Duration::from_secs(10);
-#[cfg(windows)]
-const POLL_INTERVAL: Duration = Duration::from_millis(150);
 const START_POLL_STEPS_MS: [u64; 4] = [15, 30, 50, 100];
 
 /// One daemon host the desktop shell can connect to.
