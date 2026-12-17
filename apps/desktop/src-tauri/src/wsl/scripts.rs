@@ -234,7 +234,8 @@ fn service_state(value: &str) -> ServiceState {
 /// / `.bashrc` hooks (like `nvm` init or `ssh-agent`) never run on probes.
 /// Use [`build_login_path_script`] only before configure/spawn.
 pub fn build_probe_script(expected_port: Option<u16>) -> String {
-    let identity = build_minimal_identity_probe_script(expected_port);
+    let identity = binary_identity();
+    let port_check = port_check(expected_port);
     format!(
         r#"{identity}
 {SERVICE_IDENTITY}
@@ -243,7 +244,13 @@ service="unknown"
 linger="no"
 if [ -d /run/systemd/system ]; then
     systemd="yes"
-    service=$(service_identity) || service=unknown
+    # On cold WSL boot systemd can mark a unit active several seconds
+    # before its daemon binds. Sample the candidate port after that wait.
+    for delay in 0 1 1 1 1 1; do
+      [ "$delay" = 0 ] || sleep "$delay"
+      service=$(service_identity) && break
+      service=unknown
+    done
     me="$(id -un 2>/dev/null || true)"
     if [ -n "$me" ] && [ -f "/var/lib/systemd/linger/$me" ]; then
       linger="yes"
@@ -261,7 +268,7 @@ if [ -f "$name_file" ] && grep -q '"name"[[:space:]]*:[[:space:]]*"' "$name_file
 else
   printf 'has_custom_name=no\n'
 fi
-"#
+{port_check}"#
     )
 }
 
@@ -269,12 +276,18 @@ fi
 /// linger, computer name, and login shells; checks only `reind` binary/version,
 /// `journal_id`, `token`, and `/proc` socket owner.
 pub fn build_minimal_identity_probe_script(expected_port: Option<u16>) -> String {
-    let port_check = match expected_port {
+    format!("{}{}", binary_identity(), port_check(expected_port))
+}
+
+fn port_check(expected_port: Option<u16>) -> String {
+    match expected_port {
         Some(port) => proc_owner_check_snippet(port),
         None => "printf 'listening_pid=\\nlistening_start_ticks=\\nlistening_exe=\\n'\n".to_owned(),
-    };
-    format!(
-        r#"set -u
+    }
+}
+
+fn binary_identity() -> &'static str {
+    r#"set -u
 export PATH="$HOME/.local/bin:$HOME/.rein/bin:$PATH"
 bin=""
 if [ -x "$HOME/.local/bin/reind" ]; then
@@ -295,8 +308,7 @@ if [ -n "$bin" ]; then
   tok="$("$bin" token 2>/dev/null | head -n 1 || true)"
   printf 'token=%s\n' "$tok"
 fi
-{port_check}"#
-    )
+"#
 }
 
 /// Captures the distribution's login-shell `PATH` once right before configure
@@ -616,6 +628,10 @@ mod tests {
         assert!(
             !script.contains(" -lc "),
             "steady-state / identity probes must never invoke a login shell"
+        );
+        assert!(
+            script.find("service=$(service_identity)").unwrap()
+                < script.find("port=47801").unwrap()
         );
         assert!(!build_minimal_identity_probe_script(Some(47801)).contains(" -lc "));
         assert!(build_login_path_script().contains(" -lc "));
