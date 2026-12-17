@@ -14192,16 +14192,20 @@ and fixed sleeps than the protocol required:
      and returning `AcceptOutcome::New` until the initiator's first encrypted transport record
      decrypts under the new channel inside `handshake_timeout` (when idle, the client emits a bare
      `Ack` ahead of `Effect::Established` in the same flight).
-   - **Monotonic multipath resume:** `ServerSession` tracks a monotonic `state_epoch` alongside its
-     attached paths. A path joining a session that already has a live attached path — or whose
-     1-RTT `Open` snapshot became stale while another path advanced during the handshake — only
-     advances peer acknowledgements (`apply_peer_position`) and never calls `reset_incoming` /
-     `reset_outgoing` or clears the outbound retransmit window. Only a genuinely detached session
-     resuming from a real client restart may reset positions. On the client, `Control::Welcome`
-     likewise never rewinds `recv_next` once the session is established.
-   - **Bounded first flush on resume:** `serve_pending_resume` wraps the socket in `BoundedWrites`
-     (`path_timeout * 2`) before flushing any replayed or queued output, with guaranteed `detach`
-     and waiter notification on write timeout.
+   - **Session positions.** The binary `Open` appends a mode byte and a random engine id.
+     An absent suffix defaults to the 2.7.0 rules. The old decoder ignores the suffix.
+     A process keeps its engine id across path changes and generates another on reload.
+     The daemon bounds pending reservations per device. Each waiter releases its reservation
+     on cancellation or handshake timeout. Every path applies the write timeout before replay.
+
+     | Open | Daemon action | Client action |
+     | --- | --- | --- |
+     | No ticket, concurrent first dials | Reserve one ticket for the session id and engine. First proof creates one application handle. Other proofs join it. | Persist the first Welcome. Reject conflicting Welcomes before applying any ack. Redial a losing path with the winning ticket. |
+     | Fresh engine with saved ticket | Verify device and ticket. On proof rotate the ticket, detach all old paths and replace both windows at (1, 1), even if output arrived during proof. Sibling proofs join without another reset. | Adopt Welcome positions, then send queued requests. Recover application history through journal cursors (ADR-094). |
+     | Continuing engine | Check ownership and that the requested receive position is covered by the send window and the send position reaches the daemon’s receive cursor. On proof advance acknowledgements only. Replay retained records. | Keep both windows. Never rewind for a late Welcome. |
+     | Incompatible positions or expired ticket | Refuse with `PositionMismatch` or `SessionExpired` before accepting the path. | Start a fresh session. If a sibling has already advanced beyond the rejected snapshot or replaced the ticket, retry just that path with current state. |
+     | Missing mode, either handshake | Apply 2.7.0 reconciliation on every attach, including with an old path still open. | A new client talking to a 2.7.0 daemon uses the encrypted 2-RTT fallback and accepts its retained replay. |
+
 2. **Upgrade handshake piggyback for both native (`x-rein-handshake`) and browser (`/secure?hs=`) clients.**
    - Native WebSocket clients attach hex-encoded plain `IK` message 1 on `GET /secure` via
      `x-rein-handshake` (bounded to 4 KiB on the daemon). A supporting daemon echoes
@@ -14216,6 +14220,12 @@ and fixed sleeps than the protocol required:
      zero-negotiation 2.7.0 fallback. Supporting daemons process `?hs=` during the HTTP upgrade,
      emit message 2 behind `101`, and drop at most one byte-identical leading binary frame
      (`DropDuplicateInitialLink`), giving browser clients the same −1 RTT saving as native clients.
+   - Keep `?hs=` for browser compatibility. A proxy access log may retain the packet, including
+     its visible session id. The Open is Noise-encrypted and a replay cannot prove possession
+     of the ephemeral key, attach a path or reset a session. The daemon does not log the query.
+     Proxy operators should omit query strings from access logs. Browsers estimate initial RTT
+     from the socket upgrade duration divided by two flights (three with TLS) until ping samples
+     arrive. Message 2 can arrive with the upgrade, making time since `onopen` near zero.
 3. **Strict `active_path` outbound routing and stable-uptime backoff reset.**
    `ServerSession` updates `active_path` when a confirmed path delivers records and `server.rs`
    flushes outbound records strictly on `active_path`. `TransportEngine` performs the first redial
@@ -14243,7 +14253,8 @@ and fixed sleeps than the protocol required:
    `ReinClient` tracks its sequence cursor eagerly, pipelines `Hello` + `Subscribe` in production
    even with a `followedThreads` provider and non-zero cursors (`lastSeq > 0` or settled
    `cursorSeed`) by holding `finishSubscribe` until `Hello` verifies `journal_id` and `thread_watch`
-   (re-subscribing cleanly on mismatch per ADR-094), and lowers `FIRST_RETRY_MS` to 25 ms.
+   (draining a superseded replay through its ordered answer before re-subscribing, or
+   reconnecting on timeout per ADR-094), and lowers `FIRST_RETRY_MS` to 25 ms.
    `appStore.wireClient` subscribes to `app.onHelloSent` to pipeline `list_threads`
    (`{ pipelineAfterHello: true }`) on cold starts and full reloads while keeping ADR-114's skip on
    warm resumes. `SecureTransport` overlaps WASM load, storage reads, and relay URL minting.
@@ -14271,20 +14282,32 @@ and fixed sleeps than the protocol required:
 
 ### Consequences
 
-- Measured app-path p50 latencies at 100 ms RTT (50 ms one-way) improve >50% with zero p95
-  regressions on direct connect (browser `/secure?hs=` + `appStore` pipelining: 857 ms → 317 ms,
-  −63%; transport-only with sequential RPCs: −39%), relay connect (1047 ms → 482 ms, −54%; both
-  native and browser `ConnectClient` sign relay URLs locally via DPoP when the access token is valid,
-  hitting HTTP only on refresh), socket-drop reconnect (752 ms → 315 ms direct, −58%; 559 ms →
-  226 ms `ReinClient` warm reconnect, −60%), daemon-restart reconnect (1436 ms → 528 ms, −63%),
-  and desktop local start (5362 ms → 668 ms cold, −88%; 156 ms → 52 ms warm, −67%).
-- **Qualified bounds:**
-  - *Half-open socket recovery* improves −18% vs the ordinary baseline (2201 ms → 1798 ms p50;
-    physically bounded by the deliberate 1.5 s `path_timeout_ms` + 3 RTTs = 1.8 s) and −66% vs the
-    pre-fix daemon outbound path-theft stall (5262 ms → 1798 ms).
-  - *Relay-restart (`1012`) recovery* improves −41% at p50 (3838 ms → 2265 ms) and −59% at p95
-    (6126 ms → 2505 ms) after widening daemon jitter to `0..1.5 s` and client jitter to `0.8..2.2 s`
-    to protect the 16-connection production Postgres pool during fleet-wide restarts.
+- At 100 ms simulated network RTT the Rust benchmark measured the following medians.
+  Both revisions used the same delay proxy. The browser path reproduces the upgrade query
+  and fallback frame over a real WebSocket. The harness issues the app's RPCs in wire order.
+  The separate store regression checks that order on an actual boot-id change.
+
+  | Scenario | Trials per revision | 2.7.0 baseline | Updated | Reduction |
+  | --- | ---: | ---: | ---: | ---: |
+  | Direct connect, browser upgrade vs baseline direct | 20 | 784 ms | 322 ms | 59% |
+  | Direct connect, native | 20 | 784 ms | 321 ms | 59% |
+  | Direct socket drop | 20 | 709 ms | 318 ms | 55% |
+  | Half-open socket, including the 1.5 s timeout | 5 | 2228 ms | 1804 ms | 19% |
+  | Daemon restart, including the list refresh | 10 | 1403 ms | 638 ms | 55% |
+
+  The restart timer starts at socket loss after the new daemon binds. It includes ticket
+  refusal, a new session, Hello and Subscribe, then WatchThreads and ListThreads together
+  after subscription readiness. The older client also waits for Hello before Subscribe.
+  Restart p95 fell from 1446 to 642 ms. The earlier 528 ms result pipelined the list too early.
+- In a separate delayed mock of the TypeScript client (20 trials, 100 ms RTT), cold list
+  readiness improved from 401 to 201 ms (49.8%) and warm reconnect from 578 to 227 ms (61%).
+  These timings exclude WebSocket, Noise and relay I/O.
+- With a local PostgreSQL relay and the same network delay, updated relay connect took
+  501 ms at p50 (20 trials). Staggered restart jitter gave 1985 ms p50 and 2562 ms p95
+  after relay restart (10 trials). The prior baseline measurements were 1047 ms for
+  connect and 3838 ms p50 / 6126 ms p95 for restart.
+- The desktop startup simulation measured 980 ms cold and 55 ms warm at p50 (10 trials).
+  It launches the daemon and exercises the local endpoint without rendering the Tauri UI.
 - Wire compatibility with rein 2.7.0 daemons, clients, desktop shells, and relays is preserved in
   both directions with zero schema migrations.
 - Replayed plain `IK` message 1 packets cannot mutate a live session or create a phantom app handle,

@@ -57,11 +57,12 @@ offset  size  field
 ```
 
 `Reject` carries one byte from `RejectReason` (`not paired`, `revoked`,
-`bad handshake`, `unsupported version`, `session expired`) and is sent in the
-clear. It never contains peer-controlled text. `session expired` (byte 5) is
+`bad handshake`, `unsupported version`, `session expired`, `resume positions
+incompatible`) and is sent in the clear. It never contains peer-controlled text. `session expired` (byte 5) is
 the answer to a resume ticket the daemon no longer honours; it is sent only
 after the handshake authenticated an allowed device, and an older client reads
-it as a generic rejection.
+it as a generic rejection. Byte 6 signals a position mismatch and is sent
+only to engines that explicitly requested a continuing resume.
 
 A record body is a Noise transport message. Its plaintext is:
 
@@ -166,7 +167,7 @@ message 1 is replayable, both 1-RTT resume and 1-RTT new sessions defer session
 mutation, registration, and creating the application handle until the
 initiator's first encrypted transport record decrypts under the new ephemeral
 keys (on an idle connect or resume, the client sends a bare `Ack` in the same
-flight); a path joining a live session keeps sequence positions monotonic and
+flight); a continuing engine keeps sequence positions monotonic and
 never rewinds counters or clears the outbound window, and resumed sockets wrap
 their first replay flush in `BoundedWrites`. Native WebSocket dials carry the
 hex-encoded message 1 packet in the `x-rein-handshake` HTTP upgrade header, and
@@ -253,18 +254,22 @@ Reliability is owned by the session, not by a socket:
   fragments are discarded.
 - Backpressure rejects new frames instead of growing without bound.
 
-Control records are themselves sequenced and retransmitted. The first record
-in each direction is `Open`:
+Each path starts with an encrypted Open, carried inside Noise message 1
+or sent after the handshake for older peers and pairing.
 
 ```text
-Open { token: Option<[u8; 32]>, recv_next: u64, send_next: u64 }
+Open { token: Option<[u8; 32]>, recv_next: u64, send_next: u64, mode: Legacy | Fresh(id) | Continuing(id) }
 ```
 
-`token = None` starts a new logical session. A token resumes an existing one.
-`recv_next` tells the peer the next sequence this side can accept; `send_next`
-lets both sides reconcile after one endpoint lost its retransmit buffer. The
-daemon answers `Welcome { token, recv_next, send_next }`; a client that
-reconnects receives the same token and reconciliation positions.
+A ticketless Open starts a session. Concurrent paths from one engine share a
+reserved ticket. Only the first proof creates the application handle. A fresh
+engine restoring a saved ticket gets a rotated ticket and both sequences start
+at 1. On proof the daemon detaches old paths and clears their windows. The app
+uses its journal cursor for history. A continuing engine keeps its ticket and
+windows. Its receive cursor must be within the retained range and its send
+cursor must reach the daemon's receive position. The daemon answers
+`Welcome { token, recv_next, send_next }`. A missing mode suffix selects
+2.7.0 reconciliation, including the restart reset on a live session.
 
 Because the token travels inside the Noise-encrypted `Open` record, a relay
 cannot steal or replay it. The session id is visible in the clear, but it is
@@ -346,8 +351,9 @@ Rules:
   wait in an overflow queue (1024 frames / 8 MiB, `max_queued_*`) and enter
   the window in order as acknowledgements free it; a send beyond that is
   refused with backpressure.
-- **A refused resume ends the session at once.** Once a ticket was presented,
-  any reject ends the session: `revoked` and `unsupported version` keep their
+- **A refused current resume ends the session.** A losing ticketless dial,
+  an already replaced ticket or a position mismatch overtaken by local
+  progress only fails that path. For a refusal of the current state, `revoked` and `unsupported version` keep their
   words, anything else closes with `session expired`. An older daemon drops
   the socket after reading the stale `Open` instead of rejecting; two such
   closes are treated the same, counting only a path whose own `Open` carried

@@ -33,6 +33,10 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- Reopening rein with a saved ticket now starts cleanly even if the previous connection
+  is still open. When a computer's journal changes, old approval requests from a previous
+  subscription no longer appear as new notifications.
+
 - **Faster, more reliable computer connect, reconnect, and desktop startup.** Folded plain
   `Noise_IK` `Open`/`Welcome` into a single replay-safe RTT (with `x-rein-handshake` on native
   dials, `/secure?hs=<hex>` on browser/WASM dials, monotonic multipath resume, bounded first-flush
