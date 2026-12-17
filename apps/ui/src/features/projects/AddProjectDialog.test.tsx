@@ -706,23 +706,34 @@ describe("each computer's folders (ADR-134)", () => {
     projectsStore.browseDirectories.mockImplementation(async (path) =>
       listing(path ?? "/home/alice"),
     );
-    render(<AddProjectDialog />);
-    const input = await screen.findByLabelText("Folder path");
-    await waitFor(() => expect((input as HTMLInputElement).value).toBe("~/code"));
-    fireEvent.change(input, { target: { value: "C:\\Users\\alice\\repo" } });
-    fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() =>
-      expect(projectsStore.browseDirectories).toHaveBeenCalledWith(
-        "/mnt/c/Users/alice/repo",
-        undefined,
-      ),
-    );
-    fireEvent.change(input, { target: { value: "\\\\wsl.localhost\\Ubuntu\\home\\alice\\app" } });
-    fireEvent.keyDown(input, { key: "Enter" });
-    await waitFor(() =>
-      expect(projectsStore.browseDirectories).toHaveBeenCalledWith("/home/alice/app", undefined),
-    );
-    appState.hosts = { host_box: { name: "box" } };
+    try {
+      render(<AddProjectDialog />);
+      const input = (await screen.findByLabelText("Folder path")) as HTMLInputElement;
+      await waitFor(() => expect(input.value).toBe("~/code"));
+      fireEvent.change(input, { target: { value: "C:\\Users\\alice\\repo" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      await waitFor(() =>
+        expect(projectsStore.browseDirectories).toHaveBeenCalledWith(
+          "/mnt/c/Users/alice/repo",
+          undefined,
+        ),
+      );
+      // The listing's answer rewrites the field when it lands; let it land
+      // before typing the next path, or a late answer overwrites it.
+      await act(async () => {
+        await projectsStore.browseDirectories.mock.results.at(-1)?.value;
+      });
+      await waitFor(() => expect(input.value).toBe("/mnt/c/Users/alice/repo"));
+      fireEvent.change(input, {
+        target: { value: "\\\\wsl.localhost\\Ubuntu\\home\\alice\\app" },
+      });
+      fireEvent.keyDown(input, { key: "Enter" });
+      await waitFor(() =>
+        expect(projectsStore.browseDirectories).toHaveBeenCalledWith("/home/alice/app", undefined),
+      );
+    } finally {
+      appState.hosts = { host_box: { name: "box" } };
+    }
   });
 
   it("handles Files-only Explorer folder drops via desktop native drop and URI drops with UNC, spaces and Unicode (ADR-179)", async () => {
