@@ -113,7 +113,7 @@ if [ -n "$inode" ] && [ -n "$bin" ]; then
   for p in /proc/[0-9]*; do
     raw_exe=$(readlink "$p/exe" 2>/dev/null) || continue
     [ "${{raw_exe% (deleted)}}" = "$expected" ] || continue
-    ls -l "$p/fd" 2>/dev/null | grep -Fq "socket:[$inode]" || continue
+    readlink "$p"/fd/* 2>/dev/null | grep -Fxq "socket:[$inode]" || continue
     [ -z "$listen_pid" ] || exit 2
     listen_pid=${{p#/proc/}}
     listen_ticks=$(awk '{{ sub(/^.*\) /, ""); print $20 }}' "$p/stat") || exit 2
@@ -465,7 +465,7 @@ verify_owner() {{
   [ "${{raw_exe% (deleted)}}" = "$expected_exe" ] || return 1
   printf '%s\0' "$expected_exe" serve --bind "127.0.0.1:$port" | cmp -s - "$p/cmdline" || return 1
   inode=$(awk -v addr="$address" '$4=="0A" && $2==addr {{print $10}}' /proc/net/tcp) || return 1
-  [ -n "$inode" ] && ls -l "$p/fd" | grep -Fq "socket:[$inode]" || return 1
+  [ -n "$inode" ] && readlink "$p"/fd/* 2>/dev/null | grep -Fxq "socket:[$inode]" || return 1
   [ "$(awk '{{ sub(/^.*\) /, ""); print $20 }}' "$p/stat")" = "$expected_ticks" ]
 }}
 verify_owner || exit 2
@@ -627,6 +627,7 @@ listening_exe=/home/alice/.local/bin/reind\r\n";
         assert!(script.contains("expected_exe='/home/alice/.local/bin/reind'"));
         assert_eq!(script.matches("verify_owner || exit 2").count(), 2);
         assert!(script.contains("cmp -s - \"$ownerfile\""));
+        assert!(script.contains(r#"readlink "$p"/fd/* 2>/dev/null | grep -Fxq "socket:[$inode]""#));
         assert!(script.contains("kill -TERM"));
         assert!(script.contains("kill -KILL"));
         // Must NEVER scan `/proc/[0-9]*` for substring matches.

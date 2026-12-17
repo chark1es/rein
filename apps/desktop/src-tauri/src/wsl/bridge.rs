@@ -35,7 +35,7 @@ done
 for p in /proc/[0-9]*; do
     actual=$(readlink "$p/exe" 2>/dev/null) || continue
     [ "${actual% (deleted)}" = "$exe" ] || continue
-    ls -l "$p/fd" 2>/dev/null | grep -Fq "socket:[$inode]" || continue
+    readlink "$p"/fd/* 2>/dev/null | grep -Fxq "socket:[$inode]" || continue
     cat <&3 &
     reader=$!
     exec 4<&0
