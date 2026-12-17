@@ -62,9 +62,12 @@ export type WslShell = {
   translatePath(distro: string, path: string): Promise<string>;
   dismissFallback(): Promise<WslStatusSnapshot>;
   onState(listener: (snapshot: WslStatusSnapshot) => void): () => void;
+  /** Native OS drag-and-drop paths delivered by the Tauri window (`rein://native-drop`). */
+  onNativeDrop?(listener: (paths: string[]) => void): () => void;
 };
 
 const EVENT_WSL_STATE = "rein://wsl-state";
+const EVENT_NATIVE_DROP = "rein://native-drop";
 
 let override: WslShell | null = null;
 
@@ -103,6 +106,18 @@ export function wslShell(): WslShell | null {
       let disposed = false;
       let unlisten: (() => void) | null = null;
       void listenOnShell<WslStatusSnapshot>(EVENT_WSL_STATE, listener).then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      });
+      return () => {
+        disposed = true;
+        unlisten?.();
+      };
+    },
+    onNativeDrop: (listener) => {
+      let disposed = false;
+      let unlisten: (() => void) | null = null;
+      void listenOnShell<string[]>(EVENT_NATIVE_DROP, listener).then((fn) => {
         if (disposed) fn();
         else unlisten = fn;
       });

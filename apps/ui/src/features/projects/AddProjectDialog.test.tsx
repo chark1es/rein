@@ -724,4 +724,109 @@ describe("each computer's folders (ADR-134)", () => {
     );
     appState.hosts = { host_box: { name: "box" } };
   });
+
+  it("handles Files-only Explorer folder drops via desktop native drop and URI drops with UNC, spaces and Unicode (ADR-179)", async () => {
+    const { setWslShellForTests } = await import("@/lib/platform/wslShell");
+    let nativeDropListener: ((paths: string[]) => void) | null = null;
+    setWslShellForTests({
+      state: async () => ({
+        available: true,
+        wslOnly: false,
+        wslOnlyDistro: null,
+        activePrimaryDistro: null,
+        restartRequired: false,
+        fallbackNotice: null,
+        desktopVersion: "2.7.0",
+        distros: [],
+      }),
+      installAll: async () => {
+        throw new Error("unused");
+      },
+      installDistro: async () => {
+        throw new Error("unused");
+      },
+      updateAll: async () => {
+        throw new Error("unused");
+      },
+      setWslOnly: async () => {
+        throw new Error("unused");
+      },
+      relaunch: async () => undefined,
+      translatePath: async (_d, path) => {
+        if (path === "C:\\Users\\alice\\My Projects\\日本語") {
+          return "/mnt/c/Users/alice/My Projects/日本語";
+        }
+        if (path === "\\\\wsl.localhost\\Ubuntu\\home\\alice\\my repo") {
+          return "/home/alice/my repo";
+        }
+        return path;
+      },
+      dismissFallback: async () => {
+        throw new Error("unused");
+      },
+      onState: () => () => {},
+      onNativeDrop: (listener) => {
+        nativeDropListener = listener;
+        return () => {
+          nativeDropListener = null;
+        };
+      },
+    });
+
+    appState.hosts = { host_box: { name: "Ubuntu", platform: "wsl:Ubuntu" } };
+    projectsStore.browseDirectories.mockImplementation(async (path) =>
+      listing(path ?? "/home/alice"),
+    );
+
+    try {
+      render(<AddProjectDialog />);
+      await screen.findByLabelText("Folder path");
+      const section = screen.getByRole("region", { name: "Folders" });
+
+      // 1. Files-only HTML5 drop (WebView2 withholds folder path) prevents navigation,
+      //    and the desktop shell's native drop event supplies the real OS path.
+      const filesOnlyDrop = new Event("drop", { bubbles: true, cancelable: true });
+      Object.defineProperty(filesOnlyDrop, "dataTransfer", {
+        value: {
+          types: ["Files"],
+          files: [new File([], "日本語", { type: "" })],
+          getData: () => "",
+        },
+      });
+      fireEvent(section, filesOnlyDrop);
+      expect(filesOnlyDrop.defaultPrevented).toBe(true);
+
+      await act(async () => {
+        nativeDropListener?.(["C:\\Users\\alice\\My Projects\\日本語"]);
+      });
+      await waitFor(() =>
+        expect(projectsStore.browseDirectories).toHaveBeenCalledWith(
+          "/mnt/c/Users/alice/My Projects/日本語",
+          undefined,
+        ),
+      );
+
+      // 2. HTML5 drop carrying UNC `file://wsl.localhost/...` with spaces
+      const uncDrop = new Event("drop", { bubbles: true, cancelable: true });
+      Object.defineProperty(uncDrop, "dataTransfer", {
+        value: {
+          types: ["text/uri-list"],
+          files: [],
+          getData: (type: string) =>
+            type === "text/uri-list" ? "file://wsl.localhost/Ubuntu/home/alice/my%20repo" : "",
+        },
+      });
+      fireEvent(section, uncDrop);
+      expect(uncDrop.defaultPrevented).toBe(true);
+      await waitFor(() =>
+        expect(projectsStore.browseDirectories).toHaveBeenCalledWith(
+          "/home/alice/my repo",
+          undefined,
+        ),
+      );
+    } finally {
+      setWslShellForTests(null);
+      appState.hosts = { host_box: { name: "box" } };
+    }
+  });
 });
