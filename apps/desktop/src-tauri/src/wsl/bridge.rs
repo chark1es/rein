@@ -5,7 +5,7 @@
 //! before copying the upgrade request, including on pre-proof daemons.
 
 use super::{WslManager, WslVerifiedEndpoint, runner};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -124,14 +124,18 @@ fn forward(
     let mut writer = stream.try_clone()?;
     let mut child = cmd.spawn()?;
     let mut input = child.stdin.take().unwrap();
-    let mut output = child.stdout.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
     let distro = endpoint.distro.clone();
     let owner = endpoint.owner.clone();
     thread::spawn(move || {
         // A failed accepted-socket check exits before forwarding any bytes.
         // Mark this generation before the browser sees EOF and can redial.
-        if !matches!(io::copy(&mut output, &mut writer), Ok(n) if n > 0) {
+        if matches!(output.fill_buf(), Ok([]) | Err(_)) {
             manager.recheck_bridge_owner(&distro, &owner);
+        } else {
+            // Errors after the upgrade began say nothing about ownership.
+            drop(manager);
+            let _ = io::copy(&mut output, &mut writer);
         }
         let _ = writer.shutdown(Shutdown::Both);
     });
