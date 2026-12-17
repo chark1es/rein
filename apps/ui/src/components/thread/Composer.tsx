@@ -49,6 +49,7 @@ import { EnhancePromptButton } from "@/features/text-generation/EnhancePromptBut
 import { useThreadExtras } from "@/features/threads/extras";
 import { isOpenThread, planSendAndNext } from "@/features/threads/flow";
 import { DictationButton } from "@/features/voice/DictationButton";
+import { wslDistroFromPlatform } from "@/features/wsl/wslPaths";
 import type { QueuedMessage, ThreadSummary } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { isTurnRunning } from "@/lib/agent";
@@ -137,6 +138,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const connection = useApp((state) => state.connection.status);
   const hostOnline = useApp((state) => state.hosts[summary.host]?.online ?? false);
   const hostName = useApp((state) => state.hosts[summary.host]?.name ?? summary.host);
+  const hostWslDistro = useApp((state) =>
+    wslDistroFromPlatform(state.hosts[summary.host]?.platform),
+  );
   // The box's text and its recall live together: anything that puts text in
   // the box goes through `box.show`, which closes an open recall (ADR-119).
   const box = useComposerBox(() => readThreadDraft(summary.host, summary.thread_id));
@@ -278,7 +282,13 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     enabled: writable,
     disabledReason,
   });
-  const fileDrop = useFileDrop(writable, attachments.addFiles);
+  const fileDrop = useFileDrop(writable, attachments.addFiles, {
+    wslDistro: hostWslDistro,
+    onDropPaths: (paths) => {
+      const joined = paths.join(" ");
+      update(box.text ? `${box.text.trimEnd()} ${joined}` : joined);
+    },
+  });
   const setReferences = useCallback(
     (next: ComposerReference[]) => writeReferences(draftRefsKey, next),
     [draftRefsKey],

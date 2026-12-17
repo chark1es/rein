@@ -27,13 +27,6 @@ use crate::takeover::{self, Takeover};
 /// The local daemon's loopback port (`reind serve` default).
 pub const LOCAL_PORT: u16 = 47800;
 
-/// The loopback port requested from a daemon running inside WSL.
-///
-/// WSL2 forwards loopback listeners to Windows, so this is reachable as
-/// `127.0.0.1:47801` without a proxy.
-#[cfg(windows)]
-pub const WSL_PORT: u16 = 47801;
-
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(800);
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(windows)]
@@ -389,12 +382,22 @@ impl shutdown::UpdateStop for LiveUpdateStop<'_> {
 
 /// Starts the sidecar again after a failed update install stopped it.
 pub async fn restart_after_failed_install(app: &AppHandle) -> bool {
+    if crate::wsl::is_wsl_only_active(app) {
+        return true;
+    }
     app.state::<DaemonState>().allow_respawn();
     ensure_local(app).await
 }
 
 /// Builds the local endpoint, starting the sidecar when nothing answers.
+///
+/// When WSL-only mode is enabled and available (ADR-164), the chosen WSL
+/// distribution's `reind` serves as this computer and the Windows sidecar
+/// never starts.
 pub async fn local_endpoint(app: &AppHandle) -> DaemonEndpoint {
+    if let Some(wsl_primary) = crate::wsl::primary_endpoint(app).await {
+        return wsl_primary;
+    }
     let online = ensure_local(app).await;
     let token = local_token(app).await.unwrap_or_default();
     DaemonEndpoint {
@@ -407,48 +410,10 @@ pub async fn local_endpoint(app: &AppHandle) -> DaemonEndpoint {
     }
 }
 
-/// Lists WSL hosts and, when `activate` names one, starts its daemon.
-#[cfg(windows)]
-pub async fn wsl_endpoints(activate: Option<&str>) -> Vec<DaemonEndpoint> {
-    let mut endpoints = Vec::new();
-
-    for distro in platform::wsl_distros() {
-        let probe = distro.clone();
-        let token = tauri::async_runtime::spawn_blocking(move || {
-            platform::wsl_output(&probe, &["reind", "token"]).or_else(|| {
-                platform::wsl_output(&probe, &[crate::legacy::LEGACY_DAEMON_BINARY, "token"])
-            })
-        })
-        .await
-        .ok()
-        .flatten();
-
-        let mut online = is_healthy(WSL_PORT);
-        if !online
-            && activate == Some(distro.as_str())
-            && platform::start_wsl_daemon(&distro, WSL_PORT)
-        {
-            diagnostics::info(&format!("starting reind inside WSL distribution {distro}"));
-            online = wait_for_health(WSL_PORT, START_TIMEOUT).await;
-        }
-
-        endpoints.push(DaemonEndpoint {
-            kind: EndpointKind::Wsl,
-            host_label: distro.clone(),
-            ws_url: ws_url(WSL_PORT),
-            token: token.unwrap_or_default(),
-            online,
-            distro: Some(distro),
-        });
-    }
-
-    endpoints
-}
-
-/// No WSL hosts outside Windows.
-#[cfg(not(windows))]
-pub async fn wsl_endpoints(_activate: Option<&str>) -> Vec<DaemonEndpoint> {
-    Vec::new()
+/// Lists WSL hosts (each on its own dedicated loopback port, ADR-164) and,
+/// when `activate` names one, installs/starts its daemon.
+pub async fn wsl_endpoints(app: &AppHandle, activate: Option<&str>) -> Vec<DaemonEndpoint> {
+    crate::wsl::wsl_endpoints(app, activate).await
 }
 
 /// Loads the UI with the chosen endpoint.
@@ -488,6 +453,7 @@ pub async fn bootstrap(app: AppHandle) {
         diagnostics::warn(&format!("could not show the main window: {error}"));
     }
     let _ = window.set_focus();
+    crate::wsl::spawn_background_reconcile(app);
 }
 
 /// Ensures something answers on the local daemon port.
@@ -1190,6 +1156,9 @@ fn run_token(app: &AppHandle, deadline: Instant) -> Option<String> {
 /// the daemon's data folder was reset. `None` while there is no journal, or it
 /// cannot be read.
 pub async fn local_journal_id(app: &AppHandle, seen: Option<String>) -> Option<String> {
+    if crate::wsl::is_wsl_only_active(app) {
+        return crate::wsl::primary_journal_id(app).await;
+    }
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = handle.state::<DaemonState>();
@@ -1267,20 +1236,6 @@ fn answers_within(port: u16, timeout: Duration) -> bool {
     }
 }
 
-#[cfg(windows)]
-async fn wait_for_health(port: u16, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if is_healthy(port) {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(POLL_INTERVAL).await;
-    }
-}
-
 /// Builds `index.html?daemon=<ws_url>&token=<token>` on top of the shell's own
 /// origin, so the UI keeps loading from `frontendDist` and keeps its CSP.
 fn ui_url(app: &AppHandle, view: &Webview, endpoint: &DaemonEndpoint) -> tauri::Url {
@@ -1350,12 +1305,6 @@ mod tests {
         assert_eq!(parse_journal_id("error: unrecognized subcommand"), None);
         assert_eq!(parse_journal_id("jrn_a b"), None);
         assert_eq!(parse_journal_id(&format!("jrn_{}", "a".repeat(200))), None);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn wsl_websocket_url_uses_the_wsl_port() {
-        assert_eq!(ws_url(WSL_PORT), "ws://127.0.0.1:47801/ws");
     }
 
     #[test]

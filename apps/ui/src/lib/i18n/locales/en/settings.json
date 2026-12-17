@@ -1813,5 +1813,36 @@
       "appText": "App text is what the app shares with accessibility tools: labels, buttons, fields and the part of a document that's on screen. It can include text the picture doesn't show, such as a page's off-screen links. Password fields are never read.",
       "wayland": "Your desktop's picker decides what the picture shows: a window, an area or the whole screen. GNOME also keeps its own copy of each screenshot in your Pictures folder."
     }
+  },
+  "wsl": {
+    "heading": "WSL",
+    "lead": "Run rein headless in your WSL distributions as separate computers, or use a WSL distribution as this computer.",
+    "installAll": "Install rein in WSL",
+    "updateAll": "Update all",
+    "installOne": "Install",
+    "updateOne": "Update",
+    "startOne": "Start",
+    "switchToWindows": "Switch to Windows",
+    "wslOnlyTitle": "Use WSL only",
+    "wslOnlyDesc": "Use the chosen WSL distribution as this computer instead of Windows. Windows reind does not start.",
+    "wslOnlyActive": "Using {{distro}} as this computer. Windows reind is not running.",
+    "distroTitle": "Distribution",
+    "distroDesc": "The WSL distribution used as this computer when WSL-only mode is on.",
+    "distroDefaultOption": "{{name}} (default)",
+    "defaultTag": "default",
+    "thisComputerTag": "This computer",
+    "versionTag": "WSL {{version}}",
+    "restartTitle": "Restart to apply WSL mode",
+    "restartDesc": "Relaunch rein so this computer switches to the selected daemon.",
+    "restartNow": "Restart now",
+    "noDistros": "No user WSL distributions were found.",
+    "status": {
+      "notInstalled": "Not installed",
+      "installing": "Installing…",
+      "running": "Running",
+      "stopped": "Stopped",
+      "updateAvailable": "Update available",
+      "failed": "Failed"
+    }
   }
 }

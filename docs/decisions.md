@@ -13392,3 +13392,63 @@ and fixed sleeps than the protocol required:
 - Connected clients on a cold-started daemon may briefly see an empty harness list until the
   background `--version` probes finish and push their `hosts.changes` update.
 
+## ADR-164: WSL headless install across distributions and WSL-only mode
+
+**Status:** Accepted (2026-12-15). Extends ADR-019 (WSL hosts), ADR-095 (remote updates), ADR-096
+(passwordless computer sign-in), ADR-121 (`install.sh`), ADR-125 (bounded helper processes), and
+ADR-141 (computer names).
+
+**Problem.** On Windows with WSL, rein previously listed WSL distributions as offline placeholder
+entries and assumed `reind` was already installed inside each one on a single shared loopback port
+(`47801`), causing two distributions to collide. A person who develops exclusively inside WSL still
+ran an unnecessary Windows `reind` sidecar as "this computer", and Windows paths dropped or pasted
+into a WSL computer were not translated.
+
+### Decision
+
+1. **Bounded detection and internal-distro filtering.** The Windows desktop shell checks
+   `System32\wsl.exe` and the `WSLService` / `LxssManager` registry keys (avoiding Windows' install
+   stub), then runs `wsl.exe -l -v` under an 8-second timeout (ADR-125), decoding UTF-16LE or
+   UTF-8 and skipping internal helper distributions (`docker-desktop`, `docker-desktop-data`,
+   `rancher-desktop*`, `podman-machine*`). The daemon's Windows host discovery (`hosts.rs`) applies
+   the same filter. Refreshing status never boots a stopped distribution that rein does not manage.
+2. **Per-distro stable loopback ports (`47801`–`47899`).** Persisted in `<app_config_dir>/wsl.json`.
+   Port `47800` remains reserved for the Windows sidecar. Each WSL distribution receives its own
+   non-colliding port, passed to `reind serve --bind 127.0.0.1:<port>` or written into its systemd
+   unit via `reind --bind 127.0.0.1:<port> service install` (`render_systemd_unit_with_bind`).
+3. **One-click headless install reusing `install.sh`.** Nothing is installed automatically. From
+   Settings → Hosts → WSL or the Welcome page, **Install rein in WSL** installs `reind` matching the
+   desktop's version into every user distribution as its default user without `sudo`, embedding and
+   running `apps/site/public/install.sh` (`REIN_VERSION=<desktop>`, `REIN_NO_UP=1`) rather than
+   duplicating a second downloader. Unsigned local builds support `REIN_WSL_LOCAL_REIND` (SHA-256
+   verified across the copy) and `REIN_WSL_DISTRO_FILTER` for testing against throwaway imported
+   distributions; signed release builds ignore both.
+4. **Supervision, computer naming, direct fast path, and ADR-096 sign-in.** When systemd runs in a
+   distribution, `reind --bind 127.0.0.1:<port> service install` keeps it running and exposes
+   ADR-095 standalone self-updates; otherwise the desktop supervises `wsl.exe -d <distro> -- reind
+   serve --bind 127.0.0.1:<port>` while running and stops it on quit. Each distribution gets a
+   default name `<distro> (<Windows host>)` when unnamed (ADR-141), connects directly over loopback
+   (`wsl:<distro>` in `machineSync`, deduplicated against account machines like `ssh:<id>`), and
+   automatically signs in to rein-connect without a code via the existing ADR-096 device-grant flow
+   so the phone and hosted web app reach it over the relay.
+5. **Use WSL only (like T3 Code's `wslOnly`).** When enabled in `wsl.json`, `daemon::local_endpoint`
+   delegates to `wsl::primary_endpoint`, making the chosen distribution's `reind` "this computer"
+   (`LOCAL_MACHINE`, proven by `own_daemon` through its `journal-id`) without starting the Windows
+   sidecar. If WSL is unavailable, no distributions exist, or the chosen distribution is missing or
+   fails to start, startup falls back to the Windows daemon and records a `WslFallbackNotice`
+   displayed as a single notice in the app shell (startup `shell` namespace) and in Settings → Hosts.
+6. **Path translation.** Pure tested functions in both Rust (`wsl/paths.rs`) and TypeScript
+   (`features/wsl/wslPaths.ts`), backed by `wslpath -u` via `wsl_translate_path`, translate Windows
+   drive (`C:\x` → `/mnt/c/x`) and WSL UNC (`\\wsl$\Distro\…` / `\\wsl.localhost\Distro\…` → `/…`)
+   paths in Add project and drag-and-drop onto WSL computers.
+
+### Consequences
+
+- Multiple WSL distributions run side by side without port collisions and appear on every device on
+  the account while keeping direct loopback speed on the Windows desktop.
+- `daemon.rs` stays nearly untouched (a 3-line hook into `crate::wsl`), keeping shell lifecycle
+  complexity isolated in `apps/desktop/src-tauri/src/wsl/`.
+- `reind --bind <addr> service install` writes the chosen `REIN_BIND` (and legacy `H4RN_BIND`) into
+  the systemd unit and preserves an existing unit's bind when `--bind` is omitted, so `reind update`
+  and ADR-095 remote updates probe and restart the right port automatically.
+

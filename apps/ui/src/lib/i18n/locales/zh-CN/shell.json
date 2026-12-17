@@ -711,5 +711,13 @@
     "missedStart": "截取开始时 rein 尚未就绪，无法确定它属于哪个草稿。",
     "draftNotReady": "草稿仍在打开中，请重试。",
     "textTurnedOff": "应用文本已关闭，因此只附加了图片。"
+  },
+  "wslFallback": {
+    "region": "WSL 回退通知",
+    "openSettings": "主机设置",
+    "wslUnavailable": "此电脑上 WSL 不可用，rein 已改在 Windows 上启动。",
+    "noDistros": "未安装任何 WSL 发行版，rein 已改在 Windows 上启动。",
+    "distroMissing": "未找到 WSL 发行版 {{distro}}，rein 已改在 Windows 上启动。",
+    "startFailed": "无法在 WSL 发行版 {{distro}} 中启动 rein（{{detail}}），rein 已改在 Windows 上启动。"
   }
 }

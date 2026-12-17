@@ -19,6 +19,7 @@ import { attachedToLocalDaemon, useComputerSignInControls } from "@/features/rem
 import { QrCode } from "@/features/remote/QrCode";
 import { RelayLinkRow } from "@/features/remote/RelayLinkRow";
 import { useRemote } from "@/features/remote/remoteStore";
+import { WslWelcomeSection } from "@/features/wsl/WslWelcomeSection";
 import type { HarnessSetupInfo, HarnessSignInPrompt } from "@/gen";
 import { useNow } from "@/hooks/use-now";
 import { harnessLabel } from "@/lib/entities";
@@ -64,6 +65,7 @@ export function WelcomePage() {
           <h1>{t("title")}</h1>
           <p className="lead">{t("lead")}</p>
           <AgentsSection />
+          <WslWelcomeSection />
           <PhoneSection />
           {localHostId ? <ProjectsSection /> : null}
           <div className="q-welcome-foot">

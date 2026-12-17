@@ -301,6 +301,10 @@ pub enum ServiceCommand {
         /// Set from the global option, not parsed here.
         #[arg(skip)]
         explicit_data_dir: bool,
+        /// Whether `--bind`/`REIN_BIND` named the listen address.
+        /// Set from the global option, not parsed here.
+        #[arg(skip)]
+        explicit_bind: bool,
     },
     /// Stop and remove the service; the data directory is kept.
     Uninstall,
@@ -318,7 +322,8 @@ pub fn run(config: &Config, command: ServiceCommand) -> Result<()> {
         ServiceCommand::Install {
             force,
             explicit_data_dir,
-        } => install(config, force, explicit_data_dir),
+            explicit_bind,
+        } => install_with_bind(config, force, explicit_data_dir, explicit_bind),
         ServiceCommand::Uninstall => uninstall(),
         ServiceCommand::Status => status(),
         ServiceCommand::Restart => restart(config),
@@ -331,6 +336,17 @@ pub fn run(config: &Config, command: ServiceCommand) -> Result<()> {
 /// `explicit_data_dir` says the person named `config.data_dir`; it is then
 /// used as it is, even over the folder an h4rn 1.x service ran with.
 pub fn install(config: &Config, force: bool, explicit_data_dir: bool) -> Result<()> {
+    install_with_bind(config, force, explicit_data_dir, false)
+}
+
+/// Like [`install`], additionally honoring an explicit `--bind`/`REIN_BIND`
+/// when writing a systemd unit (ADR-164: per-distro WSL ports).
+pub fn install_with_bind(
+    config: &Config,
+    force: bool,
+    explicit_data_dir: bool,
+    explicit_bind: bool,
+) -> Result<()> {
     let binary = current_binary_path()?;
     if !force && is_build_or_temp_path(&binary, &std::env::temp_dir()) {
         bail!(
@@ -355,12 +371,30 @@ pub fn install(config: &Config, force: bool, explicit_data_dir: bool) -> Result<
     let data_dir = absolute_path(&data_dir)?;
     crate::config::create_private_dir(&data_dir)?;
 
+    let bind = if explicit_bind {
+        config.bind
+    } else {
+        installed_service_bind(home.as_deref()).unwrap_or(config.bind)
+    };
+
     match ServicePlatform::current() {
-        ServicePlatform::Systemd => install_systemd(&binary, &data_dir)?,
+        ServicePlatform::Systemd => install_systemd(&binary, &data_dir, bind)?,
         ServicePlatform::Launchd => install_launchd(&binary, &data_dir)?,
         ServicePlatform::Windows => install_windows(&binary, &data_dir)?,
     }
     Ok(())
+}
+
+/// The `REIN_BIND` an existing systemd service unit already runs with, if any.
+fn installed_service_bind(home: Option<&Path>) -> Option<SocketAddr> {
+    if ServicePlatform::current() != ServicePlatform::Systemd {
+        return None;
+    }
+    let home = home?;
+    let unit_path = systemd_unit_path_in(home, xdg_config_home().as_deref());
+    let unit = SystemdUnitText::read(&unit_path).ok()?;
+    let bind = bind_in(unit.environment(home))?;
+    crate::config::parse_addr(&bind).ok()
 }
 
 /// What `reind service install` knows when it picks the data directory.
@@ -1721,11 +1755,11 @@ fn systemd_status() -> Result<ServiceStatus> {
     Ok(parse_systemd_show(&String::from_utf8_lossy(&output.stdout)))
 }
 
-fn install_systemd(binary: &Path, data_dir: &Path) -> Result<()> {
+fn install_systemd(binary: &Path, data_dir: &Path, bind: SocketAddr) -> Result<()> {
     ensure_available("systemctl")?;
     let home = home_dir()?;
     let unit_path = systemd_unit_path_in(&home, xdg_config_home().as_deref());
-    install_systemd_at(binary, data_dir, &unit_path, &|spec| {
+    install_systemd_at(binary, data_dir, bind, &unit_path, &|spec| {
         run_capture_allow_failure(spec).map(CommandOutput::from_process)
     })?;
     print_linger_advice();
@@ -1736,10 +1770,11 @@ fn install_systemd(binary: &Path, data_dir: &Path) -> Result<()> {
 fn install_systemd_at(
     binary: &Path,
     data_dir: &Path,
+    bind: SocketAddr,
     unit_path: &Path,
     run: CommandRunner<'_>,
 ) -> Result<()> {
-    let rendered = render_systemd_unit(binary, data_dir);
+    let rendered = render_systemd_unit_with_bind(binary, data_dir, bind);
     let write = should_write_file(unit_path, rendered.as_bytes())
         .with_context(|| format!("inspect {}", unit_path.display()))?;
     // Read the manager's view before the reload: a written file does not take
@@ -1817,9 +1852,17 @@ fn uninstall_systemd() -> Result<()> {
     Ok(())
 }
 
-/// Renders the shipped systemd unit with this executable and data directory.
+/// Renders the shipped systemd unit with this executable and data directory,
+/// using the default loopback listen address.
 pub fn render_systemd_unit(binary: &Path, data_dir: &Path) -> String {
+    render_systemd_unit_with_bind(binary, data_dir, Config::default().bind)
+}
+
+/// Renders the shipped systemd unit with this executable, data directory and
+/// listen address (ADR-164: per-distro WSL ports).
+pub fn render_systemd_unit_with_bind(binary: &Path, data_dir: &Path, bind: SocketAddr) -> String {
     let mut rendered = String::with_capacity(SYSTEMD_TEMPLATE.len() + 128);
+    let bind_text = bind.to_string();
     for line in SYSTEMD_TEMPLATE.lines() {
         if line.starts_with("ExecStart=") {
             rendered.push_str("ExecStart=");
@@ -1838,6 +1881,11 @@ pub fn render_systemd_unit(binary: &Path, data_dir: &Path) -> String {
             rendered.push_str(&format!("Environment=\"{name}="));
             rendered.push_str(&systemd_escape_env(&data_dir.to_string_lossy()));
             rendered.push('"');
+        } else if let Some(name) = ["REIN_BIND", "H4RN_BIND"]
+            .into_iter()
+            .find(|name| line.starts_with(&format!("Environment={name}=")))
+        {
+            rendered.push_str(&format!("Environment={name}={bind_text}"));
         } else {
             rendered.push_str(line);
         }
@@ -3702,6 +3750,7 @@ mod tests {
         install_systemd_at(
             Path::new("/opt/new/reind"),
             &dir.path().join("data"),
+            Config::default().bind,
             &unit_path,
             &run,
         )
@@ -3748,6 +3797,7 @@ mod tests {
         install_systemd_at(
             Path::new("/opt/new/reind"),
             &dir.path().join("data"),
+            Config::default().bind,
             &unit_path,
             &run,
         )
@@ -3791,6 +3841,7 @@ mod tests {
         install_systemd_at(
             Path::new("/opt/new/reind"),
             &dir.path().join("data"),
+            Config::default().bind,
             &unit_path,
             &run,
         )
@@ -3802,6 +3853,29 @@ mod tests {
             call.args.iter().any(|arg| arg == "enable")
                 && call.args.iter().any(|arg| arg == "--now")
         }));
+    }
+
+    #[test]
+    fn systemd_unit_with_custom_bind_writes_both_rein_and_legacy_bind() {
+        let bind: SocketAddr = "127.0.0.1:47803".parse().unwrap();
+        let home = Path::new("/home/a");
+        let data = Path::new("/home/a/.local/share/rein");
+        let unit = SystemdUnitText {
+            fragment: render_systemd_unit_with_bind(
+                Path::new("/home/a/.local/bin/reind"),
+                data,
+                bind,
+            ),
+            dropins: Vec::new(),
+        };
+        let env = unit.environment(home);
+        let value = |name: &str| {
+            env.iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(value("REIN_BIND"), Some("127.0.0.1:47803"));
+        assert_eq!(value("H4RN_BIND"), Some("127.0.0.1:47803"));
     }
 
     #[test]

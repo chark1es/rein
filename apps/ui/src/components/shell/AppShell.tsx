@@ -55,6 +55,7 @@ import { ensureProjectSync } from "@/features/projects/store";
 import { NewDeviceNotice, useOwnWait, WaitingForApproval } from "@/features/remote/DeviceApprovals";
 import { useFirstRunWelcome } from "@/features/welcome/useFirstRunWelcome";
 import { ensureWorkflowEvents } from "@/features/workflows/store";
+import { WslFallbackNotice } from "@/features/wsl/WslFallbackNotice";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { useViewportWidth } from "@/hooks/use-viewport-width";
 import { useDesktopQuitShortcut } from "@/lib/platform/desktopShell";
@@ -230,6 +231,7 @@ function ShellLayout() {
       <div className="q-app q-ph" style={{ flexDirection: "column", height: "100%", minHeight: 0 }}>
         <DemoBanner />
         <NewDeviceNotice />
+        <WslFallbackNotice />
         {surface ? <OfflineBanner /> : null}
         <AppUpdateRestartDialog />
         <McpApprovalCard />
@@ -327,6 +329,7 @@ function ShellLayout() {
       >
         <DemoBanner />
         <NewDeviceNotice />
+        <WslFallbackNotice />
         <OfflineBanner beside={surface ? "surface" : "threads"} />
         <AppUpdateRestartDialog />
         <McpApprovalCard />

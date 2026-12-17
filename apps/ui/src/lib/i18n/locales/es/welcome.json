@@ -53,5 +53,10 @@
   "projects": {
     "title": "Proyectos",
     "lead": "Trae los proyectos y las conversaciones recientes que tus agentes ya tienen en este equipo."
+  },
+  "wsl": {
+    "title": "Distribuciones WSL",
+    "lead": "Instala rein sin interfaz en cada distribución WSL para que tus espacios de trabajo Linux aparezcan como equipos propios.",
+    "installing": "Instalando en WSL…"
   }
 }

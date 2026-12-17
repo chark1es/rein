@@ -130,6 +130,7 @@ import {
   writeAlwaysOn,
   writeLastNewThreadMachine,
   writeMachineColor,
+  wslDistroOf,
 } from "./machines";
 import {
   createThreadLog,
@@ -2192,7 +2193,14 @@ function withMachineInfo(
   const next: MachineInfo = {
     key,
     name,
-    kind: machineId !== null ? "account" : sshIdOf(key) !== null ? "ssh" : "local",
+    kind:
+      machineId !== null
+        ? "account"
+        : sshIdOf(key) !== null
+          ? "ssh"
+          : wslDistroOf(key) !== null
+            ? "wsl"
+            : "local",
     machineId,
     alwaysOn:
       patch.alwaysOn !== undefined

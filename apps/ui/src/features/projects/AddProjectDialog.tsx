@@ -13,6 +13,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { CompactPicker } from "@/components/thread/CompactPicker";
+import { extractDroppedPaths } from "@/components/thread/useFileDrop";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
@@ -27,6 +28,8 @@ import {
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import { clearPendingAdd, markAdded } from "@/features/newThread/continueAfterAdd";
+import { isWindowsPath, wslDistroFromPlatform } from "@/features/wsl/wslPaths";
+import { translatePathForWsl } from "@/features/wsl/wslStore";
 import type { DirectoryListing, ProjectSource } from "@/gen";
 import { machineName } from "@/hooks/use-inbox-input";
 import {
@@ -87,11 +90,13 @@ function FolderBrowser({
   listing,
   loading,
   error,
+  wslDistro,
   onOpen,
 }: {
   listing: DirectoryListing | null;
   loading: boolean;
   error: string | null;
+  wslDistro?: string | null;
   onOpen: (path: string | null) => void;
 }) {
   const { t } = useTranslation("dialogs");
@@ -101,8 +106,36 @@ function FolderBrowser({
     if (listing) setDraft(shortPath(listing.path, home));
   }, [listing, home]);
 
+  const openPath = (raw: string | null) => {
+    if (raw && wslDistro && isWindowsPath(raw)) {
+      void translatePathForWsl(wslDistro, raw).then((translated) => {
+        setDraft(translated);
+        onOpen(translated);
+      });
+      return;
+    }
+    onOpen(raw);
+  };
+
   return (
-    <div className="q-fb">
+    <section
+      className="q-fb"
+      aria-label={t("addProject.folders")}
+      onDragOver={(event) => {
+        const types = Array.from(event.dataTransfer?.types ?? []);
+        if (types.includes("Files") || types.includes("text/uri-list")) {
+          event.preventDefault();
+          event.dataTransfer.dropEffect = "copy";
+        }
+      }}
+      onDrop={(event) => {
+        const dropped = extractDroppedPaths(event.dataTransfer, wslDistro ?? null);
+        if (dropped.length === 0) return;
+        event.preventDefault();
+        const first = dropped[0];
+        if (first) openPath(first);
+      }}
+    >
       <div className="q-fb-bar">
         <Tip label={t("addProject.upFolder")}>
           <button
@@ -110,7 +143,7 @@ function FolderBrowser({
             className="q-ibtn"
             aria-label={t("addProject.upFolder")}
             disabled={!listing?.parent}
-            onClick={() => onOpen(listing?.parent ?? null)}
+            onClick={() => openPath(listing?.parent ?? null)}
           >
             <ArrowUpIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
           </button>
@@ -120,7 +153,7 @@ function FolderBrowser({
             type="button"
             className="q-ibtn"
             aria-label={t("addProject.homeFolder")}
-            onClick={() => onOpen("~")}
+            onClick={() => openPath("~")}
           >
             <HomeIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
           </button>
@@ -134,12 +167,12 @@ function FolderBrowser({
           onKeyDown={(event) => {
             if (event.key === "Enter") {
               event.preventDefault();
-              onOpen(draft.trim() || "~");
+              openPath(draft.trim() || "~");
             }
           }}
           onBlur={() => {
             const current = listing ? shortPath(listing.path, home) : "";
-            if (draft.trim() && draft.trim() !== current) onOpen(draft.trim());
+            if (draft.trim() && draft.trim() !== current) openPath(draft.trim());
           }}
         />
       </div>
@@ -179,7 +212,7 @@ function FolderBrowser({
           ))
         )}
       </ul>
-    </div>
+    </section>
   );
 }
 
@@ -244,6 +277,9 @@ export function AddProjectDialog() {
   const { t } = useTranslation(["dialogs", "common"]);
   const open = useApp((state) => state.ui.addProjectOpen);
   const localHostId = useApp((state) => state.localHostId);
+  const wslDistro = useApp((state) =>
+    state.localHostId ? wslDistroFromPlatform(state.hosts[state.localHostId]?.platform) : null,
+  );
   const focus = useApp((state) => state.focus);
   const many = useApp((state) => Object.keys(state.elsewhere).length > 0);
   const machineLabel = useApp((state) =>
@@ -598,6 +634,7 @@ export function AddProjectDialog() {
                       listing={listing}
                       loading={browser.loading}
                       error={browser.error}
+                      wslDistro={wslDistro}
                       onOpen={(path) => void browser.go(path)}
                     />
                   </div>
@@ -648,6 +685,7 @@ export function AddProjectDialog() {
                   listing={listing}
                   loading={browser.loading}
                   error={browser.error}
+                  wslDistro={wslDistro}
                   onOpen={(path) => void browser.go(path)}
                 />
               </div>

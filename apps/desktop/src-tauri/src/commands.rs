@@ -31,7 +31,7 @@ pub async fn daemon_endpoints(
     activate: Option<String>,
 ) -> Result<Vec<DaemonEndpoint>, String> {
     let mut endpoints = vec![daemon::local_endpoint(&app).await];
-    endpoints.extend(daemon::wsl_endpoints(activate.as_deref()).await);
+    endpoints.extend(daemon::wsl_endpoints(&app, activate.as_deref()).await);
     diagnostics::info(&format!("reported {} daemon endpoint(s)", endpoints.len()));
     Ok(endpoints)
 }

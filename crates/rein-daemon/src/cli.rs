@@ -236,6 +236,7 @@ impl Cli {
     pub fn into_parts(self) -> Result<(Config, Command)> {
         let mut config = Config::default();
         let data_dir_named = self.data_dir.is_some();
+        let bind_named = self.bind.is_some();
         if let Some(data_dir) = self.data_dir {
             config.data_dir = data_dir;
         }
@@ -271,10 +272,15 @@ impl Cli {
         if let Command::Service {
             command:
                 crate::service::ServiceCommand::Install {
-                    explicit_data_dir, ..
+                    explicit_data_dir,
+                    explicit_bind,
+                    ..
                 },
-        }
-        | Command::Up {
+        } = &mut command
+        {
+            *explicit_data_dir = data_dir_named;
+            *explicit_bind = bind_named;
+        } else if let Command::Up {
             explicit_data_dir, ..
         } = &mut command
         {
@@ -338,6 +344,30 @@ mod tests {
         assert_eq!(connect, "https://relay.example.com");
         assert!(no_service);
         assert!(explicit_data_dir);
+    }
+
+    #[test]
+    fn service_install_records_explicit_bind() {
+        let cli = Cli::try_parse_from(["reind", "--bind", "127.0.0.1:47802", "service", "install"])
+            .expect("parse");
+        let (config, command) = cli.into_parts().expect("parts");
+        assert_eq!(
+            config.bind,
+            "127.0.0.1:47802".parse::<std::net::SocketAddr>().unwrap()
+        );
+        let Command::Service {
+            command:
+                crate::service::ServiceCommand::Install {
+                    explicit_bind,
+                    explicit_data_dir,
+                    ..
+                },
+        } = command
+        else {
+            panic!("expected service install");
+        };
+        assert!(explicit_bind);
+        assert!(!explicit_data_dir);
     }
 
     #[test]
@@ -468,7 +498,8 @@ mod tests {
             Command::Service {
                 command: crate::service::ServiceCommand::Install {
                     force: true,
-                    explicit_data_dir: false
+                    explicit_data_dir: false,
+                    explicit_bind: false,
                 }
             }
         ));
