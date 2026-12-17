@@ -1,0 +1,128 @@
+import { createContext, type ReactNode, useContext } from "react";
+
+import { EntityAvatar } from "@/components/agent/EntityAvatar";
+import type { ReinClient } from "@/lib/client/client";
+import { machineSeed } from "@/lib/entities";
+import { clientFor, getState, type MachineSlice, sliceFor, useApp } from "@/lib/store/appStore";
+import type { MachineKey } from "@/lib/store/machines";
+import { perComputer, resetPerComputerStoresForTests } from "./perComputer";
+
+import { type ScopeComputer, useResolvedSettingsScope } from "./scope";
+
+/**
+ * A computer-backed Settings page under the Settings scope (ADR-159). Nothing
+ * is drawn for a chosen computer that cannot be reached (the scope bar says
+ * so): no control is left that could write somewhere else.
+ */
+export function ScopedPage({ children }: { children: ReactNode }) {
+  const scope = useResolvedSettingsScope();
+  if (scope.unreachable) return null;
+  return <>{children}</>;
+}
+
+/** The computer a part of a Settings page reads and writes. */
+export type SettingsComputer = {
+  computer: ScopeComputer;
+  client: ReinClient;
+  /** Its connection fields now (version gates, its local host id). */
+  slice: () => MachineSlice | undefined;
+};
+
+const ComputerContext = createContext<SettingsComputer | null>(null);
+
+/**
+ * The computer this part of the page belongs to. Outside Settings' own
+ * sections (a test, a dialog opened elsewhere) it is the computer in front.
+ */
+export function useSettingsComputer(): SettingsComputer | null {
+  const own = useContext(ComputerContext);
+  const front = useApp((state) => state.focus);
+  if (own) return own;
+  const frontClient = front === null ? null : clientFor(front);
+  if (front === null || !frontClient) return null;
+  return {
+    computer: { key: front, name: front, seed: front, online: true, front: true },
+    client: frontClient,
+    slice: () => sliceFor(front),
+  };
+}
+
+/**
+ * A computer's own contents (its harnesses, schedules, secrets, projects),
+ * under the scope: grouped by computer under All computers, one section per
+ * connected computer headed by its face and name, each reading and writing
+ * its own computer; just the chosen computer's otherwise. Each section is
+ * its own subtree, so nothing it holds carries to another computer.
+ */
+export function EachComputer({
+  children,
+}: {
+  children: (computer: SettingsComputer) => ReactNode;
+}) {
+  const scope = useResolvedSettingsScope();
+  if (scope.unreachable) return null;
+  const grouped = scope.scope.kind === "all" && scope.computers.length > 1;
+  // The scope re-renders this when a computer connects, drops or reconnects.
+  const parts = scope.targets.flatMap((computer) => {
+    const client = clientFor(computer.key);
+    return client ? [{ computer, client, slice: () => sliceFor(computer.key, getState()) }] : [];
+  });
+  if (!grouped) {
+    const part = parts[0];
+    if (!part) return null;
+    return (
+      <ComputerContext.Provider key={part.computer.key} value={part}>
+        {children(part)}
+      </ComputerContext.Provider>
+    );
+  }
+  return (
+    <>
+      {parts.map((part) => (
+        <section
+          key={part.computer.key}
+          className="q-scope-section"
+          aria-label={part.computer.name}
+        >
+          <h3 className="q-scope-section-h">
+            <EntityAvatar
+              seed={machineSeed(part.computer.seed)}
+              kind="machine"
+              label={part.computer.name}
+              size={18}
+            />
+            <span className="truncate">{part.computer.name}</span>
+          </h3>
+          <ComputerContext.Provider value={part}>{children(part)}</ComputerContext.Provider>
+        </section>
+      ))}
+    </>
+  );
+}
+
+/**
+ * One instance of a per-computer store for each computer and connection
+ * (ADR-159): a store written as a factory over "the client to use" gets an
+ * instance per computer, bound to that computer's client; a new connection
+ * (switched off and on, reconnected) gets a new, empty one, and the last one
+ * sends nothing more (`perComputer`).
+ */
+const registries = new Map<string, ReturnType<typeof perComputer<unknown>>>();
+
+export function storeForComputer<T>(
+  id: string,
+  key: MachineKey,
+  create: (client: () => ReinClient | null) => T,
+): T {
+  let registry = registries.get(id);
+  if (registry === undefined) {
+    registry = perComputer<unknown>((_key, clientOf) => create(clientOf));
+    registries.set(id, registry);
+  }
+  return registry.of(key) as T;
+}
+
+/** Forgets every per-computer store instance, between tests. */
+export function resetComputerStoresForTests(): void {
+  resetPerComputerStoresForTests();
+}

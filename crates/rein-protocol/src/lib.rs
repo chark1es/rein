@@ -95,15 +95,16 @@ pub use browser::{
 pub use client::{ClientFrame, ClientRequest, QueueAction, QueueDirection};
 pub use common::{
     ActivePlacement, AgentState, ApprovalDecision, ApprovalKind, ApprovalOption, ApprovalQuestion,
-    ApprovalQuestionOption, DEFAULT_AUTO_SETTLE_DAYS, DeviceInfo, DroppedSetting,
+    ApprovalQuestionOption, ComputerMove, DEFAULT_AUTO_SETTLE_DAYS, DeviceInfo, DroppedSetting,
     DroppedSettingKind, ForkRef, HarnessKind, HostSummary, Item, MAX_SNOOZE_PRESET_MINUTES,
-    MAX_SNOOZE_PRESETS, MatchUnit, MessageRole, PlanStep, QUEUE_PAGE_BYTES, QUEUE_PAGE_MESSAGES,
-    QueuedMessage, RestartInterruption, RuntimeMode, SettledOverride, SnoozePresetDay,
-    SnoozePresetSetting, SuggestedPrompt, THREAD_GROUP_ID_MAX, THREAD_GROUP_NAME_MAX, ThreadFilter,
-    ThreadGroup, ThreadGroupRef, ThreadLifecycleSettings, ThreadLifecycleView, ThreadOrderKey,
-    ThreadPullRequestBrief, ThreadSearchHit, ThreadSearchHitKind, ThreadSection, ThreadSummary,
-    ThreadTab, ThreadWait, ToolCall, ToolCallStatus, ToolStats, Topic, TurnStatus, Usage,
-    WaitTaskKind, WorktreeRequest, context_fill_percent, default_snooze_presets, queue_page,
+    MAX_SNOOZE_PRESETS, MatchUnit, MessageRole, MoveFailure, MovePhase, MoveProject, MoveTarget,
+    PlanStep, QUEUE_PAGE_BYTES, QUEUE_PAGE_MESSAGES, QueuedMessage, RestartInterruption,
+    RuntimeMode, SettledOverride, SnoozePresetDay, SnoozePresetSetting, SuggestedPrompt,
+    THREAD_GROUP_ID_MAX, THREAD_GROUP_NAME_MAX, ThreadFilter, ThreadGroup, ThreadGroupRef,
+    ThreadLifecycleSettings, ThreadLifecycleView, ThreadOrderKey, ThreadPullRequestBrief,
+    ThreadSearchHit, ThreadSearchHitKind, ThreadSection, ThreadSummary, ThreadTab, ThreadWait,
+    ToolCall, ToolCallStatus, ToolStats, Topic, TurnStatus, Usage, WaitTaskKind, WorktreeRequest,
+    context_fill_percent, default_snooze_presets, queue_page,
 };
 pub use computer_name::{
     COMPUTER_NAME_MAX_BYTES, COMPUTER_NAME_MAX_CHARS, ComputerNameError, normalize_computer_name,
@@ -137,8 +138,9 @@ pub use guest::{
     GuestThreadView, guest_page_csp, guest_page_html, redact_guest_path,
 };
 pub use harness::{
-    HarnessCommand, HarnessCommandKind, HarnessModel, HarnessModelCatalog, HarnessModelSource,
-    HarnessModelStatus, HarnessOutputStream, HarnessUpdateEvent, HarnessUpdateMethod,
+    HarnessCommand, HarnessCommandKind, HarnessInstallOffer, HarnessManualReason, HarnessModel,
+    HarnessModelCatalog, HarnessModelSource, HarnessModelStatus, HarnessOutputStream,
+    HarnessUpdateEvent, HarnessUpdateMethod, HarnessUpdateOutcome, HarnessUpdateReason,
     HarnessVersionInfo,
 };
 pub use harness_setup::{

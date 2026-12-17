@@ -1,4 +1,4 @@
-//! Execution boundary for `wsl.exe` (ADR-164, ADR-125).
+//! Execution boundary for `wsl.exe` (ADR-179, ADR-125).
 //!
 //! All OS interaction goes through [`WslRunner`] so the install, probe, update
 //! and WSL-only orchestration can be tested with an injected fake runner or

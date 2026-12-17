@@ -7,12 +7,17 @@ import {
   type AppUpdateState,
   appUpdateBridge,
 } from "@/lib/platform/appUpdate";
-import { getState as getAppState, getClient } from "@/lib/store/appStore";
+import { store as appStore, getState as getAppState, getClient } from "@/lib/store/appStore";
 import { pushToast } from "@/lib/toast";
 
 import { readyVersion } from "./appUpdateLogic";
 
 const AUTO_KEY = "rein.update.auto";
+/**
+ * The install hold of a restart under way, kept across the relaunch: the
+ * next start gives it back (ADR-161).
+ */
+const HOLD_KEY = "rein.update.restartHold";
 
 export type AppUpdateView = {
   /** The shell can update itself here (desktop only). */
@@ -29,6 +34,12 @@ export type AppUpdateView = {
    */
   runningCount: number | null;
   /**
+   * Agent installs and updates running or waiting on this computer when the
+   * confirmation opened, which the restart stops halfway and which do not
+   * resume (ADR-161); 0 when none, `null` when it could not say.
+   */
+  runningInstalls: number | null;
+  /**
    * "Update all" is updating other machines: this app's own restart waits
    * for it, because it would end the batch halfway (ADR-095).
    */
@@ -41,6 +52,7 @@ const initialView: AppUpdateView = {
   pending: null,
   confirming: false,
   runningCount: null,
+  runningInstalls: null,
   restartHeld: false,
 };
 
@@ -129,6 +141,7 @@ export async function startAppUpdates(): Promise<void> {
     // A download that finished before this page loaded is not news.
     announced = view.update ? readyVersion(view.update) : null;
     patch({ supported: true });
+    releaseLeftHold();
   } catch {
     // A shell without the updater commands behaves like a web build.
     unlisten?.();
@@ -224,26 +237,223 @@ export async function localRunningTurnCount(): Promise<number | null> {
   }
 }
 
+/** Why this app's restart waits for the person (ADR-161). */
+export type RestartBlock =
+  /** Turns run on this computer. */
+  | "turns"
+  /** Agent installs or updates run or wait on this computer. */
+  | "installs"
+  /** Neither could be ruled out: no answer, or a daemon too old to hold installs. */
+  | "unknown";
+
+/** What a restart check did. */
+export type RestartCheck =
+  /** The install was asked for: the app restarts unless the shell reports a failure. */
+  | { kind: "restarting" }
+  /**
+   * The shell refused or failed the install (it answers only then) and the
+   * download is still there: the restart can be tried again.
+   */
+  | { kind: "failed" }
+  /** Something the restart would stop may run here; nothing was stopped. */
+  | { kind: "blocked"; reason: RestartBlock; count: number | null }
+  /** Nothing to do now: no shell, a command already pending, or the restart is held. */
+  | { kind: "skipped" };
+
 /**
- * "Restart to update": asks first unless the local daemon says no turn is
- * running on this computer, because the restart stops it and every turn with
- * it. When that cannot be known, it asks too.
+ * How often a held restart takes its hold again while the shell still checks,
+ * downloads and stops reind, well inside the daemon's one-minute expiry
+ * (`RESTART_HOLD_TTL`): a slow download never lets an install in (ADR-161).
  */
-export async function requestAppRestart(): Promise<void> {
-  if (!bridge || view.pending || checkingRestart || view.restartHeld) return;
-  checkingRestart = true;
-  let count: number | null;
+const HOLD_RENEW_MS = 20_000;
+
+/** A hold on this computer's installs, released when the restart did not happen. */
+type InstallHold =
+  | { held: true; id: string; renew: () => void; release: () => void }
+  | { held: false; running: number | null };
+
+/**
+ * Closes this computer's daemon to new agent installs and updates for the
+ * restart, in the same step as their count (ADR-161): an install another
+ * device starts after this is refused there, so the restart never stops one
+ * halfway. `running` is what refused it, or `null` when that is unknown (no
+ * answer, or a daemon too old to hold them).
+ */
+async function holdLocalInstalls(): Promise<InstallHold> {
+  if (!viewingLocalDaemon() || getAppState().connection.status !== "online") {
+    return { held: false, running: null };
+  }
+  const client = getClient();
+  const holdId = `restart-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  // The same id again renews the hold on the daemon; an answer is not needed.
+  // A release waits for a renewal on its way, so none lands after it.
+  let renewing: Promise<unknown> = Promise.resolve();
+  let released = false;
+  const renew = () => {
+    if (released) return;
+    renewing = client
+      .request(
+        { type: "hold_installs_for_restart", hold_id: holdId },
+        { timeoutMs: RUNNING_QUERY_TIMEOUT_MS },
+      )
+      .catch(() => undefined);
+  };
+  const release = () => {
+    released = true;
+    void renewing.then(() =>
+      client
+        .request({ type: "release_install_hold", hold_id: holdId }, { timeoutMs: 2_000 })
+        .catch(() => undefined),
+    );
+  };
   try {
-    count = await localRunningTurnCount();
+    const response = await client.request(
+      { type: "hold_installs_for_restart", hold_id: holdId },
+      { timeoutMs: RUNNING_QUERY_TIMEOUT_MS },
+    );
+    if (response.type !== "install_hold") return { held: false, running: null };
+    if (!response.held) return { held: false, running: response.installs_running };
+    return { held: true, id: holdId, renew, release };
+  } catch {
+    // The hold may have landed after the timeout: give it back (it also
+    // ends by itself after a minute).
+    release();
+    return { held: false, running: null };
+  }
+}
+
+function rememberHold(id: string | null): void {
+  try {
+    if (id) window.localStorage.setItem(HOLD_KEY, id);
+    else window.localStorage.removeItem(HOLD_KEY);
+  } catch {
+    // Without storage the hold ends by itself after a minute.
+  }
+}
+
+/** How long a hold lasts on the daemon (`RESTART_HOLD_TTL`). */
+const HOLD_TTL_MS = 60_000;
+
+/**
+ * Gives back the install hold the restart before this start took, once this
+ * computer's daemon is connected. The daemon the restart stopped has no hold
+ * any more; one it left running (not this app's own) would refuse installs
+ * until the hold ran out.
+ */
+function releaseLeftHold(): void {
+  let id: string | null = null;
+  try {
+    id = window.localStorage.getItem(HOLD_KEY);
+    window.localStorage.removeItem(HOLD_KEY);
+  } catch {
+    return;
+  }
+  if (!id) return;
+  const holdId = id;
+  let done = false;
+  let stop: () => void = () => undefined;
+  const send = () => {
+    if (done) return;
+    // Another machine on screen: not the daemon that holds it.
+    if (!viewingLocalDaemon()) done = true;
+    else if (getAppState().connection.status === "online") {
+      done = true;
+      getClient()
+        .request({ type: "release_install_hold", hold_id: holdId }, { timeoutMs: 2_000 })
+        .catch(() => undefined);
+    }
+    if (done) stop();
+  };
+  send();
+  if (done) return;
+  stop = appStore.subscribe(send);
+  // After that the hold has ended by itself.
+  setTimeout(() => {
+    done = true;
+    stop();
+  }, HOLD_TTL_MS);
+}
+
+/**
+ * Restarts into the downloaded update when nothing it would stop runs on
+ * this computer: no turn (asked first), then no install, with new installs
+ * held closed until the restart (ADR-161). With `ask`, anything in the way
+ * opens the confirmation instead, which says what the restart stops.
+ * `valid` is read again after every wait: once it says no (the account that
+ * asked was left), nothing more happens and a hold taken is given back.
+ */
+async function restartIfFree(ask: boolean, valid: () => boolean): Promise<RestartCheck> {
+  if (!bridge || view.pending || checkingRestart || view.restartHeld || !valid()) {
+    return { kind: "skipped" };
+  }
+  checkingRestart = true;
+  let turns: number | null = null;
+  let hold: InstallHold | null = null;
+  try {
+    turns = await localRunningTurnCount();
+    // Taken whatever the turns are: with turns running it still counts the
+    // installs, so the question can name both (and is given back below).
+    if (bridge && !view.pending && !view.restartHeld && valid()) hold = await holdLocalInstalls();
   } finally {
     checkingRestart = false;
   }
-  if (!bridge || view.pending || view.restartHeld) return;
-  if (count !== 0) {
-    patch({ confirming: true, runningCount: count });
-    return;
+  const release = hold?.held ? hold.release : () => undefined;
+  if (!bridge || view.pending || view.restartHeld || !hold || !valid()) {
+    release();
+    return { kind: "skipped" };
   }
-  await installAppUpdate();
+  // A refusal that counts nothing is no answer.
+  const installs = hold.held ? 0 : hold.running || null;
+  if (turns !== 0 || !hold.held) {
+    // Nothing restarts: installs may start again.
+    release();
+    const reason: RestartBlock =
+      turns === null ? "unknown" : turns > 0 ? "turns" : installs === null ? "unknown" : "installs";
+    if (ask) patch({ confirming: true, runningCount: turns, runningInstalls: installs });
+    return {
+      kind: "blocked",
+      reason,
+      count: reason === "installs" ? installs : reason === "turns" ? turns : null,
+    };
+  }
+  // The shell may check and download a newer release before it stops reind:
+  // the hold is kept until it answers.
+  const renewing = setInterval(hold.renew, HOLD_RENEW_MS);
+  // A daemon this app does not own (a service, a cargo install) keeps
+  // running through the restart, and so would the hold: the relaunched app
+  // gives it back.
+  rememberHold(hold.id);
+  try {
+    await installAppUpdate();
+  } finally {
+    rememberHold(null);
+    clearInterval(renewing);
+    // Still here: the restart did not happen, so installs may start again.
+    release();
+  }
+  // A rejected call leaves the last state, a refusal reports its own; either
+  // way a download still there keeps "Restart to update" on offer.
+  if (view.update?.downloadedVersion) return { kind: "failed" };
+  return { kind: "restarting" };
+}
+
+/**
+ * "Restart to update": asks first unless the local daemon says no turn and
+ * no agent install runs on this computer, because the restart stops them.
+ * When that cannot be known, it asks too.
+ */
+export function requestAppRestart(): Promise<RestartCheck> {
+  return restartIfFree(true, () => true);
+}
+
+/**
+ * Update all's own restart (ADR-161): restarts only when nothing it would
+ * stop runs on this computer, and otherwise says why without asking.
+ * `valid` says whether the batch that asked still counts (its account is
+ * still signed in); it is checked after each wait.
+ */
+export function restartWhenFree(valid: () => boolean = () => true): Promise<RestartCheck> {
+  return restartIfFree(false, valid);
 }
 
 export function setRestartConfirming(open: boolean): void {

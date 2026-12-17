@@ -2324,6 +2324,23 @@ pub enum ClientRequest {
         /// The id of the preparation.
         request_id: String,
     },
+    /// Close this machine to new harness installs and updates for a restart
+    /// of rein about to happen here: the desktop app restarting into its own
+    /// update stops this daemon (ADR-161). The count and the closing are one
+    /// step, as a host update's commit takes them, so nothing new starts
+    /// between them and the stop. Refused while installs run or wait.
+    ///
+    /// Answered with [`crate::ResponseBody::InstallHold`]. The hold ends with
+    /// [`Self::ReleaseInstallHold`], or by itself after a minute.
+    HoldInstallsForRestart {
+        /// Chosen by the client; the release names it.
+        hold_id: String,
+    },
+    /// Opens the machine again after a restart that did not happen.
+    ReleaseInstallHold {
+        /// The hold's id.
+        hold_id: String,
+    },
     // ------------------------------------------------------------------
     // User-configured ACP agents.
     // ------------------------------------------------------------------
@@ -2504,6 +2521,32 @@ pub enum ClientRequest {
     RegenerateThreadTitle {
         /// Thread to retitle.
         thread_id: ThreadId,
+    },
+    /// List matching projects on trusted peers (ADR-176).
+    ThreadMoveOptions {
+        /// Conversation to move.
+        thread_id: ThreadId,
+    },
+    /// Move after the current turn, or immediately when idle.
+    MoveThreadToComputer {
+        /// Conversation to move.
+        thread_id: ThreadId,
+        /// Account machine id.
+        computer: HostId,
+        /// Registered project there.
+        project_id: String,
+    },
+    /// Keep a pending conversation here.
+    CancelThreadMove {
+        /// Conversation to keep.
+        thread_id: ThreadId,
+        /// Attempt shown to the caller.
+        move_id: String,
+    },
+    /// Enable or disable sending and receiving on this computer.
+    SetThreadMovesEnabled {
+        /// Whether to allow new moves.
+        enabled: bool,
     },
     /// Move a thread to another project on the same host (ADR-112).
     ///
@@ -3030,6 +3073,10 @@ impl ClientRequest {
             | Self::PinGroupMember { .. }
             | Self::RegenerateThreadTitle { .. }
             | Self::MoveThreadToProject { .. }
+            | Self::ThreadMoveOptions { .. }
+            | Self::MoveThreadToComputer { .. }
+            | Self::CancelThreadMove { .. }
+            | Self::SetThreadMovesEnabled { .. }
             | Self::StartSideChat { .. }
             | Self::RenameProject { .. }
             | Self::RemoveProject { .. }
@@ -3121,6 +3168,8 @@ impl ClientRequest {
             | Self::PrepareHostUpdate { .. }
             | Self::CommitHostUpdate { .. }
             | Self::CancelHostUpdate { .. }
+            | Self::HoldInstallsForRestart { .. }
+            | Self::ReleaseInstallHold { .. }
             | Self::ClearWorktrees { .. }
             | Self::SetWorktreeSettings { .. }
             | Self::SetRewindSettingsEnabled { .. }
@@ -3980,6 +4029,19 @@ mod tests {
             (
                 ClientRequest::CancelHostUpdate {
                     request_id: "r1".into(),
+                },
+                Admin,
+            ),
+            // Holding installs ends the machine's own work for a restart.
+            (
+                ClientRequest::HoldInstallsForRestart {
+                    hold_id: "h1".into(),
+                },
+                Admin,
+            ),
+            (
+                ClientRequest::ReleaseInstallHold {
+                    hold_id: "h1".into(),
                 },
                 Admin,
             ),

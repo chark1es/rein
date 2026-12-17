@@ -1,5 +1,5 @@
 /**
- * Windows-to-WSL path translation (ADR-164).
+ * Windows-to-WSL path translation (ADR-179).
  *
  * Mirrors `apps/desktop/src-tauri/src/wsl/paths.rs` so the UI translates
  * Windows drive and WSL UNC paths handed to a WSL computer (folder picker,

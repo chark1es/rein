@@ -8,6 +8,11 @@
     }
   },
   "mcp": {
+    "search": "Buscar servidores",
+    "noMatch": "No hay servidores que coincidan",
+    "viewTools": "Ver herramientas",
+    "onComputer": "Usar {{name}} en {{host}}",
+    "confirmUnshare": "Confirmar: dejar de compartir",
     "summary_one": "{{count, number}} servidor · entregado por harness y máquina",
     "summary_many": "{{count, number}} servidores · entregados por harness y máquina",
     "summary_other": "{{count, number}} servidores · entregados por harness y máquina",
@@ -19,9 +24,7 @@
       "importFound_many": "Importar {{count, number}} servidores encontrados",
       "importFound_other": "Importar {{count, number}} servidores encontrados"
     },
-    "detail": "Detalle del servidor MCP",
     "loading": "Cargando servidor",
-    "allServers": "Todos los servidores",
     "tools_one": "{{count, number}} herramienta",
     "tools_many": "{{count, number}} herramientas",
     "tools_other": "{{count, number}} herramientas",
@@ -31,13 +34,6 @@
       "ago": "comprobado {{when}}"
     },
     "test": "Probar",
-    "actions": "Acciones del servidor",
-    "menu": {
-      "tools": "Listar herramientas y probar",
-      "edit": "Editar configuración",
-      "share": "Compartir…",
-      "remove": "Quitar servidor…"
-    },
     "credential": {
       "title": "Credencial",
       "hint": "Nunca sale del host",
@@ -51,22 +47,14 @@
       "headers_other": "{{count, number}} cabeceras · los valores son de solo escritura",
       "noEnv": "Este servidor no tiene variables de entorno guardadas.",
       "noHeaders": "Este servidor no tiene cabeceras guardadas.",
-      "sharedWith": "Compartido con {{hosts}}",
       "syncedHint": "Solo sale de este ordenador cifrado para tus otros ordenadores aprobados",
       "notHereYet": "Todavía no está en este ordenador"
     },
     "where": {
       "title": "Dónde se ejecuta",
-      "aside": "Cada destino recibe el servidor a su manera",
-      "host": "Host",
-      "harness": "Harness",
-      "deliveredAs": "Entregado como",
-      "status": "Estado",
-      "ready": "Listo",
-      "nameConflict": "Conflicto de nombre",
-      "canCall": "Puede llamar al servidor de esta máquina",
       "turnOn": "Activar {{name}} para {{harness}} en {{host}}",
-      "turnOff": "Desactivar {{name}} para {{harness}} en {{host}}"
+      "turnOff": "Desactivar {{name}} para {{harness}} en {{host}}",
+      "offOn": "Desactivado en {{host}}"
     },
     "delivery": {
       "claude_code": "Archivo de configuración del host",
@@ -104,15 +92,10 @@
       "resolve": "Resolver"
     },
     "sharedWithYou": {
-      "title": "Compartidos contigo",
-      "aside": "Definidos en otro host",
       "from": "desde {{host}}",
-      "runsOn": "se ejecuta en {{host}}",
-      "use": "Usar {{name}} en esta máquina"
+      "runsOn": "se ejecuta en {{host}}"
     },
     "sharedFromHere": {
-      "title": "Compartido desde esta máquina",
-      "aside": "Esta máquina ejecuta el servidor y aplica la política",
       "proxies": "Hace de proxy de este servidor por el relay o Tailscale.",
       "unshare": "Dejar de compartir"
     },
@@ -124,8 +107,6 @@
       "title": "Configuración",
       "importedFrom": "Importado desde {{source}}",
       "managed": "Gestionado por rein",
-      "transport": "Transporte",
-      "transportHint": "Cómo lo inicia o lo alcanza el hub",
       "cwd": "cwd {{path}}"
     },
     "approval": {
@@ -240,6 +221,39 @@
       "keepBoth": "Conservar ambas",
       "settling": "Resolviendo…",
       "resolve": "Resolver"
+    },
+    "bulk": {
+      "filter": "Filtrar skills",
+      "noMatch": "Ninguna skill coincide con el filtro.",
+      "select": "Seleccionar",
+      "selectOne": "Seleccionar {{name}}",
+      "all": "Seleccionar todas las skills visibles",
+      "clear": "Borrar selección",
+      "enable": "Activar",
+      "disable": "Desactivar",
+      "removeBody": "Se quitarán del registro y de todos los harness las siguientes skills: {{names}}. También se quitarán de los equipos sincronizados con esta cuenta.",
+      "reason": "{{name}} — {{reason}}",
+      "selected_one": "{{count, number}} seleccionada",
+      "selected_many": "{{count, number}} seleccionadas",
+      "selected_other": "{{count, number}} seleccionadas",
+      "confirm_one": "¿Quitar {{count, number}} skill?",
+      "confirm_many": "¿Quitar {{count, number}} skills?",
+      "confirm_other": "¿Quitar {{count, number}} skills?",
+      "more_one": "{{count, number}} más",
+      "more_many": "{{count, number}} más",
+      "more_other": "{{count, number}} más",
+      "enabled_one": "{{count, number}} activada",
+      "enabled_many": "{{count, number}} activadas",
+      "enabled_other": "{{count, number}} activadas",
+      "disabled_one": "{{count, number}} desactivada",
+      "disabled_many": "{{count, number}} desactivadas",
+      "disabled_other": "{{count, number}} desactivadas",
+      "removed_one": "{{count, number}} quitada",
+      "removed_many": "{{count, number}} quitadas",
+      "removed_other": "{{count, number}} quitadas",
+      "failed_one": "{{count, number}} error",
+      "failed_many": "{{count, number}} errores",
+      "failed_other": "{{count, number}} errores"
     },
     "installed": {
       "title": "Skills",

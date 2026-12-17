@@ -34,7 +34,7 @@ pub enum ToShell {
     Commit { request_id: String },
     /// Stop or forget a preparation.
     Cancel { request_id: String },
-    /// The loopback listener is bound and accepting connections (ADR-163).
+    /// The loopback listener is bound and accepting connections (ADR-178).
     Ready {
         port: u16,
         #[serde(default)]

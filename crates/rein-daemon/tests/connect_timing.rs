@@ -1,4 +1,4 @@
-//! Reproducible latency benchmarks for host connect & reconnect paths (ADR-163).
+//! Reproducible latency benchmarks for host connect & reconnect paths (ADR-178).
 //!
 //! Run explicitly (ignored by default):
 //! ```sh
@@ -389,7 +389,7 @@ async fn wait_established(client: &mut Client) -> rein_transport::session::Resum
 
 /// Runs the application connect sequence (`Hello` + `Subscribe` + `ListThreads`
 /// pipelined in one flight) matching the shipping client's protocol sequence
-/// (ADR-163).
+/// (ADR-178).
 async fn run_app_handshake_and_list(client: &mut Client) {
     client
         .send(encode_frame(

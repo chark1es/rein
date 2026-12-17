@@ -26,21 +26,31 @@ const mock = vi.hoisted(() => ({
     localHostId: "atlas",
     hosts: {} as Record<string, unknown>,
     hostSwitches: {} as Record<string, unknown>,
+    focus: "local",
+    machines: {} as Record<string, unknown>,
   },
   requests: [] as Array<{ type: string; refresh?: boolean }>,
   responses: {} as Record<string, unknown>,
   navigate: ((_route: unknown) => undefined) as (route: unknown) => unknown,
+  toasts: [] as Array<{ title: string; description?: string }>,
+}));
+
+const client = vi.hoisted(() => ({
+  request: async (body: { type: string; refresh?: boolean }) => {
+    mock.requests.push(body);
+    return mock.responses[body.type];
+  },
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) => selector(mock.app),
   getState: () => mock.app,
-  getClient: () => ({
-    request: async (body: { type: string; refresh?: boolean }) => {
-      mock.requests.push(body);
-      return mock.responses[body.type];
-    },
-  }),
+  getClient: () => client,
+  // One computer, in front: Settings reaches it through the scope (ADR-159).
+  clientFor: () => client,
+  connectedMachines: () => ["local"],
+  sliceFor: () => ({ connection: mock.app.connection, daemonMachineId: null }),
+  pushToast: (toast: { title: string; description?: string }) => mock.toasts.push(toast),
   navigate: (route: unknown) => mock.navigate(route),
   applyResumeSchedule: vi.fn(),
   applyLimitObservation: vi.fn(),
@@ -51,6 +61,7 @@ vi.mock("@/lib/client/frames", () => ({ onUsageFrame: () => () => undefined }));
 const { UsagePage } = await import("./UsagePage");
 const { AutoResumeSettings } = await import("./AutoResumeSettings");
 const { resetUsageStoreForTests } = await import("./usageStore");
+const { resetScopedResourcesForTests } = await import("@/features/settingsScope/resource");
 
 function limitWindow(id: string, fields: Partial<LimitWindow>): LimitWindow {
   return {
@@ -251,6 +262,7 @@ beforeEach(() => {
     get_account_limits: { type: "account_limits", report },
   };
   resetUsageStoreForTests();
+  resetScopedResourcesForTests();
 });
 
 afterEach(async () => {
@@ -588,6 +600,7 @@ describe("the Limits view across machines", () => {
 
     // Two Connect machines with one host each: the other machine counts.
     resetUsageStoreForTests();
+    resetScopedResourcesForTests();
     mock.app.hostSwitches = { mch_atlas: {}, mch_orion: {} };
     await openLimits();
     expect(
@@ -598,6 +611,7 @@ describe("the Limits view across machines", () => {
     cleanup();
 
     resetUsageStoreForTests();
+    resetScopedResourcesForTests();
     mock.app.hostSwitches = {};
     mock.app.hosts = { atlas: {}, orion: {} };
     await openLimits();
@@ -611,6 +625,7 @@ describe("the Limits view across machines", () => {
     // A daemon signed in to Connect that cannot reach it says so, even
     // when this device knows of no other machine.
     resetUsageStoreForTests();
+    resetScopedResourcesForTests();
     mock.app.hosts = { atlas: {} };
     mock.responses.get_account_limits = {
       type: "account_limits",
@@ -621,6 +636,7 @@ describe("the Limits view across machines", () => {
     cleanup();
 
     resetUsageStoreForTests();
+    resetScopedResourcesForTests();
     mock.responses.get_account_limits = {
       type: "account_limits",
       report: { ...report, remote_state: "unsupported" },
@@ -636,6 +652,7 @@ describe("the Limits view across machines", () => {
     // Another machine's reading folded into this machine's section is still
     // another machine's, shown as last seen.
     resetUsageStoreForTests();
+    resetScopedResourcesForTests();
     mock.responses.get_account_limits = {
       type: "account_limits",
       report: {
@@ -660,6 +677,7 @@ describe("the Limits view across machines", () => {
 
     // Connect answered but did not store this machine's snapshot.
     resetUsageStoreForTests();
+    resetScopedResourcesForTests();
     mock.responses.get_account_limits = {
       type: "account_limits",
       report: { ...report, remote_state: "ok", share_failed: true },
@@ -673,6 +691,7 @@ describe("the Limits view across machines", () => {
 
     // Still showing the other machines last read: the line says so.
     resetUsageStoreForTests();
+    resetScopedResourcesForTests();
     mock.responses.get_account_limits = {
       type: "account_limits",
       report: { ...merged, remote_state: "unreachable" },
@@ -904,11 +923,12 @@ describe("the background check setting", () => {
     expect(screen.getByText("Only a device with admin access can change this")).toBeTruthy();
   });
 
-  it("says why a change was refused and keeps the daemon's value", async () => {
-    const { setAccountLimitsInterval } = await import("./usageStore");
+  it("says why a change was refused, on which computer, and keeps the daemon's value", async () => {
+    const { saveScoped } = await import("@/features/settingsScope/resource");
+    const { accountLimitsSettingsResource } = await import("./usageStore");
+    mock.toasts = [];
     render(<AutoResumeSettings />);
     await screen.findByRole("combobox", { name: "Check account limits: Every 5 minutes" });
-    mock.responses.set_account_limits_settings = undefined;
     const original = mock.responses;
     mock.responses = new Proxy(original, {
       get(target, key: string) {
@@ -919,10 +939,14 @@ describe("the background check setting", () => {
       },
     });
     await act(async () => {
-      await setAccountLimitsInterval("off");
+      const computer = { key: "local", name: "atlas", seed: "local", online: true, front: true };
+      await saveScoped(accountLimitsSettingsResource, [computer], { refresh_interval: "off" });
     });
     mock.responses = original;
-    expect(screen.getByText("This device may only view this machine's settings.")).toBeTruthy();
+    expect(mock.toasts.at(-1)?.title).toContain("atlas");
+    expect(mock.toasts.at(-1)?.description).toBe(
+      "This device may only view this machine's settings.",
+    );
     expect(
       screen.getByRole("combobox", { name: "Check account limits: Every 5 minutes" }),
     ).toBeTruthy();

@@ -2,7 +2,6 @@ import type { TFunction } from "i18next";
 import type { LucideIcon } from "lucide-react";
 import {
   BlocksIcon,
-  BookMarkedIcon,
   ChartNoAxesColumnIcon,
   CheckIcon,
   ChevronDownIcon,
@@ -21,7 +20,6 @@ import {
   PanelLeftIcon,
   PencilIcon,
   PlugIcon,
-  PlusIcon,
   QrCodeIcon,
   SearchIcon,
   ServerIcon,
@@ -37,7 +35,6 @@ import { AgentGlyph } from "@/components/agent/AgentGlyph";
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
 import { ThreadSections } from "@/components/inbox/ThreadSections";
 import { RenameComputerDialog } from "@/components/shell/lazyDialogs";
-import { Button } from "@/components/ui/button";
 import { ShortcutCaps } from "@/components/ui/kbd";
 import {
   Menu,
@@ -56,10 +53,11 @@ import {
   useHarnesses,
   useHarnessVersions,
 } from "@/features/harnesses/harnessStore";
+import { SidebarHarnessPill } from "@/features/harnesses/SidebarHarnessPill";
 import { SidebarLoadGate } from "@/features/hostLoad/LoadGate";
 import { serverStatus } from "@/features/mcp/status";
 import { loadMcpServers, pendingMcpApprovals, useMcp } from "@/features/mcp/store";
-import { useMemory, useMemoryOn } from "@/features/memory/store";
+import { useMemory } from "@/features/memory/store";
 import {
   ProjectActions,
   ProjectGroupSection,
@@ -109,6 +107,7 @@ import { inboxForState, inboxOrder, isSnoozed, needsAttention, routeThreadId } f
 import type { CommandId } from "@/lib/keybindings";
 import { hasLocalDaemon } from "@/lib/platform/phoneStart";
 import { windowCaptureOffered } from "@/lib/platform/windowCapture";
+import { isSettingsRoute } from "@/lib/router";
 import { SETTINGS_SECTIONS, type SettingsGroup, settingsPath } from "@/lib/settings";
 import {
   getState,
@@ -551,8 +550,11 @@ function HostsMenuContent({
 
 const NO_SKILLS: never[] = [];
 
-/** MCP servers and skills live under Settings, so the library has no button of its own. */
-type Destination = "pr" | "issues" | "usage" | "memory" | "settings";
+/**
+ * MCP servers, skills and memory live under Settings, so none has a button of
+ * its own (ADR-166).
+ */
+type Destination = "pr" | "issues" | "usage" | "settings";
 
 /** Each destination's name is `sidebar:footer.<key>`. */
 const DESTINATIONS: Array<{
@@ -580,11 +582,6 @@ const DESTINATIONS: Array<{
     command: "nav.usage",
   },
   {
-    key: "memory",
-    icon: BookMarkedIcon,
-    path: "/memory",
-  },
-  {
     key: "settings",
     icon: SettingsIcon,
     path: settingsPath("general"),
@@ -610,8 +607,6 @@ function SidebarFooter({
   const [renaming, setRenaming] = useState<RenameComputerTarget | null>(null);
   const noComputer = useApp((state) => state.noComputer);
   const hostLine = hostStatus({ loading, offline, rows, noComputer });
-  // Memory is a Labs feature: its button appears only while it is on.
-  const memoryOn = useMemoryOn();
 
   return (
     <div className="q-side-ft">
@@ -647,7 +642,7 @@ function SidebarFooter({
         />
       </Menu>
       <RenameComputerDialog target={renaming} onClose={() => setRenaming(null)} />
-      {DESTINATIONS.filter((item) => item.key !== "memory" || memoryOn).map((item) => (
+      {DESTINATIONS.map((item) => (
         <Tip
           key={item.key}
           label={t(`footer.${item.key}`)}
@@ -668,9 +663,7 @@ function SidebarFooter({
                       ? "issues"
                       : item.key === "usage"
                         ? "usage"
-                        : item.key === "memory"
-                          ? "memory"
-                          : "settings",
+                        : "settings",
                 path: item.path,
               })
             }
@@ -816,11 +809,9 @@ function ThreadsSidebar() {
           ? "issues"
           : route.surface === "usage"
             ? "usage"
-            : route.surface === "memory"
-              ? "memory"
-              : route.surface === "settings"
-                ? "settings"
-                : null
+            : route.surface === "settings"
+              ? "settings"
+              : null
       : null;
 
   return (
@@ -975,6 +966,12 @@ function ThreadsSidebar() {
 
       <SidebarLoadGate />
 
+      <SidebarHarnessPill
+        onOpen={() =>
+          navigate({ kind: "placeholder", surface: "settings", path: settingsPath("harnesses") })
+        }
+      />
+
       <SidebarUpdatePill />
 
       <SidebarFooter
@@ -996,6 +993,7 @@ function SettingsSidebar() {
   const loading = useApp((state) => state.loadingThreads);
   const rows = useHostRows();
   const mcpServers = useMcp((state) => state.servers);
+  const hosts = useApp((state) => state.hosts);
   const skillInventory = useSkills((state) => state.inventory);
   const skills = skillInventory?.skills ?? NO_SKILLS;
   const daemonHost = useApp((state) => state.localHostId);
@@ -1021,7 +1019,13 @@ function SettingsSidebar() {
     route.kind === "placeholder" && route.path.startsWith("/library/workflows");
   const workflowsOn = useWorkflowsOn();
   const workflowAsks = useWorkflows((state) => state.asks.length);
-  const section = route.kind === "placeholder" ? (route.path.split("/")[2] ?? "hosts") : "hosts";
+  // The memory pages (`/memory`, `/memory/<id>`) are Settings → Memory's (ADR-166).
+  const section =
+    route.kind !== "placeholder"
+      ? "hosts"
+      : route.surface === "memory"
+        ? "memory"
+        : (route.path.split("/")[2] ?? "hosts");
   const destination: Destination = "settings";
   const anyOnline = rows.some((row) => row.online);
   const [query, setQuery] = useState("");
@@ -1081,9 +1085,7 @@ function SettingsSidebar() {
       t("settingsNav.workflows").toLowerCase().includes(needle) ||
       "workflows".includes(needle));
   const showTools = showMcp || showSkills || showWorkflows;
-  const showMcpSubrows =
-    matchingMcpServers.length > 0 &&
-    ((library && !skillsActive && !workflowsActive) || (needle !== "" && !mcpLabelMatch));
+  const showMcpSubrows = needle !== "" && !mcpLabelMatch && matchingMcpServers.length > 0;
   const emptySearch = needle !== "" && visibleSections.length === 0 && !showTools;
 
   const openFirstMatch = () => {
@@ -1095,13 +1097,13 @@ function SettingsSidebar() {
       if (needle && !mcpLabelMatch && matchingMcpServers[0]) {
         openMcp(matchingMcpServers[0].name);
       } else {
-        setLibrarySelected(mcpServers[0]?.name ?? "");
+        setLibrarySelected("");
         goLibrary("/library");
       }
       return;
     }
     if (showSkills) {
-      setLibrarySelected("skills");
+      setLibrarySelected("");
       goLibrary("/library/skills");
       return;
     }
@@ -1212,30 +1214,15 @@ function SettingsSidebar() {
           <>
             <div className="q-side-h">
               <span>{t("settingsNav.tools")}</span>
-              <Tip label={t("settingsNav.addMcp")}>
-                {/* Its hover pad hangs past the edge so the + ends with the counts below. */}
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  className="-me-1"
-                  aria-label={t("settingsNav.addMcp")}
-                  onClick={() => {
-                    setLibrarySelected("__new");
-                    goLibrary("/library");
-                  }}
-                >
-                  <PlusIcon strokeWidth={1.5} aria-hidden />
-                </Button>
-              </Tip>
             </div>
             {showMcp ? (
               <>
                 <button
                   type="button"
-                  className={cn("q-nav", library && !skillsActive && !workflowsActive && "parent")}
+                  className="q-nav"
                   aria-current={library && !skillsActive && !workflowsActive ? "page" : undefined}
                   onClick={() => {
-                    setLibrarySelected(mcpServers[0]?.name ?? "");
+                    setLibrarySelected("");
                     goLibrary("/library");
                   }}
                 >
@@ -1247,7 +1234,10 @@ function SettingsSidebar() {
                 {showMcpSubrows ? (
                   <div className="q-set-sub">
                     {matchingMcpServers.map((server) => {
-                      const status = serverStatus(server);
+                      const status = serverStatus(
+                        server,
+                        server.runs_on ? hosts[server.runs_on]?.name : undefined,
+                      );
                       return (
                         <button
                           key={server.name}
@@ -1271,7 +1261,7 @@ function SettingsSidebar() {
                 className="q-nav"
                 aria-current={skillsActive ? "page" : undefined}
                 onClick={() => {
-                  setLibrarySelected("skills");
+                  setLibrarySelected("");
                   goLibrary("/library/skills");
                 }}
               >
@@ -1349,9 +1339,7 @@ function unreachableHostLine(
 
 export function Sidebar() {
   const route = useApp((state) => state.ui.route);
-  const settingsMode =
-    route.kind === "hosts" ||
-    (route.kind === "placeholder" && (route.surface === "settings" || route.surface === "library"));
+  const settingsMode = isSettingsRoute(route);
   return settingsMode ? <SettingsSidebar /> : <ThreadsSidebar />;
 }
 

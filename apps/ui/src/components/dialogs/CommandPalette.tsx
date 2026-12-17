@@ -64,6 +64,7 @@ import {
 } from "@/components/ui/command";
 import { ESC, Kbd, KbdGroup } from "@/components/ui/kbd";
 import { openGuestShare } from "@/features/guest/guestStore";
+import { openMemory } from "@/features/memory/routes";
 import { useMemoryOn } from "@/features/memory/store";
 import { openSideChatAsk } from "@/features/sideChats/sideChatStore";
 import { openThreadFind } from "@/features/threadFind/store";
@@ -126,7 +127,7 @@ import {
   wakeThread,
 } from "@/lib/store/appStore";
 import type { StreamTurn } from "@/lib/store/projection";
-import { settleRefused, threadMenuModel } from "@/lib/threadMenu";
+import { moveClosed, settleRefused, threadMenuModel } from "@/lib/threadMenu";
 import {
   findTextForHit,
   readSearchHistory,
@@ -299,6 +300,7 @@ export function CommandPalette() {
   const groupsHere =
     useGroupsFor(currentId) &&
     current !== undefined &&
+    !moveClosed(current) &&
     current.side_chat_of == null &&
     current.parent_thread_id == null;
   const currentGroup = groupsHere ? (current?.group ?? null) : null;
@@ -393,10 +395,8 @@ export function CommandPalette() {
     ),
   ].slice(0, 3);
 
-  const go = (
-    path: string,
-    surface: "settings" | "library" | "usage" | "issues" | "pulls" | "memory",
-  ) => close(() => navigate({ kind: "placeholder", surface, path }));
+  const go = (path: string, surface: "settings" | "library" | "usage" | "issues" | "pulls") =>
+    close(() => navigate({ kind: "placeholder", surface, path }));
 
   // The resting palette mirrors the prototype: three groups, ten rows, which
   // fit the resting list exactly. The long tail appears once the person starts
@@ -602,14 +602,23 @@ export function CommandPalette() {
               }),
             ]
           : []),
-        paletteRow({
-          key: "pin",
-          row: currentMenu?.pin === "unpin" ? item("unpin") : item("pin"),
-          synonyms: "pin unpin keep top",
-          icon: currentMenu?.pin === "unpin" ? <PinOffIcon aria-hidden /> : <PinIcon aria-hidden />,
-          command: "thread.pin",
-          onSelect: () => close(() => togglePin(current.thread_id)),
-        }),
+        ...(!moveClosed(current)
+          ? [
+              paletteRow({
+                key: "pin",
+                row: currentMenu?.pin === "unpin" ? item("unpin") : item("pin"),
+                synonyms: "pin unpin keep top",
+                icon:
+                  currentMenu?.pin === "unpin" ? (
+                    <PinOffIcon aria-hidden />
+                  ) : (
+                    <PinIcon aria-hidden />
+                  ),
+                command: "thread.pin",
+                onSelect: () => close(() => togglePin(current.thread_id)),
+              }),
+            ]
+          : []),
         paletteRow({
           key: "settle",
           row: currentMenu?.settle === "unsettle" ? item("unsettle") : item("settle"),
@@ -818,7 +827,9 @@ export function CommandPalette() {
                     row: item("memory"),
                     synonyms: "memory memories remember notes",
                     icon: <BookMarkedIcon aria-hidden />,
-                    onSelect: () => go("/memory", "memory"),
+                    // A search result, not a button of its own: it lands on
+                    // the list under Settings → Memory (ADR-166).
+                    onSelect: () => close(() => openMemory()),
                   }),
                 ]
               : []),

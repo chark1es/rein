@@ -26,7 +26,7 @@ pub const REACH_TIMEOUT: Duration = Duration::from_secs(20);
 /// How often a running forward is looked at.
 const POLL: Duration = Duration::from_millis(250);
 
-/// Adaptive health-poll cadence while a new forward is coming up (ADR-163).
+/// Adaptive health-poll cadence while a new forward is coming up (ADR-178).
 const STARTUP_POLL_STEPS_MS: [u64; 4] = [25, 50, 100, 250];
 
 /// How long one health check through the forward may take.

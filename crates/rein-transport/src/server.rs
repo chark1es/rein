@@ -757,7 +757,7 @@ impl SecureService {
     }
 
     /// Like [`Self::accept_from`], optionally seeded with the first handshake
-    /// packet carried on the HTTP WebSocket upgrade header (ADR-163).
+    /// packet carried on the HTTP WebSocket upgrade header (ADR-178).
     pub async fn accept_with_initial_packet(
         self: &Arc<Self>,
         link: Box<dyn Link>,
@@ -815,7 +815,7 @@ impl SecureService {
 
         // Plain `Noise_IK` clients may piggyback `Control::Open` inside
         // message 1 so `Control::Welcome` travels back inside message 2 in a
-        // single RTT (ADR-163). `IKpsk2` never uses this path because message 1
+        // single RTT (ADR-178). `IKpsk2` never uses this path because message 1
         // does not prove possession of the PSK.
         let piggybacked_open = if provisional_psk.is_none() && !path.used_psk() {
             decode_handshake_open(&msg1_payload)
@@ -923,7 +923,7 @@ impl SecureService {
         // For a 1-RTT resume (`token = Some`), `IK` message 1 is replayable:
         // verify the session read-only and defer attaching/mutating
         // `ServerSession` until the initiator proves it holds the ephemeral
-        // key by sending a valid encrypted transport record (ADR-163).
+        // key by sending a valid encrypted transport record (ADR-178).
         if one_rtt && let Some(token) = token {
             let candidate = {
                 let mut sessions = self
@@ -1946,7 +1946,7 @@ async fn flush(
         let mut guard = lock(session);
         // Only the session's active outbound path drains the send window so an
         // idle standby or dying half-open socket cannot steal responses from
-        // the path the client is actually using (ADR-009, ADR-163).
+        // the path the client is actually using (ADR-009, ADR-178).
         if guard.active_path != Some(path_id) {
             return true;
         }

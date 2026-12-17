@@ -421,7 +421,7 @@ mod cached {
         assert!(service.models_cached(&id, None, true).await.is_err());
         assert!(service.cached_models(&id, None).is_some());
 
-        // Editing the profile drops it, on disk too.
+        // Renaming a profile keeps the same endpoint and key.
         service
             .update_profile(
                 &id,
@@ -433,10 +433,10 @@ mod cached {
             )
             .await
             .expect("update");
-        assert!(service.cached_models(&id, None).is_none());
+        assert!(service.cached_models(&id, None).is_some());
         service.catalogs_persisted().await;
         let reopened = open(dir.path());
-        assert!(reopened.cached_models(&id, None).is_none());
+        assert!(reopened.cached_models(&id, None).is_some());
     }
 
     fn draft(base_url: String) -> ProxyProfileDraft {
@@ -676,8 +676,7 @@ mod cached {
         assert!(!on_disk.contains(&main));
         assert!(!on_disk.contains(&cheap));
 
-        // Both survive a restart; removing a key drops only its catalogue
-        // (the edit drops the profile's, as any edit does).
+        // Both survive a restart; removing a key drops only its catalogue.
         let service = open(dir.path());
         assert_eq!(service.model_ids(&id, Some("k1")), ["cheap-model"]);
         assert_eq!(service.model_ids(&id, None), ["main-model"]);
@@ -692,6 +691,7 @@ mod cached {
             .await
             .expect("remove key");
         assert!(service.cached_models(&id, Some("k1")).is_none());
+        assert_eq!(service.model_ids(&id, None), ["main-model"]);
     }
 
     #[tokio::test]

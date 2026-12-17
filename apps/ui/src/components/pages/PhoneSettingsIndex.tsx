@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 
 import { PhoneLargeTitle } from "@/components/shell/PhoneNav";
 import { useMemory } from "@/features/memory/store";
+import { SettingsScopeBar } from "@/features/settingsScope/SettingsScopeBar";
 import { useWorkflowsOn } from "@/features/workflows/store";
 import type { Route } from "@/lib/router";
 import { SETTINGS_SECTIONS, type SettingsGroup, settingsPath } from "@/lib/settings";
@@ -18,7 +19,8 @@ function sectionRoute(key: string): Route {
 /**
  * The phone's Settings tab: every Settings page in the desktop sidebar's
  * order and groups, as a grouped list. Hosts & devices has its own tab, so it
- * is not repeated here.
+ * is not repeated here. The computer picker sits above the list, as on every
+ * computer-backed page (ADR-159): a pick here holds for the pages it opens.
  */
 export function PhoneSettingsIndex() {
   const { t } = useTranslation(["sidebar", "settings"]);
@@ -95,6 +97,7 @@ export function PhoneSettingsIndex() {
     <main className="q-main" aria-label={t("footer.settings")}>
       <PhoneLargeTitle title={t("footer.settings")} />
       <div className="q-ph-body">
+        <SettingsScopeBar />
         {groups.map((group) => (
           <section key={group.key} aria-label={group.heading}>
             {group.heading ? <h2 className="q-ph-gh">{group.heading}</h2> : null}

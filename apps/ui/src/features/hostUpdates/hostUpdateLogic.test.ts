@@ -118,7 +118,7 @@ describe("collectUpdateTargets", () => {
       [{ unreachable: true }, "offline"],
       [{ running: true }, "alreadyUpdating"],
       [{ probe: null }, "loading"],
-      [{ probe: { version: "2.1.0", selfUpdate: null } }, "onThatMachine"],
+      [{ probe: { version: "2.1.0", selfUpdate: null } }, "olderDaemon"],
       [
         { probe: { version: "2.1.0", selfUpdate: { ...updatable, allowed: false } } },
         "noPermission",
@@ -134,7 +134,7 @@ describe("collectUpdateTargets", () => {
             selfUpdate: { ...updatable, method: "none", blocked: "no_service" },
           },
         },
-        "onThatMachine",
+        "olderDaemon",
       ],
       [
         {
@@ -143,7 +143,7 @@ describe("collectUpdateTargets", () => {
             selfUpdate: { ...updatable, method: "none", blocked: "desktop_not_attached" },
           },
         },
-        "onThatMachine",
+        "desktopApp",
       ],
       [
         {
@@ -152,7 +152,7 @@ describe("collectUpdateTargets", () => {
             selfUpdate: { ...updatable, method: "none", blocked: "service_no_restart" },
           },
         },
-        "reinstallService",
+        "olderDaemon",
       ],
       [
         {

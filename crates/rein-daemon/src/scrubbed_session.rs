@@ -97,6 +97,19 @@ impl HarnessSession for ScrubbedSession {
         self.inner.kind()
     }
 
+    async fn inject_history(
+        &mut self,
+        history: &[(rein_protocol::MessageRole, String)],
+    ) -> Result<bool, HarnessError> {
+        let values = self.guard.values();
+        let history = history
+            .iter()
+            .map(|(role, text)| (*role, redact_values(&values, text).into_owned()))
+            .collect::<Vec<_>>();
+        let result = self.inner.inject_history(&history).await;
+        self.scrub(result)
+    }
+
     async fn send(&mut self, input: UserInput) -> Result<(), HarnessError> {
         let result = self.inner.send(input).await;
         self.scrub(result)
@@ -241,6 +254,13 @@ mod tests {
         fn kind(&self) -> HarnessKind {
             HarnessKind::Acp
         }
+        async fn inject_history(
+            &mut self,
+            history: &[(rein_protocol::MessageRole, String)],
+        ) -> Result<bool, HarnessError> {
+            assert_eq!(history[0].1, "history [redacted]");
+            Err(self.rpc_error())
+        }
         async fn send(&mut self, _input: UserInput) -> Result<(), HarnessError> {
             Err(self.rpc_error())
         }
@@ -286,6 +306,16 @@ mod tests {
             }),
             Some(guard),
         );
+        let injected = session
+            .inject_history(&[(
+                rein_protocol::MessageRole::Assistant,
+                format!("history {value}"),
+            )])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!injected.contains(&value));
+        assert!(injected.contains("[redacted]"));
         let switched = session.set_model("other").await.unwrap_err().to_string();
         assert!(!switched.contains(&value), "{switched}");
         assert!(switched.contains("[redacted]"), "{switched}");

@@ -499,6 +499,20 @@ describe("every computer at once (ADR-115)", () => {
     expect(store.everyThread(state)).toHaveLength(2);
   });
 
+  it("publishes a reconnect's name under the account id in that same hello", async () => {
+    const local = clientNamed("local");
+    const named: Array<[string | null | undefined, string]> = [];
+    const stop = store.onComputerNamed((key, name) => {
+      named.push([store.sliceFor(key)?.daemonMachineId, name]);
+    });
+    for (const listener of local.handlers.ready) {
+      listener({ ...ready("host_desk", "m_new"), computerName: "Studio" });
+    }
+    await settle();
+    stop();
+    expect(named).toEqual([["m_new", "Studio"]]);
+  });
+
   it("names each computer as it names itself, live on every connection (ADR-141)", async () => {
     const laptop = clientNamed("laptop");
     const named: Array<[string, string]> = [];
@@ -873,7 +887,11 @@ describe("every computer at once (ADR-115)", () => {
     const usage = await import("@/features/usage/usageStore");
     models.startModelWatch();
     usage.startUsageWatch();
-    const stopSchedules = frames.onScheduleFrame(schedules.applyScheduleEvent);
+    // Task frames come from every computer (Settings lists each one's tasks,
+    // ADR-159); a list takes only its own computer's, as Settings routes them.
+    const stopSchedules = frames.onScheduleFrame((event, source) => {
+      if (frames.frameMachine(source, "local") === "local") schedules.applyScheduleEvent(event);
+    });
     const local = clientNamed("local");
     const laptop = clientNamed("laptop");
     const catalog = {
@@ -1215,11 +1233,18 @@ describe("every computer at once (ADR-115)", () => {
     expect(state.chosenMachine).toBeNull();
     expect(store.machineInUse(state)).toBe(STUDIO);
     // Start goes to the studio's own daemon, and nowhere else.
-    await store.startThread(draftStart("host_studio", "/srv/api", STUDIO));
+    await store.startThread({
+      ...draftStart("host_studio", "/srv/api", STUDIO),
+      runtimeMode: "full_access",
+    });
     const created = (client: FakeClient) =>
       client.requests.filter((body) => body.type === "create_thread");
     expect(created(studio)).toHaveLength(1);
-    expect(created(studio)[0]).toMatchObject({ host: "host_studio", workspace_path: "/srv/api" });
+    expect(created(studio)[0]).toMatchObject({
+      host: "host_studio",
+      workspace_path: "/srv/api",
+      runtime_mode: "full_access",
+    });
     expect(created(clientNamed("laptop"))).toHaveLength(0);
     expect(created(clientNamed("local"))).toHaveLength(0);
   });

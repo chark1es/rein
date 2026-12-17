@@ -35,6 +35,8 @@ mod attachments;
 mod claude_code;
 mod codex;
 pub mod commands;
+mod context;
+pub use context::is_context_overflow;
 mod controls;
 mod fake;
 mod goals;
@@ -42,7 +44,8 @@ mod homes;
 pub mod models;
 pub mod native_transcript;
 mod opencode;
-pub mod process_job;
+pub use rein_resources as resources;
+pub use rein_resources::process_job;
 pub mod prompt_suggestions;
 pub mod registry;
 pub mod setup;
@@ -51,6 +54,7 @@ pub mod stats;
 mod test_scripts;
 mod tool_summary;
 pub mod versions;
+mod worker_lines;
 
 pub use controls::{
     CLAUDE_EFFORTS, CODEX_EFFORTS, SessionControls, ThreadControls, runtime_mode_for_acp_mode_id,
@@ -76,16 +80,17 @@ pub use claude_code::{
 pub use codex::{
     ApprovalRequest, CodexHarness, CodexParser, CodexSession, ENV_API_KEY_ENV, ENV_BASE_URL,
     ENV_MODEL_PROVIDER, ENV_WIRE_API, approval_from_request, approval_response, build_turn_input,
-    detect_codex,
+    codex_history_item, detect_codex,
 };
 pub use fake::{
     EventInjector, FAKE_CONTEXT_WINDOW, FakeAccountLimits, FakeHarness, FakeModels, FakeSession,
-    Gate, InterruptCount, McpInjection, RewindSpecs, SendCount, SentPrompts, SessionCount,
-    SessionEfforts, SessionInstructions, SessionMcp, SessionModels, SessionSettings, SessionStarts,
-    SettingChange, StartSpec, SteerCount, SuggestionGates, test_spec,
+    Gate, HistoryFailure, InterruptCount, McpInjection, NativeHistory, RewindSpecs, SendCount,
+    SentPrompts, SessionCount, SessionEfforts, SessionInstructions, SessionMcp, SessionModels,
+    SessionSettings, SessionStarts, SettingChange, StartSpec, SteerCount, SuggestionGates,
+    test_spec,
 };
 pub use goals::NativeGoalReport;
-pub use homes::{HomeError, harness_home, home_variable, resolve_home};
+pub use homes::{HomeError, harness_home, home_variable, resolve_directory, resolve_home};
 pub use opencode::{
     ENV_CLIPROXY_API_KEY, ENV_CLIPROXY_BASE_URL, ENV_OPENCODE_API_KEY, ENV_OPENCODE_BASE_URL,
     ENV_OPENCODE_MODELS, ENV_OPENCODE_PACKAGE, ENV_OPENCODE_PROVIDER, MINIMUM_OPENCODE_VERSION,
@@ -110,8 +115,10 @@ pub fn rewind_method(kind: HarnessKind) -> RewindMethod {
 }
 pub use versions::{
     NpmRegistry, OPENCODE_LEGACY_PACKAGE, OPENCODE_PACKAGE, ProcessUpdateRunner, RegistryClient,
-    UpdateLine, UpdateRunner, detect_update_method, is_newer, npm_package, parse_registry_latest,
-    parse_version, registry_package, self_update_args, update_command,
+    UpdateCommand, UpdateLine, UpdateRunner, brew_info_command, detect_update_method,
+    explain_failure, failure_reason, is_newer, npm_package, parse_brew_info, parse_registry_latest,
+    parse_version, pnpm_add_args, pnpm_env, reason_text, registry_package, self_update_args,
+    update_command, with_pnpm_version,
 };
 
 /// A detected harness installation on this host.
@@ -768,6 +775,15 @@ pub trait HarnessSession: Send {
     /// The session already knows; the daemon uses it for errors that name the
     /// adapter when a session-level switch is not supported.
     fn kind(&self) -> HarnessKind;
+
+    /// Seeds a fresh session with attributed historical messages. Only a definite
+    /// lack of support may return false and allow the caller to inline the text.
+    async fn inject_history(
+        &mut self,
+        _history: &[(rein_protocol::MessageRole, String)],
+    ) -> Result<bool, HarnessError> {
+        Ok(false)
+    }
 
     /// Sends a user message to the harness, starting the thread's next turn.
     async fn send(&mut self, input: UserInput) -> Result<(), HarnessError>;

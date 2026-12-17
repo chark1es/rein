@@ -147,12 +147,12 @@ what it always did: SIGTERM to the shell's process group, a grace period for TER
 handle kill (a SIGHUP by pid on Unix) and SIGKILL for the group. The hangup uses the spawned
 child's pid rather than the foreground process group from `tcgetpgrp`, because a shell that starts a
 job while it boots puts that job in the foreground and it would receive the hangup instead. An
-interactive shell forwards SIGHUP to its jobs and skips `nohup`'d and `disown`'d ones, so background
-jobs end without special-casing `nohup`, and a job that called `setsid` has left the session and
-survives. Walking `ps` for session members is deliberately not done: `sess` is not portable and
-signalling every member reaches jobs the
-user detached. The two-second wait runs only when a hangup was actually delivered; Windows has no
-POSIX signals, so closing a terminal there does not pause.
+interactive shell forwards SIGHUP to its jobs. After the grace period, the workload
+guard ends the remaining managed tree, including jobs that ignored the hangup or
+changed their session. Hosts using process sampling take a snapshot before the
+hangup, but can miss a process that detached earlier. The two-second wait runs
+only when a hangup was actually delivered. Windows has no POSIX signals, so
+closing a terminal there does not pause for a hangup.
 
 A pid belongs to the shell only until the shell is reaped, and `wait` frees it for reuse the moment
 it returns. A close that signalled the pid after that could reach an unrelated process, and no
@@ -1559,6 +1559,9 @@ Codex's standalone installer among them, uses the CLI's own updater (`claude upd
 tell how they were installed (Codex's launcher only knows it is npm-managed when npm started it).
 The install search follows `PATH` order, so the copy checked is the copy the person runs. Antigravity
 has no registry source, so its latest version is unknown and no update is offered.
+
+**Update (ADR-161):** pnpm, Yarn 1 and Homebrew installs are now run by rein too, and what stays
+manual carries the reason.
 
 `UpdateHarness` replaces a binary a live session may be running, so it needs the admin scope and is
 refused while any thread on that harness has an active turn. The command runs as a child process
@@ -13299,7 +13302,852 @@ origin, never the app's) and has no top-navigation grant.
 - The `browser` work builds on these pieces: the scanner, the tunnel, the forward crate and the
   forward plumbing in the view.
 
-## ADR-163: One-RTT plain IK open/welcome, upgrade handshake piggyback, pipelined bootstrap, and non-blocking daemon startup
+## ADR-159: Settings edits all connected computers at once, or one, like T3 Code's settings scope
+
+**Status:** Accepted (2026-12-15). Builds on ADR-115 (every computer at once) and ADR-057 (enabled
+hosts).
+
+**Problem.** "Similar to T3 Code, make it so there are also settings per enabled host", then "All
+computers should be the default. Any changes made should auto sync." Every connected computer
+already had its own client (`clientFor`) and connection fields (`sliceFor`), but each Settings page
+read and wrote only the computer in front through `getClient()`. Changing another computer's
+settings meant making it the computer in front for the whole app.
+
+### Decision
+
+**One scope for Settings, as T3 Code's "Applying settings for …".** A line at the top of every
+computer-backed page reads "Settings for [All computers ▾]". The menu lists **All computers** (the
+default), then each connected computer by face and name, marking the one in use and listing an
+offline one disabled. The menu shows only while two or more computers are known (or one was
+chosen); with one there is nothing to choose, but the line naming a computer a change will not
+reach shows on its own, so a lone offline computer explains the empty page. The phone's Settings
+list carries the same line above its groups, and a pick there holds for the pages it opens. The
+scope lives in
+`features/settingsScope/scope.ts`, not in the URL: it is kept while moving between Settings pages
+and goes back to All computers when Settings is left (the page unmounts). Choosing a computer
+never changes the computer in front.
+
+**Resolution never widens.** Under All computers, the targets are the connected computers that
+are online; the others are named in one line ("buildbox is not connected and keeps its own
+settings") and keep their values, as in T3. A computer seen during this Settings visit that goes
+away (switched off on Hosts, say) stays named in that line until Settings is left. A chosen computer that disconnects or is switched off
+resolves to *unreachable*: no targets, a line saying it cannot be read or changed until it
+reconnects, and no form drawn, so there is no control left that could write to another computer.
+
+**Settings edited together** (`resource.ts`). A computer setting with a `get_…`/`set_…` pair is a
+`ScopedResource`: read per computer through that computer's own client and cached per computer,
+so switching the scope never shows one computer's values under another's name. The page shows
+the representative's values (the computer in front when it is a target, else the first target);
+a control the targets disagree on reads **Mixed** (a switch reads off, and turning it on writes on
+to all; a day count reads empty; a picker keeps the representative's choice beside the word). A
+change is written to every target in parallel, each on top of a fresh read of that computer's own
+value (a resource whose request carries only the changed fields, `partial`, skips the read), so a
+change to one field never copies the others across, nor brings back a value another device changed
+meanwhile. A page re-reads every target each time it opens and on every reconnect, and an answer
+overtaken by a newer read is dropped. A target whose value cannot be read, or that has no client,
+is never written blind: it counts as failed and is named, and the page names targets it could not
+read. A form of several fields sends only the fields edited, and shows every field it did not
+edit from the latest read; a refused save keeps its edits.
+
+**One target set per field.** A field's value, Mixed, loading, read errors, the computers too old
+for it and its writes all come from one set (`FieldSpec` in `resource.ts`): the writable computers
+whose hello says they have the field (`supports`), whose answer carries it (`present`), and that let
+this device change it (`editable`, e.g. admin scope for account-limit checks, the preview tunnel
+and memory settings). A computer that does not is named and never written; its value shows,
+disabled, only while no target can be changed. Each
+computer's read is pending, answered or failed; a failed one is named even when an older value is
+cached, and when the computer in front fails the field shows another that answered, or the error
+with Try again once none is left to answer. A computer still answering is written to, never
+silently left out; one whose answer turns out to lack the field is skipped and named. A write
+change may differ per computer (`ScopedChange`), and answering `null` leaves that computer out. A
+write shows at once and stays shown until
+its computer answers; the answer replaces it, a refusal drops it on that computer only, and one
+notice names the computers that refused while the others keep the change. An answer always lands
+on the computer the write was sent to. A target whose daemon is too old for the requests is left
+out and named, and the page's existing "update rein on this computer" text shows when none can.
+
+**A computer's own contents, grouped by computer.** What each computer keeps for itself (its
+harnesses and configured agents, projects, scheduled tasks, secrets, forge accounts, CLIProxyAPI
+profiles, text generators, worktrees, outside agents, memory projects and storage) is listed under
+All computers in one section per connected computer, headed by its face and name
+(`EachComputer` in `ScopedPage.tsx`); with one computer chosen, just that computer's. Each section
+reads and writes through its own computer's client: a store that held one computer's state is now
+a factory (`createWorktreeStore`, `createAccessStore`, `createSchedulesStore`,
+`createHarnessStore`, `createTextGenerationStore`, `createProxyStore`), and Settings makes one
+instance per computer (`storeForComputer`). The module's own exports stay the instance for the
+computer in front, so the composer, thread views and PR pages are unchanged. The harness,
+text-generator and CLIProxyAPI stores go further (`perComputer.ts`): one store per computer, kept across changes of
+the computer in front, and the module's own exports are a view of the entry for the computer in
+front now. So Settings' section for a computer, Voice and the composer read the same list for it;
+an add, edit or removal, or an update finished while it was in front, is in every view of it; and
+no list is ever shown under a computer other than the one it was read from. A failed read shows
+its failure, and a generator can be tested only from a successful read of its own computer. A store
+belongs to one client of its computer: the client stays with the computer as it comes to the
+front and goes behind, but a new connection (switched off and on, reconnected, paired again) gives
+the computer a new, empty store bound to the new client, and the last store sends nothing more.
+Settings' scope decides what a Settings page reads, waits for, plans and starts; an Update all
+already queued or running, or started by the app, keeps its machines until it ends, each still
+checked for reach and permission before its turn: a machine with an install running or queued is
+pinned (connected, its queue kept) until its queue drains and every install has finished, and a run
+holds its machines until its summary is read. Every other per-computer store (`storeForComputer`: worktrees, access,
+schedules) is bound to its computer's client the same way. A control only some computers use (memory
+settings while memory is on, the budgets while automatic retrieval is on) shows while any target
+uses it, is written only to those (`FieldSpec.uses`), takes its value and Mixed from them, and
+names the rest. A refused save keeps
+what was typed, with Save usable; a stored one clears only what nobody changed since. A value that is a path
+on a computer (a worktree location, a clone folder) or a secret is only ever saved on its own
+computer. Switching the app's computer is never how another computer's settings are edited: the
+"use it for the app" notice of the first pass is gone.
+
+**Page classification** (`SCOPED_SECTIONS` in `SettingsPage.tsx`, pinned by a test):
+
+| Page | Edited together (Mixed, written to every computer) | Each computer's own (a section per computer) |
+| --- | --- | --- |
+| Threads | auto-settle, restarts, suggestions, snooze options | the title model: one section per computer (who writes, its own agent, generator and model) |
+| Auto-resume | policy, account-limit checks | — |
+| Worktrees | branch prefix | location (a path), clone folder (a path), the worktrees |
+| Projects | submodule default for every project | the projects, their `rein.json`, approvals and overrides |
+| Sharing & access | rein's tools per harness, preview tunnel | outside agents, sign-ins, MCP URL (copyable only for this desktop's own daemon as `useOwnDaemon` proves it; any other, a direct pairing included, is named as working only there) |
+| Memory | retrieval, budgets, review, retention | project exclusions, storage, export, delete all |
+| Harnesses | — ("Update all harnesses" across computers is All computers' own action) | CLI versions and updates, configured ACP agents |
+| Providers | — | CLIProxyAPI profiles and keys, text generators |
+| Source control | — | the message model: one section per computer (who writes, its own agent, generator and model, instructions); Linear link (its own projects) |
+| Scheduled tasks, Forges, Secrets | — | everything on the page |
+| General, Appearance, Notifications, Chat, Voice, Capture, Shortcuts, Account, Labs, Hosts & devices | this device's own: no picker | |
+
+Harnesses no longer lists account machines that are not connected: a computer that is switched
+off, removed on this device or not paired has no section, and the scope's line names it. Its CLI
+version watcher asks only the computers in scope, and a computer off the account (SSH, this
+device's own daemon) reads its versions through its own client. A thread setting only some
+targets support (settle-on-merge, restarts) is written only to those, and the rest are named.
+Project configuration entries are keyed by computer as well as host and folder, and a review of
+a `rein.json` opened from a computer's section names that computer.
+
+**Who writes titles and messages: one section per computer.** The title model (Threads) and the
+commit/PR message model (Source control) are never edited together: under All computers each
+computer has its own section, like Providers, read and written through its own client and its
+own harness and generator stores. A section offers that computer's confirmed-installed agents (a
+failed list is named, and only the thread's agent is offered), its own generators with a model,
+and for messages its instructions. Text generator is saved with its generator in one request (the
+daemon refuses the mode without one); leaving it clears the generator and model on that computer
+(the daemon turns a setting off when the generator it names is removed, whatever the mode). A save
+merges only the fields edited there into a fresh read of that computer (an untouched generator or
+model always comes from that read), is offered only while it would change something there, and a
+refused one keeps the edit. Entering Text generator, or changing its generator, needs one picked
+from that computer's read list; a failed list neither dirties the form nor blocks other edits, and
+is asked again when the section opens. Leaving Coding agent drops the title's agent, and an agent
+the computer stores but no longer has shows as not installed and is never sent again unless picked.
+A failed read is named with Try again even while the values last read still show. A failed read shows that computer's error with Try again in its
+own section. A title override can be tested through that computer's own generator. The computer in front's
+generators are the app's own list, so one added under Providers shows in Voice at once. A
+scheduled task's model field on another computer takes its status, count and Refresh from that
+computer's list. The Harnesses watcher starts with
+the scope already in place, and the machines it runs controllers for are the ones it waits for
+and plans Update all on. Task
+frames now reach Settings from every computer and go to that computer's list.
+
+**No protocol change.** Every request already exists per computer; the client picks which
+computer's client sends it. A computer older than a page's requests answers as it does today, and
+the page names it as needing an update.
+
+### Consequences
+
+- The menus' snooze options and the app's own thread-settings copy still come from the computer
+  in front; a scoped write that lands there also updates that copy.
+- Follow-ups: a harness's enable switch and default model have no settings page yet, so there is
+  nothing to bulk-edit for them. Settings reads a non-front computer's memory, schedules and harness lists on open
+  and on its own changes; live update frames reach only the computer in front's lists, except task
+  frames.
+- Phone and the hosted web app use the same line and menu; the menu opens as a sheet on the phone.
+
+## ADR-160: The phone says a dropped connection with a toast once reconnecting fails, not a bar
+
+**Status:** Accepted (2026-12-15). Amends ADR-092 on the phone; the desktop banner is unchanged.
+
+**Problem.** On a phone the connection comes and goes all the time: the app is backgrounded, the
+network hands over from Wi-Fi to cellular, the relay restarts. The phone said each of these at
+once: "Connecting to atlas" in the nav bar from the first moment, then, a second after any drop,
+a bar under the title with the reason, Retry now and Details. Almost every one of those heals by
+itself within a few seconds, so the bar flashed for nothing and moved the screen under the
+person's thumb.
+
+### Decision
+
+- **While rein reconnects on its own, the phone shows nothing.** The nav bar no longer says
+  "Connecting to {name}"; it still says when the threads on screen are this phone's saved copy
+  (ADR-094). The bar under the title and the banner over phone pages show only a problem that
+  waits on the person (`problemNeedsPerson`): a blocked reason (signed out, a refused device, a
+  switched-off computer, an unsupported version), a device the computer has not let in yet, or a
+  client that stopped retrying (only Retry now brings that one back, so it must not be something
+  the person can close away).
+- **A toast says when it can't reconnect.** `PhoneReconnectToast` raises one error toast, "Can't
+  reconnect to {name}", once a problem rein is still retrying has lasted 10 s
+  (`RECONNECT_TOAST_AFTER_MS`, counted from when the link went down). Its description names the
+  cause when that says more ("This device is offline", "Can't reach rein-connect", "atlas is
+  offline · since 14:02") and ends "rein keeps trying". It carries Retry now wherever the banner would (not for a device with no network).
+  It stays until the connection comes back, the person closes it (then it stays closed for that
+  outage on that computer, through Retries, resumes and the phone turning past the phone layout
+  and back), or a problem that needs
+  them replaces it. New words update it in place; a different action (Retry now appearing or going
+  with the network) puts up a new toast instead, because Sonner merges an update into the old
+  toast's fields and would keep a stale action.
+- **The 10 s starts over** after a Retry (on the toast, or on the bar for a client that had
+  stopped), when another computer comes to the front, and when the app comes back to the
+  foreground, resumes or gets its network back: the link usually went down before the phone slept,
+  and the client gets its own fresh try first. Those listeners run in the capture phase on
+  `window`, ahead of the client's, and a wait timer that fires far later than planned counts as a
+  resume too, so a phone opened after minutes asleep never flashes the toast.
+- The toast also runs `useConnectionProblem`'s effects (presence re-reads while a rein-connect
+  computer is down, and an immediate retry when it comes back), which the phone's bar used to run.
+
+### Consequences
+
+- A blip, a resume from the background or a relay restart is silent on the phone. For these
+  problems the phone has no Details (hops, facts, Copy details): the toast has the words and the
+  one action. A problem that needs the person keeps its bar with Details, as before.
+- A phone-width window of the desktop app behaves like the phone; a tablet-width phone app keeps
+  the desktop banner.
+
+## ADR-165: The phone's thread composer follows T3 Code mobile: one pill, laid out by its text, with Stop in the send slot
+
+**Status:** Accepted (2026-12-16). Amends ADR-122 (the phone pass) for the thread composer.
+
+**Problem.** "Make the text bar (when texting in a thread) look and function similar to T3 Code."
+The phone's thread composer was a row of loose buttons (attach, microphone, enhance) beside a
+square-cornered box, under a hairline across the dock. It had no model control and no Stop, and its
+send button vanished whenever the box was empty, so the one place the phone's thumb rests could not
+stop a turn or change the model, and its layout shifted as text came and went.
+
+### Decision
+
+- **One pill.** The composer is one rounded surface (radius 27) on `bg-raised` with the composer
+  hairline and a soft floating shadow (`--composer-float`), 12 px from the screen's edges. The dock
+  loses its top hairline; a 16 px fade from transparent to the page sits over the stream's own
+  bottom padding, so the last message stays fully readable above it.
+- **Two layouts, chosen by the text.** While the text fits one line, and while the box is empty,
+  it is one row of 44 px targets: attach, the box, the model as its harness's logo, the microphone,
+  Send. Once the text is taller than a line and a half, the text takes the full width (up to four
+  lines, then it scrolls) over a toolbar row. The rule reads the text's measured height, never
+  focus, and collapses only when the text, laid out on one line, is at least 8 px narrower than the
+  one-row slot it was measured in, so the two layouts cannot trade places at the boundary. As a
+  last guard, a text that just expanded the row never collapses it by itself. The layouts are one
+  grid, so the box is never remounted and keeps focus, selection and IME state. An offered
+  suggestion is measured as the text it would become, as T3 does, so a long one expands the row;
+  a plain placeholder stays one line with an ellipsis, so the empty pill is one row at 320 px and in
+  every language. The reason the box can't send (offline, the reply waits in the outbox, ADR-093)
+  is measured like a suggestion instead, because cutting it would hide that the reply is held. The
+  rule is decided again whenever the box's width changes without its text (the screen turns, the
+  microphone widens while it listens): under wrapped text the hidden one-row slot moves by the
+  same amount as the row, or against the microphone's own change, which the box can't see; a
+  width change caused by the switch itself is only noted, and the re-layout runs once a frame,
+  outside the observers' callbacks.
+- **Send is always in its slot**, a 30 px circle in a 44 px target: faint when there is nothing to
+  send, the accent when there is, with the queue, steer, goal or save glyph the desktop button
+  shows.
+- **Stop takes the send slot** while the box is empty (no text, files or chips), no queued message
+  is open for editing, and the header would offer Stop: one predicate, `canStopTurn`, now answers
+  for both (working, the connection not stale, the computer reachable, and a wait Stop can end).
+  It calls the same `interruptThread`. It is an ink circle with a square, not T3's red: in rein red
+  means failure or an unreachable computer (DESIGN.md).
+- **Hold Send for the other follow-up.** While a turn runs on a harness that can steer and the
+  daemon is in reach, Send sits in the shared menu's context trigger: a long press, a right-click or
+  the context-menu key opens **Queue** and **Steer** with the current default marked, and the
+  choice sends through the same path as the opposite chord. A plain tap still does the default.
+- **Space takes a suggestion.** In the phone's empty box with a suggestion offered, a typed space
+  fills in the suggestion instead (T3's mobile rule); the **Use suggestion** pill stays.
+
+### Kept rein's own
+
+- **The model control is the thread's own picker** (`ThreadControls` and `ModelSelector`, whose
+  trigger can show the harness's logo alone in the one row, or the logo and model name without the
+  reasoning level in the toolbar row; its accessible name is always the model), so no provider or
+  model logic is duplicated.
+- **The permission mode** goes in the toolbar row as its glyph only: at 360 px and 320 px it fits
+  beside the model, which truncates first, without moving Send. It is not in the one row, where it
+  would take the text's room; there its trigger stays mounted out of sight and out of the tab
+  order, so `⌘⇧A` opens the menu at once and closing it gives focus back to the box (a shortcut
+  is never left waiting for the row to wrap).
+- **Enhance prompt** is rein-only and goes in the toolbar row, beside attach. In the one row it
+  would leave the text a third of a 360 px pill, under T3's 40% minimum. A one-line reply therefore
+  cannot be rewritten on a phone; after a rewrite the toolbar row stays until the next edit so its
+  Undo stays in reach.
+- Goals, the `@`/`/` sheet above the composer, the outbox while a computer reconnects, the disabled
+  reasons and Enter's behaviour are unchanged. The desktop composer and the new-thread draft are
+  untouched.
+
+### Consequences
+
+- The phone can stop a turn and change the model or permission mode from the composer, without
+  the thread menu or a keyboard chord.
+- All the phone composer's rules live in `phone.css`, inside the phone breakpoint; the old
+  `.q-ph-comp` rules in `quiet.css` are gone.
+- A long press depends on the shared menu's context trigger on each platform's webview; iOS and
+  Android need a device check.
+
+## ADR-166: Memory has no button of its own; it lives under Settings like MCP servers and Skills
+
+**Status:** Accepted (2026-12-15). Amends ADR-085 (where the Memory page opens from).
+
+**Problem.** While Labs → Memory was on, Memory had three entry points of its own: a book icon in
+the desktop sidebar footer, a sixth tab on the phone's tab bar and a ⌘K row. Memory is something a
+person sets up and looks after now and then, not a place they work in, and the footer and the
+phone's five tabs are kept for the places they do work in. MCP servers and Skills already made the
+same move: they have no button and live under Settings (Settings → Tools), with the Settings
+sidebar beside them.
+
+### Decision
+
+- **No Memory button or tab, whatever Labs says.** The sidebar footer keeps Pull requests, Issues,
+  Usage and Settings; the phone keeps Inbox, PRs, Usage, Hosts and Settings.
+- **Settings → Memory is the way in.** Its "Open Memory" button opens the memory list; it moves
+  from the bottom of the page (under Storage) to the top, above the settings, since it is now the
+  main way there (a thread's memory panel still links to it). The ⌘K
+  "Memory" row stays as a search result (still only while memory is on) and opens the same page.
+  Thread links and deep links are unchanged.
+- **The memory pages are Settings pages.** `isSettingsRoute` in `lib/router.ts` names every route
+  that belongs to Settings: its sections, Hosts, the tools library and the memory routes. It
+  decides both that the desktop shows the Settings sidebar and that Esc closes the page (an open
+  editor or dialog takes Esc first, as on any other Settings page). On `/memory` and
+  `/memory/<id>` the Settings sidebar marks **Memory** as the current section. On a phone the
+  Settings tab is lit, the list is a pushed screen whose back control ("‹ Memory settings")
+  returns to Settings → Memory (to Settings itself until the computer says it has memory, since
+  that page is hidden otherwise), and a memory's detail still goes back to the list. The back
+  control names Memory *settings* because the list's own title, and the detail's back control,
+  are already "Memory".
+- **The URLs stay `/memory` and `/memory/<id>`.** Moving them under `/settings/memory/...` would
+  have made a section path carry a list and a detail of its own, so `SettingsPage`, the section
+  parser and every settings test would have to tell the two apart, for no gain the person sees.
+  The tools library set the precedent: it lives under Settings at `/library`.
+
+### Consequences
+
+- `sidebar:footer.memory` is gone in all four locales; the lazy page's label reads
+  `settingsNav.sections.memory`, the same word.
+- A daemon without memory still hides Settings → Memory (ADR-085), so nothing new appears there.
+- Any later page that belongs to Settings joins `isSettingsRoute` rather than adding its own
+  checks to the sidebar and the Esc handler.
+
+## ADR-171: CLIProxyAPI routing follows the harness's sign-in on this computer
+
+**Status:** Accepted
+
+A terminal or IDE that starts a CLI independently cannot see the environment rein gives its
+own child processes (ADR-015). T3 Code, for example, asks Codex's app-server for the account
+in its Codex home. A routed session in rein could work while that app-server asked for a login.
+
+The production daemon now mirrors the winning profile and selected access key (ADR-058) into
+the native user files for Codex, Claude Code and OpenCode. The admin request still names only
+the profile, harness and key id. The daemon resolves fixed filenames on its own computer.
+A test or embedded service must explicitly supply a home to opt into file writes.
+
+- Codex uses its built-in OpenAI provider and file-based API key. Claude Code reads gateway
+  credentials from settings. OpenCode gets a separate provider and auth entry. OpenCode 2
+  also needs the key in the provider settings for a standalone server.
+- These files necessarily expose the selected client key to other programs running as the
+  user. The daemon keeps its own secret store (ADR-016) and never copies a management key.
+  Keyless routes cannot safely replace a personal credential. Antigravity accepts a Gemini
+  key through the environment only. Both retain their session recipes.
+- The profile store prepares changes for all affected harnesses under the same write lock as
+  the metadata change. An owner-only backup precedes the first edit. Each file is replaced
+  atomically. A failed save rolls back in reverse order. Startup reconciles each harness
+  independently, using the original backup until routing ends. A corrupt file must leave
+  the daemon available to fix other profiles.
+- Record a SHA-256 fingerprint of each managed field and mark absent fields explicitly.
+  On reapply, refuse any changed field. On disable, restore only matching fields and leave
+  deleted files absent. Use original bytes when possible. OpenCode ownership stops at
+  the auth type and key, provider name and package, endpoint, key and model map. Keep other
+  nested settings. Refuse JSONC so a rewrite cannot silently strip comments. A sibling
+  JSONC file blocks applying a route but does not block restoring the plain JSON file.
+- Check the endpoint and sign-in together before restoring Claude Code or either Codex
+  file. On an outside edit to either side, clear matching proxy fields and keep the edit.
+  Save the original in an inactive recovery copy and report the reason in the toggle
+  response and daemon log. OpenCode uses a dedicated provider with no prior login.
+- Disabling a nonwinning profile does not reapply the winner. If outside edits prevent
+  a handoff, remove the proxy fields and keep the fallback for rein sessions. A marker
+  pauses file updates across restarts until the last keyed route is off.
+- On Windows the first adoption stages a restricted replacement even for matching bytes.
+  On Unix check the file mode before skipping an unchanged file.
+- Retire the backup by atomically replacing it with an inactive marker before committing
+  metadata. A failed commit restores the active backup. A leftover marker is inert.
+  Only the daemon’s resolved roots and fixed filenames direct writes. Disable after a
+  folder change sets the original aside for manual recovery without editing either home.
+- Bind cached catalogues to the effective endpoint and access key by digest. Preserve known
+  models while the cache is unavailable on an unchanged route. A view-only refresh may update
+  the managed map and its fingerprint. A file error cannot fail a successful model read.
+  See [the file list and undo instructions](cliproxyapi.md#using-the-same-sign-in-outside-rein).
+
+## ADR-172: MCP servers live in one compact tab with inline details and visible actions
+
+**Status:** Accepted (2026-12-16).
+
+The plus beside Tools added only MCP servers. The desktop sidebar listed every server, the
+phone opened a separate detail screen, and each harness repeated the computer in a table.
+A large inventory made it hard to find a server and compare its settings.
+
+**Decision.** Settings → MCP servers owns Add and Import on every screen. The settings sidebar
+shows a count and still finds servers by name. The tab lists all servers and offers a name
+filter above eight entries. One row expands at a time. Its actions are visible, and Escape
+returns focus to the row. Tool discovery can start a process, so only View tools or Test
+requests it. Running a tool takes a separate Test call.
+
+The row switch writes the current computer's override. The expanded row groups harness
+switches under that computer and shows one switch for each other computer with a share or
+an explicit override. The daemon stores harness and computer choices independently. A
+computer switch therefore never rewrites the harness choices. Sync decisions, credential
+storage, approvals and the per-computer Apps switch keep their existing protocol.
+
+## ADR-173: Change several installed skills on the connected computer
+
+**Status:** Accepted. Extends ADR-130 and ADR-135.
+
+**Problem.** Changing a group of skills took one switch or removal confirmation per skill.
+Running the existing optimistic actions together could also undo a successful change on screen
+when a neighbouring action failed and restored its earlier inventory.
+
+**Decision.** The Skills list keeps a selection of registry IDs for one computer and filter.
+Only visible matches count. Remove asks once with a count and a short list of names. On a phone,
+Select makes row taps change the selection and shows each switch's state as text.
+
+A batch uses the same local daemon as a single switch or removal. Up to four existing
+`SkillsSetOn` or `SkillsRemove` requests can be in flight to cover relay latency. The daemon
+already serializes folder changes. A computer change stops the remaining requests and the old
+replies cannot update the new computer's list. Account sync carries changes as usual.
+
+**Consequences.** No wire change is needed. Each result stands on its own. The client applies
+confirmed changes together, coalesces inventory refreshes during the batch and leaves failed
+skills selected with their reasons. The store keeps those failures per computer until the person
+clears the selection or tries again, even if they leave Skills before the replies arrive.
+Per-harness choices, version comparisons and decisions about individual folders stay in their
+existing views.
+
+## ADR-174: A draft remembers a permission choice only when the person makes one
+
+**Status** Accepted.
+
+A configured agent can report its modes after the home draft opens. Storing the first available
+mode in the same field as a person's choice made that temporary answer stick, even on a harness
+that supports the device default.
+
+The device keeps one default across computers. An explicit choice is saved with the draft text
+under its computer and folder, with the same revision and lifetime. Each time the catalogue
+changes the composer resolves that choice, or the current default, against the offered modes.
+Before falling back it waits for an outstanding agent check. If the choice is unavailable, it
+names the fallback and the reason. Only the resolved mode goes into the start request.
+
+A saved start keeps its original mode when retried (ADR-062). An existing thread takes its mode
+from the computer's summary. Neither follows later changes to the default.
+
+## ADR-175: Choosing a model leaves the picker open
+
+**Status:** Accepted (2026-12-16).
+
+Choosing a model used to close the picker just as its reasoning levels and speed became
+available. Changing either meant opening the same panel again and finding the right controls.
+
+A click, tap or Enter now chooses the model and keeps the search and list in place. The search
+field tracks the active option for keyboard navigation. A tap can focus the row directly to
+avoid bringing up the phone keyboard. The check marks the chosen model even while the person
+browses another row. Escape dismisses the picker in one press even with a filter. An outside
+press, another press on the trigger or dismissing the phone sheet also closes it.
+
+The composer still asks before moving a thread to a different harness (ADR-048). The header
+and command palette initially show other harnesses. After a switch they keep the new harness
+in the list so its selected model stays visible. Another choice on that harness changes only
+the model and leaves the session handoff alone.
+
+## ADR-176: A computer move transfers one thread over the account peer route
+
+**Status:** Accepted (2026-12-16).
+
+**Problem.** A local project change keeps the thread on its daemon. A remote
+subagent has its own conversation. Neither lets a person continue the same work
+on a second computer with unpushed commits and uncommitted files. Retrying a
+move after a lost reply could leave two copies accepting turns.
+
+### Decision
+
+- Require the Labs switch on each computer. Use ADR-157’s authenticated account
+  peers and ADR-134’s repository identity. Resolve the selected project id on the
+  receiving daemon again before import. No caller supplies a checkout path.
+- Journal the attempt on the source thread and publish ordinary thread summaries.
+  A send cancels a waiting attempt under the same lock used for turn admission.
+  Departure blocks new turns. Before asking the peer to publish, persist that the
+  answer might be uncertain. A restart before this point releases the source.
+- Transfer bounded chunks. Publication and resolution consume the same temporary
+  upload under one lock. Commit the destination thread and its unique import
+  receipt together. After a disconnect or restart the source asks for that
+  receipt. A negative answer also prevents a late publish of that upload.
+  If the answer is unknown, keep the source closed until the peer can answer.
+- Bundle local commits and two private snapshot commits for the index and working
+  tree. Restore them into a freshly claimed worktree under the existing rollback
+  guard. Never reset either original checkout. Continue from journaled messages
+  with the bounded handoff of ADR-045 and ADR-048.
+
+### Consequences
+
+An older client can still read the conversation. The daemon enforces ownership
+regardless of the client version. A disconnected destination can delay recovery
+after publication. The user-facing limits and recovery steps live in
+[Move a thread to another computer](thread-move.md).
+
+## ADR-177: A full context window can hand the same turn to a fresh session
+
+**Status** Accepted
+
+### Context
+
+A native session can run out of room even when the next message fits on its
+own. The import, switch, fork and rewind paths already share a portable history
+builder (ADR-045, ADR-048, ADR-049, ADR-050). Reading completed messages alone
+lost interrupted replies and the results that explain what the agent tried.
+
+### Decision
+
+The daemon folds visible deltas and completions by turn and item, applies
+rewind cuts and excludes undelivered messages. It passes only attributed text
+and short tool outcomes to one selector. Recent conversation takes precedence
+over bulk activity. Codex keeps the end of long command output after
+redaction, and ACP records an optional command flag so a custom title can
+still carry a result. Recovery charges the request and attachments once
+against the model window (ADR-079), then caps the remaining history space
+at the configured allowance. When the work reserve leaves no space for
+history, only a retrieval note uses part of that reserve.
+
+The selector and the bounded, read-only `thread_read` number the same
+delivered entries from one before filtering or pagination. The selector
+leaves the current request out without renumbering later partial replies.
+Its note lists every missing range. The MCP scope limits reads to this
+thread (ADR-046). Redaction precedes pagination. A fork reads its own copy.
+
+Codex can take the selection via `thread/inject_items`. Only JSON-RPC method
+not found permits fallback to the attributed text used by the other harnesses.
+After an ambiguous injection or a failed prompt write following injection,
+the daemon retires the session and clears its resume id before settlement.
+The next attempt cannot inject the same history into that conversation.
+
+A prompt refusal or failed turn with a context error can replace the session
+once. The running dispatch keeps its turn id, permission ceiling, grant, original
+request and attachments. The daemon claims the retry before clearing the old resume id durably and sends
+the history through normal delivery. A Stop, stale session, or second refusal
+cannot start another recovery. A stream that closes before the failed
+completion still reports the refusal. Pending approvals and session-owned
+background work each prevent replacement and have separate guidance. Independent threads and terminals continue on their own.
+
+### Consequences
+
+The transcript records one system message using the existing wire format.
+Older clients can read its English text. New clients localize the note and the
+advice for a request too large on its own or work still running. The estimate
+is conservative. If a second attempt runs out of context, the person sees the
+harness error.
+
+## ADR-161: Agent tools and standalone daemons update from the app with no terminal step
+
+**Status:** Accepted (2026-12-15). Amends ADR-043 (harness updates), ADR-095 (remote rein updates),
+ADR-116 (installing harnesses) and ADR-138 (every machine's harnesses).
+
+**Problem.** "Updating should work remotely, for the providers and the app, without putting
+anything into a terminal, like T3 Code." Three cases still ended in a command to copy:
+
+1. A harness CLI installed with pnpm, Yarn or Homebrew was `manual`: the daemon refused to run its
+   update and the view said "Run this in a terminal". ADR-043 gives no reason; the likely ones are
+   that pnpm needs `PNPM_HOME` (a daemon started by launchd or systemd often has none), Yarn 2+ has
+   no global installs, Homebrew refuses to run as root, pnpm 10 skips build scripts unless they are
+   allowed and pnpm 11 resolves `@latest` to a release older than its `minimumReleaseAge`.
+2. Settings → Harnesses had no Install for a harness that is missing, on this machine or another.
+3. A `reind` that no restarting service runs (started by hand, in tmux, a systemd unit or launchd
+   job without a restart policy, an older Windows task) reported `no_service` or
+   `service_no_restart`, and the machines table said "Update on that machine" or "Run reind service
+   install there".
+
+### Decision
+
+**pnpm, Yarn 1 and Homebrew installs update like npm and bun.** `HarnessUpdateMethod` gains
+`pnpm`, `yarn` and `homebrew {name, cask}`. They run through the same per-machine install queue,
+15-minute limit, process-tree kill, streamed log and re-detection as npm and bun (ADR-138), with no
+shell and arguments as an array. Each reason above is dealt with instead of refusing:
+
+- Every package-manager command runs from the person's home folder, so a project's `.npmrc`,
+  `packageManager` pin or Yarn 2 setup in the daemon's own folder does not pick its version, with
+  `NO_COLOR` and npm's notifier, fund and audit banners off.
+- pnpm: the `pnpm` beside the shim when there is one, with `PNPM_HOME` and the bin folder its
+  version checks first on `PATH` (see "An update aims at what is installed now" below). A version
+  strictly newer than the installed one, read from the registry when the update runs, is named
+  exactly (`@openai/codex@0.169.0`), and `--allow-build=<package>` is passed to pnpm 10.4 and
+  later, whose version is read first through the injectable runner, as T3 Code's maintenance
+  resolver does.
+- Yarn: `yarn global add <pkg>@latest`. A Yarn 2+ answer ("Usage Error", "Unknown Syntax Error")
+  ends with a sentence saying that Yarn has no global installs and what to do.
+- Homebrew: `brew upgrade [--cask] <name>` with the `brew` of the prefix that owns the keg
+  (`<prefix>/bin/brew`), `NONINTERACTIVE=1`, `HOMEBREW_NO_ENV_HINTS=1` and `HOMEBREW_NO_COLOR=1`.
+  `HOMEBREW_NO_AUTO_UPDATE` is deliberately not set: `brew upgrade` only sees a newer version after
+  the update it runs first (T3 Code leaves it on too). A daemon running as root reports `manual`
+  with the reason `homebrew_as_root` instead of starting a command Homebrew refuses.
+- A CLI nothing claims that has no updater of its own reinstalls with `npm i -g` when this machine
+  has npm (beside it or on `PATH`), and is `manual` with the reason `no_package_manager` otherwise.
+
+`manual` keeps its command and gains an optional `reason`. The view leads with the reason in plain
+words and shows the command as a secondary detail. The normal Update popover no longer has the
+"or, update manually using" line or a copyable command: the one action is Update now. (T3 Code's
+current card still shows that line; this follows the request to drop it.)
+
+A failed update's `finished` names the cause when its output shows one: permission denied on a
+global folder (EACCES, EPERM, a root-owned prefix: rein never retries with sudo and says so), an
+administrator password asked for, Homebrew under root, Yarn 2+, pnpm's missing global bin folder,
+or a registry that could not be reached. Otherwise the exit code stands alone and the log has the
+rest.
+
+**Install on every machine.** A version row of a harness that is not installed carries
+`install: {kind: "available", command} | {kind: "unknown"}`: whether `InstallHarness` (ADR-116)
+would run a vendor installer for it on that machine. Settings → Harnesses shows one Install button
+on such rows, on the machine in front and on every other machine, through the same per-machine
+controller, session and admin scope as Update (ADR-138). The controller follows that machine's
+`HarnessSetupEvent` frames for the `install` step (whoever started it): the row says Installing
+with the last output line, View log opens the install log, and the versions are read again when it
+ends. A connection that drops settles the row as "lost track" like an update. The field is absent
+from an older daemon; the row then says that machine's rein must be updated first and offers no
+Install (2.4 to 2.7 do have `InstallHarness`, but a view cannot tell them from older ones without
+the field, and updating rein there is now one click). Sign-in stays on the Welcome page.
+
+**A standalone daemon nothing restarts restarts itself in place, and the update counts only
+once the new daemon serves.** `decide` offers `daemon` for every signed standalone build that is
+not a desktop bundle (below); `no_service` and `service_no_restart` are no longer reported. At
+commit the service is probed again: when it starts this daemon again after the restart exit, that
+path is unchanged. Otherwise the order is:
+
+1. Under the installation's update lock: write the install record, replace the binary, run the
+   new binary's `--version` (its startup recovery leaves the install alone while the lock is held)
+   and require the target version. A wrong answer puts the previous binary back
+   (`rollback_binary`), removes the record and fails the commit with `install_failed`; the old
+   daemon keeps serving. On Unix the watcher (step 3) is then started, still under the lock and
+   while the old daemon serves, and the **watcher itself** must say it watches (it writes its PID
+   to `host-update-watcher.json`; the launcher in between does not count). A helper that fails to
+   start, exits, or whose watcher ends or stays silent for 10 seconds puts the previous binary back
+   and fails the commit the same way: no update starts unwatched. The lock is then released.
+2. The daemon shuts down as for any restart: listeners closed, every service stopped, the data
+   folder's lock dropped last (`BoundDaemon::serve`), git trees ended.
+3. `--version` proves little: a release can print the right version and then reject an argument,
+   fail to open its database or hang before binding. So the new daemon must **say it serves**:
+   it is started with `REIN_RESTART_READY` naming a file in the data folder. Once it holds the data
+   folder it writes `{pid, version, stage: "started"}` there (`announce_started`), and once its
+   listeners are bound `stage: "serving"` (`announce_ready`, the line after "reind ready"). A note
+   counts only for the watched PID and for the target version, or the previous version when the
+   daemon went back to it itself (an old note survives an `exec`, which keeps the PID). Until the
+   serving note arrives code of the *previous* version watches it. The new daemon has 90 seconds to
+   say it started; after that, while it lives, it has 30 minutes to serve, so a slow first start
+   (a database migration on a small machine) is not killed and rolled back onto a migrated
+   schema. One that ends is caught at once either way.
+   - **Unix:** the watcher started at the commit (step 1), from the backup of the binary the daemon
+     runs (`reind.previous __restart-watch`, double-spawned so it is not left a child of the new
+     image), first waits for the daemon's handover: right before its `exec` the daemon checks
+     that the watcher is still there (else it puts the previous binary back and `exec`s that) and
+     writes `{pid, kind: "exec"}` to `host-update-handover.json`, or `kind: "stop"` when it was
+     told to stop instead. The handover may take 10 minutes (the graceful shutdown); a daemon that
+     ends without one has the previous binary put back and started, and one that never hands
+     over has it put back only. The daemon then `exec`s the install path it was started from (captured at startup: on Linux the running
+     image's own path names the replaced file) with the same arguments and environment. The PID,
+     terminal and parent stay, so a unit tracking the main PID, a tmux pane or a shell job see the
+     same process carry on; every descriptor rein opens is close-on-exec, so nothing of the old
+     image survives the `exec`. The watcher follows that PID. If the `exec` itself fails, the
+     daemon puts the previous binary back and `exec`s it; its own ready note (the old version)
+     tells the watcher to stand down.
+   - **Windows:** the old process starts the installed binary as a detached child with
+     `REIN_RESTART_HANDOFF` (its data-folder lock waits up to 30 seconds; the old process released
+     it at the end of step 2) and keeps the child's handle: it is the watcher, and exits once the
+     note arrives.
+4. No serving note before the process ends, or within the time: the watcher ends it (one that
+   already ended is not signalled again), takes the update lock, and only while the install path still holds the target (its SHA-256 is compared, so
+   another install is never undone) puts the previous binary back, writes the install record
+   again so the old daemon's next `Hello` reports the target as not applied, and starts the old
+   daemon with the same arguments.
+
+*Why a watcher and not a "pending" marker the old binary checks on its next start:* a hand-started
+daemon has no next start, so a marker alone would leave the machine down until someone came to
+it. The watcher is the previous version's own code, so it does not depend on the new release
+behaving. Its limit: under a systemd unit or launchd job with no restart policy, the job's
+processes may be ended together when the new image dies. A watcher that gets a stop signal then
+puts the previous binary back and starts nothing, so the unit's next start runs the old version and
+reports the failed target; nothing starts it by itself, as its policy says. A job killed outright
+(SIGKILL of the whole group) gives the watcher no time even for that: the new binary stays
+installed and the unit's next start runs it. The ready note is a compatibility contract: every later release
+must keep writing it, or a restart in place onto it rolls back.
+
+A **stop signal** (SIGTERM, Ctrl+C) that arrives at any point after the restart was asked for,
+during the shutdown included, makes the daemon exit instead of starting the new binary: the person
+asked it to stop. **The stop is kept for good** in the shared restart signal, and the stop,
+publishing a restart in place and writing the handover note are taken under one lock: a commit
+worker that finishes its check after a stop never asks for the restart, puts the previous binary
+back and leaves the watcher the stop note; a stop that lands after the `exec` note overwrites it
+with the stop note. One listener runs from "reind ready" to the end of the process. `restart()`
+decides in one pure function, stop first: stopped → write the stop note and exit 0; watcher gone →
+put the previous binary back; else `exec`. The fallback reads the stop again after putting the
+previous binary back and exits instead of `exec`ing it. On Unix the watcher then puts the previous
+binary back and starts nothing; on Windows nothing watches yet, and the next start runs the
+installed binary. A stop during the handoff (step 3) reaches the watcher too. **A stop always
+wins** over the watched process ending: Ctrl+C reaches the watcher and the daemon together and the
+daemon may end first, so an end is only taken as a failure once no stop arrived within half a
+second, and the stop flag is read again right before anything is started. A process that got the
+stop has five seconds to end by itself before it is killed. **The new daemon listens for a stop from
+its first moments**, before it takes the data folder: a stop that reaches only the new image during
+a long first start (`kill <pid>`, `killall reind`, a unit with `KillMode=process`) writes
+`stage: "stopped"` to the ready note, and the watcher takes that as a stop, not a crash: it starts
+nothing and, as on Windows, leaves the update installed for the next start, because the update
+passed its check and may have migrated the data folder already (any stop of a migrated install that
+rolls back carries that risk, `reind update --rollback` included). A stop that reaches only the
+watcher is passed on to the new image, which normally answers with that same `stopped` note, so the
+update is kept then too. Only a stop the update could not answer (it was hung, or not yet listening
+when the stop came; or the old daemon's stop note before its `exec`) puts the previous binary back,
+and starts nothing; an update that ends or stays silent without a ready note is rolled back and the
+previous version started.
+
+The watcher is checked as a process, not a PID: its acknowledgement carries its start time where
+Linux reports one, and `restart()` compares both. The `--detach` launcher gives up on its watcher
+after 6 seconds, well inside the commit's 10, so a watcher that starts late is never left behind a
+commit that gave up; and a watcher whose acknowledgement was replaced (a retry's) reads it again
+under the update lock before it puts anything back, so it never undoes a retry's install. A
+watcher whose daemon inherited an ignored SIGHUP (`nohup reind`) ignores hangups too, so closing
+the terminal never stops a healthy update.
+
+A daemon restarted in place on Windows from a console comes back detached from it: its window
+no longer shows it and Ctrl+C there no longer stops it. A child still alive after an `exec` is a
+zombie of the new image until it exits (none should be: shutdown ends every tree).
+
+**A desktop bundle's daemon never replaces itself.** That daemon is the binary inside a desktop
+app's bundle that the app updates. It is recognised by its path whether or not the app started it
+(`desktop_bundle`), in the layouts Tauri installs it in: inside a macOS `.app/Contents`, beside
+the app's `rein.exe` on Windows, and beside the app's `rein` in a `usr/bin` folder on Linux (the
+`.deb` installs to `/usr/bin`, an AppImage mounts its own `usr/bin`). A standalone `reind` in a
+folder that holds some other `rein` (`~/.local/bin`) still updates. Such a daemon reports
+`desktop_not_attached` even when started from a terminal or a hand-written unit, and the commit
+refuses it too. Replacing it would break the bundle's signature on macOS ("rein is damaged"),
+leave files the installer owns out of step with its records on Windows, and run a daemon of
+another version than its app. The app's own updater updates the bundle (ADR-095); the machines
+table says "Updates with the rein app on that machine". Development builds stay excluded.
+
+**One admission for installs and updates on a machine.** Vendor installs (`InstallHarness`) and
+harness updates share one `MachineInstalls`: one runs at a time in the order asked (an installer
+may run npm, and two global npm operations at once can corrupt the prefix), and both count as work
+rein's own restart would cut off. A commit first claims the machine's one update flight (checking
+again that its preparation is still the current one), then counts that work and closes admission
+in the same step, so nothing starts between the count and the restart. Only the commit that holds
+the flight closes admission, and only it opens it again when it fails or is refused: a second
+commit that loses never reopens what the winner closed. New installs and updates are refused with
+"restarting to update" meanwhile. The harness list says how many installs and updates run or wait
+on the machine (`installs_running`, whoever started them), for a client about to restart it.
+
+**The desktop app's own restart holds installs the same way.** Installing the app's update stops
+its daemon, so the app takes the same count-and-close step first: `HoldInstallsForRestart
+{hold_id}` (admin) closes admission when nothing runs or waits and answers `InstallHold {held,
+installs_running}`; it is refused, with the count, otherwise. Closing is counted, so a hold never
+reopens what a host update's commit closed, nor the reverse. While the shell still checks the feed
+and downloads a newer release before it stops reind, the app takes the same hold again every 20
+seconds (the same id renews it), so a slow download never lets an install in. The app releases the
+hold with `ReleaseInstallHold` when the restart did not happen (the shell reported a failure),
+when nothing restarts (the hold only counted, or the account that asked was left), and, through
+an id kept in local storage, on its next start: a daemon this app does not own (a service, a
+cargo install) keeps running through the restart, hold and all. A page that went away otherwise
+leaves it to end by itself after a minute. The restart question always counts both: the turns,
+then the installs through the same hold request, given back before it asks. It names the turns
+(which may pause and continue) and the agent installs (which stop halfway and do not resume), and
+says so when either could not be counted. A shell that refuses or fails the install, with the
+download still there, leaves Update all's "Restart to update" on offer.
+
+**An update aims at what is installed now.** Once an update holds the machine's slot it detects
+the CLI again, works out its update method again, and reads the registry for that install's
+package (not a cached listing, and not another OpenCode package line). It pins only a version
+strictly newer than what is installed; one already current ends as `already_current` without
+running anything. pnpm runs only towards a newer version rein read itself: pnpm resolves `latest`
+through its own mirror, cache and release age, which can name an older release, so with no
+registry answer it does not run and the update ends with the retryable `latest_unknown` reason.
+pnpm gets `PNPM_HOME` (inherited, else from the shim's layout: a `pnpm` folder,
+or `pnpm/bin`) and, by its probed version, the bin folder its global add checks on `PATH`: the
+home up to pnpm 10, `PNPM_HOME/bin` from pnpm 11. An exact pin under pnpm 11 either installs or
+fails with `NO_MATURE_MATCHING_VERSION`, which is reported as "still needs an update" with the
+release-age reason rather than as a broken machine; `GLOBAL_BIN_DIR_NOT_IN_PATH` has its own
+reason. A Homebrew row offers the version `brew info --json=v2` reports from its local tap (what
+Homebrew can deliver), falling back to npm's; a path under a Homebrew prefix that resolves into
+`node_modules` (npm's shims live in `/opt/homebrew/bin` too) is npm's, and only a keg path or an
+unresolvable link there is Homebrew's.
+
+**An update says honestly how it ended.** `finished` carries an `outcome` (`updated`,
+`already_current`, `still_outdated`, `not_found`, `failed`; `ok` is true only for the first two)
+and a stable `reason` code (permission denied, password prompt, Homebrew as root, Homebrew behind
+npm, Yarn 2+, pnpm without a global bin, pnpm bin not on `PATH`, pnpm release age, registry
+unreachable, newest version unknown, downgraded, timed out, turn running, not runnable). Only a
+version that moved forward is `updated`, by the same comparison as the update check (`0.168` read
+after `0.168.0` is the same release): one that went backwards is `failed` (`downgraded`). A run
+that exited 0 but left the version unchanged while a newer one exists is `still_outdated`
+(Homebrew trailing npm says so), and so is one whose newest version rein could not read
+(`latest_unknown`: nothing proves it current); a CLI gone after the command is `not_found`. The
+view words the code in its own language and keeps the daemon's English sentence under it in the
+log, and shows that sentence instead for a code it does not know (a newer daemon's). The sidebar
+pill says "still needs an update" like T3 Code's, and "is up to date" for `already_current`.
+
+Daemons older than this ADR still report `no_service` and `service_no_restart`; the view says
+"Too old to update from here. Run reind update there once", the one step after which they update
+from here.
+
+### Consequences
+
+- Nothing in the normal update and install paths asks the person to type a command. What remains
+  manual says why in plain words: Homebrew under root, an unclaimed CLI on a machine with no npm, a
+  desktop bundle the app updates, an older daemon.
+- A protocol change with two new requests, `HoldInstallsForRestart` and `ReleaseInstallHold`
+  (admin), which an older daemon refuses (the app then leaves its restart to the person), and new
+  `HarnessUpdateMethod` variants and fields that older views and daemons ignore or omit. An older
+  view shows a pnpm, Yarn or Homebrew row's command rather than Update now.
+- The SSH add-computer flow's "Update reind on that computer" stays: it appears only when this app
+  is offline and cannot fetch a release to install over SSH, which it otherwise does itself.
+- The readiness handshake, the watcher's rollback and the stop rules are tested with real
+  processes on Linux (`host_update::in_place` tests with fake new binaries that exit or hang after
+  answering `--version`, and `tests/restart_watch.rs` running the real watcher). A real `exec`
+  under systemd and launchd, and the Windows handoff, still need a device test.
+
+**Update all in the machines table.** It updates the other machines' rein, then every machine's
+harnesses, then restarts this app. That order is rein's: T3 Code's "update everything" stages its
+servers, runs the provider updates, and only then commits the servers
+(`updateEverything.logic.ts`). rein commits each machine as it is ready because a remote commit
+already asks about running work, and an installed harness update is not undone by a server
+restart. The harness part is one joined run: a second Update all (from Machines, Harnesses or
+About) joins the running one and its machines' queues instead of returning at once; at the 30
+second deadline it runs on the machines that answered and names the rest; it keeps this app's
+restart held until every harness run on its machines has settled, one started from the Harnesses
+page included, for at most the per-step limit; a machine whose work outlasts it is named as still
+running. It is kept to the machines eligible when it started (and names a machine that had not
+answered then even if it answers later), and checks the account again after this app's loopback
+lookup and before opening or sending anything: leaving the account withdraws every update not yet
+committed and answers an open question no, sends nothing more, and does not restart this app. It
+restarts this app by itself only when nothing needs reading (no agent problem, no machine unheard,
+nothing still running, and no machine whose rein update failed in this batch, including one whose
+session could not open) and nothing runs on this app's own machine. That machine is asked right at
+the end (`installs_running`, and this app's own runs, read again once the count arrives, so a start
+frame that came first counts). The restart itself then counts this computer's turns and takes the
+install hold above, so nothing can start between the last check and stopping rein; a daemon that
+cannot hold (too old, no answer) leaves the restart to the person. Otherwise the summary stays with
+a "Restart to update" button and a line saying what on this computer keeps it waiting (an agent
+install running, that rein could not tell, or running threads), since the restart would close it
+and stop that work. The button checks again: anything still running opens the restart question,
+which names the turns or the agent installs it would stop. Its per-machine results, only this run's, come back to the surface that
+started it (the machines table lists each agent it did not update and why), and each
+run's log is kept apart from the live sessions, a bounded number of runs, until dismissed or the
+account is left, so the sidebar pill opens a log after the page that streamed it is gone.
+
+**A lost finish frame does not wedge the view.** Setup and update frames can be dropped. An install
+gets a bounded wait (longer than the daemon's own 15-minute limit) and then asks the machine where
+it is (`GetHarnessSetup`): still running (wait again, a bounded number of times), installed
+(done), or neither (lost track). A list read that shows the harness installed, and a reconnect of
+the same session, ask the same, one question per install at a time: once the machine said it still
+runs, only the recheck timer asks again (an installer can put its executable in place before it
+finishes), and the reconcile's own list read asks nothing. An answer of "still running" is never
+taken for done: past the last recheck the row is left unresolved with Check again, and the
+install's own `finished`, when it comes, still lands on it. Check again asks the machine once more
+about every unresolved install, though the row no longer shows it running, until a real finish, a
+new start or a settled answer (installed, or gone) ends it. A machine that moved behind the front
+keeps writing its run's log. The sidebar pill settles a run whose end it did not hear after the
+same limit, and on a reconnect of the same client, as "lost track".
+
+
+## ADR-178: One-RTT plain IK open/welcome, upgrade handshake piggyback, pipelined bootstrap, and non-blocking daemon startup
 
 - **Status:** Accepted
 - **Date:** 2026-12-16
@@ -13392,7 +14240,7 @@ and fixed sleeps than the protocol required:
 - Connected clients on a cold-started daemon may briefly see an empty harness list until the
   background `--version` probes finish and push their `hosts.changes` update.
 
-## ADR-164: WSL headless install across distributions and WSL-only mode
+## ADR-179: WSL headless install across distributions and WSL-only mode
 
 **Status:** Accepted (2026-12-15). Extends ADR-019 (WSL hosts), ADR-095 (remote updates), ADR-096
 (passwordless computer sign-in), ADR-121 (`install.sh`), ADR-125 (bounded helper processes), and
@@ -13451,4 +14299,3 @@ into a WSL computer were not translated.
 - `reind --bind <addr> service install` writes the chosen `REIN_BIND` (and legacy `H4RN_BIND`) into
   the systemd unit and preserves an existing unit's bind when `--bind` is omitted, so `reind update`
   and ADR-095 remote updates probe and restart the right port automatically.
-

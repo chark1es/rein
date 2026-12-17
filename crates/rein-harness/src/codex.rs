@@ -49,7 +49,7 @@ use rein_protocol::{
     AgentState, ApprovalDecision, HarnessKind, RewindMethod, RuntimeMode, SessionRewind, TurnStatus,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -238,18 +238,8 @@ impl Harness for CodexHarness {
             }
         }
 
-        // Its own process group, and the agent OOM score (ADR-140).
-        crate::agent_process::as_agent(&mut command);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            command.creation_flags(CREATE_NEW_PROCESS_GROUP);
-        }
-
-        let mut child = tokio::process::Command::from(command)
-            .spawn()
-            .map_err(|error| HarnessError::Spawn {
+        let mut child =
+            crate::agent_process::spawn(command).map_err(|error| HarnessError::Spawn {
                 harness: self.kind(),
                 message: format!("failed to spawn {}: {error}", install.path.display()),
             })?;
@@ -283,7 +273,7 @@ impl Harness for CodexHarness {
         });
 
         spawn_stdout_reader(
-            stdout,
+            crate::worker_lines::Lines::protocol(stdout, child.workload()),
             shared.clone(),
             pending.clone(),
             approvals.clone(),
@@ -447,7 +437,8 @@ impl SharedState {
     }
 }
 
-type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>>;
+type RpcReply = Result<Value, (Option<i64>, String)>;
+type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<RpcReply>>>>;
 type Approvals = Arc<Mutex<HashMap<String, PendingApproval>>>;
 
 #[derive(Clone, Debug)]
@@ -694,7 +685,13 @@ impl CodexSession {
 
         match tokio::time::timeout(REQUEST_TIMEOUT, receiver).await {
             Ok(Ok(Ok(value))) => Ok(value),
-            Ok(Ok(Err(message))) => Err(HarnessError::Protocol {
+            Ok(Ok(Err((Some(-32601), _)))) if method == "thread/inject_items" => {
+                Err(HarnessError::Unsupported {
+                    harness: self.kind,
+                    feature: method.into(),
+                })
+            }
+            Ok(Ok(Err((_, message)))) => Err(HarnessError::Protocol {
                 harness: self.kind,
                 message: format!("codex {method} failed: {message}"),
             }),
@@ -729,6 +726,16 @@ impl CodexSession {
     fn mark_state(&self, state: AgentState) {
         lock(&self.shared).state = state;
     }
+}
+
+/// The exact response item used for native delivery and byte accounting.
+pub fn codex_history_item(role: rein_protocol::MessageRole, text: &str) -> Value {
+    // A tool outcome is assistant context. Never elevate historical text to instructions.
+    let (role, kind) = match role {
+        rein_protocol::MessageRole::User => ("user", "input_text"),
+        _ => ("assistant", "output_text"),
+    };
+    json!({"type":"message","role":role,"content":[{"type":kind,"text":text}]})
 }
 
 #[async_trait]
@@ -884,6 +891,31 @@ impl HarnessSession for CodexSession {
             // Not an ACP agent: the daemon's ACP default-alias rule ignores it.
             resumes: false,
         })
+    }
+
+    async fn inject_history(
+        &mut self,
+        history: &[(rein_protocol::MessageRole, String)],
+    ) -> Result<bool, HarnessError> {
+        let thread_id = self.session_id().ok_or_else(|| HarnessError::NotSent {
+            harness: self.kind,
+            message: "codex session has no thread id".into(),
+        })?;
+        let items = history
+            .iter()
+            .map(|(role, text)| codex_history_item(*role, text))
+            .collect::<Vec<_>>();
+        match self
+            .request(
+                "thread/inject_items",
+                json!({"threadId":thread_id, "items":items}),
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(HarnessError::Unsupported { .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     async fn send(&mut self, input: UserInput) -> Result<(), HarnessError> {
@@ -1200,7 +1232,7 @@ fn spawn_prompt_sample(
         }
         let reply = match tokio::time::timeout(SAMPLE_TIMEOUT, receiver).await {
             Ok(Ok(Ok(reply))) => reply,
-            Ok(Ok(Err(message))) => {
+            Ok(Ok(Err((_, message)))) => {
                 tracing::debug!(target: "rein_harness::codex", %message, "codex did not sample a suggested prompt");
                 return;
             }
@@ -1230,7 +1262,7 @@ fn spawn_prompt_sample(
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_stdout_reader(
-    stdout: tokio::process::ChildStdout,
+    mut lines: crate::worker_lines::Lines<tokio::process::ChildStdout>,
     shared: Arc<Mutex<SharedState>>,
     pending: Pending,
     approvals: Approvals,
@@ -1243,7 +1275,6 @@ fn spawn_stdout_reader(
         let mut parser = CodexParser::new();
         let mut subagents = subagents::CodexSubagentTracker::default();
         let mut samples: u64 = 0;
-        let mut lines = BufReader::new(stdout).lines();
         loop {
             let line = match lines.next_line().await {
                 Ok(Some(line)) => line,
@@ -1470,11 +1501,8 @@ fn resolve_response(pending: &Pending, value: &Value) {
         return;
     };
     if let Some(error) = value.get("error") {
-        let message = error["message"]
-            .as_str()
-            .unwrap_or("unspecified JSON-RPC error")
-            .to_string();
-        let _ = sender.send(Err(message));
+        let message = crate::context::provider_error(error, "unspecified JSON-RPC error");
+        let _ = sender.send(Err((error["code"].as_i64(), message)));
     } else {
         let _ = sender.send(Ok(value.get("result").cloned().unwrap_or(Value::Null)));
     }
@@ -1485,7 +1513,7 @@ fn spawn_stderr_reader(
     ring: crate::claude_code::process::StderrRing,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
+        let mut lines = crate::worker_lines::Lines::stderr(stderr);
         loop {
             match lines.next_line().await {
                 Ok(Some(line)) => ring.push(&line),
@@ -1529,7 +1557,7 @@ fn spawn_stdin_writer(
 }
 
 fn spawn_supervisor(
-    mut child: tokio::process::Child,
+    mut child: crate::agent_process::Child,
     stderr: crate::claude_code::process::StderrRing,
     shutting_down: Arc<AtomicBool>,
     events_tx: mpsc::Sender<HarnessEvent>,
@@ -2699,6 +2727,46 @@ done
             }
         });
         (session, turns_rx)
+    }
+
+    #[tokio::test]
+    async fn history_injection_preserves_roles_and_only_falls_back_on_method_not_found() {
+        use rein_protocol::MessageRole;
+        for code in [None, Some(-32601), Some(-32602)] {
+            let mut session = closed_session();
+            let (tx, mut rx) = mpsc::channel(1);
+            session.stdin_tx = Some(tx);
+            lock(&session.shared).session_id = Some("thread_history".into());
+            let pending = session.pending.clone();
+            let reply = async move {
+                let frame: Value = serde_json::from_slice(&rx.recv().await.unwrap()).unwrap();
+                assert_eq!(frame["method"], "thread/inject_items");
+                assert_eq!(frame["params"]["threadId"], "thread_history");
+                let items = &frame["params"]["items"];
+                assert_eq!(items[0]["role"], "user");
+                assert_eq!(items[0]["content"][0]["type"], "input_text");
+                assert_eq!(items[1]["role"], "assistant");
+                assert_eq!(
+                    items[1]["content"][0],
+                    json!({"type":"output_text","text":"reply"})
+                );
+                let mut response = json!({"id":frame["id"],"result":{}});
+                if let Some(code) = code {
+                    response["error"] = json!({"code":code,"message":"method not found"});
+                }
+                resolve_response(&pending, &response);
+            };
+            let history = [
+                (MessageRole::User, "request".into()),
+                (MessageRole::Assistant, "reply".into()),
+            ];
+            let (result, ()) = tokio::join!(session.inject_history(&history), reply);
+            match code {
+                None => assert!(result.unwrap()),
+                Some(-32601) => assert!(!result.unwrap()),
+                _ => assert!(result.is_err()),
+            }
+        }
     }
 
     #[tokio::test]

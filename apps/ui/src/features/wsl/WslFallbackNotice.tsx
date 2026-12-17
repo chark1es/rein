@@ -1,6 +1,6 @@
 /**
  * Quiet top notice shown when WSL-only mode fell back to the Windows daemon at
- * launch (ADR-164). Uses only startup namespaces (`shell`, `common`) so it
+ * launch (ADR-179). Uses only startup namespaces (`shell`, `common`) so it
  * adds no lazy catalogue fetch at boot.
  */
 import { AlertTriangleIcon } from "lucide-react";

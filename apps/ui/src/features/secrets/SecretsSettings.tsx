@@ -4,10 +4,11 @@ import { CircleAlertIcon, CircleCheckIcon, ExternalLinkIcon } from "lucide-react
 import { type FormEvent, useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { LoadingState, SkeletonFields } from "@/components/ui/skeleton";
+import { EachComputer } from "@/features/settingsScope/ScopedPage";
 import type { OnePasswordStatus, SecretReferenceCheck, SecretsStatus } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { errorWords, ReinRequestError } from "@/lib/client/errors";
 import { openExternalUrl } from "@/lib/platform/openExternal";
-import { getClient, useApp } from "@/lib/store/appStore";
 
 const CLI_INSTALL_URL = "https://developer.1password.com/docs/cli/get-started/";
 /** Reference syntax, the same in every language. */
@@ -36,7 +37,19 @@ function words(error: unknown): string {
  */
 export function SecretsSettings() {
   const { t } = useTranslation("secrets");
-  const focus = useApp((state) => state.focus);
+  return (
+    <div className="q-form">
+      <h1>{t("settings.title")}</h1>
+      <p className="lead">{t("settings.lead")}</p>
+      {/* Each computer keeps its own secrets: one section per computer (ADR-159). */}
+      <EachComputer>{({ client }) => <ComputerSecrets client={client} />}</EachComputer>
+    </div>
+  );
+}
+
+/** One computer's secret sources, read and checked through its own client. */
+function ComputerSecrets({ client }: { client: ReinClient }) {
+  const { t } = useTranslation("secrets");
   const [status, setStatus] = useState<SecretsStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -45,7 +58,7 @@ export function SecretsSettings() {
     setLoading(true);
     setError(null);
     try {
-      const response = await getClient().request(
+      const response = await client.request(
         { type: "get_secrets_status" },
         { timeoutMs: SECRET_STATUS_TIMEOUT_MS },
       );
@@ -56,18 +69,14 @@ export function SecretsSettings() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [client]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: read again for each computer brought to the front.
   useEffect(() => {
     void load();
-  }, [load, focus]);
+  }, [load]);
 
   return (
-    <div className="q-form">
-      <h1>{t("settings.title")}</h1>
-      <p className="lead">{t("settings.lead")}</p>
-
+    <>
       {error ? (
         <div className="q-banner err" role="alert">
           {error}
@@ -103,7 +112,7 @@ export function SecretsSettings() {
       <div className="q-group">
         <h2>{t("settings.references")}</h2>
         <p className="desc">{t("settings.referencesBody")}</p>
-        <ReferenceTest disabled={!status} />
+        <ReferenceTest client={client} disabled={!status} />
       </div>
 
       <div className="q-group">
@@ -126,7 +135,7 @@ export function SecretsSettings() {
           </div>
         ) : null}
       </div>
-    </div>
+    </>
   );
 }
 
@@ -217,7 +226,7 @@ function OnePasswordRows({ status }: { status: OnePasswordStatus }) {
   );
 }
 
-function ReferenceTest({ disabled }: { disabled: boolean }) {
+function ReferenceTest({ client, disabled }: { client: ReinClient; disabled: boolean }) {
   const { t } = useTranslation("secrets");
   const [reference, setReference] = useState("");
   const [busy, setBusy] = useState(false);
@@ -230,7 +239,7 @@ function ReferenceTest({ disabled }: { disabled: boolean }) {
     setBusy(true);
     setResult(null);
     try {
-      const response = await getClient().request(
+      const response = await client.request(
         { type: "check_secret_reference", reference: trimmed },
         { timeoutMs: SECRET_CHECK_TIMEOUT_MS },
       );

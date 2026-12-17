@@ -329,7 +329,7 @@ pub fn run() {
             // Reads the install record, so it needs the app's paths.
             app.manage(UpdateState::new(&handle));
             // Reads persisted WSL settings before daemon::bootstrap decides
-            // whether WSL-only mode is active (ADR-164).
+            // whether WSL-only mode is active (ADR-179).
             app.manage(wsl::WslState::new(&handle));
 
             // Where the close button puts the window has to be known before
@@ -469,7 +469,7 @@ pub fn run() {
         RunEvent::Exit => {
             // The SSH forwards this shell owns go with it (ADR-142).
             handle.state::<ssh::SshState>().stop_all();
-            // Desktop-supervised non-systemd WSL daemons go with it (ADR-164).
+            // Desktop-supervised non-systemd WSL daemons go with it (ADR-179).
             handle.state::<wsl::WslState>().stop_supervised();
             let quitting = handle.state::<Quitting>();
             quitting.request_exit();

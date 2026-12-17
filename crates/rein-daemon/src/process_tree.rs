@@ -198,7 +198,7 @@ impl ChildTree {
             return Err(stopping());
         }
         #[cfg(unix)]
-        let mut tree = {
+        let tree = {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
             Self {
@@ -208,7 +208,7 @@ impl ChildTree {
             }
         };
         #[cfg(windows)]
-        let mut tree = {
+        let tree = {
             use std::os::windows::io::AsRawHandle;
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -237,20 +237,70 @@ impl ChildTree {
             }
         };
         #[cfg(not(any(unix, windows)))]
-        let mut tree = Self {
+        let tree = Self {
             child: spawn(command)?,
             registry,
             id: None,
         };
+        tree.register()
+    }
+
+    /// A workflow uses the resource manager's nested jobs on Windows. Never
+    /// retry a failed assignment outside those jobs. The caller retains the
+    /// workload until the step ends, including during cancellation.
+    pub(crate) fn spawn_workload(
+        command: &mut Command,
+        workload: &rein_harness::resources::Tree,
+    ) -> io::Result<Self> {
+        if RUNNING.is_closed() {
+            return Err(io::Error::other("the daemon is stopping"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+            workload.configure(command)?;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            const CREATE_SUSPENDED: u32 = 4;
+            command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+        }
+        let mut child = command.spawn()?;
+        #[cfg(unix)]
+        let attached = workload.attach(child.id(), false);
+        #[cfg(windows)]
+        let attached = {
+            use std::os::windows::io::AsRawHandle;
+            workload.attach(child.id(), Some(child.as_raw_handle()), true)
+        };
+        if let Err(error) = attached {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        Self {
+            child,
+            registry: &RUNNING,
+            id: None,
+            #[cfg(windows)]
+            job: None,
+        }
+        .register()
+    }
+
+    fn register(mut self) -> io::Result<Self> {
         let killer = Killer {
             #[cfg(unix)]
-            group: libc::pid_t::try_from(tree.child.id()).unwrap_or(0),
+            group: libc::pid_t::try_from(self.child.id()).unwrap_or(0),
             #[cfg(windows)]
-            job: tree.job.clone(),
+            job: self.job.clone(),
             #[cfg(windows)]
-            process: if tree.job.is_none() {
+            process: if self.job.is_none() {
                 use std::os::windows::io::AsHandle;
-                tree.child
+                self.child
                     .as_handle()
                     .try_clone_to_owned()
                     .ok()
@@ -262,16 +312,16 @@ impl ChildTree {
         #[cfg(unix)]
         if killer.group <= 0 {
             // Never `killpg(0)`, which would signal the daemon's own group.
-            return Ok(tree);
+            return Ok(self);
         }
-        match registry.register(killer) {
-            Some(id) => tree.id = Some(id),
+        match self.registry.register(killer) {
+            Some(id) => self.id = Some(id),
             None => {
-                tree.kill();
-                return Err(stopping());
+                self.kill();
+                return Err(io::Error::other("the daemon is stopping"));
             }
         }
-        Ok(tree)
+        Ok(self)
     }
 
     /// The child itself, for its pipes. Wait through [`Self::try_wait`],

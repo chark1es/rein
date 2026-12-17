@@ -1,4 +1,4 @@
-//! Windows-to-WSL path translation (ADR-164).
+//! Windows-to-WSL path translation (ADR-179).
 //!
 //! Translates Windows paths handed from the desktop (folder picker, drag and
 //! drop) into Linux paths inside WSL:

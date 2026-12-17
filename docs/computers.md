@@ -82,6 +82,28 @@ of the day (a laptop that sleeps) says so, and while another of your computers i
 the computer you used last and another one answers first, the app opens on the one that answers.
 It takes two days of running for a computer to know which kind it is.
 
+## Settings for each computer
+
+Settings pages that belong to your computers start with **Settings for [All computers ▾]**, as in
+T3 Code (ADR-159). Under **All computers**, the default:
+
+- A setting every computer has (auto-settle, auto-resume, the worktree branch prefix, the
+  submodule default, memory budgets, which harnesses get rein's tools, the preview tunnel) is
+  saved on every connected computer at once, so they stay the same. One your computers disagree
+  on reads **Mixed** until you change it.
+- What each computer keeps for itself (its harnesses and agents, projects, scheduled tasks,
+  secrets, forge accounts, CLIProxyAPI profiles, text generators, who writes its thread titles and
+  commit messages, worktrees, outside agents) is
+  listed in one section per computer, under its face and name, and each section changes only that
+  computer. A path (where worktrees or clones go) or a secret is only ever saved on its own
+  computer.
+- A computer that is not connected keeps its own values and is named under the menu.
+
+Choose one computer in the menu to see and change only its settings; the rest of the app keeps
+using the computer it was using. If that computer disconnects, the page says so and offers
+nothing to change until it is back. A computer that refuses a change is named, and the others keep
+it. The menu goes back to All computers when you leave Settings.
+
 ## Adding a computer over SSH
 
 The desktop app can add a computer you already reach with `ssh` (ADR-142). Open **Settings →
@@ -166,11 +188,13 @@ reind name --reset       # use the host name again
 
 `reind name` works whether or not rein is running; a running computer picks the name up within
 two seconds. Every device shows the new name at once: the sidebar's folder headers and row chips,
-the hosts menu and Settings. Leaving the name empty in the dialog gives the computer its host
-name back.
+the hosts menu and Settings. Press **Enter** or use the save button. In both the dialog and
+Settings → Devices, clearing the field or entering only spaces restores the host name. If saving
+fails, rein shows the error and puts the previous name back in the field.
 
 The computer keeps its name. While this device is connected to it, a rename goes to the computer,
-which tells your other devices and rein-connect. A computer that is out of reach is renamed on
+which tells your other devices and rein-connect. Refreshing the list while rein-connect catches
+up keeps the name the connected computer gave you. A computer that is out of reach is renamed on
 rein-connect, and takes the name the next time it connects. If it was also renamed on the computer
 itself meanwhile (with `reind name`), the computer's name wins, and signing the computer in again
 never undoes either. A computer running an older rein can still be renamed through rein-connect,
@@ -257,4 +281,4 @@ Connecting and reconnecting to a computer pipelines `Hello`, `Subscribe`, and in
 single round trip on top of the 1-RTT plain `Noise_IK` handshake, and desktop cold start binds the
 local daemon without waiting for slow harness `--version` probes (harnesses appear as soon as the
 background probes finish) while signalling readiness directly over the desktop control channel
-([ADR-163](decisions.md#adr-163-one-rtt-plain-ik-openwelcome-upgrade-handshake-piggyback-pipelined-bootstrap-and-non-blocking-daemon-startup)).
+([ADR-178](decisions.md#adr-178-one-rtt-plain-ik-openwelcome-upgrade-handshake-piggyback-pipelined-bootstrap-and-non-blocking-daemon-startup)).

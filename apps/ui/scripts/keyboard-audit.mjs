@@ -347,9 +347,11 @@ await check(
 
 await check(
   "Edit MCP server dialog",
-  "MCP page, Tab to Edit, Enter, Esc",
+  "MCP page, expand a server, Tab to Edit, Enter, Esc",
   { path: "/library" },
   async (page, notes) => {
+    await tabTo(page, byName(/^linear/));
+    await page.keyboard.press("Enter");
     await tabTo(page, byName(/^Edit$/));
     return dialogFlow(page, notes, () => page.keyboard.press("Enter"));
   },

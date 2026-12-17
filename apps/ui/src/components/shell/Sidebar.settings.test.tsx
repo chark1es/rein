@@ -112,6 +112,7 @@ describe("settings sidebar", () => {
     const accountIndex = labels.indexOf("Account & relay");
     expect(labsIndex).toBeGreaterThan(-1);
     expect(mcpIndex).toBeGreaterThan(labsIndex);
+    expect(screen.queryByRole("button", { name: "Add MCP server" })).toBeNull();
     expect(accountIndex).toBeGreaterThan(mcpIndex);
   });
 

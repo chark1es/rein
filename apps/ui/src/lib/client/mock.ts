@@ -31,6 +31,7 @@ import type {
   HarnessKind,
   HarnessModel,
   HarnessModelCatalog,
+  HarnessSetupEvent,
   HarnessUpdateEvent,
   HarnessVersionInfo,
   HostLoad,
@@ -2357,9 +2358,9 @@ function mockCatalogKey(profileId: string, accessKey: string | null): string {
 
 const MOCK_HARNESS_PATHS: Record<HarnessKind, string> = {
   claude_code: "~/.claude/settings.json",
-  codex: "~/.codex/config.toml",
-  opencode: "~/.config/opencode/opencode.jsonc",
-  antigravity: "~/.gemini/settings.json",
+  codex: "~/.codex/auth.json · ~/.codex/config.toml",
+  opencode: "~/.local/share/opencode/auth.json · ~/.config/opencode/opencode.json",
+  antigravity: "~/.gemini/antigravity-cli/settings.json",
   acp: "the agent's own configuration",
 };
 
@@ -2634,6 +2635,7 @@ class MockDaemon {
   private readonly subagents: Map<string, SubagentView>;
   private readonly fs = createMockFs();
   private mcpServers: McpServerView[];
+  private readonly mcpTools = { ...MOCK_MCP_TOOLS };
   private skillInventory: SkillInventory;
   /** Settings → Labs → Rewind files with Edit from here, off by default. */
   private rewindFilesEnabled = false;
@@ -2786,6 +2788,20 @@ class MockDaemon {
       // Each computer registers its own projects; the same repository can be
       // on both, at different paths (ADR-134).
       this.projects = mockComputerProjects(computer.host);
+      // orion keeps different thread and auto-resume settings, so Settings
+      // under All computers shows them as Mixed (ADR-159).
+      if (computer.host === "orion") {
+        this.lifecycleSettings = {
+          ...this.lifecycleSettings,
+          auto_settle_after_days: 14,
+          keep_pull_requests: true,
+        };
+        this.resumePolicy = { ...this.resumePolicy, failover: false };
+        // Its own worktree folder (a path there) and branch prefix, and its
+        // own submodule default, so Worktrees and Projects show Mixed too.
+        this.worktreeSettings = { location: "/srv/worktrees", branch_prefix: "orion/" };
+        this.projectConfig.setDefaults({ submodules: "top_level" });
+      }
     }
     // Demo colours for the dev account's computers (ADR-150), so the sidebar
     // shows their marks; the plain mock daemon is atlas.
@@ -2818,6 +2834,75 @@ class MockDaemon {
     }
     this.holdLists = scenario === "loading";
     if (scenario === "load") this.hostLoad = mockHostLoad();
+    // A large registry without the default demo's pending sync decisions.
+    if (scenario === "mcp-many") {
+      this.mcpSyncAsks = [];
+      this.mcpSyncConflicts = [];
+      const names = [
+        "airtable",
+        "asana",
+        "aws-docs",
+        "buildkite",
+        "calendar",
+        "cloudflare",
+        "confluence",
+        "context7",
+        "datadog",
+        "docker",
+        "figma",
+        "filesystem",
+        "gitlab",
+        "grafana",
+        "jira",
+        "kubernetes",
+        "maps",
+        "neon",
+        "npm",
+        "obsidian",
+        "redis",
+        "slack",
+        "sqlite",
+        "stripe",
+        "supabase",
+        "vercel",
+      ];
+      for (const [index, name] of names.entries()) {
+        const stopped = index % 4 === 2;
+        const tools = [
+          tool(name, "search", "Search records by keyword.", true),
+          tool(name, "get", "Read a record by ID.", true),
+          tool(name, "list", "List recent records.", true),
+          tool(name, "get_status", "Check the service status.", true),
+          tool(name, "create", "Create a record.", false),
+          tool(name, "update", "Change an existing record.", false),
+        ].slice(0, 2 + (index % 5));
+        this.mcpTools[name] = tools;
+        this.mcpServers.push(
+          mcpServer({
+            name,
+            transport:
+              index % 3 === 1
+                ? { type: "stdio", command: "uvx", args: [`mcp-${name}`], cwd: null, env_keys: [] }
+                : {
+                    type: "http",
+                    url: `https://mcp.${name}.test/mcp`,
+                    header_keys: ["Authorization"],
+                  },
+            tags: [],
+            enabled: {
+              by_harness: index % 3 === 0 ? [{ harness: "opencode", enabled: false }] : [],
+              by_machine: stopped ? [{ machine: "atlas", enabled: false }] : [],
+            },
+            status: stopped ? "stopped" : "ready",
+            tool_count: stopped ? 0 : tools.length,
+            last_error: null,
+            runs_on: null,
+            shared_to: [],
+            imported_from: null,
+          }),
+        );
+      }
+    }
     // A computer just signed in that nobody confirmed for MCP secrets yet
     // (ADR-136): its synced servers wait and it asks about nobody.
     if (scenario === "mcp-new-computer") {
@@ -3184,11 +3269,12 @@ class MockDaemon {
           browser_agent: true,
           devices: this.deviceHub.enabled,
           thread_groups: this.lifecycleSettings.thread_groups === true,
-          // The mock machine was started by hand, so it says to update it
-          // there (ADR-095).
+          thread_moves: this.lifecycleSettings.thread_moves === true,
+          // The mock machine was started by hand; it still updates from
+          // here and restarts in place (ADR-161).
           self_update: {
-            method: "none",
-            blocked: "no_service",
+            method: "daemon",
+            blocked: null,
             allowed: true,
             busy: false,
             not_applied_version: null,
@@ -3236,15 +3322,27 @@ class MockDaemon {
         }
         return;
       }
-      case "prepare_host_update":
-      case "commit_host_update":
-        this.ok(frame.id, {
-          type: "host_update",
-          refused:
-            body.type === "prepare_host_update"
-              ? { kind: "unavailable", blocked: "no_service" }
-              : { kind: "not_prepared" },
+      case "prepare_host_update": {
+        // The mock machine runs the newest release: nothing to install.
+        this.ok(frame.id, { type: "host_update", refused: null });
+        const requestId = body.request_id;
+        this.later(400, () => {
+          if (this.disposed) return;
+          this.handlers.onMessage(
+            wire({
+              kind: "host_update_event",
+              event: {
+                request_id: requestId,
+                from_version: "2.7.0-mock",
+                state: { stage: "up_to_date" },
+              },
+            }),
+          );
         });
+        return;
+      }
+      case "commit_host_update":
+        this.ok(frame.id, { type: "host_update", refused: { kind: "not_prepared" } });
         return;
       case "cancel_host_update":
         this.ok(frame.id, { type: "host_update", refused: null });
@@ -3552,6 +3650,62 @@ class MockDaemon {
             }),
           );
         }
+        return;
+      }
+      case "set_thread_moves_enabled": {
+        this.lifecycleSettings = { ...this.lifecycleSettings, thread_moves: body.enabled };
+        this.ok(frame.id, { type: "thread_lifecycle_settings", settings: this.lifecycleSettings });
+        this.handlers.onMessage(wire({ kind: "thread_moves_changed", enabled: body.enabled }));
+        return;
+      }
+      case "thread_move_options": {
+        this.ok(frame.id, {
+          type: "thread_move_options",
+          reason: null,
+          targets: [
+            {
+              computer: "mock-machine-orion",
+              name: "orion",
+              reason: null,
+              projects: [
+                { id: "api", path: "~/code/api" },
+                { id: "api-next", path: "~/code/api-next" },
+              ],
+            },
+            {
+              computer: MOCK_ATLAS_MACHINE_ID,
+              name: "atlas",
+              reason: null,
+              projects: [{ id: "api", path: "~/code/api" }],
+            },
+          ].filter(
+            (target) => target.computer !== (this.computer?.machineId ?? MOCK_ATLAS_MACHINE_ID),
+          ),
+        });
+        return;
+      }
+      case "cancel_thread_move":
+      case "move_thread_to_computer": {
+        const entry = this.threads.get(body.thread_id);
+        if (!entry) return;
+        const { computer_move: _previous, ...rest } = entry.summary;
+        entry.summary =
+          body.type === "cancel_thread_move"
+            ? rest
+            : {
+                ...rest,
+                computer_move: {
+                  id: "mock-move",
+                  computer: body.computer,
+                  name: body.computer === MOCK_ATLAS_MACHINE_ID ? "atlas" : "orion",
+                  project_id: body.project_id,
+                  phase: entry.summary.active_turn_id
+                    ? { state: "pending" }
+                    : { state: "failed", reason: "dirty" },
+                },
+              };
+        this.ok(frame.id, { type: "thread_moved", summary: entry.summary });
+        this.emit(body.thread_id, { type: "thread_upserted", ...entry.summary });
         return;
       }
       case "set_thread_groups_enabled": {
@@ -5223,8 +5377,17 @@ class MockDaemon {
       case "list_harness_versions":
         this.ok(frame.id, { type: "harness_versions", harnesses: this.harnessVersions });
         return;
+      case "hold_installs_for_restart":
+        this.ok(frame.id, { type: "install_hold", held: true, installs_running: 0 });
+        return;
+      case "release_install_hold":
+        this.ok(frame.id, { type: "ack" });
+        return;
       case "update_harness":
         this.updateHarness(frame.id, body.harness);
+        return;
+      case "install_harness":
+        this.installHarness(frame.id, body.harness);
         return;
       case "list_acp_agents":
         this.ok(frame.id, { type: "acp_agents", agents: this.acpAgents });
@@ -5801,7 +5964,7 @@ class MockDaemon {
           view,
         ].sort((left, right) => left.name.localeCompare(right.name));
         this.ok(id, { type: "mcp_server", server: view });
-        const tools = MOCK_MCP_TOOLS[input.name] ?? [];
+        const tools = this.mcpTools[input.name] ?? [];
         this.later(450, () => {
           if (this.disposed) return;
           const index = this.mcpServers.findIndex((server) => server.name === input.name);
@@ -5966,7 +6129,7 @@ class MockDaemon {
         return;
       }
       case "list_tools": {
-        const tools = MOCK_MCP_TOOLS[request.name] ?? [];
+        const tools = this.mcpTools[request.name] ?? [];
         this.ok(id, { type: "mcp_tools", server: request.name, tools });
         return;
       }
@@ -7655,6 +7818,56 @@ class MockDaemon {
     this.handlers.onMessage(wire({ kind: "harness_event", event }));
   }
 
+  /**
+   * Runs a believable vendor install for a missing harness (ADR-161): the
+   * daemon's setup events, then the row as installed.
+   */
+  private installHarness(id: number, harness: HarnessKind): void {
+    const row = this.harnessVersions.find((candidate) => candidate.harness === harness);
+    if (!row || row.installed !== null || row.install?.kind !== "available") {
+      this.err(
+        id,
+        "unsupported",
+        `rein doesn't know how to install ${harnessName(harness)} here.`,
+        "Install it with the vendor's instructions, then check again.",
+      );
+      return;
+    }
+    const command = row.install.command;
+    this.ok(id, { type: "ack" });
+    const send = (event: HarnessSetupEvent) => {
+      if (this.disposed) return;
+      this.handlers.onMessage(wire({ kind: "harness_setup_event", event }));
+    };
+    send({ type: "started", harness, step: "install", command });
+    const lines = ["Downloading installer…", "Installing to ~/.local/bin…", "Done."];
+    lines.forEach((line, index) => {
+      this.later(400 * (index + 1), () =>
+        send({ type: "output", harness, step: "install", stream: "stdout", line }),
+      );
+    });
+    this.later(400 * (lines.length + 1), () => {
+      const version = row.latest ?? "1.0.0";
+      this.harnessVersions = this.harnessVersions.map((candidate) =>
+        candidate.harness === harness
+          ? (({ install: _offer, ...rest }) => ({
+              ...rest,
+              installed: version,
+              update_available: false,
+              path: "/home/you/.local/bin/agy",
+            }))(candidate)
+          : candidate,
+      );
+      send({
+        type: "finished",
+        harness,
+        step: "install",
+        outcome: "done",
+        message: `Installed ${harnessName(harness)} ${version}.`,
+      });
+    });
+  }
+
   /** Streams a believable update, then re-reads the version like the daemon. */
   private updateHarness(id: number, harness: HarnessKind): void {
     const row = this.harnessVersions.find((candidate) => candidate.harness === harness);
@@ -7687,7 +7900,12 @@ class MockDaemon {
     const lines =
       row.method.kind === "self_update"
         ? ["Checking for updates…", `Downloading ${row.latest}…`, "Installed."]
-        : [`added 1 package in 4s`, `${row.method.kind === "npm" ? "npm" : "bun"}: updated`];
+        : row.method.kind === "homebrew"
+          ? [
+              `==> Upgrading ${row.method.name}`,
+              `🍺  ${row.method.name} ${row.latest} was installed`,
+            ]
+          : [`Progress: resolved 1, added 1, done`, `${row.method.kind}: updated`];
     lines.forEach((line, index) => {
       this.later(350 * (index + 1), () =>
         this.sendHarness({ type: "output", harness, stream: "stdout", line }),
@@ -8208,7 +8426,10 @@ function harnessName(harness: HarnessKind): string {
   }[harness];
 }
 
-/** Four harnesses in four states: self-update, npm, hand-run, and no source. */
+/**
+ * Four harnesses in four states: the CLI's own updater, pnpm, Homebrew, and
+ * one missing that rein can install (ADR-161).
+ */
 export function mockHarnessVersions(): HarnessVersionInfo[] {
   return [
     {
@@ -8229,24 +8450,37 @@ export function mockHarnessVersions(): HarnessVersionInfo[] {
       installed: "0.168.0",
       latest: "0.169.0",
       update_available: true,
-      method: { kind: "npm", package: "@openai/codex", command: "npm i -g @openai/codex@latest" },
-      path: "/usr/local/lib/node_modules/@openai/codex/bin/codex",
+      method: {
+        kind: "pnpm",
+        package: "@openai/codex",
+        command: "pnpm add -g @openai/codex@latest",
+      },
+      path: "/home/you/.local/share/pnpm/codex",
     },
     {
       harness: "opencode",
       installed: "2.2.7",
       latest: "2.3.0",
       update_available: true,
-      method: { kind: "manual", command: "brew upgrade opencode" },
+      method: {
+        kind: "homebrew",
+        name: "opencode",
+        cask: false,
+        command: "brew upgrade opencode",
+      },
       path: "/opt/homebrew/bin/opencode",
     },
     {
       harness: "antigravity",
-      installed: "1.5.8",
+      installed: null,
       latest: null,
       update_available: false,
       method: { kind: "unavailable" },
-      path: "/usr/local/bin/agy",
+      path: null,
+      install: {
+        kind: "available",
+        command: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+      },
     },
   ];
 }

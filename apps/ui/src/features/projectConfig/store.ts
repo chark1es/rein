@@ -34,7 +34,15 @@ export type ConfigEntry = {
   client: ReinClient;
 };
 
-export type Reviewing = { host: string; path: string; runAfter?: ProjectAction["name"] };
+export type Reviewing = {
+  host: string;
+  path: string;
+  runAfter?: ProjectAction["name"];
+  /** The computer the file is on, when it is not the one in front (Settings, ADR-159). */
+  client?: ReinClient;
+  /** That computer's name, which the review says the commands run on, with `client`. */
+  computer?: string;
+};
 
 type State = {
   entries: Record<string, ConfigEntry>;
@@ -68,8 +76,32 @@ export function getProjectConfigState(): State {
   return state;
 }
 
-export function configKey(host: string, path: string): string {
-  return `${host}\u0000${path}`;
+/** A number per client, so two computers' folders never share an entry. */
+const clientIds = new WeakMap<ReinClient, number>();
+let nextClientId = 1;
+
+function clientId(client: ReinClient): number {
+  let id = clientIds.get(client);
+  if (id === undefined) {
+    id = nextClientId++;
+    clientIds.set(client, id);
+  }
+  return id;
+}
+
+/**
+ * The entry for `path` on `host` as read through `client`: two computers can
+ * have the same host id (the same WSL distro) and the same folder, so the
+ * computer is part of the key (ADR-159).
+ */
+export function configKey(host: string, path: string, client: ReinClient = getClient()): string {
+  return `${clientId(client)}\u0000${host}\u0000${path}`;
+}
+
+/** The host and folder an entry's key names. */
+export function configKeyParts(key: string): { host: string; path: string } | null {
+  const [, host, path] = key.split("\u0000");
+  return host && path ? { host, path } : null;
 }
 
 /** Whether the daemon in front reads `rein.json` at all. */
@@ -87,19 +119,20 @@ function bump(key: string): number {
 }
 
 function putEntry(host: string, path: string, entry: ConfigEntry): void {
-  bump(configKey(host, path));
-  set((current) => ({ entries: { ...current.entries, [configKey(host, path)]: entry } }));
+  const key = configKey(host, path, entry.client);
+  bump(key);
+  set((current) => ({ entries: { ...current.entries, [key]: entry } }));
 }
 
 /** Keeps a view the daemon answered with; for this feature's lazily loaded parts. */
 export function putView(view: ProjectConfigView, client: ReinClient, asked?: string): void {
   const entry = { view, loading: false, error: null, client };
-  bump(configKey(view.host, view.path));
-  if (asked) bump(configKey(view.host, asked));
+  bump(configKey(view.host, view.path, client));
+  if (asked) bump(configKey(view.host, asked, client));
   set((current) => {
-    const entries = { ...current.entries, [configKey(view.host, view.path)]: entry };
+    const entries = { ...current.entries, [configKey(view.host, view.path, client)]: entry };
     // The daemon answers with the canonical folder; keep the asked one too.
-    if (asked && asked !== view.path) entries[configKey(view.host, asked)] = entry;
+    if (asked && asked !== view.path) entries[configKey(view.host, asked, client)] = entry;
     return { entries };
   });
 }
@@ -111,10 +144,13 @@ const reading = new WeakMap<ReinClient, Map<string, Promise<void>>>();
  * Reads `path`'s `rein.json` from the computer in front. What it showed
  * before stays while the read runs, so a menu does not flicker.
  */
-export function loadProjectConfig(host: string, path: string): Promise<void> {
-  const client = getClient();
+export function loadProjectConfig(
+  host: string,
+  path: string,
+  client: ReinClient = getClient(),
+): Promise<void> {
   if (!client.projectConfig) return Promise.resolve();
-  const key = configKey(host, path);
+  const key = configKey(host, path, client);
   let inFlight = reading.get(client);
   if (!inFlight) {
     inFlight = new Map();
@@ -156,17 +192,21 @@ export function useProjectConfig(
   host: string | null,
   path: string | null,
   refreshKey: string | null = null,
+  /** Another computer's client (Settings, ADR-159); the one in front otherwise. */
+  on: ReinClient | null = null,
 ): ConfigEntry | null {
-  const online = useApp((app) => app.connection.status === "online");
-  const client = getClient();
+  const frontOnline = useApp((app) => app.connection.status === "online");
+  const client = on ?? getClient();
+  // A computer Settings shows is online, or it would have no section.
+  const online = on !== null || frontOnline;
   const supported = online && client.projectConfig;
   const entry = useProjectConfigState((current) =>
-    host && path ? current.entries[configKey(host, path)] : undefined,
+    host && path ? current.entries[configKey(host, path, client)] : undefined,
   );
   const current = entry && entry.client === client ? entry : null;
   // biome-ignore lint/correctness/useExhaustiveDependencies: `client` and `refreshKey` are triggers
   useEffect(() => {
-    if (supported && host && path) void loadProjectConfig(host, path);
+    if (supported && host && path) void loadProjectConfig(host, path, client);
   }, [supported, client, host, path, refreshKey]);
   return current;
 }
@@ -191,8 +231,10 @@ export function closeReview(): void {
 }
 
 /** Withdraws this computer's approval of the project's file. */
-export async function revokeProjectConfig(view: ProjectConfigView): Promise<void> {
-  const client = getClient();
+export async function revokeProjectConfig(
+  view: ProjectConfigView,
+  client: ReinClient = getClient(),
+): Promise<void> {
   try {
     const reply = await client.request({
       type: "set_project_config_trust",

@@ -701,7 +701,7 @@ describe("each computer's folders (ADR-134)", () => {
     expect(result.current.listing).toBeNull();
   });
 
-  it("translates Windows paths before browsing a WSL host (ADR-164)", async () => {
+  it("translates Windows paths before browsing a WSL host (ADR-179)", async () => {
     appState.hosts = { host_box: { name: "Ubuntu", platform: "wsl:Ubuntu" } };
     projectsStore.browseDirectories.mockImplementation(async (path) =>
       listing(path ?? "/home/alice"),

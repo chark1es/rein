@@ -12,19 +12,22 @@
 //! sleeping laptop does not retry on every screen open.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use rein_harness::versions::{
-    CACHE_TTL, REGISTRY_TIMEOUT, RegistryClient, UNKNOWN_TTL, UpdateLine, UpdateRunner,
-    detect_update_method, is_newer, registry_package, update_command,
+    CACHE_TTL, REGISTRY_TIMEOUT, RegistryClient, UNKNOWN_TTL, UpdateCommand, UpdateLine,
+    UpdateRunner, brew_info_command, detect_update_method, failure_reason, is_newer,
+    parse_brew_info, parse_version, reason_text, registry_package, update_command,
+    with_pnpm_version,
 };
 use rein_harness::{Detection, HarnessInstall};
 use rein_protocol::{
-    HarnessKind, HarnessUpdateEvent, HarnessUpdateMethod, HarnessVersionInfo, ProtoError,
-    ProtoErrorCode,
+    HarnessInstallOffer, HarnessKind, HarnessUpdateEvent, HarnessUpdateMethod,
+    HarnessUpdateOutcome, HarnessUpdateReason, HarnessVersionInfo, ProtoError, ProtoErrorCode,
 };
 use tokio::sync::{Mutex, broadcast};
 use tokio::time::Instant;
@@ -40,6 +43,16 @@ use crate::threads::ThreadManager;
 /// network legitimately takes minutes.
 pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
+/// How long `pnpm --version` may take before a pnpm update goes ahead
+/// without the flags a newer pnpm needs.
+const PNPM_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long `brew info` may take before a Homebrew row offers npm's version.
+const BREW_INFO_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The output lines one update keeps to explain a failure.
+const FAILURE_LINES: usize = 400;
+
 /// Asks whether a harness currently has a turn in flight.
 ///
 /// Kept as a trait so the service can be exercised without a full thread
@@ -54,6 +67,162 @@ pub trait TurnBusy: Send + Sync {
 impl TurnBusy for ThreadManager {
     async fn harness_busy(&self, kind: HarnessKind) -> bool {
         ThreadManager::harness_busy(self, kind).await
+    }
+}
+
+/// One machine's package-manager and installer work (ADR-161).
+///
+/// Harness updates ([`HarnessVersionService`]) and vendor installs
+/// ([`crate::harness_setup::HarnessSetupService`]) share it: one runs at a
+/// time, in the order they were admitted (two global npm operations at once
+/// can corrupt the prefix, and an installer may run npm), and each counts as
+/// work a restart of rein would cut off. A restart that goes ahead closes
+/// admission in the same step it counts, so nothing new starts after the
+/// count and before the daemon stops.
+pub struct MachineInstalls {
+    /// One at a time; Tokio's mutex is fair, so waiting work runs in order.
+    slot: Arc<Mutex<()>>,
+    state: std::sync::Mutex<Admission>,
+}
+
+#[derive(Default)]
+struct Admission {
+    /// Admitted and not finished: running, or waiting for the slot.
+    in_flight: usize,
+    /// Restarts of rein under way: a host update's commit, or a client's
+    /// hold ([`MachineInstalls::hold_for_restart`]). Closed while any is.
+    closed: usize,
+    /// The clients' holds by id, each with its own number so an expiry
+    /// never ends a hold taken again since.
+    holds: HashMap<String, u64>,
+    /// The number the next hold gets.
+    next_hold: u64,
+}
+
+/// How long a client's hold keeps admission closed when it is never
+/// released (the page went away before the restart).
+pub const RESTART_HOLD_TTL: Duration = Duration::from_secs(60);
+
+/// One admitted install or update; dropping it ends its count.
+pub struct InstallTicket {
+    installs: Arc<MachineInstalls>,
+}
+
+impl MachineInstalls {
+    /// An open machine with nothing running.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            slot: Arc::new(Mutex::new(())),
+            state: std::sync::Mutex::new(Admission::default()),
+        })
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, Admission> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Admits one install or update, unless rein is restarting.
+    pub fn admit(self: &Arc<Self>) -> Result<InstallTicket, ProtoError> {
+        let mut state = self.state();
+        if state.closed > 0 {
+            return Err(ProtoError::new(
+                ProtoErrorCode::Conflict,
+                "rein on this machine is restarting to update.",
+                "Try again once it is back.",
+            ));
+        }
+        state.in_flight += 1;
+        Ok(InstallTicket {
+            installs: Arc::clone(self),
+        })
+    }
+
+    /// Installs and updates running or waiting.
+    pub fn in_flight(&self) -> usize {
+        self.state().in_flight
+    }
+
+    /// Closes admission for a restart, in the same step as the count: `Err`
+    /// with the count when work is running or waiting and the person has not
+    /// agreed to stop it (`force`).
+    pub fn close_for_restart(&self, force: bool) -> Result<(), usize> {
+        let mut state = self.state();
+        if state.in_flight > 0 && !force {
+            return Err(state.in_flight);
+        }
+        state.closed += 1;
+        Ok(())
+    }
+
+    /// Opens admission again after a restart that did not happen (one
+    /// [`Self::close_for_restart`]; another restart under way keeps it
+    /// closed).
+    pub fn reopen(&self) {
+        let mut state = self.state();
+        state.closed = state.closed.saturating_sub(1);
+    }
+
+    /// A client's [`Self::close_for_restart`] (the desktop app restarting
+    /// into its update stops this daemon): never forced, ended by
+    /// [`Self::release_hold`] or after `ttl`. Taking the same id again
+    /// renews it.
+    pub fn hold_for_restart(self: &Arc<Self>, id: String, ttl: Duration) -> Result<(), usize> {
+        let number = {
+            let mut state = self.state();
+            if state.in_flight > 0 {
+                return Err(state.in_flight);
+            }
+            state.next_hold += 1;
+            let number = state.next_hold;
+            if state.holds.insert(id.clone(), number).is_none() {
+                state.closed += 1;
+            }
+            number
+        };
+        let installs = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(ttl).await;
+            installs.end_hold(&id, Some(number));
+        });
+        Ok(())
+    }
+
+    /// Ends a client's hold; one that ended already changes nothing.
+    pub fn release_hold(&self, id: &str) {
+        self.end_hold(id, None);
+    }
+
+    fn end_hold(&self, id: &str, only: Option<u64>) {
+        let mut state = self.state();
+        if state
+            .holds
+            .get(id)
+            .is_some_and(|number| only.is_none_or(|only| only == *number))
+        {
+            state.holds.remove(id);
+            state.closed = state.closed.saturating_sub(1);
+        }
+    }
+}
+
+impl InstallTicket {
+    /// The machine's slot at once, when it is free.
+    pub fn try_slot(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        Arc::clone(&self.installs.slot).try_lock_owned().ok()
+    }
+
+    /// Waits for the machine's slot.
+    pub async fn slot(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        Arc::clone(&self.installs.slot).lock_owned().await
+    }
+}
+
+impl Drop for InstallTicket {
+    fn drop(&mut self) {
+        let mut state = self.installs.state();
+        state.in_flight = state.in_flight.saturating_sub(1);
     }
 }
 
@@ -87,15 +256,27 @@ pub struct HarnessVersionService {
     generation: AtomicU64,
     refresh: Mutex<()>,
     updates: broadcast::Sender<HarnessUpdateEvent>,
-    /// Harnesses with an update running or waiting for [`Self::install_slot`].
+    /// Harnesses with an update running or waiting for the machine's slot.
     running: Mutex<HashSet<HarnessKind>>,
     /// One package-manager install at a time on this machine, whichever
-    /// device asked (ADR-138): two installs writing the same global prefix at
-    /// once can corrupt it. Tokio's mutex is fair, so waiting updates run in
-    /// the order they were asked for.
-    install_slot: Arc<Mutex<()>>,
+    /// device asked (ADR-138), shared with vendor installs (ADR-161).
+    installs: Arc<MachineInstalls>,
     /// How long one install may run ([`INSTALL_TIMEOUT`]).
     install_timeout: Duration,
+    /// The vendor installer `InstallHarness` runs for a missing harness,
+    /// offered on its row (ADR-161).
+    installers: Installers,
+}
+
+/// The installer command for one harness on this platform, if rein knows one.
+pub type Installers = Arc<dyn Fn(HarnessKind) -> Option<String> + Send + Sync>;
+
+/// The installers `InstallHarness` runs here ([`rein_harness::setup`]).
+fn platform_installers() -> Installers {
+    Arc::new(|kind| {
+        rein_harness::setup::install_command(kind, rein_harness::setup::Platform::current())
+            .map(|command| command.display)
+    })
 }
 
 impl HarnessVersionService {
@@ -118,16 +299,23 @@ impl HarnessVersionService {
             refresh: Mutex::new(()),
             updates,
             running: Mutex::new(HashSet::new()),
-            install_slot: Arc::new(Mutex::new(())),
+            installs: MachineInstalls::new(),
             install_timeout: INSTALL_TIMEOUT,
+            installers: platform_installers(),
         }
     }
 
-    /// Harness installs running or waiting for this machine's install slot.
-    /// A restart would cut them off, so rein's own update counts them like
-    /// running turns (ADR-138).
-    pub async fn installs_in_flight(&self) -> usize {
-        self.running.lock().await.len()
+    /// The same service with other installers, for tests.
+    #[cfg(test)]
+    fn with_installers(mut self, installers: Installers) -> Self {
+        self.installers = installers;
+        self
+    }
+
+    /// This machine's install admission, shared with vendor installs
+    /// (ADR-161).
+    pub fn machine_installs(&self) -> Arc<MachineInstalls> {
+        Arc::clone(&self.installs)
     }
 
     /// The same service with a shorter install limit, for tests.
@@ -293,27 +481,50 @@ impl HarnessVersionService {
         }))
         .await;
 
+        // A Homebrew row offers what Homebrew would install, which can trail
+        // npm by days (ADR-161); npm's version stands when brew says nothing.
+        let brewed =
+            futures::future::join_all(entries.iter().map(|(_, install, method, _)| async move {
+                match install {
+                    Some(install) => self.brew_latest(method, &install.path).await,
+                    None => None,
+                }
+            }))
+            .await;
+
         let mut latest = latest.into_iter();
         let harnesses = entries
             .into_iter()
-            .map(|(kind, install, method, package)| {
+            .zip(brewed)
+            .map(|((kind, install, method, package), brewed)| {
                 let latest = if package.is_some() {
                     latest.next().flatten()
                 } else {
                     None
                 };
+                let latest = brewed.or(latest);
                 let update_available = match (&install, &latest) {
                     (Some(install), Some(latest)) => is_newer(latest, &install.version),
                     _ => false,
                 };
+                let version_timed_out = install.is_none() && timed_out.contains(&kind);
+                // A missing harness says whether Install can run here: only
+                // one this daemon runs has an installer it would use.
+                let offer = (install.is_none() && !version_timed_out).then(|| {
+                    match self.catalog.get(kind).and_then(|_| (self.installers)(kind)) {
+                        Some(command) => HarnessInstallOffer::Available { command },
+                        None => HarnessInstallOffer::Unknown,
+                    }
+                });
                 HarnessVersionInfo {
                     harness: kind,
                     installed: install.as_ref().map(|install| install.version.clone()),
                     latest,
                     update_available,
                     method,
-                    version_timed_out: install.is_none() && timed_out.contains(&kind),
+                    version_timed_out,
                     path: install.map(|install| install.path.display().to_string()),
+                    install: offer,
                 }
             })
             .collect();
@@ -353,10 +564,11 @@ impl HarnessVersionService {
         // No lock is held across the busy check, so an active turn is not
         // queued behind it.
         self.check_turn(kind).await?;
-        let Some((program, args)) = update_command(&method, &install.path) else {
+        if update_command(&method, &install.path, None).is_none() {
             return Err(manual_or_unknown(kind, &method));
-        };
+        }
 
+        let ticket = self.installs.admit()?;
         {
             let mut running = self.running.lock().await;
             if !running.insert(kind) {
@@ -364,7 +576,7 @@ impl HarnessVersionService {
                 return Ok(());
             }
         }
-        self.spawn_update(kind, install.version, program, args);
+        self.spawn_update(kind, ticket);
         Ok(())
     }
 
@@ -380,90 +592,352 @@ impl HarnessVersionService {
         Ok(())
     }
 
-    fn spawn_update(
-        self: &Arc<Self>,
-        kind: HarnessKind,
-        from_version: String,
-        program: String,
-        args: Vec<String>,
-    ) {
+    /// The pnpm on this machine's version, read through the runner so tests
+    /// never start a real one. `None` when it does not answer in time.
+    async fn pnpm_version(&self, command: &UpdateCommand) -> Option<String> {
+        let probe = UpdateCommand {
+            args: vec!["--version".to_string()],
+            ..command.clone()
+        };
+        let lines = std::sync::Mutex::new(Vec::<String>::new());
+        let on_line = |line: UpdateLine| {
+            if line.stream == rein_protocol::HarnessOutputStream::Stdout {
+                lines
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(line.text);
+            }
+        };
+        let code = tokio::time::timeout(PNPM_PROBE_TIMEOUT, self.runner.run(&probe, &on_line))
+            .await
+            .ok()?
+            .ok()?;
+        if code != 0 {
+            return None;
+        }
+        let lines = lines
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        parse_version(&lines.join("\n"))
+    }
+
+    fn spawn_update(self: &Arc<Self>, kind: HarnessKind, ticket: InstallTicket) {
         let service = Arc::clone(self);
         tokio::spawn(async move {
-            let sender = service.updates.clone();
-            let slot = match Arc::clone(&service.install_slot).try_lock_owned() {
-                Ok(slot) => slot,
-                Err(_) => {
-                    let _ = sender.send(HarnessUpdateEvent::Output {
+            let slot = match ticket.try_slot() {
+                Some(slot) => slot,
+                None => {
+                    let _ = service.updates.send(HarnessUpdateEvent::Output {
                         harness: kind,
                         stream: rein_protocol::HarnessOutputStream::Stdout,
                         line: format!(
-                            "Waiting for another update on this machine to finish before {} starts.",
+                            "Waiting for another install or update on this machine to finish before {} starts.",
                             display_name(kind)
                         ),
                     });
-                    Arc::clone(&service.install_slot).lock_owned().await
+                    ticket.slot().await
                 }
             };
-
-            // A turn may have started on it while it waited.
-            let result = match service.check_turn(kind).await {
-                Err(error) => Err(match error.hint {
-                    Some(hint) => format!("{} {hint}", error.message),
-                    None => error.message,
-                }),
-                Ok(()) => {
-                    let on_line = move |line: UpdateLine| {
-                        let _ = sender.send(HarnessUpdateEvent::Output {
-                            harness: kind,
-                            stream: line.stream,
-                            line: line.text,
-                        });
-                    };
-                    let run = service.runner.run(&program, &args, &on_line);
-                    // Dropping the run past the limit kills its whole tree
-                    // (`ProcessUpdateRunner`).
-                    match tokio::time::timeout(service.install_timeout, run).await {
-                        Ok(result) => result.map_err(|error| {
-                            format!("{} could not be updated: {error}", display_name(kind))
-                        }),
-                        Err(_) => Err(timed_out(kind, service.install_timeout)),
-                    }
-                }
-            };
-
-            // Re-detect after the command so the person sees the version that
-            // is actually on disk, not the one the registry promised.
-            let to_version = service
-                .catalog
-                .detect(kind)
-                .map(|install: HarnessInstall| install.version);
-            let (ok, message) = match result {
-                Ok(0) => (
-                    true,
-                    success_message(kind, &from_version, to_version.as_deref()),
-                ),
-                Ok(code) => (
-                    false,
-                    format!(
-                        "The {} update command exited with code {code}.",
-                        display_name(kind)
-                    ),
-                ),
-                Err(message) => (false, message),
-            };
-
+            let end = service.run_update(kind).await;
             service.invalidate().await;
             service.running.lock().await.remove(&kind);
             let _ = service.updates.send(HarnessUpdateEvent::Finished {
                 harness: kind,
-                ok,
-                message,
-                from_version: Some(from_version),
-                to_version,
+                ok: matches!(
+                    end.outcome,
+                    HarnessUpdateOutcome::Updated | HarnessUpdateOutcome::AlreadyCurrent
+                ),
+                message: end.message,
+                from_version: end.from_version,
+                to_version: end.to_version,
+                outcome: Some(end.outcome),
+                reason: end.reason,
             });
             drop(slot);
+            drop(ticket);
         });
     }
+
+    /// The newest version of the package the CLI at `install` comes from,
+    /// read now (ADR-161): an exact pin must never name a version older
+    /// than what another tool installed meanwhile, nor one of another
+    /// package line.
+    async fn fresh_latest(
+        &self,
+        kind: HarnessKind,
+        install: &HarnessInstall,
+        method: &HarnessUpdateMethod,
+    ) -> Option<String> {
+        let package = match method {
+            HarnessUpdateMethod::Npm { package, .. }
+            | HarnessUpdateMethod::Bun { package, .. }
+            | HarnessUpdateMethod::Pnpm { package, .. }
+            | HarnessUpdateMethod::Yarn { package, .. } => package.clone(),
+            _ => registry_package(kind, Some(&install.version))?.to_string(),
+        };
+        tokio::time::timeout(REGISTRY_TIMEOUT, self.registry.latest(&package))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// The version Homebrew would install for a Homebrew row, read from its
+    /// local tap: what Update can actually deliver there (ADR-161).
+    async fn brew_latest(&self, method: &HarnessUpdateMethod, install: &Path) -> Option<String> {
+        let HarnessUpdateMethod::Homebrew { cask, .. } = method else {
+            return None;
+        };
+        let command = brew_info_command(method, install)?;
+        let stdout = std::sync::Mutex::new(Vec::<String>::new());
+        let on_line = |line: UpdateLine| {
+            if line.stream == rein_protocol::HarnessOutputStream::Stdout {
+                stdout
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(line.text);
+            }
+        };
+        let code = tokio::time::timeout(BREW_INFO_TIMEOUT, self.runner.run(&command, &on_line))
+            .await
+            .ok()?
+            .ok()?;
+        if code != 0 {
+            return None;
+        }
+        let stdout = stdout
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        parse_brew_info(&stdout.join("\n"), *cask)
+    }
+
+    /// One update, once it holds the machine's slot. Everything is read
+    /// again here: the turn, the install (another tool may have updated it,
+    /// or it may be gone), how it updates, and the version to aim for.
+    async fn run_update(&self, kind: HarnessKind) -> UpdateEnd {
+        let name = display_name(kind);
+        let fail = |from: Option<String>, reason: Option<HarnessUpdateReason>, message: String| {
+            UpdateEnd {
+                outcome: HarnessUpdateOutcome::Failed,
+                reason,
+                message,
+                to_version: from.clone(),
+                from_version: from,
+            }
+        };
+        if let Err(error) = self.check_turn(kind).await {
+            return fail(
+                None,
+                Some(HarnessUpdateReason::TurnRunning),
+                match error.hint {
+                    Some(hint) => format!("{} {hint}", error.message),
+                    None => error.message,
+                },
+            );
+        }
+        let Some(install) = self.catalog.detect(kind) else {
+            return UpdateEnd {
+                outcome: HarnessUpdateOutcome::NotFound,
+                reason: None,
+                message: format!("{name} is no longer installed here."),
+                from_version: None,
+                to_version: None,
+            };
+        };
+        let from = install.version.clone();
+        let method = detect_update_method(kind, &install.path, Some(&from));
+        let Some(command) = update_command(&method, &install.path, None) else {
+            let error = manual_or_unknown(kind, &method);
+            return fail(
+                Some(from),
+                Some(HarnessUpdateReason::NotRunnable),
+                error.message,
+            );
+        };
+        let latest = self.fresh_latest(kind, &install, &method).await;
+        let newer = latest.clone().filter(|latest| is_newer(latest, &from));
+        let homebrew = matches!(method, HarnessUpdateMethod::Homebrew { .. });
+        // Nothing newer to install. Homebrew is still asked: its upgrade
+        // reads its own, possibly newer, tap.
+        if latest.is_some() && newer.is_none() && !homebrew {
+            return UpdateEnd {
+                outcome: HarnessUpdateOutcome::AlreadyCurrent,
+                reason: None,
+                message: format!("{name} is already up to date at {from}."),
+                from_version: Some(from.clone()),
+                to_version: Some(from),
+            };
+        }
+        let pnpm = matches!(method, HarnessUpdateMethod::Pnpm { .. });
+        // pnpm resolves `latest` through its own mirror, cache and release
+        // age, which can name an older release than the one installed: it
+        // runs only towards a newer version rein read itself.
+        if pnpm && newer.is_none() {
+            let reason = HarnessUpdateReason::LatestUnknown;
+            return fail(
+                Some(from),
+                Some(reason),
+                format!(
+                    "rein did not run pnpm for {name}. {}",
+                    reason_text(name, &method, reason)
+                ),
+            );
+        }
+        let command = if pnpm {
+            let version = self.pnpm_version(&command).await;
+            with_pnpm_version(
+                command,
+                &method,
+                &install.path,
+                newer.as_deref(),
+                version.as_deref(),
+            )
+        } else {
+            command
+        };
+
+        let output = std::sync::Mutex::new(Vec::<String>::new());
+        let sender = self.updates.clone();
+        let on_line = |line: UpdateLine| {
+            {
+                let mut kept = output
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if kept.len() == FAILURE_LINES {
+                    kept.remove(0);
+                }
+                kept.push(line.text.clone());
+            }
+            let _ = sender.send(HarnessUpdateEvent::Output {
+                harness: kind,
+                stream: line.stream,
+                line: line.text,
+            });
+        };
+        // Dropping the run past the limit kills its whole tree
+        // (`ProcessUpdateRunner`).
+        let result =
+            tokio::time::timeout(self.install_timeout, self.runner.run(&command, &on_line)).await;
+        let lines = output
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // Re-detect after the command so the person sees the version that
+        // is actually on disk, not the one the registry promised.
+        let to = self.catalog.detect(kind).map(|install| install.version);
+        let explain = |reason: Option<HarnessUpdateReason>, lead: String| match reason {
+            Some(reason) => format!("{lead} {}", reason_text(name, &method, reason)),
+            None => lead,
+        };
+        match result {
+            Err(_) => fail(
+                Some(from),
+                Some(HarnessUpdateReason::TimedOut),
+                timed_out(kind, self.install_timeout),
+            ),
+            Ok(Err(error)) => fail(
+                Some(from),
+                None,
+                format!("{name} could not be updated: {error}"),
+            ),
+            Ok(Ok(code)) if code != 0 => {
+                let reason = failure_reason(&method, &lines);
+                let lead = format!("The {name} update command exited with code {code}.");
+                UpdateEnd {
+                    // pnpm waiting for a release to age is not a failure of
+                    // the machine: it still needs the update.
+                    outcome: if reason == Some(HarnessUpdateReason::PnpmReleaseAge) {
+                        HarnessUpdateOutcome::StillOutdated
+                    } else {
+                        HarnessUpdateOutcome::Failed
+                    },
+                    reason,
+                    message: explain(reason, lead),
+                    to_version: to,
+                    from_version: Some(from),
+                }
+            }
+            Ok(Ok(_)) => match to {
+                None => UpdateEnd {
+                    outcome: HarnessUpdateOutcome::NotFound,
+                    reason: None,
+                    message: format!(
+                        "The update finished, but rein no longer finds {name}. Check the log, or reinstall it."
+                    ),
+                    from_version: Some(from),
+                    to_version: None,
+                },
+                // A package manager that went backwards did not update it.
+                Some(to) if is_newer(&from, &to) => {
+                    let reason = Some(HarnessUpdateReason::Downgraded);
+                    UpdateEnd {
+                        outcome: HarnessUpdateOutcome::Failed,
+                        reason,
+                        message: explain(reason, format!("{name} went from {from} back to {to}.")),
+                        from_version: Some(from),
+                        to_version: Some(to),
+                    }
+                }
+                // Only a newer version is an update: "1.2" read after "1.2.0"
+                // is the same release.
+                Some(to) if is_newer(&to, &from) => UpdateEnd {
+                    outcome: HarnessUpdateOutcome::Updated,
+                    reason: None,
+                    message: format!("Updated {name} from {from} to {to}."),
+                    from_version: Some(from),
+                    to_version: Some(to),
+                },
+                Some(to) => match newer {
+                    // It ran and changed nothing while a newer one exists.
+                    Some(newer) => {
+                        let reason = if homebrew {
+                            Some(HarnessUpdateReason::HomebrewBehind)
+                        } else {
+                            failure_reason(&method, &lines)
+                        };
+                        UpdateEnd {
+                            outcome: HarnessUpdateOutcome::StillOutdated,
+                            reason,
+                            message: explain(
+                                reason,
+                                format!("{name} is still at {to}; {newer} did not install."),
+                            ),
+                            from_version: Some(from),
+                            to_version: Some(to),
+                        }
+                    }
+                    // Nothing newer than what is there, by the registry.
+                    None if latest.is_some() => UpdateEnd {
+                        outcome: HarnessUpdateOutcome::AlreadyCurrent,
+                        reason: None,
+                        message: format!("{name} is up to date at {to}."),
+                        from_version: Some(from),
+                        to_version: Some(to),
+                    },
+                    // Nothing changed, and rein cannot tell whether that is
+                    // the newest: not proof that it is up to date.
+                    None => {
+                        let reason = Some(HarnessUpdateReason::LatestUnknown);
+                        UpdateEnd {
+                            outcome: HarnessUpdateOutcome::StillOutdated,
+                            reason,
+                            message: explain(reason, format!("{name} is still at {to}.")),
+                            from_version: Some(from),
+                            to_version: Some(to),
+                        }
+                    }
+                },
+            },
+        }
+    }
+}
+
+/// How one update ended, for its `finished`.
+struct UpdateEnd {
+    outcome: HarnessUpdateOutcome,
+    reason: Option<HarnessUpdateReason>,
+    message: String,
+    from_version: Option<String>,
+    to_version: Option<String>,
 }
 
 fn display_name(kind: HarnessKind) -> &'static str {
@@ -473,16 +947,6 @@ fn display_name(kind: HarnessKind) -> &'static str {
         HarnessKind::Opencode => "OpenCode",
         HarnessKind::Antigravity => "Antigravity",
         HarnessKind::Acp => "ACP agents",
-    }
-}
-
-fn success_message(kind: HarnessKind, from: &str, to: Option<&str>) -> String {
-    match to {
-        Some(to) if to != from => {
-            format!("Updated {} from {from} to {to}.", display_name(kind))
-        }
-        Some(to) => format!("{} is up to date at {to}.", display_name(kind)),
-        None => format!("Updated {}.", display_name(kind)),
     }
 }
 
@@ -505,13 +969,23 @@ fn not_installed(kind: HarnessKind) -> ProtoError {
 
 fn manual_or_unknown(kind: HarnessKind, method: &HarnessUpdateMethod) -> ProtoError {
     match method {
-        HarnessUpdateMethod::Manual { command } => ProtoError::new(
+        HarnessUpdateMethod::Manual { command, reason } => ProtoError::new(
             ProtoErrorCode::Unsupported,
-            format!(
-                "rein cannot update {} automatically on this host.",
-                display_name(kind)
-            ),
-            format!("Run `{command}` in a terminal."),
+            match reason {
+                Some(rein_protocol::HarnessManualReason::HomebrewAsRoot) => format!(
+                    "Homebrew installed {} here, and Homebrew does not run as root, which rein does on this machine.",
+                    display_name(kind)
+                ),
+                Some(rein_protocol::HarnessManualReason::NoPackageManager) => format!(
+                    "rein does not know what installed {} here, and this machine has no npm to reinstall it with.",
+                    display_name(kind)
+                ),
+                None => format!(
+                    "rein cannot update {} automatically on this host.",
+                    display_name(kind)
+                ),
+            },
+            format!("Run `{command}` there yourself."),
         ),
         _ => ProtoError::new(
             ProtoErrorCode::Unsupported,
@@ -536,6 +1010,118 @@ mod tests {
     use rein_protocol::HarnessOutputStream;
 
     use super::*;
+
+    /// The harnesses a test's runner "updated": they detect at 99.0.0 from
+    /// then on, as a real update leaves a newer CLI on disk.
+    #[derive(Default)]
+    struct Disk(StdMutex<HashSet<HarnessKind>>);
+
+    impl Disk {
+        fn updated(&self, kind: HarnessKind) -> bool {
+            self.0.lock().expect("disk").contains(&kind)
+        }
+
+        fn bump(&self, install: HarnessInstall, kind: HarnessKind) -> HarnessInstall {
+            if self.updated(kind) {
+                HarnessInstall {
+                    version: "99.0.0".into(),
+                    ..install
+                }
+            } else {
+                install
+            }
+        }
+    }
+
+    struct DiskCatalog {
+        inner: Arc<dyn HarnessCatalog>,
+        disk: Arc<Disk>,
+    }
+
+    impl HarnessCatalog for DiskCatalog {
+        fn get(&self, kind: HarnessKind) -> Option<Arc<dyn Harness>> {
+            self.inner.get(kind)
+        }
+
+        fn available(&self) -> Vec<HarnessKind> {
+            self.inner.available()
+        }
+
+        fn detect(&self, kind: HarnessKind) -> Option<HarnessInstall> {
+            self.inner
+                .detect(kind)
+                .map(|install| self.disk.bump(install, kind))
+        }
+
+        fn detect_install(&self, kind: HarnessKind) -> Detection {
+            match self.inner.detect_install(kind) {
+                Detection::Installed(install) => {
+                    Detection::Installed(self.disk.bump(install, kind))
+                }
+                other => other,
+            }
+        }
+    }
+
+    /// Marks the harness an install command names as updated once it
+    /// exits 0.
+    struct DiskRunner {
+        inner: Arc<dyn UpdateRunner>,
+        disk: Arc<Disk>,
+    }
+
+    #[async_trait]
+    impl UpdateRunner for DiskRunner {
+        async fn run(
+            &self,
+            command: &UpdateCommand,
+            on_line: &(dyn Fn(UpdateLine) + Send + Sync),
+        ) -> Result<i32, String> {
+            let result = self.inner.run(command, on_line).await;
+            let probe = command.args == ["--version"]
+                || command.args.first().is_some_and(|arg| arg == "info");
+            if result == Ok(0) && !probe {
+                let text = format!("{} {}", command.program, command.args.join(" "));
+                for kind in crate::harnesses::all_harness_kinds() {
+                    let names: &[&str] = match kind {
+                        HarnessKind::Codex => &["codex"],
+                        HarnessKind::ClaudeCode => &["claude"],
+                        HarnessKind::Opencode => &["opencode"],
+                        _ => &[],
+                    };
+                    if names.iter().any(|name| text.contains(name)) {
+                        self.disk.0.lock().expect("disk").insert(kind);
+                    }
+                }
+            }
+            result
+        }
+    }
+
+    impl HarnessVersionService {
+        /// The service whose runner's successful installs show up in
+        /// detection, as on a real machine.
+        fn on_disk(
+            catalog: Arc<dyn HarnessCatalog>,
+            registry: Arc<dyn RegistryClient>,
+            runner: Arc<dyn UpdateRunner>,
+            busy: Arc<dyn TurnBusy>,
+        ) -> Self {
+            let disk = Arc::new(Disk::default());
+            Self::new(
+                Arc::new(DiskCatalog {
+                    inner: catalog,
+                    disk: Arc::clone(&disk),
+                }),
+                registry,
+                Arc::new(DiskRunner {
+                    inner: runner,
+                    disk,
+                }),
+                busy,
+            )
+        }
+    }
 
     struct ProbeHarness {
         kind: HarnessKind,
@@ -596,14 +1182,13 @@ mod tests {
     impl UpdateRunner for ScriptedRunner {
         async fn run(
             &self,
-            program: &str,
-            args: &[String],
+            command: &UpdateCommand,
             on_line: &(dyn Fn(UpdateLine) + Send + Sync),
         ) -> Result<i32, String> {
             self.calls
                 .lock()
                 .expect("calls")
-                .push((program.to_string(), args.to_vec()));
+                .push((command.program.clone(), command.args.clone()));
             on_line(UpdateLine {
                 stream: HarnessOutputStream::Stdout,
                 text: "updated".into(),
@@ -634,7 +1219,7 @@ mod tests {
             code: 0,
             calls: StdMutex::new(Vec::new()),
         });
-        let service = Arc::new(HarnessVersionService::new(
+        let service = Arc::new(HarnessVersionService::on_disk(
             catalog_with(HarnessKind::Codex, install),
             Arc::new(FixedRegistry(latest)),
             runner.clone(),
@@ -684,7 +1269,7 @@ mod tests {
             Arc::new(StaticHarnessCatalog::with(Arc::new(codex)));
         let hosts = HostInventory::detect(Arc::clone(&catalog));
         let service = |catalog: &Arc<dyn HarnessCatalog>| {
-            HarnessVersionService::new(
+            HarnessVersionService::on_disk(
                 Arc::clone(catalog),
                 Arc::new(FixedRegistry(Some("9.9.9"))),
                 Arc::new(ScriptedRunner {
@@ -757,7 +1342,7 @@ mod tests {
     #[tokio::test]
     async fn the_registry_answer_is_cached() {
         let registry = Arc::new(CountingRegistry::default());
-        let service = Arc::new(HarnessVersionService::new(
+        let service = Arc::new(HarnessVersionService::on_disk(
             catalog_with(HarnessKind::Codex, Some(install("0.168.0"))),
             registry.clone(),
             Arc::new(ScriptedRunner {
@@ -801,7 +1386,7 @@ mod tests {
             release: tokio::sync::Semaphore::new(0),
             calls: std::sync::atomic::AtomicUsize::new(0),
         });
-        let service = Arc::new(HarnessVersionService::new(
+        let service = Arc::new(HarnessVersionService::on_disk(
             catalog_with(HarnessKind::Codex, Some(install("0.168.0"))),
             registry.clone(),
             Arc::new(ScriptedRunner {
@@ -860,7 +1445,7 @@ mod tests {
         }
 
         let registry = Arc::new(CountingMissingRegistry::default());
-        let service = Arc::new(HarnessVersionService::new(
+        let service = Arc::new(HarnessVersionService::on_disk(
             catalog_with(HarnessKind::Codex, Some(install("0.168.0"))),
             registry.clone(),
             Arc::new(ScriptedRunner {
@@ -904,7 +1489,7 @@ mod tests {
             ("2.4.3", "2.4.3", false),
             ("1.19.2", "1.19.6", true),
         ] {
-            let service = Arc::new(HarnessVersionService::new(
+            let service = Arc::new(HarnessVersionService::on_disk(
                 catalog_with(HarnessKind::Opencode, Some(install(installed))),
                 Arc::new(SplitRegistry),
                 Arc::new(ScriptedRunner {
@@ -942,7 +1527,7 @@ mod tests {
             }
         }
 
-        let service = Arc::new(HarnessVersionService::new(
+        let service = Arc::new(HarnessVersionService::on_disk(
             catalog_with(HarnessKind::Codex, Some(install("0.168.0"))),
             Arc::new(PartlyHangingRegistry),
             Arc::new(ScriptedRunner {
@@ -985,7 +1570,7 @@ mod tests {
             }
         }
 
-        let service = Arc::new(HarnessVersionService::new(
+        let service = Arc::new(HarnessVersionService::on_disk(
             catalog_with(HarnessKind::Codex, Some(install("0.168.0"))),
             Arc::new(HangingRegistry),
             Arc::new(ScriptedRunner {
@@ -1032,7 +1617,7 @@ mod tests {
         }
 
         let registry = Arc::new(SlowRegistry::default());
-        let service = Arc::new(HarnessVersionService::new(
+        let service = Arc::new(HarnessVersionService::on_disk(
             catalog_with(HarnessKind::Codex, Some(install("0.168.0"))),
             registry.clone(),
             Arc::new(ScriptedRunner {
@@ -1140,28 +1725,215 @@ mod tests {
         assert!(runner.calls.lock().expect("calls").is_empty());
     }
 
-    #[tokio::test]
-    async fn a_manual_install_names_the_command_instead_of_running_it() {
-        let (service, runner, _) = service(
-            Some(HarnessInstall {
-                path: PathBuf::from("/opt/homebrew/bin/codex"),
-                version: "0.168.0".into(),
-            }),
-            Some("0.169.0"),
-            false,
-        );
-        let error = service
+    /// A package manager that answers `--version` and then prints `lines`
+    /// and exits with `code` for the install.
+    struct ManagerRunner {
+        version: &'static str,
+        lines: &'static [&'static str],
+        code: i32,
+        calls: StdMutex<Vec<UpdateCommand>>,
+    }
+
+    #[async_trait]
+    impl UpdateRunner for ManagerRunner {
+        async fn run(
+            &self,
+            command: &UpdateCommand,
+            on_line: &(dyn Fn(UpdateLine) + Send + Sync),
+        ) -> Result<i32, String> {
+            self.calls.lock().expect("calls").push(command.clone());
+            if command.args == ["--version"] {
+                on_line(UpdateLine {
+                    stream: HarnessOutputStream::Stdout,
+                    text: self.version.into(),
+                });
+                return Ok(0);
+            }
+            for line in self.lines {
+                on_line(UpdateLine {
+                    stream: HarnessOutputStream::Stderr,
+                    text: (*line).into(),
+                });
+            }
+            Ok(self.code)
+        }
+    }
+
+    async fn run_with_manager(
+        path: &str,
+        runner: Arc<ManagerRunner>,
+    ) -> (Vec<UpdateCommand>, bool, String) {
+        let service = Arc::new(HarnessVersionService::on_disk(
+            catalog_with(
+                HarnessKind::Codex,
+                Some(HarnessInstall {
+                    path: PathBuf::from(path),
+                    version: "0.168.0".into(),
+                }),
+            ),
+            Arc::new(FixedRegistry(Some("0.169.0"))),
+            runner.clone(),
+            Arc::new(Busy(false)),
+        ));
+        let mut events = service.subscribe();
+        // The listing the page read first: it names the latest version.
+        service.list().await;
+        service
             .start_update(HarnessKind::Codex)
             .await
-            .expect_err("manual install is not run");
+            .expect("rein runs it");
+        let (ok, message) = loop {
+            if let HarnessUpdateEvent::Finished { ok, message, .. } =
+                events.recv().await.expect("event")
+            {
+                break (ok, message);
+            }
+        };
+        let calls = runner.calls.lock().expect("calls").clone();
+        (calls, ok, message)
+    }
+
+    /// ADR-161: a pnpm install was refused with "Run this in a terminal".
+    /// rein now runs it, with the exact latest version and the build
+    /// approval pnpm 10.4+ needs.
+    #[tokio::test]
+    async fn a_pnpm_install_is_updated_by_rein() {
+        let runner = Arc::new(ManagerRunner {
+            version: "10.6.2",
+            lines: &["Progress: resolved 1, reused 0, downloaded 1, added 1, done"],
+            code: 0,
+            calls: StdMutex::new(Vec::new()),
+        });
+        let (calls, ok, _) = run_with_manager("/home/me/.local/share/pnpm/codex", runner).await;
+        assert!(ok);
+        let argv: Vec<(String, Vec<String>)> = calls
+            .iter()
+            .map(|call| (call.program.clone(), call.args.clone()))
+            .collect();
+        assert_eq!(
+            argv,
+            [
+                ("pnpm".to_string(), vec!["--version".to_string()]),
+                (
+                    "pnpm".to_string(),
+                    vec![
+                        "add".to_string(),
+                        "-g".to_string(),
+                        "--allow-build=@openai/codex".to_string(),
+                        "@openai/codex@0.169.0".to_string(),
+                    ]
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_update_says_why_in_plain_words() {
+        let runner = Arc::new(ManagerRunner {
+            version: "4.5.0",
+            lines: &["Usage Error: Couldn't find a script named \"global\"."],
+            code: 1,
+            calls: StdMutex::new(Vec::new()),
+        });
+        let (calls, ok, message) = run_with_manager(
+            "/home/me/.config/yarn/global/node_modules/@openai/codex/bin/codex",
+            runner,
+        )
+        .await;
+        assert!(!ok);
+        assert_eq!(calls.len(), 1, "yarn is not probed: {calls:?}");
+        assert_eq!(calls[0].args, ["global", "add", "@openai/codex@latest"]);
+        assert!(message.contains("exited with code 1"), "{message}");
+        assert!(message.contains("Yarn 2 or later"), "{message}");
+
+        let runner = Arc::new(ManagerRunner {
+            version: "",
+            lines: &["npm error code EACCES", "npm error syscall rename"],
+            code: 243,
+            calls: StdMutex::new(Vec::new()),
+        });
+        let (_, ok, message) =
+            run_with_manager("/usr/lib/node_modules/@openai/codex/bin/codex", runner).await;
+        assert!(!ok);
+        assert!(message.contains("permission denied"), "{message}");
+        assert!(message.contains("does not use sudo"), "{message}");
+    }
+
+    #[test]
+    fn what_rein_cannot_run_says_why() {
+        let error = manual_or_unknown(
+            HarnessKind::Codex,
+            &HarnessUpdateMethod::Manual {
+                command: "brew upgrade codex".into(),
+                reason: Some(rein_protocol::HarnessManualReason::HomebrewAsRoot),
+            },
+        );
         assert_eq!(error.code, ProtoErrorCode::Unsupported);
+        assert!(error.message.contains("root"), "{}", error.message);
         assert!(
             error
                 .hint
                 .as_deref()
                 .is_some_and(|hint| hint.contains("brew upgrade codex"))
         );
-        assert!(runner.calls.lock().expect("calls").is_empty());
+        let error = manual_or_unknown(
+            HarnessKind::Codex,
+            &HarnessUpdateMethod::Manual {
+                command: "npm i -g @openai/codex@latest".into(),
+                reason: Some(rein_protocol::HarnessManualReason::NoPackageManager),
+            },
+        );
+        assert!(error.message.contains("no npm"), "{}", error.message);
+    }
+
+    /// ADR-161: a missing harness's row says whether Install can run on
+    /// this machine; an installed one, and the harnesses this daemon does
+    /// not run, offer nothing to install.
+    #[tokio::test]
+    async fn a_missing_harness_offers_its_installer() {
+        let rows = |install: Option<HarnessInstall>, installer: Option<&'static str>| {
+            let service = HarnessVersionService::on_disk(
+                catalog_with(HarnessKind::Codex, install),
+                Arc::new(FixedRegistry(Some("0.169.0"))),
+                Arc::new(ScriptedRunner {
+                    code: 0,
+                    calls: StdMutex::new(Vec::new()),
+                }),
+                Arc::new(Busy(false)),
+            )
+            .with_installers(Arc::new(move |_| installer.map(str::to_string)));
+            async move { service.list().await }
+        };
+        let offer = |rows: &[HarnessVersionInfo], kind: HarnessKind| {
+            rows.iter()
+                .find(|row| row.harness == kind)
+                .expect("row")
+                .install
+                .clone()
+        };
+        let missing = rows(
+            None,
+            Some("curl -fsSL https://example.invalid/install.sh | sh"),
+        )
+        .await;
+        assert_eq!(
+            offer(&missing, HarnessKind::Codex),
+            Some(HarnessInstallOffer::Available {
+                command: "curl -fsSL https://example.invalid/install.sh | sh".into()
+            })
+        );
+        // Not in this daemon's catalog: nothing would run it.
+        assert_eq!(
+            offer(&missing, HarnessKind::ClaudeCode),
+            Some(HarnessInstallOffer::Unknown)
+        );
+        let unknown = rows(None, None).await;
+        assert_eq!(
+            offer(&unknown, HarnessKind::Codex),
+            Some(HarnessInstallOffer::Unknown)
+        );
+        let installed = rows(Some(install("0.168.0")), Some("anything")).await;
+        assert_eq!(offer(&installed, HarnessKind::Codex), None);
     }
 
     #[tokio::test]
@@ -1190,14 +1962,13 @@ mod tests {
     impl UpdateRunner for GatedRunner {
         async fn run(
             &self,
-            _program: &str,
-            args: &[String],
+            command: &UpdateCommand,
             _on_line: &(dyn Fn(UpdateLine) + Send + Sync),
         ) -> Result<i32, String> {
             self.started
                 .lock()
                 .expect("started")
-                .push(args.last().cloned().unwrap_or_default());
+                .push(command.args.last().cloned().unwrap_or_default());
             self.gate.acquire().await.expect("gate").forget();
             Ok(0)
         }
@@ -1235,7 +2006,7 @@ mod tests {
             gate: tokio::sync::Semaphore::new(0),
         });
         let busy = Arc::new(SwitchableBusy(std::sync::atomic::AtomicBool::new(false)));
-        let service = Arc::new(HarnessVersionService::new(
+        let service = Arc::new(HarnessVersionService::on_disk(
             Arc::new(catalog),
             Arc::new(FixedRegistry(Some("9.9.9"))),
             runner.clone(),
@@ -1285,7 +2056,7 @@ mod tests {
         let (service, runner, _, mut events) = two_harnesses();
         let work = crate::host_update::RestartWork {
             turns: Arc::new(NoTurns),
-            installs: Arc::clone(&service),
+            installs: service.machine_installs(),
         };
         assert_eq!(work.running_installs().await, 0);
         service
@@ -1301,6 +2072,628 @@ mod tests {
         next_finish(&mut events).await;
         next_finish(&mut events).await;
         assert_eq!(work.running_installs().await, 0);
+    }
+
+    /// A harness whose install the test moves between reads.
+    struct MovableHarness {
+        kind: HarnessKind,
+        path: PathBuf,
+        version: Arc<StdMutex<Option<String>>>,
+    }
+
+    #[async_trait]
+    impl Harness for MovableHarness {
+        fn kind(&self) -> HarnessKind {
+            self.kind
+        }
+
+        fn detect(&self) -> Option<HarnessInstall> {
+            self.version
+                .lock()
+                .expect("version")
+                .clone()
+                .map(|version| HarnessInstall {
+                    path: self.path.clone(),
+                    version,
+                })
+        }
+
+        async fn start_session(
+            &self,
+            _spec: SessionSpec,
+        ) -> Result<Box<dyn HarnessSession>, HarnessError> {
+            Err(HarnessError::Unsupported {
+                harness: self.kind,
+                feature: "sessions".into(),
+            })
+        }
+    }
+
+    /// A registry whose answer the test changes.
+    struct MovableRegistry(StdMutex<Option<String>>);
+
+    #[async_trait]
+    impl RegistryClient for MovableRegistry {
+        async fn latest(&self, _package: &str) -> Option<String> {
+            self.0.lock().expect("latest").clone()
+        }
+    }
+
+    type Answer = Box<dyn Fn(&UpdateCommand) -> (Vec<&'static str>, i32) + Send + Sync>;
+
+    /// A runner that answers each command from a closure and logs them.
+    struct AnswerRunner {
+        answer: Answer,
+        calls: StdMutex<Vec<UpdateCommand>>,
+    }
+
+    #[async_trait]
+    impl UpdateRunner for AnswerRunner {
+        async fn run(
+            &self,
+            command: &UpdateCommand,
+            on_line: &(dyn Fn(UpdateLine) + Send + Sync),
+        ) -> Result<i32, String> {
+            self.calls.lock().expect("calls").push(command.clone());
+            let (lines, code) = (self.answer)(command);
+            for line in lines {
+                on_line(UpdateLine {
+                    stream: HarnessOutputStream::Stdout,
+                    text: line.into(),
+                });
+            }
+            Ok(code)
+        }
+    }
+
+    struct Moving {
+        service: Arc<HarnessVersionService>,
+        version: Arc<StdMutex<Option<String>>>,
+        registry: Arc<MovableRegistry>,
+        runner: Arc<AnswerRunner>,
+        events: broadcast::Receiver<HarnessUpdateEvent>,
+    }
+
+    /// Codex at `path`, 0.168.0, with a registry at 0.169.0; no install
+    /// changes what is detected unless the test (or `answer`) moves it.
+    fn moving(path: &str, answer: Answer) -> Moving {
+        moving_by(path, |_| answer)
+    }
+
+    /// [`moving`], with an answer that can move the detected version.
+    fn moving_by(
+        path: &str,
+        answer: impl FnOnce(Arc<StdMutex<Option<String>>>) -> Answer,
+    ) -> Moving {
+        let version = Arc::new(StdMutex::new(Some("0.168.0".to_string())));
+        let answer = answer(Arc::clone(&version));
+        let catalog = StaticHarnessCatalog::with(Arc::new(MovableHarness {
+            kind: HarnessKind::Codex,
+            path: PathBuf::from(path),
+            version: Arc::clone(&version),
+        }));
+        let registry = Arc::new(MovableRegistry(StdMutex::new(Some("0.169.0".into()))));
+        let runner = Arc::new(AnswerRunner {
+            answer,
+            calls: StdMutex::new(Vec::new()),
+        });
+        let service = Arc::new(HarnessVersionService::new(
+            Arc::new(catalog),
+            registry.clone(),
+            runner.clone(),
+            Arc::new(Busy(false)),
+        ));
+        let events = service.subscribe();
+        Moving {
+            service,
+            version,
+            registry,
+            runner,
+            events,
+        }
+    }
+
+    async fn finished_with(
+        events: &mut broadcast::Receiver<HarnessUpdateEvent>,
+    ) -> (
+        bool,
+        Option<HarnessUpdateOutcome>,
+        Option<HarnessUpdateReason>,
+        String,
+    ) {
+        loop {
+            if let HarnessUpdateEvent::Finished {
+                ok,
+                outcome,
+                reason,
+                message,
+                ..
+            } = events.recv().await.expect("event")
+            {
+                return (ok, outcome, reason, message);
+            }
+        }
+    }
+
+    /// ADR-161: the page saw 0.168.0 with 0.169.0 available, and another
+    /// tool updated Codex to 0.170.0 before the update's turn came. It is
+    /// read again once the update holds the slot: nothing older is pinned
+    /// and nothing runs.
+    #[tokio::test]
+    async fn an_update_never_installs_an_older_version_than_is_there_now() {
+        let mut moving = moving(
+            "/home/me/.local/share/pnpm/codex",
+            Box::new(|_| (vec!["11.1.0"], 0)),
+        );
+        // The listing the page read: 0.169.0 available.
+        moving.service.list().await;
+        // Another update holds the machine.
+        let ticket = moving.service.installs.admit().expect("open");
+        let slot = ticket.try_slot().expect("free");
+        moving
+            .service
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("accepted");
+        *moving.version.lock().unwrap() = Some("0.170.0".into());
+        drop(slot);
+        drop(ticket);
+        let (ok, outcome, _, message) = finished_with(&mut moving.events).await;
+        assert!(ok, "{message}");
+        assert_eq!(outcome, Some(HarnessUpdateOutcome::AlreadyCurrent));
+        assert!(message.contains("0.170.0"), "{message}");
+        assert!(
+            moving.runner.calls.lock().unwrap().is_empty(),
+            "no package manager ran"
+        );
+    }
+
+    /// The pin is what the registry says once the update runs, not what a
+    /// listing cached earlier.
+    #[tokio::test]
+    async fn a_pnpm_pin_is_read_fresh_when_the_update_runs() {
+        let mut moving = moving(
+            "/home/me/.local/share/pnpm/codex",
+            Box::new(|command| {
+                if command.args == ["--version"] {
+                    (vec!["10.6.0"], 0)
+                } else {
+                    (vec![], 0)
+                }
+            }),
+        );
+        moving.service.list().await;
+        *moving.registry.0.lock().unwrap() = Some("0.171.0".into());
+        moving
+            .service
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("accepted");
+        let (_, _, _, _) = finished_with(&mut moving.events).await;
+        let calls = moving.runner.calls.lock().unwrap().clone();
+        assert_eq!(
+            calls
+                .last()
+                .expect("the add")
+                .args
+                .last()
+                .map(String::as_str),
+            Some("@openai/codex@0.171.0")
+        );
+    }
+
+    /// GPT r2 P1-2: with no registry answer, pnpm's own `latest` (a mirror,
+    /// its cache, its release age) may be older than what is installed. pnpm
+    /// does not run, and the update ends retryable.
+    #[tokio::test]
+    async fn pnpm_never_runs_without_a_newer_version_rein_read_itself() {
+        let mut moving = moving(
+            "/home/me/.local/share/pnpm/codex",
+            Box::new(|_| (vec!["11.28.12"], 0)),
+        );
+        *moving.registry.0.lock().unwrap() = None;
+        moving
+            .service
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("accepted");
+        let (ok, outcome, reason, message) = finished_with(&mut moving.events).await;
+        assert!(!ok, "{message}");
+        assert_eq!(outcome, Some(HarnessUpdateOutcome::Failed));
+        assert_eq!(reason, Some(HarnessUpdateReason::LatestUnknown));
+        assert!(
+            moving.runner.calls.lock().unwrap().is_empty(),
+            "pnpm did not run"
+        );
+    }
+
+    /// A package manager that leaves an older version did not update it.
+    #[tokio::test]
+    async fn a_run_that_leaves_an_older_version_is_a_failure() {
+        let mut moving = moving_by("/home/me/.local/share/pnpm/codex", |version| {
+            Box::new(move |command| {
+                if command.args == ["--version"] {
+                    (vec!["11.28.12"], 0)
+                } else {
+                    *version.lock().unwrap() = Some("0.167.0".into());
+                    (vec![], 0)
+                }
+            })
+        });
+        moving
+            .service
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("accepted");
+        let (ok, outcome, reason, message) = finished_with(&mut moving.events).await;
+        assert!(!ok, "{message}");
+        assert_eq!(outcome, Some(HarnessUpdateOutcome::Failed));
+        assert_eq!(reason, Some(HarnessUpdateReason::Downgraded));
+        assert!(!message.contains("Updated"), "{message}");
+    }
+
+    /// ADR-161: a client's hold closes admission with its count, ends on
+    /// release or by itself, and never reopens what a host update's commit
+    /// closed.
+    #[tokio::test]
+    async fn a_restart_hold_closes_admission_until_released_or_expired() {
+        let installs = MachineInstalls::new();
+        let ticket = installs.admit().unwrap();
+        assert_eq!(
+            installs.hold_for_restart("h".into(), Duration::from_secs(60)),
+            Err(1)
+        );
+        drop(ticket);
+        installs
+            .hold_for_restart("h".into(), Duration::from_secs(60))
+            .unwrap();
+        assert!(installs.admit().is_err());
+        // A commit closes it too; releasing the hold leaves the commit's.
+        installs.close_for_restart(false).unwrap();
+        installs.release_hold("h");
+        installs.release_hold("h");
+        assert!(installs.admit().is_err(), "the commit still holds it");
+        installs.reopen();
+        assert!(installs.admit().is_ok());
+
+        // Never released: it ends by itself.
+        installs
+            .hold_for_restart("lost".into(), Duration::from_millis(100))
+            .unwrap();
+        assert!(installs.admit().is_err());
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(installs.admit().is_ok(), "expired");
+    }
+
+    /// GPT r3 nit: the same release read another way ("0.168" after
+    /// "0.168.0") is no update.
+    #[tokio::test]
+    async fn the_same_release_written_another_way_is_not_an_update() {
+        let mut moving = moving_by("/usr/lib/node_modules/@openai/codex/bin/codex", |version| {
+            Box::new(move |_| {
+                *version.lock().unwrap() = Some("0.168".into());
+                (vec![], 0)
+            })
+        });
+        moving
+            .service
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("accepted");
+        let (ok, outcome, _reason, message) = finished_with(&mut moving.events).await;
+        assert!(!ok, "{message}");
+        assert_eq!(outcome, Some(HarnessUpdateOutcome::StillOutdated));
+        assert!(!message.contains("Updated"), "{message}");
+    }
+
+    /// With no registry answer, an update that changed nothing proves
+    /// nothing: it is not "up to date".
+    #[tokio::test]
+    async fn no_change_with_an_unknown_newest_is_not_up_to_date() {
+        let mut moving = moving(
+            "/usr/lib/node_modules/@openai/codex/bin/codex",
+            Box::new(|_| (vec![], 0)),
+        );
+        *moving.registry.0.lock().unwrap() = None;
+        moving
+            .service
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("accepted");
+        let (ok, outcome, reason, message) = finished_with(&mut moving.events).await;
+        assert!(!ok, "{message}");
+        assert_eq!(outcome, Some(HarnessUpdateOutcome::StillOutdated));
+        assert_eq!(reason, Some(HarnessUpdateReason::LatestUnknown));
+        assert_eq!(moving.runner.calls.lock().unwrap().len(), 1, "npm ran");
+    }
+
+    /// A pnpm 11 that waits for a release to age says so, as "still needs
+    /// an update", not as a broken machine.
+    #[tokio::test]
+    async fn pnpm_waiting_for_a_release_to_age_still_needs_the_update() {
+        let mut moving = moving(
+            "/home/me/.local/share/pnpm/codex",
+            Box::new(|command| {
+                if command.args == ["--version"] {
+                    (vec!["11.28.12"], 0)
+                } else {
+                    (
+                        vec![
+                            " ERR_PNPM_NO_MATURE_MATCHING_VERSION  1 version does not meet the minimumReleaseAge constraint:",
+                        ],
+                        1,
+                    )
+                }
+            }),
+        );
+        moving
+            .service
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("accepted");
+        let (ok, outcome, reason, _) = finished_with(&mut moving.events).await;
+        assert!(!ok);
+        assert_eq!(outcome, Some(HarnessUpdateOutcome::StillOutdated));
+        assert_eq!(reason, Some(HarnessUpdateReason::PnpmReleaseAge));
+    }
+
+    fn running_as_root() -> bool {
+        #[cfg(unix)]
+        {
+            // SAFETY: `geteuid` reads process state and cannot fail.
+            unsafe { libc::geteuid() == 0 }
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    /// Homebrew trailing npm: `brew upgrade` exits 0 and changes nothing.
+    /// That is "still needs an update", with the reason, never "updated";
+    /// and a CLI gone after the command is "not found", never "updated".
+    #[tokio::test]
+    async fn a_homebrew_update_that_changes_nothing_is_not_reported_as_updated() {
+        if running_as_root() {
+            return; // Homebrew rows are manual under root.
+        }
+        let path = "/opt/homebrew/Cellar/codex/0.168.0/bin/codex";
+        let mut moving = moving(path, Box::new(|_| (vec![], 0)));
+        moving
+            .service
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("accepted");
+        let (ok, outcome, reason, message) = finished_with(&mut moving.events).await;
+        assert!(!ok, "{message}");
+        assert_eq!(outcome, Some(HarnessUpdateOutcome::StillOutdated));
+        assert_eq!(reason, Some(HarnessUpdateReason::HomebrewBehind));
+        assert!(!message.contains("Updated"), "{message}");
+
+        // The CLI is gone once the upgrade ran.
+        let version = Arc::new(StdMutex::new(Some("0.168.0".to_string())));
+        let gone = Arc::clone(&version);
+        let service = Arc::new(HarnessVersionService::new(
+            Arc::new(StaticHarnessCatalog::with(Arc::new(MovableHarness {
+                kind: HarnessKind::Codex,
+                path: PathBuf::from(path),
+                version,
+            }))),
+            Arc::new(FixedRegistry(Some("0.169.0"))),
+            Arc::new(AnswerRunner {
+                answer: Box::new(move |command| {
+                    if command.args.first().is_some_and(|arg| arg == "upgrade") {
+                        *gone.lock().unwrap() = None;
+                    }
+                    (vec![], 0)
+                }),
+                calls: StdMutex::new(Vec::new()),
+            }),
+            Arc::new(Busy(false)),
+        ));
+        let mut events = service.subscribe();
+        service
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("accepted");
+        let (ok, outcome, _, message) = finished_with(&mut events).await;
+        assert!(!ok, "{message}");
+        assert_eq!(outcome, Some(HarnessUpdateOutcome::NotFound));
+    }
+
+    /// A Homebrew row offers what Homebrew would install, not npm's newer
+    /// version it cannot deliver yet.
+    #[tokio::test]
+    async fn a_homebrew_row_offers_homebrews_own_version() {
+        if running_as_root() {
+            return;
+        }
+        let moving = moving(
+            "/opt/homebrew/Cellar/codex/0.168.0/bin/codex",
+            Box::new(|command| {
+                if command.args.first().is_some_and(|arg| arg == "info") {
+                    (
+                        vec![
+                            r#"{"formulae":[{"name":"codex","versions":{"stable":"0.168.5"}}],"casks":[]}"#,
+                        ],
+                        0,
+                    )
+                } else {
+                    (vec![], 0)
+                }
+            }),
+        );
+        let rows = moving.service.list().await;
+        let row = rows
+            .iter()
+            .find(|row| row.harness == HarnessKind::Codex)
+            .expect("codex");
+        assert_eq!(row.latest.as_deref(), Some("0.168.5"));
+        assert!(row.update_available);
+    }
+
+    /// rein's own update, ready to install whenever asked.
+    struct ReadyBackend;
+
+    #[async_trait]
+    impl crate::host_update::Backend for ReadyBackend {
+        fn capability(&self) -> crate::host_update::Capability {
+            crate::host_update::Capability {
+                method: rein_protocol::SelfUpdateMethod::Daemon,
+                blocked: None,
+                not_applied_version: None,
+            }
+        }
+
+        async fn prepare(
+            &self,
+            _request_id: &str,
+            _progress: crate::host_update::Progress,
+        ) -> rein_protocol::HostUpdateStage {
+            rein_protocol::HostUpdateStage::ReadyToInstall {
+                target_version: "9.9.9".into(),
+            }
+        }
+
+        async fn commit(
+            &self,
+            _request_id: &str,
+            _progress: crate::host_update::Progress,
+        ) -> Result<String, crate::host_update::Failure> {
+            Ok("9.9.9".into())
+        }
+
+        async fn cancel(&self, _request_id: &str) {}
+    }
+
+    async fn setup_finished(
+        events: &mut broadcast::Receiver<crate::harness_setup::SetupBroadcast>,
+    ) -> rein_protocol::HarnessSetupOutcome {
+        loop {
+            if let rein_protocol::HarnessSetupEvent::Finished { outcome, .. } =
+                events.recv().await.expect("setup event").event
+            {
+                return outcome;
+            }
+        }
+    }
+
+    /// ADR-161: an install from Settings and a harness update share this
+    /// machine. The install waits for the running update (two global npm
+    /// operations never overlap), both count when rein is asked to restart
+    /// without the person's yes, and once a restart goes ahead nothing new
+    /// is admitted.
+    #[tokio::test]
+    async fn vendor_installs_and_updates_share_one_slot_and_close_for_a_restart() {
+        use crate::host_update::{HostUpdateService, RestartSignal, RestartWork};
+        let (versions, runner, _, mut updates) = two_harnesses();
+        let installs = versions.machine_installs();
+        let (setup, setup_runner, mut setup_events) =
+            crate::harness_setup::tests::setup_sharing(Arc::clone(&installs), false);
+        let host = HostUpdateService::new(
+            Arc::new(ReadyBackend),
+            Arc::new(RestartWork {
+                turns: Arc::new(NoTurns),
+                installs: Arc::clone(&installs),
+            }),
+            Arc::new(RestartSignal::default()),
+        );
+        let mut host_events = host.subscribe();
+        assert_eq!(host.prepare("r1".into()), None);
+        while !matches!(
+            host_events.recv().await.expect("host event").state,
+            rein_protocol::HostUpdateStage::ReadyToInstall { .. }
+        ) {}
+
+        versions
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("codex starts");
+        until(|| runner.started().len() == 1).await;
+        setup
+            .start_install(
+                HarnessKind::ClaudeCode,
+                &crate::harness_setup::tests::admin(),
+            )
+            .await
+            .expect("the install is accepted");
+        loop {
+            if let rein_protocol::HarnessSetupEvent::Output { line, .. } =
+                setup_events.recv().await.expect("setup event").event
+                && line.starts_with("Waiting for another install or update")
+            {
+                break;
+            }
+        }
+        assert!(setup_runner.commands().is_empty(), "it waits its turn");
+        assert_eq!(installs.in_flight(), 2);
+
+        assert_eq!(
+            host.commit("r1".into(), false).await,
+            Some(rein_protocol::HostUpdateFailure::ActiveTurns { count: 2 })
+        );
+
+        runner.gate.add_permits(1);
+        assert_eq!(next_finish(&mut updates).await, (HarnessKind::Codex, true));
+        assert_eq!(
+            setup_finished(&mut setup_events).await,
+            rein_protocol::HarnessSetupOutcome::Done
+        );
+        assert_eq!(setup_runner.commands().len(), 1);
+        until(|| installs.in_flight() == 0).await;
+
+        // Nothing runs now: the restart goes ahead and closes the machine.
+        assert_eq!(host.commit("r1".into(), false).await, None);
+        let refused = versions
+            .start_update(HarnessKind::ClaudeCode)
+            .await
+            .expect_err("no update starts while rein restarts");
+        assert_eq!(refused.code, ProtoErrorCode::Conflict);
+        assert!(installs.admit().is_err(), "nor any install");
+    }
+
+    /// A cancelled install that was waiting for the slot stops counting.
+    #[tokio::test]
+    async fn a_cancelled_waiting_install_stops_counting() {
+        let (versions, runner, _, _updates) = two_harnesses();
+        let installs = versions.machine_installs();
+        let (setup, setup_runner, mut setup_events) =
+            crate::harness_setup::tests::setup_sharing(Arc::clone(&installs), false);
+        versions
+            .start_update(HarnessKind::Codex)
+            .await
+            .expect("codex starts");
+        until(|| runner.started().len() == 1).await;
+        setup
+            .start_install(
+                HarnessKind::ClaudeCode,
+                &crate::harness_setup::tests::admin(),
+            )
+            .await
+            .expect("accepted");
+        assert_eq!(installs.in_flight(), 2);
+        setup.cancel(HarnessKind::ClaudeCode).expect("cancel");
+        assert_eq!(
+            setup_finished(&mut setup_events).await,
+            rein_protocol::HarnessSetupOutcome::Cancelled
+        );
+        until(|| installs.in_flight() == 1).await;
+        assert!(setup_runner.commands().is_empty());
+        runner.gate.add_permits(1);
+    }
+
+    /// A restart that does not happen opens the machine again.
+    #[test]
+    fn a_restart_that_did_not_happen_reopens_the_machine() {
+        let installs = MachineInstalls::new();
+        let ticket = installs.admit().expect("open");
+        assert_eq!(installs.close_for_restart(false), Err(1));
+        assert!(installs.admit().is_ok(), "a refused restart closes nothing");
+        assert_eq!(installs.close_for_restart(true), Ok(()));
+        assert!(installs.admit().is_err());
+        drop(ticket);
+        installs.reopen();
+        assert!(installs.admit().is_ok());
     }
 
     #[tokio::test]
@@ -1387,8 +2780,7 @@ mod tests {
     impl UpdateRunner for HangingRunner {
         async fn run(
             &self,
-            _program: &str,
-            _args: &[String],
+            _command: &UpdateCommand,
             _on_line: &(dyn Fn(UpdateLine) + Send + Sync),
         ) -> Result<i32, String> {
             let _flag = DropFlag(self.dropped.clone());
@@ -1405,7 +2797,7 @@ mod tests {
         }));
         let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let service = Arc::new(
-            HarnessVersionService::new(
+            HarnessVersionService::on_disk(
                 Arc::new(catalog),
                 Arc::new(FixedRegistry(Some("9.9.9"))),
                 Arc::new(HangingRunner {
@@ -1437,7 +2829,8 @@ mod tests {
         // The run was dropped (the real runner kills its tree then), and
         // the slot and the harness are free for the next request.
         assert!(dropped.load(Ordering::SeqCst));
-        assert!(service.install_slot.try_lock().is_ok());
+        assert!(service.installs.slot.try_lock().is_ok());
+        assert_eq!(service.installs.in_flight(), 0);
         assert!(!service.running.lock().await.contains(&HarnessKind::Codex));
     }
 
@@ -1470,7 +2863,7 @@ mod tests {
             started: StdMutex::new(Vec::new()),
             gate: tokio::sync::Semaphore::new(0),
         });
-        let service = Arc::new(HarnessVersionService::new(
+        let service = Arc::new(HarnessVersionService::on_disk(
             Arc::new(catalog),
             Arc::new(FixedRegistry(Some("9.9.9"))),
             runner.clone(),

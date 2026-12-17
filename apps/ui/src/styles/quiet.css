@@ -2557,7 +2557,7 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
 /* ── Tool calls ──────────────────────────────────────────────────────────
    T3 Code's work log: each call is one quiet line (kind icon, the tool's
    name as words, what it worked on, what came of it). A finished call has
-   no status glyph; a failed one turns its icon red and says so. */
+   no status glyph; a failed one tints its icon faintly red and says so. */
 .q-tools {
   margin: 4px 0 14px;
 }
@@ -2624,11 +2624,12 @@ button.q-att-edit:focus-visible .q-att-edit-badge {
   color: var(--fg-3);
   flex: none;
 }
-/* A failed or denied call: its icon and its meta take the danger colour over
-   the quiet defaults above, and the meta always names the failure. */
-.q-tool .st.q-danger,
-.q-tool .m.q-danger {
-  color: var(--danger);
+/* A failed or denied call is a result the agent reads and carries on from,
+   as in T3, so it stays quiet: only its icon takes a faint danger tint, and
+   the meta names the failure in the usual meta colour. A real error of the
+   turn keeps its own loud row. */
+.q-tool[data-failed] .st {
+  color: color-mix(in srgb, var(--danger) 60%, transparent);
 }
 .q-tool .add {
   color: var(--add-tx);
@@ -3744,9 +3745,15 @@ dl.q-tool-io-in {
 }
 /* Runs on the composer's content edges: its text column on the left and its
    send button's edge on the right. */
-/* Where the thread runs, under the composer: host and harness on the left,
-   branch on the right. The branch ellipsizes first, then the host. */
+/* The one row under the composer: where the
+   thread runs on the left, the stats in the free space after it, and the
+   memory chip, context meter and branch on the right. It never wraps: the
+   stats give way first (.q-foot-stats), then the meter's label, then the
+   computer's name, then the memory chip's word and part of the meter's
+   hairline, by the container queries below. Only then does the branch
+   ellipsize, then the computer's name, and the harness last. */
 .q-ctx-foot {
+  container: q-foot / inline-size;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -3774,8 +3781,9 @@ dl.q-tool-io-in {
   flex: 0 10 auto;
   min-width: 48px;
 }
+/* The harness gives way only after the branch and the computer's name. */
 .q-ctx-foot > .hn {
-  flex: 0 1 auto;
+  flex: 0 0.01 auto;
 }
 .q-ctx-foot > .grow {
   flex: 1 1 12px;
@@ -3785,20 +3793,124 @@ dl.q-tool-io-in {
   gap: 4px;
   min-width: 48px;
 }
+@container q-foot (max-width: 560px) {
+  .q-ctx-foot .q-ctxmeter > .lbl {
+    display: none;
+  }
+}
+@container q-foot (max-width: 520px) {
+  .q-ctx-foot > .hst {
+    min-width: 0;
+    flex: none;
+  }
+  .q-ctx-foot > .hst > .nm {
+    display: none;
+  }
+}
+/* Then the memory chip keeps only its icon (and count; its name stays in
+   its label), the meter's hairline shortens and the meter leaves the window
+   to its tooltip, so the harness keeps its name in a narrow window beside a
+   wide sidebar, in any language. */
+@container q-foot (max-width: 480px) {
+  .q-ctx-foot > .q-mem-ind > .lbl {
+    display: none;
+  }
+  .q-ctx-foot .q-ctxbar {
+    width: 20px;
+  }
+  .q-ctx-foot .q-ctxmeter > .full {
+    display: none;
+  }
+  .q-ctx-foot .q-ctxmeter > .short {
+    display: inline;
+  }
+}
+/* The phone's footer: the stats, then the context meter at the far edge. */
 .q-usage-foot {
+  container: q-foot / inline-size;
   display: flex;
+  align-items: center;
   gap: 14px;
   white-space: nowrap;
   font-size: 12px;
+  line-height: 16px;
   color: var(--fg-3);
   padding: 0 10px 0 14px;
 }
-.q-usage-foot .grow {
-  flex: 1;
+@container q-foot (max-width: 300px) {
+  .q-usage-foot .q-ctxmeter > .lbl {
+    display: none;
+  }
+}
+/* The thread's stats take the row's free space and no more: the tokens
+   always show, and the rest sit on a line as tall as the text, where a stat
+   that does not fit wraps below, out of sight. The rest's own width never
+   asks the row for room (contain), so the stats only ever give way, from the
+   end of the list (UsageStats orders them); they never push the branch or
+   the computer's name to ellipsize. */
+.q-foot-stats {
+  display: flex;
+  flex: 1 1 auto;
+  appearance: none;
+  background: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  text-align: start;
+  white-space: nowrap;
+  cursor: default;
+  color: var(--fg-3);
+  border-radius: 4px;
+  outline: none;
+}
+.q-foot-stats:focus-visible {
+  box-shadow: 0 0 0 2px var(--focus);
+}
+.q-foot-stats > [data-stat] {
+  flex: none;
+}
+.q-foot-stats > .more {
+  flex: 1 1 0;
+  min-width: 0;
+  contain: inline-size;
+  display: flex;
+  flex-wrap: wrap;
+  height: 16px;
+  overflow: hidden;
+}
+/* A margin, not a gap, so the line takes no room once every stat in it has
+   given way. */
+.q-foot-stats > .more > span {
+  margin-left: 12px;
+}
+/* The first item on a flex line never wraps: it would overflow and show
+   clipped. An empty first item holds the line, so every stat can give way. */
+.q-foot-stats > .more::before {
+  content: "";
+  width: 0;
+  height: 16px;
+}
+.q-ctx-foot > .q-foot-stats {
+  margin-left: 8px;
+}
+/* The stats tooltip: every stat on its own line, then the estimate's note. */
+.q-foot-tip {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.q-foot-tip > .hint {
+  margin-top: 4px;
+  color: var(--fg-3);
 }
 /* Context meter: label, a hairline that fills, tokens against the window. */
+.q-ctxmeter > .short {
+  display: none;
+}
 .q-ctxmeter {
   --ctx-tone: var(--fg-3);
+  color: var(--fg-3);
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -3815,6 +3927,14 @@ dl.q-tool-io-in {
 }
 .q-ctxmeter:focus-visible {
   box-shadow: 0 0 0 2px var(--focus);
+}
+.q-ctx-foot > .q-mem-ind,
+.q-ctx-foot > .q-ctxmeter,
+.q-usage-foot > .q-ctxmeter {
+  flex: none;
+}
+.q-ctx-foot > .q-ctxmeter {
+  margin-left: 6px;
 }
 .q-ctxbar {
   position: relative;
@@ -6167,6 +6287,14 @@ dl.q-tool-io-in {
   flex-basis: 0;
   min-width: 12rem;
 }
+.q-move-bar .q-resume-text {
+  overflow-wrap: anywhere;
+}
+@media (pointer: coarse) {
+  .q-move-bar .q-resume-act {
+    min-height: 44px;
+  }
+}
 .q-restart-ic {
   flex: none;
   color: var(--fg-3);
@@ -6473,6 +6601,88 @@ dl.q-tool-io-in {
 .q-form:not(.wide) > * {
   max-width: var(--container-form);
 }
+/* "Settings for [All computers ▾]" over a computer-backed Settings page
+   (ADR-159): one quiet line on the form's column, then at most one line on
+   what a change will not reach. */
+.q-scope-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--fg-2);
+}
+.q-scope-note > .q-icon {
+  flex: none;
+  margin-top: 2px;
+  color: var(--fg-3);
+}
+.q-scope-bar {
+  max-width: var(--container-settings);
+  margin: 0 auto;
+  padding: 20px 32px 0;
+}
+.q-scope-bar > .row,
+.q-scope-bar > .q-scope-note {
+  max-width: var(--container-form);
+}
+.q-scope-bar > .row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--fg-2);
+}
+.q-scope-bar .lbl {
+  flex: none;
+}
+.q-scope-bar .q-scope-pick {
+  height: 28px;
+  font-size: 13px;
+  color: var(--fg-1);
+}
+.q-scope-bar + .q-form {
+  padding-top: 16px;
+}
+/* A computer's own contents under All computers (ADR-159): one section per
+   connected computer, headed by its face and name, between the page title
+   and the page's own groups. */
+.q-scope-section {
+  margin-top: 28px;
+}
+.q-scope-section + .q-scope-section {
+  margin-top: 36px;
+  padding-top: 28px;
+  border-top: 1px solid var(--line);
+}
+.q-scope-section-h {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin: 0 0 4px;
+  font-size: 15px;
+  line-height: 22px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--fg-1);
+}
+/* A per-computer section's own actions (New task, Refresh), at its top right. */
+.q-scope-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 8px;
+}
+/* Where the computers in scope disagree (T3 Code's "Mixed"). */
+.q-mixed {
+  flex: none;
+  margin-right: 8px;
+  font-size: 12px;
+  color: var(--fg-3);
+}
 /* A 28px line from the top of the header, the height of the buttons beside
    it, so a title and its actions share a centre line; the lead below stays
    where it was. */
@@ -6664,9 +6874,8 @@ dl.q-tool-io-in {
 .q-cfgpath {
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
   font-size: 12px;
 }
 .q-envprev {
@@ -7156,17 +7365,10 @@ dl.q-tool-io-in {
     border-radius: 12px;
     padding: 4px 10px 4px 12px;
   }
-  /* The stats read from the dock's edge, and the context meter sits on its
-     own line under them, aligned with them rather than centred. */
+  /* The stats read from the dock's edge; the context meter keeps the far
+     edge of the same line. */
   .q-usage-foot {
-    font-size: 12px;
-    justify-content: flex-start;
-    flex-wrap: wrap;
-    row-gap: 4px;
     padding: 0 4px;
-  }
-  .q-usage-foot > .q-ctxmeter {
-    flex-basis: 100%;
   }
   .q-dock .q-ph-ask,
   .q-dock .q-composer,
@@ -7405,50 +7607,6 @@ dl.q-tool-io-in {
 .dark .q-ph-li.sel {
   background: color-mix(in oklch, var(--accent-soft) 70%, var(--fill));
 }
-.q-ph-comp {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.q-ph-comp .in {
-  flex: 1;
-  min-width: 0;
-  min-height: 40px;
-  border-radius: 12px;
-  box-shadow: inset 0 0 0 1px var(--line-2);
-  display: flex;
-  align-items: center;
-  padding: 0 6px 0 16px;
-  color: var(--fg-3);
-  font-size: 16px;
-}
-.q-ph-comp .in span {
-  flex: 1;
-}
-.q-ph-comp .in textarea {
-  flex: 1;
-  min-width: 0;
-  height: 22px;
-  max-height: 88px;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  resize: none;
-  font-size: 16px;
-  line-height: 22px;
-  color: var(--fg);
-}
-.q-ph-comp .in textarea::placeholder {
-  color: var(--fg-3);
-}
-.q-ph-comp .in .q-comp-in {
-  display: flex;
-  flex: 1;
-  min-width: 0;
-}
-.q-ph-comp .in .q-comp-in textarea {
-  width: 100%;
-}
 .q-comp-sheet {
   bottom: calc(100% + 8px);
   display: flex;
@@ -7490,10 +7648,6 @@ dl.q-tool-io-in {
 }
 .q-comp-sheet .q-comp-menu-empty {
   padding: 12px 16px;
-}
-.q-ph-comp .in .q-send {
-  flex: none;
-  margin-left: 6px;
 }
 .q-ph-composer {
   display: flex;
@@ -9766,18 +9920,6 @@ html.q-scanning #root {
   width: 100%;
   justify-content: center;
 }
-.q-harness-or {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 11px;
-  color: var(--fg-3);
-}
-.q-harness-rule {
-  flex: 1;
-  height: 1px;
-  background: var(--line);
-}
 .q-harness-cmd {
   display: flex;
   align-items: center;
@@ -9971,9 +10113,11 @@ button.q-upd-notes {
   font-size: 14px;
 }
 /* Add project dialog */
+/* Four ways to add a project: two by two at every width, so none sits alone
+   on a row and the phone sheet keeps the folder picker in view. */
 .q-addp-modes {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
 }
 .q-addp-mode {
@@ -10110,11 +10254,6 @@ button.q-upd-notes {
 }
 .q-fb-msg.err {
   color: var(--danger);
-}
-@media (max-width: 520px) {
-  .q-addp-modes {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 /* Add project: the clone's Advanced options, and its progress. */
 .q-addp-adv {

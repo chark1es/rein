@@ -1,4 +1,4 @@
-//! Failure-injection reliability tests for host connect & reconnect (ADR-163).
+//! Failure-injection reliability tests for host connect & reconnect (ADR-178).
 //!
 //! Direct, half-open, daemon-restart, slow-link, invalid-token, upgrade-header
 //! fallback, and concurrent-client tests run by default with no external

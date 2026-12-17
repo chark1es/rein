@@ -1,7 +1,7 @@
 //! Host identity helper kept out of the rest of the shell.
 //!
 //! WSL probing, port assignment, installation and supervision live in
-//! `crate::wsl` (ADR-164).
+//! `crate::wsl` (ADR-179).
 
 /// The machine name used as a daemon endpoint label.
 pub fn hostname() -> String {

@@ -171,6 +171,11 @@
     "confirmBody_one": "{{count, number}} thread is running. Restarting stops its turn, and rein comes back on {{version}}.",
     "confirmBody_other": "{{count, number}} threads are running. Restarting stops their turns, and rein comes back on {{version}}.",
     "confirmBodyUnknown": "Running agents on this computer will stop, and rein comes back on {{version}}.",
+    "confirmBodyInstalls_one": "{{count, number}} agent install is running on this computer. Restarting stops it halfway, and rein comes back on {{version}}.",
+    "confirmBodyInstalls_other": "{{count, number}} agent installs are running on this computer. Restarting stops them halfway, and rein comes back on {{version}}.",
+    "confirmAlsoInstalls_one": "{{count, number}} agent install is running here too. Restarting stops it halfway, and it won't resume on its own.",
+    "confirmAlsoInstalls_other": "{{count, number}} agent installs are running here too. Restarting stops them halfway, and they won't resume on their own.",
+    "confirmMaybeInstalls": "Any agent install or update running here stops halfway too, and won't resume on its own.",
     "confirmAction": "Restart",
     "confirmBodyContinue_one": "{{count, number}} thread is running. It pauses while rein restarts. On {{version}} it continues on its own, or waits for you to press Continue if it can’t.",
     "confirmBodyContinue_other": "{{count, number}} threads are running. They pause while rein restarts. On {{version}}, most continue on their own; the rest wait for you to press Continue."
@@ -503,6 +508,11 @@
     "savedFromLine": "Showing saved threads from {{time}}",
     "retrying": "retrying",
     "lineBreak": ", ",
+    "toast": {
+      "title": "Can't reconnect to {{name}}",
+      "titleUnnamed": "Can't reconnect to your computer",
+      "stillTrying": "rein keeps trying"
+    },
     "actions": {
       "retry": "Retry now",
       "signIn": "Sign in",
@@ -738,5 +748,18 @@
     "noDistros": "No WSL distributions are installed, so rein started on Windows instead.",
     "distroMissing": "WSL distribution {{distro}} was not found, so rein started on Windows instead.",
     "startFailed": "Could not start rein in WSL distribution {{distro}} ({{detail}}), so rein started on Windows instead."
+  },
+  "harnessPill": {
+    "updating": "Updating {{harness}}…",
+    "installing": "Installing {{harness}}…",
+    "several": "Updating agents…",
+    "updated": "{{harness}} updated",
+    "upToDate": "{{harness}} is up to date",
+    "installed": "{{harness}} installed",
+    "updateFailed": "{{harness}} update failed",
+    "installFailed": "{{harness}} install failed",
+    "open": "Open Settings → Harnesses",
+    "stillOutdated": "{{harness}} still needs an update",
+    "lost": "Lost track of {{harness}}"
   }
 }

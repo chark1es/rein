@@ -68,10 +68,27 @@ pub fn resolve_home(
         HarnessKind::Codex => ".codex",
         _ => ".claude",
     });
+    resolve_directory(variable, home, default, override_value, cwd)
+}
+
+/// Resolve a harness directory override, including the XDG roots OpenCode uses.
+pub fn resolve_directory(
+    variable: &'static str,
+    home: &Path,
+    default: PathBuf,
+    override_value: Option<&std::ffi::OsStr>,
+    cwd: Option<&Path>,
+) -> Result<PathBuf, HomeError> {
     let Some(value) = override_value else {
         return Ok(default);
     };
-    let value = value.to_string_lossy();
+    let value = value
+        .to_str()
+        .filter(|s| !s.contains('\0'))
+        .ok_or_else(|| HomeError {
+            variable,
+            message: "the directory name is invalid".into(),
+        })?;
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Ok(default);

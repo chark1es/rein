@@ -79,7 +79,7 @@ pub struct DaemonState {
     /// (`takeover`, ADR-099).
     takeover_checked: AtomicBool,
     /// Woken when the bundled sidecar announces `ToShell::Ready` on its
-    /// control channel or exits (ADR-163).
+    /// control channel or exits (ADR-178).
     ready_notify: Arc<tokio::sync::Notify>,
     /// Bound port announced by the latest `ToShell::Ready` from our sidecar.
     ready_port: Mutex<Option<u16>>,
@@ -391,7 +391,7 @@ pub async fn restart_after_failed_install(app: &AppHandle) -> bool {
 
 /// Builds the local endpoint, starting the sidecar when nothing answers.
 ///
-/// When WSL-only mode is enabled and available (ADR-164), the chosen WSL
+/// When WSL-only mode is enabled and available (ADR-179), the chosen WSL
 /// distribution's `reind` serves as this computer and the Windows sidecar
 /// never starts.
 pub async fn local_endpoint(app: &AppHandle) -> DaemonEndpoint {
@@ -410,7 +410,7 @@ pub async fn local_endpoint(app: &AppHandle) -> DaemonEndpoint {
     }
 }
 
-/// Lists WSL hosts (each on its own dedicated loopback port, ADR-164) and,
+/// Lists WSL hosts (each on its own dedicated loopback port, ADR-179) and,
 /// when `activate` names one, installs/starts its daemon.
 pub async fn wsl_endpoints(app: &AppHandle, activate: Option<&str>) -> Vec<DaemonEndpoint> {
     crate::wsl::wsl_endpoints(app, activate).await
@@ -868,7 +868,7 @@ async fn launch_local(app: &AppHandle) -> Option<Launch> {
 
 /// Waits for the daemon to announce `ToShell::Ready` on its control channel or
 /// answer `/healthz` (fallback for older daemons), giving up immediately when
-/// our sidecar exits (ADR-163).
+/// our sidecar exits (ADR-178).
 async fn wait_for_start(app: &AppHandle, launch: Launch) -> Start {
     if launch == Launch::Failed {
         return Start::Exited;
@@ -1079,7 +1079,7 @@ const TOKEN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Reads the local access token directly from `<data_dir>/access_token` when
 /// available, falling back to `reind token` only if the file is missing or
-/// unreadable, and caches it for the lifetime of the shell (ADR-163).
+/// unreadable, and caches it for the lifetime of the shell (ADR-178).
 ///
 /// Running `reind token` launches the bundled binary, which on Windows locks
 /// `reind.exe` like the sidecar does. Reading the file directly avoids a cold

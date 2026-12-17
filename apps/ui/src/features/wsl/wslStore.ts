@@ -1,5 +1,5 @@
 /**
- * Client-side WSL store (ADR-164).
+ * Client-side WSL store (ADR-179).
  *
  * Mirrors the desktop shell's `WslStatusSnapshot`, subscribes to live
  * `rein://wsl-state` events, exposes running non-primary WSL distributions to

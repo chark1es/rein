@@ -68,12 +68,12 @@ import { useRemote } from "@/features/remote/remoteStore";
 import { LiveAccountForm, LiveHostsForm } from "@/features/remote/SettingsRemote";
 import { SchedulesSettings } from "@/features/schedules/SchedulesSettings";
 import { SecretsSettings } from "@/features/secrets/SecretsSettings";
+import { ScopedPage } from "@/features/settingsScope/ScopedPage";
+import { SettingsScopeBar } from "@/features/settingsScope/SettingsScopeBar";
+import { beginSettingsVisit } from "@/features/settingsScope/scope";
 import { SourceControlSettings } from "@/features/source-control/SourceControlSettings";
 import { PromptModelSettings } from "@/features/text-generation/PromptModelSettings";
-import {
-  TextGeneratorsSettings,
-  ThreadSettings,
-} from "@/features/text-generation/TextGenerationSettings";
+import { ThreadSettings } from "@/features/text-generation/TextGenerationSettings";
 import { SnoozeOptionsSettings } from "@/features/threads/SnoozeOptionsSettings";
 import { ThreadRowSettings } from "@/features/threads/ThreadRowSettings";
 import {
@@ -1105,14 +1105,8 @@ const FORMS: Record<string, () => React.ReactNode> = {
   ),
   // One page title (the proxy form owns it) and one column: text generators
   // render as a group under the same page padding.
-  providers: () => (
-    <>
-      <ProxySettings />
-      <div className="q-form pt-0">
-        <TextGeneratorsSettings />
-      </div>
-    </>
-  ),
+  // CLIProxyAPI and text generators, one section per computer (ADR-159).
+  providers: ProxySettings,
   harnesses: HarnessSettings,
   worktrees: WorktreeSettings,
   projects: ProjectConfigSettings,
@@ -1135,6 +1129,28 @@ const FORMS: Record<string, () => React.ReactNode> = {
 };
 
 /**
+ * The computer-backed pages and how each takes the Settings scope (ADR-159).
+ * Every other page is this device's own and shows no computer picker:
+ * general, appearance, notifications, chat, voice, capture, shortcuts,
+ * account and labs, plus hosts and devices, which list the computers
+ * themselves.
+ */
+export const SCOPED_SECTIONS: ReadonlySet<string> = new Set([
+  "threads",
+  "resume",
+  "harnesses",
+  "worktrees",
+  "projects",
+  "providers",
+  "source-control",
+  "schedules",
+  "forges",
+  "memory",
+  "secrets",
+  "access",
+]);
+
+/**
  * Static settings surfaces, ported from the approved prototype. With no
  * section, a phone lists the sections and a wider screen shows Hosts &
  * devices beside the sidebar's list.
@@ -1142,9 +1158,12 @@ const FORMS: Record<string, () => React.ReactNode> = {
 export function SettingsPage({ section }: { section?: string | undefined }) {
   const { t } = useTranslation(["settings", "common"]);
   const isPhone = useIsPhone();
+  // The scope is Settings' own: leaving Settings starts the next visit on All computers.
+  useEffect(() => beginSettingsVisit(), []);
   if (isPhone && !section) return <PhoneSettingsIndex />;
   const key = section && FORMS[section] ? section : "hosts";
   const Form = FORMS[key] ?? (() => <LiveHostsForm />);
+  const scoped = SCOPED_SECTIONS.has(key);
 
   return (
     <main className="q-main" aria-label={t("page.label")}>
@@ -1157,7 +1176,16 @@ export function SettingsPage({ section }: { section?: string | undefined }) {
         </div>
       ) : null}
       <div className="q-page">
-        <Form />
+        {scoped ? (
+          <>
+            <SettingsScopeBar />
+            <ScopedPage>
+              <Form />
+            </ScopedPage>
+          </>
+        ) : (
+          <Form />
+        )}
       </div>
     </main>
   );

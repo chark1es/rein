@@ -20,6 +20,7 @@ import {
   formatChord,
   matchCommand,
 } from "@/lib/keybindings";
+import { isSettingsRoute } from "@/lib/router";
 import { canSnooze, firstSnoozePreset } from "@/lib/snooze";
 import {
   getState,
@@ -49,6 +50,7 @@ import {
   wakeThread,
 } from "@/lib/store/appStore";
 import { resetAppearance } from "@/lib/theme/appearance";
+import { moveClosed } from "@/lib/threadMenu";
 import { releaseUndoShortcut, undoClaimsShortcut, undoLatestThreadAction } from "@/lib/threadUndo";
 
 function isTypingTarget(target: EventTarget | null): boolean {
@@ -211,7 +213,7 @@ export function runCommand(id: CommandId, state: State = getState()): boolean {
       }
       return true;
     case "thread.pin":
-      if (!thread) return false;
+      if (!thread || moveClosed(thread)) return false;
       togglePin(thread.thread_id);
       return true;
     case "thread.undo":
@@ -340,12 +342,7 @@ export function useKeyboardShortcuts(): void {
           return;
         }
         const route = state.ui.route;
-        if (
-          !isTypingTarget(event.target) &&
-          (route.kind === "hosts" ||
-            (route.kind === "placeholder" &&
-              (route.surface === "settings" || route.surface === "library")))
-        ) {
+        if (!isTypingTarget(event.target) && isSettingsRoute(route)) {
           event.preventDefault();
           navigate({ kind: "inbox" });
         }

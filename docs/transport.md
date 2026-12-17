@@ -160,7 +160,7 @@ the allowlist on first pairing.
 
 For already-paired plain `IK` connections (never `IKpsk2`), new peers fold
 `Control::Open` and `Control::Welcome` into the `IK` message 1 and message 2
-payloads (`b"RO"` / `b"RW"` tags, [ADR-163](decisions.md#adr-163-one-rtt-plain-ik-openwelcome-upgrade-handshake-piggyback-pipelined-bootstrap-and-non-blocking-daemon-startup))
+payloads (`b"RO"` / `b"RW"` tags, [ADR-178](decisions.md#adr-178-one-rtt-plain-ik-openwelcome-upgrade-handshake-piggyback-pipelined-bootstrap-and-non-blocking-daemon-startup))
 so session establishment completes in one handshake RTT. Because plain `IK`
 message 1 is replayable, a 1-RTT resume validates the session read-only and
 defers attaching or mutating session state until the initiator's first encrypted

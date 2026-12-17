@@ -5,18 +5,52 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { OutsideAgentSignIn, OutsideAgentView, ResponseBody } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 
-vi.mock("@/lib/store/appStore", () => ({
-  // The Preview tunnel section follows the client's hello (ADR-158).
-  getClient: () => ({
-    request: vi.fn(),
-    onReady: () => () => undefined,
-    onStatus: () => () => undefined,
-  }),
-  onClientChange: () => () => undefined,
-  pushToast: vi.fn(),
-  useApp: (selector: (state: unknown) => unknown) => selector({ connection: { status: "online" } }),
+const client = vi.hoisted(() => ({
+  request: () => Promise.reject(new Error("unexpected request")),
+  onReady: () => () => undefined,
+  onStatus: () => () => undefined,
 }));
 
+// One computer, in front, by default: Settings reaches it through the scope
+// (ADR-159). A test may put other computers in front or beside it.
+const app = vi.hoisted(() => ({
+  keys: ["local"] as string[],
+  machines: {} as Record<string, { name: string }>,
+  /** Every computer but `local` has a client of its own. */
+  others: new Map<string, unknown>(),
+  /** Whether `local`'s client is this desktop's own daemon, proven (ADR-142). */
+  ownProven: true,
+}));
+
+vi.mock("@/features/remote/ownDaemon", () => ({
+  useOwnDaemon: () =>
+    app.ownProven ? { client, transport: "loopback", status: "online", hostName: null } : null,
+}));
+
+vi.mock("@/lib/store/appStore", () => {
+  const state = () => ({
+    connection: { status: "online" },
+    focus: app.keys[0],
+    machines: app.machines,
+  });
+  return {
+    getClient: () => client,
+    onClientChange: () => () => undefined,
+    pushToast: vi.fn(),
+    clientFor: (key: string) => {
+      if (key === "local") return client;
+      if (!app.others.has(key)) app.others.set(key, { ...client });
+      return app.others.get(key);
+    },
+    connectedMachines: () => app.keys,
+    sliceFor: () => ({ connection: { status: "online" }, daemonMachineId: null }),
+    getState: state,
+    useApp: (selector: (value: unknown) => unknown) => selector(state()),
+  };
+});
+
+import { resetScopedResourcesForTests } from "@/features/settingsScope/resource";
+import { resetComputerStoresForTests } from "@/features/settingsScope/ScopedPage";
 import { AccessSettings } from "./AccessSettings";
 import { resetAccessStore, setAccessRequesterForTests } from "./store";
 
@@ -36,7 +70,13 @@ function ok(response: ResponseBody): Promise<ResponseBody> {
 }
 
 beforeEach(() => {
+  app.keys = ["local"];
+  app.machines = {};
+  app.others = new Map();
+  app.ownProven = true;
   resetAccessStore();
+  resetComputerStoresForTests();
+  resetScopedResourcesForTests();
   Object.defineProperty(navigator, "clipboard", {
     configurable: true,
     value: { writeText: vi.fn(() => Promise.resolve()) },
@@ -245,21 +285,54 @@ describe("a sign-in waiting for the person", () => {
 
 describe("the MCP URL when this app is a remote client", () => {
   it("does not hand out a loopback URL as if it worked from here", async () => {
-    window.localStorage.setItem(
-      "rein.remote.active",
-      JSON.stringify({
-        connectUrl: "https://connect.example",
-        machineId: "host_1",
-        machineName: "Studio",
-        daemonNoiseKey: "0".repeat(64),
-        addresses: [],
-        online: true,
-        relay: true,
-      }),
-    );
+    app.keys = ["machine:host_1"];
+    app.machines = { "machine:host_1": { name: "Studio" } };
     render(<AccessSettings />);
     await waitFor(() => expect(document.body.textContent).toContain("Studio"));
     expect(screen.queryByRole("button", { name: "Copy the outside-agent MCP URL" })).toBeNull();
     expect(document.body.textContent).toContain("cannot reach it yet");
+  });
+
+  it("decides for each computer: this device's own URL copies, another's is named", async () => {
+    app.keys = ["local", "machine:host_1"];
+    app.machines = { local: { name: "Desk" }, "machine:host_1": { name: "Studio" } };
+    render(<AccessSettings />);
+    await waitFor(() => expect(document.body.textContent).toContain("cannot reach it yet"));
+    // One copy button, for this device's own computer only.
+    await waitFor(() =>
+      expect(
+        screen.getAllByRole("button", { name: "Copy the outside-agent MCP URL" }),
+      ).toHaveLength(1),
+    );
+    const notes = [...document.querySelectorAll("p")].filter((p) =>
+      p.textContent?.includes("cannot reach it yet"),
+    );
+    expect(notes).toHaveLength(1);
+    expect(notes[0]?.textContent).toContain("Studio");
+    expect(notes[0]?.textContent).not.toContain("Desk");
+  });
+
+  it("treats a direct pairing in front as another computer: its loopback URL is not offered", async () => {
+    // `local` is this device's way in, here a pairing with a computer on the
+    // LAN, not the daemon this desktop runs.
+    app.ownProven = false;
+    app.machines = { local: { name: "Lanbox" } };
+    render(<AccessSettings />);
+    await waitFor(() => expect(document.body.textContent).toContain("cannot reach it yet"));
+    expect(document.body.textContent).toContain("Lanbox");
+    expect(screen.queryByRole("button", { name: "Copy the outside-agent MCP URL" })).toBeNull();
+  });
+});
+
+describe("rein's tools when no computer answers", () => {
+  it("says why and offers another read instead of a skeleton that never ends", async () => {
+    // The fake client refuses every request it was not told about, agent_tools included.
+    render(<AccessSettings />);
+    const group = (
+      await screen.findByRole("heading", { name: "rein tools in your agents" })
+    ).closest(".q-group") as HTMLElement;
+    await waitFor(() => expect(group.textContent).toContain("unexpected request"));
+    expect(group.querySelector("[aria-busy='true'], [data-slot='skeleton']")).toBeNull();
+    expect(screen.getAllByRole("button", { name: "Try again" }).length).toBeGreaterThan(0);
   });
 });

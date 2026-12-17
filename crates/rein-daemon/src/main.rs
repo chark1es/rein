@@ -4,6 +4,7 @@ use clap::Parser;
 use rein_daemon::{Cli, init_tracing};
 
 fn main() -> anyhow::Result<()> {
+    rein_daemon::terminal::init_launcher(std::env::current_exe()?)?;
     // `H4RN_*` settings from 1.x become `REIN_*` ones (ADR-066). This mutates
     // the environment, so it runs before the async runtime starts threads.
     // SAFETY: no other thread exists yet.
@@ -44,6 +45,7 @@ async fn async_main() -> anyhow::Result<()> {
     // desktop app's reach: end it on the way out, and start none after this
     // (ADR-099). Here rather than in the daemon's own shutdown because the
     // registry is process-wide, and tests run several daemons in one process.
+    rein_harness::resources::shutdown();
     let ended = rein_daemon::process_tree::end_running_trees();
     if ended > 0 {
         tracing::info!(ended, "ended child processes still running at exit");

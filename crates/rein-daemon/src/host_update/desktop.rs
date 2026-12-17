@@ -61,7 +61,7 @@ pub enum ToShell {
         request_id: String,
     },
     /// The loopback HTTP/WebSocket listener is bound and accepting connections
-    /// (ADR-163). Older desktop shells ignore unknown control lines.
+    /// (ADR-178). Older desktop shells ignore unknown control lines.
     Ready {
         /// Bound loopback port.
         port: u16,
@@ -112,7 +112,7 @@ pub fn encode(message: &ToShell) -> String {
 }
 
 /// Announces to the desktop shell on stdout that the loopback listener is bound
-/// and ready to accept connections (ADR-163).
+/// and ready to accept connections (ADR-178).
 pub fn emit_ready(port: u16, journal_id: Option<String>) {
     let line = encode(&ToShell::Ready { port, journal_id });
     let mut stdout = std::io::stdout().lock();

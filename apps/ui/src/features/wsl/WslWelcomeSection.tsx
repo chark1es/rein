@@ -1,5 +1,5 @@
 /**
- * Welcome page WSL section (ADR-164): shown once when WSL is detected on a
+ * Welcome page WSL section (ADR-179): shown once when WSL is detected on a
  * Windows desktop so a person can install rein headless into every WSL
  * distribution in one click alongside their agents and phone setup.
  */

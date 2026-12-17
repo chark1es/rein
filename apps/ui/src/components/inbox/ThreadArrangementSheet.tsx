@@ -8,7 +8,6 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
-
 import { Sheet, SheetClose, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { closeArrange, useArrangeOpen } from "@/features/threads/arrange";
 import { useThreadSettings } from "@/features/threads/settings";
@@ -35,6 +34,7 @@ import {
   orderAfterMove,
   planDrop,
 } from "@/lib/threadDrop";
+import { moveClosed } from "@/lib/threadMenu";
 import { cn } from "@/lib/utils";
 
 type Section = "pinned" | "active" | "snoozed" | "settled";
@@ -488,7 +488,7 @@ function ArrangementSheet() {
                   data-drawer-no-drag=""
                   aria-label={t("arrange.handle", { title: thread.title })}
                   aria-description={t("arrange.handleHint")}
-                  disabled={!lifecycle || busy}
+                  disabled={!lifecycle || busy || moveClosed(thread)}
                   onPointerDown={(event) => onHandleDown(event, thread, row.section)}
                   onKeyDown={(event) => onHandleKey(event, thread, row.section)}
                 >

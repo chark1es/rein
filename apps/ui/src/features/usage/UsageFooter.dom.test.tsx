@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Usage } from "@/gen";
@@ -167,6 +167,21 @@ describe("the usage footer", () => {
     expect(meter?.getAttribute("data-percent")).toBe("22");
   });
 
+  it("gives every value the narrow footer hides a short form beside it", () => {
+    mock.threads.thread_1 = {
+      usage: usage({ input_tokens: 9_000 }),
+      ttft_ms: null,
+      context_window: 200_000,
+      context_tokens: 45_000,
+    };
+    const { container } = render(<UsageFooter threadId="thread_1" />);
+    const hidden = [...container.querySelectorAll(".q-ctxmeter .full")];
+    expect(hidden.length).toBeGreaterThan(0);
+    for (const node of hidden) {
+      expect(node.nextElementSibling?.classList.contains("short")).toBe(true);
+    }
+  });
+
   it("moves the context meter with the running turn", () => {
     mock.threads.thread_1 = {
       usage: usage({ input_tokens: 9_000, output_tokens: 1_000 }),
@@ -200,5 +215,54 @@ describe("the usage footer", () => {
     const { container } = render(<UsageFooter threadId="thread_1" />);
     expect(screen.getByText("12.3K")).toBeTruthy();
     expect(container.querySelector(".q-ctxbar")).toBeNull();
+    // The narrow footer hides only a value that has a short form beside it:
+    // with no window the count has none, so it is never hidden.
+    expect(container.querySelector(".q-ctxmeter .full")).toBeNull();
+    expect(screen.getByText("12.3K").classList.contains("full")).toBe(false);
+  });
+
+  it("puts the stats in the order they give way, the tokens kept apart", () => {
+    // The row never wraps: stats past the free space drop out of sight from
+    // the end of the list, so first-token time goes first, then active time,
+    // rate and cost. The tokens sit outside that list and always show.
+    mock.threads.thread_1 = {
+      usage: usage({ input_tokens: 9_000, output_tokens: 3_400, cost_micros: 210_000, tps: 48 }),
+      ttft_ms: 640,
+      context_window: 200_000,
+      context_tokens: 80_000,
+    };
+
+    const { container } = render(<UsageFooter threadId="thread_1" />);
+    const stats = container.querySelector(".q-foot-stats");
+    expect(stats?.firstElementChild?.getAttribute("data-stat")).toBe("tokens");
+    expect(
+      Array.from(stats?.querySelectorAll(".more > [data-stat]") ?? [], (node) =>
+        node.getAttribute("data-stat"),
+      ),
+    ).toEqual(["cost", "rate", "active", "ttft"]);
+    // One line on the phone too: the meter follows the stats in the same row.
+    const row = container.querySelector(".q-usage-foot");
+    const parts = row?.querySelectorAll(":scope > :not([data-slot='tooltip-content'])") ?? [];
+    expect(Array.from(parts, (node) => node.classList[0])).toEqual(["q-foot-stats", "q-ctxmeter"]);
+  });
+
+  it("opens every stat with a tap, for a touch screen that has no hover", async () => {
+    mock.threads.thread_1 = {
+      usage: usage({ input_tokens: 9_000, output_tokens: 3_400, cost_micros: 210_000, tps: 48 }),
+      ttft_ms: 640,
+    };
+
+    const { container } = render(<UsageFooter threadId="thread_1" />);
+    const stats = container.querySelector<HTMLButtonElement>("button.q-foot-stats");
+    expect(stats).not.toBeNull();
+    const tip = () => document.querySelector(".q-foot-tip");
+    expect(tip()).toBeNull();
+    // A tap is a press: it opens the list of every stat, a second one closes it.
+    fireEvent.click(stats as HTMLButtonElement);
+    await waitFor(() => expect(tip()).not.toBeNull());
+    const lines = Array.from(tip()?.children ?? [], (node) => node.textContent);
+    expect(lines).toEqual(["12.4K tokens", "$0.21 est.", "48 tok/s", "0s active", "TTFT 640ms"]);
+    fireEvent.click(stats as HTMLButtonElement);
+    await waitFor(() => expect(tip()).toBeNull());
   });
 });

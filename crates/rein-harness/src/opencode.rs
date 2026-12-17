@@ -27,7 +27,8 @@
 //!
 //! # Configuration
 //!
-//! rein never edits the user's `opencode.json`. The child receives a generated
+//! The daemon mirrors keyed CLIProxyAPI routing in opencode.json and auth.json
+//! for standalone tools (ADR-171). Each session also receives a generated
 //! `OPENCODE_CONFIG_CONTENT` document, which OpenCode merges over the user's
 //! global config. A CLIProxyAPI/custom provider is declared there from
 //! [`ENV_OPENCODE_BASE_URL`], [`ENV_OPENCODE_API_KEY`],
@@ -69,7 +70,6 @@ use rand::RngCore;
 use rein_protocol::{AgentState, ApprovalDecision, HarnessKind, RuntimeMode};
 use reqwest::header::ACCEPT;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -275,18 +275,8 @@ impl Harness for OpenCodeHarness {
         command.env(SERVER_PASSWORD, &password);
         command.env(ENV_OPENCODE_CONFIG, config_content_for(&spec));
 
-        // Its own process group, and the agent OOM score (ADR-140).
-        crate::agent_process::as_agent(&mut command);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-            command.creation_flags(CREATE_NEW_PROCESS_GROUP);
-        }
-
-        let mut child = tokio::process::Command::from(command)
-            .spawn()
-            .map_err(|error| HarnessError::Spawn {
+        let mut child =
+            crate::agent_process::spawn(command).map_err(|error| HarnessError::Spawn {
                 harness: self.kind(),
                 message: format!("failed to spawn {}: {error}", install.path.display()),
             })?;
@@ -324,6 +314,7 @@ impl Harness for OpenCodeHarness {
         let shutting_down = Arc::new(AtomicBool::new(false));
         let (events_tx, events_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let sse_task = spawn_sse(
+            child.workload(),
             http.clone(),
             base_url.clone(),
             password.clone(),
@@ -1175,7 +1166,7 @@ fn spawn_stderr_reader(
     ring: StderrRing,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
+        let mut lines = crate::worker_lines::Lines::stderr(stderr);
         while let Ok(Some(line)) = lines.next_line().await {
             ring.push(&line);
         }
@@ -1329,7 +1320,9 @@ fn route_line(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_sse(
+    workload: std::sync::Weak<rein_resources::Tree>,
     http: reqwest::Client,
     base_url: String,
     password: String,
@@ -1358,7 +1351,25 @@ fn spawn_sse(
                     let mut finished = false;
                     'stream: loop {
                         let complete = match stream.next().await {
-                            Some(Ok(bytes)) => lines.push(&bytes),
+                            Some(Ok(bytes)) => {
+                                if lines.buffer.len().saturating_add(bytes.len())
+                                    > crate::worker_lines::FRAME_BYTES
+                                {
+                                    if let Some(tree) = workload.upgrade() {
+                                        tree.end();
+                                    }
+                                    let _ = events_tx
+                                        .send(HarnessEvent::Error {
+                                            message:
+                                                "OpenCode event exceeded Rein's frame memory limit"
+                                                    .into(),
+                                            retryable: false,
+                                        })
+                                        .await;
+                                    return;
+                                }
+                                lines.push(&bytes)
+                            }
                             Some(Err(error)) => {
                                 if !shutting_down.load(Ordering::SeqCst) {
                                     let _ = events_tx
@@ -1424,7 +1435,7 @@ fn spawn_sse(
 }
 
 fn spawn_supervisor(
-    mut child: tokio::process::Child,
+    mut child: crate::agent_process::Child,
     shutting_down: Arc<AtomicBool>,
     events_tx: mpsc::Sender<HarnessEvent>,
 ) -> tokio::task::JoinHandle<()> {

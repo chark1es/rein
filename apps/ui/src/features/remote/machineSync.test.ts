@@ -61,7 +61,7 @@ describe("which computers stay connected (ADR-115)", () => {
     ]);
   });
 
-  it("lists a computer once when it is already reached directly over WSL loopback (ADR-164)", () => {
+  it("lists a computer once when it is already reached directly over WSL loopback (ADR-179)", () => {
     const machines = [machine("atlas"), machine("wsl-debian")];
     expect(
       ids(wantedAccountMachines(input({ machines, overWsl: new Set(["wsl-debian"]) }))),

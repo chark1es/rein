@@ -33,6 +33,71 @@ research behind it, including route inventories and source citations, is in
    picker lists the catalogue of its key (`ListHarnessModels`); the catalogue is cached on disk,
    served from cache, and re-read with `refresh: true`.
 
+### Using the same sign-in outside rein
+
+With an access key, turning on a harness under **Settings → Providers** also updates its
+files on that computer. This takes effect immediately. **Apply and restart** is for sessions
+already running in rein. Restart other tools that cache a sign-in, such as a running Codex
+app-server. Tools with their own home folder or managed sign-in keep using that separate account.
+
+| Harness | Files and changes |
+|---|---|
+| Codex | `~/.codex/auth.json` uses `auth_mode = apikey` and `OPENAI_API_KEY`. rein sets aside the ChatGPT tokens and refresh time. In `~/.codex/config.toml` it selects the built-in `openai` provider, file storage and `openai_base_url` ending in `/v1`. No shell export is needed. |
+| Claude Code | `~/.claude/settings.json` under `env` gets `ANTHROPIC_AUTH_TOKEN`, the listener root in `ANTHROPIC_BASE_URL` and gateway model discovery. rein sets aside a conflicting `ANTHROPIC_API_KEY` there. Claude's OAuth file and keychain stay untouched. |
+| OpenCode | `~/.local/share/opencode/auth.json` gets a `type: api` entry named `rein-cliproxy`. In `~/.config/opencode/opencode.json` the matching OpenCode 2 provider has the `/v1` endpoint, the key and the models from the selected key's catalogue. Choose a model under **CLIProxyAPI**. If the list is empty, refresh the catalogue in rein. Your other providers and default model stay in place. |
+
+These files contain the **client access key in plain text** while routing is on. Keep them
+private and out of synced dotfiles. The management key stays in the daemon's secret store.
+The daemon respects `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `XDG_DATA_HOME` and `XDG_CONFIG_HOME`.
+rein trims these values, expands a leading `~` and resolves relative paths from the daemon’s
+working directory. Windows and each WSL computer use their own home and settings.
+Home and harness directories may be links. The files themselves must be regular files.
+OpenCode needs plain JSON in `opencode.json`. rein cannot safely rewrite comments, trailing
+commas or `opencode.jsonc`, so it leaves those files alone and reports the problem.
+If you add `opencode.jsonc` later, turning off routing still restores the plain JSON file
+and leaves the new file alone.
+
+**To undo it**, turn off the harness on every profile that routes it. Removing a profile
+also works. Turning off a fallback leaves the active profile’s files alone. Turning off
+the active profile normally switches the files to the next enabled profile’s key and endpoint.
+With no remaining route, rein restores the fields it changed. A file rein created goes
+away if it has no other settings. A file you removed stays absent. Unrelated edits,
+including a timeout in the OpenCode provider’s `settings`, stay in place.
+
+If you sign in again in a terminal or edit a routing field, rein leaves the harness files
+alone on restart. Trying to reapply that route reports which harness changed outside rein.
+Turn routing off to keep your edits. For Codex and Claude Code, rein restores the sign-in
+and endpoint together. If you changed either one, rein removes its remaining proxy settings
+and leaves the previous sign-in in a retired backup for manual recovery. For example, if
+you changed just the gateway, rein keeps that gateway and leaves the old key out of the
+file. The toggle response and daemon log say why rein skipped the restore.
+
+If your edits prevent a fallback from taking over, that profile still routes sessions inside
+rein. File updates stay paused across restarts to protect your edits. Turn off routing for
+that harness on every profile, then enable the one you want to use. rein also preserves
+external edits to the OpenCode model list. A failed file refresh does not stop other tools
+in rein from reading the catalogue.
+
+Each original is kept in an owner-only `<data-dir>/proxy/<harness>-original.json` backup
+until restoration succeeds. Retired copies live beside it in `<harness>-retired-<digest>.json`.
+They contain the original files in `originals`, in the same order as `paths`, and the reason
+for retirement in `retired_reason`. Treat backups as credentials. To recover manually, turn
+routing off and check the saved endpoint and sign-in together before restoring them.
+If a harness folder changes, switch back to the old folder before turning routing off to
+restore the original there. If you turn it off with the new folder selected, rein leaves
+both folders alone, logs a warning and retires the original for manual recovery. The old
+folder may still contain the proxy key.
+
+If a file is unreadable, malformed or a link, the change fails and names the harness.
+Fix the file or its permissions and try again. A settings change affecting several harnesses
+checks all affected files before writing any. If a write fails, rein rolls back the change.
+
+**Exceptions.** Without a client key, rein keeps routing local to the sessions it launches.
+[Antigravity's Gemini backend](https://antigravity.google/docs/gemini-api/) takes the key
+and gateway from the process environment. Its settings file can select the backend but cannot
+supply the key. rein leaves its Google sign-in and settings alone. The Antigravity recipe
+remains unverified, and a separately managed Antigravity instance still needs its own setup.
+
 ### Where the data lives
 
 | Data | Location |
@@ -183,7 +248,7 @@ practice. This is why the table is a list of probes rather than a version range.
 
 ## Per-harness overrides
 
-Every recipe is applied through `SessionSpec.env_overrides`; keys ride the child environment, never
+In sessions that rein starts, every recipe is also applied through `SessionSpec.env_overrides`; keys ride the child environment, never
 `argv`. The recipe is added to what the session already carries, never in its place: rein's own
 variables (the session's MCP token `REIN_MCP_AUTH_TOKEN` / `REIN_MCP_BEARER_TOKEN` and the Claude
 permission keys) always keep rein's value, so a routed session still reaches rein's tools.
@@ -229,7 +294,10 @@ and separately calls `/v1beta/models` for Gemini. Entries are merged by id and c
 
 A catalogue belongs to one access key: it is read with that key, cached per profile and key, and
 `ListProxyModels` names the key (the first when `access_key` is left out). On the fork, `/v1/models`
-lists only what the calling key may use.
+lists only what the calling key may use. Renaming a profile keeps its catalogue. Changing the
+endpoint or replacing the selected key drops its old models, including in OpenCode. Refresh
+the catalogue to populate the new route. If the cache is missing on restart, rein keeps the
+OpenCode models for an unchanged endpoint and key.
 
 When a management key is available, aliases are merged from `oauth.model-alias`,
 `openai-compatibility[].models` and `api-keys.<provider>[].models`. The management config is read

@@ -1,4 +1,4 @@
-//! Pure parsing and formatting helpers for WSL distributions (ADR-164).
+//! Pure parsing and formatting helpers for WSL distributions (ADR-179).
 //!
 //! Kept free of OS calls so every rule runs under unit tests on Linux, macOS
 //! and Windows alike.

@@ -3,7 +3,7 @@
 On a Windows desktop with Windows Subsystem for Linux (WSL), rein detects your installed Linux
 distributions, lets you install headless `reind` into all of them in one click, and offers a
 **Use WSL only** mode so a WSL distribution serves as "this computer" instead of Windows
-([ADR-164](decisions.md#adr-164-wsl-headless-install-across-distributions-and-wsl-only-mode)).
+([ADR-179](decisions.md#adr-179-wsl-headless-install-across-distributions-and-wsl-only-mode)).
 
 ## Detection
 

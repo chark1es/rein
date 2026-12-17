@@ -5,16 +5,6 @@ All notable changes to rein are recorded here. The format follows
 
 ## Unreleased
 
-### Changed
-
-- **Faster, more reliable computer connect, reconnect, and desktop startup.** Folded plain
-  `Noise_IK` `Open`/`Welcome` into a single replay-safe RTT (with optional `x-rein-handshake`
-  upgrade piggyback and full 2.7.0 fallback), pipelined `Hello`/`Subscribe`/bootstrap reads,
-  combined relay open authorization into one Postgres query with aligned relay-restart jitter,
-  fixed half-open path outbound frame theft on the daemon, made local daemon harness detection
-  non-blocking with a direct desktop `Ready` signal and token file read, and hardened
-  add-a-computer sign-in, approval, and SSH forward startup (ADR-163).
-
 ### Added
 
 - **WSL headless install across distributions and Use WSL only mode on Windows.** On a Windows
@@ -25,7 +15,81 @@ All notable changes to rein are recorded here. The format follows
   updates hooked into ADR-095. Turning on **Use WSL only** runs the chosen WSL distribution as this
   computer without starting the Windows `reind` sidecar, translates Windows drive and `\\wsl$` /
   `\\wsl.localhost` paths in folder pickers and drag-and-drop, and falls back to Windows with a
-  plain notice if WSL or the distribution is unavailable. See [docs/wsl.md](docs/wsl.md) (ADR-164).
+  plain notice if WSL or the distribution is unavailable. See [docs/wsl.md](docs/wsl.md) (ADR-179).
+- **Settings for every computer at once, like T3 Code.** Settings pages for your computers start
+  with "Settings for All computers". A setting every computer has (thread and auto-resume rules,
+  the worktree branch prefix, memory, rein's tools per harness, the preview tunnel, the submodule
+  default) is saved on every connected computer at once and reads Mixed where they differ. What
+  each computer keeps for itself (harnesses, projects, scheduled tasks, secrets, forges,
+  CLIProxyAPI, text generators, who writes thread titles and commit messages, worktrees) is listed
+  in a section per computer. Pick one computer in
+  the same menu to change only its settings without switching the computer the app uses; a computer
+  that is offline, out of date, unreadable or refuses a change is named. The phone's Settings list
+  has the same menu.
+- **Move a thread to another computer** from its menu and continue with the conversation,
+  local commits and uncommitted changes. Turn on [thread moves](docs/thread-move.md) in Labs
+  on both computers first. rein checks that the other computer can run the harness
+  before moving the thread.
+
+### Changed
+
+- **Faster, more reliable computer connect, reconnect, and desktop startup.** Folded plain
+  `Noise_IK` `Open`/`Welcome` into a single replay-safe RTT (with optional `x-rein-handshake`
+  upgrade piggyback and full 2.7.0 fallback), pipelined `Hello`/`Subscribe`/bootstrap reads,
+  combined relay open authorization into one Postgres query with aligned relay-restart jitter,
+  fixed half-open path outbound frame theft on the daemon, made local daemon harness detection
+  non-blocking with a direct desktop `Ready` signal and token file read, and hardened
+  add-a-computer sign-in, approval, and SSH forward startup (ADR-178).
+- **One row under the composer.** A thread's computer, harness, stats, context meter and branch now
+  share one line under the composer instead of two. When the thread pane is narrow, the stats give
+  way one at a time (time to first token first, the token total last), then the meter's label and
+  the computer's name; hover, focus or tap the stats to see all of them. The phone's footer is one line
+  too, with the context meter at its end.
+- **The phone's reply box works like T3 Code mobile's.** In a thread it is one rounded box that
+  stays a single row (attach, text, model, microphone, Send) until your text wraps, then puts the
+  text on top with the controls under it. Send is always there; with an empty box while the agent
+  works, the same button stops the turn. Hold Send to choose Queue or Steer, and type a space in
+  an empty box to take the suggested prompt.
+- **Memory lives in Settings.** Memory (Labs) no longer has a button in the sidebar footer or a tab
+  on the phone. Open it from Settings → Memory → Open Memory, or ⌘K → Memory; the Settings
+  sidebar stays beside it with Memory marked, and on a phone it opens from the Settings tab with a
+  way back to Memory settings. Links from threads work as before.
+- **Manage MCP servers in one list.** Add or import a server in Settings → MCP servers. Search
+  by name when you have more than eight, then expand a row to see its tools, change which
+  harnesses use it or share it with another computer. New servers open in the list, and
+  shared servers show which computer runs them.
+- **Change several skills at once.** In Settings → Skills, filter the list and select skills to
+  enable, disable or remove together. On a phone, tap Select. If a change fails, the skill stays
+  selected with a reason even if you left Skills while the change was running.
+- **Full conversations can continue in a fresh session.** rein tries your request once more
+  with recent history, including partial replies and command outcomes. After a handoff the agent
+  can look up every missing range in the same thread. If an approval blocks recovery, rein
+  asks you to answer or dismiss the request.
+
+### Fixed
+
+- **The model picker stays open after you choose a model.** You can adjust reasoning or speed
+  right away, or try another model. If you choose several in quick succession, rein keeps your
+  last choice and waits for the computer to accept it before applying your reasoning or speed
+  changes. Press Escape, click outside or click the model control again to close it.
+  On a phone, tap Done or swipe down.
+- **A failed tool call no longer marks the thread failed, like T3 Code.** When a command exits
+  non-zero, a search finds nothing or a call is denied, the agent reads the result and carries on,
+  so the thread keeps showing that it is working instead of turning red as Failed (and counting
+  as needing you) until the turn ends. The tool's row still says it failed, quietly, with a faint
+  tint on its icon. Only an error of the turn itself shows the thread as failed.
+- **New threads keep your default permissions.** Full access now stays selected after a reload,
+  a change of computer or a late reply from an agent that supports it. If the harness can’t
+  use your choice, the composer names the fallback or tells you when no mode is compatible.
+  A choice you make for one draft stays with its text, even in the prompt stash.
+- **CLIProxyAPI works outside rein.** Routing Codex, Claude Code or OpenCode with an access key
+  updates the files other tools on that computer read, so they can use the proxy without asking
+  you to sign in again. Turning routing off restores your previous sign-in. If you changed
+  the endpoint or signed in elsewhere, rein keeps your edits and saves the old sign-in in
+  a private backup.
+- **Computer names stick after a refresh or reconnect.** The hosts menu and Settings keep the
+  name you saved while rein-connect catches up. You can also clear a computer's name in
+  Settings → Devices to use its host name again.
 
 ## 2.7.0 — 2026-12-15
 

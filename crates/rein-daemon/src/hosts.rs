@@ -478,7 +478,7 @@ pub fn is_wsl() -> bool {
 const WSL_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Whether a WSL distribution name belongs to an internal container or VM
-/// helper rather than a user Linux distribution (ADR-164).
+/// helper rather than a user Linux distribution (ADR-179).
 ///
 /// Kept as one rule so Windows host discovery and the desktop shell skip the
 /// same non-user distributions (`docker-desktop`, `docker-desktop-data`,

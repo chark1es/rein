@@ -3,11 +3,13 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
+import type { ComputerMove } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 
 const mock = vi.hoisted(() => {
   const summary = {
     thread_id: "thread_ui",
+    computer_move: undefined as ComputerMove | undefined,
     parent_thread_id: null,
     host: "host_ui",
     harness: "claude_code",
@@ -84,7 +86,8 @@ const paneClient = vi.hoisted(() => ({
   request: () => new Promise(() => undefined),
 }));
 
-vi.mock("@/lib/store/appStore", () => ({
+vi.mock("@/lib/store/appStore", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/store/appStore")>()),
   useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
   getState: () => mock.state,
   PREVIEW_EVENT: "rein:preview",
@@ -123,8 +126,10 @@ vi.mock("@/lib/store/appStore", () => ({
   getClient: () => paneClient,
 }));
 
+const layout = vi.hoisted(() => ({ phone: true }));
+
 vi.mock("@/hooks/use-media-query", () => ({
-  useIsPhone: () => true,
+  useIsPhone: () => layout.phone,
 }));
 
 vi.mock("@/features/attachments/use-attachments", () => ({
@@ -201,7 +206,10 @@ vi.mock("./PhoneApproval", () => ({
 }));
 vi.mock("@/features/terminal/TerminalPanel", () => ({ TerminalPanel: () => null }));
 vi.mock("@/features/usage/AutoResumeCard", () => ({ AutoResumeCards: () => null }));
-vi.mock("@/features/usage/UsageFooter", () => ({ UsageFooter: () => null }));
+vi.mock("@/features/usage/UsageFooter", () => ({
+  UsageFooter: () => <div className="q-usage-foot" />,
+}));
+vi.mock("./ThreadContextBar", () => ({ ThreadContextBar: () => <div className="q-ctx-foot" /> }));
 
 import { ThreadPane } from "./ThreadPane";
 
@@ -227,6 +235,33 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+});
+
+describe("ThreadPane move ownership", () => {
+  afterEach(() => {
+    mock.state.threads.thread_ui.computer_move = undefined;
+  });
+  it("replaces the phone reply box with its reason only while the source is closed", () => {
+    const summary = mock.state.threads.thread_ui;
+    const move: ComputerMove = {
+      id: "a",
+      computer: "studio",
+      name: "Studio",
+      project_id: "api",
+      phase: { state: "pending" },
+    };
+    summary.computer_move = move;
+    const { rerender } = render(<ThreadPane threadId="thread_ui" />);
+    expect(composer()).toBeTruthy();
+    summary.computer_move = { ...move, phase: { state: "departing" } };
+    rerender(<ThreadPane threadId="thread_ui" />);
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.getByText("Moving to Studio…")).toBeTruthy();
+    summary.computer_move = { ...move, phase: { state: "failed", reason: "harness_missing" } };
+    rerender(<ThreadPane threadId="thread_ui" />);
+    expect(composer()).toBeTruthy();
+    expect(screen.getByText(/Claude Code isn’t installed on Studio/)).toBeTruthy();
+  });
 });
 
 describe("ThreadPane phone / commands", () => {
@@ -308,5 +343,26 @@ describe("ThreadPane before the thread is known", () => {
     expect(main.getAttribute("aria-busy")).toBeNull();
     expect(main.textContent).not.toMatch(/Connecting/);
     expect(main.querySelector(".q-th-state.q-skel-wait [data-slot='skeleton']")).not.toBeNull();
+  });
+});
+
+describe("ThreadPane footer under the composer", () => {
+  afterEach(() => {
+    layout.phone = true;
+  });
+
+  it("is one row on the desktop, the stats inside the where-it-runs row", () => {
+    // The desktop dock used to add the usage stats as a second row under the
+    // context bar; ThreadContextBar now carries both.
+    layout.phone = false;
+    const { container } = render(<ThreadPane threadId="thread_ui" />);
+    expect(container.querySelectorAll(".q-dock .q-ctx-foot")).toHaveLength(1);
+    expect(container.querySelector(".q-dock .q-usage-foot")).toBeNull();
+  });
+
+  it("is the one usage row on the phone", () => {
+    const { container } = render(<ThreadPane threadId="thread_ui" />);
+    expect(container.querySelectorAll(".q-dock .q-usage-foot")).toHaveLength(1);
+    expect(container.querySelector(".q-dock .q-ctx-foot")).toBeNull();
   });
 });

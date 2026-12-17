@@ -536,7 +536,7 @@ impl Control {
 
 /// HTTP header carrying a base64url-encoded initial plain `Noise_IK` handshake
 /// packet on `GET /secure` so WebSocket upgrade and Noise message 1 share one
-/// RTT (ADR-163). Older daemons ignore unknown request headers and omit the
+/// RTT (ADR-178). Older daemons ignore unknown request headers and omit the
 /// `x-rein-handshake: 1` response header, causing the client to send the same
 /// packet as the first WebSocket binary frame.
 pub const HANDSHAKE_UPGRADE_HEADER: &str = "x-rein-handshake";
@@ -545,11 +545,11 @@ pub const HANDSHAKE_UPGRADE_HEADER: &str = "x-rein-handshake";
 ///
 /// Older daemons decrypt and discard the message 1 payload and answer with an
 /// empty message 2 payload, so the client transparently falls back to sending
-/// `Control::Open` as the first encrypted record (ADR-163).
+/// `Control::Open` as the first encrypted record (ADR-178).
 pub const HANDSHAKE_OPEN_MAGIC: [u8; 2] = *b"RO";
 
 /// Prefix for a `Control::Welcome` + peer ack carried inside plain `Noise_IK`
-/// message 2 (ADR-163).
+/// message 2 (ADR-178).
 pub const HANDSHAKE_WELCOME_MAGIC: [u8; 2] = *b"RW";
 
 /// Encodes `Control::Open` as a plain `Noise_IK` message 1 payload.

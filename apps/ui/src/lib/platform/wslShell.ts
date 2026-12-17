@@ -1,5 +1,5 @@
 /**
- * The desktop shell's WSL commands, as the view sees them (ADR-164).
+ * The desktop shell's WSL commands, as the view sees them (ADR-179).
  *
  * Only the Windows desktop app can detect WSL distributions, install headless
  * `reind` into them, and switch WSL-only mode. Elsewhere (`phone`, `web`,

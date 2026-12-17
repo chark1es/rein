@@ -299,7 +299,6 @@
     "title": "对话",
     "lead": "对话如何开始、去往何处：新对话的权限模式、空闲对话何时了结、侧边栏的分区，以及 rein 如何命名对话。",
     "titles": "标题",
-    "connectForTitles": "连接到守护进程后才能读取标题模型。",
     "autoSettle": {
       "title": "自动了结",
       "inactive": "了结不活跃的对话",
@@ -543,16 +542,17 @@
     "whoWrites": "由谁撰写信息",
     "whoWritesHint": "关闭时字段留空，不会启动任何东西。编码智能体会在无工具的情况下运行一次；文本生成器是你在“提供方”中配置的模型。",
     "codingAgentHint": "“跟随对话的智能体”会为 Claude Code 对话运行 Claude Code。其他对话需要文本生成器；没有的话，“生成”会留空字段且不运行任何东西。",
-    "noClaudeCode": "此主机尚未安装 Claude Code。",
     "codingAgentLabel": "用于撰写信息的编码智能体",
     "followThread": "跟随对话的智能体",
     "followThreadHint": "Claude Code 对话使用其自身",
-    "generatorHint": "提供方在“提供方”中配置。",
     "model": "模型",
-    "modelHint": "留空则使用生成器自身的模型。",
-    "modelLabel": "用于提交和拉取请求信息的模型",
     "modelPlaceholder": "模型名称",
-    "noGenerator": "尚未配置文本生成器。请在“提供方”中添加。",
+    "generatorOn": "{{computer}} 上的文本生成器",
+    "modelOn": "{{computer}} 上的模型",
+    "noGeneratorOn": "{{computer}} 上还没有文本生成器。请在“提供方”中添加；在此之前它保留自己的选择。",
+    "generatorsUnread": "无法读取 {{computer}} 上的文本生成器；保留它自己的选择。",
+    "agentsUnread": "无法读取 {{computer}} 上的 harness，因此只提供“跟随线程的智能体”。",
+    "agentNotInstalled": "{{computer}} 上未安装",
     "instructions": "自定义指令",
     "instructionsHint": "可选。附加在每条提交信息和拉取请求的受信任指令之后，绝不会拼接进仓库文本。",
     "instructionsLabel": "提交和拉取请求信息的自定义指令",
@@ -568,7 +568,8 @@
     }
   },
   "linear": {
-    "hint": "使用个人 API 密钥连接。密钥保存在此主机上，绝不会返回给客户端，只用于读取团队的议题和发表评论。",
+    "hint": "使用个人 API 密钥连接。密钥保存在 {{computer}} 上，绝不会返回给客户端，只用于读取团队的议题和发表评论。",
+    "thisComputer": "这台电脑",
     "table": {
       "workspace": "工作区",
       "account": "账户",
@@ -922,32 +923,46 @@
     "updating": "正在更新…",
     "updateAll": "全部更新",
     "updateNow": "立即更新",
+    "update": "更新",
+    "updateLabel": "更新 {{harness}}",
+    "installButton": "安装",
+    "installLabel": "安装 {{harness}}",
+    "installing": "正在安装…",
+    "installingLine": "正在安装 · {{line}}",
     "updatingLine": "正在更新 · {{line}}",
     "detailsLabel": "{{harness}}：{{status}}，查看详情",
     "install": "安装 {{harness}} {{version}}。",
     "installLatest": "安装最新版 {{harness}}。",
-    "manual": "rein 不会修改此安装。请在终端中运行：",
-    "orManually": "或手动更新",
+    "manualReason": {
+      "homebrew_as_root": "此副本由 Homebrew 安装，而 Homebrew 不能以 root 身份运行，rein 在这台机器上正是以 root 身份运行。请以你自己的用户运行 rein，即可从这里更新。",
+      "no_package_manager": "rein 无法判断此副本是由什么安装的，而这台机器上也没有可用于重新安装的 npm。",
+      "unknown": "rein 无法从这里更新此安装。"
+    },
+    "manualCommand": "在那台机器上运行的命令",
     "copyCommand": "复制命令",
     "viewLog": "查看日志",
     "viewLogLabel": "查看 {{harness}} 更新日志",
     "logTitle": "{{harness}} 更新日志",
     "logLead": "上次更新的输出。",
     "logEmpty": "暂无输出。",
+    "installLogTitle": "{{harness}} 安装日志",
+    "viewInstallLogLabel": "查看 {{harness}} 安装日志",
+    "installLogLead": "上次安装的输出。",
     "failed": "失败",
     "interrupted": "连接中断，未能跟进这次更新。请重新检查以查看结果。",
+    "installInterrupted": "连接中断，未能跟进这次安装。请重新检查以查看结果。",
+    "installStillRunning": "该机器仍显示这次安装正在运行。请重新检查以查看结果。",
     "queued": "正在等待前一个更新完成。",
     "notStarted": "未开始：轮到它之前连接已中断。机器恢复连接后请再次更新。",
     "notStartedSkipped": "未开始：轮到它之前，这台机器已不再接受来自此设备的更新。",
     "timedOut": "17 分钟内未收到这次更新的消息。请重新检查以查看结果。",
     "timedOutRest": "未开始：前一个更新未能按时完成。检查后请再次更新。",
     "machines": {
-      "connected": "已连接",
       "connectedMachine": "当前连接的机器",
-      "every": "所有机器",
-      "checking": "正在检查每台机器…",
+      "every": "所有电脑",
+      "checking": "正在检查每台电脑…",
       "everyUpdates_other": "{{machines}} 上有 {{count, number}} 个 Harness 更新。",
-      "everyCurrent": "rein 能连接的机器上没有可更新的内容。",
+      "everyCurrent": "rein 能连接的电脑上没有可更新的内容。",
       "updateEverywhere": "更新所有 Harness",
       "unreachable": "无法连接这台机器。",
       "needsAdmin": "此设备可以读取 {{name}} 上的版本，但无法更新。更新需要那台机器的管理员权限。",
@@ -962,7 +977,6 @@
     },
     "acp": {
       "title": "本地 ACP 智能体",
-      "titleOn": "{{name}} 上的本地 ACP 智能体",
       "addButton": "添加 ACP 智能体",
       "hint": "任何通过 stdio 使用 Agent Client Protocol 的命令。rein 会按你填写的参数原样启动它，不经过 shell。它以这台电脑的权限运行；安装、登录和更新需由你自己完成。",
       "empty": "还没有本地 ACP 智能体。",
@@ -1025,26 +1039,53 @@
       "envNul": "环境变量第 {{row}} 行包含 NUL 字节。",
       "pathRequired": "请输入固定工作目录。",
       "pathAbsolute": "工作目录必须是绝对路径。"
-    }
+    },
+    "installUnknown": "未安装 · rein 在这台机器上没有它的安装程序",
+    "installNeedsNewer": "这台机器上的 rein 版本太旧，无法从这里安装智能体。请先更新它的 rein。",
+    "installNeedsAdmin": "安装需要这台机器的管理员权限。",
+    "installedVersion": "已安装 {{harness}} {{version}}。",
+    "installedPlain": "已安装 {{harness}}。",
+    "daemonSaid": "那台机器上的 rein 返回：{{message}}",
+    "outcome": {
+      "stillOutdated": "仍需要更新",
+      "notFound": "更新后找不到它"
+    },
+    "reason": {
+      "permission_denied": "包管理器无法写入它的全局文件夹（权限被拒绝）。该文件夹可能属于其他用户（例如 root），而 rein 从不使用 sudo。请把该文件夹交给你的用户，或不用 sudo 重新安装。",
+      "password_prompt": "更新要求输入管理员密码，而 rein 从不使用 sudo。请重新安装，使其归你自己的用户所有。",
+      "homebrew_as_root": "Homebrew 不能以 root 运行，而那台机器上的 rein 正是以 root 运行。请用你自己的用户运行 rein，再从这里更新。",
+      "homebrew_behind": "Homebrew 还没有新版本；它通常比 npm 晚几天。",
+      "yarn_berry": "那台机器上的 yarn 是 Yarn 2 或更高版本，不支持全局安装。请把 Yarn 1 放到 rein 的 PATH 中，或改用 npm 重新安装。",
+      "pnpm_no_global_bin": "那台机器上的 pnpm 没有供 rein 使用的全局 bin 文件夹。请以运行 rein 的用户执行一次 pnpm setup，然后重试。",
+      "pnpm_bin_not_on_path": "pnpm 11 把全局命令放在 PNPM_HOME/bin，而它不在 rein 运行时的 PATH 中。请以运行 rein 的用户执行一次 pnpm setup，然后重启 rein。",
+      "pnpm_release_age": "pnpm 只安装早于 minimumReleaseAge 的版本，而这个版本太新。请稍后再试。",
+      "registry_unreachable": "无法连接软件包仓库。请检查那台机器的网络，然后重试。",
+      "latest_unknown": "rein 无法从软件包仓库读取最新版本，因此无法确认这次更新会升级。请稍后重试。",
+      "downgraded": "包管理器留下了比原先更旧的版本。请再更新一次，或重新安装。",
+      "timed_out": "更新运行时间过长，rein 已将其停止。请重新检查后再试一次。",
+      "turn_running": "更新等待期间有轮次开始了。请完成或停止该轮次，然后重试。",
+      "not_runnable": "rein 无法在那台机器上更新它。"
+    },
+    "updateToLabel": "将 {{harness}} 更新到 {{version}}"
   },
   "clonedRepos": {
     "heading": "克隆的仓库",
     "hint": "通过 URL 克隆的仓库都放在这台机器上的同一个文件夹中，每个仓库一个以仓库名命名的文件夹。新的聊天在其中的 chats 文件夹里各有自己的文件夹。已有的项目和聊天保持原位。",
     "location": "文件夹",
     "locationHint": "绝对路径，或以 <code>~/</code> 开头的路径。留空则使用 <code>{{path}}</code>。",
-    "saved": "已保存在这台机器上。",
+    "saved": "已保存在 {{computer}} 上。",
     "reset": "使用默认值"
   },
   "worktrees": {
     "title": "Worktree",
     "lead": "rein 为对话和子智能体创建的 Git worktree，以及你的对话及其子智能体工作过的 worktree。清除会从磁盘删除检出目录。",
     "newWorktrees": "新 worktree",
-    "newWorktreesHint": "这台机器放置新 worktree 检出目录的位置，以及分支的命名方式。已有的 worktree 保持原位。",
+    "newWorktreesHint": "每台电脑为新 worktree 的分支命名的方式。已有的 worktree 保留原来的分支名。",
     "location": "位置",
     "locationHint": "绝对路径，或以 <code>~/</code> 开头的路径。留空则使用 rein 数据目录。",
     "branchPrefix": "分支前缀",
     "branchPrefixHint": "守护进程生成的分支名以此开头。无效字符会变为连字符；末尾斜杠可省略。",
-    "saved": "已保存在这台机器上。",
+    "saved": "已保存在 {{computer}} 上。",
     "inUse": "使用中",
     "settled": "已了结",
     "offline": "离线",
@@ -1085,16 +1126,15 @@
       "kept_other": "保留 {{count}} 个对话工作区；请逐个移除。"
     },
     "otherConnection": {
-      "list": "此列表属于另一个连接。请先刷新。",
-      "settings": "这些设置属于另一个连接。请先重新加载。"
+      "list": "此列表属于另一个连接。请先刷新。"
     }
   },
   "proxy": {
     "lead": "将 {{host}} 上的 harness 通过一个端点、使用多个凭据进行路由。密钥保存在 {{host}} 上；此应用只知道密钥是否存在。",
-    "onHost": "（位于 {{host}}）",
     "profile": "配置",
     "noProfile": "还没有配置",
     "noProfileHint": "添加 CLIProxyAPI 实例的基础 URL 和它所需的密钥。rein 会在路由前先探测它。",
+    "staleProfiles": "无法再次读取 CLIProxyAPI 配置。这里显示的是上次读取的内容；探测和应用会等到重新读取成功后再进行。",
     "startDaemon": "请在能访问该代理的主机上启动守护进程。",
     "connection": "连接",
     "managementKey": "管理密钥",
@@ -1207,7 +1247,7 @@
     },
     "harness": {
       "title": "按 harness 覆盖",
-      "hint": "关闭表示 harness 使用自己的凭据。未开启的 harness 不会有任何变化。",
+      "hint": "使用访问密钥时，rein 会更新此电脑上 Codex、Claude Code 和 OpenCode 与其他工具共用的登录文件。关闭路由即可恢复原来的登录信息。Antigravity 和无密钥路由仅适用于 rein 启动的会话。",
       "routed": "已路由",
       "own": "自有凭据",
       "routeLabel": "通过 CLIProxyAPI 路由 {{harness}}",
@@ -1246,7 +1286,8 @@
       "failed": "失败",
       "cooldown": "冷却",
       "ready": "就绪"
-    }
+    },
+    "pageLead": "每台电脑的 harness 从哪里获取凭据：一个 CLIProxyAPI 端点，以及用于标题和提交信息的文本生成器。"
   },
   "textGeneration": {
     "title": "文本生成器",
@@ -1294,12 +1335,7 @@
     "whoWrites": "由谁撰写标题",
     "codingAgentHint": "Claude Code 会在一个空文件夹中无工具运行一次，然后退出。“跟随对话的智能体”会为 Claude Code 对话使用 Claude Code；Codex 对话保留首行标题或使用文本生成器。",
     "codingAgentLabel": "用于撰写标题的编码智能体",
-    "followThreadHint": "Claude Code 对话使用其自身；其他对话保留首行",
-    "generator": "生成器",
-    "generatorLabel": "用于撰写标题的文本生成器",
     "manageUnderProviders": "在“提供方”中添加或移除生成器。",
-    "addUnderProviders": "请先在“提供方”中添加生成器。",
-    "titleModelDefault": "默认使用生成器的模型",
     "summary": {
       "off": "标题为第一条提示词的第一行。",
       "claudeCode": "标题由 Claude Code 撰写一次。",
@@ -1468,6 +1504,10 @@
     "groupByProject": "按项目分组对话",
     "groupByProjectHint": "把活跃的对话放进各自项目的文件夹。已置顶的在文件夹上方，稍后提醒和已了结的在下方。此模式下没有“进行中”分区。",
     "groupByProjectNote": "仅对这台设备生效。默认关闭，侧边栏是一个列表。",
+    "threadMovesHeading": "移动对话",
+    "threadMoves": "在电脑之间移动对话",
+    "threadMovesHint": "允许 {{computer}} 发送和接收对话与 Git 更改。请在两台电脑上都启用此选项。",
+    "threadMovesOlder": "请更新 {{computer}} 上的 rein 以移动对话。",
     "threadGroups": "线程分组",
     "threadGroupsHint": "在侧边栏把目标相同的线程放在一起，可以跨项目、跨电脑。分叉会加入来源线程的分组。",
     "threadGroupsNote": "仅限这台电脑：{{computer}}。每台电脑都有自己的开关，所有设备都会跟随。关闭时，它的线程按普通线程列出，并保留分组，重新打开后恢复。",
@@ -1503,7 +1543,6 @@
   },
   "access": {
     "title": "共享与访问",
-    "offlineLead": "外部智能体会连接到这台机器。重新连接后可查看谁已连接并复制 MCP URL。",
     "lead": "让不是你启动的智能体与 rein 协作，并决定 rein 自身的工具在它运行的智能体中能做什么。",
     "outsideAgents": "外部智能体",
     "outsideAgentsHint": "将此 URL 添加到 Claude Code、Codex 或其他支持 OAuth 的 MCP 客户端。客户端登录一次；你在 rein 中为它选择级别。",
@@ -1593,7 +1632,8 @@
       "noPermission": "无权限",
       "alreadyUpdating": "正在更新",
       "onThatMachine": "请在那台机器上更新",
-      "reinstallService": "请在那台机器上运行 reind service install",
+      "olderDaemon": "版本太旧，无法从这里更新。请在那台机器上运行一次 reind update",
+      "desktopApp": "由那台机器上的 rein 应用更新",
       "devBuild": "开发版本",
       "loading": "尚未检查",
       "didNotApply": "更新未在那台机器上生效"
@@ -1631,7 +1671,21 @@
     "confirmMachineUnknown": "{{name}}",
     "confirmAction": "更新并重启",
     "confirmTitleContinue": "更新并重启？",
-    "confirmBodyContinue": "更新会重启 {{machines}} 上的 rein。正在运行的轮次会暂停，正在进行的 Harness 安装会停止。恢复后，大多数会自动继续，其余的会等你点按“继续”。"
+    "confirmBodyContinue": "更新会重启 {{machines}} 上的 rein。正在运行的轮次会暂停，正在进行的 Harness 安装会停止。恢复后，大多数会自动继续，其余的会等你点按“继续”。",
+    "harnessRun": {
+      "title": "全部更新后的智能体",
+      "problem": "{{machine}} 上的 {{harness}}：{{why}}",
+      "unresolved": "没有及时收到 {{machines}} 的回应，因此它们的智能体未更新。",
+      "thisMachine": "这台电脑",
+      "stillRunning": "全部更新停止等待时，{{machines}} 上的智能体工作仍在运行。",
+      "restartWaiting": "此应用的更新已就绪。看完这些后再重启。",
+      "hostFailed": "{{machines}} 上的 rein 未能更新，表格中说明了原因。",
+      "restartInstalls": "这台电脑上仍有智能体安装正在运行，重启会将其停止。",
+      "restartUnknown": "rein 无法确定这台电脑上正在运行什么。重启会停止任何正在运行的线程或智能体安装。",
+      "restartTurns": "这台电脑上有线程正在运行。重启前会先询问是否停止它们。",
+      "restart": "重启以更新",
+      "dismiss": "关闭"
+    }
   },
   "threadRows": {
     "title": "会话行",
@@ -1679,9 +1733,8 @@
   "projectConfig": {
     "title": "项目",
     "lead": "仓库可以提交一个 rein.json，包含操作、工作树设置和图标。每项设置使用找到的第一个值：此项目、此电脑、rein.json，然后是 rein 的默认值。",
-    "offline": "连接后即可查看此电脑的项目。",
     "unsupported": "请在 {{computer}} 上更新 rein 以使用 rein.json。",
-    "computer": "在 {{computer}} 上",
+    "computerDefaults": "所有项目",
     "computerHint": "适用于此电脑上的所有项目，除非项目单独设置。",
     "computerInherit": "使用各项目的 rein.json",
     "empty": "此电脑上还没有项目。",
@@ -1819,5 +1872,22 @@
       "updateAvailable": "有可用更新",
       "failed": "失败"
     }
+  },
+  "scope": {
+    "label": "设置对象",
+    "all": "所有电脑",
+    "together": "一起",
+    "oneComputer": "一台电脑",
+    "inUse": "使用中",
+    "offline": "离线",
+    "mixed": "不一致",
+    "skipped_other": "{{computers}} 未连接，保留各自的设置。",
+    "unreachable": "无法连接 {{computer}}。在它重新连接前，无法读取或更改它的设置。",
+    "outdated_other": "{{computers}} 需要更新才能使用这些设置，因此保留各自的设置。",
+    "notSaved_other": "未能在 {{computers}} 上保存",
+    "notReached": "当前未连接。",
+    "unreadable_other": "无法读取 {{computers}} 上的这些设置。更改仍会在那里尝试，失败时会指明。",
+    "readOnly_other": "{{computers}} 不允许此设备更改，因此保留自己的设置。",
+    "unused_other": "{{computers}} 不使用此项，因此保留自己的设置。"
   }
 }

@@ -2119,7 +2119,15 @@ stop_running_turns: boolean, } | { "type": "cancel_host_update",
 /**
  * The id of the preparation.
  */
-request_id: string, } | { "type": "list_acp_agents" } | { "type": "get_acp_agent", 
+request_id: string, } | { "type": "hold_installs_for_restart", 
+/**
+ * Chosen by the client; the release names it.
+ */
+hold_id: string, } | { "type": "release_install_hold", 
+/**
+ * The hold's id.
+ */
+hold_id: string, } | { "type": "list_acp_agents" } | { "type": "get_acp_agent", 
 /**
  * Instance id to read.
  */
@@ -2233,7 +2241,35 @@ title: string, } | { "type": "regenerate_thread_title",
 /**
  * Thread to retitle.
  */
-thread_id: ThreadId, } | { "type": "move_thread_to_project", 
+thread_id: ThreadId, } | { "type": "thread_move_options", 
+/**
+ * Conversation to move.
+ */
+thread_id: ThreadId, } | { "type": "move_thread_to_computer", 
+/**
+ * Conversation to move.
+ */
+thread_id: ThreadId, 
+/**
+ * Account machine id.
+ */
+computer: HostId, 
+/**
+ * Registered project there.
+ */
+project_id: string, } | { "type": "cancel_thread_move", 
+/**
+ * Conversation to keep.
+ */
+thread_id: ThreadId, 
+/**
+ * Attempt shown to the caller.
+ */
+move_id: string, } | { "type": "set_thread_moves_enabled", 
+/**
+ * Whether to allow new moves.
+ */
+enabled: boolean, } | { "type": "move_thread_to_project", 
 /**
  * Thread to move.
  */

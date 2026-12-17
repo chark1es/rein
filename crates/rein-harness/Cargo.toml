@@ -13,7 +13,9 @@ base64.workspace = true
 chrono.workspace = true
 futures.workspace = true
 hex.workspace = true
+rein-forge.workspace = true
 rein-protocol.workspace = true
+rein-resources.workspace = true
 rand.workspace = true
 reqwest = { workspace = true, features = ["stream", "query", "form"] }
 serde.workspace = true

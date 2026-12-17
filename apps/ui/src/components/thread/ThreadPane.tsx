@@ -14,6 +14,8 @@ import { TerminalPanel } from "@/components/shell/lazyPanes";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { toastClearance } from "@/components/ui/sonner";
 import { ThreadFindBar } from "@/features/threadFind/ThreadFindBar";
+import { ComputerMoveBanner } from "@/features/threads/ComputerMoveBanner";
+import { moveBlockReason } from "@/features/threads/computerMove";
 import { RestartContinueBar } from "@/features/threads/RestartContinueBar";
 import { AutoResumeCards } from "@/features/usage/AutoResumeCard";
 import { UsageFooter } from "@/features/usage/UsageFooter";
@@ -281,7 +283,16 @@ export function ThreadPane({ threadId }: { threadId: string }) {
     });
   const firstApproval = pendingApprovals[0];
   const hostName = host?.name ?? summary.host;
-  const rewindBlocked = rewindRefusal(summary, log, queued);
+  const moveReason = moveBlockReason(summary.computer_move);
+  const rewindBlocked = moveReason ?? rewindRefusal(summary, log, queued);
+  const composer = (
+    <>
+      {summary.computer_move ? (
+        <ComputerMoveBanner id={threadId} move={summary.computer_move} />
+      ) : null}
+      {!moveReason ? <Composer summary={summary} /> : null}
+    </>
+  );
 
   const main = (
     <main
@@ -477,7 +488,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
                   />
                 ) : null}
                 <GuestRequestCard threadId={threadId} />
-                <Composer summary={summary} />
+                {composer}
                 <UsageFooter threadId={threadId} />
               </>
             ) : (
@@ -486,9 +497,9 @@ export function ThreadPane({ threadId }: { threadId: string }) {
                 <RestartContinueBar summary={summary} />
                 <GuestRequestCard threadId={threadId} />
                 <ApprovalCard threadId={threadId} />
-                <Composer summary={summary} />
-                <ThreadContextBar summary={summary} host={host} />
-                <UsageFooter threadId={threadId} />
+                {composer}
+                {/* One row: where it runs, the stats and the branch. */}
+                {!moveReason ? <ThreadContextBar summary={summary} host={host} /> : null}
               </>
             )}
           </div>

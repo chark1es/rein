@@ -70,6 +70,9 @@ pub(crate) fn move_refusal(
 
 impl ThreadRecord {
     fn move_refusal(&self) -> Option<&'static str> {
+        if self.move_closed() {
+            return Some("This thread is moving or has moved.");
+        }
         move_refusal(
             self.active.is_some(),
             self.meta.queued.len(),
@@ -123,6 +126,7 @@ impl ThreadManager {
         };
         let (epoch, workspace, harness) = {
             let mut record = handle.lock().await;
+            record.check_move_open()?;
             if record.closed {
                 return Err(ManagerError::NotFound(format!(
                     "thread {thread_id} is closed"
@@ -659,6 +663,7 @@ impl Inner {
         record.meta.workspace_path = project_path.to_owned();
         // The thread no longer owns the checkout or chat folder it leaves.
         record.meta.chat = false;
+        record.meta.moves.project = None;
         record.meta.worktree = None;
         record.meta.worktree_identity = None;
         record.linked_worktree =

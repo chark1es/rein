@@ -29,8 +29,8 @@ use rein_core::{
     LifecycleSettings, ThreadEvent, ThreadState, apply_all, is_snoozed, needs_attention, tab_for,
 };
 use rein_harness::{
-    AttachmentRef, HarnessEvent, HarnessInstall, HarnessSession, LimitSignal, SessionSpec,
-    TransportCloseKind, UserInput, merge_transport_detail, most_specific_detail,
+    AttachmentRef, HarnessEvent, HarnessInstall, HarnessSession, SessionSpec, TransportCloseKind,
+    UserInput, merge_transport_detail, most_specific_detail,
 };
 use rein_meter::{LimitHit, MeterHub, TurnContext, TurnMeter};
 use rein_protocol::{
@@ -639,9 +639,11 @@ impl Drop for WorktreeRollback {
     }
 }
 
+mod context;
 mod extras;
 mod goals;
 mod groups;
+pub(crate) mod moves;
 mod native_scrub;
 mod native_tails;
 pub use extras::MAX_SIDE_QUESTION_CHARS;
@@ -756,15 +758,7 @@ pub struct ForkedThread {
 }
 
 /// One saved message of a conversation being imported.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ImportedThreadMessage {
-    /// Who authored it.
-    pub role: rein_protocol::MessageRole,
-    /// Text, already redacted.
-    pub text: String,
-    /// When it was written in the source conversation.
-    pub at: DateTime<Utc>,
-}
+pub use crate::journal::ImportedMessage as ImportedThreadMessage;
 
 /// A thread built from a saved conversation instead of a first prompt.
 #[derive(Clone, Debug)]
@@ -2245,6 +2239,23 @@ struct GoalControlTurn {
     wire: Vec<Event>,
 }
 
+/// Stop may promote a new prompt without changing the session generation.
+/// Each promoted turn gets its own full admission window.
+#[derive(Default)]
+struct AdmissionClock(Option<(TurnId, tokio::time::Instant)>);
+
+impl AdmissionClock {
+    fn elapsed(&mut self, turn: &TurnId, now: tokio::time::Instant) -> Duration {
+        if let Some((waiting, since)) = &self.0
+            && waiting == turn
+        {
+            return now.duration_since(*since);
+        }
+        self.0 = Some((turn.clone(), now));
+        Duration::ZERO
+    }
+}
+
 /// The thread's harness session, or the fact that one is being started.
 ///
 /// Every startup gets its own generation ([`ThreadRecord::session_gen`]). A
@@ -2527,17 +2538,10 @@ const REVOKED_GRANT_HINT: &str =
 /// in the middle of a prompt.
 struct TurnDispatch {
     turn_id: TurnId,
-    /// The prompt this turn will write once it is claimed.
-    ///
-    /// Interior mutability lets a failed native resume replace the plain
-    /// request with the same request behind a handoff of imported history,
-    /// still before any writer claims it.
-    input: std::sync::Mutex<UserInput>,
-    /// The request exactly as the person sent it, before any handoff block.
-    ///
-    /// A rate-limited write parks this, not the wrapped prompt, so a restart
-    /// rebuilds the handoff for its next delivery instead of wrapping it twice.
-    original_text: std::sync::Mutex<String>,
+    /// Always the unmodified request, even when a session needs a handoff.
+    input: UserInput,
+    /// History stays separate until the adapter chooses native or text delivery.
+    history: std::sync::Mutex<Option<crate::handoff::History>>,
     /// The switch generation the handoff was prepared for.
     ///
     /// Clearing the durable flag names this value: a write that accepted an
@@ -2601,6 +2605,10 @@ struct TurnDispatch {
     /// appends the block twice. Its accepted prompt is what clears the thread's
     /// durable `handoff_pending` flag.
     handoff_applied: AtomicBool,
+    /// Shared by direct write refusals and asynchronous failed turns.
+    recovered: AtomicBool,
+    /// A transport restart after recovery still belongs to the same notice.
+    recovery_noted: AtomicBool,
     /// The one memory deadline this turn has (ADR-087), set by whichever
     /// retrieval runs first: a fresh session's native instructions or the
     /// prompt's block. The other uses what is left of it, never a new one.
@@ -2803,10 +2811,7 @@ enum RecoveryOutcome {
 }
 
 /// What one turn's ended stream leaves behind, before settlement.
-///
-/// The turn id, the failure message, the retry hint, and whether a Stop owns
-/// the turn (so it ends interrupted rather than as a transport failure).
-type StreamEndTurn = (TurnId, &'static str, String, bool);
+type StreamEndTurn = (TurnId, TurnEnd);
 
 /// What retrying a failed imported native resume did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3066,11 +3071,10 @@ impl TurnDispatch {
         grant: Option<WorkGrant>,
     ) -> Self {
         let prompt_item_id = Some(user_item_id(&turn_id));
-        let original_text = input.text.clone();
         Self {
             turn_id,
-            input: std::sync::Mutex::new(input),
-            original_text: std::sync::Mutex::new(original_text),
+            input,
+            history: std::sync::Mutex::new(None),
             handoff_generation: AtomicU64::new(NO_SWITCH_GENERATION),
             ceiling,
             grant,
@@ -3082,6 +3086,8 @@ impl TurnDispatch {
             durable_attempt: AtomicU64::new(0),
             write_settled: tokio::sync::Notify::new(),
             handoff_applied: AtomicBool::new(false),
+            recovered: AtomicBool::new(false),
+            recovery_noted: AtomicBool::new(false),
             memory_deadline: std::sync::OnceLock::new(),
             prompt_item_id: std::sync::Mutex::new(prompt_item_id),
             #[cfg(test)]
@@ -3373,18 +3379,12 @@ impl TurnDispatch {
 
     /// The prompt, cloned for the one writer that claimed it.
     fn input(&self) -> UserInput {
-        self.input
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.input.clone()
     }
 
     /// The request as the person sent it, with no handoff block.
     fn original_text(&self) -> String {
-        self.original_text
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.input.text.clone()
     }
 
     /// Whether this turn's handoff generation was recorded.
@@ -3398,17 +3398,6 @@ impl TurnDispatch {
     /// Names the switch the prepared handoff belongs to.
     fn note_handoff_generation(&self, generation: u64) {
         self.handoff_generation.store(generation, Ordering::SeqCst);
-    }
-
-    /// Replaces the prompt text before any writer claims it.
-    ///
-    /// Used when a native resume failed and the turn must fall back to a
-    /// handoff of the imported history. The attachments stay as they were.
-    fn replace_text(&self, text: String) {
-        self.input
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .text = text;
     }
 }
 
@@ -4277,6 +4266,7 @@ impl ThreadRecord {
         let working = rein_core::working_with_grace(state, now, settings);
         let snoozed = is_snoozed(state, now);
         ThreadSummary {
+            computer_move: self.meta.moves.outgoing.clone(),
             thread_id: self.meta.thread_id.clone(),
             parent_thread_id: self.meta.parent_thread_id.clone(),
             host: self.meta.host.clone(),
@@ -4291,17 +4281,7 @@ impl ThreadRecord {
             chat: self.meta.chat,
             start_id: self.meta.start_id.clone(),
             workspace_path: self.meta.workspace_path.clone(),
-            project_path: self
-                .meta
-                .imported
-                .as_ref()
-                .and_then(|imported| imported.project_path.clone())
-                .or_else(|| {
-                    self.meta
-                        .forked_from
-                        .as_ref()
-                        .and_then(|forked| forked.project_path.clone())
-                }),
+            project_path: self.meta.project_path(),
             forked_from: self.meta.forked_from.as_ref().map(|forked| ForkRef {
                 thread_id: forked.thread_id.clone(),
                 turn_id: forked.turn_id.clone(),
@@ -4523,9 +4503,10 @@ impl ThreadRecord {
     /// journaled messages, which is the one copy rein keeps.
     fn handoff_block(
         &self,
-        request: &str,
-        history: &[&crate::journal::ImportedMessage],
-    ) -> Option<String> {
+        input: &UserInput,
+        recovery: bool,
+        history: &[(usize, &crate::journal::ImportedMessage)],
+    ) -> Option<crate::handoff::History> {
         let rewound = matches!(
             self.meta.pending_rewind,
             Some(rein_protocol::PendingRewind::Handoff)
@@ -4533,19 +4514,46 @@ impl ThreadRecord {
         if !self.needs_history_handoff() {
             return None;
         }
-        let kind = if rewound {
+        let kind = if recovery {
+            crate::handoff::HandoffKind::Recovery
+        } else if rewound {
             crate::handoff::HandoffKind::Rewound
         } else {
             self.handoff_kind()
         };
-        let messages: Vec<crate::handoff::HandoffMessage<'_>> = history
+        let messages: Vec<_> = history
             .iter()
-            .map(|message| crate::handoff::HandoffMessage {
-                role: message.role,
-                text: &message.text,
+            .map(|&(position, message)| {
+                (
+                    position,
+                    crate::handoff::HandoffMessage {
+                        role: message.role,
+                        text: &message.text,
+                    },
+                )
             })
             .collect();
-        crate::handoff::build_for(kind, &messages, crate::handoff::budget_from_env(), request)
+        let mut room = crate::handoff::room(
+            self.resolved_context_window(),
+            &input.text,
+            input.attachments.iter().map(|a| &a.media_type),
+        )
+        .ok()?;
+        let budget = crate::handoff::budget_from_env();
+        // Recovery's allowance is for history alone. room already charged
+        // the intact request and its attachments against the model window.
+        let budget = if recovery {
+            budget
+        } else {
+            budget.saturating_sub(input.text.len())
+        };
+        room.history = room.history.min(budget);
+        crate::handoff::select_numbered(
+            kind,
+            &messages,
+            room,
+            self.meta.harness == HarnessKind::Codex,
+        )
     }
 
     /// Which origin supplies this thread's handoff.
@@ -4553,7 +4561,9 @@ impl ThreadRecord {
     /// A fork has its own heading; an import, and a thread that switched
     /// harness, carry the imported shape.
     fn handoff_kind(&self) -> crate::handoff::HandoffKind {
-        if self.meta.forked_from.is_some() {
+        if self.meta.moves.project.is_some() && self.meta.switch_generation == 0 {
+            crate::handoff::HandoffKind::Moved
+        } else if self.meta.forked_from.is_some() {
             crate::handoff::HandoffKind::Forked
         } else {
             crate::handoff::HandoffKind::Imported
@@ -4651,6 +4661,12 @@ impl ThreadRecord {
     /// yet. It is not "running" but it is still work the old harness owns, so
     /// only a parked prompt or a session startup describes it; both are refused.
     fn switch_refusal(&self) -> Option<(&'static str, &'static str)> {
+        if self.move_closed() {
+            return Some((
+                "This thread is moving or has moved.",
+                "Open it on the other computer.",
+            ));
+        }
         let parked = self.meta.parked.is_some();
         crate::provider_switch::refusal(
             self.active.is_some() && !parked,
@@ -5339,6 +5355,16 @@ impl ThreadRecord {
     fn next_session_gen(&mut self) -> u64 {
         self.session_gen = self.session_gen.saturating_add(1);
         self.session_gen
+    }
+
+    /// An unconfirmed native injection cannot be retried on this session.
+    /// Fence both its live handle and the id used to resume it after restart.
+    fn retire_injected_session(&mut self, generation: u64) -> Option<SharedSession> {
+        let detached = self.detach_session(generation)?;
+        self.meta.resume_id = None;
+        self.meta.agent_fingerprint = None;
+        self.meta.handoff_pending = true;
+        Some(detached)
     }
 
     /// Removes the live session when the slot still holds `generation`, and
@@ -6224,12 +6250,12 @@ impl ThreadRecord {
                     return None;
                 }
             };
-            Some((
-                active.turn_id.clone(),
-                message,
-                hint.to_owned(),
-                interrupted,
-            ))
+            let end = if interrupted {
+                TurnEnd::new(TurnStatus::Interrupted, Usage::default())
+            } else {
+                TurnEnd::transport_failed(message.into(), Some(hint.to_owned()), true)
+            };
+            Some((active.turn_id.clone(), end))
         })
     }
 
@@ -6400,6 +6426,17 @@ fn journaled_item_at(item: &crate::journal::JournaledItem) -> Option<DateTime<Ut
 }
 
 impl ThreadManager {
+    pub(crate) fn workload_family(&self, id: &ThreadId) -> ThreadId {
+        let parent = self
+            .inner
+            .family_parents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .cloned();
+        self.inner.family_root(id, parent.as_ref())
+    }
+
     /// Opens the manager and restores durable thread projections.
     pub async fn open(
         journal: Arc<dyn Journal>,
@@ -7599,9 +7636,9 @@ impl ThreadManager {
     /// Whether a turn is in flight for this thread.
     ///
     /// True from the moment `begin_turn` runs until the record completes and
-    /// clears it. This is independent of the agent state: a failed or denied
-    /// tool call sets `AgentState::Error` while the turn keeps running, so a
-    /// caller asking "could this thread still write?" must ask both.
+    /// clears it. This is independent of the agent state: a harness error can
+    /// set `AgentState::Error` while the turn keeps running, so a caller
+    /// asking "could this thread still write?" must ask both.
     pub async fn turn_in_flight(&self, thread_id: &ThreadId) -> bool {
         let Ok(handle) = self.inner.handle(thread_id).await else {
             return false;
@@ -7746,6 +7783,21 @@ impl ThreadManager {
         let handle = self.inner.handle(thread_id).await.ok()?;
         let record = handle.lock().await;
         Some(record.waits.current().to_vec())
+    }
+
+    /// The same visible, delivered transcript a handoff numbers, after rewind cuts.
+    pub(crate) async fn readable_history(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<Vec<crate::journal::ImportedMessage>, ManagerError> {
+        self.inner.handle(thread_id).await?;
+        Ok(self
+            .inner
+            .journaled_history(thread_id)
+            .await?
+            .into_iter()
+            .map(|entry| entry.message)
+            .collect())
     }
 
     /// How many user messages are waiting behind the running turn.
@@ -8566,6 +8618,7 @@ impl ThreadManager {
             group: None,
             goal: None,
             goal_controls: Vec::new(),
+            moves: Default::default(),
         };
         meta.worktree_identity =
             crate::worktrees::git::linked_identity(std::path::Path::new(&meta.workspace_path));
@@ -8786,7 +8839,6 @@ impl ThreadManager {
         let source_path = request.source_path.clone();
         let claim_path = source_path.clone();
         let source_key = request.source_key.clone();
-        let branch = crate::fs::git::branch(std::path::Path::new(&workspace_path));
         let meta = ThreadMeta {
             thread_id: thread_id.clone(),
             parent_thread_id: None,
@@ -8839,8 +8891,34 @@ impl ThreadManager {
             group: None,
             goal: None,
             goal_controls: Vec::new(),
+            moves: Default::default(),
         };
-        let mut state = ThreadState::new(created_at);
+        self.commit_history(
+            meta,
+            request.messages,
+            last_active,
+            source_key,
+            claim_path,
+            false,
+        )
+        .await
+    }
+
+    /// The source claim, transcript, settings and placement are one journal
+    /// transaction for both local imports and computer moves.
+    async fn commit_history(
+        &self,
+        meta: ThreadMeta,
+        messages: Vec<crate::journal::ImportedMessage>,
+        last_active: DateTime<Utc>,
+        source_key: String,
+        claim_path: String,
+        pinned: bool,
+    ) -> Result<bool, ManagerError> {
+        let now = self.now();
+        let thread_id = meta.thread_id.clone();
+        let branch = crate::fs::git::branch(Path::new(&meta.workspace_path));
+        let mut state = ThreadState::new(meta.created_at);
         state.last_activity = last_active;
         state.last_event_at = last_active;
         state.phase = rein_core::Phase::Completed {
@@ -8853,18 +8931,29 @@ impl ThreadManager {
         // importer does the same). Both facts are stored events, so a restart
         // keeps them. rein places it, not the person, so the settle is
         // `auto` and the summary never reports a move by hand.
-        let import_domain = vec![
-            ThreadEvent::Settled {
-                settled_at: last_active,
-                auto: true,
-                migrated: false,
-                at: now,
-            },
-            ThreadEvent::Visited { at: now },
-        ];
+        let import_domain = if meta.moves.project.is_some() {
+            let mut events = vec![ThreadEvent::Visited { at: now }];
+            if pinned {
+                events.push(ThreadEvent::Pinned {
+                    order_key: None,
+                    at: now,
+                });
+            }
+            events
+        } else {
+            vec![
+                ThreadEvent::Settled {
+                    settled_at: last_active,
+                    auto: true,
+                    migrated: false,
+                    at: now,
+                },
+                ThreadEvent::Visited { at: now },
+            ]
+        };
         let state = apply_all(state, &import_domain);
-        let mut wire = Vec::with_capacity(request.messages.len() + 1);
-        for message in &request.messages {
+        let mut wire = Vec::with_capacity(messages.len() + 1);
+        for message in &messages {
             let turn_id = TurnId::new_uuid_v7();
             let role = match message.role {
                 MessageRole::User => "user",
@@ -8980,12 +9069,12 @@ impl ThreadManager {
         let Some(seqs) = seqs else {
             return Ok(false);
         };
-        self.inner.broadcast(&thread_id, &wire, &seqs);
         self.inner
             .threads
             .lock()
             .await
             .insert(thread_id.as_str().to_owned(), handle);
+        self.inner.broadcast(&thread_id, &wire, &seqs);
         Ok(true)
     }
 
@@ -9147,15 +9236,7 @@ impl ThreadManager {
             ));
         };
         let last_active = item_times.last().copied().unwrap_or(created_at);
-        let project_path = meta
-            .imported
-            .as_ref()
-            .and_then(|imported| imported.project_path.clone())
-            .or_else(|| {
-                meta.forked_from
-                    .as_ref()
-                    .and_then(|forked| forked.project_path.clone())
-            });
+        let project_path = meta.project_path();
         // A native fork copies the provider's own conversation, including the
         // tool work rein never journaled. How far it can reach is the adapter's
         // own fact: Claude Code copies the whole session, so only its newest
@@ -9251,6 +9332,7 @@ impl ThreadManager {
             group: None,
             goal: None,
             goal_controls: Vec::new(),
+            moves: Default::default(),
         };
         let mut state = ThreadState::new(created_at);
         state.last_activity = last_active;
@@ -9626,6 +9708,7 @@ impl ThreadManager {
         }
         let handle = self.inner.handle(thread_id).await?;
         let mut record = handle.lock().await;
+        record.check_move_open()?;
         record.meta.title = title.to_owned();
         record.meta.title_source = TitleSource::Renamed;
         // A regenerated title still being written lost to this name.
@@ -9654,6 +9737,7 @@ impl ThreadManager {
         let _rewind = self.inner.rewind_lock.lock().await;
         let handle = self.inner.handle(thread_id).await?;
         let mut record = handle.lock().await;
+        record.check_move_open()?;
         if record.closed {
             return Err(ManagerError::NotFound(format!(
                 "thread {thread_id} is closed"
@@ -10575,7 +10659,8 @@ impl ThreadManager {
 
         if mode == SendMode::Steer {
             let active = {
-                let record = handle.lock().await;
+                let mut record = handle.lock().await;
+                self.before_move_send(&mut record).await?;
                 if record.closed {
                     return Err(ManagerError::NotFound(format!(
                         "thread {thread_id} is closed"
@@ -10955,6 +11040,7 @@ impl ThreadManager {
         }
 
         let mut record = handle.lock().await;
+        self.before_move_send(&mut record).await?;
         if record.closed {
             return Err(ManagerError::NotFound(format!(
                 "thread {thread_id} is closed"
@@ -11079,6 +11165,7 @@ impl ThreadManager {
         let switch_lock = handle.lock().await.switch_lock.clone();
         let _switch = switch_lock.lock().await;
         record = handle.lock().await;
+        self.before_move_send(&mut record).await?;
         if record.closed {
             return Err(ManagerError::NotFound(format!(
                 "thread {thread_id} is closed"
@@ -13348,6 +13435,7 @@ impl ThreadManager {
     pub async fn unpin_thread(&self, thread_id: &ThreadId) -> Result<ThreadSummary, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
         let mut record = handle.lock().await;
+        record.check_move_open()?;
         if !record.state.pinned() {
             return Ok(record.summary(&self.inner.options.settings, self.now()));
         }
@@ -13367,6 +13455,7 @@ impl ThreadManager {
         check_order_key(&order_key)?;
         let handle = self.inner.handle(thread_id).await?;
         let mut record = handle.lock().await;
+        record.check_move_open()?;
         if !record.state.pinned() {
             return Err(ManagerError::Conflict(format!(
                 "thread {thread_id} is not pinned"
@@ -13455,6 +13544,7 @@ impl ThreadManager {
         let summary = {
             let handle = self.inner.handle(thread_id).await?;
             let mut record = handle.lock().await;
+            record.check_move_open()?;
             let now = self.now();
             let state = &record.state;
             let mut domain = Vec::new();
@@ -13527,7 +13617,7 @@ impl ThreadManager {
                 continue;
             };
             let mut record = handle.lock().await;
-            if !section.holds(&record.state) {
+            if record.move_closed() || !section.holds(&record.state) {
                 continue;
             }
             let at = self.now();
@@ -13747,6 +13837,12 @@ impl ThreadManager {
     ) -> Result<ThreadSummary, ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
         let mut record = handle.lock().await;
+        if domain
+            .iter()
+            .any(|event| matches!(event, ThreadEvent::Pinned { .. }))
+        {
+            record.check_move_open()?;
+        }
         self.inner
             .emit(&mut record, domain, Vec::new())
             .await
@@ -14119,6 +14215,7 @@ impl ThreadManager {
             levels_unknown,
         ) = {
             let record = handle.lock().await;
+            record.check_move_open()?;
             (
                 record.meta.harness,
                 ThreadSettings::of(&record.meta),
@@ -15785,7 +15882,12 @@ impl Inner {
         }
         let inner = Arc::clone(self);
         tokio::spawn(async move {
-            let result = service.thread_title(&prompt, &workspace, harness).await;
+            // Only top-level threads are eligible for a generated title.
+            let result = rein_harness::agent_process::in_family(
+                thread_id.to_string(),
+                service.thread_title(&prompt, &workspace, harness),
+            )
+            .await;
             match result {
                 Ok(title) => inner.apply_generated_title(&thread_id, title).await,
                 // Titles were turned off after the job started: still nothing
@@ -17185,8 +17287,40 @@ impl Inner {
         // Which turn each sent user message belongs to, so a rewind can cut the
         // gathered history at exactly the edited prompt.
         let mut prompts: Vec<(String, TurnId)> = Vec::new();
+        // Keep one slot per stream. A completion replaces its deltas, while a
+        // process interrupted before completing still leaves its visible text.
+        let mut streams: HashMap<(TurnId, String), usize> = HashMap::new();
+        let mut outcomes: HashMap<(TurnId, String), usize> = HashMap::new();
         for wire in events {
-            match wire.event {
+            let (turn_id, item_id, role, text, at) = match wire.event {
+                Event::ThreadRewound { before_item_id, .. } => {
+                    let cut = prompts
+                        .iter()
+                        .find(|(item_id, _)| item_id == &before_item_id)
+                        .and_then(|(_, turn)| ranks.get(turn).copied());
+                    if let Some(cut) = cut {
+                        prompts.retain(|(_, turn)| ranks.get(turn).is_some_and(|rank| *rank < cut));
+                        entries.retain(|(rank, _)| *rank < cut);
+                        // The cut may have shifted indices of earlier turns.
+                        streams.clear();
+                        outcomes.clear();
+                    }
+                    continue;
+                }
+                Event::MessageDelta {
+                    turn_id,
+                    item_id,
+                    text,
+                    ..
+                } => {
+                    let key = (turn_id.clone(), item_id.clone());
+                    if let Some(&index) = streams.get(&key) {
+                        entries[index].1.message.text.push_str(&text);
+                        continue;
+                    }
+                    streams.insert(key, entries.len());
+                    (turn_id, item_id, MessageRole::Assistant, text, fallback)
+                }
                 Event::ItemCompleted {
                     item:
                         Item::Message {
@@ -17198,45 +17332,62 @@ impl Inner {
                     turn_id,
                     at,
                     ..
-                } if !pending.contains(&item_id) => {
-                    let rank = *ranks.entry(turn_id.clone()).or_insert_with(|| {
-                        let rank = next_rank;
-                        next_rank += 1;
-                        rank
-                    });
-                    if role == MessageRole::User {
-                        prompts.push((item_id.clone(), turn_id.clone()));
+                } if role != MessageRole::System && !pending.contains(&item_id) => {
+                    if role == MessageRole::Assistant
+                        && let Some(index) = streams.remove(&(turn_id.clone(), item_id.clone()))
+                    {
+                        if !text.is_empty() {
+                            entries[index].1.message.text = text;
+                        }
+                        continue;
                     }
-                    entries.push((
-                        rank,
-                        HistoryMessage {
-                            turn_id,
-                            item_id,
-                            message: crate::journal::ImportedMessage {
-                                role,
-                                text,
-                                at: at.unwrap_or(fallback),
-                            },
-                        },
-                    ));
+                    (turn_id, item_id, role, text, at.unwrap_or(fallback))
                 }
-                Event::ThreadRewound { before_item_id, .. } => {
-                    // The edited message and everything after it left the
-                    // thread, so a later handoff must not bring them back. A
-                    // kept turn whose reply arrived after the edited prompt was
-                    // journaled stays: the cut is by delivered turn, not by
-                    // message arrival.
-                    let cut = prompts
-                        .iter()
-                        .find(|(item_id, _)| item_id == &before_item_id)
-                        .and_then(|(_, turn)| ranks.get(turn).copied());
-                    if let Some(cut) = cut {
-                        prompts.retain(|(_, turn)| ranks.get(turn).is_some_and(|rank| *rank < cut));
-                        entries.retain(|(rank, _)| *rank < cut);
+                Event::ToolCall {
+                    turn_id, tool_call, ..
+                }
+                | Event::ItemCompleted {
+                    turn_id,
+                    item: Item::ToolCall { tool_call, .. },
+                    ..
+                } => {
+                    let Some(text) =
+                        crate::handoff::activity(&tool_call, self.redactor.get().map(Arc::as_ref))
+                    else {
+                        continue;
+                    };
+                    let key = (turn_id.clone(), tool_call.tool_call_id.clone());
+                    if let Some(&index) = outcomes.get(&key) {
+                        entries[index].1.message.text = text;
+                        continue;
                     }
+                    outcomes.insert(key, entries.len());
+                    (
+                        turn_id,
+                        tool_call.tool_call_id,
+                        MessageRole::System,
+                        text,
+                        tool_call.completed_at.unwrap_or(fallback),
+                    )
                 }
-                _ => {}
+                _ => continue,
+            };
+            let rank = *ranks.entry(turn_id.clone()).or_insert_with(|| {
+                let rank = next_rank;
+                next_rank += 1;
+                rank
+            });
+            if role == MessageRole::User {
+                prompts.push((item_id.clone(), turn_id.clone()));
             }
+            entries.push((
+                rank,
+                HistoryMessage {
+                    turn_id,
+                    item_id,
+                    message: crate::journal::ImportedMessage { role, text, at },
+                },
+            ));
         }
         // A stable sort keeps arrival order inside one turn, so a queued
         // prompt never jumps ahead of the reply it queued behind.
@@ -17625,13 +17776,28 @@ impl Inner {
             // adapter never demonstrably took goes back to the queue; a
             // delivered one is dropped so the restart cannot send it twice.
             let recovered = record.recover_claimed_messages();
+            // Nothing was allowed to publish on the peer before confirming.
+            if !record.meta.moves.confirming
+                && let Some(attempt) = record.meta.moves.outgoing.as_mut()
+                && matches!(
+                    attempt.phase,
+                    rein_protocol::MovePhase::Pending | rein_protocol::MovePhase::Departing
+                )
+            {
+                attempt.phase = rein_protocol::MovePhase::Failed {
+                    reason: rein_protocol::MoveFailure::Interrupted,
+                };
+                self.emit(&mut record, vec![], vec![]).await?;
+            }
 
             // An imported or forked conversation that never ran shows its
             // agent as finished, and the sidebar sorts it by the newest
             // message it contains, not by the moment rein wrote the thread.
             // Its placement (Settled for an import, Active for a fork) is a
             // stored event, so nothing else is restored here.
-            if (record.meta.imported.is_some() || record.meta.forked_from.is_some())
+            if (record.meta.imported.is_some()
+                || record.meta.forked_from.is_some()
+                || record.meta.moves.project.is_some())
                 && record.state.turn_count == 0
                 && !record.state.phase.is_active()
             {
@@ -18423,14 +18589,20 @@ impl Inner {
     /// used.
     async fn start_native_fork(
         &self,
+        family: String,
         harness: Arc<dyn rein_harness::Harness>,
         spec: rein_harness::SessionSpec,
         snapshot: Option<rein_harness::InstanceSnapshot>,
         deadline: tokio::time::Instant,
     ) -> Result<Box<dyn rein_harness::HarnessSession>, StartFailure> {
         let kind = harness.kind();
-        let mut task =
-            tokio::spawn(async move { harness.start_session_with(spec, snapshot).await });
+        let mut task = tokio::spawn(async move {
+            rein_harness::agent_process::in_family(
+                family,
+                harness.start_session_with(spec, snapshot),
+            )
+            .await
+        });
         match tokio::time::timeout_at(deadline, &mut task).await {
             Ok(Ok(Ok(session))) => Ok(session),
             Ok(Ok(Err(error))) => Err(StartFailure::Failed(error)),
@@ -18633,6 +18805,58 @@ impl Inner {
         if let Some(mut retiring) = retiring {
             let _ =
                 tokio::time::timeout(RETIRING_SESSION_WAIT, retiring.wait_for(|done| *done)).await;
+        }
+        // Keep the durable turn in its startup slot under host pressure.
+        // No fork window, MCP token, session lock or process is held while
+        // waiting. A Stop, restart or shutdown still invalidates this claim.
+        use rein_harness::resources::{Admission, session_pressure};
+        if session_pressure().admission(Duration::ZERO) == Admission::Wait {
+            tracing::warn!(%thread_id, "waiting for workload CPU or memory capacity");
+            let mut clock = AdmissionClock::default();
+            loop {
+                // Read system counters outside the record lock. Only decide
+                // whether this turn timed out after rechecking its identity.
+                let pressure = session_pressure();
+                let mut record = handle.lock().await;
+                if record.closed
+                    || self.closed.load(Ordering::Relaxed)
+                    || !record.session.is_starting(generation)
+                {
+                    return;
+                }
+                let Some(turn_id) = record
+                    .active
+                    .as_ref()
+                    .map(|active| active.dispatch.turn_id.clone())
+                else {
+                    record.session = SessionSlot::None;
+                    return;
+                };
+                let waited = clock.elapsed(&turn_id, tokio::time::Instant::now());
+                match pressure.admission(waited) {
+                    Admission::Start => break,
+                    Admission::Wait => {
+                        drop(record);
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
+                    }
+                    Admission::LowMemory => {
+                        record.session = SessionSlot::None;
+                        let end = TurnEnd::failed(
+                            "Rein waited 15 seconds for memory. This turn did not start.".into(),
+                            Some(
+                                "Close other workloads or free memory, then retry the message."
+                                    .into(),
+                            ),
+                            true,
+                        );
+                        self.settle_turn_locked(&mut record, &turn_id, end).await;
+                        drop(record);
+                        self.spawn_advance(handle);
+                        return;
+                    }
+                }
+            }
         }
         // A fork's one native attempt is decided when the fork is made, and
         // re-checked here, at its first start: a native fork is a copy of the
@@ -18973,8 +19197,13 @@ impl Inner {
         // here, and the startup waits for it after writing the prompt.
         let mut fork_confirmation: Option<tokio::sync::watch::Sender<bool>> = None;
         let mut fork_confirmed: Option<tokio::sync::watch::Receiver<bool>> = None;
+        let family = {
+            let record = handle.lock().await;
+            self.family_root(&thread_id, record.meta.parent_thread_id.as_ref())
+                .to_string()
+        };
         let started = if native_attempt {
-            self.start_native_fork(harness, spec, snapshot, fork_copy_deadline)
+            self.start_native_fork(family, harness, spec, snapshot, fork_copy_deadline)
                 .await
                 .inspect(|_| {
                     let (confirm, confirmed) = tokio::sync::watch::channel(false);
@@ -18982,10 +19211,12 @@ impl Inner {
                     fork_confirmed = Some(confirmed);
                 })
         } else {
-            harness
-                .start_session_with(spec, snapshot)
-                .await
-                .map_err(StartFailure::Failed)
+            rein_harness::agent_process::in_family(
+                family,
+                harness.start_session_with(spec, snapshot),
+            )
+            .await
+            .map_err(StartFailure::Failed)
         };
         let mut native_memory = None;
         let session = match started {
@@ -19221,6 +19452,12 @@ impl Inner {
             let learned = self.learned_context_window(record.meta.harness, &record.meta.model);
             if let Some(window) = learned.or(context_window) {
                 record.context_window = Some(window);
+            }
+            if turn.recovered.load(Ordering::SeqCst)
+                && record.dispatch_for(&turn.turn_id).is_some()
+                && !turn.recovery_noted.swap(true, Ordering::SeqCst)
+            {
+                self.note_context_recovery(&mut record, &turn).await;
             }
             let inner = Arc::clone(self);
             let pump_handle = handle.clone();
@@ -19748,9 +19985,11 @@ impl Inner {
         turn_id: &TurnId,
         claimed_generation: u64,
         session: &SharedSession,
-        message: String,
-        limit: Option<LimitSignal>,
+        error: rein_harness::HarnessError,
+        native_history: bool,
     ) {
+        let message = error.to_string();
+        let limit = error.limit().cloned();
         let (dead, stderr_tail) = {
             let session = session.lock().await;
             (session.is_closed(), session.stderr_tail())
@@ -19810,6 +20049,7 @@ impl Inner {
                 // and a stopped prompt is never replayed on a fresh session.
                 // The trace the turn produced stays with it.
                 if dead
+                    && !native_history
                     && limit
                         .as_ref()
                         .is_some_and(|signal| signal.reset_at.is_some())
@@ -19847,6 +20087,7 @@ impl Inner {
                     return;
                 }
                 if dead
+                    && !native_history
                     && limit
                         .as_ref()
                         .is_some_and(|signal| signal.reset_at.is_some())
@@ -20232,7 +20473,12 @@ impl Inner {
                     at: now,
                 });
             }
-            if dead
+            if native_history {
+                // The provider may have committed the history even when the
+                // injection timed out or turn/start subsequently failed.
+                // Settlement persists this fence before a retry can start.
+                detached = record.retire_injected_session(claimed_generation);
+            } else if dead
                 && record.session.is_live(session)
                 && let Some(generation) = record.session.generation()
             {
@@ -20370,8 +20616,10 @@ impl Inner {
         // can put the whole worktree back. Capturing it costs a whole-tree git
         // write per turn, so it only runs while the Labs switch is on: a turn
         // sent while the switch was off has no checkpoint and can only rewind
-        // its conversation.
-        if self.file_rewind.load(std::sync::atomic::Ordering::SeqCst)
+        // its conversation. A recovery may already have changed files. Preserve
+        // the original pre-turn checkpoint across the retry.
+        if !dispatch.recovered.load(Ordering::SeqCst)
+            && self.file_rewind.load(std::sync::atomic::Ordering::SeqCst)
             && let Some(store) = self.snapshots.get().cloned()
         {
             let checkpoint = {
@@ -20551,10 +20799,28 @@ impl Inner {
         // and passed the check above.
         let mut input = dispatch.input();
         let attachments = input.attachments.len();
-        if let Some(prepared) = &memory {
-            input.text = rein_memory::render::with_prompt(&prepared.block, &input.text);
+        let history = dispatch
+            .history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut native_history = false;
+        let sent = async {
+            if let Some(history) = history {
+                // Only a definite method-not-found response rules out a
+                // provider-side change. Keep the fence through turn/start.
+                native_history = true;
+                if !guard.inject_history(&history.0).await? {
+                    native_history = false;
+                    input.text = crate::handoff::with_request(&history.inline(), &input.text);
+                }
+            }
+            if let Some(prepared) = &memory {
+                input.text = rein_memory::render::with_prompt(&prepared.block, &input.text);
+            }
+            guard.send_tagged(input, Some(&prompt_tag)).await
         }
-        let sent = guard.send_tagged(input, Some(&prompt_tag)).await;
+        .await;
         drop(write_ticket);
         drop(guard);
         match sent {
@@ -20672,6 +20938,42 @@ impl Inner {
                 }
             }
             Err(error) => {
+                if let rein_harness::HarnessError::Protocol { message, .. } = &error
+                    && rein_harness::is_context_overflow(message)
+                {
+                    let mut record = handle.lock().await;
+                    match self
+                        .recover_context(&mut record, generation, &dispatch)
+                        .await
+                    {
+                        Ok(true) => {
+                            drop(record);
+                            dispatch.note_write_settled();
+                            let _ = session.lock().await.shutdown().await;
+                            self.spawn_session(handle);
+                            return;
+                        }
+                        Err(reason) => {
+                            let detached = if native_history {
+                                record.retire_injected_session(generation)
+                            } else {
+                                None
+                            };
+                            let end = TurnEnd::failed(reason.into(), None, false);
+                            let settled = self.settle_turn_locked(&mut record, &turn_id, end).await;
+                            drop(record);
+                            if let Some(detached) = detached {
+                                let _ = detached.lock().await.shutdown().await;
+                            }
+                            dispatch.note_write_settled();
+                            if settled {
+                                self.spawn_advance(handle);
+                            }
+                            return;
+                        }
+                        Ok(false) => {}
+                    }
+                }
                 // Only a definite pre-write refusal means the prompt never
                 // reached the adapter; a timeout or a dead transport after the
                 // write keeps `sending`, so a restart shows the text as
@@ -20686,7 +20988,6 @@ impl Inner {
                 // Only the adapter's typed limit may arm a resume: an arbitrary
                 // transport text that happens to mention a limit (an HTTP 413
                 // payload limit, say) is an ordinary failed turn.
-                let limit = error.limit().cloned();
                 // The generation this write claimed is captured now: a later
                 // detach empties the slot, and a limit on the failed write still
                 // belongs to the session that reported it.
@@ -20695,8 +20996,8 @@ impl Inner {
                     &turn_id,
                     generation,
                     &session,
-                    error.to_string(),
-                    limit,
+                    error,
+                    native_history,
                 )
                 .await;
                 // Whatever the adapter reported before this failure cannot be
@@ -20883,7 +21184,6 @@ impl Inner {
             return;
         }
         dispatch.note_handoff_applied();
-        let request = dispatch.input().text;
         // A queued message has no transcript row until it is its own turn, and
         // a prompt a provider has not accepted is left out by its pending
         // marker, so the request's own item is the one this delivery must skip.
@@ -20891,14 +21191,16 @@ impl Inner {
         if let Some(item_id) = dispatch.prompt_item_id() {
             excluded.insert(item_id);
         }
-        let messages: Vec<&crate::journal::ImportedMessage> = history
-            .iter()
-            .filter(|entry| entry.turn_id != dispatch.turn_id && !excluded.contains(&entry.item_id))
-            .map(|entry| &entry.message)
+        let recovery = dispatch.recovered.load(Ordering::SeqCst);
+        let messages: Vec<_> = crate::handoff::numbered(&history)
+            .filter(|(_, entry)| {
+                (recovery || entry.turn_id != dispatch.turn_id)
+                    && !excluded.contains(&entry.item_id)
+            })
+            .map(|(position, entry)| (position, &entry.message))
             .collect();
-        if let Some(block) = record.handoff_block(&request, &messages) {
-            dispatch.replace_text(crate::handoff::with_request(&block, &request));
-        }
+        *dispatch.history.lock().unwrap_or_else(|e| e.into_inner()) =
+            record.handoff_block(&dispatch.input, recovery, &messages);
     }
 
     /// Records the acceptance of `attempt`'s prompt, and the handoff clear that
@@ -21292,6 +21594,9 @@ impl Inner {
         // The stream ended inside a text window; the merged text is applied
         // first, then the end.
         let mut ended = false;
+        // A provider may retry an error itself. Only its failed completion
+        // confirms an overflow, after any final usage and background reports.
+        let mut overflow: Option<(Arc<TurnDispatch>, String, bool)> = None;
         let mut closing = self.closing.subscribe();
         loop {
             // Text gathered in this iteration, applied even when the manager
@@ -22231,14 +22536,23 @@ impl Inner {
                             }
                         }
                     }
+                    // A failed or denied tool call is part of the turn, not a
+                    // failure of the thread: the agent reads the result and
+                    // carries on, as in T3. Only the turn's own outcome (or a
+                    // harness error) can mark the thread failed.
                     let desired = match tool_call.status {
                         ToolCallStatus::Running => AgentState::RunningTool,
-                        ToolCallStatus::Completed => AgentState::Thinking,
-                        ToolCallStatus::Failed | ToolCallStatus::Denied => AgentState::Error,
+                        ToolCallStatus::Completed
+                        | ToolCallStatus::Failed
+                        | ToolCallStatus::Denied => AgentState::Thinking,
                     };
+                    // A call no turn owns (a late update after the turn
+                    // settled) keeps its card but changes nothing else, as
+                    // with late text: a thread that finished must not start
+                    // working again with nothing running.
                     // Under a raised hand the progress stays underneath:
                     // the thread keeps showing that it needs the person.
-                    if record.state.shows_progress(desired) {
+                    if record.active.is_some() && record.state.shows_progress(desired) {
                         domain.push(ThreadEvent::AgentStateChanged {
                             state: desired,
                             at: now,
@@ -22508,6 +22822,42 @@ impl Inner {
                     .await;
                 }
                 HarnessEvent::TurnCompleted { status, usage } => {
+                    if let Some((dispatch, message, retryable)) = overflow.take()
+                        && status == TurnStatus::Failed
+                        && record
+                            .active
+                            .as_ref()
+                            .is_some_and(|active| Arc::ptr_eq(&active.dispatch, &dispatch))
+                    {
+                        let (message, retryable) = match self
+                            .recover_context(&mut record, generation, &dispatch)
+                            .await
+                        {
+                            Ok(true) => {
+                                drop(record);
+                                let _ = session.lock().await.shutdown().await;
+                                self.spawn_session(handle);
+                                return;
+                            }
+                            Ok(false) => (message, retryable),
+                            Err(reason) => (reason.into(), false),
+                        };
+                        if let Some(active) = record.active.as_mut() {
+                            active.failed = true;
+                        }
+                        self.emit(
+                            &mut record,
+                            vec![ThreadEvent::FailureRaised { at: now }],
+                            vec![Event::Error {
+                                thread_id: Some(thread_id.clone()),
+                                message,
+                                hint: None,
+                                retryable,
+                            }],
+                        )
+                        .await
+                        .ok();
+                    }
                     if record.active.is_none() {
                         // Another path already settled this turn (a Stop, a
                         // failed write, a dead session). A late harness
@@ -22778,6 +23128,16 @@ impl Inner {
                     }
                 }
                 HarnessEvent::Error { message, retryable } => {
+                    if record.session.is_live(&session)
+                        && let Some(active) = record.active.as_ref()
+                        && active.dispatch.is_on_the_wire()
+                        && !active.provider
+                        && !active.provider_inside
+                        && rein_harness::is_context_overflow(&message)
+                    {
+                        overflow = Some((Arc::clone(&active.dispatch), message, retryable));
+                        continue;
+                    }
                     // Every harness error is its own row. Only the tagged
                     // writer death below shares a row with the daemon's failed
                     // prompt write, so a buffered diagnostic can never take
@@ -22960,7 +23320,18 @@ impl Inner {
             // advance, because replacing the session would just repeat the same
             // death forever. If the session belonged to an earlier turn, this
             // one is still waiting for a session and gets one fresh startup.
-            let turn = record.stream_end_turn(generation, &hint);
+            let mut turn = record.stream_end_turn(generation, &hint);
+            // No failed completion followed the refusal. Preserve its detail
+            // in the one settlement row, only for the dispatch that raised it.
+            if let Some((dispatch, message, retryable)) = overflow
+                && let Some((id, end)) = &mut turn
+                && end.status == TurnStatus::Failed
+                && record
+                    .dispatch_for(id)
+                    .is_some_and(|active| Arc::ptr_eq(&active, &dispatch))
+            {
+                *end = TurnEnd::failed(message, None, retryable);
+            }
             // A death reported between turns has no settlement to wait for, so
             // its held report is published here as the session's one row. Only
             // this pump's own generation is finalized: another generation's
@@ -23062,12 +23433,12 @@ impl Inner {
         self.release_fork_copy(&fork_id, generation).await;
         let has_turn = turn.is_some();
         let settled = match turn {
-            Some((turn_id, message, hint, interrupted)) => {
+            Some((turn_id, end)) => {
                 // Detach and settlement are one lock scope. A delivery that
                 // saw the empty slot in between would otherwise start a
                 // replacement and write the prompt before this turn is
                 // marked failed, running a turn that never can.
-                let end = if interrupted {
+                if end.status == TurnStatus::Interrupted {
                     // A Stop owns this turn: it ends interrupted, not as a
                     // failure. The death the transport reported behind the
                     // Stop is incidental (the agent went away while its
@@ -23076,10 +23447,7 @@ impl Inner {
                     // the report carried was applied on its own event and
                     // keeps its schedule.
                     record.take_transport_report(&turn_id);
-                    TurnEnd::new(TurnStatus::Interrupted, Usage::default())
-                } else {
-                    TurnEnd::transport_failed(message.into(), Some(hint), true)
-                };
+                }
                 self.settle_turn_locked(record, &turn_id, end).await
             }
             None => {
@@ -26018,10 +26386,12 @@ mod restore_probe_tests {
 
 #[cfg(test)]
 mod tests {
+    mod context;
     mod extras;
     mod goals;
     mod groups;
     mod lifecycle;
+    mod moves;
     mod peer_grants;
     mod restart_resume;
     mod secrets;
@@ -26034,6 +26404,20 @@ mod tests {
     use crate::harnesses::StaticHarnessCatalog;
     use crate::journal::SqliteJournal;
     use crate::text_generation::{TextGeneration, TextGenerationError};
+
+    #[test]
+    fn a_promoted_turn_gets_its_own_admission_deadline() {
+        let mut clock = AdmissionClock::default();
+        let start = tokio::time::Instant::now();
+        let first = TurnId::new("first");
+        let next = TurnId::new("next");
+        assert_eq!(clock.elapsed(&first, start), Duration::ZERO);
+        let late = Duration::from_millis(14900);
+        assert_eq!(clock.elapsed(&first, start + late), late);
+        let promoted = start + Duration::from_secs(15);
+        assert_eq!(clock.elapsed(&next, promoted), Duration::ZERO);
+        assert_eq!(clock.elapsed(&next, promoted + late), late);
+    }
 
     /// Spawns `work` and returns when it is parked on the thread's record lock.
     ///
@@ -27984,6 +28368,7 @@ mod tests {
             started_at,
             completed_at: None,
             stats: None,
+            is_command: None,
             mcp_app: None,
         };
         let harness = FakeHarness::with_session_scripts(vec![vec![
@@ -32811,6 +33196,7 @@ mod tests {
             started_at,
             completed_at: None,
             stats: None,
+            is_command: None,
             mcp_app: None,
         };
         harness_events.emit(HarnessEvent::ToolCall {
@@ -41584,6 +41970,7 @@ mod tests {
                     started_at,
                     completed_at: None,
                     stats: None,
+                    is_command: None,
                     mcp_app: None,
                 },
             },
@@ -41896,6 +42283,7 @@ mod tests {
                         started_at,
                         completed_at: None,
                         stats: None,
+                        is_command: None,
                         mcp_app: None,
                     },
                 })
@@ -42521,6 +42909,7 @@ mod tests {
             started_at,
             completed_at: None,
             stats: None,
+            is_command: None,
             mcp_app: None,
         };
         injector.emit(HarnessEvent::ToolCall {
@@ -45521,6 +45910,7 @@ mod tests {
                 started_at,
                 completed_at: None,
                 stats: None,
+                is_command: None,
                 mcp_app: None,
             },
         };
@@ -45605,6 +45995,7 @@ mod tests {
                 started_at,
                 completed_at: None,
                 stats: None,
+                is_command: None,
                 mcp_app: None,
             },
         };
@@ -45814,6 +46205,161 @@ mod tests {
                 return;
             }
         }
+    }
+
+    /// A failed or denied tool call is a result the agent reads and carries
+    /// on from, as in T3: the thread keeps working, shows no failure and asks
+    /// for nothing while its turn runs. The card itself still says so.
+    ///
+    /// The script ends on the failed call, so nothing after it could put the
+    /// state back: the summary read once the card is out is the state that
+    /// call left, and no summary published on the way may say Error.
+    #[tokio::test]
+    async fn a_failed_or_denied_tool_call_does_not_mark_the_thread_failed() {
+        for status in [ToolCallStatus::Failed, ToolCallStatus::Denied] {
+            let workspace = tempfile::tempdir().expect("tempdir");
+            let tool = |status| rein_protocol::ToolCall {
+                tool_call_id: "tool-1".into(),
+                name: "Bash".into(),
+                status,
+                summary: "exit 1".into(),
+                input: None,
+                output: Some("grep: no matches".into()),
+                started_at: chrono::Utc::now(),
+                completed_at: (status != ToolCallStatus::Running).then(chrono::Utc::now),
+                stats: None,
+                is_command: None,
+                mcp_app: None,
+            };
+            // The turn never completes, so the summary is read mid-turn.
+            let harness = FakeHarness::with_events(vec![
+                HarnessEvent::TextDelta {
+                    text: "running the command".into(),
+                },
+                HarnessEvent::ToolCall {
+                    tool_call: tool(ToolCallStatus::Running),
+                },
+                HarnessEvent::ToolCall {
+                    tool_call: tool(status),
+                },
+            ]);
+            let host = HostId::new("host_test");
+            let manager = open_test_manager(harness, host.clone()).await;
+            let mut events = manager.subscribe();
+            let created = manager
+                .create_thread(new_thread(host, workspace.path(), "first"))
+                .await
+                .expect("create");
+
+            loop {
+                match next_event(&mut events).await.event {
+                    Event::ThreadUpserted(summary) if summary.thread_id == created.thread_id => {
+                        assert_ne!(
+                            summary.agent_state,
+                            AgentState::Error,
+                            "a {status:?} tool call published the thread as failed"
+                        );
+                    }
+                    Event::ToolCall { tool_call, .. } if tool_call.status == status => break,
+                    _ => {}
+                }
+            }
+
+            // The pump applies the call's state in the same step that
+            // publishes its card; wait out the summary it publishes after.
+            let mut summary = manager
+                .thread_summary(&created.thread_id)
+                .await
+                .expect("summary");
+            for _ in 0..50 {
+                if summary.agent_state != AgentState::RunningTool {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                summary = manager
+                    .thread_summary(&created.thread_id)
+                    .await
+                    .expect("summary");
+            }
+            assert_eq!(
+                summary.agent_state,
+                AgentState::Thinking,
+                "a {status:?} tool call left the thread at {:?}",
+                summary.agent_state
+            );
+            assert!(
+                !summary.needs_attention,
+                "a {status:?} tool call asked for attention"
+            );
+            assert!(
+                manager.turn_in_flight(&created.thread_id).await,
+                "the turn keeps running"
+            );
+            let _ = manager.interrupt(&created.thread_id).await;
+        }
+    }
+
+    /// Tool updates that arrive after their turn settled (a running report,
+    /// then its failure) keep their cards but do not set the finished thread
+    /// working again.
+    #[tokio::test]
+    async fn a_late_tool_result_does_not_restart_a_finished_thread() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let late = |status| rein_protocol::ToolCall {
+            tool_call_id: "tool-late".into(),
+            name: "Bash".into(),
+            status,
+            summary: "exit 1".into(),
+            input: None,
+            output: None,
+            started_at: chrono::Utc::now(),
+            completed_at: (status != ToolCallStatus::Running).then(chrono::Utc::now),
+            stats: None,
+            is_command: None,
+            mcp_app: None,
+        };
+        let harness = FakeHarness::with_events(vec![
+            HarnessEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                usage: Usage::default(),
+            },
+            HarnessEvent::ToolCall {
+                tool_call: late(ToolCallStatus::Running),
+            },
+            HarnessEvent::ToolCall {
+                tool_call: late(ToolCallStatus::Failed),
+            },
+        ]);
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mut events = manager.subscribe();
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .expect("create");
+        loop {
+            if let Event::ToolCall { tool_call, .. } = next_event(&mut events).await.event
+                && tool_call.tool_call_id == "tool-late"
+                && tool_call.status == ToolCallStatus::Failed
+            {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let summary = manager
+            .thread_summary(&created.thread_id)
+            .await
+            .expect("summary");
+        assert_eq!(
+            summary.agent_state,
+            AgentState::Done,
+            "a late tool result moved the finished thread to {:?}",
+            summary.agent_state
+        );
+        assert!(
+            !manager.working_without_grace(&created.thread_id).await,
+            "the finished thread reads as busy"
+        );
     }
 
     #[tokio::test]
@@ -52369,6 +52915,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn handoff_keeps_partial_work_once_and_only_compact_tool_outcomes() {
+        let manager = open_test_manager(FakeHarness::new(), HostId::new("host_test")).await;
+        let thread_id = ThreadId::new("th_partial");
+        let turn_id = TurnId::new("turn_partial");
+        let delta = |id: &str, text: &str| Event::MessageDelta {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            item_id: id.into(),
+            text: text.into(),
+        };
+        let tool = |status| Event::ToolCall {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            tool_call: rein_protocol::ToolCall {
+                tool_call_id: "tool".into(),
+                name: "Bash".into(),
+                status,
+                input: Some(serde_json::json!({"state":"raw_state"})),
+                output: Some(format!("discard {}\nexit 7", "界".repeat(1000))),
+                summary: "cargo test".into(),
+                started_at: manager.now(),
+                completed_at: None,
+                stats: None,
+                is_command: None,
+                mcp_app: None,
+            },
+        };
+        let message = |role, text: &str| Event::ItemCompleted {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            item: Item::Message {
+                role,
+                item_id: "first".into(),
+                text: text.into(),
+                attachments: vec![rein_protocol::Attachment {
+                    id: rein_protocol::AttachmentId::from_content(b"file"),
+                    name: "old-file.png".into(),
+                    mime: "image/png".into(),
+                    size: 4,
+                    local_path: "/unrelated/old-file.png".into(),
+                }],
+            },
+            at: None,
+        };
+        let events = [
+            delta("first", "unfinished"),
+            message(MessageRole::Assistant, "finished"),
+            message(MessageRole::System, "private reasoning"),
+            tool(ToolCallStatus::Running),
+            tool(ToolCallStatus::Failed),
+            tool(ToolCallStatus::Failed),
+            delta("second", "partial "),
+            delta("second", "work"),
+        ];
+        manager
+            .inner
+            .journal
+            .append_wire(&thread_id, &events)
+            .await
+            .unwrap();
+        let history = manager.inner.journaled_history(&thread_id).await.unwrap();
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].message.text, "finished");
+        let outcome = &history[1].message.text;
+        assert!(outcome.len() < 450 && outcome.contains("failed") && outcome.ends_with("exit 7"));
+        assert!(
+            !outcome.contains("raw_state")
+                && !outcome.contains("discard")
+                && !outcome.contains('\n')
+        );
+        assert_eq!(history[2].message.text, "partial work");
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn a_handoff_orders_messages_by_delivered_turn_not_arrival() {
         let manager = open_test_manager(FakeHarness::new(), HostId::new("host_test")).await;
         let thread_id = ThreadId::new("th_handoff_order");
@@ -53606,6 +54227,7 @@ mod tests {
             started_at: chrono::Utc::now(),
             completed_at: Some(chrono::Utc::now()),
             stats: None,
+            is_command: None,
             mcp_app: None,
         };
         let plan = vec![rein_protocol::PlanStep {

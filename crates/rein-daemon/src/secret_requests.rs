@@ -1000,7 +1000,7 @@ fn owner_only_sddl(user_sid: &str, folder: bool) -> String {
 }
 
 #[cfg(windows)]
-mod windows_acl {
+pub(crate) mod windows_acl {
     //! Owner-only access control lists, set explicitly; any failure is an
     //! error, so nothing is written under a permission rein did not set.
 
@@ -1065,7 +1065,7 @@ mod windows_acl {
 
     /// Replaces `path`'s access list with one that admits only the current
     /// user, and blocks inherited entries.
-    pub(super) fn restrict(path: &Path, folder: bool) -> io::Result<()> {
+    pub(crate) fn restrict(path: &Path, folder: bool) -> io::Result<()> {
         let sddl = super::owner_only_sddl(&current_user_sid()?, folder);
         let sddl = wide(std::ffi::OsStr::new(&sddl));
         let path = wide(path.as_os_str());

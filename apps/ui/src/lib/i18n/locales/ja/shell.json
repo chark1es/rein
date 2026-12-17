@@ -168,6 +168,9 @@
     "confirmTitle": "再起動してアップデートしますか？",
     "confirmBody_other": "{{count, number}} 件のスレッドが実行中です。再起動するとそのターンは停止し、rein は {{version}} で再起動します。",
     "confirmBodyUnknown": "このコンピューターで実行中のエージェントは停止し、rein は {{version}} で再起動します。",
+    "confirmBodyInstalls_other": "このコンピューターで {{count, number}} 件のエージェントのインストールが実行中です。再起動すると途中で停止し、rein は {{version}} で再起動します。",
+    "confirmAlsoInstalls_other": "このコンピューターでは {{count, number}} 件のエージェントのインストールも実行中です。再起動すると途中で停止し、自動では再開しません。",
+    "confirmMaybeInstalls": "実行中のエージェントのインストールやアップデートも途中で停止し、自動では再開しません。",
     "confirmAction": "再起動",
     "confirmBodyContinue_other": "{{count, number}} 件のスレッドが実行中です。rein の再起動中は一時停止します。{{version}} では、ほとんどは自動で続行し、残りは「続行」を押すまで待機します。"
   },
@@ -493,6 +496,11 @@
     "savedFromLine": "{{time}} に保存したスレッドを表示中",
     "retrying": "再試行中",
     "lineBreak": "、",
+    "toast": {
+      "title": "{{name}} に再接続できません",
+      "titleUnnamed": "コンピューターに再接続できません",
+      "stillTrying": "rein は再試行を続けています"
+    },
     "actions": {
       "retry": "今すぐ再試行",
       "signIn": "サインイン",
@@ -719,5 +727,18 @@
     "noDistros": "WSL ディストリビューションがインストールされていないため、代わりに Windows で rein を起動しました。",
     "distroMissing": "WSL ディストリビューション {{distro}} が見つからないため、代わりに Windows で rein を起動しました。",
     "startFailed": "WSL ディストリビューション {{distro}} で rein を起動できなかったため（{{detail}}）、代わりに Windows で rein を起動しました。"
+  },
+  "harnessPill": {
+    "updating": "{{harness}} をアップデート中…",
+    "installing": "{{harness}} をインストール中…",
+    "several": "エージェントをアップデート中…",
+    "updated": "{{harness}} をアップデートしました",
+    "upToDate": "{{harness}} は最新です",
+    "installed": "{{harness}} をインストールしました",
+    "updateFailed": "{{harness}} のアップデートに失敗しました",
+    "installFailed": "{{harness}} のインストールに失敗しました",
+    "open": "設定 → Harness を開く",
+    "stillOutdated": "{{harness}} はまだアップデートが必要です",
+    "lost": "{{harness}} の状況がわからなくなりました"
   }
 }

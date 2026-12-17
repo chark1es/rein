@@ -1,5 +1,5 @@
 //! Persisted WSL settings, per-distro port allocation, and WSL-only selection
-//! rules (ADR-164).
+//! rules (ADR-179).
 //!
 //! Every rule here is pure and tested on all platforms.
 

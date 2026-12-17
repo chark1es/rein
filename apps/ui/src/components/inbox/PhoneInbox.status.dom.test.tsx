@@ -66,30 +66,16 @@ describe("the phone inbox's connection line per reason (ADR-092)", () => {
     expect(details).toContain("Reasonauth_expired");
   });
 
-  it("says this device is offline with no action and no stale last error", () => {
+  it("shows no bar while rein reconnects on its own, whatever the reason (ADR-160)", async () => {
     onLine = false;
     show({ error: clientProto("internal", "noAnswer") });
-    expect(screen.getByRole("status").textContent).toBe(
-      "This device is offline, showing saved threads",
-    );
-    expect(screen.queryByRole("button", { name: "Retry now" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Details" }));
-    const details = screen.getByRole("region", { name: "Connection details" }).textContent;
-    expect(details).toContain("Reasonnetwork");
-    expect(details).not.toContain("Last error");
-  });
-
-  it("gives a relay restart its quiet grace before naming it", async () => {
+    expect(screen.queryByRole("status")).toBeNull();
+    cleanup();
+    onLine = true;
     vi.useFakeTimers();
-    show({
-      downSince: Date.now(),
-      lastClose: { code: 1012, reason: "relay_restarting" },
-    });
+    show({ downSince: Date.now(), lastClose: { code: 1012, reason: "relay_restarting" } });
+    await act(() => vi.advanceTimersByTimeAsync(5_000));
     expect(screen.queryByRole("status")).toBeNull();
-    await act(() => vi.advanceTimersByTimeAsync(3_500));
-    expect(screen.queryByRole("status")).toBeNull();
-    await act(() => vi.advanceTimersByTimeAsync(600));
-    expect(screen.getByRole("status").textContent).toBe("Reconnecting to atlas, retrying");
-    expect(screen.getByRole("button", { name: "Retry now" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Retry now" })).toBeNull();
   });
 });

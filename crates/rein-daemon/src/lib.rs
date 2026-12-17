@@ -96,6 +96,7 @@ pub mod supervisor;
 pub mod terminal;
 pub mod text_generation;
 pub mod thread_lifecycle;
+mod thread_move_git;
 pub mod thread_search;
 pub mod thread_starts;
 pub mod thread_waits;
@@ -172,6 +173,7 @@ pub fn init_tracing(log_level: &str) {
 pub async fn run(config: Config, command: Command) -> anyhow::Result<()> {
     match command {
         Command::Serve => daemon::serve(config).await,
+        Command::RestartWatch(args) => host_update::in_place::watch_main(args).await,
         Command::Token { rotate } => {
             let tokens = TokenStore::new(&config.data_dir);
             let token = if rotate {

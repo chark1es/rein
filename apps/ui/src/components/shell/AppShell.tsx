@@ -40,6 +40,7 @@ import {
 } from "@/components/shell/lazyPanes";
 import { OfflineBanner } from "@/components/shell/OfflineBanner";
 import { PhoneNav } from "@/components/shell/PhoneNav";
+import { PhoneReconnectToast } from "@/components/shell/ReconnectToast";
 import { ShellSplit } from "@/components/shell/ShellSplit";
 import { Sidebar, SidebarRail } from "@/components/shell/Sidebar";
 import { WindowControls } from "@/components/shell/WindowControls";
@@ -232,7 +233,8 @@ function ShellLayout() {
         <DemoBanner />
         <NewDeviceNotice />
         <WslFallbackNotice />
-        {surface ? <OfflineBanner /> : null}
+        {surface ? <OfflineBanner needsPersonOnly /> : null}
+        {noComputer ? null : <PhoneReconnectToast />}
         <AppUpdateRestartDialog />
         <McpApprovalCard />
         <div className="q-ph-content flex min-h-0 flex-1 flex-col">

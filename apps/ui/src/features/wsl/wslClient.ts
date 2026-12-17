@@ -1,5 +1,5 @@
 /**
- * Direct loopback client for an installed WSL distribution's `reind` (ADR-164).
+ * Direct loopback client for an installed WSL distribution's `reind` (ADR-179).
  *
  * Each WSL distribution listens on its own dedicated loopback port
  * (`127.0.0.1:47801..47899`), forwarded by WSL2 to Windows. Connecting directly

@@ -340,7 +340,7 @@ pub fn install(config: &Config, force: bool, explicit_data_dir: bool) -> Result<
 }
 
 /// Like [`install`], additionally honoring an explicit `--bind`/`REIN_BIND`
-/// when writing a systemd unit (ADR-164: per-distro WSL ports).
+/// when writing a systemd unit (ADR-179: per-distro WSL ports).
 pub fn install_with_bind(
     config: &Config,
     force: bool,
@@ -1859,7 +1859,7 @@ pub fn render_systemd_unit(binary: &Path, data_dir: &Path) -> String {
 }
 
 /// Renders the shipped systemd unit with this executable, data directory and
-/// listen address (ADR-164: per-distro WSL ports).
+/// listen address (ADR-179: per-distro WSL ports).
 pub fn render_systemd_unit_with_bind(binary: &Path, data_dir: &Path, bind: SocketAddr) -> String {
     let mut rendered = String::with_capacity(SYSTEMD_TEMPLATE.len() + 128);
     let bind_text = bind.to_string();

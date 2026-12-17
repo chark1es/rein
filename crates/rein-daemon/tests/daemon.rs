@@ -47,6 +47,8 @@ struct TestDaemon {
     task: JoinHandle<anyhow::Result<()>>,
     /// The running daemon's host inventory, where the harness kept it.
     hosts: Option<Arc<rein_daemon::hosts::HostInventory>>,
+    /// The running daemon's harness install admission, where kept.
+    installs: Option<Arc<rein_daemon::harness_versions::MachineInstalls>>,
 }
 
 impl TestDaemon {
@@ -75,8 +77,7 @@ struct RefusingRunner;
 impl rein_harness::UpdateRunner for RefusingRunner {
     async fn run(
         &self,
-        _program: &str,
-        _args: &[String],
+        _command: &rein_harness::UpdateCommand,
         _on_line: &(dyn Fn(rein_harness::UpdateLine) + Send + Sync),
     ) -> Result<i32, String> {
         Err("tests never run a real update".to_owned())
@@ -202,6 +203,7 @@ async fn boot_at(
         builder.with_harness(Arc::new(harness))
     };
     let daemon = builder.build().await.expect("build daemon");
+    let installs = daemon.harness_installs();
     let token = TokenStore::new(&token_dir)
         .load()
         .expect("read token")
@@ -225,6 +227,7 @@ async fn boot_at(
         shutdown: Some(shutdown),
         task,
         hosts: Some(hosts),
+        installs: Some(installs),
     }
 }
 
@@ -427,6 +430,7 @@ impl Client {
                 | ServerFrame::DeviceStreamEnded { .. }
                 | ServerFrame::DevicesEnabled { .. }
                 | ServerFrame::ThreadGroupsChanged { .. }
+                | ServerFrame::ThreadMovesChanged { .. }
                 | ServerFrame::Watermark { .. } => {}
             }
         }
@@ -2412,6 +2416,7 @@ async fn restored_threads_replay_after_a_daemon_restart() {
         shutdown: Some(shutdown),
         task,
         hosts: None,
+        installs: None,
     };
 
     let host = host_id_for(&first_daemon).await;
@@ -2449,6 +2454,7 @@ async fn restored_threads_replay_after_a_daemon_restart() {
         shutdown: Some(shutdown),
         task,
         hosts: None,
+        installs: None,
     };
 
     let mut client = Client::connect(&second_daemon).await;
@@ -4206,7 +4212,11 @@ async fn harness_versions_list_every_harness_and_treat_offline_as_unknown() {
         .await
         .expect("list harness versions")
     {
-        ResponseBody::HarnessVersions { harnesses } => {
+        ResponseBody::HarnessVersions {
+            harnesses,
+            installs_running,
+        } => {
+            assert_eq!(installs_running, Some(0), "nothing installs");
             assert_eq!(harnesses.len(), 4);
             // The offline registry is "unknown" for every row, not an error.
             assert!(harnesses.iter().all(|row| row.latest.is_none()));
@@ -4219,6 +4229,52 @@ async fn harness_versions_list_every_harness_and_treat_offline_as_unknown() {
         }
         other => panic!("unexpected harness versions response: {other:?}"),
     }
+
+    // GPT r3 verification: the count is the machine's real one.
+    let installs = daemon.installs.clone().expect("kept");
+    let ticket = installs.admit().expect("open");
+    let running = |response| match response {
+        ResponseBody::HarnessVersions {
+            installs_running, ..
+        } => installs_running,
+        other => panic!("unexpected harness versions response: {other:?}"),
+    };
+    assert_eq!(
+        running(
+            client
+                .request(ClientRequest::ListHarnessVersions)
+                .await
+                .expect("list")
+        ),
+        Some(1)
+    );
+
+    // ADR-161: the desktop app's restart holds installs. Refused while one
+    // runs; once none does it closes admission until it is released.
+    let hold = |id: &str| ClientRequest::HoldInstallsForRestart { hold_id: id.into() };
+    assert_eq!(
+        client.request(hold("h1")).await.expect("hold"),
+        ResponseBody::InstallHold {
+            held: false,
+            installs_running: 1
+        }
+    );
+    drop(ticket);
+    assert_eq!(
+        client.request(hold("h1")).await.expect("hold"),
+        ResponseBody::InstallHold {
+            held: true,
+            installs_running: 0
+        }
+    );
+    assert!(installs.admit().is_err(), "closed for the restart");
+    client
+        .request(ClientRequest::ReleaseInstallHold {
+            hold_id: "h1".into(),
+        })
+        .await
+        .expect("release");
+    assert!(installs.admit().is_ok(), "open again");
 
     // Codex is not registered in this daemon, so there is nothing to update.
     let error = client
@@ -4774,6 +4830,7 @@ async fn a_restart_rehydrates_the_summary_resume_target() {
         shutdown: Some(shutdown),
         task,
         hosts: None,
+        installs: None,
     };
 
     let mut client = Client::connect(&second).await;
@@ -6890,6 +6947,7 @@ async fn boot_with_forge_account(forge_base: &str) -> (TestDaemon, tempfile::Tem
             shutdown: Some(shutdown),
             task,
             hosts: None,
+            installs: None,
         },
         dir,
     )

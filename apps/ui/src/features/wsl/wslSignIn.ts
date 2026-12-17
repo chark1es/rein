@@ -1,5 +1,5 @@
 /**
- * Passwordless account sign-in for WSL distributions (ADR-096, ADR-164).
+ * Passwordless account sign-in for WSL distributions (ADR-096, ADR-179).
  *
  * Reuses `createComputerSignIn` so every WSL distribution whose `reind` the
  * desktop reaches over loopback is signed in to the person's rein-connect

@@ -1,4 +1,4 @@
-//! WSL management for the Windows desktop shell (ADR-164).
+//! WSL management for the Windows desktop shell (ADR-179).
 //!
 //! Owns:
 //! - Bounded WSL detection and distribution listing (`parse`, `runner`)

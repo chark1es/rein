@@ -9,6 +9,7 @@
  * delete-all still answer, everything else says memory is off.
  */
 import { useSyncExternalStore } from "react";
+import type { ScopedResource } from "@/features/settingsScope/resource";
 import type {
   Event,
   Memory,
@@ -24,6 +25,7 @@ import type {
   MemoryReviewDecision,
   MemoryRevision,
   MemoryScopeKind,
+  MemorySettings,
   MemorySettingsUpdate,
   MemorySettingsView,
   MemoryStats,
@@ -31,6 +33,7 @@ import type {
   ProtoError,
   ResponseBody,
 } from "@/gen";
+import type { ReinClient } from "@/lib/client/client";
 import { clientSource, toProtoError } from "@/lib/client/errors";
 import { getClient, getState, onClientChange } from "@/lib/store/appStore";
 
@@ -603,3 +606,39 @@ export function stopMemoryEvents(): void {
   unsubscribeClient?.();
   unsubscribeClient = null;
 }
+
+/** A computer's memory settings with the projects they apply to (ADR-159). */
+export type ScopedMemorySettings = MemorySettings & {
+  editable: boolean;
+  projects: MemoryProject[];
+};
+
+function memoryView(body: ResponseBody): ScopedMemorySettings {
+  const view = expect(body, "memory_settings").settings;
+  return { ...view.settings, editable: view.editable, projects: view.projects };
+}
+
+/** Sends one memory request through a given computer's client. */
+export async function sendMemoryTo(
+  client: ReinClient,
+  request: MemoryRequest,
+): Promise<ResponseBody> {
+  if (requester) return requester(request);
+  return (await client.request({ type: "memory", request })) as ResponseBody;
+}
+
+/**
+ * Memory settings as Settings edits them: together on every computer in
+ * scope. The projects and storage are each computer's own.
+ */
+export const memorySettingsResource: ScopedResource<ScopedMemorySettings> = {
+  id: "memory-settings",
+  // Sends only the changed fields: no fresh read needed first.
+  partial: true,
+  supported: () => true,
+  read: async (client) => memoryView(await sendMemoryTo(client, { type: "get_settings" })),
+  write: async (client, _next, patch) => {
+    const { editable: _editable, projects: _projects, ...update } = patch;
+    return memoryView(await sendMemoryTo(client, { type: "set_settings", update }));
+  },
+};

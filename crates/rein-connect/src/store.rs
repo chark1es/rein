@@ -230,7 +230,7 @@ pub struct MachineRow {
     pub updated_at: DateTime<Utc>,
 }
 
-/// Combined authorisation result for a relay `Open` frame (ADR-163).
+/// Combined authorisation result for a relay `Open` frame (ADR-178).
 #[derive(Debug, Clone, FromRow)]
 pub struct RelayOpenAuth {
     /// Owning user id of the target machine.
@@ -2330,7 +2330,7 @@ impl Store {
 
     /// Authorises a relay `Open` in one database round-trip: checks that the
     /// machine exists, whether `device_id` may reach it, and whether the target
-    /// (and optional calling daemon's own) machine host is enabled (ADR-163).
+    /// (and optional calling daemon's own) machine host is enabled (ADR-178).
     pub async fn authorize_relay_open(
         &self,
         user_id: Uuid,

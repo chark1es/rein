@@ -638,7 +638,7 @@ export class SecureTransport implements Transport {
       }
 
       // Overlap relay URL minting with async secret-storage reads when a remote
-      // machine already advertises a relay path (ADR-163).
+      // machine already advertises a relay path (ADR-178).
       if (this.options.remote && this.options.mintRelayUrl) {
         const latest = this.options.remote.latestPaths?.() ?? null;
         const candidatePaths = latest && latest.length > 0 ? latest : this.options.remote.paths;

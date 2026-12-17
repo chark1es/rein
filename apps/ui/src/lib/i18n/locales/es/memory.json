@@ -3,6 +3,7 @@
   "new": "Nueva memoria",
   "search": "Buscar en la memoria",
   "retry": "Reintentar",
+  "backToSettings": "Ajustes de memoria",
   "more": "Mostrar más",
   "pinned": "Fijada",
   "loading": "Cargando la memoria",
@@ -259,7 +260,8 @@
     "switch": "Memoria entre harnesses",
     "hint": "rein guarda notas breves del trabajo de tus agentes y pasa las relevantes al siguiente turno, lo ejecute el harness que lo ejecute.",
     "offNote": "Desactivada: los agentes no reciben memorias, las herramientas de memoria se ocultan y la página Memoria se cierra. Las memorias guardadas se conservan hasta que las elimines en Ajustes → Memoria.",
-    "onNote": "Activada: los ajustes, proyectos y almacenamiento están en Ajustes → Memoria."
+    "onNote": "Activada: los ajustes, proyectos y almacenamiento están en Ajustes → Memoria.",
+    "onComputer": "Se aplica a {{computer}}, el ordenador en uso."
   },
   "settings": {
     "title": "Memoria",
@@ -318,6 +320,7 @@
     "deleted_one": "Se eliminó {{count, number}} memoria.",
     "deleted_many": "Se eliminaron {{count, number}} memorias.",
     "deleted_other": "Se eliminaron {{count, number}} memorias.",
-    "lastError": "Último problema: {{error}} ({{when}})"
+    "lastError": "Último problema: {{error}} ({{when}})",
+    "openHintOn": "Lee, edita y revisa los recuerdos de {{computer}}, el ordenador en uso"
   }
 }

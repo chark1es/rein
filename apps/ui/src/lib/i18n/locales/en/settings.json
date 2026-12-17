@@ -299,7 +299,6 @@
     "title": "Threads",
     "lead": "How threads start and where they go: the permission mode a new thread starts in, when idle threads settle, the sidebar’s sections, and how rein names threads.",
     "titles": "Titles",
-    "connectForTitles": "Connect to the daemon to read the title model.",
     "autoSettle": {
       "title": "Auto-settle",
       "inactive": "Settle inactive threads",
@@ -550,16 +549,17 @@
     "whoWrites": "Who writes messages",
     "whoWritesHint": "Off leaves the fields empty and starts nothing. A coding agent runs once with no tools; a text generator is the model you configured under Providers.",
     "codingAgentHint": "Follow the thread's agent runs Claude Code for Claude Code threads. Other threads need a text generator; without one, Generate leaves the fields empty and nothing runs.",
-    "noClaudeCode": "No Claude Code is installed on this host yet.",
     "codingAgentLabel": "Coding agent for messages",
     "followThread": "Follow the thread's agent",
     "followThreadHint": "Claude Code threads use their own",
-    "generatorHint": "The provider is configured under Providers.",
     "model": "Model",
-    "modelHint": "Leave empty to use the generator's own model.",
-    "modelLabel": "Model for commit and pull request messages",
     "modelPlaceholder": "model name",
-    "noGenerator": "No text generator is configured yet. Add one under Providers.",
+    "generatorOn": "Generator on {{computer}}",
+    "modelOn": "Model on {{computer}}",
+    "noGeneratorOn": "No text generator on {{computer}} yet. Add one under Providers; until then it keeps its own choice.",
+    "generatorsUnread": "Couldn’t read the generators on {{computer}}; it keeps its own choice.",
+    "agentsUnread": "Couldn’t read the harnesses on {{computer}}, so only following the thread’s agent is offered.",
+    "agentNotInstalled": "Not installed on {{computer}}",
     "instructions": "Custom instructions",
     "instructionsHint": "Optional. Appended to the trusted instruction for every commit message and pull request. Never spliced into the repository text.",
     "instructionsLabel": "Custom instructions for commit and pull request messages",
@@ -575,7 +575,8 @@
     }
   },
   "linear": {
-    "hint": "Connect with a personal API key. The key stays on this host, is never returned to a client, and is only used to read your team's issues and post comments.",
+    "hint": "Connect with a personal API key. The key stays on {{computer}}, is never returned to a client, and is only used to read your team's issues and post comments.",
+    "thisComputer": "this computer",
     "table": {
       "workspace": "Workspace",
       "account": "Account",
@@ -930,33 +931,47 @@
     "updating": "Updating…",
     "updateAll": "Update all",
     "updateNow": "Update now",
+    "update": "Update",
+    "updateLabel": "Update {{harness}}",
+    "installButton": "Install",
+    "installLabel": "Install {{harness}}",
+    "installing": "Installing…",
+    "installingLine": "Installing · {{line}}",
     "updatingLine": "Updating · {{line}}",
     "detailsLabel": "{{harness}}: {{status}}, view details",
     "install": "Install {{harness}} {{version}}.",
     "installLatest": "Install the latest {{harness}}.",
-    "manual": "rein won't change this install. Run this in a terminal:",
-    "orManually": "or, update manually using",
+    "manualReason": {
+      "homebrew_as_root": "Homebrew installed this copy, and Homebrew won't run as root, which is how rein runs on this machine. Run rein as your own user to update it from here.",
+      "no_package_manager": "rein can't tell what installed this copy, and this machine has no npm to reinstall it with.",
+      "unknown": "rein can't update this install from here."
+    },
+    "manualCommand": "Command to run on that machine",
     "copyCommand": "Copy command",
     "viewLog": "View log",
     "viewLogLabel": "View the {{harness}} update log",
     "logTitle": "{{harness}} update log",
     "logLead": "Output from the last update.",
     "logEmpty": "No output yet.",
+    "installLogTitle": "{{harness}} install log",
+    "viewInstallLogLabel": "View the {{harness}} install log",
+    "installLogLead": "Output from the last install.",
     "failed": "Failed",
     "interrupted": "Lost track of this update when the connection dropped. Check again to see how it went.",
+    "installInterrupted": "Lost track of this install when the connection dropped. Check again to see how it went.",
+    "installStillRunning": "The machine still reports this install running. Check again to see how it went.",
     "queued": "Waiting for the update before it to finish.",
     "notStarted": "Not started: the connection dropped before its turn. Update it again once the machine is back.",
     "notStartedSkipped": "Not started: this machine stopped taking updates from this device before its turn.",
     "timedOut": "No word from this update in 17 minutes. Check again to see how it went.",
     "timedOutRest": "Not started: the update before it didn’t finish in time. Update it again after you check.",
     "machines": {
-      "connected": "Connected",
       "connectedMachine": "the connected machine",
-      "every": "All machines",
-      "checking": "Checking each machine…",
+      "every": "All computers",
+      "checking": "Checking each computer…",
       "everyUpdates_one": "{{count, number}} harness update on {{machines}}.",
       "everyUpdates_other": "{{count, number}} harness updates on {{machines}}.",
-      "everyCurrent": "Nothing rein can update on the machines it reaches.",
+      "everyCurrent": "Nothing rein can update on the computers it reaches.",
       "updateEverywhere": "Update all harnesses",
       "unreachable": "Couldn’t reach this machine.",
       "needsAdmin": "This device can read versions on {{name}} but not update them. Updating needs admin access there.",
@@ -971,7 +986,6 @@
     },
     "acp": {
       "title": "Local ACP agents",
-      "titleOn": "Local ACP agents on {{name}}",
       "addButton": "Add ACP agent",
       "hint": "Any command that speaks the Agent Client Protocol over stdio. rein launches it with the arguments you write, literally, and no shell. It runs with this computer's privileges; install, sign in and update it yourself.",
       "empty": "No local ACP agents yet.",
@@ -1035,26 +1049,53 @@
       "envNul": "Environment row {{row}} contains a NUL byte.",
       "pathRequired": "Enter the fixed working directory.",
       "pathAbsolute": "The working directory must be an absolute path."
-    }
+    },
+    "installUnknown": "Not installed · rein has no installer for it on this machine",
+    "installNeedsNewer": "This machine's rein is too old to install agents from here. Update rein on it first.",
+    "installNeedsAdmin": "Installing needs admin access on this machine.",
+    "installedVersion": "Installed {{harness}} {{version}}.",
+    "installedPlain": "Installed {{harness}}.",
+    "daemonSaid": "rein on that machine said: {{message}}",
+    "outcome": {
+      "stillOutdated": "Still needs an update",
+      "notFound": "Not found after the update"
+    },
+    "reason": {
+      "permission_denied": "The package manager couldn't write to its global folder (permission denied). It likely belongs to another user, such as root, and rein never uses sudo. Give your user that folder, or reinstall it without sudo.",
+      "password_prompt": "The update asked for an administrator password, and rein never uses sudo. Reinstall it so that your own user owns it.",
+      "homebrew_as_root": "Homebrew won't run as root, which is how rein runs on that machine. Run rein as your own user to update it from here.",
+      "homebrew_behind": "Homebrew doesn't have the newer version yet; it often follows npm by a few days.",
+      "yarn_berry": "That machine's yarn is Yarn 2 or later, which has no global installs. Put Yarn 1 on rein's PATH, or reinstall it with npm.",
+      "pnpm_no_global_bin": "pnpm has no global bin folder for rein there. Run pnpm setup once as the user rein runs as, then try again.",
+      "pnpm_bin_not_on_path": "pnpm 11 keeps global commands in PNPM_HOME/bin, which isn't on the PATH rein runs with there. Run pnpm setup once as the user rein runs as, then restart rein.",
+      "pnpm_release_age": "pnpm installs a release only once it's older than its minimumReleaseAge, and this one is newer. Try again later.",
+      "registry_unreachable": "The package registry couldn't be reached. Check that machine's network, then try again.",
+      "latest_unknown": "rein couldn't read the newest version from the package registry, so it couldn't check that the update moves forward. Try again in a moment.",
+      "downgraded": "The package manager left an older version than was installed. Update it again, or reinstall it.",
+      "timed_out": "The update ran too long, so rein stopped it. Check again, then try once more.",
+      "turn_running": "A turn started on it while the update waited. Finish or stop the turn, then try again.",
+      "not_runnable": "rein can't update it on that machine."
+    },
+    "updateToLabel": "Update {{harness}} to {{version}}"
   },
   "clonedRepos": {
     "heading": "Cloned repositories",
     "hint": "Repositories you clone by URL go into one folder on this machine, each in a folder named after the repository. New chats get their own folders in its chats folder. Projects and chats already there stay where they are.",
     "location": "Folder",
     "locationHint": "An absolute path or one starting with <code>~/</code>. Empty uses <code>{{path}}</code>.",
-    "saved": "Saved on this machine.",
+    "saved": "Saved on {{computer}}.",
     "reset": "Use default"
   },
   "worktrees": {
     "title": "Worktrees",
     "lead": "Git worktrees rein created for threads and subagents, and the ones your threads and their subagents worked in. Clearing removes the checkout from disk.",
     "newWorktrees": "New worktrees",
-    "newWorktreesHint": "Where this machine puts new worktree checkouts, and how it names their branches. Existing worktrees stay where they are.",
+    "newWorktreesHint": "How each computer names the branches of new worktrees. Existing worktrees keep theirs.",
     "location": "Location",
     "locationHint": "An absolute path or one starting with <code>~/</code>. Empty uses the rein data folder.",
     "branchPrefix": "Branch prefix",
     "branchPrefixHint": "Starts daemon-generated branch names. Invalid characters become hyphens; the trailing slash is optional.",
-    "saved": "Saved on this machine.",
+    "saved": "Saved on {{computer}}.",
     "inUse": "In use",
     "settled": "Settled",
     "offline": "Offline",
@@ -1100,16 +1141,15 @@
       "kept_other": "{{count}} thread workspaces are kept; remove them one at a time."
     },
     "otherConnection": {
-      "list": "This list belongs to another connection. Refresh it first.",
-      "settings": "These settings belong to another connection. Reload them first."
+      "list": "This list belongs to another connection. Refresh it first."
     }
   },
   "proxy": {
     "lead": "Routes harnesses on {{host}} through one endpoint with several credentials. Keys stay on {{host}}; this app only sees whether they exist.",
-    "onHost": "on {{host}}",
     "profile": "Profile",
     "noProfile": "No profile yet",
     "noProfileHint": "Add the base URL of the CLIProxyAPI instance and the keys it expects. rein probes it before routing anything.",
+    "staleProfiles": "Couldn’t read the CLIProxyAPI profiles again. These are the ones last read; Probe and Apply wait for a fresh read.",
     "startDaemon": "Start the daemon on a host that can reach the proxy.",
     "connection": "Connection",
     "managementKey": "Management key",
@@ -1224,7 +1264,7 @@
     },
     "harness": {
       "title": "Per-harness override",
-      "hint": "Off means the harness keeps its own credential. Nothing changes for a harness you don't turn on.",
+      "hint": "With an access key, rein updates the sign-in files that Codex, Claude Code and OpenCode share with other tools on this computer. Turn routing off to restore the previous sign-in. Antigravity and keyless routes apply only to sessions rein starts.",
       "routed": "Routed",
       "own": "Own credential",
       "routeLabel": "Route {{harness}} through CLIProxyAPI",
@@ -1265,7 +1305,8 @@
       "failed": "Failed",
       "cooldown": "Cooldown",
       "ready": "Ready"
-    }
+    },
+    "pageLead": "Where each computer's harnesses get their credentials: a CLIProxyAPI endpoint, and text generators for titles and commit messages."
   },
   "textGeneration": {
     "title": "Text generators",
@@ -1313,12 +1354,7 @@
     "whoWrites": "Who writes titles",
     "codingAgentHint": "Claude Code runs once in an empty folder with no tools, then exits. Follow the thread's agent uses Claude Code for Claude Code threads; Codex threads keep the first-line title or use a text generator.",
     "codingAgentLabel": "Coding agent for titles",
-    "followThreadHint": "Claude Code threads use their own; others keep the first line",
-    "generator": "Generator",
-    "generatorLabel": "Text generator for titles",
     "manageUnderProviders": "Add or remove generators under Providers.",
-    "addUnderProviders": "Add a generator under Providers first.",
-    "titleModelDefault": "Defaults to the generator's model",
     "summary": {
       "off": "Titles are the first line of the first prompt.",
       "claudeCode": "Titles are written once by Claude Code.",
@@ -1489,6 +1525,10 @@
     "groupByProject": "Group threads by project",
     "groupByProjectHint": "Put active threads in a folder for each project. Pinned stays above the folders, and Snoozed and Settled stay below them. The Working section is off in this mode.",
     "groupByProjectNote": "This device only. Off by default, so the sidebar is one list.",
+    "threadMovesHeading": "Thread moves",
+    "threadMoves": "Move threads between computers",
+    "threadMovesHint": "Allow {{computer}} to send and receive conversations and Git changes. Turn this on for both computers.",
+    "threadMovesOlder": "Update rein on {{computer}} to move threads.",
     "threadGroups": "Thread groups",
     "threadGroupsHint": "List threads with a shared goal together in the sidebar, across projects and computers. Forks join the group of the thread they came from.",
     "threadGroupsNote": "This computer only: {{computer}}. Each computer has its own switch, and every device follows it. While it is off, its threads list as normal threads and keep their groups for when it is on again.",
@@ -1524,7 +1564,6 @@
   },
   "access": {
     "title": "Sharing & access",
-    "offlineLead": "Outside agents connect to this machine. Reconnect to see who is connected and copy the MCP URL.",
     "lead": "Let an agent you did not start work with rein, and decide what rein's own tools may do inside the agents rein runs.",
     "outsideAgents": "Outside agents",
     "outsideAgentsHint": "Add this URL to Claude Code, Codex or another MCP client that supports OAuth. The client signs in once; you choose its level here, in rein.",
@@ -1616,7 +1655,8 @@
       "noPermission": "No permission",
       "alreadyUpdating": "Already updating",
       "onThatMachine": "Update on that machine",
-      "reinstallService": "Run reind service install there",
+      "olderDaemon": "Too old to update from here. Run reind update there once",
+      "desktopApp": "Updates with the rein app on that machine",
       "devBuild": "Development build",
       "loading": "Not checked yet",
       "didNotApply": "Update did not apply there"
@@ -1655,7 +1695,21 @@
     "confirmMachineUnknown": "{{name}}",
     "confirmAction": "Update and restart",
     "confirmTitleContinue": "Update and restart?",
-    "confirmBodyContinue": "Updating restarts rein on {{machines}}. Running turns pause, and any harness install still running stops. When it’s back, most continue on their own; the rest wait for you to press Continue."
+    "confirmBodyContinue": "Updating restarts rein on {{machines}}. Running turns pause, and any harness install still running stops. When it’s back, most continue on their own; the rest wait for you to press Continue.",
+    "harnessRun": {
+      "title": "Agents after Update all",
+      "problem": "{{harness}} on {{machine}}: {{why}}",
+      "unresolved": "Didn't hear from {{machines}} in time, so their agents weren't updated.",
+      "thisMachine": "this computer",
+      "stillRunning": "Agent work was still running on {{machines}} when Update all stopped waiting.",
+      "restartWaiting": "This app's update is ready. Restart it once you've read this.",
+      "hostFailed": "rein didn't update on {{machines}}; the table says why.",
+      "restartInstalls": "An agent install is still running on this computer, and restarting stops it.",
+      "restartUnknown": "rein couldn't tell what's running on this computer. Restarting stops any thread or agent install that is.",
+      "restartTurns": "Threads are running on this computer. Restarting asks before it stops them.",
+      "restart": "Restart to update",
+      "dismiss": "Dismiss"
+    }
   },
   "threadRows": {
     "title": "Thread rows",
@@ -1703,9 +1757,8 @@
   "projectConfig": {
     "title": "Projects",
     "lead": "A repository can check in a rein.json with actions, worktree settings and an icon. Each setting uses the first value it finds: this project, this computer, rein.json, then rein's default.",
-    "offline": "Connect to see this computer's projects.",
     "unsupported": "Update rein on {{computer}} to use rein.json.",
-    "computer": "On {{computer}}",
+    "computerDefaults": "For every project",
     "computerHint": "Applies to every project on this computer unless the project sets its own.",
     "computerInherit": "Use each project's rein.json",
     "empty": "No projects on this computer yet.",
@@ -1844,5 +1897,28 @@
       "updateAvailable": "Update available",
       "failed": "Failed"
     }
+  },
+  "scope": {
+    "label": "Settings for",
+    "all": "All computers",
+    "together": "Together",
+    "oneComputer": "One computer",
+    "inUse": "in use",
+    "offline": "offline",
+    "mixed": "Mixed",
+    "skipped_one": "{{computers}} is not connected and keeps its own settings.",
+    "skipped_other": "{{computers}} are not connected and keep their own settings.",
+    "unreachable": "{{computer}} is not reachable. Its settings can't be read or changed until it reconnects.",
+    "outdated_one": "{{computers}} needs an update for these settings, so it keeps its own.",
+    "outdated_other": "{{computers}} need an update for these settings, so they keep their own.",
+    "notSaved_one": "Not saved on {{computers}}",
+    "notSaved_other": "Not saved on {{computers}}",
+    "notReached": "Not connected right now.",
+    "unreadable_one": "Couldn't read these settings on {{computers}}. A change is still tried there, and named if it fails.",
+    "unreadable_other": "Couldn't read these settings on {{computers}}. A change is still tried there, and named if it fails.",
+    "readOnly_one": "{{computers}} doesn’t let this device change this, so it keeps its own.",
+    "readOnly_other": "{{computers}} don’t let this device change this, so they keep their own.",
+    "unused_one": "{{computers}} doesn’t use this, so it keeps its own.",
+    "unused_other": "{{computers}} don’t use this, so they keep their own."
   }
 }

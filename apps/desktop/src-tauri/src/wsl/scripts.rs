@@ -1,4 +1,4 @@
-//! Shell scripts executed inside a WSL distribution (ADR-164).
+//! Shell scripts executed inside a WSL distribution (ADR-179).
 //!
 //! Reuses `apps/site/public/install.sh` verbatim via `include_str!` rather than
 //! maintaining a second release downloader. Every dynamic value interpolated

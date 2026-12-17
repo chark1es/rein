@@ -89,7 +89,7 @@ export type WantedInput = TrustInput & {
   overSsh?: ReadonlySet<string>;
   /**
    * Account machines the desktop already reaches directly over WSL loopback
-   * (ADR-164): the desktop keeps the fast direct path and skips dialing the
+   * (ADR-179): the desktop keeps the fast direct path and skips dialing the
    * same machine a second time through the relay.
    */
   overWsl?: ReadonlySet<string>;
@@ -188,12 +188,12 @@ function clientFactory(machine: MachineSummary): () => ReinClient {
 
 /** The daemon key each SSH computer's client was made for. */
 const sshDaemonKeys = new Map<MachineKey, string>();
-/** The loopback wsUrl+token each direct WSL client was made for (ADR-164). */
+/** The loopback wsUrl+token each direct WSL client was made for (ADR-179). */
 const wslEndpoints = new Map<MachineKey, string>();
 
 /**
  * The account machines this device also reaches directly over WSL loopback
- * (ADR-164), by the machine id each WSL daemon said hello as.
+ * (ADR-179), by the machine id each WSL daemon said hello as.
  */
 export function machinesOverWsl(state: AppState = getState()): Map<string, MachineKey> {
   const ids = new Map<string, MachineKey>();
@@ -279,7 +279,7 @@ export function syncMachines(): void {
     if (sshIdOf(key) !== null && !ssh.has(key)) releaseMachine(key);
   }
 
-  // Installed WSL distributions on Windows (ADR-164): each running non-primary
+  // Installed WSL distributions on Windows (ADR-179): each running non-primary
   // distro gets a direct loopback connection on its own port.
   const wsl = new Set<MachineKey>();
   for (const distro of connectableWslDistros()) {
@@ -300,7 +300,7 @@ export function syncMachines(): void {
   // a first start, the account's machines wait a moment, so it is never
   // reached twice. Once its hello already answered with `daemonMachineId: null`
   // (it is not signed in to Connect), do not stall account computers for 4 s
-  // (ADR-163).
+  // (ADR-178).
   const own = ownMachineId();
   const localAnswered =
     app.focus === LOCAL_MACHINE
@@ -451,7 +451,7 @@ export function startMachineSync(): void {
         : (state.elsewhere[LOCAL_MACHINE]?.daemonMachineId ?? null);
     if (state.focus === lastFocus && state.elsewhere === lastElsewhere && own === lastOwn) return;
     const keys = Object.keys(state.elsewhere).join(",");
-    // An SSH or WSL computer's hello naming its account machine (ADR-142, ADR-164).
+    // An SSH or WSL computer's hello naming its account machine (ADR-142, ADR-179).
     const overSsh = [...sshMachineIds()].sort().join(",");
     const overWsl = [...wslMachineIds()].sort().join(",");
     const changed =

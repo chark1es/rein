@@ -3,7 +3,7 @@
  * thread composer and the new-thread draft share this (ADR-119), so both
  * accept a drop the same way and show the same overlay while one is over them.
  *
- * When targeting a WSL computer (ADR-164), Windows paths or `file://` URIs
+ * When targeting a WSL computer (ADR-179), Windows paths or `file://` URIs
  * carried by a drop (such as dragged folders or Explorer paths) are translated
  * into WSL Linux paths before reaching the composer.
  */
@@ -74,7 +74,7 @@ function carriesFiles(event: DragEvent<HTMLElement>): boolean {
 }
 
 export type FileDropOptions = {
-  /** Target WSL distribution name when dropping onto a WSL computer (ADR-164). */
+  /** Target WSL distribution name when dropping onto a WSL computer (ADR-179). */
   wslDistro?: string | null;
   /** Called with translated paths when a folder or path URI is dropped without attachable files. */
   onDropPaths?: (paths: string[]) => void;

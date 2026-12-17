@@ -1370,7 +1370,7 @@ async fn an_idle_session_resumes_after_its_path_detaches() {
     // The resume attached to the existing session, and it still answers.
     // On 1-RTT resume the daemon attaches as soon as the initiator's first
     // encrypted record (`Ack` proof-of-liveness) arrives over loopback
-    // (ADR-163), so wait briefly for that packet to land.
+    // (ADR-178), so wait briefly for that packet to land.
     assert_eq!(
         service.session_count(),
         1,

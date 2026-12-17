@@ -14,6 +14,7 @@ import { getRemoteState } from "@/features/remote/remoteStore";
 import type {
   ClientRequest,
   HarnessKind,
+  HarnessSetupEvent,
   HarnessUpdateEvent,
   HarnessVersionInfo,
   HostUpdateEvent,
@@ -65,6 +66,7 @@ function mockSession(machineId: string): HostSession {
   versions.set(machineId, version);
   const updates = new Set<(event: HostUpdateEvent) => void>();
   const harnessEvents = new Set<(event: HarnessUpdateEvent) => void>();
+  const setupEvents = new Set<(event: HarnessSetupEvent) => void>();
   const updatingHarness = new Set<HarnessKind>();
   const readies = new Set<(info: ReadyInfo) => void>();
   const statuses = new Set<(snapshot: ConnectionSnapshot) => void>();
@@ -126,6 +128,53 @@ function mockSession(machineId: string): HostSession {
       setTimeout(() => {
         for (const listener of harnessEvents) listener(event);
       }, at),
+    );
+  };
+  const setupEvent = (event: HarnessSetupEvent, at: number) => {
+    timers.push(
+      setTimeout(() => {
+        for (const listener of setupEvents) listener(event);
+      }, at),
+    );
+  };
+  /** A vendor install of a missing harness (ADR-161). */
+  const installHarness = (harness: HarnessKind) => {
+    const row = providersOf(machineId).find((candidate) => candidate.harness === harness);
+    if (!row || row.installed !== null || row.install?.kind !== "available") {
+      throw new Error("rein doesn't know how to install it here.");
+    }
+    setupEvent({ type: "started", harness, step: "install", command: row.install.command }, 0);
+    const lines = ["Downloading installer…", "Installing…", "Done."];
+    lines.forEach((line, index) => {
+      setupEvent(
+        { type: "output", harness, step: "install", stream: "stdout", line },
+        step * (index + 1),
+      );
+    });
+    timers.push(
+      setTimeout(
+        () => {
+          const version = row.latest ?? "1.0.0";
+          providers.set(
+            machineId,
+            providersOf(machineId).map((candidate) =>
+              candidate.harness === harness
+                ? (({ install: _offer, ...rest }) => ({ ...rest, installed: version }))(candidate)
+                : candidate,
+            ),
+          );
+          for (const listener of setupEvents) {
+            listener({
+              type: "finished",
+              harness,
+              step: "install",
+              outcome: "done",
+              message: `Installed ${version}.`,
+            });
+          }
+        },
+        step * (lines.length + 1),
+      ),
     );
   };
   const updateHarness = (harness: HarnessKind) => {
@@ -217,6 +266,9 @@ function mockSession(machineId: string): HostSession {
         case "update_harness":
           updateHarness(body.harness);
           return { type: "ack" };
+        case "install_harness":
+          installHarness(body.harness);
+          return { type: "ack" };
         default:
           throw new Error(body.type);
       }
@@ -228,6 +280,10 @@ function mockSession(machineId: string): HostSession {
     onHarnessEvent(listener) {
       harnessEvents.add(listener);
       return () => harnessEvents.delete(listener);
+    },
+    onHarnessSetupEvent(listener) {
+      setupEvents.add(listener);
+      return () => setupEvents.delete(listener);
     },
     onReady(listener) {
       readies.add(listener);
@@ -241,6 +297,7 @@ function mockSession(machineId: string): HostSession {
       // Timers keep running so a restart still lands after the dialog closes.
       updates.clear();
       harnessEvents.clear();
+      setupEvents.clear();
       statuses.clear();
       readies.clear();
     },

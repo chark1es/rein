@@ -53,6 +53,7 @@ import {
   resolveSweepKeys,
   slotAt,
 } from "@/lib/threadDrop";
+import { moveClosed } from "@/lib/threadMenu";
 
 /** How far the pointer moves before a press becomes a drag (T3's activation distance). */
 const DRAG_DISTANCE = 4;
@@ -561,7 +562,7 @@ export function useThreadDrag(input: {
     if (!latest.current.enabled || session.current !== null) return;
     if (event.button !== 0 || event.pointerType === "touch") return;
     // Working rows stay put, as in T3; the row's own buttons keep their press.
-    if (section === "working") return;
+    if (section === "working" || moveClosed(thread)) return;
     if ((event.target as Element).closest("button:not([role='option'])")) {
       return;
     }

@@ -68,9 +68,19 @@ const mock = vi.hoisted(() => {
 });
 
 vi.mock("@/lib/store/appStore", () => ({
-  useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
+  useApp: (selector: (state: unknown) => unknown) =>
+    selector({ ...mock.state, focus: "local", machines: {} }),
   getClient: () => mock.client,
   pushToast: mock.pushToast,
+  // One computer, in front: Settings reaches it through the scope (ADR-159).
+  clientFor: () => mock.client,
+  connectedMachines: () => ["local"],
+  sliceFor: () => ({
+    ...mock.state,
+    connection: { status: "online" },
+    daemonMachineId: null,
+  }),
+  getState: () => ({ ...mock.state, focus: "local", machines: {} }),
 }));
 
 import { ForgeSettings } from "./ForgeSettings";

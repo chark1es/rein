@@ -217,7 +217,7 @@ pub const SESSION_EXPIRED_REASON: &str = "session expired";
 pub const RELAY_RESTARTING_DETAIL: &str = "relay_restarting";
 
 /// Shortest wait before re-dialing a restarting relay, giving daemons time to
-/// re-register first so clients do not trip `daemon_offline` (ADR-163).
+/// re-register first so clients do not trip `daemon_offline` (ADR-178).
 const RELAY_RESTART_MIN_JITTER_MS: u64 = 300;
 
 /// Longest wait before re-dialing a restarting relay.
@@ -440,7 +440,7 @@ impl TransportEngine {
 
     /// Initializes the plain `Noise_IK` handshake before dialing a WebSocket
     /// path and returns the encoded message 1 packet so native clients can
-    /// carry it in the `x-rein-handshake` HTTP upgrade header (ADR-163).
+    /// carry it in the `x-rein-handshake` HTTP upgrade header (ADR-178).
     pub fn prepare_upgrade_handshake(
         &mut self,
         path: PathId,
@@ -981,7 +981,7 @@ impl TransportEngine {
             self.on_control(path, welcome, now_ms, &mut effects)?;
             // On a 1-RTT resume the daemon defers attaching this path until it
             // decrypts our first transport record (`ee` proof-of-liveness,
-            // ADR-163). If `flush` did not already send a data record on this
+            // ADR-178). If `flush` did not already send a data record on this
             // path (e.g. an idle reconnect or standby), send a bare `Ack` in
             // the same flight so the path attaches immediately without an extra
             // RTT.

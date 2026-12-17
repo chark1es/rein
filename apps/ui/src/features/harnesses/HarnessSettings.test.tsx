@@ -15,13 +15,73 @@ const app = vi.hoisted(() => ({
     hosts: {} as Record<string, { name: string }>,
   },
 }));
-vi.mock("@/lib/store/appStore", () => ({
-  useApp: (selector: (state: unknown) => unknown) => selector(app.state),
-  getState: () => app.state,
-  machineRef: () => null,
-  clientFor: () => null,
-  onClientChange: () => () => undefined,
-}));
+/**
+ * The computers the app keeps connected (ADR-115): the one in front, then
+ * every account machine this device reaches. One that is switched off,
+ * removed here or not paired is not connected, so Settings has no section
+ * for it (ADR-159); the scope's line names it instead.
+ */
+const connected = vi.hoisted(() => ({ keys: (): string[] => [], extra: [] as string[] }));
+vi.mock("@/lib/store/appStore", () => {
+  // One client per computer, so a test can tell whose a store reads through.
+  const clients = new Map<string, { key: string; request: () => Promise<never> }>();
+  const clientOf = (key: string) => {
+    let client = clients.get(key);
+    if (!client) {
+      client = { key, request: () => new Promise(() => undefined) };
+      clients.set(key, client);
+    }
+    return client;
+  };
+  // Each connected computer's name, as the app keeps it (ADR-115).
+  const withMachines = () => ({
+    ...app.state,
+    // A connected app always has a computer in front: the account machine
+    // it signed in to, else its own daemon.
+    focus: frontOf(),
+    machines: {
+      ...Object.fromEntries(
+        (remote.state.machines as Array<{ id: string; name: string }>).map((machine) => [
+          `machine:${machine.id}`,
+          { name: machine.name },
+        ]),
+      ),
+      // An SSH computer on no account, named by the app.
+      ...Object.fromEntries(connected.extra.map((key) => [key, { name: key.slice(4) }])),
+      // This desktop's own daemon is named as the account names it.
+      ...(app.state.daemonMachineId
+        ? {
+            local: {
+              name:
+                (remote.state.machines as Array<{ id: string; name: string }>).find(
+                  (machine) => machine.id === app.state.daemonMachineId,
+                )?.name ?? "local",
+            },
+          }
+        : {}),
+    },
+  });
+  const frontOf = () =>
+    app.state.focus ??
+    (remote.state.activeMachineId ? `machine:${remote.state.activeMachineId}` : "local");
+  return {
+    useApp: (selector: (state: unknown) => unknown) => selector(withMachines()),
+    getState: () => withMachines(),
+    machineRef: () => null,
+    clientFor: (key: string | null) =>
+      key && connected.keys().includes(key) ? clientOf(key) : null,
+    connectedMachines: () => connected.keys(),
+    sliceFor: (key: string) =>
+      connected.keys().includes(key)
+        ? { connection: { status: "online" }, daemonMachineId: app.state.daemonMachineId }
+        : undefined,
+    onClientChange: () => () => undefined,
+  };
+});
+
+/** The client each per-computer harness store was made to read through. */
+/** The computers whose own harness store a section asked for. */
+const asked = vi.hoisted(() => [] as string[]);
 
 const store = vi.hoisted(() => {
   const base = {
@@ -38,21 +98,39 @@ const store = vi.hoisted(() => {
   return { base, state: { ...base } };
 });
 
-vi.mock("./harnessStore", async (original) => ({
-  harnessUpdatable: (await original<typeof import("./harnessStore")>()).harnessUpdatable,
-  useHarnessVersions: () => undefined,
-  useAcpAgents: () => undefined,
-  useHarnesses: (selector: (state: unknown) => unknown) => selector(store.state),
-  loadHarnessVersions: () => Promise.resolve(),
-  getHarnessState: () => store.state,
-  subscribeHarnesses: () => () => undefined,
-  setFinishFollowed: () => undefined,
-  probeAcpAgent: () => Promise.resolve(null),
-  addAcpAgent: () => Promise.resolve(null),
-  updateAcpAgent: () => Promise.resolve(null),
-  removeAcpAgent: () => Promise.resolve(null),
-  loadAcpAgentSpec: () => Promise.resolve({}),
-}));
+vi.mock("./harnessStore", async (original) => {
+  // Every computer's store reads the same test state.
+  const one = {
+    useHarnessVersions: () => undefined,
+    useAcpAgents: () => undefined,
+    useHarnesses: (selector: (state: unknown) => unknown) => selector(store.state),
+    loadHarnessVersions: () => Promise.resolve(),
+    getHarnessState: () => store.state,
+    subscribeHarnesses: () => () => undefined,
+    setFinishFollowed: () => undefined,
+    probeAcpAgent: () => Promise.resolve(null),
+    addAcpAgent: () => Promise.resolve(null),
+    updateAcpAgent: () => Promise.resolve(null),
+    removeAcpAgent: () => Promise.resolve(null),
+    loadAcpAgentSpec: () => Promise.resolve({}),
+  };
+  return {
+    ...one,
+    harnessUpdatable: (await original<typeof import("./harnessStore")>()).harnessUpdatable,
+    harnessRunnable: (await original<typeof import("./harnessStore")>()).harnessRunnable,
+    harnessInstallOffer: (await original<typeof import("./harnessStore")>()).harnessInstallOffer,
+    frontHarnessStore: one,
+    // Each computer's one store (ADR-159), asked for by its key.
+    harnessStoreOf: (key: string) => {
+      asked.push(key);
+      return one;
+    },
+    useHarnessStoreOf: (key: string) => {
+      asked.push(key);
+      return one;
+    },
+  };
+});
 
 const remote = vi.hoisted(() => ({
   state: { machines: [] as unknown[], activeMachineId: null as string | null },
@@ -81,10 +159,14 @@ const fleet = vi.hoisted(() => ({
   state: { machines: {} as Record<string, unknown>, everywhere: false },
   plan: { count: 0, machineIds: [] as string[], checking: false },
   updateMachineHarness: vi.fn(() => Promise.resolve()),
+  installMachineHarness: vi.fn((_key: string, _harness: string) => Promise.resolve()),
   updateAllOnMachine: vi.fn(() => Promise.resolve()),
   updateEverywhere: vi.fn(() => Promise.resolve()),
   retryMachine: vi.fn(),
   loadMachine: vi.fn((_key: string) => Promise.resolve(true)),
+  scopes: [] as Array<ReadonlySet<string> | null>,
+  /** "scope" and "watch" calls, in the order the page makes them. */
+  calls: [] as string[],
 }));
 vi.mock("./fleetHarnessStore", async (original) => {
   const real = await original<typeof import("./fleetHarnessStore")>();
@@ -96,14 +178,22 @@ vi.mock("./fleetHarnessStore", async (original) => {
     providersSignature: () => "",
     updatableOn: real.updatableOn,
     useFleetProviders: (selector: (state: unknown) => unknown) => selector(fleet.state),
-    watchProviders: () => () => {},
+    watchProviders: () => {
+      fleet.calls.push("watch");
+      return () => {};
+    },
     syncProviderSessions: () => {},
     loadMachine: fleet.loadMachine,
     everywherePlan: () => fleet.plan,
     updateMachineHarness: fleet.updateMachineHarness,
+    installMachineHarness: fleet.installMachineHarness,
     updateAllOnMachine: fleet.updateAllOnMachine,
     updateEverywhere: fleet.updateEverywhere,
     retryMachine: fleet.retryMachine,
+    setProviderScope: (ids: ReadonlySet<string> | null) => {
+      fleet.calls.push("scope");
+      fleet.scopes.push(ids);
+    },
   };
 });
 
@@ -112,11 +202,25 @@ import {
   clearRemovedMachines,
   removeMachineHere,
 } from "@/features/remote/removedMachines";
+import { resetComputerStoresForTests } from "@/features/settingsScope/ScopedPage";
+import { resetSettingsScope, setSettingsScope } from "@/features/settingsScope/scope";
 import type { HarnessVersionInfo, MachineSummary } from "@/gen";
-import { THIS_MACHINE } from "./fleetHarnessStore";
+import { providersSkip, THIS_MACHINE } from "./fleetHarnessStore";
 import { HarnessSettings, statusText } from "./HarnessSettings";
 
 await ensureNamespaces(["settings"]);
+
+connected.keys = () => {
+  const front =
+    app.state.focus ??
+    (remote.state.activeMachineId ? `machine:${remote.state.activeMachineId}` : "local");
+  const others = (remote.state.machines as MachineSummary[])
+    .filter((machine) => machine.id !== app.state.daemonMachineId)
+    .filter((machine) => `machine:${machine.id}` !== front)
+    .filter((machine) => providersSkip(machine) === null)
+    .map((machine) => `machine:${machine.id}`);
+  return [front, ...others, ...connected.extra];
+};
 
 /** One machine's controller entry, ready and answering. */
 const entry = (overrides: Record<string, unknown> = {}) => ({
@@ -131,6 +235,8 @@ const entry = (overrides: Record<string, unknown> = {}) => ({
   output: {},
   results: {},
   updatingAll: false,
+  installing: {},
+  lastRun: {},
   ...overrides,
 });
 
@@ -219,50 +325,174 @@ describe("harness rows, as T3 Code lists providers", () => {
     installed: "2.1.3",
     latest: "2.4.4",
     update_available: true,
-    method: { kind: "manual", command: "brew upgrade opencode" },
+    method: { kind: "manual", command: "brew upgrade opencode", reason: "homebrew_as_root" },
     path: null,
   };
+  const brew: HarnessVersionInfo = {
+    ...opencode,
+    method: { kind: "homebrew", name: "opencode", cask: false, command: "brew upgrade opencode" },
+  };
+  const pnpm: HarnessVersionInfo = {
+    ...codex,
+    method: { kind: "pnpm", package: "@openai/codex", command: "pnpm add -g @openai/codex@latest" },
+  };
+  const missing = (install: HarnessVersionInfo["install"]): HarnessVersionInfo => ({
+    harness: "antigravity",
+    installed: null,
+    latest: null,
+    update_available: false,
+    method: { kind: "unavailable" },
+    path: null,
+    ...(install === undefined ? {} : { install }),
+  });
 
   afterEach(() => {
     cleanup();
     store.state = { ...store.base };
     fleet.state = { machines: {}, everywhere: false };
     fleet.updateMachineHarness.mockClear();
+    fleet.installMachineHarness.mockClear();
     fleet.updateAllOnMachine.mockClear();
   });
 
-  it("puts the version beside the name and the update behind its arrow", async () => {
+  it("puts the version beside the name and one labelled Update in the row, like T3 Code", () => {
     store.state = { ...store.base, rows: [codex, claude] };
     front();
     render(<HarnessSettings />);
 
     expect(screen.getByText("0.172.0")).toBeTruthy();
     expect(screen.getByText("Update available · 0.173.0")).toBeTruthy();
-    // No Update button sits in the row; it lives in the arrow's popover.
-    expect(screen.queryByRole("button", { name: "Update now" })).toBeNull();
-
-    fireEvent.click(screen.getByRole("button", { name: "Codex: Update available, view details" }));
-    expect(await screen.findByText("Install Codex 0.173.0.")).toBeTruthy();
-    expect(screen.getByText("npm i -g @openai/codex@latest")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Copy command" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Update now" }));
+    // ADR-161: one labelled button, no arrow to open first and no
+    // "or, update manually" command to copy.
+    expect(screen.queryByRole("button", { name: /Codex: .*view details/ })).toBeNull();
+    expect(screen.queryByText("npm i -g @openai/codex@latest")).toBeNull();
+    expect(screen.queryByText("or, update manually using")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Copy command" })).toBeNull();
+    const update = screen.getByRole("button", { name: "Update Codex to 0.173.0" });
+    expect(update.textContent).toBe("Update");
+    fireEvent.click(update);
     expect(fleet.updateMachineHarness).toHaveBeenCalledWith(THIS_MACHINE, "codex");
 
-    // Claude Code is current: a version, no arrow.
+    // Claude Code is current: a version, nothing to click.
+    expect(screen.queryByRole("button", { name: /Update Claude Code/ })).toBeNull();
     expect(screen.queryByRole("button", { name: /Claude Code: .*view details/ })).toBeNull();
   });
 
-  it("offers only the command for an install rein won't change", async () => {
+  /** ADR-161: the daemon's reason code is worded here, its sentence kept under it. */
+  it("words why an update did not update in this app's language", async () => {
+    store.state = { ...store.base, rows: [codex] };
+    front({
+      results: {
+        codex: {
+          ok: false,
+          message: "Codex is still at 0.172.0; 0.173.0 did not install.",
+          outcome: "still_outdated",
+          reason: "homebrew_behind",
+        },
+      },
+      output: { codex: ["==> Upgrading 0 outdated packages"] },
+      lastRun: { codex: "update" },
+    });
+    render(<HarnessSettings />);
+    expect(
+      screen.getByText(
+        "Still needs an update · Homebrew doesn't have the newer version yet; it often follows npm by a few days.",
+      ),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "View the Codex update log" }));
+    expect(
+      await screen.findByText(
+        "rein on that machine said: Codex is still at 0.172.0; 0.173.0 did not install.",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("says why it cannot update an install, with the command as a detail", async () => {
     store.state = { ...store.base, rows: [opencode] };
     front();
     render(<HarnessSettings />);
     fireEvent.click(
       screen.getByRole("button", { name: "OpenCode: Update available, view details" }),
     );
-    expect(await screen.findByText("brew upgrade opencode")).toBeTruthy();
+    expect(await screen.findByText(/Homebrew won't run as root/)).toBeTruthy();
+    expect(screen.getByText("Command to run on that machine")).toBeTruthy();
+    expect(screen.getByText("brew upgrade opencode")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Update now" })).toBeNull();
     // Nothing rein can run, so no Update all either.
     expect(screen.queryByRole("button", { name: "Update all" })).toBeNull();
+  });
+
+  /** ADR-161: these were "Run this in a terminal". */
+  it("updates pnpm and Homebrew installs itself", async () => {
+    store.state = { ...store.base, rows: [pnpm, brew] };
+    front();
+    render(<HarnessSettings />);
+    fireEvent.click(screen.getByRole("button", { name: /^Update OpenCode to / }));
+    expect(fleet.updateMachineHarness).toHaveBeenCalledWith(THIS_MACHINE, "opencode");
+    expect(screen.queryByText("brew upgrade opencode")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Update all" }));
+    expect(fleet.updateAllOnMachine).toHaveBeenCalledWith(THIS_MACHINE);
+  });
+
+  it("installs a missing harness from its row", () => {
+    store.state = {
+      ...store.base,
+      rows: [missing({ kind: "available", command: "curl -fsSL https://example.invalid | sh" })],
+    };
+    front();
+    render(<HarnessSettings />);
+    expect(screen.getByText("Not installed")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Install Antigravity" }));
+    expect(fleet.installMachineHarness).toHaveBeenCalledWith(THIS_MACHINE, "antigravity");
+  });
+
+  it("keeps Install off without admin, and while the machine reconnects", () => {
+    store.state = { ...store.base, rows: [missing({ kind: "available", command: "x" })] };
+    front({ canUpdate: false });
+    render(<HarnessSettings />);
+    const install = screen.getByRole("button", { name: "Install Antigravity" });
+    expect((install as HTMLButtonElement).disabled).toBe(true);
+    expect(install.getAttribute("title")).toBe("Installing needs admin access on this machine.");
+    cleanup();
+    front({ online: false });
+    render(<HarnessSettings />);
+    expect(
+      (screen.getByRole("button", { name: "Install Antigravity" }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  it("says why there is no Install: no installer here, or an older rein there", () => {
+    store.state = { ...store.base, rows: [missing({ kind: "unknown" })] };
+    front();
+    render(<HarnessSettings />);
+    expect(
+      screen.getByText("Not installed · rein has no installer for it on this machine"),
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Install Antigravity" })).toBeNull();
+    cleanup();
+    // An older daemon sends no offer.
+    store.state = { ...store.base, rows: [missing(undefined)] };
+    front();
+    render(<HarnessSettings />);
+    expect(screen.getByText(/too old to install agents from here/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Install Antigravity" })).toBeNull();
+  });
+
+  it("shows an install's progress and its log", async () => {
+    store.state = { ...store.base, rows: [missing({ kind: "available", command: "x" })] };
+    front({
+      installing: { antigravity: true },
+      lastRun: { antigravity: "install" },
+      output: { antigravity: ["Downloading installer…"] },
+    });
+    render(<HarnessSettings />);
+    expect(screen.getByText("Installing · Downloading installer…")).toBeTruthy();
+    const install = screen.getByRole("button", { name: "Install Antigravity" });
+    expect((install as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "View the Antigravity install log" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.textContent).toContain("Antigravity install log");
+    expect(dialog.textContent).toContain("Downloading installer…");
   });
 
   it("updates every runnable harness from Update all, on the machine in front", () => {
@@ -277,8 +507,7 @@ describe("harness rows, as T3 Code lists providers", () => {
     store.state = { ...store.base, rows: [codex] };
     front({ online: false });
     render(<HarnessSettings />);
-    fireEvent.click(screen.getByRole("button", { name: "Codex: Update available, view details" }));
-    const update = await screen.findByRole("button", { name: "Update now" });
+    const update = screen.getByRole("button", { name: "Update Codex to 0.173.0" });
     expect((update as HTMLButtonElement).disabled).toBe(true);
     expect(screen.queryByRole("button", { name: "Update all" })).toBeNull();
   });
@@ -294,7 +523,7 @@ describe("harness rows, as T3 Code lists providers", () => {
     ).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Update all" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Codex: Update available, view details" }));
-    expect(await screen.findByText("npm i -g @openai/codex@latest")).toBeTruthy();
+    expect(await screen.findByText("Install Codex 0.173.0.")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Update now" })).toBeNull();
   });
 
@@ -363,8 +592,8 @@ describe("harness rows, as T3 Code lists providers", () => {
     front({ queued: { codex: true } });
     render(<HarnessSettings />);
     expect(screen.getByText("Waiting for the update before it to finish.")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Codex: Updating…, view details" }));
-    const update = await screen.findByRole("button", { name: "Updating…" });
+    const update = screen.getByRole("button", { name: "Update Codex to 0.173.0" });
+    expect(update.textContent).toBe("Updating…");
     expect((update as HTMLButtonElement).disabled).toBe(true);
   });
 });
@@ -404,7 +633,7 @@ describe("harnesses on every machine (ADR-138)", () => {
     store.state = { ...store.base };
   });
 
-  it("lists the connected machine first, then every other machine with its own updates", async () => {
+  it("gives each connected machine its own section, the one in front first, with its own updates", async () => {
     remote.state = {
       machines: [machine("orion"), machine("atlas")],
       activeMachineId: "atlas",
@@ -417,8 +646,9 @@ describe("harnesses on every machine (ADR-138)", () => {
     fleet.plan = { count: 2, machineIds: ["atlas", "orion"], checking: false };
     render(<HarnessSettings />);
 
-    const headings = screen.getAllByRole("heading", { level: 2 }).map((node) => node.textContent);
-    expect(headings.slice(0, 2)).toEqual(["atlasConnected", "orion"]);
+    // One section per connected computer under All computers (ADR-159).
+    const headings = screen.getAllByRole("heading", { level: 3 }).map((node) => node.textContent);
+    expect(headings).toEqual(["atlas", "orion"]);
     expect(screen.getByText("2 harness updates on atlas and orion.")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Update all harnesses" }));
     expect(fleet.updateEverywhere).toHaveBeenCalled();
@@ -426,16 +656,16 @@ describe("harnesses on every machine (ADR-138)", () => {
     const orion = screen.getByRole("region", { name: "orion" });
     fireEvent.click(within(orion).getByRole("button", { name: "Update all" }));
     expect(fleet.updateAllOnMachine).toHaveBeenCalledWith("orion");
-    fireEvent.click(
-      within(orion).getByRole("button", { name: "Codex: Update available, view details" }),
-    );
-    fireEvent.click(await screen.findByRole("button", { name: "Update now" }));
+    fireEvent.click(within(orion).getByRole("button", { name: "Update Codex to 0.173.0" }));
     expect(fleet.updateMachineHarness).toHaveBeenCalledWith("orion", "codex");
-    // The connected machine keeps its ACP agents, named for it.
-    expect(screen.getByRole("heading", { name: "Local ACP agents on atlas" })).toBeTruthy();
+    // Each computer keeps its own ACP agents, in its own section.
+    for (const name of ["atlas", "orion"]) {
+      const section = screen.getByRole("region", { name });
+      expect(within(section).getByRole("heading", { name: "Local ACP agents" })).toBeTruthy();
+    }
   });
 
-  it("says why a machine is not asked, and offers Retry when it could not be reached", () => {
+  it("has no section for a machine that is not connected, and offers Retry when one could not be reached", () => {
     remote.unpaired = new Set(["stranger"]);
     remote.state = {
       machines: [
@@ -451,19 +681,18 @@ describe("harnesses on every machine (ADR-138)", () => {
       everywhere: false,
     };
     render(<HarnessSettings />);
-    expect(screen.getByText("Offline. Its harnesses show here when it’s back.")).toBeTruthy();
-    expect(
-      screen.getByText(
-        "This device isn’t paired with this machine, so it can’t read its harnesses.",
-      ),
-    ).toBeTruthy();
-    expect(screen.getByText("Couldn’t reach this machine.")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    // Offline or not paired: not connected, so the scope's line names it
+    // instead of a section here (ADR-159).
+    expect(screen.queryByRole("region", { name: "away" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "stranger" })).toBeNull();
+    const lost = screen.getByRole("region", { name: "lost" });
+    expect(within(lost).getByText("Couldn’t reach this machine.")).toBeTruthy();
+    fireEvent.click(within(lost).getByRole("button", { name: "Retry" }));
     expect(fleet.retryMachine).toHaveBeenCalledWith("lost");
-    expect(screen.getByText("Nothing rein can update on the machines it reaches.")).toBeTruthy();
+    expect(screen.getByText("Nothing rein can update on the computers it reaches.")).toBeTruthy();
   });
 
-  it("says a machine was removed on this device as soon as it is, and lists it again on Add back", () => {
+  it("drops a machine's section as soon as it is removed on this device, and lists it again on Add back", () => {
     remote.state = {
       machines: [machine("atlas"), machine("orion", { account_trusted: true })],
       activeMachineId: "atlas",
@@ -474,12 +703,8 @@ describe("harnesses on every machine (ADR-138)", () => {
     expect(within(orion()).getByRole("button", { name: "Update all" })).toBeTruthy();
     // Nothing else changes: the page follows the removal itself.
     act(() => removeMachineHere("orion"));
-    expect(
-      within(orion()).getByText(
-        "Removed on this device. Add it back in Settings → Hosts & devices to see its harnesses.",
-      ),
-    ).toBeTruthy();
-    expect(within(orion()).queryByRole("button", { name: "Update all" })).toBeNull();
+    // Removed here, it is no longer connected: no section, nothing to update.
+    expect(screen.queryByRole("region", { name: "orion" })).toBeNull();
     act(() => addMachineBack("orion"));
     expect(within(orion()).getByRole("button", { name: "Update all" })).toBeTruthy();
   });
@@ -528,7 +753,7 @@ describe("harnesses on every machine (ADR-138)", () => {
     fireEvent.click(
       within(orion).getByRole("button", { name: "Codex: Update available, view details" }),
     );
-    expect(await screen.findByText("npm i -g @openai/codex@latest")).toBeTruthy();
+    expect(await screen.findByText("Install Codex 0.173.0.")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Update now" })).toBeNull();
   });
 
@@ -543,8 +768,8 @@ describe("harnesses on every machine (ADR-138)", () => {
       everywhere: false,
     };
     render(<HarnessSettings />);
-    const headings = screen.getAllByRole("heading", { level: 2 }).map((node) => node.textContent);
-    expect(headings.filter((text) => text?.startsWith("desk"))).toEqual(["deskConnected"]);
+    const headings = screen.getAllByRole("heading", { level: 3 }).map((node) => node.textContent);
+    expect(headings.filter((text) => text?.startsWith("desk"))).toEqual(["desk"]);
     expect(screen.queryByRole("region", { name: "desk" })).not.toBeNull();
     expect(screen.getAllByRole("region", { name: "desk" })).toHaveLength(1);
   });
@@ -574,7 +799,7 @@ describe("harnesses on every machine (ADR-138)", () => {
     fireEvent.click(
       within(desk).getByRole("button", { name: "Codex: Update available, view details" }),
     );
-    expect(await screen.findByText("npm i -g @openai/codex@latest")).toBeTruthy();
+    expect(await screen.findByText("Install Codex 0.173.0.")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Update now" })).toBeNull();
     expect(fleet.updateAllOnMachine).not.toHaveBeenCalled();
     expect(fleet.updateMachineHarness).not.toHaveBeenCalled();
@@ -588,7 +813,7 @@ describe("harnesses on every machine (ADR-138)", () => {
     };
     fleet.plan = { count: 1, machineIds: ["atlas"], checking: true };
     render(<HarnessSettings />);
-    expect(screen.getByText("Checking each machine…")).toBeTruthy();
+    expect(screen.getByText("Checking each computer…")).toBeTruthy();
     const button = screen.getByRole("button", { name: "Update all harnesses" });
     expect((button as HTMLButtonElement).disabled).toBe(true);
   });
@@ -601,10 +826,7 @@ describe("harnesses on every machine (ADR-138)", () => {
     };
     render(<HarnessSettings />);
     const orion = screen.getByRole("region", { name: "orion" });
-    fireEvent.click(
-      within(orion).getByRole("button", { name: "Codex: Update available, view details" }),
-    );
-    const update = await screen.findByRole("button", { name: "Update now" });
+    const update = within(orion).getByRole("button", { name: "Update Codex to 0.173.0" });
     expect((update as HTMLButtonElement).disabled).toBe(true);
   });
 
@@ -627,7 +849,7 @@ describe("harnesses on every machine (ADR-138)", () => {
     expect(load).toHaveBeenCalledWith("atlas");
   });
 
-  it("closes an open ACP agent editor when another machine comes to the front", async () => {
+  it("keeps an open ACP agent editor with its own computer when another comes to the front", async () => {
     remote.state = { machines: [machine("atlas"), machine("orion")], activeMachineId: "atlas" };
     app.state = { ...app.state, focus: "machine:atlas" };
     fleet.state = {
@@ -636,8 +858,9 @@ describe("harnesses on every machine (ADR-138)", () => {
     };
     try {
       const { rerender } = render(<HarnessSettings />);
-      fireEvent.click(await screen.findByRole("button", { name: /Add ACP agent/ }));
-      expect(await screen.findByLabelText("Environment name 1")).toBeTruthy();
+      const atlas = () => screen.getByRole("region", { name: "atlas" });
+      fireEvent.click(within(atlas()).getByRole("button", { name: /Add ACP agent/ }));
+      expect(await within(atlas()).findByLabelText("Environment name 1")).toBeTruthy();
       remote.state = { ...remote.state, activeMachineId: "orion" };
       app.state = { ...app.state, focus: "machine:orion" };
       fleet.state = {
@@ -645,8 +868,10 @@ describe("harnesses on every machine (ADR-138)", () => {
         everywhere: false,
       };
       rerender(<HarnessSettings />);
-      expect(screen.queryByLabelText("Environment name 1")).toBeNull();
-      expect(screen.getByRole("heading", { name: "Local ACP agents on orion" })).toBeTruthy();
+      // The editor is atlas's: it stays in atlas's section, whichever is in front.
+      expect(within(atlas()).getByLabelText("Environment name 1")).toBeTruthy();
+      const orion = screen.getByRole("region", { name: "orion" });
+      expect(within(orion).queryByLabelText("Environment name 1")).toBeNull();
     } finally {
       app.state = { ...app.state, focus: null };
     }
@@ -722,6 +947,50 @@ describe("harnesses on every machine (ADR-138)", () => {
     remote.state = { machines: [machine("atlas")], activeMachineId: "atlas" };
     render(<HarnessSettings />);
     expect(screen.getByRole("heading", { name: "CLI versions" })).toBeTruthy();
-    expect(screen.queryByText("All machines")).toBeNull();
+    expect(screen.queryByText("All computers")).toBeNull();
+  });
+
+  it("gives each computer's section that computer's own store", () => {
+    remote.state = { machines: [machine("atlas"), machine("orion")], activeMachineId: "atlas" };
+    fleet.state = { machines: { atlas: entry(), orion: other() }, everywhere: false };
+    asked.length = 0;
+    resetComputerStoresForTests();
+    render(<HarnessSettings />);
+    // Each section asks for its own computer's store, the front's included.
+    expect(new Set(asked)).toEqual(new Set(["machine:atlas", "machine:orion"]));
+  });
+
+  it("asks only the computer chosen in the scope for its versions", () => {
+    remote.state = { machines: [machine("atlas"), machine("orion")], activeMachineId: "atlas" };
+    fleet.state = { machines: { atlas: entry(), orion: other() }, everywhere: false };
+    fleet.scopes.length = 0;
+    fleet.calls.length = 0;
+    act(() => setSettingsScope({ kind: "computer", key: "machine:orion", name: "orion" }));
+    try {
+      const { unmount } = render(<HarnessSettings />);
+      expect([...(fleet.scopes.at(-1) ?? [])]).toEqual(["orion"]);
+      // The scope is in place before watching starts, so atlas is never asked.
+      expect(fleet.calls.slice(0, 2)).toEqual(["scope", "watch"]);
+      unmount();
+      // Leaving the page lifts the limit for the rest of the app.
+      expect(fleet.scopes.at(-1)).toBeNull();
+    } finally {
+      act(() => resetSettingsScope());
+    }
+  });
+
+  it("reads an SSH computer's versions through its own client", () => {
+    remote.state = { machines: [machine("atlas")], activeMachineId: "atlas" };
+    fleet.state = { machines: { atlas: entry() }, everywhere: false };
+    connected.extra = ["ssh:box"];
+    store.state = { ...store.base, rows: [codex] };
+    try {
+      render(<HarnessSettings />);
+      const box = screen.getByRole("region", { name: "box" });
+      expect(within(box).getByRole("heading", { name: "CLI versions" })).toBeTruthy();
+      expect(within(box).getByText("Update available · 0.173.0")).toBeTruthy();
+    } finally {
+      connected.extra = [];
+    }
   });
 });

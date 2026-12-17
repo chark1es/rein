@@ -2435,7 +2435,7 @@ where
     }
 
     // Update `last_seen_at` off the hot path so client `Open` + `Noise msg1`
-    // frames are read without waiting on a synchronous DB write (ADR-163).
+    // frames are read without waiting on a synchronous DB write (ADR-178).
     {
         let store = state.store.clone();
         let device_id = device.id;
@@ -2828,7 +2828,7 @@ async fn dispatch(
                 .await?;
             // Write the audit row off the socket read loop so the pipelined
             // `Data(Noise msg1)` frame behind `Open` forwards immediately
-            // (ADR-163).
+            // (ADR-178).
             {
                 let store = state.store.clone();
                 let user_id = authed.user.id;

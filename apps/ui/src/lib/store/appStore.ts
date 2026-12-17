@@ -261,7 +261,7 @@ const DEFAULT_LAYOUT: LayoutState = {
   view: "thread",
   terminalOpen: false,
   closedProjects: { "orion\u0000/home/you/code/infra": true },
-  librarySelected: "playwright",
+  librarySelected: "",
 };
 
 function readLayout(): LayoutState {
@@ -408,6 +408,7 @@ export type AppState = {
    * ADR-145): `null` for an older daemon, whose threads have no groups.
    */
   threadGroups: boolean | null;
+  threadMoves: boolean | null;
   /**
    * The connect machine the connected daemon owns, from its `hello`.
    *
@@ -473,6 +474,7 @@ export const SLICE_KEYS = [
   "threadLifecycle",
   "continueAfterRestart",
   "threadGroups",
+  "threadMoves",
   "daemonMachineId",
   "pendingCreates",
   "pendingActions",
@@ -555,6 +557,7 @@ function createInitialState(): AppState {
     threadLifecycle: 1,
     continueAfterRestart: null,
     threadGroups: null,
+    threadMoves: null,
     daemonMachineId: null,
     pendingCreates: [],
     pendingActions: {},
@@ -2294,6 +2297,18 @@ function wireClient(app: ReinClient): void {
       setState({ ...state, threadGroups: enabled });
     }
   });
+  app.onThreadMovesChanged?.((enabled) => {
+    if (app !== client) {
+      patchBackground(app, (slice) =>
+        slice.threadMoves === null ? null : { threadMoves: enabled },
+      );
+      return;
+    }
+    const state = getState();
+    if (state.threadMoves !== null && state.threadMoves !== enabled) {
+      setState({ ...state, threadMoves: enabled });
+    }
+  });
   // Another device changed this computer's colour (ADR-150).
   app.onMachineAppearance((appearance) => noteMachineColor(app, appearance.color));
 
@@ -2327,7 +2342,6 @@ function wireClient(app: ReinClient): void {
     // until it is told otherwise.
     if (info.followedThreads) watchedKeys.set(app, info.followedThreads.join("\u0000"));
     else watchedKeys.delete(app);
-    noteMachineHello(app, info);
     if (app !== client) {
       backgroundReady(app, info);
       return;
@@ -2356,6 +2370,7 @@ function wireClient(app: ReinClient): void {
       ...readyFields(state, info),
       connection: { ...state.connection, error: null },
     });
+    noteMachineHello(app, info);
     const reached = machineIdOf(clientKeys.get(app) ?? null);
     for (const listener of [...readyListeners]) {
       listener({ machineId: reached, daemonMachineId: info.daemonMachineId });
@@ -2408,14 +2423,16 @@ function readyFields(
     threadLifecycle: info.threadLifecycle,
     continueAfterRestart: info.continueAfterRestart ?? null,
     threadGroups: info.threadGroups ?? null,
+    threadMoves: info.threadMoves ?? null,
     daemonMachineId: info.daemonMachineId,
   };
 }
 
 /**
  * Remembers what a hello says about its computer: whether it is usually on
- * (kept on this device for when it cannot be reached) and, for this device's
- * own daemon, its name.
+ * (kept on this device for when it cannot be reached) and its name. Call after
+ * readyFields on either connection: the name listener looks up the local
+ * daemon's account id, which this very hello may have supplied or changed.
  */
 function noteMachineHello(app: ReinClient, info: ReadyInfo): void {
   const key = clientKeys.get(app);
@@ -2589,6 +2606,7 @@ function backgroundReady(app: ReinClient, info: ReadyInfo): void {
     ),
     ...(keepList ? { loadingThreads: false, threadsError: null, lastSyncAt: Date.now() } : {}),
   }));
+  noteMachineHello(app, info);
   syncThreadWatch();
   if (!keepList) void listBackground(key, app);
   noteMachineReady(key);
@@ -2848,7 +2866,9 @@ export function connectedMachines(state: AppState = getState()): MachineKey[] {
 
 /** The client of a connected computer, or null when it is not connected. */
 export function clientFor(key: MachineKey | null): ReinClient | null {
-  if (key === null || key === getState().focus) return client;
+  if (key === null) return client;
+  // The computer in front always has the app's own client.
+  if (key === getState().focus) return getClient();
   return background.get(key)?.client ?? null;
 }
 
@@ -6135,6 +6155,8 @@ export async function sendMessage(
   threadId = own;
   const slice = sliceFor(machine);
   if (!slice) return "failed";
+  const phase = slice.threads[threadId]?.computer_move?.phase.state;
+  if (phase === "departing" || phase === "departed") return "failed";
   const waitingAhead = waitingIn(machine, threadId);
   if (waitingAhead >= OUTBOX_MAX_PER_THREAD) {
     // The outbox is bounded; the composer keeps this draft.

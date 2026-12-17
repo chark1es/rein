@@ -9,11 +9,13 @@ import { ensureNamespaces } from "@/lib/i18n";
 import type { SwitchHarnessResult } from "@/lib/store/appStore";
 import { installPopupStubs } from "@/test/popups";
 import { HarnessSwitch, HarnessSwitchCommand } from "./HarnessSwitch";
+import { ThreadControls } from "./ThreadControls";
 
 await ensureNamespaces(["commands", "composer", "dialogs", "settings"]);
 
 const mock = vi.hoisted(() => ({
   switchThreadHarness: vi.fn(async (): Promise<SwitchHarnessResult> => ({ ok: true, dropped: [] })),
+  setThreadModel: vi.fn(async () => true),
   pushToast: vi.fn(),
   phone: false,
   rows: [
@@ -22,6 +24,7 @@ const mock = vi.hoisted(() => ({
   ],
   agents: [] as { id: string; name: string; installed: boolean; models: { id: string }[] }[],
   state: {
+    focus: null as string | null,
     connection: { status: "online" },
     hosts: {},
     threads: {} as Record<string, ThreadSummary>,
@@ -37,6 +40,7 @@ const mock = vi.hoisted(() => ({
 
 vi.mock("@/lib/store/appStore", () => ({
   switchThreadHarness: mock.switchThreadHarness,
+  setThreadModel: mock.setThreadModel,
   pushToast: mock.pushToast,
   useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
   // The real palette's actions and state reads.
@@ -65,14 +69,16 @@ vi.mock("@/lib/store/appStore", () => ({
 }));
 
 vi.mock("@/features/harnesses/harnessStore", () => ({
-  useHarnesses: (selector: (state: { rows: unknown[]; agents: unknown[] }) => unknown) =>
-    selector({ rows: mock.rows, agents: mock.agents }),
+  useHarnesses: (
+    selector: (state: { rows: unknown[]; agents: unknown[]; loaded: boolean }) => unknown,
+  ) => selector({ rows: mock.rows, agents: mock.agents, loaded: true }),
   useHarnessVersions: () => undefined,
   useAcpAgents: () => undefined,
 }));
 
 vi.mock("@/features/proxy/proxyStore", () => ({
   useProxyCatalog: () => undefined,
+  useProxy: () => undefined,
   proxyModelsFor: () => [],
 }));
 
@@ -151,6 +157,7 @@ afterEach(() => {
   mock.agents = [];
   mock.phone = false;
   mock.state.threads = {};
+  mock.state.focus = null;
   window.localStorage.clear();
 });
 
@@ -172,7 +179,7 @@ describe("HarnessSwitch", () => {
       ok: true,
       dropped: [{ setting: "runtime_mode", value: "plan" }],
     });
-    render(<HarnessSwitch summary={summary()} />);
+    const { rerender } = render(<HarnessSwitch summary={summary()} />);
     openSwitch();
     // Only the other installed harness is offered.
     expect(screen.queryByRole("group", { name: "Claude Code" })).toBeNull();
@@ -188,9 +195,119 @@ describe("HarnessSwitch", () => {
         }),
       ),
     );
-    await waitFor(() =>
-      expect(screen.queryByRole("dialog", { name: "Switch harness" })).toBeNull(),
+    rerender(<HarnessSwitch summary={summary({ harness: "codex", model: "model-c" })} />);
+    const selected = screen.getByRole("option", { name: /Model C/, selected: true });
+    expect(selected.hasAttribute("data-current")).toBe(true);
+    expect(screen.getByRole("combobox").getAttribute("aria-activedescendant")).toBe(selected.id);
+    fireEvent.click(selected);
+    expect(mock.setThreadModel).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("option", { name: /Model D/ }));
+    expect(mock.setThreadModel).toHaveBeenCalledWith("th_1", "model-d");
+    expect(mock.switchThreadHarness).toHaveBeenCalledTimes(1);
+  });
+
+  it("checks a switch immediately and sends only the last pick behind the handoff", async () => {
+    const switching = Promise.withResolvers<SwitchHarnessResult>();
+    mock.switchThreadHarness.mockReturnValueOnce(switching.promise);
+    render(<HarnessSwitch summary={summary()} />);
+    openSwitch();
+    const c = screen.getByRole("option", { name: /Model C/ });
+    const d = screen.getByRole("option", { name: /Model D/ });
+    fireEvent.click(c);
+    expect(c.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(d);
+    fireEvent.click(c);
+    expect(c.getAttribute("aria-checked")).toBe("true");
+    expect(mock.switchThreadHarness).toHaveBeenCalledTimes(1);
+    expect(mock.setThreadModel).not.toHaveBeenCalled();
+    await act(async () => switching.resolve({ ok: true, dropped: [] }));
+    expect(mock.setThreadModel).not.toHaveBeenCalled();
+    expect(c.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("serializes a second choice and uses the acknowledged harness before its summary arrives", async () => {
+    const switching = Promise.withResolvers<SwitchHarnessResult>();
+    mock.switchThreadHarness.mockReturnValueOnce(switching.promise);
+    const thread = summary();
+    render(
+      <>
+        <HarnessSwitch summary={thread} />
+        <ThreadControls summary={thread} />
+      </>,
     );
+    openSwitch();
+    fireEvent.click(screen.getByRole("option", { name: /Model C/ }));
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    // The composer shares the pending choice even after the header closes.
+    fireEvent.click(screen.getByRole("button", { name: /^Model:\s*Model C/ }));
+    const d = screen.getByRole("option", { name: /Model D/ });
+    fireEvent.click(d);
+    expect(mock.switchThreadHarness).toHaveBeenCalledTimes(1);
+    expect(mock.setThreadModel).not.toHaveBeenCalled();
+    expect(d.getAttribute("aria-checked")).toBe("true");
+    await act(async () => switching.resolve({ ok: true, dropped: [] }));
+    expect(mock.setThreadModel).toHaveBeenCalledWith("th_1", "model-d");
+    expect(mock.switchThreadHarness).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits for the handoff reply even if its summary arrives first and the panel closes", async () => {
+    mock.state.focus = "machine:laptop";
+    const switching = Promise.withResolvers<SwitchHarnessResult>();
+    mock.switchThreadHarness.mockReturnValueOnce(switching.promise);
+    const { rerender, unmount } = render(<HarnessSwitch summary={summary()} />);
+    openSwitch();
+    fireEvent.click(screen.getByRole("option", { name: /Model C/ }));
+    rerender(<HarnessSwitch summary={summary({ harness: "codex", model: "model-c" })} />);
+    fireEvent.click(screen.getByRole("option", { name: /Model D/ }));
+    expect(mock.setThreadModel).not.toHaveBeenCalled();
+    unmount();
+    mock.state.focus = "machine:desktop";
+    await act(async () => switching.resolve({ ok: true, dropped: [] }));
+    expect(mock.setThreadModel).toHaveBeenCalledWith("th_1@@machine:laptop", "model-d");
+    expect(mock.switchThreadHarness).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps C → D → C even when both model summaries arrive late", async () => {
+    const change = Promise.withResolvers<boolean>();
+    mock.setThreadModel.mockReturnValueOnce(change.promise);
+    const { rerender } = render(<HarnessSwitch summary={summary()} />);
+    openSwitch();
+    const c = screen.getByRole("option", { name: /Model C/ });
+    const d = screen.getByRole("option", { name: /Model D/ });
+    await act(async () => fireEvent.click(c));
+    const update = (model: string) =>
+      rerender(<HarnessSwitch summary={summary({ harness: "codex", model })} />);
+    update("model-c");
+    fireEvent.click(d);
+    expect(d.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(c);
+    expect(c.getAttribute("aria-checked")).toBe("true");
+    expect(mock.setThreadModel).toHaveBeenCalledTimes(1);
+    await act(async () => change.resolve(true));
+    expect(mock.setThreadModel.mock.calls).toEqual([
+      ["th_1", "model-d"],
+      ["th_1", "model-c"],
+    ]);
+    update("model-d");
+    expect(c.getAttribute("aria-checked")).toBe("true");
+    update("model-c");
+    expect(c.getAttribute("aria-checked")).toBe("true");
+    expect(mock.switchThreadHarness).toHaveBeenCalledTimes(1);
+  });
+
+  it("restores the confirmed model on refusal", async () => {
+    const change = Promise.withResolvers<boolean>();
+    mock.setThreadModel.mockReturnValueOnce(change.promise);
+    const { rerender } = render(<HarnessSwitch summary={summary()} />);
+    openSwitch();
+    const c = screen.getByRole("option", { name: /Model C/ });
+    await act(async () => fireEvent.click(c));
+    rerender(<HarnessSwitch summary={summary({ harness: "codex", model: "model-c" })} />);
+    fireEvent.click(screen.getByRole("option", { name: /Model D/ }));
+    expect(c.getAttribute("aria-checked")).toBe("false");
+    await act(async () => change.resolve(false));
+    expect(c.getAttribute("aria-checked")).toBe("true");
   });
 
   it("says the thread continues from a handoff, not a summary", () => {
@@ -329,20 +446,30 @@ describe("HarnessSwitch", () => {
     openSwitch();
     fireEvent.click(screen.getByRole("option", { name: /^Model C/ }));
     const alert = await screen.findByRole("alert");
+    expect(screen.getByRole("option", { name: /^Model C/ }).getAttribute("aria-checked")).toBe(
+      "false",
+    );
     expect(alert.textContent).toContain("this thread is still working");
     expect(alert.textContent).toContain("Wait for the turn to finish");
     expect(screen.getByRole("dialog", { name: "Switch harness" })).toBeTruthy();
   });
 
-  it("opens a viewport-bounded sheet with full-size rows on a phone", () => {
+  it("keeps the phone sheet open on selection until Done restores focus", async () => {
     mock.phone = true;
-    render(<HarnessSwitch summary={summary()} />);
+    const { rerender } = render(<HarnessSwitch summary={summary()} />);
+    const trigger = screen.getByRole("button", { name: /Switch harness/i });
     const dialog = openSwitch();
     expect(dialog.className).toContain("q-ph-sheet");
     expect(dialog.className).toContain("q-switch-sheet");
     // The phone gets a Done button, not a desktop popover.
     expect(screen.queryByRole("button", { name: "Done" })).not.toBeNull();
     expect(dialog.textContent).toContain("Codex");
+    await act(async () => fireEvent.click(screen.getByRole("option", { name: /Model D/ })));
+    rerender(<HarnessSwitch summary={summary({ harness: "codex", model: "model-d" })} />);
+    expect(within(dialog).getByRole("option", { name: /Model D/, selected: true })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
   });
 
   it("asks for a switch from the command palette", () => {

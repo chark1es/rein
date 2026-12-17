@@ -1300,6 +1300,7 @@ mod tests {
         use rein_protocol::{AgentState, HarnessKind, HostId, RuntimeMode, ThreadTab, Usage};
 
         ThreadSummary {
+            computer_move: None,
             lifecycle: Box::new(rein_protocol::ThreadLifecycleView {
                 working: true,
                 ..Default::default()

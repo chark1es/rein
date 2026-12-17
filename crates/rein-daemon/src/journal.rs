@@ -141,6 +141,18 @@ pub struct ContextReading {
     pub at: DateTime<Utc>,
 }
 
+/// The fence and receipt metadata live in the same transaction as their thread.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ThreadMoves {
+    /// Public source state. Never reset a fence on a decoding error.
+    pub outgoing: Option<rein_protocol::ComputerMove>,
+    /// Only after this commit may the peer be asked to publish.
+    pub confirming: bool,
+    /// Destination project, independent of later moves of this thread.
+    pub project: Option<String>,
+}
+
 /// Everything the daemon needs to rebuild a thread row without replaying it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ThreadMeta {
@@ -315,6 +327,8 @@ pub struct ThreadMeta {
     /// move, drop or send one, and every path that starts a turn on the
     /// thread runs them first.
     pub goal_controls: Vec<StoredQueuedMessage>,
+    /// Move state (ADR-176).
+    pub moves: ThreadMoves,
 }
 
 /// What restarts of rein left on a thread (ADR-117).
@@ -377,6 +391,19 @@ pub struct ContinuedTurn {
 }
 
 impl ThreadMeta {
+    /// The original project when this conversation runs in a separate checkout.
+    pub(crate) fn project_path(&self) -> Option<String> {
+        self.imported
+            .as_ref()
+            .and_then(|imported| imported.project_path.clone())
+            .or_else(|| self.moves.project.clone())
+            .or_else(|| {
+                self.forked_from
+                    .as_ref()
+                    .and_then(|forked| forked.project_path.clone())
+            })
+    }
+
     /// A minimal row for unit tests.
     #[cfg(test)]
     pub(crate) fn for_tests(
@@ -427,6 +454,7 @@ impl ThreadMeta {
             group: None,
             goal: None,
             goal_controls: Vec::new(),
+            moves: Default::default(),
         }
     }
 
@@ -652,7 +680,7 @@ impl ImportedOrigin {
 ///
 /// Read back from the journaled items when a handoff needs it, so the imported
 /// origin does not hold a second copy of the transcript.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ImportedMessage {
     /// Who authored it.
     pub role: rein_protocol::MessageRole,
@@ -2003,6 +2031,7 @@ impl SqliteJournal {
                 claimed_json   TEXT NOT NULL DEFAULT '[]',
                 previous_harnesses_json TEXT NOT NULL DEFAULT '[]',
                 side_chat_of   TEXT,
+                moves_json TEXT,
                 group_json     TEXT,
                 goal_json      TEXT,
                 goal_controls_json TEXT
@@ -2046,6 +2075,7 @@ impl SqliteJournal {
                 ("previous_harnesses_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("side_chat_of", "TEXT"),
                 ("restart_json", "TEXT"),
+                ("moves_json", "TEXT"),
                 ("group_json", "TEXT"),
                 ("goal_json", "TEXT"),
                 ("goal_controls_json", "TEXT"),
@@ -2776,6 +2806,7 @@ struct ThreadRowValues {
     side_chat_of: Option<String>,
     restart_json: Option<String>,
     group_json: Option<String>,
+    moves_json: Option<String>,
     goal_json: Option<String>,
     goal_controls_json: Option<String>,
 }
@@ -2832,6 +2863,9 @@ impl ThreadRowValues {
             restart_json: (meta.restart != RestartRecord::default())
                 .then(|| serde_json::to_string(&meta.restart))
                 .transpose()?,
+            moves_json: (meta.moves != ThreadMoves::default())
+                .then(|| serde_json::to_string(&meta.moves))
+                .transpose()?,
             group_json: meta.group.as_ref().map(serde_json::to_string).transpose()?,
             goal_json: meta.goal.as_ref().map(serde_json::to_string).transpose()?,
             // None waiting stays NULL, as every row before it is.
@@ -2849,8 +2883,8 @@ impl ThreadRowValues {
         let provider_turns_json: Option<String> = None;
         sqlx::query(
         "INSERT INTO daemon_threads
-            (thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, group_json, goal_json, goal_controls_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(thread_id) DO UPDATE SET
             host = excluded.host,
             harness = excluded.harness,
@@ -2888,6 +2922,7 @@ impl ThreadRowValues {
             previous_harnesses_json = excluded.previous_harnesses_json,
             side_chat_of = excluded.side_chat_of,
             restart_json = excluded.restart_json,
+            moves_json = excluded.moves_json,
             group_json = excluded.group_json,
             goal_json = excluded.goal_json,
             goal_controls_json = excluded.goal_controls_json",
@@ -2930,6 +2965,7 @@ impl ThreadRowValues {
         .bind(&self.previous_harnesses_json)
         .bind(&self.side_chat_of)
         .bind(&self.restart_json)
+        .bind(&self.moves_json)
         .bind(&self.group_json)
         .bind(&self.goal_json)
         .bind(&self.goal_controls_json)
@@ -3335,7 +3371,7 @@ impl Journal for SqliteJournal {
 
     async fn list_threads(&self) -> Result<Vec<ThreadMeta>, JournalError> {
         let rows = sqlx::query(
-            "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, group_json, goal_json, goal_controls_json
+            "SELECT thread_id, host, harness, title, title_source, workspace_path, model, created_at, usage_json, resume_id, runtime_mode, reasoning_effort, fast, model_fast_json, advertised_models_json, worktree_json, parent_thread_id, subagent_id, agent_id, agent_fingerprint, parked_json, queued_json, claimed_json, imported_json, rewind_json, worktree_identity_json, provider_turns_json, forked_json, handoff_pending, switch_generation, chat, start_id, context_json, reported_model, effort_named, previous_harnesses_json, side_chat_of, restart_json, moves_json, group_json, goal_json, goal_controls_json
              FROM daemon_threads ORDER BY created_at ASC",
         )
         .fetch_all(&self.pool)
@@ -3461,6 +3497,7 @@ impl Journal for SqliteJournal {
                         }
                     })
                     .unwrap_or_default(),
+                moves: row.try_get::<Option<String>, _>("moves_json")?.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default(),
                 // An older daemon's row has no column, so no group (ADR-145).
                 group: row
                     .try_get::<Option<String>, _>("group_json")
@@ -5952,11 +5989,13 @@ mod tests {
             group: None,
             goal: None,
             goal_controls: Vec::new(),
+            moves: Default::default(),
         }
     }
 
     fn summary() -> ThreadSummary {
         ThreadSummary {
+            computer_move: None,
             lifecycle: Default::default(),
             thread_id: ThreadId::new("th_one"),
             parent_thread_id: None,
@@ -6608,6 +6647,7 @@ mod tests {
                     started_at: Utc::now(),
                     completed_at: None,
                     stats: None,
+                    is_command: None,
                     mcp_app: None,
                 },
             },
@@ -7099,6 +7139,7 @@ mod tests {
             started_at,
             completed_at: Some(started_at),
             stats: None,
+            is_command: None,
             mcp_app: None,
         };
         let plan = vec![rein_protocol::PlanStep {

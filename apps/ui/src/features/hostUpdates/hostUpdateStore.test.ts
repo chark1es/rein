@@ -36,10 +36,19 @@ const app = vi.hoisted(() => ({
   available: null as string | null,
   /** When the page's own connection last said what it offers (hello or push). */
   selfUpdateAt: null as number | null,
+  /** The machines the last harness phase was kept to. */
+  harnessOnly: null as ReadonlySet<string> | null,
+  /** What the harness phase returns. */
+  harnessResult: null as unknown,
+  /** Leaving the account. */
+  teardowns: [] as Array<() => void>,
 }));
 
 vi.mock("@/features/remote/remoteStore", () => ({
-  onAccountTeardown: () => () => undefined,
+  onAccountTeardown: (teardown: () => void) => {
+    app.teardowns.push(teardown);
+    return () => undefined;
+  },
   getRemoteState: () => ({
     ...remote,
     verified: remote.verified ?? {
@@ -76,6 +85,19 @@ vi.mock("@/lib/store/appStore", () => ({
   }),
   useApp: () => null,
 }));
+// "Update all" runs every machine's harness updates after rein (ADR-161).
+vi.mock("@/features/harnesses/fleetHarnessStore", () => ({
+  THIS_MACHINE: "@this",
+  frontKey: () => "@this",
+  eligibleHarnessMachines: () => ["@this", ...remote.machines.map((machine) => machine.id)],
+  updateHarnessesEverywhere: async (only: ReadonlySet<string>, current: () => boolean) => {
+    if (!current()) return { machines: [], unresolved: [] };
+    app.order.push("harnesses");
+    app.harnessOnly = only;
+    // Nothing runs on this app's own machine unless a test says.
+    return app.harnessResult ?? { machines: [], unresolved: [], localBusy: false };
+  },
+}));
 vi.mock("@/features/updates/appUpdateStore", () => ({
   getAppUpdateView: () => ({ update: app.update }),
   holdAppRestart: () => {
@@ -88,9 +110,18 @@ vi.mock("@/features/updates/appUpdateStore", () => ({
   },
   requestAppRestart: async () => {
     // Update all lets go of its hold before its own restart.
-    if (app.held > 0) return;
+    if (app.held > 0) return { kind: "skipped" };
     app.order.push("local");
     app.restarts += 1;
+    return { kind: "restarting" };
+  },
+  // Update all's own restart: the store's checks of this computer are
+  // under test in the harness store's tests, against its daemon.
+  restartWhenFree: async () => {
+    if (app.held > 0) return { kind: "skipped" };
+    app.order.push("local");
+    app.restarts += 1;
+    return { kind: "restarting" };
   },
 }));
 
@@ -105,6 +136,7 @@ import {
   answerConfirmation,
   fleet,
   getHostUpdates,
+  patchHostUpdatesForTests,
   probeMachines,
   probeSignature,
   type RunOptions,
@@ -211,6 +243,9 @@ class FakeMachine implements HostSession {
   onHarnessEvent() {
     return () => {};
   }
+  onHarnessSetupEvent() {
+    return () => {};
+  }
   onReady(listener: (info: ReadyInfo) => void) {
     this.readies.add(listener);
     return () => this.readies.delete(listener);
@@ -277,6 +312,8 @@ beforeEach(() => {
   app.serverVersion = null;
   app.available = null;
   app.selfUpdateAt = null;
+  app.harnessOnly = null;
+  app.harnessResult = null;
   remote.machines = [];
   remote.activeMachineId = null;
   remote.unlinked = new Set();
@@ -569,9 +606,187 @@ describe("updating machines", () => {
     vega.restart("2.2.0");
     await all;
     expect(app.order.slice(0, 2).sort()).toEqual(["orion", "vega"]);
-    expect(app.order[2]).toBe("local");
+    // ADR-161: then every machine's harnesses, and this app last.
+    expect(app.order.slice(2)).toEqual(["harnesses", "local"]);
     expect(app.held).toBe(0);
     expect(current.sent.some((body) => body.type === "prepare_host_update")).toBe(false);
+  });
+
+  /** ADR-161: a second Update all joins the first instead of returning at once. */
+  it("joins a running Update all", async () => {
+    const orion = new FakeMachine("orion", "2.1.0");
+    fleetOf(orion);
+    await probeMachines(true);
+    const first = updateAll();
+    const second = updateAll();
+    expect(second).toBe(first);
+    await until(() => orion.sent.some((body) => body.type === "prepare_host_update"));
+    orion.emit({ stage: "ready_to_install", target_version: "2.2.0" });
+    await until(() => orion.commits().length === 1);
+    orion.restart("2.2.0");
+    await first;
+    expect(app.order.filter((step) => step === "harnesses")).toHaveLength(1);
+    // Kept to the machines eligible when it started.
+    expect([...(app.harnessOnly ?? [])].sort()).toEqual(["@this", "m-orion"]);
+  });
+
+  /** ADR-161: leaving the account mid-run sends nothing more and restarts nothing. */
+  it("stops before the harnesses and this app's restart when the account is left", async () => {
+    downloaded("2.2.0");
+    const orion = new FakeMachine("orion", "2.1.0");
+    fleetOf(orion);
+    await probeMachines(true);
+    const all = updateAll();
+    await until(() => orion.sent.some((body) => body.type === "prepare_host_update"));
+    for (const teardown of app.teardowns) teardown();
+    // GPT r2 P2-7: what was not committed is withdrawn, never committed.
+    await until(() => orion.cancelled());
+    orion.emit({ stage: "ready_to_install", target_version: "2.2.0" });
+    await tick();
+    expect(orion.commits()).toEqual([]);
+    expect(await all).toBe("cancelled");
+    expect(app.order).not.toContain("harnesses");
+    expect(app.order).not.toContain("local");
+    expect(app.held).toBe(0);
+  });
+
+  /** ADR-161: what the harness phase did not update stays on the machines table. */
+  it("keeps the harnesses Update all did not update, and the machines it did not hear", async () => {
+    const orion = new FakeMachine("orion", "2.1.0");
+    fleetOf(orion);
+    await probeMachines(true);
+    app.harnessResult = {
+      machines: [
+        {
+          key: "m-orion",
+          results: {
+            codex: { ok: false, message: "x", outcome: "failed", reason: "permission_denied" },
+            opencode: { ok: true, message: "Updated." },
+          },
+        },
+      ],
+      unresolved: ["@this"],
+      localBusy: false,
+    };
+    const all = updateAll();
+    await until(() => orion.sent.some((body) => body.type === "prepare_host_update"));
+    orion.emit({ stage: "ready_to_install", target_version: "2.2.0" });
+    await until(() => orion.commits().length === 1);
+    orion.restart("2.2.0");
+    await all;
+    expect(getHostUpdates().harnessRun).toEqual({
+      problems: [
+        {
+          machineId: "m-orion",
+          name: "orion",
+          harness: "codex",
+          result: { ok: false, message: "x", outcome: "failed", reason: "permission_denied" },
+        },
+      ],
+      unresolved: [null],
+      stillRunning: [],
+      hostFailed: [],
+      restartWaiting: false,
+    });
+  });
+
+  /**
+   * GPT r3 P2-2: a machine's rein update failed (its watcher did not start,
+   * so it kept serving), the harness phase went fine and this app's update
+   * is downloaded. Restarting now would erase the failed row unread.
+   */
+  it("leaves this app's restart to the person when a machine's rein update failed", async () => {
+    downloaded("2.2.0");
+    const orion = new FakeMachine("orion", "2.1.0");
+    const vega = new FakeMachine("vega", "2.1.0");
+    fleetOf(orion, vega);
+    await probeMachines(true);
+    const all = updateAll();
+    for (const machine of [orion, vega]) await prepared(machine);
+    orion.emit({ stage: "ready_to_install", target_version: "2.2.0" });
+    vega.emit({ stage: "ready_to_install", target_version: "2.2.0" });
+    await until(() => orion.commits().length === 1 && vega.commits().length === 1);
+    orion.restart("2.2.0");
+    vega.emit({
+      stage: "failed",
+      failure: { kind: "install_failed" },
+      detail: "the restart watcher did not start",
+    });
+    expect(await all).toBe("done");
+    expect(app.order).toContain("harnesses");
+    expect(app.restarts).toBe(0);
+    expect(getHostUpdates().runs["m-vega"]).toMatchObject({
+      kind: "failed",
+      failure: { kind: "daemon", failure: { kind: "install_failed" } },
+    });
+    expect(getHostUpdates().harnessRun).toMatchObject({
+      problems: [],
+      hostFailed: ["vega"],
+      restartWaiting: true,
+    });
+  });
+
+  /**
+   * GPT r2 P2-6: restarting this app at once would close the summary of what
+   * did not update before anyone read it. The restart waits for the person.
+   */
+  it("leaves this app's restart to the person when an agent did not update", async () => {
+    downloaded("2.2.0");
+    const orion = new FakeMachine("orion", "2.2.0");
+    fleetOf(orion);
+    await probeMachines(true);
+    app.harnessResult = {
+      machines: [
+        {
+          key: "m-orion",
+          results: {
+            codex: { ok: false, message: "x", outcome: "failed", reason: "permission_denied" },
+          },
+        },
+      ],
+      unresolved: [],
+      localBusy: false,
+    };
+    expect(await updateAll()).toBe("done");
+    expect(app.restarts).toBe(0);
+    expect(getHostUpdates().harnessRun).toMatchObject({
+      problems: [{ machineId: "m-orion", harness: "codex" }],
+      restartWaiting: true,
+    });
+  });
+
+  /**
+   * GPT r2 P2-7: signed out and into another account while this app still
+   * asks its loopback daemon which machine it is. The old run reaches no
+   * machine of either account.
+   */
+  it("sends nothing when the account changes during the loopback lookup", async () => {
+    downloaded("2.2.0");
+    const orion = new FakeMachine("orion", "2.1.0");
+    fleetOf(orion);
+    const probe = { version: "2.1.0", selfUpdate: updatable, at: Date.now() };
+    patchHostUpdatesForTests({ probes: { "m-orion": probe } });
+    let answer: (hello: { machineId: string; version: string }) => void = () => {};
+    setLoopbackForTests(
+      () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const all = updateAll();
+    await tick();
+    for (const teardown of app.teardowns) teardown();
+    // The new account's machine is known and behind.
+    const nova = new FakeMachine("nova", "2.1.0");
+    fleetOf(nova);
+    patchHostUpdatesForTests({ probes: { "m-nova": probe } });
+    answer({ machineId: "m-here", version: "2.2.0" });
+    expect(await all).toBe("cancelled");
+    expect(opened).toEqual([]);
+    expect(nova.sent).toEqual([]);
+    expect(orion.sent).toEqual([]);
+    expect(app.order).toEqual([]);
+    expect(app.restarts).toBe(0);
   });
 
   it("stops turns only on the machines the person agreed about", async () => {

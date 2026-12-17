@@ -4,7 +4,7 @@ import { Switch } from "@/components/ui/switch";
 import { BrowserAgentSetting } from "@/features/browser/BrowserAgentSetting";
 import { DevicesLabsGroup } from "@/features/devices/DevicesLabsGroup";
 import { MemoryLabsGroup } from "@/features/memory/MemorySettings";
-import { GroupByProjectSetting } from "@/features/threads/ThreadSettings";
+import { GroupByProjectSetting, ThreadMovesSetting } from "@/features/threads/ThreadSettings";
 import { WorkflowsLabsGroup } from "@/features/workflows/WorkflowsLabs";
 import { errorWords } from "@/lib/client/errors";
 import { useApp } from "@/lib/store/appStore";
@@ -67,6 +67,7 @@ export function GuestSettingsForm() {
       <h1>{t("labs.title")}</h1>
       <p className="lead">{t("labs.lead")}</p>
       <GroupByProjectSetting />
+      <ThreadMovesSetting />
       <div className="q-group">
         <h2>{t("labs.threads")}</h2>
         <div className="q-field">

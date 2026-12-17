@@ -299,7 +299,6 @@
     "title": "スレッド",
     "lead": "スレッドの始まり方と行き先：新しいスレッドの権限モード、使われていないスレッドを整理するタイミング、サイドバーのセクション、rein によるスレッド名の付け方です。",
     "titles": "タイトル",
-    "connectForTitles": "タイトルモデルを読み込むにはデーモンに接続してください。",
     "autoSettle": {
       "title": "自動整理",
       "inactive": "使われていないスレッドを整理",
@@ -543,16 +542,17 @@
     "whoWrites": "メッセージを書くのは",
     "whoWritesHint": "オフにすると項目は空のままで、何も起動しません。コーディングエージェントはツールなしで 1 回実行されます。テキスト生成は「プロバイダー」で設定したモデルです。",
     "codingAgentHint": "「スレッドのエージェントに従う」は、Claude Code のスレッドで Claude Code を実行します。それ以外のスレッドにはテキスト生成が必要で、ない場合は「生成」で項目が空のまま何も実行されません。",
-    "noClaudeCode": "このホストにはまだ Claude Code がインストールされていません。",
     "codingAgentLabel": "メッセージ用のコーディングエージェント",
     "followThread": "スレッドのエージェントに従う",
     "followThreadHint": "Claude Code のスレッドは自身のものを使います",
-    "generatorHint": "プロバイダーは「プロバイダー」で設定します。",
     "model": "モデル",
-    "modelHint": "空欄にすると生成器自身のモデルを使います。",
-    "modelLabel": "コミットとプルリクエストのメッセージ用モデル",
     "modelPlaceholder": "モデル名",
-    "noGenerator": "テキスト生成はまだ設定されていません。「プロバイダー」で追加してください。",
+    "generatorOn": "{{computer}} のテキスト生成",
+    "modelOn": "{{computer}} のモデル",
+    "noGeneratorOn": "{{computer}} にはまだテキスト生成がありません。「プロバイダー」で追加してください。それまでは今の設定のままです。",
+    "generatorsUnread": "{{computer}} のテキスト生成を読み込めませんでした。今の設定のままです。",
+    "agentsUnread": "{{computer}} の harness を読み込めなかったため、スレッドのエージェントに従う選択肢だけを表示しています。",
+    "agentNotInstalled": "{{computer}} にはインストールされていません",
     "instructions": "カスタム指示",
     "instructionsHint": "任意です。各コミットメッセージとプルリクエストの信頼された指示の後に追加されます。リポジトリのテキストに混ぜ込まれることはありません。",
     "instructionsLabel": "コミットとプルリクエストのメッセージ用カスタム指示",
@@ -568,7 +568,8 @@
     }
   },
   "linear": {
-    "hint": "個人用 API キーで接続します。キーはこのホストに保存され、クライアントに返されることはなく、チームのイシューの読み取りとコメントの投稿にのみ使われます。",
+    "hint": "個人用 API キーで接続します。キーは {{computer}} に保存され、クライアントに返されることはなく、チームのイシューの読み取りとコメントの投稿にのみ使われます。",
+    "thisComputer": "このコンピューター",
     "table": {
       "workspace": "ワークスペース",
       "account": "アカウント",
@@ -922,32 +923,46 @@
     "updating": "アップデート中…",
     "updateAll": "すべてアップデート",
     "updateNow": "今すぐアップデート",
+    "update": "アップデート",
+    "updateLabel": "{{harness}} をアップデート",
+    "installButton": "インストール",
+    "installLabel": "{{harness}} をインストール",
+    "installing": "インストール中…",
+    "installingLine": "インストール中 · {{line}}",
     "updatingLine": "アップデート中 · {{line}}",
     "detailsLabel": "{{harness}}: {{status}}、詳細を表示",
     "install": "{{harness}} {{version}} をインストールします。",
     "installLatest": "最新の {{harness}} をインストールします。",
-    "manual": "rein はこのインストールを変更しません。ターミナルで次を実行してください:",
-    "orManually": "または手動でアップデート",
+    "manualReason": {
+      "homebrew_as_root": "このコピーは Homebrew でインストールされていますが、Homebrew は root では動作せず、このマシンの rein は root で動いています。rein を自分のユーザーで実行すれば、ここからアップデートできます。",
+      "no_package_manager": "rein はこのコピーを何がインストールしたか判断できず、このマシンには再インストールに使える npm もありません。",
+      "unknown": "rein はここからこのインストールをアップデートできません。"
+    },
+    "manualCommand": "そのマシンで実行するコマンド",
     "copyCommand": "コマンドをコピー",
     "viewLog": "ログを表示",
     "viewLogLabel": "{{harness}} のアップデートログを表示",
     "logTitle": "{{harness}} のアップデートログ",
     "logLead": "直近のアップデートの出力です。",
     "logEmpty": "まだ出力はありません。",
+    "installLogTitle": "{{harness}} のインストールログ",
+    "viewInstallLogLabel": "{{harness}} のインストールログを表示",
+    "installLogLead": "前回のインストールの出力です。",
     "failed": "失敗",
     "interrupted": "接続が切れたため、この更新を追跡できませんでした。もう一度確認して結果を見てください。",
+    "installInterrupted": "接続が切れたため、このインストールを追跡できませんでした。もう一度確認して結果を見てください。",
+    "installStillRunning": "マシンはこのインストールをまだ実行中と報告しています。もう一度確認して結果を見てください。",
     "queued": "前の更新が終わるのを待っています。",
     "notStarted": "開始されませんでした。順番が来る前に接続が切れました。マシンが戻ったら、もう一度更新してください。",
     "notStartedSkipped": "開始されませんでした。順番が来る前に、このマシンはこのデバイスからの更新を受け付けなくなりました。",
     "timedOut": "17 分間、この更新から応答がありません。もう一度確認して結果を見てください。",
     "timedOutRest": "開始されませんでした。前の更新が時間内に終わりませんでした。確認してから、もう一度更新してください。",
     "machines": {
-      "connected": "接続中",
       "connectedMachine": "接続中のマシン",
-      "every": "すべてのマシン",
-      "checking": "各マシンを確認しています…",
+      "every": "すべてのコンピューター",
+      "checking": "各コンピューターを確認しています…",
       "everyUpdates_other": "{{machines}} に {{count, number}} 件の Harness 更新があります。",
-      "everyCurrent": "rein が接続できるマシンに更新できるものはありません。",
+      "everyCurrent": "rein が接続できるコンピューターに更新できるものはありません。",
       "updateEverywhere": "すべての Harness を更新",
       "unreachable": "このマシンに接続できませんでした。",
       "needsAdmin": "このデバイスは {{name}} のバージョンを読み取れますが、更新はできません。更新にはそのマシンの管理者アクセスが必要です。",
@@ -962,7 +977,6 @@
     },
     "acp": {
       "title": "ローカル ACP エージェント",
-      "titleOn": "{{name}} のローカル ACP エージェント",
       "addButton": "ACP エージェントを追加",
       "hint": "stdio で Agent Client Protocol を話すコマンドなら何でも使えます。rein は入力した引数をそのまま使い、シェルを介さずに起動します。このコンピューターの権限で実行されます。インストール、サインイン、アップデートはご自身で行ってください。",
       "empty": "ローカル ACP エージェントはまだありません。",
@@ -1025,26 +1039,53 @@
       "envNul": "環境変数の {{row}} 行目に NUL バイトが含まれています。",
       "pathRequired": "固定の作業ディレクトリを入力してください。",
       "pathAbsolute": "作業ディレクトリは絶対パスにしてください。"
-    }
+    },
+    "installUnknown": "未インストール · このマシンでは rein にインストーラーがありません",
+    "installNeedsNewer": "このマシンの rein は古いため、ここからエージェントをインストールできません。先に rein をアップデートしてください。",
+    "installNeedsAdmin": "インストールにはこのマシンの管理者アクセスが必要です。",
+    "installedVersion": "{{harness}} {{version}} をインストールしました。",
+    "installedPlain": "{{harness}} をインストールしました。",
+    "daemonSaid": "そのマシンの rein の応答: {{message}}",
+    "outcome": {
+      "stillOutdated": "まだアップデートが必要です",
+      "notFound": "アップデート後に見つかりません"
+    },
+    "reason": {
+      "permission_denied": "パッケージマネージャーがグローバルフォルダーに書き込めませんでした（権限がありません）。root など別のユーザーのものと思われます。rein は sudo を使いません。そのフォルダーを自分のユーザーのものにするか、sudo なしで再インストールしてください。",
+      "password_prompt": "アップデートが管理者パスワードを求めましたが、rein は sudo を使いません。自分のユーザーが所有するように再インストールしてください。",
+      "homebrew_as_root": "Homebrew は root では動きませんが、そのマシンの rein は root で動いています。ここからアップデートするには、rein を自分のユーザーで実行してください。",
+      "homebrew_behind": "Homebrew にはまだ新しいバージョンがありません。npm より数日遅れることがよくあります。",
+      "yarn_berry": "そのマシンの yarn は Yarn 2 以降で、グローバルインストールがありません。rein の PATH に Yarn 1 を置くか、npm で再インストールしてください。",
+      "pnpm_no_global_bin": "そのマシンには rein 用の pnpm グローバル bin フォルダーがありません。rein を実行するユーザーで pnpm setup を一度実行してから、もう一度お試しください。",
+      "pnpm_bin_not_on_path": "pnpm 11 はグローバルコマンドを PNPM_HOME/bin に置きますが、そこは rein の PATH にありません。rein を実行するユーザーで pnpm setup を一度実行し、rein を再起動してください。",
+      "pnpm_release_age": "pnpm は minimumReleaseAge より古いリリースだけをインストールしますが、このリリースはそれより新しいものです。後でもう一度お試しください。",
+      "registry_unreachable": "パッケージレジストリに接続できませんでした。そのマシンのネットワークを確認して、もう一度お試しください。",
+      "latest_unknown": "パッケージレジストリから最新バージョンを読み取れなかったため、rein はアップデートで新しくなることを確認できませんでした。少し待ってから、もう一度お試しください。",
+      "downgraded": "パッケージマネージャーが、インストールされていたものより古いバージョンを残しました。もう一度アップデートするか、再インストールしてください。",
+      "timed_out": "アップデートに時間がかかりすぎたため、rein が停止しました。もう一度確認してから再試行してください。",
+      "turn_running": "アップデートの待機中にターンが始まりました。ターンを終えるか停止してから、もう一度お試しください。",
+      "not_runnable": "rein はそのマシンではアップデートできません。"
+    },
+    "updateToLabel": "{{harness}} を {{version}} にアップデート"
   },
   "clonedRepos": {
     "heading": "クローンしたリポジトリ",
     "hint": "URL からクローンしたリポジトリは、このマシンの 1 つのフォルダーに、リポジトリ名のフォルダーとして置かれます。新しいチャットは、その中の chats フォルダーにそれぞれ専用のフォルダーを持ちます。既存のプロジェクトとチャットは移動しません。",
     "location": "フォルダー",
     "locationHint": "絶対パス、または <code>~/</code> で始まるパス。空のときは <code>{{path}}</code> を使います。",
-    "saved": "このマシンに保存しました。",
+    "saved": "{{computer}} に保存しました。",
     "reset": "既定に戻す"
   },
   "worktrees": {
     "title": "Worktree",
     "lead": "rein がスレッドやサブエージェントのために作成した Git worktree と、スレッドやそのサブエージェントが作業した worktree です。クリアするとチェックアウトがディスクから削除されます。",
     "newWorktrees": "新しい worktree",
-    "newWorktreesHint": "このマシンが新しい worktree のチェックアウトを置く場所と、ブランチの命名方法です。既存の worktree はそのままです。",
+    "newWorktreesHint": "各コンピューターが新しい worktree のブランチに付ける名前です。既存の worktree のブランチはそのままです。",
     "location": "場所",
     "locationHint": "絶対パス、または <code>~/</code> で始まるパス。空欄の場合は rein のデータフォルダーを使います。",
     "branchPrefix": "ブランチの接頭辞",
     "branchPrefixHint": "デーモンが生成するブランチ名の先頭に付きます。無効な文字はハイフンになり、末尾のスラッシュは省略できます。",
-    "saved": "このマシンに保存しました。",
+    "saved": "{{computer}} に保存しました。",
     "inUse": "使用中",
     "settled": "整理済み",
     "offline": "オフライン",
@@ -1085,16 +1126,15 @@
       "kept_other": "スレッドのワークスペース {{count}} 件は保持されます。1 件ずつ削除してください。"
     },
     "otherConnection": {
-      "list": "このリストは別の接続のものです。先に更新してください。",
-      "settings": "この設定は別の接続のものです。先に再読み込みしてください。"
+      "list": "このリストは別の接続のものです。先に更新してください。"
     }
   },
   "proxy": {
     "lead": "{{host}} の harness を、複数の認証情報を持つ 1 つのエンドポイント経由でルーティングします。キーは {{host}} に保存され、このアプリはその有無しか知りません。",
-    "onHost": "（{{host}}）",
     "profile": "プロファイル",
     "noProfile": "プロファイルはまだありません",
     "noProfileHint": "CLIProxyAPI インスタンスのベース URL と、それが求めるキーを追加してください。rein は何かをルーティングする前に調査します。",
+    "staleProfiles": "CLIProxyAPI のプロファイルを再度読み込めませんでした。表示しているのは前回読み込んだものです。プローブと適用は新しく読み込めるまで待ちます。",
     "startDaemon": "プロキシに接続できるホストでデーモンを起動してください。",
     "connection": "接続",
     "managementKey": "管理キー",
@@ -1207,7 +1247,7 @@
     },
     "harness": {
       "title": "harness ごとの上書き",
-      "hint": "オフの場合、harness は自身の認証情報を使います。オンにしない harness には何も変わりません。",
+      "hint": "アクセスキーを使うと、rein はこのコンピュータで Codex、Claude Code、OpenCode が他のツールと共有するサインインファイルを更新します。ルーティングをオフにすると、元のサインイン情報に戻ります。Antigravity とキーなしのルーティングは、rein から開始したセッションにのみ適用されます。",
       "routed": "ルーティング中",
       "own": "自身の認証情報",
       "routeLabel": "{{harness}} を CLIProxyAPI 経由でルーティング",
@@ -1246,7 +1286,8 @@
       "failed": "失敗",
       "cooldown": "クールダウン",
       "ready": "準備完了"
-    }
+    },
+    "pageLead": "各コンピューターのハーネスが認証情報を得る場所です。CLIProxyAPI のエンドポイントと、タイトルやコミットメッセージ用のテキスト生成。"
   },
   "textGeneration": {
     "title": "テキスト生成",
@@ -1294,12 +1335,7 @@
     "whoWrites": "タイトルを書くのは",
     "codingAgentHint": "Claude Code はツールなしで空のフォルダーで 1 回実行され、終了します。「スレッドのエージェントに従う」は Claude Code のスレッドで Claude Code を使います。Codex のスレッドは 1 行目のタイトルのままか、テキスト生成を使います。",
     "codingAgentLabel": "タイトル用のコーディングエージェント",
-    "followThreadHint": "Claude Code のスレッドは自身のものを使い、それ以外は 1 行目のままです",
-    "generator": "生成器",
-    "generatorLabel": "タイトル用のテキスト生成",
     "manageUnderProviders": "生成器の追加と削除は「プロバイダー」で行います。",
-    "addUnderProviders": "先に「プロバイダー」で生成器を追加してください。",
-    "titleModelDefault": "デフォルトは生成器のモデルです",
     "summary": {
       "off": "タイトルは最初のプロンプトの 1 行目です。",
       "claudeCode": "タイトルは Claude Code が 1 回書きます。",
@@ -1468,6 +1504,10 @@
     "groupByProject": "スレッドをプロジェクトごとにまとめる",
     "groupByProjectHint": "アクティブなスレッドをプロジェクトごとのフォルダーに入れます。ピン留めはフォルダーの上、スヌーズ中と整理済みは下に表示されます。このモードでは「作業中」セクションはありません。",
     "groupByProjectNote": "このデバイスのみ。既定ではオフで、サイドバーは 1 つの一覧です。",
+    "threadMovesHeading": "スレッドの移動",
+    "threadMoves": "コンピュータ間でスレッドを移動",
+    "threadMovesHint": "{{computer}} で会話と Git の変更を送受信できるようにします。両方のコンピュータでオンにしてください。",
+    "threadMovesOlder": "スレッドを移動するには {{computer}} の rein を更新してください。",
     "threadGroups": "スレッドグループ",
     "threadGroupsHint": "同じ目的のスレッドを、プロジェクトやコンピューターをまたいでサイドバーにまとめて表示します。フォークは元のスレッドのグループに入ります。",
     "threadGroupsNote": "このコンピューターのみ: {{computer}}。コンピューターごとにスイッチがあり、すべてのデバイスがそれに従います。オフの間は通常のスレッドとして表示され、グループはオンに戻したときのために保持されます。",
@@ -1503,7 +1543,6 @@
   },
   "access": {
     "title": "共有とアクセス",
-    "offlineLead": "外部エージェントはこのマシンに接続します。接続中のエージェントを確認し MCP URL をコピーするには、再接続してください。",
     "lead": "自分で起動していないエージェントを rein と連携させ、rein が実行するエージェントの中で rein 自身のツールに何を許可するかを決めます。",
     "outsideAgents": "外部エージェント",
     "outsideAgentsHint": "この URL を Claude Code、Codex、または OAuth に対応した他の MCP クライアントに追加してください。クライアントのサインインは 1 回だけで、レベルはここ rein で選びます。",
@@ -1593,7 +1632,8 @@
       "noPermission": "権限がありません",
       "alreadyUpdating": "アップデート中",
       "onThatMachine": "そのマシンでアップデートしてください",
-      "reinstallService": "そのマシンで reind service install を実行してください",
+      "olderDaemon": "古いため、ここからアップデートできません。そのマシンで reind update を一度実行してください",
+      "desktopApp": "そのマシンの rein アプリでアップデートされます",
       "devBuild": "開発ビルド",
       "loading": "未確認",
       "didNotApply": "そのマシンでアップデートが適用されませんでした"
@@ -1631,7 +1671,21 @@
     "confirmMachineUnknown": "{{name}}",
     "confirmAction": "アップデートして再起動",
     "confirmTitleContinue": "アップデートして再起動しますか？",
-    "confirmBodyContinue": "アップデートすると {{machines}} の rein が再起動します。実行中のターンは一時停止し、実行中の Harness のインストールは停止します。戻ったあと、ほとんどは自動で続行し、残りは「続行」を押すまで待機します。"
+    "confirmBodyContinue": "アップデートすると {{machines}} の rein が再起動します。実行中のターンは一時停止し、実行中の Harness のインストールは停止します。戻ったあと、ほとんどは自動で続行し、残りは「続行」を押すまで待機します。",
+    "harnessRun": {
+      "title": "すべて更新後のエージェント",
+      "problem": "{{machine}} の {{harness}}: {{why}}",
+      "unresolved": "{{machines}} から時間内に応答がなかったため、そのエージェントは更新されていません。",
+      "thisMachine": "このコンピューター",
+      "stillRunning": "すべて更新が待機を終えた時点で、{{machines}} ではエージェントの作業がまだ実行中でした。",
+      "restartWaiting": "このアプリのアップデートの準備ができています。内容を確認したら再起動してください。",
+      "hostFailed": "{{machines}} では rein を更新できませんでした。理由は表に表示されています。",
+      "restartInstalls": "このコンピューターでエージェントのインストールがまだ実行中で、再起動すると停止します。",
+      "restartUnknown": "このコンピューターで何が実行中か、rein で確認できませんでした。再起動すると、実行中のスレッドやエージェントのインストールは停止します。",
+      "restartTurns": "このコンピューターでスレッドが実行中です。再起動の前に、停止してよいか確認します。",
+      "restart": "再起動してアップデート",
+      "dismiss": "閉じる"
+    }
   },
   "threadRows": {
     "title": "スレッドの行",
@@ -1679,9 +1733,8 @@
   "projectConfig": {
     "title": "プロジェクト",
     "lead": "リポジトリに rein.json を含めると、アクション、ワークツリー設定、アイコンを共有できます。各設定は最初に見つかった値を使います: このプロジェクト、このコンピューター、rein.json、rein の既定値の順です。",
-    "offline": "接続するとこのコンピューターのプロジェクトが表示されます。",
     "unsupported": "rein.json を使うには {{computer}} の rein を更新してください。",
-    "computer": "{{computer}} 上",
+    "computerDefaults": "すべてのプロジェクト",
     "computerHint": "プロジェクト側で設定しない限り、このコンピューターのすべてのプロジェクトに適用されます。",
     "computerInherit": "各プロジェクトの rein.json に従う",
     "empty": "このコンピューターにはまだプロジェクトがありません。",
@@ -1819,5 +1872,22 @@
       "updateAvailable": "アップデート可能",
       "failed": "失敗"
     }
+  },
+  "scope": {
+    "label": "設定の対象",
+    "all": "すべてのコンピューター",
+    "together": "まとめて",
+    "oneComputer": "1 台のコンピューター",
+    "inUse": "使用中",
+    "offline": "オフライン",
+    "mixed": "混在",
+    "skipped_other": "{{computers}} は接続されていないため、それぞれの設定のままです。",
+    "unreachable": "{{computer}} に接続できません。再接続するまで設定の読み込みも変更もできません。",
+    "outdated_other": "{{computers}} はこれらの設定のためにアップデートが必要なため、それぞれの設定のままです。",
+    "notSaved_other": "{{computers}} に保存できませんでした",
+    "notReached": "現在接続されていません。",
+    "unreadable_other": "{{computers}} でこれらの設定を読み込めませんでした。変更はそちらにも試し、失敗した場合はそのコンピューターを示します。",
+    "readOnly_other": "{{computers}} はこのデバイスからの変更を許可していないため、今の設定のままです。",
+    "unused_other": "{{computers}} ではこれを使っていないため、今の設定のままです。"
   }
 }

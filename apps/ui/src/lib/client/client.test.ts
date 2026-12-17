@@ -1077,7 +1077,10 @@ describe("ReinClient", () => {
       // Another client is in front: this one is kept in the background.
       setFrameFront((source) => source !== client);
       send();
-      expect(seen).toEqual([]);
+      // Only task frames come from a computer in the background: Settings
+      // lists every computer's tasks (ADR-159).
+      expect(seen).toEqual(["schedule"]);
+      seen.length = 0;
       setFrameFront((source) => source === client);
       send();
       expect(seen).toEqual(["usage:schedule_changed", "models", "schedule", "limits"]);
@@ -1938,7 +1941,7 @@ describe("ReinClient", () => {
     const listing = client.request({ type: "list_threads", filter: EMPTY_FILTER });
     await settle();
     // `subscribe` is pipelined behind `hello`, while app RPCs like `list_threads`
-    // wait until the handshake completes (ADR-163).
+    // wait until the handshake completes (ADR-178).
     expect(transports[0]?.sent.map((frame) => frame.body.type)).toEqual(["hello", "subscribe"]);
 
     (answerHello as Reply | null)?.({
@@ -3749,7 +3752,7 @@ describe("a connection kept in the background (ADR-115)", () => {
   });
 });
 
-describe("connect pipelining (ADR-163)", () => {
+describe("connect pipelining (ADR-178)", () => {
   it("pipelines hello, subscribe, and pipelineAfterHello reads in one flight", async () => {
     const replies: Array<() => void> = [];
     const { client, transports } = harness(

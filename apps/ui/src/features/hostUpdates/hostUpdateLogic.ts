@@ -140,7 +140,8 @@ export type SkipReason =
   | "noPermission"
   | "alreadyUpdating"
   | "onThatMachine"
-  | "reinstallService"
+  | "olderDaemon"
+  | "desktopApp"
   | "devBuild"
   | "didNotApply";
 
@@ -151,10 +152,16 @@ function blockedReason(blocked: SelfUpdateBlock | null | undefined): SkipReason 
   switch (blocked) {
     case "dev_build":
       return "devBuild";
+    // Only a daemon older than ADR-161 says these: a newer one restarts
+    // itself in place. It updates from here once it was updated there.
+    case "no_service":
     case "service_no_restart":
-      return "reinstallService";
+      return "olderDaemon";
+    // The bundled daemon of a desktop app that did not start it: the app
+    // updates its own bundle (ADR-095, ADR-161).
+    case "desktop_not_attached":
+      return "desktopApp";
     default:
-      // Started by hand, by an app that is not attached, or an older daemon.
       return "onThatMachine";
   }
 }
@@ -204,7 +211,8 @@ export function skipReason(machine: FleetMachine, target: string): SkipReason | 
   const probe = machine.probe;
   if (probe === null) return "loading";
   const selfUpdate = probe.selfUpdate;
-  if (selfUpdate === null) return "onThatMachine";
+  // Older than remote updates (ADR-095).
+  if (selfUpdate === null) return "olderDaemon";
   if (!selfUpdate.allowed) return "noPermission";
   if (selfUpdate.busy) return "alreadyUpdating";
   if (selfUpdate.method === "none") return blockedReason(selfUpdate.blocked);

@@ -48,7 +48,7 @@ function Indicator({ threadId }: { threadId: string }) {
     <Popover>
       <PopoverTrigger className={cn("q-mem-ind", view?.disabled && "off")} aria-label={label}>
         <BookMarkedIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-        <span>{view?.disabled ? t("thread.offShort") : t("thread.short")}</span>
+        <span className="lbl">{view?.disabled ? t("thread.offShort") : t("thread.short")}</span>
         {view && !view.disabled && count > 0 ? (
           <span className="q-num ct">{formatNumber(count)}</span>
         ) : null}

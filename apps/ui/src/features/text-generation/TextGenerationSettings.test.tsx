@@ -3,10 +3,14 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetScopedResourcesForTests } from "@/features/settingsScope/resource";
+import { resetComputerStoresForTests } from "@/features/settingsScope/ScopedPage";
+import type { TextGenerationSettings } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 
 const mocks = vi.hoisted(() => ({
   request: vi.fn(),
+  toast: vi.fn(),
   app: {
     localHostId: null as string | null,
     hosts: {} as Record<string, { name: string }>,
@@ -14,25 +18,54 @@ const mocks = vi.hoisted(() => ({
   },
 }));
 
+const client = vi.hoisted(() => ({ request: (...args: unknown[]) => mocks.request(...args) }));
+
 vi.mock("@/lib/store/appStore", () => ({
-  getClient: () => ({ request: mocks.request }),
-  useApp: (selector: (state: typeof mocks.app) => unknown) => selector(mocks.app),
+  getClient: () => client,
+  // One computer, in front: Settings reaches it through the scope (ADR-159).
+  clientFor: () => client,
+  connectedMachines: () => ["local"],
+  sliceFor: () => ({ connection: { status: "online" }, daemonMachineId: null }),
+  getState: () => ({ focus: "local", machines: {} }),
+  pushToast: (...args: unknown[]) => mocks.toast(...args),
+  useApp: (selector: (state: typeof mocks.app) => unknown) =>
+    selector({ ...mocks.app, focus: "local", machines: {} } as typeof mocks.app),
 }));
 
-vi.mock("@/features/harnesses/harnessStore", () => ({
-  useHarnessVersions: () => undefined,
-  useHarnesses: (selector: (state: unknown) => unknown) =>
-    selector({
-      rows: [
-        { harness: "claude_code", installed: "2.1.0" },
-        { harness: "codex", installed: "0.171.0" },
-      ],
-    }),
-}));
+vi.mock("@/features/harnesses/harnessStore", () => {
+  const state = {
+    loaded: true,
+    // Read through this computer's own client, so the form counts it.
+    source: client,
+    rows: [
+      { harness: "claude_code", installed: "2.1.0" },
+      { harness: "codex", installed: "0.171.0" },
+    ],
+  };
+  const one = {
+    useHarnessVersions: () => undefined,
+    useHarnesses: (selector: (value: unknown) => unknown) => selector(state),
+    getHarnessState: () => state,
+    subscribeHarnesses: () => () => undefined,
+    loadHarnessVersions: async () => undefined,
+  };
+  return {
+    ...one,
+    frontHarnessStore: one,
+    createHarnessStore: () => one,
+    harnessStoreOf: () => one,
+    useHarnessStoreOf: () => one,
+  };
+});
 
 import type { TitleModelMode } from "@/gen";
-import { AddGenerator, ModePicker, ThreadSettings } from "./TextGenerationSettings";
-import { resetTextGenerationForTests } from "./textGenerationStore";
+import {
+  AddGenerator,
+  ModePicker,
+  TextGenerationScope,
+  ThreadSettings,
+} from "./TextGenerationSettings";
+import { getTextGenerationState, resetTextGenerationForTests } from "./textGenerationStore";
 
 await ensureNamespaces(["settings"]);
 
@@ -98,29 +131,40 @@ describe("the title-mode picker", () => {
 
 describe("the coding-agent choice", () => {
   beforeEach(() => {
+    resetComputerStoresForTests();
+    resetScopedResourcesForTests();
     mocks.request.mockReset();
-    mocks.request.mockResolvedValue({ type: "ack" });
-    resetTextGenerationForTests({
-      settings: {
-        title: { mode: "coding_agent", harness: null, generator_id: null, model: null },
-        source_control: {
-          mode: "off",
-          harness: null,
-          generator_id: null,
-          model: null,
-          instructions: null,
-        },
+    mocks.toast.mockReset();
+    let settings: TextGenerationSettings = {
+      title: { mode: "coding_agent", harness: null, generator_id: null, model: null },
+      source_control: {
+        mode: "off",
+        harness: null,
+        generator_id: null,
+        model: null,
+        instructions: null,
       },
-      settingsLoaded: true,
-      loaded: true,
-      generators: [],
+    };
+    resetTextGenerationForTests({ settings, settingsLoaded: true, loaded: true, generators: [] });
+    // Settings reads the computer's own settings through its client (ADR-159).
+    mocks.request.mockImplementation(async (body: { type: string }) => {
+      if (body.type === "get_text_generation_settings") {
+        return { type: "text_generation_settings", settings };
+      }
+      if (body.type === "list_text_generators") return { type: "text_generators", generators: [] };
+      if (body.type === "set_text_generation_settings") {
+        // The daemon answers with what it stored.
+        settings = (body as unknown as { settings: TextGenerationSettings }).settings;
+        return { type: "text_generation_settings", settings };
+      }
+      return { type: "ack" };
     });
   });
 
   it("defaults to following the thread's agent and can pick one agent instead", async () => {
     render(<ThreadSettings />);
 
-    const trigger = screen.getByRole("combobox", {
+    const trigger = await screen.findByRole("combobox", {
       name: "Coding agent for titles: Follow the thread's agent",
     });
     openChip(trigger);
@@ -147,20 +191,44 @@ describe("the coding-agent choice", () => {
         },
       }),
     );
+    // The save settles: nothing is left unsaved, and nothing was refused.
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Save" }).hasAttribute("disabled")).toBe(true),
+    );
+    expect(screen.queryByText("Unsaved changes")).toBeNull();
+    expect(mocks.toast).not.toHaveBeenCalled();
   });
 
-  it("says Codex threads keep the first line or use a text generator", () => {
+  it("says Codex threads keep the first line or use a text generator", async () => {
     render(<ThreadSettings />);
     expect(
-      screen.getByText(/Codex threads keep the first-line title or use a text generator/),
+      await screen.findByText(/Codex threads keep the first-line title or use a text generator/),
     ).toBeTruthy();
   });
 });
 
 describe("the add-generator form", () => {
   beforeEach(() => {
+    resetComputerStoresForTests();
     mocks.request.mockReset();
     resetTextGenerationForTests();
+  });
+
+  it("names the section's own computer as where its key is stored", () => {
+    const orionClient = { request: vi.fn(() => new Promise(() => undefined)) };
+    render(
+      <TextGenerationScope
+        part={{
+          computer: { key: "orion", name: "orion", seed: "orion", online: true, front: false },
+          client: orionClient as never,
+          slice: () => undefined,
+        }}
+      >
+        <AddGenerator />
+      </TextGenerationScope>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Add generator/ }));
+    expect(screen.getByText(/on orion/)).toBeTruthy();
   });
 
   function fill(name: string, baseUrl: string, model: string, key: string) {
@@ -231,5 +299,39 @@ describe("the add-generator form", () => {
     expect(keyInput().value).toBe("");
     expect((screen.getByLabelText("Generator name") as HTMLInputElement).value).toBe("");
     expect((screen.getByLabelText("Generator base URL") as HTMLInputElement).value).toBe("");
+  });
+
+  it("adds a generator in the front computer's section to the list Voice reads", async () => {
+    // Voice had already read the (empty) list before Providers was opened.
+    resetTextGenerationForTests({ loaded: true, generators: [] });
+    mocks.request.mockResolvedValue({
+      type: "text_generator",
+      generator: {
+        id: "tg_new",
+        name: "Local",
+        kind: "open_ai_compatible",
+        base_url: "https://example.com/v1",
+        model: "tiny-model",
+        has_api_key: true,
+      },
+    });
+    render(
+      <TextGenerationScope
+        part={{
+          computer: { key: "local", name: "atlas", seed: "atlas", online: true, front: true },
+          client: client as never,
+          slice: () => undefined,
+        }}
+      >
+        <AddGenerator />
+      </TextGenerationScope>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Add generator/ }));
+    fill("Local", "https://example.com/v1", "tiny-model", ["not", "a", "real", "key"].join("-"));
+    fireEvent.click(screen.getByRole("button", { name: "Save generator" }));
+    // The app's own list (Voice, the composer) has it, with no reload needed.
+    await waitFor(() =>
+      expect(getTextGenerationState().generators.map((entry) => entry.id)).toEqual(["tg_new"]),
+    );
   });
 });

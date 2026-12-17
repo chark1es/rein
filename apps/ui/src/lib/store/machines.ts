@@ -22,7 +22,7 @@ import type { HostSummary, MachineColor, ThreadSummary } from "@/gen";
 /**
  * `local` for this device's own way in, `machine:<id>` for a computer on the
  * account, `ssh:<id>` for one the desktop added over SSH (ADR-142),
- * `wsl:<distro>` for a WSL distribution reached directly over loopback (ADR-164).
+ * `wsl:<distro>` for a WSL distribution reached directly over loopback (ADR-179).
  */
 export type MachineKey = string;
 
@@ -43,7 +43,7 @@ export function sshIdOf(key: MachineKey | null): string | null {
   return key?.startsWith("ssh:") ? key.slice("ssh:".length) : null;
 }
 
-/** A WSL distribution reached directly over loopback by the desktop (ADR-164). */
+/** A WSL distribution reached directly over loopback by the desktop (ADR-179). */
 export function wslMachineKey(distro: string): MachineKey {
   return `wsl:${distro}`;
 }

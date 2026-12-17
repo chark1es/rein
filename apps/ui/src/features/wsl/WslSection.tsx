@@ -1,5 +1,5 @@
 /**
- * Settings → Hosts → WSL (ADR-164).
+ * Settings → Hosts → WSL (ADR-179).
  *
  * Shown on a Windows desktop when WSL is detected (or when WSL-only mode was
  * configured and fell back to Windows). Offers:

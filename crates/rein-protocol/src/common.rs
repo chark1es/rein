@@ -41,6 +41,113 @@ impl HarnessKind {
     }
 }
 
+/// Source-side ownership of a thread during a move (ADR-176).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ComputerMove {
+    /// Unique attempt. A stale cancel must never cancel a later move.
+    pub id: String,
+    /// Account machine id.
+    pub computer: HostId,
+    /// Display name at the time the move was accepted.
+    pub name: String,
+    /// Selected registered project on that computer.
+    pub project_id: String,
+    /// Only Pending and Failed accept messages here.
+    pub phase: MovePhase,
+}
+
+/// The destination id is known only after its durable receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum MovePhase {
+    /// Waiting for the current turn.
+    Pending,
+    /// Source fenced, including while confirming a lost reply.
+    Departing,
+    /// The other computer owns the conversation.
+    Departed {
+        /// Open this thread there.
+        thread_id: ThreadId,
+    },
+    /// No import committed. Sending here is safe.
+    Failed {
+        /// Stable reason for translated recovery advice.
+        reason: MoveFailure,
+    },
+}
+
+/// Reasons a move cannot complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum MoveFailure {
+    /// Cannot reach this peer.
+    Offline,
+    /// Peer lacks the protocol.
+    Update,
+    /// Labs disabled.
+    Disabled,
+    /// Repository or project no longer matches.
+    Repository,
+    /// Destination has local edits.
+    Dirty,
+    /// Source has no branch.
+    Detached,
+    /// No upstream or remote tracking base.
+    Upstream,
+    /// Unsupported submodules.
+    Submodules,
+    /// Large file storage pointers.
+    Lfs,
+    /// Transfer budget exceeded.
+    Size,
+    /// Unresolved conflicts or checkout failure.
+    Git,
+    /// Harness unavailable.
+    Harness,
+    /// Outstanding work remains.
+    Busy,
+    /// Import interrupted before commitment.
+    Interrupted,
+    /// The source computer stopped allowing moves.
+    SourceDisabled,
+    /// The destination has no free upload slots.
+    DestinationBusy,
+    /// The workspace is not a Git checkout root.
+    NotRoot,
+    /// Git took too long to prepare or restore the snapshot.
+    GitTimeout,
+    /// The destination could not find the selected CLI.
+    HarnessMissing,
+    /// The destination could not confirm the CLI version in time.
+    HarnessTimeout,
+    /// A newer peer refused the move for a reason this version does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Eligible projects on one authenticated account computer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct MoveTarget {
+    /// Stable machine id.
+    pub computer: HostId,
+    /// Computer name.
+    pub name: String,
+    /// Registered checkouts of the same remote.
+    pub projects: Vec<MoveProject>,
+    /// Why this computer cannot yet receive the thread.
+    #[serde(default)]
+    pub reason: Option<MoveFailure>,
+}
+
+/// A project choice returned by a peer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct MoveProject {
+    /// Registration id, never a client-supplied path.
+    pub id: String,
+    /// Display path.
+    pub path: String,
+}
+
 /// The legacy three-tab projection (ADR-004, superseded by ADR-056).
 ///
 /// Kept so clients written before ADR-056 still sort threads: `Working` when
@@ -268,6 +375,10 @@ pub struct ThreadLifecycleSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub thread_groups: Option<bool>,
+    /// Allow this computer to send and receive threads (Labs, ADR-176).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub thread_moves: Option<bool>,
     /// Suggest next prompt (ADR-143, T3 Code's setting of the same name):
     /// after a Claude Code or Codex turn completes, the harness predicts the
     /// person's next message and the empty composer offers it. On by default.
@@ -290,6 +401,7 @@ impl Default for ThreadLifecycleSettings {
             snooze_presets: Some(default_snooze_presets()),
             continue_after_restart: true,
             thread_groups: Some(false),
+            thread_moves: Some(false),
             suggest_next_prompt: Some(true),
         }
     }
@@ -795,6 +907,10 @@ pub enum ThreadWait {
 /// A thread as projected for the list pane.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ThreadSummary {
+    /// Present on the source, including after departure. Sent in ordinary upserts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub computer_move: Option<ComputerMove>,
     /// Thread id.
     pub thread_id: ThreadId,
     /// Thread that delegated this one, when this is a subagent.
@@ -1515,6 +1631,12 @@ pub struct ToolCall {
     pub summary: String,
     /// Raw arguments, if safe to show.
     pub input: Option<Value>,
+    /// The adapter recognized a command even when its display name is custom.
+    /// Older journal entries have no kind hint, so readers still recognize
+    /// the standard command names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub is_command: Option<bool>,
     /// Raw result preview, if safe to show.
     pub output: Option<String>,
     /// When the call started.
@@ -1758,6 +1880,7 @@ mod tests {
         limit: Option<crate::usage::LimitBrief>,
     ) -> ThreadSummary {
         ThreadSummary {
+            computer_move: None,
             thread_id: ThreadId::new("th_summary"),
             parent_thread_id: None,
             host: HostId::new("host_test"),

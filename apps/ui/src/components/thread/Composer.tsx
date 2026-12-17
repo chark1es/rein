@@ -8,11 +8,13 @@ import {
   ListEndIcon,
   PaperclipIcon,
   PlusIcon,
+  SquareIcon,
   XIcon,
 } from "lucide-react";
 import {
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -21,6 +23,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { KeyCaps, TAB } from "@/components/ui/kbd";
+import { Menu, MenuContent, MenuContextTrigger, MenuItem } from "@/components/ui/menu";
 import { AttachmentTray } from "@/features/attachments/AttachmentTray";
 import { threadTrayKey } from "@/features/attachments/persistence";
 import { FILE_ACCEPT } from "@/features/attachments/picker";
@@ -40,6 +43,7 @@ import { sendAsSideChat } from "@/features/sideChats/composerSideChat";
 import {
   clampToLines,
   placeholderHeight,
+  placeholderWidth,
   suggestionKeyAction,
   suggestionToAccept,
   useOfferedSuggestion,
@@ -52,7 +56,7 @@ import { DictationButton } from "@/features/voice/DictationButton";
 import { wslDistroFromPlatform } from "@/features/wsl/wslPaths";
 import type { QueuedMessage, ThreadSummary } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
-import { isTurnRunning } from "@/lib/agent";
+import { canStopTurn, isTurnRunning } from "@/lib/agent";
 import { useFollowUpBehavior } from "@/lib/chatSettings";
 import { composerCommands } from "@/lib/composerCommands";
 import { sentPrompts } from "@/lib/composerHistory";
@@ -90,6 +94,7 @@ import {
   consumeComposerRestore,
   editQueuedMessage,
   getState,
+  interruptThread,
   pushToast,
   sendMessage,
   setUi,
@@ -97,6 +102,16 @@ import {
 } from "@/lib/store/appStore";
 import { cn } from "@/lib/utils";
 import { composerMessage } from "./composerMessage";
+import {
+  boxMetrics,
+  type PhoneBoxWidth,
+  phoneBoxCap,
+  phoneBoxLine,
+  phoneRowExpanded,
+  resizedCompactWidth,
+  unwrappedWidth,
+  wrapsByHeight,
+} from "./phoneComposer";
 import { ThreadControls } from "./ThreadControls";
 import { useComposerBox, useComposerEditor } from "./useComposerEditor";
 import { FileDropOverlay, useFileDrop } from "./useFileDrop";
@@ -122,6 +137,11 @@ export function hasSendable(input: {
   return words || input.attachments > 0 || chips;
 }
 
+/** The tallest the box grows: 132 px on a desktop, four lines on a phone. */
+function boxCap(element: HTMLTextAreaElement, phone: boolean): number {
+  return phone ? phoneBoxCap(element) : 132;
+}
+
 /** Takes the chips a send carried out of a draft; one added meanwhile stays. */
 function removeSentReferences(key: string, sent: readonly ComposerReference[]): void {
   if (sent.length === 0) return;
@@ -133,7 +153,7 @@ function removeSentReferences(key: string, sent: readonly ComposerReference[]): 
 }
 
 export function Composer({ summary }: { summary: ThreadSummary }) {
-  const { t } = useTranslation(["composer", "common"]);
+  const { t } = useTranslation(["composer", "common", "thread"]);
   const focusNonce = useApp((state) => state.ui.focusComposerNonce);
   const connection = useApp((state) => state.connection.status);
   const hostOnline = useApp((state) => state.hosts[summary.host]?.online ?? false);
@@ -192,6 +212,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const ref = useRef<HTMLTextAreaElement | null>(null);
   const rootRef = useRef<HTMLFieldSetElement | null>(null);
   const isPhone = useIsPhone();
+  /** For the frame callbacks that size the box after the render that asked. */
+  const phoneRef = useRef(isPhone);
+  phoneRef.current = isPhone;
   /**
    * The revision of the text this composer is showing: set when the draft is
    * loaded, when it is written, and when another tab's change is adopted.
@@ -262,6 +285,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const stashes = useStashes(draftStashKey);
 
   const online = connection === "online";
+  // A dropped or degraded connection can't confirm a Stop (the header's rule).
+  const stale = connection === "offline" || connection === "degraded";
   const writable = online && hostOnline;
   // Steering needs the running turn's daemon now, so the button shows Steer
   // only when a press would really steer; offline it queues and says so.
@@ -296,7 +321,16 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
 
   const editor = useComposerEditor({
     box,
-    onTextChange: (value) => update(value),
+    onTextChange: (value) => {
+      // A phone has no Tab key: a space typed into the empty box takes the
+      // offered suggestion, as T3 Code mobile does. A leading space has no
+      // other use in an empty reply.
+      if (isPhone && value === " " && text.length === 0 && suggestion.text !== null) {
+        acceptSuggestion("");
+        return;
+      }
+      update(value);
+    },
     inputRef: ref,
     prompts: () => sentPrompts(getState().logs[summary.thread_id]),
     menusEnabled: writable,
@@ -366,7 +400,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       const element = ref.current;
       if (!element) return;
       element.style.height = "auto";
-      element.style.height = `${Math.min(element.scrollHeight, 132)}px`;
+      element.style.height = `${Math.min(element.scrollHeight, boxCap(element, phoneRef.current))}px`;
     });
   }, [summary.host, summary.thread_id, editor.reset, box.show]);
 
@@ -432,17 +466,144 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     attachReason,
   );
 
+  /**
+   * The phone's two layouts (ADR-165): one row while the text fits a line,
+   * the text over a toolbar row once it wraps. The ref answers at once, the
+   * state re-renders.
+   */
+  const [phoneExpanded, setPhoneExpanded] = useState(false);
+  /** Names the current default in the phone's Queue / Steer menu. */
+  const choiceDefaultId = useId();
+  /** Tells a screen reader that holding the phone's Send offers the choice. */
+  const choiceHoldId = useId();
+  const phoneExpandedRef = useRef(false);
+  /** The text's width in the one-row slot, measured while the row is one. */
+  const compactWidth = useRef(0);
+  /** The text (or offered suggestion) that last expanded the row. */
+  const expandedFor = useRef<string | null>(null);
+  const layoutPhoneRow = (element: HTMLTextAreaElement) => {
+    const { lineHeight, padX, padY } = boxMetrics(element);
+    const expanded = phoneExpandedRef.current;
+    if (!expanded) compactWidth.current = Math.max(0, element.clientWidth - padX);
+    // An offered suggestion counts as the text it would become, as in T3: a
+    // short one keeps the row, a long one expands it. A plain placeholder
+    // never does.
+    const empty = element.value.length === 0;
+    const offered = empty && placeholderIsWords() && element.placeholder.length > 0;
+    const contentHeight = (offered ? placeholderHeight(element) : element.scrollHeight) - padY;
+    // The unwrapped width only matters for one line in the expanded row:
+    // text that wraps (or a long paste) is decided by its height alone, and
+    // the measurement is skipped rather than run for nothing.
+    const needsWidth = expanded && (!empty || offered) && !wrapsByHeight(contentHeight, lineHeight);
+    const next = phoneRowExpanded({
+      hasText: !empty || offered,
+      expanded,
+      lineHeight,
+      contentHeight,
+      naturalWidth: needsWidth
+        ? offered
+          ? placeholderWidth(element)
+          : unwrappedWidth(element)
+        : 0,
+      compactWidth: compactWidth.current,
+    });
+    if (next === expanded) return;
+    // Belt and braces: a text that just expanded the row never collapses it
+    // again by itself, so a measurement that disagrees between the two
+    // layouts can't make them trade places.
+    const shown = empty ? (offered ? `\u0000${element.placeholder}` : "") : element.value;
+    if (!next && expandedFor.current === shown) return;
+    expandedFor.current = next ? shown : null;
+    phoneExpandedRef.current = next;
+    setPhoneExpanded(next);
+  };
+
   const autosize = () => {
     const element = ref.current;
     if (!element) return;
     element.style.height = "auto";
     // An empty box showing a suggestion is as tall as the suggestion's words.
+    // On a phone an empty box with a plain placeholder is one line, however
+    // a browser measures a placeholder that would wrap (it is cut with an
+    // ellipsis instead).
+    const empty = element.value.length === 0;
     const shown =
-      element.value.length === 0 && suggestionShown.current
+      empty && placeholderIsWords()
         ? Math.max(element.scrollHeight, placeholderHeight(element))
-        : element.scrollHeight;
-    element.style.height = `${Math.min(shown, 132)}px`;
+        : empty && isPhone
+          ? phoneBoxLine(element)
+          : element.scrollHeight;
+    if (isPhone) layoutPhoneRow(element);
+    element.style.height = `${Math.min(shown, boxCap(element, isPhone))}px`;
   };
+
+  // On a phone the box's text decides its layout, however the text arrived
+  // (typing, a send clearing it, a restore, another tab), and the box is
+  // measured again once the layout changed its width.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: autosize reads the box itself; text and layout are what change it.
+  useLayoutEffect(() => {
+    if (isPhone) autosize();
+  }, [isPhone, text, phoneExpanded, disabledReason]);
+
+  // The box's width changes without its text too: the screen turns, a window
+  // is resized, the mic widens while it listens. The layout is decided again
+  // at the new width, from measurements made for it. A width change that the
+  // layout's own switch caused is only noted, so the two never chase each
+  // other.
+  const autosizeRef = useRef(autosize);
+  autosizeRef.current = autosize;
+  /** The phone's mic, whose width changes while it listens (its timer). */
+  const micRef = useRef<HTMLSpanElement | null>(null);
+  useEffect(() => {
+    const element = ref.current;
+    if (!isPhone || !element || typeof ResizeObserver === "undefined") return;
+    // One re-layout per frame, after the observers have all reported: laying
+    // out inside their callback would resize what they watch in the same
+    // frame and the browser reports an undelivered-notifications loop.
+    let frame = 0;
+    const relayout = () => {
+      // A new width is a new decision: the text that expanded the row may
+      // fit the wider one now.
+      expandedFor.current = null;
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        autosizeRef.current();
+      });
+    };
+    let last: PhoneBoxWidth | null = null;
+    const boxObserver = new ResizeObserver((entries) => {
+      const width = entries[entries.length - 1]?.contentRect.width ?? element.clientWidth;
+      const current = { width, expanded: phoneExpandedRef.current };
+      const resized = resizedCompactWidth(last, current, compactWidth.current);
+      last = current;
+      if (resized === null) return;
+      compactWidth.current = resized;
+      relayout();
+    });
+    boxObserver.observe(element);
+    // Under wrapped text the box keeps the full width while the mic grows or
+    // shrinks (dictation starting, then ending), so the box can't see it; the
+    // out-of-sight one-row slot changes by the mic's change, the other way.
+    // In the one row the box itself shrinks or grows and is measured afresh.
+    const mic = micRef.current;
+    let micWidth: number | null = null;
+    const micObserver = new ResizeObserver((entries) => {
+      const width = entries[entries.length - 1]?.contentRect.width ?? 0;
+      const previous = micWidth;
+      micWidth = width;
+      if (previous === null || Math.abs(previous - width) < 0.5) return;
+      if (!phoneExpandedRef.current || compactWidth.current <= 0) return;
+      compactWidth.current = Math.max(0, compactWidth.current - (width - previous));
+      relayout();
+    });
+    if (mic) micObserver.observe(mic);
+    return () => {
+      boxObserver.disconnect();
+      micObserver.disconnect();
+      if (frame) cancelAnimationFrame(frame);
+    };
+  }, [isPhone]);
 
   // The harness's prediction of the next message (ADR-143), offered only in an
   // empty box with nothing in the way: no running turn, no queued message open
@@ -453,6 +614,15 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   });
   const suggestionShown = useRef(false);
   suggestionShown.current = suggestion.text !== null;
+  /**
+   * Whether the empty box's placeholder is words to read rather than a plain
+   * "Reply to …": an offered suggestion, or on a phone why the box can't send
+   * now (offline, the reply waits in the outbox). Those wrap and count for the
+   * phone's layout like text; a plain placeholder stays one line.
+   */
+  const reasonShown = useRef(false);
+  reasonShown.current = isPhone && disabledReason !== null;
+  const placeholderIsWords = () => suggestionShown.current || reasonShown.current;
   // A phone has no Tab or Escape key: it is told about the button instead.
   const announceWords = useCallback(
     (words: string) =>
@@ -464,6 +634,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   // fills in. Measured against the box once it is laid out, and again when the
   // screen turns.
   const [phoneGhost, setPhoneGhost] = useState<string | null>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the layout changes the box's width, which the words are cut for.
   useLayoutEffect(() => {
     const words = suggestion.text;
     const element = ref.current;
@@ -475,7 +646,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     measure();
     window.addEventListener("resize", measure);
     return () => window.removeEventListener("resize", measure);
-  }, [isPhone, suggestion.text]);
+  }, [isPhone, suggestion.text, phoneExpanded]);
+  // The cut words are the placeholder the layout rule measures.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: autosize reads the box itself; the ghost text is what changed.
+  useLayoutEffect(() => {
+    if (isPhone) autosize();
+  }, [phoneGhost]);
   const suggestionAnnouncement = useSuggestionAnnouncement(suggestion, announceWords);
   // biome-ignore lint/correctness/useExhaustiveDependencies: the box resizes whenever the offered words change.
   useEffect(() => {
@@ -483,9 +659,12 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     return () => cancelAnimationFrame(frame);
   }, [suggestion.text]);
 
-  /** Puts the offered suggestion in the box, ready to edit or send. */
-  const acceptSuggestion = () => {
-    const accepted = suggestionToAccept(suggestion.text, ref.current?.value ?? text);
+  /**
+   * Puts the offered suggestion in the box, ready to edit or send. `draft` is
+   * what the box holds besides it: a phone's accepting space is not a draft.
+   */
+  const acceptSuggestion = (draft: string = ref.current?.value ?? text) => {
+    const accepted = suggestionToAccept(suggestion.text, draft);
     if (accepted === null) return;
     editor.reset();
     update(accepted);
@@ -534,7 +713,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       element.focus();
       element.setSelectionRange(element.value.length, element.value.length);
       element.style.height = "auto";
-      element.style.height = `${Math.min(element.scrollHeight, 132)}px`;
+      element.style.height = `${Math.min(element.scrollHeight, boxCap(element, phoneRef.current))}px`;
     });
   }, [composerRestore, summary.host, summary.thread_id, attachments.restore, update]);
 
@@ -916,6 +1095,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       aria-label={replyTo}
       placeholder={disabledReason ?? (isPhone ? phoneGhost : null) ?? suggestion.text ?? replyTo}
       data-suggestion={suggestion.text !== null ? "" : undefined}
+      data-reason={isPhone && disabledReason !== null ? "" : undefined}
       disabled={!typable}
       {...editor.textareaProps}
       onInput={autosize}
@@ -948,7 +1128,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         className={isPhone ? "q-suggest-use" : "q-suggest-tab"}
         tabIndex={-1}
         onPointerDown={(event) => event.preventDefault()}
-        onClick={acceptSuggestion}
+        onClick={() => acceptSuggestion()}
         aria-label={isPhone ? undefined : t("suggestion.use")}
         title={isPhone ? undefined : t("suggestion.useTitle")}
       >
@@ -1018,6 +1198,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       disabled={!writable || sending || newThreadOpen}
       onChange={(value) => {
         editor.reset();
+        // On a phone the rewrite and its Undo sit in the toolbar row: a
+        // rewrite that fits one line keeps the row until the next edit.
+        if (isPhone && phoneExpandedRef.current) expandedFor.current = value;
         update(value);
         requestAnimationFrame(autosize);
       }}
@@ -1043,11 +1226,16 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       ? t("goal.send.stopsTurn", { action: goalAction.label })
       : t("goal.send.plain", { action: goalAction.label })
     : null;
+  // On a phone a long press (or the context-menu key) on Send offers the
+  // other of queue and steer, the way the opposite chord does on a keyboard.
+  const offersChoice =
+    isPhone && running && canSteer && writable && canSend && !editing && goalAction === null;
   const sendButton = (
     <button
       type="button"
       className={cn("q-send", canSend && "ready")}
       disabled={!canSend}
+      aria-describedby={offersChoice ? choiceHoldId : undefined}
       onClick={() => void (editing ? saveEdit() : submit())}
       title={
         editing
@@ -1106,6 +1294,67 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   ) : null;
 
   if (isPhone) {
+    // T3 Code mobile's thread composer (ADR-165): one pill, one row while the
+    // text fits a line, and the text over a toolbar row once it wraps. Send
+    // is always in its slot; with nothing to send while a turn runs, the same
+    // slot stops the turn. Every file in the tray counts, done or not, as in
+    // T3: a file still uploading (or one that failed) shows a disabled Send
+    // with the tray's reason, never a Stop that would drop it from view.
+    const hasContent =
+      text.trim().length > 0 || attachments.tasks.length > 0 || references.length > 0;
+    const showStop = !hasContent && !editing && canStopTurn(summary, { stale, hostOnline });
+    const sendSlot = showStop ? (
+      <button
+        type="button"
+        className="q-send q-ph-stop"
+        onClick={() => void interruptThread(summary.thread_id)}
+        aria-label={t("thread:header.stop")}
+        title={t("thread:header.stop")}
+        data-action="stop"
+      >
+        <SquareIcon className="q-icon" strokeWidth={2} aria-hidden />
+      </button>
+    ) : offersChoice ? (
+      <Menu>
+        <MenuContextTrigger className="q-ph-send-hold">
+          {sendButton}
+          <span id={choiceHoldId} hidden>
+            {t("send.choiceHold")}
+          </span>
+        </MenuContextTrigger>
+        <MenuContent side="top" align="end" aria-label={t("send.choice")}>
+          {/* The check is for the eye; the current default is named in each
+              row's description for a screen reader. */}
+          <span id={choiceDefaultId} hidden>
+            {t("send.choiceDefault")}
+          </span>
+          {(["queue", "steer"] as const).map((action) => (
+            <MenuItem
+              key={action}
+              aria-describedby={action === defaultAction ? choiceDefaultId : undefined}
+              icon={
+                action === "steer" ? (
+                  <CornerDownRightIcon strokeWidth={1.5} aria-hidden />
+                ) : (
+                  <ListEndIcon strokeWidth={1.5} aria-hidden />
+                )
+              }
+              description={t(action === "steer" ? "send.steerHint" : "send.queueHint")}
+              trailing={
+                action === defaultAction ? (
+                  <CheckIcon className="size-3.5" strokeWidth={2} aria-hidden />
+                ) : null
+              }
+              onSelect={() => void submit(action !== defaultAction)}
+            >
+              {t(action === "steer" ? "send.steer" : "send.queue")}
+            </MenuItem>
+          ))}
+        </MenuContent>
+      </Menu>
+    ) : (
+      sendButton
+    );
     return (
       <fieldset
         ref={rootRef}
@@ -1118,42 +1367,51 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           editor.closeMenu(false);
         }}
       >
-        <AttachmentTray
-          tasks={attachments.tasks}
-          onRemove={attachments.remove}
-          onRetry={attachments.retry}
-        />
         {goalChip}
         {suggestionButton ? <div className="q-ph-suggest">{suggestionButton}</div> : null}
-        <div className="q-ph-comp">
-          <button
-            type="button"
-            disabled={!writable}
-            onClick={attachments.openPicker}
-            aria-label={t("attach.label")}
-            title={attachReason ?? t("attach.label")}
-            className="q-ibtn"
-            style={{ width: 40, height: 40, flex: "none" }}
-          >
-            <PlusIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
-          </button>
-          <DictationButton
-            scope={`${summary.host}/${summary.thread_id}`}
-            target={ref}
-            onChange={(value) => {
-              // Like typing: a recall the words land in becomes the draft.
-              update(value);
-              requestAnimationFrame(autosize);
-            }}
-            disabled={!writable}
-            active={!newThreadOpen}
-            size={20}
+        <div className="q-ph-pill" data-expanded={phoneExpanded ? "" : undefined}>
+          <AttachmentTray
+            tasks={attachments.tasks}
+            onRemove={attachments.remove}
+            onRetry={attachments.retry}
           />
-          {enhanceButton}
-          <div className="in">
-            {editBar}
-            {inputBlock}
-            {canSend ? sendButton : null}
+          {editBar}
+          <div className="q-ph-row">
+            <button
+              type="button"
+              disabled={!writable}
+              onClick={attachments.openPicker}
+              aria-label={t("attach.label")}
+              title={attachReason ?? t("attach.label")}
+              className="q-ibtn q-ph-plus"
+            >
+              <PlusIcon className="q-icon s22" strokeWidth={1.5} aria-hidden />
+            </button>
+            {/* Rein's own: the prompt rewrite has no room in the one row. */}
+            {phoneExpanded ? <span className="q-ph-enhance">{enhanceButton}</span> : null}
+            <div className="q-ph-text">{inputBlock}</div>
+            <div className="q-ph-tools">
+              <ThreadControls
+                summary={summary}
+                modelTrigger={phoneExpanded ? "name" : "icon"}
+                permission={phoneExpanded ? "icon" : "hidden"}
+              />
+              <span ref={micRef} className="q-ph-mic">
+                <DictationButton
+                  scope={`${summary.host}/${summary.thread_id}`}
+                  target={ref}
+                  onChange={(value) => {
+                    // Like typing: a recall the words land in becomes the draft.
+                    update(value);
+                    requestAnimationFrame(autosize);
+                  }}
+                  disabled={!writable}
+                  active={!newThreadOpen}
+                  size={20}
+                />
+              </span>
+              {sendSlot}
+            </div>
           </div>
         </div>
         {editor.phoneMenu}

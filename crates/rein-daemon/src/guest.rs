@@ -3422,6 +3422,7 @@ mod tests {
             started_at: Utc::now(),
             completed_at: Some(Utc::now()),
             stats: None,
+            is_command: None,
             mcp_app: None,
         }
     }
@@ -3474,6 +3475,7 @@ mod tests {
     #[test]
     fn a_guest_projection_drops_workspace_and_approval_events() {
         let summary = ThreadSummary {
+            computer_move: None,
             lifecycle: Default::default(),
             thread_id: ThreadId::new("th_guest"),
             parent_thread_id: None,
