@@ -52,6 +52,47 @@ pub struct OwnedProcess {
     pub port: u16,
 }
 
+// Bind the accepted socket (not just the listening socket) to the installed
+// executable. procfs inside this distro can only see its own PIDs. During a
+// staged upgrade Linux appends " (deleted)" to the original executable path.
+pub(super) const BRIDGE_CHECK: &str = r#"
+set -eu
+(( BASH_VERSINFO[0] > 4 || BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 3 ))
+export PATH="$HOME/.local/bin:$HOME/.rein/bin:$PATH"
+bin=$(command -v reind || command -v h4rnd)
+exe=$(readlink -f "$bin")
+exec 3<>/dev/tcp/127.0.0.1/$1
+sock=$(readlink /proc/$$/fd/3)
+client=$(awk -v sock="$sock" '$4=="01" && "socket:[" $10 "]"==sock {print $2}' /proc/net/tcp)
+[ -n "$client" ]
+server=$(printf '0100007F:%04X' "$1")
+for attempt in {1..10}; do
+    inode=$(awk -v c="$client" -v s="$server" '$2==s && $3==c && $4=="01" && $10!=0 {print $10}' /proc/net/tcp)
+    [ -z "$inode" ] || break
+    sleep 0.02
+done
+[ -n "$inode" ]
+p=/proc/$2
+actual=$(readlink "$p/exe")
+[ "${actual% (deleted)}" = "$exe" ]
+[ "$(awk '{ sub(/^.*\) /, ""); print $20 }' "$p/stat")" = "$3" ]
+readlink "$p"/fd/* 2>/dev/null | grep -Fxq "socket:[$inode]"
+"#;
+
+/// Exercise the real bridge through the accepted socket, including /dev/tcp.
+/// The uncredentialed health sample also supports confirmed legacy updates.
+pub fn build_bridge_health_script(owner: &OwnedProcess) -> String {
+    format!(
+        r#"exec bash --noprofile --norc -s -- {} {} {} <<'REIN_BRIDGE'
+{BRIDGE_CHECK}
+printf 'GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3
+cat <&3
+REIN_BRIDGE
+"#,
+        owner.port, owner.pid, owner.start_ticks
+    )
+}
+
 /// Result of probing one WSL distribution (side-effect-free: never runs a login
 /// shell or sources `.profile` / `.bashrc`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -59,6 +100,7 @@ pub struct DistroProbe {
     pub reind_path: Option<String>,
     pub reind_version: Option<String>,
     pub systemd: bool,
+    pub missing_bash: bool,
     pub service_active: bool,
     pub linger: bool,
     pub has_custom_name: bool,
@@ -189,6 +231,7 @@ elif command -v h4rnd >/dev/null 2>&1; then
   bin="$(command -v h4rnd)"
 fi
 if [ -d /run/systemd/system ]; then printf 'systemd=yes\n'; fi
+command -v bash >/dev/null 2>&1 || printf 'missing_bash=yes\n'
 printf 'reind_path=%s\n' "$bin"
 if [ -n "$bin" ]; then
   ver="$("$bin" --version 2>/dev/null | head -n 1 || true)"
@@ -267,6 +310,7 @@ pub fn parse_probe_output(stdout: &str) -> DistroProbe {
             "reind_version" if !value.is_empty() => {
                 probe.reind_version = parse_reind_version(value);
             }
+            "missing_bash" => probe.missing_bash = value == "yes",
             "systemd" => probe.systemd = value == "yes",
             "service_active" => probe.service_active = value == "yes",
             "linger" => probe.linger = value == "yes",

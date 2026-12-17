@@ -135,6 +135,8 @@ pub struct WslDistroStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WslVerifiedEndpoint {
+    #[serde(skip)]
+    owner: OwnedProcess,
     pub distro: String,
     pub port: u16,
     pub ws_url: String,
@@ -287,6 +289,8 @@ fn resolve_verified_health(
     }
 }
 
+const BRIDGE_ERROR: &str = "WSL bridge requires Bash 4.3+ with /dev/tcp and readable procfs";
+
 /// Injectable WSL manager (tested directly with a fake [`WslRunner`]).
 pub struct WslManager {
     runner: Arc<dyn WslRunner>,
@@ -386,14 +390,25 @@ impl WslManager {
                 (Some(p), Some(pr)) => resolve_verified_health(self.runner.as_ref(), p, pr),
                 _ => None,
             };
-            let verified = verified_health.is_some();
-            results.push((distro.name, verified_health, probe, port, verified));
+            let bridge_failed = verified_health.is_some()
+                && probe
+                    .as_ref()
+                    .and_then(|p| p.owned_process(port?))
+                    .is_none_or(|owner| self.bridge_health(&distro.name, &owner).is_err());
+            results.push((
+                distro.name,
+                verified_health.filter(|_| !bridge_failed),
+                probe,
+                port,
+                bridge_failed,
+            ));
         }
 
         let now = Instant::now();
         let mut inner = self.lock();
         let mut config_dirty = false;
-        for (name, health, probe, port, verified) in results {
+        for (name, health, probe, port, bridge_failed) in results {
+            let verified = health.is_some();
             if inner.runtime.get(&name).is_some_and(|r| r.installing)
                 || inner
                     .config
@@ -419,6 +434,11 @@ impl WslManager {
                 }
             }
             let rt = inner.runtime.entry(name).or_default();
+            if bridge_failed {
+                rt.error = Some(BRIDGE_ERROR.into());
+            } else if verified && rt.error.as_deref() == Some(BRIDGE_ERROR) {
+                rt.error = None;
+            }
             rt.health = health;
             rt.verified_healthy = verified;
             if verified {
@@ -599,6 +619,18 @@ impl WslManager {
         }
     }
 
+    fn bridge_health(&self, distro: &str, owner: &OwnedProcess) -> Result<HealthInfo, String> {
+        let output = self.runner.run_script(
+            distro,
+            &scripts::build_bridge_health_script(owner),
+            FAST_PROBE_TIMEOUT,
+        )?;
+        if !output.success() {
+            return Err(BRIDGE_ERROR.into());
+        }
+        runner::parse_healthz_response(&output.stdout).ok_or_else(|| BRIDGE_ERROR.into())
+    }
+
     /// Captures the distro's login-shell `PATH` only right before configuring
     /// or spawning `reind` (never on steady-state probes or healthy supervisor
     /// ticks).
@@ -688,7 +720,13 @@ impl WslManager {
             }
         };
 
-        let outcome = self.apply_distro_inner(distro, port, policy);
+        let outcome = self
+            .apply_distro_inner(distro, port, policy)
+            .and_then(|result| {
+                let (port, probe, _) = &result;
+                self.bridge_health(distro, &probe.owned_process(*port).ok_or(BRIDGE_ERROR)?)?;
+                Ok(result)
+            });
 
         let snap = {
             let mut inner = self.lock();
@@ -711,6 +749,10 @@ impl WslManager {
                     let _ = self.persist(&cfg);
                 }
                 Err(reason) => {
+                    if reason == BRIDGE_ERROR {
+                        rt.verified_healthy = false;
+                        rt.health = None;
+                    }
                     rt.error = Some(reason.clone());
                 }
             }
@@ -737,6 +779,9 @@ impl WslManager {
         let mut port = initial_port;
         // An inconclusive probe cannot authorize install, port changes or restart.
         let initial_probe = self.probe_distro_with_retry(distro, Some(port))?;
+        if initial_probe.missing_bash {
+            return Err(BRIDGE_ERROR.into());
+        }
         let initial_verified_health =
             resolve_verified_health(self.runner.as_ref(), port, &initial_probe);
         let initial_verified = initial_verified_health.is_some();
@@ -1502,6 +1547,9 @@ impl WslManager {
             ));
         }
         Ok(WslVerifiedEndpoint {
+            owner: probe
+                .owned_process(port)
+                .ok_or("missing WSL listener owner")?,
             distro: name,
             port,
             ws_url: format!("ws://127.0.0.1:{port}/ws"),
@@ -1991,6 +2039,7 @@ mod tests {
         empty_tokens: Mutex<HashSet<String>>,
         fail_install: Mutex<HashSet<String>>,
         legacy: AtomicBool,
+        bridge_unavailable: AtomicBool,
         /// Number of upcoming probe scripts to time out/fail per distro.
         fail_probes_remaining: Mutex<HashMap<String, usize>>,
         /// Optional hook invoked right when `REIN_VERSION=` download runs (lets
@@ -2017,6 +2066,7 @@ mod tests {
                 empty_tokens: Mutex::new(HashSet::new()),
                 fail_install: Mutex::new(HashSet::new()),
                 legacy: AtomicBool::new(false),
+                bridge_unavailable: AtomicBool::new(false),
                 fail_probes_remaining: Mutex::new(HashMap::new()),
                 on_download: Mutex::new(None),
                 sticky_ports: Mutex::new(HashSet::new()),
@@ -2066,6 +2116,28 @@ mod tests {
                 .unwrap()
                 .push((distro.to_owned(), script.to_owned()));
 
+            if script.contains("REIN_BRIDGE") {
+                assert_eq!(_timeout, FAST_PROBE_TIMEOUT);
+                assert!(!script.contains("for p in /proc"));
+                let listeners = self.distro_listeners.lock().unwrap();
+                let live = &listeners[distro];
+                assert!(script.contains(&format!(
+                    "-- {} {} {}",
+                    live.port, live.pid, live.start_ticks
+                )));
+                return Ok(ScriptOutput {
+                    code: Some(if self.bridge_unavailable.load(Ordering::SeqCst) {
+                        1
+                    } else {
+                        0
+                    }),
+                    stdout: format!(
+                        "HTTP/1.1 200 OK\r\n\r\n{}",
+                        serde_json::json!({"status":"ok","version":live.version,"active_turns":live.active_turns,"uptime_ms":live.uptime_ms})
+                    ),
+                    ..Default::default()
+                });
+            }
             if script.contains("login_path=") && !script.contains("reind_path=") {
                 return Ok(ScriptOutput {
                     code: Some(0),
@@ -2506,6 +2578,32 @@ mod tests {
         assert_eq!(started.port, Some(47802));
         assert_eq!(started.ws_url.as_deref(), Some("ws://127.0.0.1:47802/ws"));
         assert_ne!(started.token.as_deref(), Some("tok_rein-test-1"));
+        mgr.stop_supervised();
+    }
+
+    #[test]
+    fn failed_bridge_preflight_blocks_running_refresh_and_primary() {
+        let mut distros = sample_distros();
+        distros[0].running = true;
+        let runner = FakeWslRunner::new(distros);
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = WslManager::new(
+            runner.clone(),
+            dir.path().join(FILE_NAME),
+            "2.7.0".into(),
+            "PC".into(),
+            true,
+        );
+        mgr.set_wsl_only(true, Some("rein-test-1".into()), &|_| {})
+            .unwrap();
+        runner.bridge_unavailable.store(true, Ordering::SeqCst);
+        assert!(mgr.startup_primary_endpoint(&|_| {}).is_none());
+        let snap = mgr.refresh();
+        assert!(
+            matches!(snap.fallback_notice,Some(WslFallbackNotice::StartFailed{detail,..}) if detail.contains("Bash"))
+        );
+        assert_eq!(snap.distros[0].state, DistroInstallState::Failed);
+        assert!(!snap.distros[0].verified);
         mgr.stop_supervised();
     }
 
@@ -3308,6 +3406,40 @@ mod tests {
         let _ = mgr.install_distro("rein-test-1", &|_| {}).unwrap();
         assert_eq!(mgr.lock().runtime["rein-test-1"].backoff.attempts, 0);
         mgr.stop_supervised();
+    }
+
+    #[test]
+    #[ignore = "requires throwaway rein-test-alpine without Bash"]
+    fn alpine_primary_falls_back_before_install() {
+        assert_eq!(
+            std::env::var("REIN_WSL_DISTRO_FILTER").as_deref(),
+            Ok("rein-test-")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        save_to(
+            &path,
+            &WslConfig {
+                wsl_only: true,
+                wsl_only_distro: Some("rein-test-alpine".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mgr = WslManager::new(
+            Arc::new(SystemWslRunner {
+                signed_release: false,
+            }),
+            path,
+            "2.7.0".into(),
+            "PC".into(),
+            false,
+        );
+        assert!(mgr.startup_primary_endpoint(&|_| {}).is_none());
+        assert!(
+            matches!(mgr.snapshot().fallback_notice,Some(WslFallbackNotice::StartFailed{detail,..}) if detail.contains("Bash"))
+        );
+        assert!(!mgr.is_wsl_only_active());
     }
 
     #[test]
