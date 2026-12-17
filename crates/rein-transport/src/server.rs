@@ -31,10 +31,11 @@ use crate::DEFAULT_MAX_FRAME_BYTES;
 use crate::engine::PathId;
 use crate::keys::{DeviceIdentity, KEY_LEN};
 use crate::noise::{NoiseError, RekeyLimits};
-use crate::server_session::{PairingPolicy, ServerHandshakeStep, ServerPath, ServerSession};
+use crate::server_session::{PairingPolicy, ServerHandshakeRead, ServerPath, ServerSession};
 use crate::session::{AppFrame, Incoming, IncomingKind, Outgoing, ResumeTicket, SessionError};
 use crate::wire::{
-    Control, Packet, PacketKind, Record, RecordKind, RejectReason, SessionId, TOKEN_LEN, WireError,
+    Control, OpenMode, Packet, PacketKind, Record, RecordKind, RejectReason, SessionId, TOKEN_LEN,
+    WireError, decode_handshake_open, encode_handshake_welcome,
 };
 
 /// One packet-oriented connection to a peer.
@@ -145,7 +146,7 @@ pub struct SessionHandle {
     pub session_id: SessionId,
     /// Authenticated device X25519 static key.
     pub device: [u8; KEY_LEN],
-    /// Resume ticket the client should persist.
+    /// Initial ticket. Fresh engines receive a rotated ticket in Welcome.
     pub ticket: ResumeTicket,
     /// Path handle for diagnostics.
     pub path: PathId,
@@ -289,6 +290,8 @@ pub enum AcceptOutcome {
 
 enum SessionCommand {
     Frame(AppFrame),
+    // FIFO boundary between output for the previous and new engine.
+    Reset(ResumeTicket),
     Close,
 }
 
@@ -347,6 +350,51 @@ pub enum LinkOrigin {
     Remote,
 }
 
+/// A single ticket for all concurrent first flights of an engine. Only the
+/// first proof commits it. A guard lives inside each bounded handshake future.
+struct PendingOpen {
+    device: [u8; KEY_LEN],
+    mode: OpenMode,
+    previous: Option<[u8; TOKEN_LEN]>,
+    ticket: ResumeTicket,
+    waiters: usize,
+}
+
+struct Reservation {
+    service: Arc<SecureService>,
+    ticket: ResumeTicket,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut pending = self
+            .service
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let id = &self.ticket.session_id;
+        // A later generation may already have reserved this id.
+        if let Some(entry) = pending.get_mut(id)
+            && entry.ticket == self.ticket
+        {
+            entry.waiters -= 1;
+            if entry.waiters == 0 {
+                pending.remove(id);
+            }
+        }
+    }
+}
+
+struct OpenPlan {
+    device: [u8; KEY_LEN],
+    previous: Option<[u8; TOKEN_LEN]>,
+    ticket: ResumeTicket,
+    mode: OpenMode,
+    recv_next: u64,
+    send_next: u64,
+    reservation: Option<Reservation>,
+}
+
 /// The daemon's secure transport service.
 pub struct SecureService {
     options: SecureOptions,
@@ -362,6 +410,8 @@ pub struct SecureService {
     pairing_hook: RwLock<Option<PairingHook>>,
     psk_consumed_hook: RwLock<Option<PskConsumedHook>>,
     sessions: Mutex<HashMap<SessionId, Arc<SessionEndpoint>>>,
+    /// Bounded table of in-flight new engines awaiting proof.
+    pending: Mutex<HashMap<SessionId, PendingOpen>>,
     next_path: AtomicU32,
     started: Instant,
     /// Timer wake-ups across every path task, for diagnostics and tests.
@@ -385,11 +435,55 @@ impl SecureService {
             pairing_hook: RwLock::new(None),
             psk_consumed_hook: RwLock::new(None),
             sessions: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
             next_path: AtomicU32::new(1),
             started: Instant::now(),
             timer_wakes: std::sync::atomic::AtomicU64::new(0),
             paths_held: AtomicBool::new(false),
         }
+    }
+
+    /// Called with the sessions registry locked. Checking the registry and
+    /// reserving a ticket must be atomic with respect to a sibling's proof.
+    fn reserve(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        device: [u8; KEY_LEN],
+        mode: OpenMode,
+        previous: Option<[u8; TOKEN_LEN]>,
+        pending: &mut HashMap<SessionId, PendingOpen>,
+    ) -> Result<Reservation, RejectReason> {
+        let ticket = if let Some(entry) = pending.get_mut(&session_id) {
+            if entry.device != device || entry.mode != mode || entry.previous != previous {
+                return Err(RejectReason::BadHandshake);
+            }
+            entry.waiters += 1;
+            entry.ticket
+        } else {
+            if pending.values().filter(|p| p.device == device).count()
+                >= self.options.max_detached_per_device.max(1)
+            {
+                return Err(RejectReason::BadHandshake);
+            }
+            let mut token = [0; TOKEN_LEN];
+            getrandom::fill(&mut token).map_err(|_| RejectReason::BadHandshake)?;
+            let ticket = ResumeTicket { session_id, token };
+            pending.insert(
+                session_id,
+                PendingOpen {
+                    device,
+                    mode,
+                    previous,
+                    ticket,
+                    waiters: 1,
+                },
+            );
+            ticket
+        };
+        Ok(Reservation {
+            service: Arc::clone(self),
+            ticket,
+        })
     }
 
     /// Cuts every attached path and refuses new ones while `held`, without
@@ -752,9 +846,20 @@ impl SecureService {
         link: Box<dyn Link>,
         origin: LinkOrigin,
     ) -> Result<AcceptOutcome, SecureError> {
+        self.accept_with_initial_packet(link, origin, None).await
+    }
+
+    /// Like [`Self::accept_from`], optionally seeded with the first handshake
+    /// packet carried on the HTTP WebSocket upgrade header (ADR-178).
+    pub async fn accept_with_initial_packet(
+        self: &Arc<Self>,
+        link: Box<dyn Link>,
+        origin: LinkOrigin,
+        initial_packet: Option<Vec<u8>>,
+    ) -> Result<AcceptOutcome, SecureError> {
         match tokio::time::timeout(
             self.options.handshake_timeout,
-            self.accept_unbounded(link, origin),
+            self.accept_unbounded(link, origin, initial_packet),
         )
         .await
         {
@@ -767,18 +872,25 @@ impl SecureService {
         self: &Arc<Self>,
         mut link: Box<dyn Link>,
         origin: LinkOrigin,
+        initial_packet: Option<Vec<u8>>,
     ) -> Result<AcceptOutcome, SecureError> {
         // A held service takes no path: the link drops as an unreachable
         // network's would, and the client tries again later.
         if self.paths_held.load(Ordering::SeqCst) {
             return Err(SecureError::Link("paths are held".into()));
         }
-        let Some(first) = link
-            .recv_packet()
-            .await
-            .map_err(|error| SecureError::Link(error.to_string()))?
-        else {
-            return Err(SecureError::Closed);
+        let first = match initial_packet {
+            Some(packet) => packet,
+            None => {
+                let Some(packet) = link
+                    .recv_packet()
+                    .await
+                    .map_err(|error| SecureError::Link(error.to_string()))?
+                else {
+                    return Err(SecureError::Closed);
+                };
+                packet
+            }
         };
         let packet = Packet::decode(&first)?;
         if packet.kind != PacketKind::Handshake {
@@ -791,194 +903,422 @@ impl SecureService {
         // message 1 proves nothing about the secret. Possession is proven by
         // the first transport record decrypting under the PSK-derived keys,
         // and only then is the secret consumed and the device allowed.
-        let (mut path, device, provisional_psk) =
+        let (mut path, device, provisional_psk, msg1_payload) =
             self.handshake(&mut *link, session_id, packet.body).await?;
 
-        // The first encrypted record must be `Open`: it binds this fresh Noise
-        // channel to the logical session and carries the resume token.
-        let Some(bytes) = link
-            .recv_packet()
-            .await
-            .map_err(|error| SecureError::Link(error.to_string()))?
-        else {
-            return Err(SecureError::Closed);
+        // Plain `Noise_IK` clients may piggyback `Control::Open` inside
+        // message 1 so `Control::Welcome` travels back inside message 2 in a
+        // single RTT (ADR-178). `IKpsk2` never uses this path because message 1
+        // does not prove possession of the PSK.
+        let piggybacked_open = if provisional_psk.is_none() && !path.used_psk() {
+            decode_handshake_open(&msg1_payload)
+        } else {
+            None
         };
-        let packet = Packet::decode(&bytes)?;
-        if packet.kind != PacketKind::Record {
-            return Err(SecureError::Protocol("expected an encrypted Open record"));
-        }
-        // Any failure to open the first record is refused the same way,
-        // whether the device is allowed or not, so a failed `Open` cannot tell
-        // an allowed key from an unknown one. Nothing is consumed or allowed.
-        let Ok(plaintext) = path.open(&packet.body) else {
-            let _ = reject(&mut *link, session_id, RejectReason::NotPaired).await;
-            return Err(SecureError::Rejected(RejectReason::NotPaired));
-        };
-        let record = Record::decode_plaintext(&plaintext)?;
-        if record.kind != RecordKind::Control {
-            return Err(SecureError::Protocol("expected an Open control record"));
-        }
-        let Control::Open {
-            token,
-            recv_next,
-            send_next,
-        } = Control::decode(&record.payload)?
-        else {
-            return Err(SecureError::Protocol("expected an Open control record"));
-        };
-        // A client never sends the secret together with a resume ticket. Refuse
-        // before pairing, so a bogus token cannot burn the secret and allow a
-        // device whose session then fails.
-        if provisional_psk.is_some() && token.is_some() {
-            let _ = reject(&mut *link, session_id, RejectReason::NotPaired).await;
-            return Err(SecureError::Rejected(RejectReason::NotPaired));
-        }
-        // Read the policy afresh: a revoke that landed during the handshake
-        // must not be missed.
-        let policy = self.policy_snapshot();
-        match policy.authorize(&device, provisional_psk.is_some()) {
-            Ok(true) => {
-                // A loopback-only secret never pairs a device that came in
-                // over the network, and it stays armed for the one that will.
-                let refused_here = origin != LinkOrigin::Loopback && self.psk_is_loopback_only();
-                if refused_here || !self.paired_through_psk(provisional_psk, device) {
+
+        let (token, recv_next, send_next, mode, one_rtt) = match piggybacked_open {
+            Some(Control::Open {
+                token,
+                recv_next,
+                send_next,
+                mode,
+            }) => {
+                // Re-read the policy afresh: a revoke that landed during the
+                // handshake must not be missed.
+                if let Err(reason) = self.policy_snapshot().authorize(&device, false) {
+                    let _ = reject(&mut *link, session_id, reason).await;
+                    return Err(SecureError::Rejected(reason));
+                }
+                (token, recv_next, send_next, mode, true)
+            }
+            _ => {
+                // 2.7.0 client or `IKpsk2` pairing: finish the handshake with
+                // an empty message 2 payload, then read the encrypted `Open`.
+                let reply = path.finish_handshake(&[])?;
+                send_handshake(&mut *link, session_id, reply).await?;
+
+                // The first encrypted record must be `Open`: it binds this
+                // fresh Noise channel to the logical session and carries the
+                // resume token.
+                let Some(bytes) = link
+                    .recv_packet()
+                    .await
+                    .map_err(|error| SecureError::Link(error.to_string()))?
+                else {
+                    return Err(SecureError::Closed);
+                };
+                let packet = Packet::decode(&bytes)?;
+                if packet.kind != PacketKind::Record {
+                    return Err(SecureError::Protocol("expected an encrypted Open record"));
+                }
+                // Any failure to open the first record is refused the same way,
+                // whether the device is allowed or not, so a failed `Open`
+                // cannot tell an allowed key from an unknown one. Nothing is
+                // consumed or allowed.
+                let Ok(plaintext) = path.open(&packet.body) else {
+                    let _ = reject(&mut *link, session_id, RejectReason::NotPaired).await;
+                    return Err(SecureError::Rejected(RejectReason::NotPaired));
+                };
+                let record = Record::decode_plaintext(&plaintext)?;
+                if record.kind != RecordKind::Control {
+                    return Err(SecureError::Protocol("expected an Open control record"));
+                }
+                let Control::Open {
+                    token,
+                    recv_next,
+                    send_next,
+                    mode,
+                } = Control::decode(&record.payload)?
+                else {
+                    return Err(SecureError::Protocol("expected an Open control record"));
+                };
+                // A client never sends the secret together with a resume
+                // ticket. Refuse before pairing, so a bogus token cannot burn
+                // the secret and allow a device whose session then fails.
+                if provisional_psk.is_some() && token.is_some() {
                     let _ = reject(&mut *link, session_id, RejectReason::NotPaired).await;
                     return Err(SecureError::Rejected(RejectReason::NotPaired));
                 }
+                // Read the policy afresh: a revoke that landed during the
+                // handshake must not be missed.
+                let policy = self.policy_snapshot();
+                match policy.authorize(&device, provisional_psk.is_some()) {
+                    Ok(true) => {
+                        // A loopback-only secret never pairs a device that came
+                        // in over the network, and it stays armed for the one
+                        // that will.
+                        let refused_here =
+                            origin != LinkOrigin::Loopback && self.psk_is_loopback_only();
+                        if refused_here || !self.paired_through_psk(provisional_psk, device) {
+                            let _ = reject(&mut *link, session_id, RejectReason::NotPaired).await;
+                            return Err(SecureError::Rejected(RejectReason::NotPaired));
+                        }
+                    }
+                    // An already-allowed device leaves the secret armed even
+                    // when it presents the right one: only a new device
+                    // consumes it.
+                    Ok(false) => {}
+                    Err(reason) => {
+                        let _ = reject(&mut *link, session_id, reason).await;
+                        return Err(SecureError::Rejected(reason));
+                    }
+                }
+                (token, recv_next, send_next, mode, false)
             }
-            // An already-allowed device leaves the secret armed even when it
-            // presents the right one: only a new device consumes it.
-            Ok(false) => {}
+        };
+
+        let planned = self.plan_open(session_id, device, token, recv_next, send_next, mode);
+        let (plan, welcome, ack, bits) = match planned {
+            Ok(plan) => plan,
             Err(reason) => {
                 let _ = reject(&mut *link, session_id, reason).await;
-                return Err(SecureError::Rejected(reason));
+                return Err(if reason == RejectReason::SessionExpired {
+                    SecureError::NotPaired
+                } else {
+                    SecureError::Rejected(reason)
+                });
             }
+        };
+        if one_rtt {
+            let reply = path.finish_handshake(&encode_handshake_welcome(&welcome, ack, bits))?;
+            send_handshake(&mut *link, session_id, reply).await?;
+            if plan.previous.is_some() {
+                // The session already has an application loop. The caller need
+                // not wait for proof, but this task must still time out.
+                let service = Arc::clone(self);
+                tokio::spawn(async move {
+                    let _ = service.finish_open(plan, path, link, true).await;
+                });
+                return Ok(AcceptOutcome::Resumed { session_id });
+            }
+        }
+        self.finish_open(plan, path, link, one_rtt).await
+    }
+
+    /// Message 1 can be replayed. Promise a ticket and positions without
+    /// changing any live session until the initiator proves the new channel.
+    fn plan_open(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        device: [u8; KEY_LEN],
+        presented: Option<[u8; TOKEN_LEN]>,
+        recv_next: u64,
+        send_next: u64,
+        mode: OpenMode,
+    ) -> Result<(OpenPlan, Control, u64, u32), RejectReason> {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        self.evict_stale(&mut sessions, self.now_ms());
+        // A faster redial can present the ticket from a sibling's Welcome
+        // before that sibling's proof arrives. Join the same reservation so
+        // either proof can win, including when the first socket was lost.
+        use subtle::ConstantTimeEq as _;
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let (mode, previous) = match (mode, presented, pending.get(&session_id)) {
+            (OpenMode::Continuing(id), Some(token), Some(entry))
+                if entry.device == device
+                    && entry.mode == OpenMode::Fresh(id)
+                    && bool::from(entry.ticket.token.ct_eq(&token)) =>
+            {
+                (entry.mode, entry.previous)
+            }
+            _ => (mode, presented),
+        };
+        let mut positions = (1, 1);
+        let mut ack = (0, 0);
+        let replace = match (sessions.get(&session_id), previous) {
+            (Some(endpoint), Some(token)) => {
+                let session = lock(&endpoint.session);
+                if !session.token_matches(&token) || session.device != Some(device) {
+                    return Err(RejectReason::SessionExpired);
+                }
+                let replace = session.validate_open(recv_next, send_next, mode)?;
+                if !replace {
+                    positions = session.layer.resume_state();
+                    ack = session.ack_state();
+                }
+                replace
+            }
+            (None, Some(_)) => return Err(RejectReason::SessionExpired),
+            (Some(_), None) => return Err(RejectReason::BadHandshake),
+            (None, None) if matches!(mode, OpenMode::Continuing(_)) => {
+                return Err(RejectReason::SessionExpired);
+            }
+            (None, None) => true,
+        };
+        // Rotate on takeover. Even a delayed Fresh from the previous engine
+        // can then neither reclaim the session nor reset the new window.
+        let reservation = replace
+            .then(|| self.reserve(session_id, device, mode, previous, &mut pending))
+            .transpose()?;
+        let ticket = match &reservation {
+            Some(r) => r.ticket,
+            None => ResumeTicket {
+                session_id,
+                token: previous.ok_or(RejectReason::SessionExpired)?,
+            },
+        };
+        let welcome = Control::Welcome {
+            token: ticket.token,
+            recv_next: positions.0,
+            send_next: positions.1,
+        };
+        Ok((
+            OpenPlan {
+                device,
+                previous,
+                ticket,
+                mode,
+                recv_next,
+                send_next,
+                reservation,
+            },
+            welcome,
+            ack.0,
+            ack.1,
+        ))
+    }
+
+    /// Both handshake forms commit through this path. A 2-RTT Open was
+    /// already authenticated under the transport keys.
+    async fn finish_open(
+        self: &Arc<Self>,
+        plan: OpenPlan,
+        mut path: ServerPath,
+        link: Box<dyn Link>,
+        one_rtt: bool,
+    ) -> Result<AcceptOutcome, SecureError> {
+        let OpenPlan {
+            device,
+            previous,
+            ticket,
+            mode,
+            recv_next,
+            send_next,
+            reservation,
+        } = plan;
+        let session_id = ticket.session_id;
+        let mut link: Box<dyn Link> = Box::new(BoundedWrites {
+            inner: link,
+            timeout: self.options.path_timeout * 2,
+        });
+        let proof = if one_rtt {
+            let bytes = tokio::time::timeout(self.options.handshake_timeout, link.recv_packet())
+                .await
+                .map_err(|_| SecureError::Closed)?
+                .map_err(|e| SecureError::Link(e.to_string()))?
+                .ok_or(SecureError::Closed)?;
+            let packet = Packet::decode(&bytes)?;
+            if packet.kind != PacketKind::Record || packet.session_id != session_id {
+                return Err(SecureError::Protocol("expected encrypted proof"));
+            }
+            let Ok(mut plaintext) = path.open(&packet.body) else {
+                let _ = reject(&mut *link, session_id, RejectReason::NotPaired).await;
+                return Err(SecureError::Rejected(RejectReason::NotPaired));
+            };
+            let record = Record::decode_plaintext(&plaintext);
+            plaintext.fill(0);
+            Some(record?)
+        } else {
+            None
+        };
+        if self.paths_held.load(Ordering::SeqCst) {
+            return Err(SecureError::Link("paths are held".into()));
+        }
+        if let Err(reason) = self.policy_snapshot().authorize(&device, false) {
+            let _ = reject(&mut *link, session_id, reason).await;
+            return Err(SecureError::Rejected(reason));
         }
 
         let now = self.now_ms();
         let path_id = self.next_path.fetch_add(1, Ordering::Relaxed);
-        // The channels only exist for a brand-new logical session. A resumed
-        // path reuses the ones the existing application loop already owns.
-        type AppChannels = (
-            mpsc::Receiver<AppFrame>,
-            mpsc::UnboundedReceiver<SessionCommand>,
-        );
+        let mut app_channels = None;
         let attached = 'attach: {
-            let mut sessions = self
-                .sessions
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             self.evict_stale(&mut sessions, now);
-            let (endpoint, app_channels): (Arc<SessionEndpoint>, Option<AppChannels>) = match token
-            {
-                Some(token) => {
-                    // The device is authenticated and allowed, so telling it
-                    // that its session is gone leaks nothing: it lets the
-                    // client start a fresh session at once instead of waiting
-                    // for every path to time out.
-                    let Some(endpoint) = sessions.get(&session_id).cloned() else {
-                        break 'attach None;
-                    };
-                    {
-                        let mut guard = lock(&endpoint.session);
-                        if !guard.token_matches(&token) {
-                            break 'attach None;
-                        }
-                        match guard.device {
-                            Some(existing) if existing != device => {
-                                return Err(SecureError::Rejected(RejectReason::NotPaired));
-                            }
-                            Some(_) => {}
-                            None => guard.set_device(device),
-                        }
-                    }
-                    (endpoint, None)
-                }
-                None => {
-                    if sessions.contains_key(&session_id) {
-                        return Err(SecureError::Protocol("session id is already in use"));
-                    }
-                    let mut session = ServerSession::new(session_id, now)?;
-                    session.set_device(device);
-                    let session = Arc::new(Mutex::new(session));
-                    let (frames, frames_rx) = mpsc::channel(256);
-                    let (commands, commands_rx) = mpsc::unbounded_channel();
-                    let endpoint = Arc::new(SessionEndpoint {
-                        session: Arc::clone(&session),
-                        frames,
-                        commands,
-                        closed: Arc::new(AtomicBool::new(false)),
-                        notify: Arc::new(tokio::sync::Notify::new()),
-                        live_paths: AtomicUsize::new(0),
-                        liveness: watch::channel(false).0,
-                        ever_live: Arc::new(AtomicBool::new(false)),
-                    });
-                    sessions.insert(session_id, Arc::clone(&endpoint));
-                    (endpoint, Some((frames_rx, commands_rx)))
-                }
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let winner = reservation.is_some()
+                && pending
+                    .get(&session_id)
+                    .is_some_and(|entry| entry.ticket == ticket);
+            let endpoint = if let Some(existing) = sessions.get(&session_id) {
+                Arc::clone(existing)
+            } else if winner && previous.is_none() {
+                let mut session = ServerSession::with_token(session_id, ticket.token, now);
+                session.set_device(device);
+                let (frames, frames_rx) = mpsc::channel(256);
+                let (commands, commands_rx) = mpsc::unbounded_channel();
+                app_channels = Some((frames_rx, commands_rx));
+                Arc::new(SessionEndpoint {
+                    session: Arc::new(Mutex::new(session)),
+                    frames,
+                    commands,
+                    closed: Arc::new(AtomicBool::new(false)),
+                    notify: Arc::new(tokio::sync::Notify::new()),
+                    live_paths: AtomicUsize::new(0),
+                    liveness: watch::channel(false).0,
+                    ever_live: Arc::new(AtomicBool::new(false)),
+                })
+            } else {
+                break 'attach None;
             };
             let mut guard = lock(&endpoint.session);
-            let welcome = guard.attach(path_id, recv_next, send_next, now)?;
-            let (ack, ack_bits) = guard.ack_state();
-            let pending = guard.sendable(now, true);
-            let ticket = ResumeTicket {
-                session_id,
-                token: guard.token,
+            // The winning proof rotates the ticket. Siblings must match that
+            // committed ticket, even if the session was evicted and recreated.
+            let expected = if winner {
+                previous.unwrap_or(ticket.token)
+            } else {
+                ticket.token
             };
+            if guard.device != Some(device) || !guard.token_matches(&expected) {
+                break 'attach None;
+            }
+            if winner {
+                pending.remove(&session_id);
+                guard.token = ticket.token;
+                if previous.is_some() {
+                    // Queue the boundary under the same lock as the reset.
+                    // Even output still waiting in the command queue or
+                    // overflow must never enter the new sequence window.
+                    let _ = endpoint.commands.send(SessionCommand::Reset(ticket));
+                }
+            }
+            let attach = guard.attach_with_mode(path_id, recv_next, send_next, now, mode)?;
+            if attach.detached_others {
+                endpoint.notify.notify_waiters();
+            }
+            let (ack, bits) = guard.ack_state();
+            let replay = guard.sendable(now, true);
             drop(guard);
-            Some((
-                Arc::clone(&endpoint),
-                app_channels,
-                (welcome, ack, ack_bits),
-                pending,
-                ticket,
-            ))
+            if app_channels.is_some() {
+                sessions.insert(session_id, Arc::clone(&endpoint));
+            }
+            Some((endpoint, attach.welcome, ack, bits, replay))
         };
-        let Some((endpoint, app_channels, welcome, pending, ticket)) = attached else {
+        drop(reservation);
+        let Some((endpoint, welcome, ack, bits, replay)) = attached else {
             let _ = reject(&mut *link, session_id, RejectReason::SessionExpired).await;
             return Err(SecureError::NotPaired);
         };
 
-        let (welcome, ack, ack_bits) = welcome;
-        let mut welcome_record = Record::control(&welcome);
-        welcome_record.ack = ack;
-        welcome_record.ack_bits = ack_bits;
-        send_record(&mut path, &mut *link, session_id, welcome_record).await?;
-        for outgoing in pending {
-            send_outgoing(&mut path, &mut *link, session_id, outgoing, ack, ack_bits).await?;
-        }
-
+        let live_path = LivePath::new(Arc::clone(&endpoint));
         let service = Arc::clone(self);
         let path_endpoint = Arc::clone(&endpoint);
-        // Counted before the task starts, so a caller never misses the first
-        // attach, and released when the task ends, whatever ended it.
-        let live_path = LivePath::new(Arc::clone(&endpoint));
+        // Keep all post-commit writes in the path task. Cancellation of the
+        // handshake can no longer strand a registered session without a loop.
         tokio::spawn(async move {
             let _live = live_path;
-            service.serve_path(path_endpoint, path_id, path, link).await;
+            let endpoint = path_endpoint;
+            let started = async {
+                if !one_rtt {
+                    let mut reply = Record::control(&welcome);
+                    reply.ack = ack;
+                    reply.ack_bits = bits;
+                    send_record(&mut path, &mut *link, session_id, reply)
+                        .await
+                        .ok()?;
+                }
+                for outgoing in replay {
+                    send_outgoing(&mut path, &mut *link, session_id, outgoing, ack, bits)
+                        .await
+                        .ok()?;
+                }
+                if let Some(record) = proof {
+                    let mut idle_since = now;
+                    if !service
+                        .handle_record(
+                            &endpoint.session,
+                            path_id,
+                            &mut path,
+                            &mut *link,
+                            &endpoint.frames,
+                            &mut idle_since,
+                            session_id,
+                            record,
+                        )
+                        .await
+                        || !flush(
+                            &endpoint.session,
+                            path_id,
+                            &mut path,
+                            &mut *link,
+                            service.now_ms(),
+                            service.options.ack_delay_ms,
+                            false,
+                        )
+                        .await
+                    {
+                        return None;
+                    }
+                }
+                Some(())
+            }
+            .await;
+            if started.is_none() {
+                lock(&endpoint.session).detach(path_id);
+                endpoint.notify.notify_waiters();
+                return;
+            }
+            service
+                .serve_path_bounded(endpoint, path_id, path, link)
+                .await;
         });
 
-        // A resumed path attaches to a session whose application loop is
-        // already running. Starting another one here would fork the outbound
-        // stream, so the caller gets no handle.
-        let Some((frames_rx, commands_rx)) = app_channels else {
+        let Some((frames, commands_rx)) = app_channels else {
             return Ok(AcceptOutcome::Resumed { session_id });
         };
-
-        // The command loop is session-scoped, not path-scoped. It survives a
-        // path dying because the failover path only needs the shared channel.
         let loop_service = Arc::clone(self);
         let loop_endpoint = Arc::clone(&endpoint);
         tokio::spawn(async move {
-            loop_service.run_commands(loop_endpoint, commands_rx).await;
+            loop_service
+                .run_commands(loop_endpoint, commands_rx, ticket)
+                .await;
         });
-
         Ok(AcceptOutcome::New(SessionHandle {
             session_id,
             device,
             ticket,
             path: path_id,
-            frames: frames_rx,
+            frames,
             commands: endpoint.commands.clone(),
             closed: Arc::clone(&endpoint.closed),
             liveness: SessionLiveness {
@@ -1007,6 +1347,7 @@ impl SecureService {
         &self,
         endpoint: Arc<SessionEndpoint>,
         mut commands: mpsc::UnboundedReceiver<SessionCommand>,
+        mut ticket: ResumeTicket,
     ) {
         let mut attached = endpoint.liveness.subscribe();
         // Frames that did not fit the retransmit window. A busy session whose
@@ -1039,25 +1380,30 @@ impl SecureService {
             }
             was_attached = !detached;
             let expiry = detached.then(|| {
-                let last_seen = lock(&endpoint.session).last_seen_ms;
+                let guard = lock(&endpoint.session);
+                let last_seen = guard.last_seen_ms;
+                let grace = self.resume_grace_ms();
                 // One millisecond past the grace, so the eviction that runs
                 // then sees it as expired.
-                self.started + Duration::from_millis(last_seen + self.resume_grace_ms() + 1)
+                self.started + Duration::from_millis(last_seen + grace + 1)
             });
             tokio::select! {
                 command = commands.recv() => match command {
-                    Some(SessionCommand::Frame(frame))
-                        if frame.payload.len() > DEFAULT_MAX_FRAME_BYTES =>
-                    {
-                        // Too large for any window: refused the same way
-                        // whether the window has room or is full, before it
-                        // could sit in the overflow.
-                        endpoint.closed.store(true, Ordering::SeqCst);
-                        endpoint.notify.notify_waiters();
+                    Some(SessionCommand::Reset(next)) => {
+                        ticket = next;
+                        overflow = Overflow::default();
                     }
                     Some(SessionCommand::Frame(frame)) => {
                         let now = self.now_ms();
                         let mut session = lock(&endpoint.session);
+                        if !session.token_matches(&ticket.token) {
+                            continue;
+                        }
+                        if frame.payload.len() > DEFAULT_MAX_FRAME_BYTES {
+                            endpoint.closed.store(true, Ordering::SeqCst);
+                            endpoint.notify.notify_waiters();
+                            continue;
+                        }
                         overflow.drain(&mut session, now);
                         let accepted = if overflow.is_empty()
                             && session.has_room_for(frame.payload.len())
@@ -1087,7 +1433,10 @@ impl SecureService {
                 _ = &mut notified => {}
                 _ = drain.tick(), if !overflow.is_empty() => {
                     let before = overflow.len();
-                    overflow.drain(&mut lock(&endpoint.session), self.now_ms());
+                    let mut session = lock(&endpoint.session);
+                    if session.token_matches(&ticket.token) {
+                        overflow.drain(&mut session, self.now_ms());
+                    }
                     if overflow.len() != before {
                         endpoint.notify.notify_waiters();
                     }
@@ -1119,15 +1468,16 @@ impl SecureService {
         self.evict_stale(&mut sessions, now);
     }
 
-    /// Runs the handshake. A device the daemon does not know is answered with
-    /// `NotPaired`, and the same socket may then restart once: a client always
-    /// opens with plain `IK` and only falls back to `IKpsk2` after that reject.
+    /// Reads message 1 and authorizes the device without sending message 2 yet.
+    /// A device the daemon does not know is answered with `NotPaired`, and the
+    /// same socket may then restart once: a client always opens with plain `IK`
+    /// and only falls back to `IKpsk2` after that reject.
     async fn handshake(
         &self,
         link: &mut dyn Link,
         session_id: SessionId,
         mut message: Vec<u8>,
-    ) -> Result<(ServerPath, [u8; KEY_LEN], Option<[u8; TOKEN_LEN]>), SecureError> {
+    ) -> Result<(ServerPath, [u8; KEY_LEN], Option<[u8; TOKEN_LEN]>, Vec<u8>), SecureError> {
         let mut restarted = false;
         loop {
             match self.handshake_once(link, session_id, message).await {
@@ -1160,8 +1510,8 @@ impl SecureService {
         &self,
         link: &mut dyn Link,
         session_id: SessionId,
-        mut message: Vec<u8>,
-    ) -> Result<(ServerPath, [u8; KEY_LEN], Option<[u8; TOKEN_LEN]>), SecureError> {
+        message: Vec<u8>,
+    ) -> Result<(ServerPath, [u8; KEY_LEN], Option<[u8; TOKEN_LEN]>, Vec<u8>), SecureError> {
         // Read the live secret: a pairing payload installed after the daemon
         // started must be usable on the next handshake. The snapshot is only
         // a candidate; `consume_psk` decides who actually owns it.
@@ -1180,13 +1530,13 @@ impl SecureService {
             None,
             self.options.rekey,
         );
-        let mut first = path.on_handshake(&message, &policy);
+        let mut first = path.read_handshake(&message, &policy);
         if let Some(psk) = psk_snapshot {
             let needs_psk = match &first {
                 // The device key was authenticated but is not on the
                 // allowlist, so the plain path rejected it rather than failed
                 // to read it.
-                Ok(ServerHandshakeStep::Rejected(RejectReason::NotPaired)) => true,
+                Ok(ServerHandshakeRead::Rejected(RejectReason::NotPaired)) => true,
                 // `IK` and `IKpsk2` initialise the handshake hash with
                 // different protocol names, so an `IKpsk2` message 1 cannot be
                 // read by a plain responder at all.
@@ -1200,7 +1550,7 @@ impl SecureService {
                     Some(psk),
                     self.options.rekey,
                 );
-                match psk_path.on_handshake(&message, &policy) {
+                match psk_path.read_handshake(&message, &policy) {
                     Ok(step) => {
                         path = psk_path;
                         first = Ok(step);
@@ -1211,7 +1561,7 @@ impl SecureService {
                         // got that far; otherwise report the read failure.
                         if !matches!(
                             first,
-                            Ok(ServerHandshakeStep::Rejected(RejectReason::NotPaired))
+                            Ok(ServerHandshakeRead::Rejected(RejectReason::NotPaired))
                         ) {
                             return Err(SecureError::Noise(error));
                         }
@@ -1219,77 +1569,33 @@ impl SecureService {
                 }
             }
         }
-        let mut first = Some(first);
-        let mut provisional = false;
-        loop {
-            let step = match first.take() {
-                Some(outcome) => outcome?,
-                // Fresh policy at every later step, so a revoke is seen.
-                None => path.on_handshake(&message, &self.policy_snapshot())?,
-            };
-            match step {
-                ServerHandshakeStep::Rejected(reason) => {
-                    let _ = reject(link, session_id, reason).await;
-                    return Err(SecureError::Rejected(reason));
-                }
-                ServerHandshakeStep::Reply(reply) => {
-                    send_handshake(link, session_id, reply).await?;
-                }
-                ServerHandshakeStep::PairedThroughPsk { device, reply } => {
-                    let _ = device;
-                    provisional = true;
-                    if let Some(reply) = reply {
-                        send_handshake(link, session_id, reply).await?;
-                    }
-                }
-                ServerHandshakeStep::Complete {
-                    device,
-                    newly_paired,
-                    reply,
-                } => {
-                    provisional |= newly_paired;
-                    if let Some(reply) = reply {
-                        send_handshake(link, session_id, reply).await?;
-                    }
-                    let snapshot = if provisional { psk_snapshot } else { None };
-                    if provisional && snapshot.is_none() {
-                        let _ = reject(link, session_id, RejectReason::NotPaired).await;
-                        return Err(SecureError::Rejected(RejectReason::NotPaired));
-                    }
-                    return Ok((path, device, snapshot));
-                }
-                ServerHandshakeStep::Waiting => {}
+        match first? {
+            ServerHandshakeRead::Rejected(reason) => {
+                let _ = reject(link, session_id, reason).await;
+                Err(SecureError::Rejected(reason))
             }
-            let Some(next) = link
-                .recv_packet()
-                .await
-                .map_err(|error| SecureError::Link(error.to_string()))?
-            else {
-                return Err(SecureError::Closed);
-            };
-            let packet = Packet::decode(&next)?;
-            if packet.kind != PacketKind::Handshake || packet.session_id != session_id {
-                let _ = reject(link, session_id, RejectReason::BadHandshake).await;
-                return Err(SecureError::Protocol("expected the next handshake message"));
+            ServerHandshakeRead::Authorized {
+                device,
+                newly_paired,
+                payload,
+            } => {
+                let snapshot = if newly_paired { psk_snapshot } else { None };
+                if newly_paired && snapshot.is_none() {
+                    let _ = reject(link, session_id, RejectReason::NotPaired).await;
+                    return Err(SecureError::Rejected(RejectReason::NotPaired));
+                }
+                Ok((path, device, snapshot, payload))
             }
-            message = packet.body;
         }
     }
 
-    async fn serve_path(
+    async fn serve_path_bounded(
         &self,
         endpoint: Arc<SessionEndpoint>,
         path_id: PathId,
         mut path: ServerPath,
-        link: Box<dyn Link>,
+        mut link: Box<dyn Link>,
     ) {
-        // Twice the path timeout: long enough that a slow link with a full
-        // send buffer is not churned, short enough that a half-open socket
-        // cannot hold the session.
-        let mut link: Box<dyn Link> = Box::new(BoundedWrites {
-            inner: link,
-            timeout: self.options.path_timeout * 2,
-        });
         let mut idle_since = self.now_ms();
         let mut last_wake = 0u64;
         let session_id = session_id_of(&endpoint.session);
@@ -1303,16 +1609,26 @@ impl SecureService {
             let notified = endpoint.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if endpoint.closed.load(Ordering::SeqCst) || self.paths_held.load(Ordering::SeqCst) {
+            if endpoint.closed.load(Ordering::SeqCst)
+                || self.paths_held.load(Ordering::SeqCst)
+                || !lock(&endpoint.session).attached.contains(&path_id)
+            {
                 break;
             }
-            // The next retransmit or coalesced ack, or the idle cut, never
-            // closer together than `tick` so a due record cannot spin.
+            // The next retransmit or coalesced ack (only on the active outbound
+            // path), or the idle cut, never closer together than `tick` so a
+            // due record cannot spin.
             let wake = {
                 let idle_cut = idle_since.saturating_add(path_timeout_ms).saturating_add(1);
-                let due = lock(&endpoint.session)
-                    .next_deadline(self.options.ack_delay_ms)
-                    .map_or(idle_cut, |due| due.min(idle_cut));
+                let guard = lock(&endpoint.session);
+                let due = if guard.active_path == Some(path_id) {
+                    guard
+                        .next_deadline(self.options.ack_delay_ms)
+                        .map_or(idle_cut, |due| due.min(idle_cut))
+                } else {
+                    idle_cut
+                };
+                drop(guard);
                 let floor = last_wake.saturating_add(tick_ms);
                 self.started + Duration::from_millis(due.max(floor))
             };
@@ -1399,67 +1715,17 @@ impl SecureService {
                 let Ok(record) = Record::decode_plaintext(&plaintext) else {
                     return false;
                 };
-                // A path proves it is alive by authenticating anything, and a
-                // health probe is a control record. An idle session sends no
-                // data but keeps pinging; if only data reset this deadline, the
-                // daemon would close a perfectly live path after
-                // `path_timeout` of quiet.
-                //
-                // The same probe also resets the session's resume grace. A
-                // device that has been idle for longer than that grace is
-                // still alive, so detaching its path must leave it resumable
-                // instead of evicting it before its token is even looked up.
-                let now = self.now_ms();
-                *idle_since = now;
-                lock(session).mark_seen(now);
-                match record.kind {
-                    RecordKind::Data | RecordKind::Ack => {
-                        let deliveries = {
-                            let mut guard = lock(session);
-                            let incoming = Incoming {
-                                kind: if record.kind == RecordKind::Ack {
-                                    IncomingKind::Ack
-                                } else {
-                                    IncomingKind::Data
-                                },
-                                binary: record.binary,
-                                msg_id: record.msg_id,
-                                frag_index: record.frag_index,
-                                frag_last: record.frag_last,
-                                seq: record.seq,
-                                ack: record.ack,
-                                ack_bits: record.ack_bits,
-                                payload: record.payload,
-                            };
-                            match guard.on_record(path_id, incoming, now) {
-                                Ok(deliveries) => deliveries,
-                                Err(_) => return false,
-                            }
-                        };
-                        for frame in deliveries {
-                            if frames.send(frame).await.is_err() {
-                                return false;
-                            }
-                        }
-                        true
-                    }
-                    RecordKind::Control => match Control::decode(&record.payload) {
-                        Ok(Control::Ping { nonce, sent_ms }) => {
-                            let (ack, ack_bits) = lock(session).ack_state();
-                            let mut reply = Record::control(&Control::Pong { nonce, sent_ms });
-                            reply.ack = ack;
-                            reply.ack_bits = ack_bits;
-                            send_record(path, link, packet.session_id, reply)
-                                .await
-                                .is_ok()
-                        }
-                        Ok(Control::Pong { .. }) => true,
-                        Ok(Control::Close { .. })
-                        | Ok(Control::Open { .. })
-                        | Ok(Control::Welcome { .. })
-                        | Err(_) => false,
-                    },
-                }
+                self.handle_record(
+                    session,
+                    path_id,
+                    path,
+                    link,
+                    frames,
+                    idle_since,
+                    packet.session_id,
+                    record,
+                )
+                .await
             }
             // A second handshake on a live path is ignored; the peer opens a
             // new socket for a new path instead.
@@ -1468,16 +1734,105 @@ impl SecureService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_record(
+        &self,
+        session: &Arc<Mutex<ServerSession>>,
+        path_id: PathId,
+        path: &mut ServerPath,
+        link: &mut dyn Link,
+        frames: &mpsc::Sender<AppFrame>,
+        idle_since: &mut u64,
+        session_id: SessionId,
+        record: Record,
+    ) -> bool {
+        // A path proves it is alive by authenticating anything, and a
+        // health probe is a control record. An idle session sends no
+        // data but keeps pinging; if only data reset this deadline, the
+        // daemon would close a perfectly live path after
+        // `path_timeout` of quiet.
+        //
+        // The same probe also resets the session's resume grace. A
+        // device that has been idle for longer than that grace is
+        // still alive, so detaching its path must leave it resumable
+        // instead of evicting it before its token is even looked up.
+        let now = self.now_ms();
+        *idle_since = now;
+        if record.kind == RecordKind::Control {
+            let mut guard = lock(session);
+            // If a fresh engine restart detached this older path, refuse every
+            // further record so nothing from the old path can be mistaken for
+            // the new engine's frames (ADR-178).
+            if !guard.attached.contains(&path_id) {
+                return false;
+            }
+            guard.mark_seen(now);
+        }
+        match record.kind {
+            RecordKind::Data | RecordKind::Ack => {
+                let deliveries = {
+                    let mut guard = lock(session);
+                    let incoming = Incoming {
+                        kind: if record.kind == RecordKind::Ack {
+                            IncomingKind::Ack
+                        } else {
+                            IncomingKind::Data
+                        },
+                        binary: record.binary,
+                        msg_id: record.msg_id,
+                        frag_index: record.frag_index,
+                        frag_last: record.frag_last,
+                        seq: record.seq,
+                        ack: record.ack,
+                        ack_bits: record.ack_bits,
+                        payload: record.payload,
+                    };
+                    match guard.on_record(path_id, incoming, now) {
+                        Ok(deliveries) => deliveries,
+                        Err(_) => return false,
+                    }
+                };
+                for frame in deliveries {
+                    let Ok(slot) = frames.reserve().await else {
+                        return false;
+                    };
+                    // A full application channel may have delayed delivery
+                    // across a takeover. Commit under the attachment lock.
+                    let guard = lock(session);
+                    if !guard.attached.contains(&path_id) {
+                        return false;
+                    }
+                    slot.send(frame);
+                }
+                true
+            }
+            RecordKind::Control => match Control::decode(&record.payload) {
+                Ok(Control::Ping { nonce, sent_ms }) => {
+                    let (ack, ack_bits) = lock(session).ack_state();
+                    let mut reply = Record::control(&Control::Pong { nonce, sent_ms });
+                    reply.ack = ack;
+                    reply.ack_bits = ack_bits;
+                    send_record(path, link, session_id, reply).await.is_ok()
+                }
+                Ok(Control::Pong { .. }) => true,
+                Ok(Control::Close { .. })
+                | Ok(Control::Open { .. })
+                | Ok(Control::Welcome { .. })
+                | Err(_) => false,
+            },
+        }
+    }
+
     fn evict_stale(&self, sessions: &mut HashMap<SessionId, Arc<SessionEndpoint>>, now: u64) {
         // Keep a detached session long enough for a client to resume it, then
         // reclaim it. The application protocol replays its own gap if the
         // resume arrives too late.
-        let grace = self.resume_grace_ms();
         sessions.retain(|_, endpoint| {
             let keep = if endpoint.closed.load(Ordering::SeqCst) {
                 false
             } else {
                 let guard = lock(&endpoint.session);
+                let grace = self.resume_grace_ms();
                 !guard.attached.is_empty() || now.saturating_sub(guard.last_seen_ms) < grace
             };
             if !keep {
@@ -1487,7 +1842,7 @@ impl SecureService {
             }
             keep
         });
-        // Bound the detached sessions each device holds, newest first.
+        // Only proven sessions enter the registry. Keep the newest ones.
         let cap = self.options.max_detached_per_device.max(1);
         let mut detached: HashMap<[u8; KEY_LEN], Vec<(u64, SessionId)>> = HashMap::new();
         for (id, endpoint) in sessions.iter() {
@@ -1699,7 +2054,7 @@ async fn send_outgoing(
 
 async fn flush(
     session: &Arc<Mutex<ServerSession>>,
-    _path_id: PathId,
+    path_id: PathId,
     path: &mut ServerPath,
     link: &mut dyn Link,
     now: u64,
@@ -1708,6 +2063,15 @@ async fn flush(
 ) -> bool {
     let (outgoing, ack, ack_bits, bare_ack) = {
         let mut guard = lock(session);
+        if !guard.attached.contains(&path_id) {
+            return false;
+        }
+        // Only the session's active outbound path drains the send window so an
+        // idle standby or dying half-open socket cannot steal responses from
+        // the path the client is actually using (ADR-009, ADR-178).
+        if guard.active_path != Some(path_id) {
+            return true;
+        }
         let (ack, ack_bits) = guard.ack_state();
         let outgoing = guard.sendable(now, all);
         let bare_ack = guard.take_ack(now, ack_delay_ms);
@@ -1888,6 +2252,7 @@ mod tests {
             token: None,
             recv_next: 0,
             send_next: 0,
+            mode: OpenMode::Legacy,
         });
         Packet {
             kind: PacketKind::Record,
@@ -2114,6 +2479,7 @@ mod tests {
             token,
             recv_next: 0,
             send_next: 0,
+            mode: OpenMode::Legacy,
         });
         Packet {
             kind: PacketKind::Record,
@@ -2645,6 +3011,7 @@ mod tests {
             token: Some(token),
             recv_next: 1,
             send_next: 1,
+            mode: OpenMode::Legacy,
         });
         client
             .send_packet(
@@ -2816,5 +3183,1213 @@ mod tests {
             "the path task must give up on the write, releasing the session"
         );
         drop(client);
+    }
+
+    #[tokio::test]
+    async fn one_rtt_plain_ik_establishes_without_separate_open_record() {
+        use crate::engine::{Effect, EngineConfig, PathSpec, TransportEngine};
+        use rein_protocol::TransportPathKind;
+
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [81u8; SESSION_ID_LEN];
+        let (mut client_link, server_link) = mem_pair();
+        let accept = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.accept(Box::new(server_link)).await }
+        });
+
+        let mut engine = TransportEngine::new(EngineConfig::new(
+            session,
+            device.clone(),
+            service.public_identity().noise_public,
+        ))
+        .unwrap();
+        let path = engine.add_path(PathSpec {
+            kind: TransportPathKind::Direct,
+            endpoint: "direct".into(),
+        });
+        let effects = engine.on_path_open(path, 10).unwrap();
+        let msg1 = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Send { packet, .. } => Some(packet.clone()),
+                _ => None,
+            })
+            .expect("msg1");
+        client_link.send_packet(msg1).await.unwrap();
+
+        let msg2 = client_link.recv_packet().await.unwrap().expect("msg2");
+        assert_eq!(Packet::decode(&msg2).unwrap().kind, PacketKind::Handshake);
+        let effects = engine.on_packet(path, &msg2, 45).unwrap();
+        assert!(
+            effects.iter().any(|e| matches!(e, Effect::Established(_))),
+            "client should establish on msg2 in 1 RTT without sending Control::Open"
+        );
+        // Forward the bare Ack proof-of-liveness emitted ahead of `Established`
+        // so the daemon confirms `ee` possession and creates the session handle.
+        for effect in &effects {
+            if let Effect::Send { packet, .. } = effect {
+                client_link.send_packet(packet.clone()).await.unwrap();
+            }
+        }
+        assert_eq!(engine.path_rtt(path), Some(35));
+
+        let Ok(AcceptOutcome::New(mut handle)) = accept.await.unwrap() else {
+            panic!("expected new session");
+        };
+        let send_effects = engine.send(AppFrame::text("ping"), 50).unwrap();
+        for effect in send_effects {
+            if let Effect::Send { packet, .. } = effect {
+                client_link.send_packet(packet).await.unwrap();
+            }
+        }
+        let received = handle.recv().await.expect("frame");
+        assert_eq!(received, AppFrame::text("ping"));
+    }
+
+    #[tokio::test]
+    async fn new_client_falls_back_to_two_rtt_against_2_7_0_daemon() {
+        use crate::engine::{Effect, EngineConfig, PathSpec, TransportEngine};
+        use rein_protocol::TransportPathKind;
+
+        let device = DeviceIdentity::generate().unwrap();
+        let daemon = DeviceIdentity::generate().unwrap();
+        let session = [82u8; SESSION_ID_LEN];
+
+        let mut engine = TransportEngine::new(EngineConfig::new(
+            session,
+            device.clone(),
+            daemon.public().noise_public,
+        ))
+        .unwrap();
+        let path = engine.add_path(PathSpec {
+            kind: TransportPathKind::Direct,
+            endpoint: "direct".into(),
+        });
+        let effects = engine.on_path_open(path, 10).unwrap();
+        let msg1 = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Send { packet, .. } => Some(packet.clone()),
+                _ => None,
+            })
+            .expect("msg1");
+        let msg1_body = Packet::decode(&msg1).unwrap().body;
+
+        // Simulate a 2.7.0 responder: calls `Handshake::read` which discards the
+        // msg1 payload and emits an empty-payload msg2.
+        let mut responder = Handshake::start_responder(&HandshakeConfig {
+            session_id: &session,
+            local_static: daemon.noise_secret(),
+            remote_static: None,
+            psk: None,
+        })
+        .unwrap();
+        let msg2_body = responder.read(&msg1_body).unwrap().expect("msg2");
+        let mut server_channel = responder.into_channel(RekeyLimits::default()).unwrap();
+
+        let msg2 = Packet {
+            kind: PacketKind::Handshake,
+            session_id: session,
+            body: msg2_body,
+        }
+        .encode();
+        let effects = engine.on_packet(path, &msg2, 30).unwrap();
+        assert!(
+            !engine.is_established(),
+            "must wait for Welcome from 2.7.0 daemon"
+        );
+        let open_pkt = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Send { packet, .. } => Some(packet.clone()),
+                _ => None,
+            })
+            .expect("fallback Control::Open record");
+        let decoded = Packet::decode(&open_pkt).unwrap();
+        assert_eq!(decoded.kind, PacketKind::Record);
+        let pt = server_channel.open(&decoded.body).unwrap();
+        let rec = Record::decode_plaintext(&pt).unwrap();
+        assert!(matches!(
+            Control::decode(&rec.payload).unwrap(),
+            Control::Open { token: None, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn one_rtt_stale_resume_rejects_session_expired_on_msg1() {
+        use crate::engine::{
+            Effect, EngineConfig, PathSpec, SESSION_EXPIRED_REASON, TransportEngine,
+        };
+        use rein_protocol::TransportPathKind;
+
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [83u8; SESSION_ID_LEN];
+        let (mut client_link, server_link) = mem_pair();
+        let accept = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.accept(Box::new(server_link)).await }
+        });
+
+        let mut cfg = EngineConfig::new(
+            session,
+            device.clone(),
+            service.public_identity().noise_public,
+        );
+        cfg.resume = Some(ResumeTicket {
+            session_id: session,
+            token: [9u8; TOKEN_LEN],
+        });
+        let mut engine = TransportEngine::new(cfg).unwrap();
+        let path = engine.add_path(PathSpec {
+            kind: TransportPathKind::Direct,
+            endpoint: "direct".into(),
+        });
+        let effects = engine.on_path_open(path, 0).unwrap();
+        let msg1 = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Send { packet, .. } => Some(packet.clone()),
+                _ => None,
+            })
+            .expect("msg1");
+        client_link.send_packet(msg1).await.unwrap();
+
+        let reject_pkt = client_link.recv_packet().await.unwrap().expect("reject");
+        let decoded = Packet::decode(&reject_pkt).unwrap();
+        assert_eq!(decoded.kind, PacketKind::Reject);
+        assert_eq!(decoded.body, vec![RejectReason::SessionExpired as u8]);
+
+        let effects = engine.on_packet(path, &reject_pkt, 20).unwrap();
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            Effect::Closed { reason } if reason == SESSION_EXPIRED_REASON
+        )));
+        assert!(matches!(accept.await.unwrap(), Err(SecureError::NotPaired)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn half_open_old_path_cannot_steal_outbound_frames_from_resumed_path() {
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [84u8; SESSION_ID_LEN];
+
+        // Path 1 connects and then goes half-open (takes writes into a blackhole).
+        let (mut client1, server1) = mem_pair();
+        let accept1 = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.accept(Box::new(server1)).await }
+        });
+        let mut ch1 = client_handshake(&mut client1, &service, &device, session, None).await;
+        client1
+            .send_packet(open_with_token(&mut ch1, session, None))
+            .await
+            .unwrap();
+        let _w1 = client1.recv_packet().await.unwrap().expect("welcome 1");
+        let Ok(AcceptOutcome::New(handle)) = accept1.await.unwrap() else {
+            panic!("expected new session");
+        };
+        let token = handle.ticket.token;
+
+        // Path 2 resumes while Path 1 is still attached on the server, and sends
+        // a request on Path 2.
+        let (mut client2, server2) = mem_pair();
+        let accept2 = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.accept(Box::new(server2)).await }
+        });
+        let mut ch2 = client_handshake(&mut client2, &service, &device, session, None).await;
+        client2
+            .send_packet(open_with_token(&mut ch2, session, Some(token)))
+            .await
+            .unwrap();
+        let w2 = client2.recv_packet().await.unwrap().expect("welcome 2");
+        let _ = ch2.open(&Packet::decode(&w2).unwrap().body).unwrap();
+        assert!(matches!(
+            accept2.await.unwrap(),
+            Ok(AcceptOutcome::Resumed { .. })
+        ));
+
+        // Server sends an outbound reply: it MUST go to Path 2 (active_path),
+        // NOT get stolen by the older half-open Path 1.
+        handle.send(AppFrame::text("reply-on-path-2")).unwrap();
+        let pkt = tokio::time::timeout(Duration::from_millis(200), client2.recv_packet())
+            .await
+            .expect("path 2 should receive the reply immediately")
+            .unwrap()
+            .expect("packet");
+        let pt = ch2.open(&Packet::decode(&pkt).unwrap().body).unwrap();
+        let rec = Record::decode_plaintext(&pt).unwrap();
+        assert_eq!(rec.payload, b"reply-on-path-2");
+        drop(client1);
+        drop(client2);
+        drop(handle);
+    }
+
+    #[tokio::test]
+    async fn replayed_ik_message_1_carrying_open_cannot_affect_a_live_session() {
+        use crate::engine::{Effect, EngineConfig, PathSpec, TransportEngine};
+        use rein_protocol::TransportPathKind;
+
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [85u8; SESSION_ID_LEN];
+
+        // 1. Real client establishes a 1-RTT session on link 1.
+        let (mut client1, server1) = mem_pair();
+        let accept1 = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.accept(Box::new(server1)).await }
+        });
+        let mut engine = TransportEngine::new(EngineConfig::new(
+            session,
+            device.clone(),
+            service.public_identity().noise_public,
+        ))
+        .unwrap();
+        let path1 = engine.add_path(PathSpec {
+            kind: TransportPathKind::Direct,
+            endpoint: "direct".into(),
+        });
+        let open_effects = engine.on_path_open(path1, 10).unwrap();
+        let captured_new_msg1 = open_effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Send { packet, .. } => Some(packet.clone()),
+                _ => None,
+            })
+            .expect("new msg1");
+        client1
+            .send_packet(captured_new_msg1.clone())
+            .await
+            .unwrap();
+        let msg2 = client1.recv_packet().await.unwrap().expect("msg2");
+        let effects = engine.on_packet(path1, &msg2, 20).unwrap();
+        for effect in &effects {
+            if let Effect::Send { packet, .. } = effect {
+                client1.send_packet(packet.clone()).await.unwrap();
+            }
+        }
+        let ticket = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Established(t) => Some(*t),
+                _ => None,
+            })
+            .expect("ticket");
+        let Ok(AcceptOutcome::New(mut handle)) = accept1.await.unwrap() else {
+            panic!("expected new session");
+        };
+
+        // Real client sends frame 1 so the session has live counters (seq=2).
+        for e in engine.send(AppFrame::text("before-replay"), 25).unwrap() {
+            if let Effect::Send { packet, .. } = e {
+                client1.send_packet(packet).await.unwrap();
+            }
+        }
+        assert_eq!(handle.recv().await, Some(AppFrame::text("before-replay")));
+
+        // Snapshot live session state before any replay arrives.
+        let (attached_before, active_before, recv_before, token_before) = {
+            let sessions = service.sessions.lock().unwrap();
+            let ep = sessions.get(&session).unwrap();
+            let guard = lock(&ep.session);
+            (
+                guard.attached.clone(),
+                guard.active_path,
+                guard.layer.recv_next(),
+                guard.token,
+            )
+        };
+
+        // 2. Attacker replays the captured `New` msg1 against the live session.
+        let (mut replay_new_client, replay_new_server) = mem_pair();
+        let replay_new_accept = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.accept(Box::new(replay_new_server)).await }
+        });
+        replay_new_client
+            .send_packet(captured_new_msg1)
+            .await
+            .unwrap();
+        assert!(
+            replay_new_accept.await.unwrap().is_err(),
+            "replayed New msg1 must be rejected without touching the live session"
+        );
+
+        // 3. Attacker captures and replays a valid 1-RTT Resume msg1 (carrying
+        // the real ticket and stale sequence numbers recv_next=1, send_next=1)
+        // without knowing the ephemeral key to send a transport record.
+        let resume_open_payload = crate::wire::encode_handshake_open(&Control::Open {
+            token: Some(ticket.token),
+            recv_next: 1,
+            send_next: 1,
+            mode: OpenMode::Fresh(0xDEAD_BEEF),
+        });
+        let (_attacker_hs, captured_resume_msg1_body) = Handshake::start_initiator_with_payload(
+            &HandshakeConfig {
+                session_id: &session,
+                local_static: device.noise_secret(),
+                remote_static: Some(&service.public_identity().noise_public),
+                psk: None,
+            },
+            &resume_open_payload,
+        )
+        .unwrap();
+        let captured_resume_msg1 = Packet {
+            kind: PacketKind::Handshake,
+            session_id: session,
+            body: captured_resume_msg1_body,
+        }
+        .encode();
+
+        let (mut attacker_client, attacker_server) = mem_pair();
+        let attacker_accept = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.accept(Box::new(attacker_server)).await }
+        });
+        attacker_client
+            .send_packet(captured_resume_msg1)
+            .await
+            .unwrap();
+        let _msg2 = attacker_client.recv_packet().await.unwrap().expect("msg2");
+        let _ = attacker_accept.await.unwrap();
+        // Attacker sends a bogus transport record (cannot authenticate without `ee`).
+        attacker_client
+            .send_packet(
+                Packet {
+                    kind: PacketKind::Record,
+                    session_id: session,
+                    body: vec![0xaa; 64],
+                }
+                .encode(),
+            )
+            .await
+            .unwrap();
+        drop(attacker_client);
+        tokio::task::yield_now().await;
+
+        // Verify live session state is 100% untouched.
+        let (attached_after, active_after, recv_after, token_after) = {
+            let sessions = service.sessions.lock().unwrap();
+            let ep = sessions.get(&session).unwrap();
+            let guard = lock(&ep.session);
+            (
+                guard.attached.clone(),
+                guard.active_path,
+                guard.layer.recv_next(),
+                guard.token,
+            )
+        };
+        assert_eq!(attached_after, attached_before);
+        assert_eq!(active_after, active_before);
+        assert_eq!(recv_after, recv_before);
+        assert_eq!(token_after, token_before);
+
+        // 4. Real client continues sending AND receiving on path 1 unaffected.
+        for e in engine.send(AppFrame::text("after-replay"), 40).unwrap() {
+            if let Effect::Send { packet, .. } = e {
+                client1.send_packet(packet).await.unwrap();
+            }
+        }
+        assert_eq!(handle.recv().await, Some(AppFrame::text("after-replay")));
+        handle.send(AppFrame::text("server-reply")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut got_reply = false;
+        while !got_reply {
+            let srv_pkt = tokio::time::timeout_at(deadline, client1.recv_packet())
+                .await
+                .expect("real client must receive server reply without delay")
+                .unwrap()
+                .expect("packet");
+            let recv_effects = engine.on_packet(path1, &srv_pkt, 50).unwrap();
+            if recv_effects
+                .iter()
+                .any(|e| matches!(e, Effect::Frame(f) if f == &AppFrame::text("server-reply")))
+            {
+                got_reply = true;
+            }
+        }
+        assert!(got_reply);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_multipath_resume_cannot_rewind_live_session_or_duplicate_writes() {
+        use crate::engine::{Effect, EngineConfig, PathSpec, TransportEngine};
+        use rein_protocol::TransportPathKind;
+
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [86u8; SESSION_ID_LEN];
+
+        // 1. Establish path A via 1-RTT New (positions are (1, 1)).
+        let (mut client_a, server_a) = mem_pair();
+        let accept_a = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.accept(Box::new(server_a)).await }
+        });
+        let cfg = EngineConfig::new(
+            session,
+            device.clone(),
+            service.public_identity().noise_public,
+        );
+        let mut engine = TransportEngine::new(cfg).unwrap();
+        let path_a = engine.add_path(PathSpec {
+            kind: TransportPathKind::Direct,
+            endpoint: "direct".into(),
+        });
+        for e in engine.on_path_open(path_a, 0).unwrap() {
+            if let Effect::Send { packet, .. } = e {
+                client_a.send_packet(packet).await.unwrap();
+            }
+        }
+        let msg2_a = client_a.recv_packet().await.unwrap().expect("msg2 a");
+        for e in engine.on_packet(path_a, &msg2_a, 10).unwrap() {
+            if let Effect::Send { packet, .. } = e {
+                client_a.send_packet(packet).await.unwrap();
+            }
+        }
+        let Ok(AcceptOutcome::New(mut handle)) = accept_a.await.unwrap() else {
+            panic!("expected new session");
+        };
+
+        // 2. Path B starts a 1-RTT resume while positions are still (1, 1),
+        //    captures msg2, and holds its proof record back in flight.
+        let (mut client_b, server_b) = mem_pair();
+        let accept_b = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.accept(Box::new(server_b)).await }
+        });
+        let path_b = engine.add_path(PathSpec {
+            kind: TransportPathKind::Relay,
+            endpoint: "relay".into(),
+        });
+        for e in engine.on_path_open(path_b, 20).unwrap() {
+            if let Effect::Send { packet, .. } = e {
+                client_b.send_packet(packet).await.unwrap();
+            }
+        }
+        let msg2_b = client_b.recv_packet().await.unwrap().expect("msg2 b");
+        assert!(matches!(
+            accept_b.await.unwrap(),
+            Ok(AcceptOutcome::Resumed { .. })
+        ));
+
+        // 3. While path B's proof is delayed, path A advances BOTH directions:
+        //    client sends write-1 (seq 1), daemon delivers it, replies with
+        //    reply-1 (seq 1), client receives and acks reply-1, and daemon
+        //    queues event-2 (seq 2, unacked).
+        for e in engine.send(AppFrame::text("write-1"), 30).unwrap() {
+            if let Effect::Send { packet, .. } = e {
+                client_a.send_packet(packet).await.unwrap();
+            }
+        }
+        assert_eq!(handle.recv().await, Some(AppFrame::text("write-1")));
+
+        handle.send(AppFrame::text("reply-1")).unwrap();
+        let reply1_pkt = client_a.recv_packet().await.unwrap().expect("reply-1 pkt");
+        let reply1_effects = engine.on_packet(path_a, &reply1_pkt, 40).unwrap();
+        assert!(
+            reply1_effects
+                .iter()
+                .any(|e| matches!(e, Effect::Frame(f) if f == &AppFrame::text("reply-1")))
+        );
+        // Send an ack on path A so reply-1 leaves the server's unacked window.
+        for e in engine.tick(200) {
+            if let Effect::Send { packet, .. } = e {
+                client_a.send_packet(packet).await.unwrap();
+            }
+        }
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
+
+        // Server queues event-2 (seq 2) while path A is held off from reading it.
+        handle.send(AppFrame::text("event-2")).unwrap();
+        tokio::task::yield_now().await;
+
+        // 4. Now deliver path B's delayed msg2 (carrying stale Welcome(1, 1))
+        //    and send path B's proof record to the daemon!
+        let mut proof_b = Vec::new();
+        for e in engine.on_packet(path_b, &msg2_b, 260).unwrap() {
+            if let Effect::Send { path, packet } = e
+                && path == path_b
+            {
+                proof_b.push(packet);
+            }
+        }
+        assert!(!proof_b.is_empty(), "path B emits its proof record");
+        for pkt in proof_b {
+            client_b.send_packet(pkt).await.unwrap();
+        }
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
+
+        // Server positions MUST NOT have rewound to (1, 1), and event-2 MUST
+        // still be retained (next_seq == 3, recv_next == 2).
+        {
+            let sessions = service.sessions.lock().unwrap();
+            let ep = sessions.get(&session).unwrap();
+            let guard = lock(&ep.session);
+            assert!(
+                guard.layer.recv_next() >= 2,
+                "delayed resume must not rewind server recv_next (got {})",
+                guard.layer.recv_next()
+            );
+            assert!(
+                guard.layer.next_seq() >= 3,
+                "delayed resume must not rewind server next_seq (got {})",
+                guard.layer.next_seq()
+            );
+            assert_eq!(
+                guard.layer.oldest_unacked(),
+                Some(2),
+                "unacked event-2 must stay in the outbound window"
+            );
+        }
+
+        // 5. Send write-2 (seq 2); it must arrive immediately without waiting
+        //    for a rewound seq 1.
+        for e in engine.send(AppFrame::text("write-2"), 320).unwrap() {
+            if let Effect::Send { path, packet } = e {
+                if path == path_a {
+                    client_a.send_packet(packet).await.unwrap();
+                } else {
+                    client_b.send_packet(packet).await.unwrap();
+                }
+            }
+        }
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), handle.recv())
+                .await
+                .expect("write-2 arrives cleanly"),
+            Some(AppFrame::text("write-2")),
+            "write-1 must not execute twice and write-2 must not stall"
+        );
+
+        // 6. event-2 must arrive exactly once across A/B (retained output).
+        let mut received_event2 = 0usize;
+        for (path, link) in [(path_a, &mut client_a), (path_b, &mut client_b)] {
+            while let Ok(Ok(Some(pkt))) =
+                tokio::time::timeout(Duration::from_millis(50), link.recv_packet()).await
+            {
+                for e in engine.on_packet(path, &pkt, 400).unwrap() {
+                    if let Effect::Frame(f) = e
+                        && f == AppFrame::text("event-2")
+                    {
+                        received_event2 += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            received_event2, 1,
+            "event-2 must be retained and delivered exactly once"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_rtt_resume_with_stuck_link_detaches_within_write_timeout() {
+        use crate::engine::{Effect, EngineConfig, PathSpec, TransportEngine};
+        use rein_protocol::TransportPathKind;
+
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [87u8; SESSION_ID_LEN];
+
+        // 1. Establish path 1 via 1-RTT New, then close it so the session detaches.
+        let (mut client1, server1) = mem_pair();
+        let accept1 = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.accept(Box::new(server1)).await }
+        });
+        let cfg = EngineConfig::new(
+            session,
+            device.clone(),
+            service.public_identity().noise_public,
+        );
+        let mut engine = TransportEngine::new(cfg).unwrap();
+        let path1 = engine.add_path(PathSpec {
+            kind: TransportPathKind::Direct,
+            endpoint: "direct".into(),
+        });
+        for e in engine.on_path_open(path1, 0).unwrap() {
+            if let Effect::Send { packet, .. } = e {
+                client1.send_packet(packet).await.unwrap();
+            }
+        }
+        let msg2 = client1.recv_packet().await.unwrap().expect("msg2");
+        for e in engine.on_packet(path1, &msg2, 10).unwrap() {
+            if let Effect::Send { packet, .. } = e {
+                client1.send_packet(packet).await.unwrap();
+            }
+        }
+        let Ok(AcceptOutcome::New(handle)) = accept1.await.unwrap() else {
+            panic!("expected new session");
+        };
+        drop(client1);
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
+
+        // Queue pending outbound output while detached.
+        handle.send(AppFrame::text("pending-replay")).unwrap();
+        tokio::task::yield_now().await;
+
+        // 2. Resume on path 2 over a `StuckLink` that hangs on writes once the
+        //    first flush starts after proof arrives.
+        let (mut client2, server2) = mem_pair();
+        let stuck = Arc::new(AtomicBool::new(false));
+        let accept2 = tokio::spawn({
+            let service = Arc::clone(&service);
+            let link = StuckLink {
+                inner: server2,
+                stuck: Arc::clone(&stuck),
+            };
+            async move { service.accept(Box::new(link)).await }
+        });
+        let path2 = engine.add_path(PathSpec {
+            kind: TransportPathKind::Relay,
+            endpoint: "relay".into(),
+        });
+        for e in engine.on_path_open(path2, 60).unwrap() {
+            if let Effect::Send { packet, .. } = e {
+                client2.send_packet(packet).await.unwrap();
+            }
+        }
+        let msg2_b = client2.recv_packet().await.unwrap().expect("msg2 b");
+        assert!(matches!(
+            accept2.await.unwrap(),
+            Ok(AcceptOutcome::Resumed { .. })
+        ));
+
+        // Freeze writes on path 2 BEFORE sending the proof record so the first
+        // replay write inside `finish_open` hits the stuck socket.
+        stuck.store(true, Ordering::SeqCst);
+        for e in engine.on_packet(path2, &msg2_b, 70).unwrap() {
+            if let Effect::Send { path, packet } = e
+                && path == path2
+            {
+                client2.send_packet(packet).await.unwrap();
+            }
+        }
+
+        // Advance past `path_timeout * 2` (10 s) and assert the stuck path
+        // detached cleanly and released `LivePath`.
+        let detached = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if service.attached_path_count(&session) == Some(0) {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(
+            detached.is_ok(),
+            "a 1-RTT resume whose first flush hangs must detach within the write bound"
+        );
+        drop(client2);
+        drop(handle);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replayed_one_rtt_new_msg1_never_creates_app_session() {
+        use crate::engine::{Effect, EngineConfig, PathSpec, TransportEngine};
+        use rein_protocol::TransportPathKind;
+
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [88u8; SESSION_ID_LEN];
+
+        // Capture a valid plain-IK 1-RTT New msg1.
+        let cfg = EngineConfig::new(
+            session,
+            device.clone(),
+            service.public_identity().noise_public,
+        );
+        let mut engine = TransportEngine::new(cfg).unwrap();
+        let path = engine.add_path(PathSpec {
+            kind: TransportPathKind::Direct,
+            endpoint: "direct".into(),
+        });
+        let msg1 = engine
+            .on_path_open(path, 0)
+            .unwrap()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::Send { packet, .. } => Some(packet),
+                _ => None,
+            })
+            .expect("msg1");
+
+        // Attacker replays msg1 and sends a bogus transport record (or closes).
+        // A silent first attempt releases its reservation on timeout.
+        let (mut silent, server) = mem_pair();
+        let timeout = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.accept(Box::new(server)).await }
+        });
+        silent.send_packet(msg1.clone()).await.unwrap();
+        silent.recv_packet().await.unwrap().unwrap();
+        assert_eq!(service.pending.lock().unwrap().len(), 1);
+        tokio::time::advance(service.options.handshake_timeout).await;
+        assert!(timeout.await.unwrap().is_err());
+        assert!(service.pending.lock().unwrap().is_empty());
+        let (mut attacker_client, attacker_server) = mem_pair();
+        let accept = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.accept(Box::new(attacker_server)).await }
+        });
+        attacker_client.send_packet(msg1).await.unwrap();
+        let _msg2 = attacker_client.recv_packet().await.unwrap().expect("msg2");
+        assert_eq!(
+            service.session_count(),
+            0,
+            "1-RTT New must not register a session before the first record decrypts"
+        );
+        attacker_client
+            .send_packet(
+                Packet {
+                    kind: PacketKind::Record,
+                    session_id: session,
+                    body: vec![0x55; 64],
+                }
+                .encode(),
+            )
+            .await
+            .unwrap();
+        let outcome = accept.await.unwrap();
+        assert!(
+            matches!(outcome, Err(SecureError::Rejected(RejectReason::NotPaired))),
+            "forged proof must fail accept without returning AcceptOutcome::New"
+        );
+        assert_eq!(service.session_count(), 0);
+    }
+
+    mod resume_races {
+        use super::*;
+        use crate::engine::{
+            Effect, EngineConfig, PathSpec, SESSION_EXPIRED_REASON, TransportEngine,
+        };
+        use crate::wire::encode_handshake_open;
+        use rein_protocol::TransportPathKind;
+
+        const ID: SessionId = [90; SESSION_ID_LEN];
+
+        fn setup() -> (Arc<SecureService>, EngineConfig) {
+            let device = DeviceIdentity::generate().unwrap();
+            let service = allowed_service(&device);
+            let config = EngineConfig::new(ID, device, service.public_identity().noise_public);
+            (service, config)
+        }
+
+        fn candidate(engine: &mut TransportEngine, kind: TransportPathKind) -> PathId {
+            engine.add_path(PathSpec {
+                kind,
+                endpoint: "local".into(),
+            })
+        }
+
+        // Split the first flight, Welcome delivery and proof so each test
+        // controls exactly where another path can make progress.
+        struct Dial {
+            id: PathId,
+            link: MemLink,
+            accept: tokio::task::JoinHandle<Result<AcceptOutcome, SecureError>>,
+        }
+
+        impl Dial {
+            fn open(service: &Arc<SecureService>, id: PathId, msg1: Vec<u8>) -> Self {
+                let (link, server) = mem_pair();
+                link.tx.send(msg1).unwrap();
+                let service = Arc::clone(service);
+                let accept = tokio::spawn(async move { service.accept(Box::new(server)).await });
+                Self { id, link, accept }
+            }
+
+            async fn read(&mut self) -> Vec<u8> {
+                tokio::time::timeout(Duration::from_secs(2), self.link.rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+
+            fn forward(&self, effects: Vec<Effect>) {
+                for effect in effects {
+                    if let Effect::Send { path, packet } = effect
+                        && path == self.id
+                    {
+                        self.link.tx.send(packet).unwrap();
+                    }
+                }
+            }
+
+            async fn prove(&mut self, engine: &mut TransportEngine, now: u64) -> AcceptOutcome {
+                let msg2 = self.read().await;
+                let effects = engine.on_packet(self.id, &msg2, now).unwrap();
+                self.forward(effects);
+                let outcome = (&mut self.accept).await.unwrap().unwrap();
+                settle().await;
+                outcome
+            }
+
+            async fn frame(&mut self, engine: &mut TransportEngine, now: u64) -> AppFrame {
+                loop {
+                    let packet = self.read().await;
+                    for effect in engine.on_packet(self.id, &packet, now).unwrap() {
+                        if let Effect::Frame(frame) = effect {
+                            return frame;
+                        }
+                        self.forward(vec![effect]);
+                    }
+                }
+            }
+        }
+
+        async fn established(
+            service: &Arc<SecureService>,
+            engine: &mut TransportEngine,
+        ) -> (Dial, SessionHandle) {
+            let id = candidate(engine, TransportPathKind::Direct);
+            let mut dial = Dial::open(
+                service,
+                id,
+                engine.prepare_upgrade_handshake(id, 0).unwrap(),
+            );
+            let AcceptOutcome::New(handle) = dial.prove(engine, 5).await else {
+                panic!("expected New")
+            };
+            assert_eq!(engine.ticket(), Some(handle.ticket));
+            (dial, handle)
+        }
+
+        async fn expect_request(handle: &mut SessionHandle, text: &str) {
+            let frame = tokio::time::timeout(Duration::from_secs(2), handle.recv())
+                .await
+                .unwrap();
+            assert_eq!(frame, Some(AppFrame::text(text)));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn delayed_open_before_arrival_retries_without_losing_retained_output() {
+            let (service, config) = setup();
+            let mut engine = TransportEngine::new(config).unwrap();
+            let (mut a, mut handle) = established(&service, &mut engine).await;
+            let id = candidate(&mut engine, TransportPathKind::Relay);
+            let delayed = engine.prepare_upgrade_handshake(id, 6).unwrap();
+
+            a.forward(engine.send(AppFrame::text("first"), 7).unwrap());
+            expect_request(&mut handle, "first").await;
+            let ack = a.read().await;
+            engine.on_packet(a.id, &ack, 100).unwrap();
+            engine.on_path_closed(a.id, 101);
+            drop(a);
+            handle.send(AppFrame::text("retained")).unwrap();
+            settle().await;
+            assert_eq!(service.attached_paths(), 0);
+
+            let mut b = Dial::open(&service, id, delayed);
+            let refusal = b.read().await;
+            assert_eq!(
+                reject_reason(&refusal),
+                Some(RejectReason::PositionMismatch)
+            );
+            assert!(b.accept.await.unwrap().is_err());
+            let effects = engine.on_packet(id, &refusal, 130).unwrap();
+            assert!(!effects.iter().any(|e| matches!(e, Effect::Closed { .. })));
+            {
+                let sessions = service.sessions.lock().unwrap();
+                let guard = lock(&sessions[&ID].session);
+                assert_eq!(guard.layer.resume_state(), (2, 2));
+                assert_eq!(guard.layer.oldest_unacked(), Some(1));
+            }
+            let mut retry = Dial::open(
+                &service,
+                id,
+                engine.prepare_upgrade_handshake(id, 135).unwrap(),
+            );
+            assert!(matches!(
+                retry.prove(&mut engine, 140).await,
+                AcceptOutcome::Resumed { .. }
+            ));
+            retry.forward(engine.send(AppFrame::text("second"), 141).unwrap());
+            expect_request(&mut handle, "second").await;
+            assert_eq!(
+                retry.frame(&mut engine, 160).await,
+                AppFrame::text("retained")
+            );
+        }
+
+        async fn restart(half_open: bool) {
+            let (service, mut config) = setup();
+            let mut old = TransportEngine::new(config.clone()).unwrap();
+            let (mut a, mut handle) = established(&service, &mut old).await;
+            for i in 1..=3 {
+                let text = format!("old-{i}");
+                a.forward(old.send(AppFrame::text(&text), 10 + i).unwrap());
+                expect_request(&mut handle, &text).await;
+            }
+            handle.send(AppFrame::text("reply")).unwrap();
+            assert_eq!(a.frame(&mut old, 40).await, AppFrame::text("reply"));
+            a.forward(old.tick(400));
+            let previous = half_open.then_some(a);
+            settle().await;
+            assert_eq!(service.attached_paths(), usize::from(half_open));
+
+            config.resume = old.ticket();
+            let mut fresh = TransportEngine::new(config).unwrap();
+            let id = candidate(&mut fresh, TransportPathKind::Direct);
+            let mut b = Dial::open(
+                &service,
+                id,
+                fresh.prepare_upgrade_handshake(id, 500).unwrap(),
+            );
+            let msg2 = b.read().await;
+            if !half_open {
+                // Fill the retained window and spill into the overflow queue
+                // during proof. Neither may leak into the restarted stream.
+                for _ in 0..=crate::session::DEFAULT_WINDOW_RECORDS {
+                    handle.send(AppFrame::text("during proof")).unwrap();
+                }
+                settle().await;
+                let sessions = service.sessions.lock().unwrap();
+                assert_eq!(
+                    lock(&sessions[&ID].session).layer.unacked_records(),
+                    crate::session::DEFAULT_WINDOW_RECORDS
+                );
+            }
+            b.forward(fresh.on_packet(id, &msg2, 510).unwrap());
+            settle().await;
+            assert_ne!(fresh.ticket(), old.ticket());
+            assert_eq!(service.attached_paths(), 1);
+            if let Some(previous) = previous {
+                assert!(previous.link.tx.is_closed());
+            }
+            for i in 1..=4 {
+                let text = format!("new-{i}");
+                b.forward(fresh.send(AppFrame::text(&text), 520 + i).unwrap());
+                expect_request(&mut handle, &text).await;
+            }
+            handle.send(AppFrame::text("new reply")).unwrap();
+            assert_eq!(b.frame(&mut fresh, 550).await, AppFrame::text("new reply"));
+
+            // A previous engine attempting to rejoin must start over.
+            let id = candidate(&mut old, TransportPathKind::Relay);
+            let mut stale = Dial::open(
+                &service,
+                id,
+                old.prepare_upgrade_handshake(id, 560).unwrap(),
+            );
+            let refusal = stale.read().await;
+            assert_eq!(reject_reason(&refusal), Some(RejectReason::SessionExpired));
+            assert!(old.on_packet(id, &refusal, 570).unwrap().iter().any(
+                |e| matches!(e, Effect::Closed { reason } if reason == SESSION_EXPIRED_REASON)
+            ));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn restart_with_half_open_old_path() {
+            restart(true).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn restart_while_daemon_streams() {
+            restart(false).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn simultaneous_first_paths_share_a_ticket_in_either_proof_order() {
+            for reverse in [false, true] {
+                let (service, config) = setup();
+                let mut engine = TransportEngine::new(config).unwrap();
+                let a = candidate(&mut engine, TransportPathKind::Direct);
+                let b = candidate(&mut engine, TransportPathKind::Relay);
+                let c = candidate(&mut engine, TransportPathKind::Tailscale);
+                let mut first =
+                    Dial::open(&service, a, engine.prepare_upgrade_handshake(a, 0).unwrap());
+                let mut second =
+                    Dial::open(&service, b, engine.prepare_upgrade_handshake(b, 0).unwrap());
+                let late = engine.prepare_upgrade_handshake(c, 0).unwrap();
+                settle().await;
+                assert_eq!(service.pending.lock().unwrap()[&ID].waiters, 2);
+                assert_eq!(service.session_count(), 0);
+                engine.send(AppFrame::text("queued"), 1).unwrap();
+                if reverse {
+                    std::mem::swap(&mut first, &mut second);
+                }
+                let AcceptOutcome::New(mut handle) = first.prove(&mut engine, 10).await else {
+                    panic!("first proof wins")
+                };
+                assert!(matches!(
+                    second.prove(&mut engine, 11).await,
+                    AcceptOutcome::Resumed { .. }
+                ));
+                assert_eq!(engine.ticket(), Some(handle.ticket));
+                expect_request(&mut handle, "queued").await;
+
+                // Lose the first transmission. The third path's ticketless
+                // Open loses the race, then redials with the winning ticket.
+                let _ = engine.send(AppFrame::text("pending"), 12).unwrap();
+                let mut loser = Dial::open(&service, c, late);
+                let refusal = loser.read().await;
+                assert_eq!(reject_reason(&refusal), Some(RejectReason::BadHandshake));
+                let effects = engine.on_packet(c, &refusal, 13).unwrap();
+                assert!(!effects.iter().any(|e| matches!(e, Effect::Closed { .. })));
+                // The socket carrying the pending write is gone, so
+                // retransmission must use the new channel's nonce space.
+                engine.on_path_closed(a, 14);
+                engine.on_path_closed(b, 14);
+                drop((first, second));
+                let mut retry = Dial::open(
+                    &service,
+                    c,
+                    engine.prepare_upgrade_handshake(c, 15).unwrap(),
+                );
+                assert!(matches!(
+                    retry.prove(&mut engine, 16).await,
+                    AcceptOutcome::Resumed { .. }
+                ));
+                assert_eq!(engine.ticket(), Some(handle.ticket));
+                expect_request(&mut handle, "pending").await;
+                assert_eq!(service.session_count(), 1);
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn ticketed_redial_can_prove_a_pending_first_connection() {
+            let (service, config) = setup();
+            let mut engine = TransportEngine::new(config).unwrap();
+            let a = candidate(&mut engine, TransportPathKind::Direct);
+            let b = candidate(&mut engine, TransportPathKind::Relay);
+            let mut first =
+                Dial::open(&service, a, engine.prepare_upgrade_handshake(a, 0).unwrap());
+            let welcome = first.read().await;
+            let _proof_in_flight = engine.on_packet(a, &welcome, 1).unwrap();
+            engine.on_path_closed(a, 2);
+            engine.send(AppFrame::text("pending"), 3).unwrap();
+            let mut retry =
+                Dial::open(&service, b, engine.prepare_upgrade_handshake(b, 4).unwrap());
+            let AcceptOutcome::New(mut handle) = retry.prove(&mut engine, 5).await else {
+                panic!("first proof owns the session")
+            };
+            assert_eq!(engine.ticket(), Some(handle.ticket));
+            expect_request(&mut handle, "pending").await;
+            drop(first);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn concurrent_fresh_proofs_reset_only_once() {
+            let (service, mut config) = setup();
+            let mut old = TransportEngine::new(config.clone()).unwrap();
+            let (_previous, mut handle) = established(&service, &mut old).await;
+            config.resume = old.ticket();
+            let mut fresh = TransportEngine::new(config).unwrap();
+            let a = candidate(&mut fresh, TransportPathKind::Direct);
+            let b = candidate(&mut fresh, TransportPathKind::Relay);
+            let mut first = Dial::open(&service, a, fresh.prepare_upgrade_handshake(a, 0).unwrap());
+            let mut second =
+                Dial::open(&service, b, fresh.prepare_upgrade_handshake(b, 0).unwrap());
+            let msg2 = second.read().await;
+            first.prove(&mut fresh, 10).await;
+            first.forward(fresh.send(AppFrame::text("first"), 11).unwrap());
+            expect_request(&mut handle, "first").await;
+            // Welcome also flushes any unacknowledged data on the active
+            // path. Deliver every ciphertext in order on its own channel.
+            for effect in fresh.on_packet(b, &msg2, 15).unwrap() {
+                if let Effect::Send { path, packet } = effect {
+                    let target = if path == a { &first } else { &second };
+                    target.link.tx.send(packet).unwrap();
+                }
+            }
+            settle().await;
+            assert_eq!(service.attached_paths(), 2);
+            first.forward(fresh.send(AppFrame::text("second"), 20).unwrap());
+            expect_request(&mut handle, "second").await;
+        }
+        fn encrypted(channel: &mut SecureChannel, record: Record) -> Vec<u8> {
+            Packet {
+                kind: PacketKind::Record,
+                session_id: ID,
+                body: channel.seal(&record.encode_plaintext().unwrap()).unwrap(),
+            }
+            .encode()
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn legacy_restart_with_half_open_path_keeps_original_reconciliation() {
+            for one_rtt in [false, true] {
+                let (service, config) = setup();
+                let (mut old, mut channel, initial, _) =
+                    attach(&service, &config.identity, ID, None).await;
+                let AcceptOutcome::New(mut handle) = initial.unwrap() else {
+                    panic!("expected New")
+                };
+                for seq in 1..=3 {
+                    let mut record = Record::data(false, b"old".to_vec());
+                    record.seq = seq;
+                    record.msg_id = seq;
+                    old.send_packet(encrypted(&mut channel, record))
+                        .await
+                        .unwrap();
+                    expect_request(&mut handle, "old").await;
+                }
+
+                let open = Control::Open {
+                    token: Some(handle.ticket.token),
+                    recv_next: 1,
+                    send_next: 1,
+                    mode: OpenMode::Legacy,
+                };
+                assert_eq!(open.encode().len(), 2 + TOKEN_LEN + 16);
+                let payload = if one_rtt {
+                    encode_handshake_open(&open)
+                } else {
+                    vec![]
+                };
+                let (mut hs, msg1) = Handshake::start_initiator_with_payload(
+                    &HandshakeConfig {
+                        session_id: &ID,
+                        local_static: config.identity.noise_secret(),
+                        remote_static: Some(&config.daemon_public),
+                        psk: None,
+                    },
+                    &payload,
+                )
+                .unwrap();
+                let mut dial = Dial::open(&service, 0, hs_packet(ID, msg1));
+                hs.read(&Packet::decode(&dial.read().await).unwrap().body)
+                    .unwrap();
+                let mut channel = hs.into_channel(RekeyLimits::default()).unwrap();
+                if !one_rtt {
+                    dial.link
+                        .tx
+                        .send(encrypted(&mut channel, Record::control(&open)))
+                        .unwrap();
+                    let welcome = Packet::decode(&dial.read().await).unwrap();
+                    let plain = channel.open(&welcome.body).unwrap();
+                    let record = Record::decode_plaintext(&plain).unwrap();
+                    assert!(matches!(
+                        Control::decode(&record.payload),
+                        Ok(Control::Welcome {
+                            recv_next: 1,
+                            send_next: 1,
+                            ..
+                        })
+                    ));
+                }
+                let mut request = Record::data(false, b"restarted".to_vec());
+                request.seq = 1;
+                request.msg_id = 1;
+                dial.link.tx.send(encrypted(&mut channel, request)).unwrap();
+                expect_request(&mut handle, "restarted").await;
+                handle.send(AppFrame::text("reply")).unwrap();
+                let packet = Packet::decode(&dial.read().await).unwrap();
+                let plain = channel.open(&packet.body).unwrap();
+                let reply = Record::decode_plaintext(&plain).unwrap();
+                assert_eq!(reply.seq, 1);
+                assert_eq!(reply.payload, b"reply");
+            }
+        }
     }
 }

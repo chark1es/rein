@@ -73,6 +73,7 @@ type FakeCore = {
 };
 
 const cores = vi.hoisted(() => [] as FakeCore[]);
+const upgradeMode = vi.hoisted(() => ({ enabled: false }));
 const deadlineMode = vi.hoisted(() => ({
   fn: null as ((nowMs: number) => number | undefined) | null,
 }));
@@ -97,6 +98,12 @@ vi.mock("@/gen/transport-wasm/rein_transport_wasm", () => ({
         core.ticks += 1;
       },
       path_open: record("path_open"),
+      ...(upgradeMode.enabled
+        ? {
+            prepare_upgrade_handshake: () => Uint8Array.of(1, 2),
+            seed_path_rtt: record("seed_path_rtt"),
+          }
+        : {}),
       path_closed: (...args: unknown[]) => {
         core.calls.push(["path_closed", ...args]);
         core.onPathClosed?.();
@@ -737,6 +744,33 @@ describe("secure transport while every path is down", () => {
       await flush();
       expect(frames).toHaveLength(1);
       expect(frames[0]?.code).toBe(1011);
+    });
+  });
+
+  it.each([
+    ["ws", 200],
+    ["wss", 300],
+  ] as const)("seeds %s upgrade RTT before the fallback frame", async (scheme, elapsed) => {
+    await withSockets(async () => {
+      upgradeMode.enabled = true;
+      const clock = vi.spyOn(performance, "now").mockReturnValue(500);
+      try {
+        const endpoint = `${scheme}://daemon.test/secure`;
+        const { transport } = start({
+          remote: remote([{ kind: "direct", endpoint }], "test.upgrade"),
+        });
+        await waitFor(() => FakeSocket.instances.length === 1);
+        const socket = FakeSocket.instances[0] as FakeSocket;
+        expect(socket.url).toBe(`${endpoint}?hs=0102`);
+        clock.mockReturnValue(500 + elapsed);
+        socket.accept();
+        expect(cores[0]?.calls).toContainEqual(["seed_path_rtt", 0, 100]);
+        expect(socket.sent).toHaveLength(1);
+        transport.close();
+      } finally {
+        upgradeMode.enabled = false;
+        clock.mockRestore();
+      }
     });
   });
 

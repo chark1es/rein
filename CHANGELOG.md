@@ -7,6 +7,15 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **WSL headless install across distributions and Use WSL only mode on Windows.** On a Windows
+  desktop with WSL, Settings → Hosts (and the Welcome page) detect installed user distributions
+  (skipping Docker, Rancher and Podman helper distros), offer one-click **Install rein in WSL**
+  into every distribution with per-distro loopback ports (`47801`–`47899`), passwordless Connect
+  sign-in (ADR-096), systemd service installation (or desktop supervision without systemd), and
+  updates hooked into ADR-095. Turning on **Use WSL only** runs the chosen WSL distribution as this
+  computer without starting the Windows `reind` sidecar, translates Windows drive and `\\wsl$` /
+  `\\wsl.localhost` paths in folder pickers and drag-and-drop, and falls back to Windows with a
+  plain notice if WSL or the distribution is unavailable. See [docs/wsl.md](docs/wsl.md) (ADR-179).
 - **Settings for every computer at once, like T3 Code.** Settings pages for your computers start
   with "Settings for All computers". A setting every computer has (thread and auto-resume rules,
   the worktree branch prefix, memory, rein's tools per harness, the preview tunnel, the submodule
@@ -24,6 +33,19 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- Reopening rein with a saved ticket now starts cleanly even if the previous connection
+  is still open. When a computer's journal changes, old approval requests from a previous
+  subscription no longer appear as new notifications.
+
+- **Faster, more reliable computer connect, reconnect, and desktop startup.** Folded plain
+  `Noise_IK` `Open`/`Welcome` into a single replay-safe RTT (with `x-rein-handshake` on native
+  dials, `/secure?hs=<hex>` on browser/WASM dials, monotonic multipath resume, bounded first-flush
+  replays, and full 2.7.0 fallback), wired production `Hello`/`Subscribe`/`ListThreads` pipelining
+  into the app store, combined relay open authorization into one Postgres query with a bounded
+  ordered audit writer and staggered relay-restart jitter, fixed half-open path outbound frame theft
+  on the daemon, made local daemon harness detection non-blocking (with `harnesses_detecting`
+  loading state) plus a direct desktop `Ready` signal and token file read, and hardened
+  add-a-computer sign-in, approval, and SSH forward startup (ADR-178).
 - **One row under the composer.** A thread's computer, harness, stats, context meter and branch now
   share one line under the composer instead of two. When the thread pane is narrow, the stats give
   way one at a time (time to first token first, the token total last), then the meter's label and

@@ -60,6 +60,15 @@ pub enum ToShell {
         /// The request id.
         request_id: String,
     },
+    /// The loopback HTTP/WebSocket listener is bound and accepting connections
+    /// (ADR-178). Older desktop shells ignore unknown control lines.
+    Ready {
+        /// Bound loopback port.
+        port: u16,
+        /// The daemon's journal id, when already created.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        journal_id: Option<String>,
+    },
 }
 
 /// What the app tells the daemon.
@@ -100,6 +109,15 @@ pub enum FromShell {
 pub fn encode(message: &ToShell) -> String {
     let json = serde_json::to_string(message).expect("control messages serialize");
     format!("{CONTROL_PREFIX}{json}\n")
+}
+
+/// Announces to the desktop shell on stdout that the loopback listener is bound
+/// and ready to accept connections (ADR-178).
+pub fn emit_ready(port: u16, journal_id: Option<String>) {
+    let line = encode(&ToShell::Ready { port, journal_id });
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(line.as_bytes());
+    let _ = stdout.flush();
 }
 
 /// One line from stdin, or `None` when it is not a control message.
@@ -449,6 +467,20 @@ mod tests {
                 request_id: "r1".into()
             }),
             "\u{1e}rein-control {\"type\":\"commit\",\"request_id\":\"r1\"}\n"
+        );
+        assert_eq!(
+            encode(&ToShell::Ready {
+                port: 47800,
+                journal_id: Some("jrn_abc".into()),
+            }),
+            "\u{1e}rein-control {\"type\":\"ready\",\"port\":47800,\"journal_id\":\"jrn_abc\"}\n"
+        );
+        assert_eq!(
+            encode(&ToShell::Ready {
+                port: 47800,
+                journal_id: None,
+            }),
+            "\u{1e}rein-control {\"type\":\"ready\",\"port\":47800}\n"
         );
         assert_eq!(
             decode(r#"{"type":"hello","version":1,"enabled":true,"not_applied_version":"2.3.0"}"#),

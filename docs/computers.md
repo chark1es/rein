@@ -5,8 +5,9 @@ rein connects to all your computers at the same time and lists their threads in 
 
 ## What is connected
 
-- **Desktop app:** this computer's own daemon, plus every enabled computer on your rein-connect
-  account.
+- **Desktop app:** this computer's own daemon (or your chosen WSL distribution when **Use WSL
+  only** is on; see [wsl.md](wsl.md)), plus every enabled computer on your rein-connect account and
+  each installed WSL distribution directly over loopback.
 - **Phone and web app:** every enabled computer on your account, plus a computer paired directly
   over your LAN or Tailscale, if you have one.
 
@@ -275,3 +276,11 @@ each one costs a sixth of the idle traffic of the computer in front. Each comput
 device the live text of only the threads you have open on it, so one you are not reading sends
 just each turn's start and end and its thread list changes, never the words. A quick reconnect to
 a computer that has not restarted keeps its thread list instead of reading it again.
+
+Connecting and reconnecting to a computer pipelines `Hello`, `Subscribe`, and cold-start
+`ListThreads` into a single round trip on top of the 1-RTT plain `Noise_IK` handshake (using
+`x-rein-handshake` on native dials and `/secure?hs=<hex>` on browser/WASM dials), and desktop cold
+start binds the local daemon without waiting for slow harness `--version` probes (showing the
+loading state via `harnesses_detecting` until background probes finish) while signalling readiness
+directly over the desktop control channel
+([ADR-178](decisions.md#adr-178-one-rtt-plain-ik-openwelcome-upgrade-handshake-piggyback-pipelined-bootstrap-and-non-blocking-daemon-startup)).

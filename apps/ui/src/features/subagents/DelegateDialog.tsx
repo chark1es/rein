@@ -246,9 +246,10 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
   // agent instance, so the bare ACP kind is not startable here (it is not in
   // HARNESSES).
   // On another computer, what that computer has installed decides.
+  const hostDetecting = !remote && hosts[host]?.harnesses_detecting === true;
   const harnessChoices = remote
     ? HARNESSES.filter((option) => target.harnesses?.includes(option) ?? true)
-    : detectedHarnesses(HARNESSES, installed, hosts[host]?.harnesses);
+    : detectedHarnesses(HARNESSES, hostDetecting ? null : installed, hosts[host]?.harnesses);
   const harnessReady = harnessChoices.includes(harness);
   const firstChoice = harnessChoices[0];
   // The parent's harness may not be installed any more: move to one that is.
@@ -315,7 +316,7 @@ export function DelegateDialog({ thread }: { thread: ThreadSummary }) {
               <label htmlFor="delegate-harness" className="text-xs text-muted-foreground">
                 {t("fields.harness")}
               </label>
-              {installed === null ? (
+              {installed === null || hostDetecting ? (
                 <LoadingState label={t("newThread.detectingHarnesses")}>
                   <Skeleton shape="block" className="w-full" height={30} />
                 </LoadingState>

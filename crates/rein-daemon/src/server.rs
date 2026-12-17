@@ -23,7 +23,10 @@ use axum::Json;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header::SEC_WEBSOCKET_PROTOCOL};
+use axum::http::{
+    HeaderMap, StatusCode,
+    header::{HeaderName, HeaderValue, SEC_WEBSOCKET_PROTOCOL},
+};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Router, serve};
@@ -260,6 +263,7 @@ pub fn router(state: AppState) -> Router {
     let outside = Arc::clone(&state.outside);
     let mcp = mcp_router(state.clone());
     core_routes()
+        .route("/loopback-proof", get(loopback_proof))
         .route("/webhooks/{secret}", post(webhook_post))
         .route("/webhooks/workflows/{secret}", post(workflow_webhook_post))
         .merge(guest_router())
@@ -970,13 +974,132 @@ async fn secure_mcp_handler(State(state): State<AppState>, ws: WebSocketUpgrade)
 pub async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
     let threads = state.manager.list_threads(&Default::default()).await.len();
     let active_turns = state.manager.active_turn_count().await;
+    let running_installs = state.harness_versions.machine_installs().in_flight();
     Json(json!({
         "status": "ok",
         "version": crate::version(),
         "threads": threads,
         "active_turns": active_turns,
+        "running_installs": running_installs,
         "uptime_ms": state.started.elapsed().as_millis() as u64,
     }))
+}
+
+/// Computes RFC 2104 HMAC-SHA256 and encodes the 32-byte tag as lowercase hex.
+pub(crate) fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    const BLOCK: usize = 64;
+    let mut key_block = [0_u8; BLOCK];
+    if key.len() > BLOCK {
+        let digest = Sha256::digest(key);
+        key_block[..digest.len()].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36_u8; BLOCK];
+    let mut opad = [0x5c_u8; BLOCK];
+    for i in 0..BLOCK {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let tag = outer.finalize();
+
+    let mut out = String::with_capacity(64);
+    for byte in tag {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Loopback-only challenge/response identity proof (ADR-179).
+///
+/// Proves that the listener on `127.0.0.1:<port>` possesses this daemon's local
+/// access token and journal id before a client discloses the bearer token on
+/// `/ws` (initial connect or automatic redial). Never exposes the token itself.
+async fn loopback_proof(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !peer_is_loopback(peer) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ProtoError::new(
+                ProtoErrorCode::Unauthorized,
+                "the loopback proof endpoint is loopback-only",
+                "Connect locally over loopback",
+            )),
+        )
+            .into_response();
+    }
+
+    let Some(nonce) = query.get("nonce").map(String::as_str) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "missing nonce" })),
+        )
+            .into_response();
+    };
+    if nonce.len() < 16 || nonce.len() > 128 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid nonce" })),
+        )
+            .into_response();
+    }
+
+    let token = match state.tokens.load() {
+        Ok(Some(tok)) => tok,
+        _ => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "access token unavailable" })),
+            )
+                .into_response();
+        }
+    };
+    let Some(journal_id) = state.manager.journal_id().await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "journal id unavailable" })),
+        )
+            .into_response();
+    };
+
+    let active_turns = state.manager.active_turn_count().await;
+    let running_installs = state.harness_versions.machine_installs().in_flight();
+    let version = crate::version();
+    let uptime_ms = state.started.elapsed().as_millis() as u64;
+    // Include the exact observation used for the desktop's idle decision.
+    let payload = format!(
+        "rein-loopback-proof-v1:{nonce}:{journal_id}:{version}:{active_turns}:{running_installs}:{uptime_ms}"
+    );
+    let proof = hmac_sha256_hex(token.as_bytes(), payload.as_bytes());
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "version": version,
+            "journal_id": journal_id,
+            "active_turns": active_turns,
+            "running_installs": running_installs,
+            "uptime_ms": uptime_ms,
+            "proof": proof,
+        })),
+    )
+        .into_response()
 }
 
 async fn ws_handler(
@@ -1036,6 +1159,8 @@ async fn ws_handler(
 async fn secure_handler(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
     let Some(service) = state.secure.clone() else {
@@ -1054,9 +1179,43 @@ async fn secure_handler(
     } else {
         rein_transport::server::LinkOrigin::Remote
     };
-    ws.on_upgrade(move |socket| async move {
-        let link = Box::new(WsLink { socket });
-        match service.accept_from(link, origin).await {
+    // Optional plain `Noise_IK` message 1 piggybacked on the HTTP upgrade
+    // (`x-rein-handshake` header for native clients, or `?hs=<hex>` query param
+    // for browser WebSockets) so upgrade and handshake share one RTT (ADR-178).
+    // Bounded to 4 KiB hex to prevent oversized allocations.
+    let decode_upgrade_hs = |text: &str| -> Option<Vec<u8>> {
+        if text.is_empty() || text.len() > 4096 {
+            return None;
+        }
+        let bytes = hex::decode(text).ok()?;
+        let packet = rein_transport::wire::Packet::decode(&bytes).ok()?;
+        (packet.kind == rein_transport::wire::PacketKind::Handshake).then_some(bytes)
+    };
+    let header_packet = headers
+        .get(rein_transport::wire::HANDSHAKE_UPGRADE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(decode_upgrade_hs);
+    let (initial_packet, from_query) = match header_packet {
+        Some(bytes) => (Some(bytes), false),
+        None => match query.get("hs").and_then(|value| decode_upgrade_hs(value)) {
+            Some(bytes) => (Some(bytes), true),
+            None => (None, false),
+        },
+    };
+    let accepted_upgrade_hs = initial_packet.is_some();
+    let mut response = ws.on_upgrade(move |socket| async move {
+        let link: Box<dyn rein_transport::server::Link> = if from_query {
+            Box::new(DropDuplicateInitialLink {
+                inner: WsLink { socket },
+                expected: initial_packet.clone(),
+            })
+        } else {
+            Box::new(WsLink { socket })
+        };
+        match service
+            .accept_with_initial_packet(link, origin, initial_packet)
+            .await
+        {
             Ok(AcceptOutcome::New(handle)) => {
                 if refuse_peer_daemon(&state, &handle.device) {
                     handle.into_parts().0.close();
@@ -1078,7 +1237,14 @@ async fn secure_handler(
             }
             Err(error) => tracing::warn!(%error, "secure transport handshake failed"),
         }
-    })
+    });
+    if accepted_upgrade_hs && response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        response.headers_mut().insert(
+            HeaderName::from_static(rein_transport::wire::HANDSHAKE_UPGRADE_HEADER),
+            HeaderValue::from_static("1"),
+        );
+    }
+    response
 }
 
 /// Whether `key` is a registered peer daemon. Peer daemons authenticate on
@@ -1158,6 +1324,33 @@ impl Link for WsLink {
                 Some(Err(error)) => return Err(LinkError::Transport(error.to_string())),
             }
         }
+    }
+}
+
+/// Drops at most one leading binary frame that matches the `?hs=` upgrade
+/// query parameter byte-for-byte, so browser WebSockets can safely send the
+/// same message 1 on `onopen` for 2.7.0 compatibility (ADR-178).
+struct DropDuplicateInitialLink {
+    inner: WsLink,
+    expected: Option<Vec<u8>>,
+}
+
+#[async_trait::async_trait]
+impl Link for DropDuplicateInitialLink {
+    async fn send_packet(&mut self, packet: Vec<u8>) -> Result<(), LinkError> {
+        self.inner.send_packet(packet).await
+    }
+
+    async fn recv_packet(&mut self) -> Result<Option<Vec<u8>>, LinkError> {
+        let Some(packet) = self.inner.recv_packet().await? else {
+            return Ok(None);
+        };
+        if let Some(expected) = self.expected.take()
+            && packet == expected
+        {
+            return self.inner.recv_packet().await;
+        }
+        Ok(Some(packet))
     }
 }
 
@@ -5680,5 +5873,99 @@ mod tests {
             .await
             .expect("the forwarder ends");
         assert!(connection.overflowed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn hmac_sha256_hex_matches_rfc4231_vectors() {
+        // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+        assert_eq!(
+            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // Key longer than 64-byte block size.
+        let long_key = vec![0xaa_u8; 131];
+        assert_eq!(
+            hmac_sha256_hex(
+                &long_key,
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            ),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    #[tokio::test]
+    async fn loopback_proof_proves_token_and_journal_and_rejects_bad_requests() {
+        use axum::body::to_bytes;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let (_data, state, _thread_id) = replay_fixture().await;
+        let token = state
+            .tokens
+            .load_or_create()
+            .expect("provision token for proof test");
+        let journal_id = state.manager.journal_id().await.expect("journal_id");
+        let nonce = "0123456789abcdef0123456789abcdef";
+
+        let app = router(state.clone());
+        let mut req = Request::builder()
+            .uri(format!("/loopback-proof?nonce={nonce}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55555))));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["journal_id"], journal_id);
+        assert_eq!(body["running_installs"], 0);
+        let expected = hmac_sha256_hex(
+            token.as_bytes(),
+            format!(
+                "rein-loopback-proof-v1:{nonce}:{journal_id}:{}:{}:{}:{}",
+                crate::version(),
+                body["active_turns"],
+                body["running_installs"],
+                body["uptime_ms"]
+            )
+            .as_bytes(),
+        );
+        assert_eq!(body["proof"], expected);
+
+        // Bad / short nonce is rejected.
+        let mut bad_req = Request::builder()
+            .uri("/loopback-proof?nonce=short")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        bad_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55555))));
+        let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Non-loopback peer is rejected.
+        let mut remote_req = Request::builder()
+            .uri(format!("/loopback-proof?nonce={nonce}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        remote_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 9], 55555))));
+        let remote_resp = app.oneshot(remote_req).await.unwrap();
+        assert_eq!(remote_resp.status(), StatusCode::FORBIDDEN);
+
+        // Not mounted on the LAN/network router.
+        let net_app = network_router(state);
+        let mut net_req = Request::builder()
+            .uri(format!("/loopback-proof?nonce={nonce}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        net_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55555))));
+        let net_resp = net_app.oneshot(net_req).await.unwrap();
+        assert_eq!(net_resp.status(), StatusCode::NOT_FOUND);
     }
 }

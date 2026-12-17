@@ -720,6 +720,21 @@
     "draftNotReady": "草稿仍在打开中，请重试。",
     "textTurnedOff": "应用文本已关闭，因此只附加了图片。"
   },
+  "wslFallback": {
+    "bridge": "请安装支持 /dev/tcp 的 Bash 4.3 或更高版本，并检查 /proc 的访问权限。",
+    "bridgeFailed": "无法验证与此发行版中的 rein 的连接。请检查对 /proc 的访问权限，然后重试。",
+    "bridgeTimeout": "WSL 连接检查超时。请重试。",
+    "legacyUpgrade": "请将此发行版中的 rein 更新到支持更改服务端口的较新版本，然后选择重试。",
+    "service": "请在此发行版中运行 systemctl --user status reind.service 检查状态，然后重试。",
+    "migrate": "工作完成后，在 WSL 设置中选择重试，将 reind.service 移至分配的端口。",
+    "legacy": "更新已就绪。此版本无法报告代理工具的安装状态。请确认所有安装均已完成后再重启 rein。",
+    "region": "WSL 回退通知",
+    "openSettings": "主机设置",
+    "wslUnavailable": "此电脑上 WSL 不可用，rein 已改在 Windows 上启动。",
+    "noDistros": "未安装任何 WSL 发行版，rein 已改在 Windows 上启动。",
+    "distroMissing": "未找到 WSL 发行版 {{distro}}，rein 已改在 Windows 上启动。",
+    "startFailed": "无法在 WSL 发行版 {{distro}} 中启动 rein（{{detail}}），rein 已改在 Windows 上启动。"
+  },
   "harnessPill": {
     "updating": "正在更新 {{harness}}…",
     "installing": "正在安装 {{harness}}…",

@@ -199,7 +199,14 @@ describe("snapshot required", () => {
       () => replayed(90),
       (socket) => socket.emit(90),
     );
-    const second = new Daemon("jrn_b", () => replayed(3));
+    const second = new Daemon(
+      "jrn_b",
+      () => replayed(3),
+      (socket) => {
+        // Live on the new journal before hello has reset the old cursor.
+        if (socket.subscribes.length === 1) socket.emit(4);
+      },
+    );
     vi.useFakeTimers();
     try {
       const { client, events, ready } = boot([first, second]);
@@ -211,16 +218,19 @@ describe("snapshot required", () => {
       // The reconnect backoff is 1 ms in this harness.
       await vi.advanceTimersByTimeAsync(20);
 
-      // A new journal's sequences start over: no resume past its head, and no
-      // cursor of the old one is offered as confirmed.
-      expect(second.subscribes[0]).toMatchObject({ since_seq: null });
+      // A new journal's sequences start over: any optimistic pipelined
+      // subscribe is superseded by a live-edge subscribe (`since_seq: null`),
+      // and no cursor of the old journal is offered as confirmed.
+      expect(second.subscribes.at(-1)).toMatchObject({ since_seq: null });
       expect(ready[1]).toMatchObject({
         journalId: "jrn_b",
         snapshotRequired: true,
         resumedFrom: null,
       });
-      second.emit(4);
-      expect(events.at(-1)).toMatchObject({ seq: 4 });
+      expect(events.map((event) => event.seq)).toEqual([90, 4]);
+      expect(client.cursor()).toEqual({ journalId: "jrn_b", seq: 4 });
+      second.emit(5);
+      expect(events.at(-1)).toMatchObject({ seq: 5 });
     } finally {
       vi.useRealTimers();
     }

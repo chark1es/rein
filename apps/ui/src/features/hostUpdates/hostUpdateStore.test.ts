@@ -24,6 +24,7 @@ const app = vi.hoisted(() => ({
   /** Holds on this app's restart. */
   held: 0,
   order: [] as string[],
+  wslPrimary: null as string | null,
   /** The page's own client is an encrypted one (a saved remote). */
   secure: false,
   daemonMachineId: null as string | null,
@@ -64,7 +65,18 @@ vi.mock("@/features/remote/remoteStore", () => ({
 }));
 vi.mock("@/lib/client/config", () => ({
   DEFAULT_WS_URL: "ws://127.0.0.1:47800/ws",
-  readBootConfig: () => ({ secure: app.secure, token: "t", daemonUrl: null }),
+  readBootConfig: () =>
+    app.wslPrimary
+      ? {
+          wslPrimary: app.wslPrimary,
+          token: "wsl:Ubuntu:jrn_a",
+          daemonUrl: "ws://127.0.0.1:47801/ws",
+        }
+      : { secure: app.secure, token: "t", daemonUrl: null },
+}));
+const primaryClient = vi.hoisted(() => vi.fn());
+vi.mock("@/features/wsl/wslClient", () => ({
+  createWslPrimaryClient: primaryClient,
 }));
 vi.mock("@/lib/store/appStore", () => ({
   getState: () => ({
@@ -308,6 +320,7 @@ beforeEach(() => {
   app.held = 0;
   app.order = [];
   app.secure = false;
+  app.wslPrimary = null;
   app.daemonMachineId = null;
   app.serverVersion = null;
   app.available = null;
@@ -857,6 +870,42 @@ describe("updating machines", () => {
     expect(app.restarts).toBe(0);
     expect(app.held).toBe(0);
     expect(orion.sent.some((body) => body.type === "prepare_host_update")).toBe(false);
+  });
+
+  it("uses the WSL bridge to identify this computer and load remote update rows", async () => {
+    setLoopbackForTests(null);
+    app.wslPrimary = "Ubuntu";
+    fleetOf(new FakeMachine("orion", "2.1.0"), new FakeMachine("atlas", "2.1.0"));
+    let notify: (info: ReadyInfo) => void;
+    const stop = vi.fn();
+    primaryClient.mockReturnValueOnce({
+      onReady(fn: typeof notify) {
+        notify = fn;
+        return () => {};
+      },
+      start() {
+        notify({ ...ready("2.2.0"), daemonMachineId: "m-atlas" });
+      },
+      stop,
+    });
+    await probeMachines(true);
+    expect(primaryClient).toHaveBeenCalledExactlyOnceWith(
+      "Ubuntu",
+      "ws://127.0.0.1:47801/ws",
+      "wsl:Ubuntu:jrn_a",
+    );
+    expect(stop).toHaveBeenCalledOnce();
+    expect(getHostUpdates().localMachine).toBe("m-atlas");
+    expect(fleet(remote.machines)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ machineId: "m-atlas", hostedByThisApp: true }),
+        expect.objectContaining({
+          machineId: "m-orion",
+          thisAppUnknown: false,
+          probe: expect.objectContaining({ version: "2.1.0" }),
+        }),
+      ]),
+    );
   });
 
   it("this app's machine is known from its loopback daemon with a saved remote, and never a target", async () => {

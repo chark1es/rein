@@ -57,11 +57,12 @@ offset  size  field
 ```
 
 `Reject` carries one byte from `RejectReason` (`not paired`, `revoked`,
-`bad handshake`, `unsupported version`, `session expired`) and is sent in the
-clear. It never contains peer-controlled text. `session expired` (byte 5) is
+`bad handshake`, `unsupported version`, `session expired`, `resume positions
+incompatible`) and is sent in the clear. It never contains peer-controlled text. `session expired` (byte 5) is
 the answer to a resume ticket the daemon no longer honours; it is sent only
 after the handshake authenticated an allowed device, and an older client reads
-it as a generic rejection.
+it as a generic rejection. Byte 6 signals a position mismatch and is sent
+only to engines that explicitly requested a continuing resume.
 
 A record body is a Noise transport message. Its plaintext is:
 
@@ -158,6 +159,25 @@ man-in-the-middle cannot substitute its own key. With a PSK, `IKpsk2` also
 authenticates the client, which is what lets the daemon add a new device to
 the allowlist on first pairing.
 
+For already-paired plain `IK` connections (never `IKpsk2`), new peers fold
+`Control::Open` and `Control::Welcome` into the `IK` message 1 and message 2
+payloads (`b"RO"` / `b"RW"` tags, [ADR-178](decisions.md#adr-178-one-rtt-plain-ik-openwelcome-upgrade-handshake-piggyback-pipelined-bootstrap-and-non-blocking-daemon-startup))
+so session establishment completes in one handshake RTT. Because plain `IK`
+message 1 is replayable, both 1-RTT resume and 1-RTT new sessions defer session
+mutation, registration, and creating the application handle until the
+initiator's first encrypted transport record decrypts under the new ephemeral
+keys (on an idle connect or resume, the client sends a bare `Ack` in the same
+flight); a continuing engine keeps sequence positions monotonic and
+never rewinds counters or clears the outbound window, and resumed sockets wrap
+their first replay flush in `BoundedWrites`. Native WebSocket dials carry the
+hex-encoded message 1 packet in the `x-rein-handshake` HTTP upgrade header, and
+browser/WASM WebSocket dials carry it in `/secure?hs=<hex>` while still sending
+the byte-identical binary frame on `onopen` (a supporting daemon echoes
+`x-rein-handshake: 1` on `101 Switching Protocols`, emits message 2
+immediately, and drops at most one byte-identical leading binary duplicate on
+`?hs=`; a 2.7.0 daemon ignores both the header and query parameter and reads the
+binary frame normally).
+
 The prologue is `rein-transport/1 || session_id`, binding each Noise channel
 to one logical session. A channel from another session cannot be replayed onto
 this one even if keys were somehow shared.
@@ -234,18 +254,22 @@ Reliability is owned by the session, not by a socket:
   fragments are discarded.
 - Backpressure rejects new frames instead of growing without bound.
 
-Control records are themselves sequenced and retransmitted. The first record
-in each direction is `Open`:
+Each path starts with an encrypted Open, carried inside Noise message 1
+or sent after the handshake for older peers and pairing.
 
 ```text
-Open { token: Option<[u8; 32]>, recv_next: u64, send_next: u64 }
+Open { token: Option<[u8; 32]>, recv_next: u64, send_next: u64, mode: Legacy | Fresh(id) | Continuing(id) }
 ```
 
-`token = None` starts a new logical session. A token resumes an existing one.
-`recv_next` tells the peer the next sequence this side can accept; `send_next`
-lets both sides reconcile after one endpoint lost its retransmit buffer. The
-daemon answers `Welcome { token, recv_next, send_next }`; a client that
-reconnects receives the same token and reconciliation positions.
+A ticketless Open starts a session. Concurrent paths from one engine share a
+reserved ticket. Only the first proof creates the application handle. A fresh
+engine restoring a saved ticket gets a rotated ticket and both sequences start
+at 1. On proof the daemon detaches old paths and clears their windows. The app
+uses its journal cursor for history. A continuing engine keeps its ticket and
+windows. Its receive cursor must be within the retained range and its send
+cursor must reach the daemon's receive position. The daemon answers
+`Welcome { token, recv_next, send_next }`. A missing mode suffix selects
+2.7.0 reconciliation, including the restart reset on a live session.
 
 Because the token travels inside the Noise-encrypted `Open` record, a relay
 cannot steal or replay it. The session id is visible in the clear, but it is
@@ -327,8 +351,9 @@ Rules:
   wait in an overflow queue (1024 frames / 8 MiB, `max_queued_*`) and enter
   the window in order as acknowledgements free it; a send beyond that is
   refused with backpressure.
-- **A refused resume ends the session at once.** Once a ticket was presented,
-  any reject ends the session: `revoked` and `unsupported version` keep their
+- **A refused current resume ends the session.** A losing ticketless dial,
+  an already replaced ticket or a position mismatch overtaken by local
+  progress only fails that path. For a refusal of the current state, `revoked` and `unsupported version` keep their
   words, anything else closes with `session expired`. An older daemon drops
   the socket after reading the stale `Open` instead of rejecting; two such
   closes are treated the same, counting only a path whose own `Open` carried
@@ -847,8 +872,9 @@ standby's trouble is never shown while another path carries the session.
 
 When the relay closes its socket with 1012 (`relay_restarting`): if another
 path carries the session nothing shows. With a session and no usable path the
-transport stays open, `degraded` with detail `relay_restarting`, while the
-engine re-dials the relay in 0–3 s and resumes it. Before a session exists, if
+transport stays open, `degraded` with detail `relay_restarting`, while daemons
+re-register in 0–1.5 s and the client engine re-dials the relay in 0.8–2.2 s
+(ADR-178) and resumes it. Before a session exists, if
 other paths are still dialing the status says the same; if nothing else is
 left the transport closes with code 1012, reason `relay_restarting` and kind
 `relayRestarting`, keeping the stored resume ticket, and the client reconnects
@@ -955,6 +981,8 @@ every re-dial, and a fresh restart dials the current addresses.
 | `crates/rein-transport/tests/multipath.rs` | Reorder/duplication, failover with no loss or duplication in under 2 s, hysteretic switch-back, resume without replay, per-kind path timeouts, re-dial while degraded with jittered backoff and no new session, offline after the resume grace, `redial_now`, a refused resume ending the session, a replacement beside a dead socket taking over once it answers (ADR-113). |
 | `rein-transport` `server` tests | A session detached for 60 s resumes its application loop; after the grace, or with a wrong token, the resume is refused as `session expired`; detached sessions per device are capped. |
 | `crates/rein-daemon/tests/secure.rs` | Real daemon over Noise WebSocket: `CreateThread` with `FakeHarness`, revoked device, PSK pairing, a quiet session keeps its path, an idle session resumes after its path detaches. |
+| `crates/rein-daemon/tests/connect_reliability.rs` | Failure-injection coverage: socket drop, half-open socket, daemon restart, relay restart, slow relay, invalid/expired token, offline computer, concurrent clients, and `x-rein-handshake` fallback. |
+| `crates/rein-daemon/tests/connect_timing.rs` | Reproducible p50/p95 latency benchmarks for direct, relay, reconnect (drop, half-open, daemon restart, relay restart), and desktop cold/warm local start (ignored by default). |
 | `crates/rein-daemon/tests/remote.rs` | Docker-backed end-to-end remote access: device grant, connect pairing, relay-only `CreateThread`, direct-to-relay failover under 2 s, revocation and audit. Run with `./scripts/test-remote.sh`. |
 | `scripts/wasm-relay-client.mjs` | The wasm core, driven from Node, completes a real Noise session over the connect relay, sends `Hello` and receives the host list. Also run by `./scripts/test-remote.sh`. |
 | `rein-transport-wasm` `handshake_smoke` | The same core handshake natively and under `wasm-pack test --node`. |

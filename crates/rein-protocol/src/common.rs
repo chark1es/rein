@@ -756,6 +756,12 @@ pub struct HostSummary {
     /// older daemon does not send the field, so a missing value reads as on.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// True while this host's initial harness CLI detection is still running
+    /// in the background after a fast startup (ADR-178). Clients show a
+    /// loading skeleton instead of "no harness" until `hosts_changed` delivers
+    /// the detected list. Older daemons omit the field (defaults to `false`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub harnesses_detecting: bool,
 }
 
 /// Token and cost accounting for a turn or a thread (ADR-024).

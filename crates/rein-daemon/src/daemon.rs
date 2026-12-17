@@ -35,10 +35,12 @@ use crate::supervisor::ProcessSupervisor;
 use crate::terminal::{FileAudit, TerminalManager};
 use crate::threads::{McpSessionProvider, ThreadManager, ThreadManagerOptions};
 
-/// How long startup waits for the first harness detection. Each probe is a
-/// CLI's `--version` and they run side by side, so a healthy machine answers
-/// well within this; a hung CLI only delays its harness's listing.
-const HARNESS_DETECTION_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long startup waits after opening stores for harness detection before
+/// binding anyway (ADR-178). Harness probes start in the background early in
+/// `DaemonBuilder::build()`, so fast or fake harnesses finish before this
+/// grace expires; slow real CLIs (`--version` taking seconds) push their
+/// results over `hosts.changes` asynchronously without stalling startup.
+const HARNESS_DETECTION_GRACE: std::time::Duration = std::time::Duration::from_millis(75);
 
 /// An exclusive, OS-released lock on one daemon data directory.
 ///
@@ -448,27 +450,17 @@ impl DaemonBuilder {
             inventory = inventory.with_local(id, name);
         }
         let hosts = Arc::new(inventory);
-        // The host lists only installed harnesses, and none until detection
-        // answers, so wait for that first answer before serving anyone. A CLI
-        // that hangs on `--version` must not hold startup hostage: past the
-        // limit the daemon starts with an empty list, and clients are told
-        // when detection finishes.
-        {
+        // Start probing installed harnesses in the background right away so
+        // it overlaps with opening the SQLite stores, and never hold up
+        // binding for seconds when a real CLI's `--version` is slow (ADR-178).
+        // `HostInventory::set_installed` broadcasts changes once detection
+        // finishes.
+        let harness_detection = {
             let hosts = Arc::clone(&hosts);
-            let detection = tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 hosts.detect_installed();
-            });
-            if tokio::time::timeout(HARNESS_DETECTION_WAIT, detection)
-                .await
-                .is_err()
-            {
-                tracing::warn!(
-                    wait_secs = HARNESS_DETECTION_WAIT.as_secs(),
-                    "harness detection is still running; starting with no harnesses listed \
-                     until it finishes"
-                );
-            }
-        }
+            })
+        };
         let mut terminals = TerminalManager::new(
             hosts.local_id(),
             Arc::new(FileAudit::new(&self.config.data_dir)),
@@ -1217,6 +1209,19 @@ impl DaemonBuilder {
             )
             .with_hosts(Arc::clone(&hosts)),
         );
+
+        // Give fast/in-memory harness probes a brief grace to finish before
+        // returning; slow real CLIs continue in the background and push their
+        // results via `hosts.changes` (ADR-178).
+        if tokio::time::timeout(HARNESS_DETECTION_GRACE, harness_detection)
+            .await
+            .is_err()
+        {
+            tracing::info!(
+                grace_ms = HARNESS_DETECTION_GRACE.as_millis() as u64,
+                "harness detection continuing in background; clients will update as probes finish"
+            );
+        }
 
         Ok(Daemon {
             config: self.config,
@@ -2531,6 +2536,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     });
     let models = daemon.harness_models();
     let restart = daemon.host_updates().restart_signal();
+    let journal_id = daemon.manager.journal_id().await;
     let _ = stops.restart.set(Arc::clone(&restart));
     let bound = daemon.bind().await?;
     // Detect every harness's models as soon as the daemon is up, so the
@@ -2543,6 +2549,9 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         stops
             .listen(crate::supervisor::ShutdownSignal::install())
             .await;
+    }
+    if crate::host_update::launch_env().desktop_control {
+        crate::host_update::desktop::emit_ready(bound.local_addr().port(), journal_id);
     }
     tracing::info!(addr = %bound.local_addr(), "reind ready");
     // A restart in place hands over only once this daemon serves (ADR-161).

@@ -762,6 +762,21 @@
     "draftNotReady": "El borrador aún se estaba abriendo. Inténtalo de nuevo.",
     "textTurnedOff": "El texto de la app se desactivó, así que solo se adjuntó la imagen."
   },
+  "wslFallback": {
+    "bridge": "Instala Bash 4.3 o posterior con /dev/tcp y comprueba el acceso a /proc.",
+    "bridgeFailed": "No se pudo verificar la conexión con rein en esta distribución. Comprueba el acceso a /proc y vuelve a intentarlo.",
+    "bridgeTimeout": "Se agotó el tiempo de espera al comprobar la conexión con WSL. Vuelve a intentarlo.",
+    "legacyUpgrade": "Actualiza rein en esta distribución a una versión más reciente que permita cambiar el puerto del servicio y selecciona Reintentar.",
+    "service": "Comprueba systemctl --user status reind.service en esta distribución y vuelve a intentarlo.",
+    "migrate": "Cuando termines de trabajar, elige Reintentar en los ajustes de WSL para mover reind.service al puerto asignado.",
+    "legacy": "La actualización está lista. Esta versión no puede informar de las instalaciones de agentes. Confirma que todas hayan terminado antes de reiniciar rein.",
+    "region": "Aviso de respaldo de WSL",
+    "openSettings": "Ajustes de hosts",
+    "wslUnavailable": "WSL no está disponible en este equipo, así que rein se inició en Windows.",
+    "noDistros": "No hay distribuciones WSL instaladas, así que rein se inició en Windows.",
+    "distroMissing": "No se encontró la distribución WSL {{distro}}, así que rein se inició en Windows.",
+    "startFailed": "No se pudo iniciar rein en la distribución WSL {{distro}} ({{detail}}), así que rein se inició en Windows."
+  },
   "harnessPill": {
     "updating": "Actualizando {{harness}}…",
     "installing": "Instalando {{harness}}…",

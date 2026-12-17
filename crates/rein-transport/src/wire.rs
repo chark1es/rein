@@ -113,6 +113,8 @@ pub enum RejectReason {
     /// as a generic rejection, fails the path, and drops its ticket after the
     /// attempt, which is what it did before when the socket simply closed.
     SessionExpired = 5,
+    /// The requested continuing positions fall outside the retained window.
+    PositionMismatch = 6,
 }
 
 impl RejectReason {
@@ -124,6 +126,7 @@ impl RejectReason {
             3 => Some(Self::BadHandshake),
             4 => Some(Self::Unsupported),
             5 => Some(Self::SessionExpired),
+            6 => Some(Self::PositionMismatch),
             _ => None,
         }
     }
@@ -136,6 +139,7 @@ impl RejectReason {
             Self::BadHandshake => "handshake failed",
             Self::Unsupported => "unsupported transport version",
             Self::SessionExpired => "session expired",
+            Self::PositionMismatch => "resume positions incompatible",
         }
     }
 }
@@ -374,6 +378,21 @@ fn padded_len(n: usize) -> usize {
     }
 }
 
+/// Whether a [`Control::Open`] comes from a fresh engine instance (no prior
+/// sequence state: initial open, process restart, or page reload), a continuing
+/// established engine (adding a standby path or redialling), or a legacy 2.7.0
+/// peer that omits the trailing mode bytes (ADR-178).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OpenMode {
+    /// Legacy 2.7.0 client (no trailing bytes after `send_next`).
+    #[default]
+    Legacy,
+    /// Fresh client engine instance carrying a random `engine_id`.
+    Fresh(u64),
+    /// Continuing established engine carrying its `engine_id`.
+    Continuing(u64),
+}
+
 /// Transport control messages, carried inside an encrypted record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Control {
@@ -381,6 +400,7 @@ pub enum Control {
     ///
     /// `token` is `None` for a brand-new session and `Some` when resuming.
     /// `recv_next` tells the peer where this side's receive sequence stands.
+    /// `mode` distinguishes fresh engines, continuing engines, and 2.7.0 peers.
     Open {
         /// Resume token, or `None` to create a session.
         token: Option<[u8; TOKEN_LEN]>,
@@ -388,6 +408,8 @@ pub enum Control {
         recv_next: u64,
         /// Next sequence number this side will send.
         send_next: u64,
+        /// Explicit fresh vs continuing engine indicator (ADR-178).
+        mode: OpenMode,
     },
     /// Answer to [`Control::Open`], carrying the resume token to persist.
     Welcome {
@@ -428,6 +450,7 @@ impl Control {
                 token,
                 recv_next,
                 send_next,
+                mode,
             } => {
                 out.push(1);
                 match token {
@@ -439,6 +462,20 @@ impl Control {
                 }
                 out.extend_from_slice(&recv_next.to_le_bytes());
                 out.extend_from_slice(&send_next.to_le_bytes());
+                // Trailing mode bytes are ignored by 2.7.0 decoders (which check
+                // `tail.len() < 16` and read `tail[0..16]`), preserving wire
+                // compatibility in both directions (ADR-178).
+                match mode {
+                    OpenMode::Legacy => {}
+                    OpenMode::Fresh(engine_id) => {
+                        out.push(1);
+                        out.extend_from_slice(&engine_id.to_le_bytes());
+                    }
+                    OpenMode::Continuing(engine_id) => {
+                        out.push(2);
+                        out.extend_from_slice(&engine_id.to_le_bytes());
+                    }
+                }
             }
             Self::Welcome {
                 token,
@@ -488,10 +525,21 @@ impl Control {
                 if tail.len() < 16 {
                     return Err(WireError::BadLength);
                 }
+                let mode = match &tail[16..] {
+                    [] => OpenMode::Legacy,
+                    [1, id @ ..] if id.len() == 8 => {
+                        OpenMode::Fresh(u64::from_le_bytes(id.try_into().expect("slice length")))
+                    }
+                    [2, id @ ..] if id.len() == 8 => OpenMode::Continuing(u64::from_le_bytes(
+                        id.try_into().expect("slice length"),
+                    )),
+                    _ => return Err(WireError::BadLength),
+                };
                 Ok(Self::Open {
                     token,
                     recv_next: u64::from_le_bytes(tail[0..8].try_into().expect("slice length")),
                     send_next: u64::from_le_bytes(tail[8..16].try_into().expect("slice length")),
+                    mode,
                 })
             }
             2 => {
@@ -531,6 +579,71 @@ impl Control {
             }),
             other => Err(WireError::UnknownControl { got: other }),
         }
+    }
+}
+
+/// HTTP header carrying a base64url-encoded initial plain `Noise_IK` handshake
+/// packet on `GET /secure` so WebSocket upgrade and Noise message 1 share one
+/// RTT (ADR-178). Older daemons ignore unknown request headers and omit the
+/// `x-rein-handshake: 1` response header, causing the client to send the same
+/// packet as the first WebSocket binary frame.
+pub const HANDSHAKE_UPGRADE_HEADER: &str = "x-rein-handshake";
+
+/// Prefix for a `Control::Open` carried inside plain `Noise_IK` message 1.
+///
+/// Older daemons decrypt and discard the message 1 payload and answer with an
+/// empty message 2 payload, so the client transparently falls back to sending
+/// `Control::Open` as the first encrypted record (ADR-178).
+pub const HANDSHAKE_OPEN_MAGIC: [u8; 2] = *b"RO";
+
+/// Prefix for a `Control::Welcome` + peer ack carried inside plain `Noise_IK`
+/// message 2 (ADR-178).
+pub const HANDSHAKE_WELCOME_MAGIC: [u8; 2] = *b"RW";
+
+/// Encodes `Control::Open` as a plain `Noise_IK` message 1 payload.
+pub fn encode_handshake_open(open: &Control) -> Vec<u8> {
+    let encoded = open.encode();
+    let mut out = Vec::with_capacity(HANDSHAKE_OPEN_MAGIC.len() + encoded.len());
+    out.extend_from_slice(&HANDSHAKE_OPEN_MAGIC);
+    out.extend_from_slice(&encoded);
+    out
+}
+
+/// Decodes a `Control::Open` carried inside plain `Noise_IK` message 1.
+///
+/// Returns `None` for empty payloads (2.7.0 clients) or unrecognized tags.
+pub fn decode_handshake_open(payload: &[u8]) -> Option<Control> {
+    let body = payload.strip_prefix(&HANDSHAKE_OPEN_MAGIC)?;
+    match Control::decode(body).ok()? {
+        open @ Control::Open { .. } => Some(open),
+        _ => None,
+    }
+}
+
+/// Encodes `Control::Welcome` and the responder's ack state as a plain
+/// `Noise_IK` message 2 payload.
+pub fn encode_handshake_welcome(welcome: &Control, ack: u64, ack_bits: u32) -> Vec<u8> {
+    let encoded = welcome.encode();
+    let mut out = Vec::with_capacity(HANDSHAKE_WELCOME_MAGIC.len() + 12 + encoded.len());
+    out.extend_from_slice(&HANDSHAKE_WELCOME_MAGIC);
+    out.extend_from_slice(&ack.to_le_bytes());
+    out.extend_from_slice(&ack_bits.to_le_bytes());
+    out.extend_from_slice(&encoded);
+    out
+}
+
+/// Decodes a `Control::Welcome` and ack state from a plain `Noise_IK` message 2
+/// payload. Returns `None` for empty payloads (2.7.0 daemons).
+pub fn decode_handshake_welcome(payload: &[u8]) -> Option<(Control, u64, u32)> {
+    let body = payload.strip_prefix(&HANDSHAKE_WELCOME_MAGIC)?;
+    if body.len() < 12 {
+        return None;
+    }
+    let ack = u64::from_le_bytes(body[0..8].try_into().ok()?);
+    let ack_bits = u32::from_le_bytes(body[8..12].try_into().ok()?);
+    match Control::decode(&body[12..]).ok()? {
+        welcome @ Control::Welcome { .. } => Some((welcome, ack, ack_bits)),
+        _ => None,
     }
 }
 
@@ -678,11 +791,19 @@ mod tests {
                 token: None,
                 recv_next: 0,
                 send_next: 0,
+                mode: OpenMode::Legacy,
             },
             Control::Open {
                 token: Some(token),
                 recv_next: 5,
                 send_next: 6,
+                mode: OpenMode::Fresh(0x1122_3344_5566_7788),
+            },
+            Control::Open {
+                token: Some(token),
+                recv_next: 9,
+                send_next: 10,
+                mode: OpenMode::Continuing(0x8877_6655_4433_2211),
             },
             Control::Welcome {
                 token,

@@ -1892,6 +1892,39 @@
       "wayland": "El selector de tu escritorio decide qué muestra la imagen: una ventana, un área o toda la pantalla. GNOME además guarda su propia copia de cada captura en tu carpeta Imágenes."
     }
   },
+  "wsl": {
+    "heading": "WSL",
+    "lead": "Ejecuta rein sin interfaz en tus distribuciones WSL como equipos independientes, o usa una distribución WSL como este equipo.",
+    "installAll": "Instalar rein en WSL",
+    "updateAll": "Actualizar todo",
+    "installOne": "Instalar",
+    "updateOne": "Actualizar",
+    "startOne": "Iniciar",
+    "switchToWindows": "Cambiar a Windows",
+    "wslOnlyTitle": "Usar solo WSL",
+    "wslOnlyDesc": "Usa la distribución WSL elegida como este equipo en lugar de Windows. No se inicia el reind de Windows.",
+    "wslOnlyActive": "Usando {{distro}} como este equipo. El reind de Windows no está en ejecución.",
+    "distroTitle": "Distribución",
+    "distroDesc": "La distribución WSL usada como este equipo cuando está activo el modo solo WSL.",
+    "distroDefaultOption": "{{name}} (predeterminada)",
+    "defaultTag": "predeterminada",
+    "thisComputerTag": "Este equipo",
+    "versionTag": "WSL {{version}}",
+    "restartTitle": "Reinicia para aplicar el modo WSL",
+    "restartDesc": "Vuelve a abrir rein para que este equipo cambie al daemon seleccionado.",
+    "restartNow": "Reiniciar ahora",
+    "confirmRestart": "Reiniciar y actualizar",
+    "discoveryFailed": "No se pudieron listar las distribuciones de WSL. rein volverá a intentarlo automáticamente.",
+    "noDistros": "No se encontraron distribuciones WSL de usuario.",
+    "status": {
+      "notInstalled": "Sin instalar",
+      "installing": "Instalando…",
+      "running": "En ejecución",
+      "stopped": "Detenido",
+      "updateAvailable": "Actualización disponible",
+      "failed": "Error"
+    }
+  },
   "scope": {
     "label": "Ajustes de",
     "all": "Todos los ordenadores",

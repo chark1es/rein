@@ -1842,6 +1842,39 @@
       "wayland": "图片显示什么由桌面的选择器决定：一个窗口、一个区域或整个屏幕。GNOME 还会在你的“图片”文件夹中保留每张截图的副本。"
     }
   },
+  "wsl": {
+    "heading": "WSL",
+    "lead": "在你的 WSL 发行版中以无头模式运行 rein 作为独立电脑，或直接将某个 WSL 发行版用作本机。",
+    "installAll": "在 WSL 中安装 rein",
+    "updateAll": "全部更新",
+    "installOne": "安装",
+    "updateOne": "更新",
+    "startOne": "启动",
+    "switchToWindows": "切换到 Windows",
+    "wslOnlyTitle": "仅使用 WSL",
+    "wslOnlyDesc": "将所选 WSL 发行版作为本机使用，而不是 Windows。Windows 上的 reind 不会启动。",
+    "wslOnlyActive": "正在将 {{distro}} 用作本机。Windows 上的 reind 未运行。",
+    "distroTitle": "发行版",
+    "distroDesc": "开启仅使用 WSL 模式时用作本机的 WSL 发行版。",
+    "distroDefaultOption": "{{name}}（默认）",
+    "defaultTag": "默认",
+    "thisComputerTag": "本机",
+    "versionTag": "WSL {{version}}",
+    "restartTitle": "重启以应用 WSL 模式",
+    "restartDesc": "重新启动 rein，以将本机切换到所选守护进程。",
+    "restartNow": "立即重启",
+    "confirmRestart": "重启并更新",
+    "discoveryFailed": "无法列出 WSL 发行版。rein 将自动重试。",
+    "noDistros": "未找到可用的 WSL 发行版。",
+    "status": {
+      "notInstalled": "未安装",
+      "installing": "正在安装…",
+      "running": "运行中",
+      "stopped": "已停止",
+      "updateAvailable": "有可用更新",
+      "failed": "失败"
+    }
+  },
   "scope": {
     "label": "设置对象",
     "all": "所有电脑",

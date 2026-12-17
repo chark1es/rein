@@ -1085,6 +1085,37 @@ describe("NewThreadView drafts", () => {
     expect(modelTrigger().textContent).not.toContain("Detecting");
   });
 
+  it("keeps the loading skeleton while host.harnesses_detecting is true after a fast daemon start (ADR-178)", async () => {
+    mock.state.hosts = {
+      host_a: { ...host("host_a", "atlas"), harnesses: [], harnesses_detecting: true },
+    };
+    mock.state.localHostId = "host_a";
+    mock.harness.rows = [
+      { harness: "claude_code", installed: null },
+      { harness: "codex", installed: null },
+    ];
+    mock.harness.loaded = true;
+
+    const view = render(<NewThreadView />);
+    await waitFor(() => expect(textarea().disabled).toBe(false));
+    fireEvent.change(textarea(), { target: { value: "build it" } });
+    const start = screen.getByRole("button", { name: "Start" }) as HTMLButtonElement;
+    expect(start.disabled).toBe(true);
+    expect(start.title).toBe("Detecting harnesses…");
+    expect(document.querySelector("[data-model-selector-loading]")).not.toBeNull();
+    expect(modelTrigger().textContent).not.toContain("No harness detected");
+
+    // Once background detection completes and pushes hosts_changed, the picker
+    // leaves the skeleton state immediately.
+    mock.state.hosts = {
+      host_a: { ...host("host_a", "atlas"), harnesses: ["codex"], harnesses_detecting: false },
+    };
+    mock.harness.rows = [{ harness: "codex", installed: "/usr/bin/codex" }];
+    view.rerender(<NewThreadView />);
+    await waitFor(() => expect(document.querySelector("[data-model-selector-loading]")).toBeNull());
+    expect(modelTrigger().textContent).not.toContain("No harness detected");
+  });
+
   describe("draft permissions", () => {
     const agent = (ids: string[]) => ({
       id: "demo",

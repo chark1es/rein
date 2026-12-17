@@ -720,6 +720,21 @@
     "draftNotReady": "下書きを開いている途中でした。もう一度お試しください。",
     "textTurnedOff": "アプリのテキストがオフになったため、画像だけを添付しました。"
   },
+  "wslFallback": {
+    "bridge": "/dev/tcp に対応した Bash 4.3 以降をインストールし、/proc へのアクセスを確認してください。",
+    "bridgeFailed": "このディストリビューションの rein への接続を確認できませんでした。/proc へのアクセスを確認して再試行してください。",
+    "bridgeTimeout": "WSL の接続確認がタイムアウトしました。再試行してください。",
+    "legacyUpgrade": "このディストリビューションの rein をサービスポートの変更に対応した新しいバージョンに更新し、再試行を選択してください。",
+    "service": "このディストリビューションで systemctl --user status reind.service を確認し、再試行してください。",
+    "migrate": "作業が終わったら WSL 設定で再試行し、reind.service を割り当てられたポートに移動してください。",
+    "legacy": "更新の準備ができました。このバージョンではハーネスのインストール状況を確認できません。すべて完了してから rein を再起動してください。",
+    "region": "WSL フォールバック通知",
+    "openSettings": "ホスト設定",
+    "wslUnavailable": "このコンピューターでは WSL を利用できないため、代わりに Windows で rein を起動しました。",
+    "noDistros": "WSL ディストリビューションがインストールされていないため、代わりに Windows で rein を起動しました。",
+    "distroMissing": "WSL ディストリビューション {{distro}} が見つからないため、代わりに Windows で rein を起動しました。",
+    "startFailed": "WSL ディストリビューション {{distro}} で rein を起動できなかったため（{{detail}}）、代わりに Windows で rein を起動しました。"
+  },
   "harnessPill": {
     "updating": "{{harness}} をアップデート中…",
     "installing": "{{harness}} をインストール中…",

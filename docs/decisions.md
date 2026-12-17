@@ -14145,3 +14145,285 @@ about every unresolved install, though the row no longer shows it running, until
 new start or a settled answer (installed, or gone) ends it. A machine that moved behind the front
 keeps writing its run's log. The sidebar pill settles a run whose end it did not hear after the
 same limit, and on a reconnect of the same client, as "lost track".
+
+
+## ADR-178: One-RTT plain IK open/welcome, upgrade handshake piggyback, pipelined bootstrap, and non-blocking daemon startup
+
+- **Status:** Accepted
+- **Date:** 2026-12-16
+
+### Context
+
+Connecting to a computer and recovering from transient socket or relay drops took more round trips
+and fixed sleeps than the protocol required:
+
+1. **Extra round trips on `/secure`.** Plain `Noise_IK` message 1 and message 2 carried empty
+   payloads, followed by a separate `Control::Open`/`Control::Welcome` RTT, and WebSocket upgrade
+   waited a full RTT before sending message 1. On the application layer, `ReinClient` waited
+   sequentially for `Hello`, `cursorSeed`, `Subscribe`, and `ListThreads`.
+2. **Outbound path theft on half-open sockets.** `ServerSession` tracked `active_path`, but the
+   daemon's flush loop ignored `path_id`, letting a dying half-open socket steal outbound responses
+   ahead of a freshly resumed path until `path_timeout` elapsed.
+3. **Relay hot-path database work and restart jitter.** Opening a client relay stream ran six
+   sequential Postgres queries (including awaiting `touch_device` and `audit` on the socket loop).
+   On a relay restart (`1012`), daemons jittered `0..5 s` while clients jittered `0..3 s`, causing
+   most clients to arrive before their daemon re-registered and enter backoff.
+4. **Slow desktop cold and warm start.** `DaemonBuilder::build` blocked binding TCP for up to 10 s
+   running `hosts.detect_installed()` (`--version` subprocesses taking ~5 s on real machines),
+   while the desktop shell probed `/healthz` multiple times, polled every 150 ms, and spawned
+   `reind token` / `reind journal-id` subprocesses.
+5. **Add-a-computer edge cases.** Device-code polling aborted on single transient errors without
+   clearing `login` (stranding the UI on a dead code panel), `cancelLogin` did not cancel an
+   in-flight `startDeviceGrant`, `waitForHostApproval` slept 2 s blindly even after connection
+   readiness, `ApproveComputerPage` lacked stale-response guards and post-approval follow-up
+   refreshes, `computerSignIn` coalesced `replace: true` into a non-replacing run and slept 1 s
+   before its first poll, and SSH forward startup polled at a fixed 250 ms.
+
+### Decision
+
+1. **1-RTT plain `Noise_IK` with replay-safe deferred handles, monotonic multipath resume, and bounded first flush.**
+   Plain `Noise_IK` (never `IKpsk2`, whose message 1 does not prove PSK possession) piggybacks
+   `b"RO" || Open` in message 1 and `b"RW" || ack || ack_bits || Welcome` in message 2. Older 2.7.0
+   daemons ignore the message 1 payload and send an empty message 2, causing new clients to fall back
+   automatically to the 2-RTT `Open`/`Welcome` flow; older 2.7.0 clients send an empty message 1 and
+   are served identically.
+   - Because plain `Noise_IK` message 1 is replayable without proving ephemeral-key (`ee`) liveness,
+     both 1-RTT `Resume` and 1-RTT `New` defer session mutation, registration, `LivePath` creation,
+     and returning `AcceptOutcome::New` until the initiator's first encrypted transport record
+     decrypts under the new channel inside `handshake_timeout` (when idle, the client emits a bare
+     `Ack` ahead of `Effect::Established` in the same flight).
+   - **Session positions.** The binary `Open` appends a mode byte and a random engine id.
+     An absent suffix defaults to the 2.7.0 rules. The old decoder ignores the suffix.
+     A process keeps its engine id across path changes and generates another on reload.
+     The daemon bounds pending reservations per device. Each waiter releases its reservation
+     on cancellation or handshake timeout. Every path applies the write timeout before replay.
+
+     | Open | Daemon action | Client action |
+     | --- | --- | --- |
+     | No ticket, concurrent first dials | Reserve one ticket for the session id and engine. First proof creates one application handle. Other proofs join it. | Persist the first Welcome. Reject conflicting Welcomes before applying any ack. Redial a losing path with the winning ticket. |
+     | Fresh engine with saved ticket | Verify device and ticket. On proof rotate the ticket, detach all old paths and replace both windows at (1, 1), even if output arrived during proof. Sibling proofs join without another reset. | Adopt Welcome positions, then send queued requests. Recover application history through journal cursors (ADR-094). |
+     | Continuing engine | Check ownership and that the requested receive position is covered by the send window and the send position reaches the daemon’s receive cursor. On proof advance acknowledgements only. Replay retained records. | Keep both windows. Never rewind for a late Welcome. |
+     | Incompatible positions or expired ticket | Refuse with `PositionMismatch` or `SessionExpired` before accepting the path. | Start a fresh session. If a sibling has already advanced beyond the rejected snapshot or replaced the ticket, retry just that path with current state. |
+     | Missing mode, either handshake | Apply 2.7.0 reconciliation on every attach, including with an old path still open. | A new client talking to a 2.7.0 daemon uses the encrypted 2-RTT fallback and accepts its retained replay. |
+
+2. **Upgrade handshake piggyback for both native (`x-rein-handshake`) and browser (`/secure?hs=`) clients.**
+   - Native WebSocket clients attach hex-encoded plain `IK` message 1 on `GET /secure` via
+     `x-rein-handshake` (bounded to 4 KiB on the daemon). A supporting daemon echoes
+     `x-rein-handshake: 1` on `101 Switching Protocols` and immediately emits message 2; against a
+     2.7.0 daemon that omits the response header, the client sends the exact same message 1 binary
+     frame upon upgrade. Native dials open TCP first with `TCP_NODELAY` and seed initial path RTT
+     from the 1-RTT upgrade (`ws://`) or TCP (`wss://`) interval rather than the full 2-RTT
+     connect+upgrade+Noise span.
+   - Browser/WASM clients (`apps/ui/src/lib/client/secure.ts` on desktop, phone, and web, which
+     cannot set custom WebSocket request headers) piggyback the same hex-encoded plain `IK` message 1
+     on `GET /secure?hs=<hex>` and still send the byte-identical binary frame on `onopen` as a
+     zero-negotiation 2.7.0 fallback. Supporting daemons process `?hs=` during the HTTP upgrade,
+     emit message 2 behind `101`, and drop at most one byte-identical leading binary frame
+     (`DropDuplicateInitialLink`), giving browser clients the same −1 RTT saving as native clients.
+   - Keep `?hs=` for browser compatibility. A proxy access log may retain the packet, including
+     its visible session id. The Open is Noise-encrypted and a replay cannot prove possession
+     of the ephemeral key, attach a path or reset a session. The daemon does not log the query.
+     Proxy operators should omit query strings from access logs. Browsers estimate initial RTT
+     from the socket upgrade duration divided by two flights (three with TLS) until ping samples
+     arrive. Message 2 can arrive with the upgrade, making time since `onopen` near zero.
+3. **Strict `active_path` outbound routing and stable-uptime backoff reset.**
+   `ServerSession` updates `active_path` when a confirmed path delivers records and `server.rs`
+   flushes outbound records strictly on `active_path`. `TransportEngine` performs the first redial
+   on a degraded session immediately (rate-limited by `last_redial_ms`), and clears
+   `redial_attempts` / `last_redial_ms` only after a path stays established for
+   `STABLE_CONNECTION_MS` (5 s) or on explicit `redial_now`, so flapping peers keep exponential
+   backoff.
+4. **Single-query relay open, bounded ordered audit writer, and sized restart jitter.**
+   `rein-connect` authorizes a relay open (`machine` + `device_may_reach` + `machine_enabled` for
+   target and own machine) in one Postgres query (`Store::authorize_relay_open`) and serializes
+   `touch_device` and `audit("relay.opened")` onto one bounded per-socket writer task
+   (`RELAY_LOG_QUEUE_CAPACITY = 64`), drained before socket teardown / `relay.disconnected`, keeping
+   pipelined `Open` + `Data(Noise msg1)` off synchronous DB waits while preserving backpressure and
+   audit order.
+   - **Relay-restart (`1012`) herd sizing:** Production `rein-connect` defaults to
+     `database_max_connections = 16` (`crates/rein-connect/src/config.rs`). Each reconnecting daemon
+     executes three indexed queries (~4 ms total DB work), giving ~1,000 daemon reconnects/s pool
+     headroom. Widening daemon restart jitter to **`0..1.5 s`** (`RESTART_JITTER = 1_500 ms`)
+     absorbs ~1,500 reconnecting daemons cleanly without pool starvation, while client restart
+     jitter of **`0.8..2.2 s`** (`RELAY_RESTART_MIN/MAX_JITTER_MS` in `engine.rs` and `client.ts`)
+     stays strictly within the 3 s restart budget, splits the DB wave into two staggered halves, and
+     lets >80% of clients find their daemon already online on the first open (where each client open
+     now costs one hot-path query instead of six).
+5. **Production pipelined client bootstrap and parallel startup.**
+   `ReinClient` tracks its sequence cursor eagerly, pipelines `Hello` + `Subscribe` in production
+   even with a `followedThreads` provider and non-zero cursors (`lastSeq > 0` or settled
+   `cursorSeed`) by holding `finishSubscribe` until `Hello` verifies `journal_id` and `thread_watch`
+   (draining a superseded replay through its ordered answer before re-subscribing, or
+   reconnecting on timeout per ADR-094), and lowers `FIRST_RETRY_MS` to 25 ms.
+   `appStore.wireClient` subscribes to `app.onHelloSent` to pipeline `list_threads`
+   (`{ pipelineAfterHello: true }`) on cold starts and full reloads while keeping ADR-114's skip on
+   warm resumes. `SecureTransport` overlaps WASM load, storage reads, and relay URL minting.
+   `machineSync` tracks the local daemon's `online` transition explicitly so `OWN_MACHINE_WAIT_MS`
+   stops immediately when the local daemon answers `hello` online with `daemonMachineId: null`.
+6. **Non-blocking harness detection (`harnesses_detecting`), `ToShell::Ready`, and direct token read.**
+   `DaemonBuilder::build` starts `hosts.detect_installed()` concurrently with opening stores and
+   binds after a 75 ms grace (slow CLIs finish in the background and push via `hosts.changes`).
+   `HostSummary` exposes `harnesses_detecting: bool` (`#[serde(default, skip_serializing_if = "std::ops::Not::not")]`,
+   wire-compatible with 2.7.0) while initial detection is still in flight; `NewThreadView` and
+   `DelegateDialog` keep their loading skeleton until detection settles instead of flashing an empty
+   harness state. Under `REIN_DESKTOP_CONTROL=stdio`, `reind serve` emits
+   `ToShell::Ready { port, journal_id }` on stdout right after binding. The desktop shell collapses
+   duplicate `/healthz` probes into one `probe_health` call, wakes `wait_for_start` immediately on
+   `ToShell::Ready` (with adaptive 15→100 ms fallback for older daemons), caches `journal_id`, and
+   reads `<data_dir>/access_token` directly before falling back to `reind token`.
+7. **Hardened add-a-computer flows.** `remoteStore` guards `signInWithDeviceCode` with
+   `signInAttempt` (bumped on `cancelLogin`), retries transient device-grant poll errors with
+   backoff, clears `login` on terminal failure, and wakes `waitForHostApproval` immediately on
+   connection readiness or abandonment. `ApproveComputerPage` adds StrictMode-safe link-code
+   auto-lookup cleanup, request-sequence/unmount guards, and bounded follow-up machine refreshes.
+   `computerSignIn` uses adaptive 200→500→1000 ms polling and never coalesces `replace: true` into a
+   non-replacing run. SSH forward startup polls adaptively (25→50→100→250 ms) and wakes immediately
+   on stop.
+
+### Consequences
+
+- At 100 ms simulated network RTT the Rust benchmark measured the following medians.
+  Both revisions used the same delay proxy. The browser path reproduces the upgrade query
+  and fallback frame over a real WebSocket. The harness issues the app's RPCs in wire order.
+  The separate store regression checks that order on an actual boot-id change.
+
+  | Scenario | Trials per revision | 2.7.0 baseline | Updated | Reduction |
+  | --- | ---: | ---: | ---: | ---: |
+  | Direct connect, browser upgrade vs baseline direct | 20 | 784 ms | 322 ms | 59% |
+  | Direct connect, native | 20 | 784 ms | 321 ms | 59% |
+  | Direct socket drop | 20 | 709 ms | 318 ms | 55% |
+  | Half-open socket, including the 1.5 s timeout | 5 | 2228 ms | 1804 ms | 19% |
+  | Daemon restart, including the list refresh | 10 | 1403 ms | 638 ms | 55% |
+
+  The restart timer starts at socket loss after the new daemon binds. It includes ticket
+  refusal, a new session, Hello and Subscribe, then WatchThreads and ListThreads together
+  after subscription readiness. The older client also waits for Hello before Subscribe.
+  Restart p95 fell from 1446 to 642 ms. The earlier 528 ms result pipelined the list too early.
+- In a separate delayed mock of the TypeScript client (20 trials, 100 ms RTT), cold list
+  readiness improved from 401 to 201 ms (49.8%) and warm reconnect from 578 to 227 ms (61%).
+  These timings exclude WebSocket, Noise and relay I/O.
+- With a local PostgreSQL relay and the same network delay, updated relay connect took
+  501 ms at p50 (20 trials). Staggered restart jitter gave 1985 ms p50 and 2562 ms p95
+  after relay restart (10 trials). The prior baseline measurements were 1047 ms for
+  connect and 3838 ms p50 / 6126 ms p95 for restart.
+- The desktop startup simulation measured 980 ms cold and 55 ms warm at p50 (10 trials).
+  It launches the daemon and exercises the local endpoint without rendering the Tauri UI.
+- Wire compatibility with rein 2.7.0 daemons, clients, desktop shells, and relays is preserved in
+  both directions with zero schema migrations.
+- Replayed plain `IK` message 1 packets cannot mutate a live session or create a phantom app handle,
+  a delayed multipath resume cannot rewind a live session's sequence counters or clear its outbound
+  window, and `IKpsk2` pairing proof-of-possession semantics remain unchanged.
+- Cold-started daemons keep the UI's existing harness loading skeleton (`harnesses_detecting: true`)
+  until the background `--version` probes settle and push their `hosts.changes` update.
+
+## ADR-179: WSL headless install across distributions and WSL-only mode
+
+**Status:** Accepted (2026-12-15). Extends ADR-019 (WSL hosts), ADR-095 (remote updates), ADR-096
+(passwordless computer sign-in), ADR-121 (`install.sh`), ADR-125 (bounded helper processes), and
+ADR-141 (computer names).
+
+**Problem.** On Windows with WSL, rein previously listed WSL distributions as offline placeholder
+entries and assumed `reind` was already installed inside each one on a single shared loopback port
+(`47801`), causing two distributions to collide. A person who develops exclusively inside WSL still
+ran an unnecessary Windows `reind` sidecar as "this computer", and Windows paths dropped or pasted
+into a WSL computer were not translated.
+
+### Decision
+
+1. **Bounded detection and internal-distro filtering.** The Windows desktop shell checks
+   `System32\wsl.exe` and the `WSLService` / `LxssManager` registry keys (avoiding Windows' install
+   stub), then runs `wsl.exe -l -v` under an 8-second timeout (ADR-125), decoding UTF-16LE or
+   UTF-8 and skipping internal helper distributions (`docker-desktop`, `docker-desktop-data`,
+   `rancher-desktop*`, `podman-machine*`). The daemon's Windows host discovery (`hosts.rs`) applies
+   the same filter. Refreshing status never boots a stopped distribution that rein does not manage.
+   Inconclusive checks and list failures trigger capped rediscovery. Confirmed absence and
+   successful empty lists end retries, including after WSL-only startup falls back to Windows.
+2. **Per-distro stable loopback ports (`47801`–`47899`) and listener verification.** Persisted in
+   `<app_config_dir>/wsl.json`. Port `47800` remains reserved for the Windows sidecar. Each WSL
+   distribution receives its own non-colliding port, passed to `reind serve --bind 127.0.0.1:<port>`
+   or written into its systemd unit via `reind --bind 127.0.0.1:<port> service install`
+   (`render_systemd_unit_with_bind`). An inconclusive probe gets a bounded retry without profile
+   or service-manager work. Continued uncertainty preserves the assignment and prevents install,
+   restart and reassignment. Confirmed conflicts can be reallocated.
+
+   On each dial, including automatic retries for `LOCAL_MACHINE`, the shell checks the
+   distribution's listener and challenges `/loopback-proof` with a fresh nonce. The HMAC binds
+   the journal, version, activity counts and uptime. A 404 allows legacy liveness checks only.
+   A successful HTTP probe cannot authenticate the next TCP socket. The WebView receives a
+   single-use loopback capability. A shell bridge opens the actual socket inside the distribution,
+   matches both ends in `/proc/net/tcp` and checks the accepted descriptor against the installed
+   executable, PID and process start time before forwarding the upgrade with the daemon token.
+   A bridge that closes before the upgrade flags that owner for a bounded identity probe on
+   the next dial. The version and uptime alone cannot detect a quick same-version restart.
+   The same accepted-socket check runs with a bounded health request before publishing a
+   verified endpoint or selecting the WSL primary. The host update store uses the same per-dial
+   bridge when learning this computer's machine ID. This also covers legacy
+   daemons, port reuse and distinct Windows and Linux listeners on the same port. An endpoint
+   change invalidates existing clients and pending dials.
+3. **One-click headless install reusing `install.sh`, with startup separated from upgrades.**
+   Nothing is installed automatically. From Settings → Hosts → WSL or the Welcome page,
+   **Install rein in WSL** installs `reind` matching the desktop's version into every user
+   distribution as its default user without `sudo`, embedding and running
+   `apps/site/public/install.sh` (`REIN_VERSION=<desktop>`, `REIN_NO_UP=1`) rather than duplicating
+   a second downloader. WSL-only startup only starts/adopts an already-installed compatible `reind`
+   (installing synchronously only if the binary is missing). Upgrades for managed distros run in the
+   background. After staging and preparing the launch environment, rein reads systemd's MainPID
+   and resolves its actual loopback bind through the process's listening descriptors, independently
+   of the desktop port. Unknown unit state defers changes. The committing shell rechecks the
+   service identity before either restart or `service install`, which can itself restart the unit.
+   A fresh sample from the verified process must show zero turns and harness installs. A service
+   moving from another port uses the in-distro socket so a Windows listener cannot speak for it.
+   A pre-proof daemon without an install count requires separate per-distribution user confirmation
+   after staging and a fresh zero turn count from that exact process. Automatic updates defer.
+   The original 2.7.0 installer ignores the requested bind. A same-version migration prompts
+   for a newer release instead of offering a restart that cannot move the service.
+   The serving version drives retries while the installed version controls downloads.
+   Unsigned local builds support
+   `REIN_WSL_LOCAL_REIND` (SHA-256 verified across the copy) and `REIN_WSL_DISTRO_FILTER` for
+   testing against throwaway imported distributions; signed release builds ignore both.
+4. **Supervision and bound ADR-096 sign-in.** Only launch and upgrade capture the distro's
+   login-shell `PATH` (`$SHELL -lc`), propagating it via a systemd user
+   drop-in (`~/.config/systemd/user/reind.service.d/10-wsl-path.conf`) or supervised wrapper export
+   so `nvm`/npm/bun harnesses are found. When systemd runs in a distribution, `reind service install`
+   is paired with passwordless `loginctl enable-linger` (best-effort) and a lightweight desktop
+   keepalive session. An unreachable user manager skips the cold-start wait. Desktop supervision
+   is allowed when no service unit exists. An unresolved existing unit still blocks changes.
+   Healthy ticks use only child status and loopback HTTP. A timeout fails that dial immediately.
+   A second miss confirms the outage before invalidating other sessions. Refresh and supervisor
+   checks retry transient failures once. A definite identity mismatch invalidates immediately.
+   Restart delays cap at 30 seconds and reset on sustained health
+   or explicit Retry. Each supervised signal requires the wrapper's launch record, matching PID,
+   start time, executable, exact arguments and listening socket. Each distribution gets a
+   default name `<distro> (<Windows host>)` when unnamed (ADR-141), connects via the local bridge
+   (`wsl:<distro>` in `machineSync`, deduplicated against account machines like `ssh:<id>`), and
+   automatically signs in to rein-connect via ADR-096 — enumerating already-ready clients at startup
+   and on every session/approval transition, releasing transient attempts for retry, and binding
+   approval to the live client, the distro-side probed `journal_id`, and the current session.
+   A verified daemon remains eligible during a pending update.
+5. **Use WSL only (like T3 Code's `wslOnly`).** When enabled in `wsl.json`, `daemon::local_endpoint`
+   delegates to `wsl::primary_endpoint`, making the chosen distribution's `reind` "this computer"
+   (`LOCAL_MACHINE`, proven by `own_daemon` through its `journal-id` and carried to the UI via
+   `?wsl_primary=<distro>` so a saved direct LAN pairing is preserved for switching back without
+   displacing the WSL-only primary) without starting the Windows sidecar. If WSL is unavailable, no
+   distributions exist, or the chosen distribution is missing, fails to start, or has an empty
+   token, startup falls back to the Windows daemon and records a `WslFallbackNotice` displayed as a
+   single notice in the app shell (startup `shell` namespace) and in Settings → Hosts.
+6. **Path translation and native drops.** Pure tested functions in both Rust (`wsl/paths.rs`) and
+   TypeScript (`features/wsl/wslPaths.ts`), backed by `wslpath -u` via `wsl_translate_path`,
+   translate Windows drive (`C:\x` → `/mnt/c/x`) and WSL UNC (`\\wsl$\Distro\…` /
+   `\\wsl.localhost\Distro\…` → `/…`) paths in Add project and drag-and-drop onto WSL computers.
+   WSL composers accept recognized path-only drops and shell-quote paths containing spaces without
+   changing non-WSL `useFileDrop` behaviour. The desktop forwards native paths, directory flags
+   and coordinates so only the target composer or Add project handles a Files-only Explorer drop.
+   The composer pairs native and browser reports for 250 ms. Native-only files and folders
+   become translated paths. Matching browser files attach once, including empty files.
+   Textarea path drops insert at the caret.
+
+### Consequences
+
+- The desktop can connect to several distributions without sending a daemon credential to a
+  Windows listener. Each live connection uses a `wsl.exe` bridge and requires Bash 4.3+ with
+  `/dev/tcp`, readable procfs and GNU `readlink` in the distribution.
+- `reind --bind <addr> service install` writes the chosen `REIN_BIND` (and legacy `H4RN_BIND`) into
+  the systemd unit and preserves an existing unit's bind when `--bind` is omitted, so `reind update`
+  and ADR-095 remote updates probe and restart the right port automatically.

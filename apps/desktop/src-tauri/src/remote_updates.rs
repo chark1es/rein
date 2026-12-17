@@ -144,6 +144,7 @@ pub fn receive(app: &AppHandle, message: ToShell) {
             }
         }
         ToShell::Cancel { request_id } => ledger(app).cancel(&request_id),
+        ToShell::Ready { .. } => {}
     }
 }
 

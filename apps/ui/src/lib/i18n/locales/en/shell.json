@@ -741,6 +741,21 @@
     "draftNotReady": "The draft was still opening. Try again.",
     "textTurnedOff": "App text was turned off, so only the picture was attached."
   },
+  "wslFallback": {
+    "bridge": "Install Bash 4.3 or later with /dev/tcp and check access to /proc.",
+    "bridgeFailed": "Could not verify the connection to rein in this distribution. Check access to /proc and try again.",
+    "bridgeTimeout": "The WSL connection check timed out. Try again.",
+    "legacyUpgrade": "Update rein in this distribution to a newer version that supports changing the service port, then choose Retry.",
+    "service": "Check systemctl --user status reind.service in this distribution and try again.",
+    "migrate": "When work finishes, choose Retry in WSL settings to move reind.service to the assigned port.",
+    "legacy": "The update is ready. This version cannot report harness installs. Confirm that all installs have finished before restarting rein.",
+    "region": "WSL fallback notice",
+    "openSettings": "Hosts settings",
+    "wslUnavailable": "WSL is unavailable on this computer, so rein started on Windows instead.",
+    "noDistros": "No WSL distributions are installed, so rein started on Windows instead.",
+    "distroMissing": "WSL distribution {{distro}} was not found, so rein started on Windows instead.",
+    "startFailed": "Could not start rein in WSL distribution {{distro}} ({{detail}}), so rein started on Windows instead."
+  },
   "harnessPill": {
     "updating": "Updating {{harness}}…",
     "installing": "Installing {{harness}}…",

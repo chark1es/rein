@@ -149,6 +149,23 @@ export class SecureTransport {
         }
     }
     /**
+     * Starts the plain `Noise_IK` handshake before dialing a direct WebSocket
+     * and returns message 1 so browsers can piggyback it on `/secure?hs=<hex>`
+     * (ADR-178). Callers still send the returned packet on `onopen` for 2.7.0
+     * daemon compatibility; newer daemons consume `?hs` on upgrade and drop
+     * the single byte-identical fallback frame.
+     * @param {number} index
+     * @param {number} now_ms
+     * @returns {Uint8Array}
+     */
+    prepare_upgrade_handshake(index, now_ms) {
+        const ret = wasm.securetransport_prepare_upgrade_handshake(this.__wbg_ptr, index, now_ms);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
      * Feeds one binary packet received on a socket.
      * @param {number} index
      * @param {Uint8Array | number[]} bytes
@@ -198,6 +215,18 @@ export class SecureTransport {
             return getStringFromWasm0(ret[0], ret[1]);
         } finally {
             wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * Seeds a path's initial smoothed RTT from an out-of-band estimate
+     * (e.g. the browser `/secure?hs=` WebSocket upgrade span, ADR-178).
+     * @param {number} index
+     * @param {number} sample_ms
+     */
+    seed_path_rtt(index, sample_ms) {
+        const ret = wasm.securetransport_seed_path_rtt(this.__wbg_ptr, index, sample_ms);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
         }
     }
     /**

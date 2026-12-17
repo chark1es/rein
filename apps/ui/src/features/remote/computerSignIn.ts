@@ -162,7 +162,11 @@ export function createComputerSignIn(deps: ComputerSignInDeps): ComputerSignIn {
   // not the current one, or whose session or connection changed, is stale.
   // It reports nothing and never approves.
   let epoch = 0;
-  let running: { target: SignInTarget | null; promise: Promise<RunResult> } | null = null;
+  let running: {
+    target: SignInTarget | null;
+    replace: boolean;
+    promise: Promise<RunResult>;
+  } | null = null;
   const listeners = new Set<Listener>();
   const set = (next: ComputerSignInPhase) => {
     phase = next;
@@ -188,8 +192,12 @@ export function createComputerSignIn(deps: ComputerSignInDeps): ComputerSignIn {
 
     const waitForLink = async (client: ReinClient): Promise<ComputerSignInPhase> => {
       const deadline = deps.now() + SIGN_IN_WAIT_MS;
+      const pollSteps = [200, 500, SIGN_IN_POLL_MS];
+      let pollIndex = 0;
       while (deps.now() < deadline) {
-        await settle(deps.delay(SIGN_IN_POLL_MS));
+        const waitMs = pollSteps[Math.min(pollIndex, pollSteps.length - 1)] ?? SIGN_IN_POLL_MS;
+        pollIndex += 1;
+        await settle(deps.delay(waitMs));
         let status: RelayLinkStatus | null;
         try {
           status = await deps.relayStatus(client);
@@ -355,14 +363,17 @@ export function createComputerSignIn(deps: ComputerSignInDeps): ComputerSignIn {
     },
     run({ replace = false, auto = false } = {}) {
       const target = deps.target();
-      // A press while a run for the same session and connection is under
-      // way joins it. Anything else is a new attempt, and the old one is
-      // stale from here on.
-      if (running && sameTarget(running.target, target)) return running.promise;
+      // A press while a run for the same session and connection is under way
+      // joins it unless the caller explicitly asked to replace an earlier
+      // non-replacing run (e.g. confirming an account switch).
+      if (running && sameTarget(running.target, target) && (!replace || running.replace)) {
+        return running.promise;
+      }
       epoch += 1;
       const mine = epoch;
       const current = {
         target,
+        replace,
         promise: attempt(target, mine, replace, auto).finally(() => {
           if (running === current) running = null;
         }),

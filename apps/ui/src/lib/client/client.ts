@@ -648,6 +648,19 @@ export function isTransientEvent(event: Event): boolean {
   );
 }
 
+/** Live inputs to the notifier and rewind toast that a snapshot cannot reproduce. */
+function isNotificationEvent(event: Event): boolean {
+  return (
+    event.type === "approval_requested" ||
+    event.type === "approval_resolved" ||
+    event.type === "turn_started" ||
+    event.type === "turn_completed" ||
+    event.type === "error" ||
+    event.type === "thread_upserted" ||
+    event.type === "rewind_fell_back"
+  );
+}
+
 type Pending = {
   id: number;
   body: ClientRequest;
@@ -724,7 +737,7 @@ const WAKE_MIN_ATTEMPT_MS = 1_000;
  * tunnel hiccup), so the first attempt comes almost at once; later ones
  * follow the jittered exponential backoff (ADR-092).
  */
-const FIRST_RETRY_MS = 250;
+const FIRST_RETRY_MS = 25;
 /**
  * A connection that stayed up this long resets the backoff when it drops. A
  * shorter one keeps counting, so a link that keeps dropping right after the
@@ -772,8 +785,12 @@ const WAKE_FRESH_MS = 1_000;
  * silence was this device's, not the link's.
  */
 const SLEEP_GAP_MS = 5_000;
-/** A relay restart is retried after a random wait up to this long (ADR-089). */
-const RELAY_RESTART_JITTER_MS = 3_000;
+/**
+ * A relay restart is retried after a random wait in this window so daemons
+ * (which jitter 0–800 ms) re-register before clients re-dial (ADR-089, ADR-178).
+ */
+const RELAY_RESTART_MIN_JITTER_MS = 800;
+const RELAY_RESTART_MAX_JITTER_MS = 2_200;
 /**
  * A DOM event the remote store dispatches when this device signs in to
  * rein-connect: a client that stopped for a sign-out dials again.
@@ -968,6 +985,8 @@ export class ReinClient {
   /** Events between socket open and the subscribe reply, sorted on flush. */
   private replaying = false;
   private replayBuffer: EventEnvelope[] = [];
+  /** The first subscribe went live here, even if its replacement serves a later head. */
+  private supersededReplayThrough: number | null = null;
   /** The id of the subscribe answer this socket is still owed, if any. */
   private subscribeId: number | null = null;
   /** `since_seq` of that subscribe; null means it started at the live edge. */
@@ -976,6 +995,10 @@ export class ReinClient {
   private journalId: string | null = null;
   /** A saved cursor the first subscribe may resume from (ADR-094). */
   private cursorSeed: Promise<CursorSeed | null> | null = null;
+  private cursorSeedState: { settled: boolean; value: CursorSeed | null } = {
+    settled: false,
+    value: null,
+  };
   /** The daemon skipped the gap this socket's subscribe asked for. */
   private snapshotRequired = false;
   private attempt = 0;
@@ -1048,7 +1071,17 @@ export class ReinClient {
   private socketOpen = false;
   /** True once hello and the subscribe replay finished on this socket. */
   private handshaken = false;
+  private helloSent = false;
+  private holdingSubscribeFinish = false;
+  private deferredSubscribeResult: Extract<ServerFrame, { kind: "response" }>["result"] | null =
+    null;
+  private readonly helloSentListeners = new Set<() => void>();
   private readonly handshakeWaiters = new Set<{
+    resolve: () => void;
+    reject: (error: ReinRequestError) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
+  private readonly helloSentWaiters = new Set<{
     resolve: () => void;
     reject: (error: ReinRequestError) => void;
     timer: ReturnType<typeof setTimeout>;
@@ -1151,6 +1184,22 @@ export class ReinClient {
   seedCursor(seed: Promise<CursorSeed | null>): void {
     if (this.everReady) return;
     this.cursorSeed = seed;
+    const state = { settled: false, value: null as CursorSeed | null };
+    this.cursorSeedState = state;
+    void seed.then(
+      (value) => {
+        if (this.cursorSeedState === state) {
+          state.settled = true;
+          state.value = value;
+        }
+      },
+      () => {
+        if (this.cursorSeedState === state) {
+          state.settled = true;
+          state.value = null;
+        }
+      },
+    );
   }
 
   /** The journal position this client has caught up to, for saving with its threads. */
@@ -1180,11 +1229,15 @@ export class ReinClient {
     this.endSession();
     for (const listener of [...this.stopListeners]) listener();
     this.handshaken = false;
+    this.helloSent = false;
+    this.holdingSubscribeFinish = false;
+    this.deferredSubscribeResult = null;
     this.removeWakeListeners();
     this.clearReconnect();
     this.stopLiveness();
     const stoppedError = new ReinRequestError(clientProto("internal", "stopped"));
     this.settleHandshakeWaiters(stoppedError);
+    this.settleHelloSentWaiters(stoppedError);
     this.rejectPending(stoppedError);
     this.transport?.close();
     this.transport = null;
@@ -1415,6 +1468,16 @@ export class ReinClient {
   }
 
   /**
+   * Fires right after `hello` (and any pipelined `subscribe`) hits the wire on
+   * a newly opened socket so callers can pipeline read-only bootstrap RPCs like
+   * `list_threads` in the same flight (ADR-178).
+   */
+  onHelloSent(listener: () => void): () => void {
+    this.helloSentListeners.add(listener);
+    return () => this.helloSentListeners.delete(listener);
+  }
+
+  /**
    * Tells every ready listener about a handshake that already happened
    * (ADR-115): a connection kept in the background comes to the front
    * already connected, and what binds to the front's client (memory, usage,
@@ -1558,14 +1621,18 @@ export class ReinClient {
    */
   async request<T extends ClientRequest["type"]>(
     body: Extract<ClientRequest, { type: T }>,
-    options: { timeoutMs?: number } = {},
+    options: { timeoutMs?: number; pipelineAfterHello?: boolean } = {},
   ): Promise<ResponseOf<T>> {
     if (body.type === "hello" || body.type === "subscribe") {
       return this.dispatch(body, options);
     }
     const timeoutMs = options.timeoutMs ?? this.options.requestTimeoutMs;
     const deadline = Date.now() + timeoutMs;
-    await this.untilHandshaken(timeoutMs);
+    if (options.pipelineAfterHello) {
+      await this.untilHelloSent(timeoutMs);
+    } else {
+      await this.untilHandshaken(timeoutMs);
+    }
     if (ACCOUNT_LIMIT_REQUESTS.has(body.type) && !this.accountLimitsSupported) {
       throw new ReinRequestError(clientProto("unsupported", "accountLimitsUnsupported"));
     }
@@ -1680,6 +1747,45 @@ export class ReinClient {
     }
   }
 
+  /**
+   * Resolves as soon as `hello` (and any pipelined `subscribe`) has been
+   * written to the current open socket, allowing safe read-only bootstrap RPCs
+   * like `list_threads` to share the same RTT (ADR-178).
+   */
+  private untilHelloSent(timeoutMs: number): Promise<void> {
+    if ((this.helloSent || this.handshaken) && this.socketOpen && this.transport) {
+      return Promise.resolve();
+    }
+    const status = this.snapshot.status;
+    const recovering = this.socketOpen || status === "connecting" || status === "degraded";
+    if (this.stopped || this.fatal || !recovering) return Promise.reject(this.notConnected());
+    return new Promise<void>((resolve, reject) => {
+      const waiter = {
+        resolve: () => {
+          clearTimeout(waiter.timer);
+          this.helloSentWaiters.delete(waiter);
+          resolve();
+        },
+        reject: (error: ReinRequestError) => {
+          clearTimeout(waiter.timer);
+          this.helloSentWaiters.delete(waiter);
+          reject(error);
+        },
+        timer: setTimeout(() => {
+          waiter.reject(new ReinRequestError(clientProto("internal", "handshakeTimeout")));
+        }, timeoutMs),
+      };
+      this.helloSentWaiters.add(waiter);
+    });
+  }
+
+  private settleHelloSentWaiters(error: ReinRequestError | null): void {
+    for (const waiter of [...this.helloSentWaiters]) {
+      if (error) waiter.reject(error);
+      else waiter.resolve();
+    }
+  }
+
   private async dispatch<T extends ClientRequest["type"]>(
     body: Extract<ClientRequest, { type: T }>,
     options: { timeoutMs?: number } = {},
@@ -1753,6 +1859,9 @@ export class ReinClient {
     this.endSession();
 
     this.socketOpen = false;
+    this.helloSent = false;
+    this.holdingSubscribeFinish = false;
+    this.deferredSubscribeResult = null;
     this.transportDegraded = false;
     this.transportRtt = false;
     this.receivedChunk = null;
@@ -1769,6 +1878,7 @@ export class ReinClient {
         // the subscribe replay resumes exactly where the previous socket
         // stopped.
         this.replaying = true;
+        this.supersededReplayThrough = null;
         this.replayBuffer = [];
         this.heldWatermark = 0;
         void this.performHello();
@@ -1813,7 +1923,7 @@ export class ReinClient {
     // The socket this hello runs on; a later attempt may replace it.
     const transport = this.transport;
     try {
-      const hello = await this.request(
+      const helloPromise = this.request(
         {
           type: "hello",
           protocol_version: 1,
@@ -1821,6 +1931,68 @@ export class ReinClient {
         },
         { timeoutMs: 6_000 },
       );
+
+      // Pipeline `subscribe` immediately behind `hello` even when a
+      // `followedThreads` provider is registered or a non-zero cursor exists.
+      // Hold `finishSubscribe` (`holdingSubscribeFinish = true`) until `hello`
+      // verifies `journal_id` and `thread_watch` so a stale/changed journal can
+      // never flush wrong-journal events to listeners (ADR-094, ADR-178).
+      this.snapshotRequired = false;
+      this.holdingSubscribeFinish = false;
+      this.deferredSubscribeResult = null;
+      let pipelinedSubscribe: {
+        promise: Promise<ResponseOf<"subscribe">>;
+        followedThreads: string[] | null;
+        sinceSeq: number | null;
+        seedJournalId: string | null;
+      } | null = null;
+
+      const existingCursor = Math.max(this.lastSeq, this.ackSeq);
+      const settledSeed =
+        existingCursor === 0 && this.cursorSeed !== null && this.cursorSeedState.settled
+          ? this.cursorSeedState.value
+          : null;
+      const canPipelineSubscribe =
+        existingCursor > 0 || this.cursorSeed === null || this.cursorSeedState.settled;
+
+      if (canPipelineSubscribe && this.transport === transport && this.socketOpen) {
+        const sinceSeq =
+          existingCursor > 0
+            ? existingCursor
+            : settledSeed && settledSeed.seq > 0
+              ? settledSeed.seq
+              : null;
+        const seedJournalId =
+          existingCursor === 0 && settledSeed && settledSeed.seq > 0 ? settledSeed.journalId : null;
+        const followedThreads = this.followedThreads ? [...this.followedThreads()].sort() : null;
+        this.holdingSubscribeFinish = true;
+        const promise = this.request(
+          {
+            type: "subscribe",
+            topics: this.options.topics ?? ["all"],
+            since_seq: sinceSeq,
+            accepts_snapshot: true,
+            ...(followedThreads ? { thread_ids: followedThreads } : {}),
+          },
+          { timeoutMs: 6_000 },
+        );
+        // Prevent an unhandled rejection if `hello` fails first.
+        void promise.catch(() => undefined);
+        pipelinedSubscribe = {
+          promise,
+          followedThreads,
+          sinceSeq,
+          seedJournalId,
+        };
+      }
+
+      if (this.transport === transport && this.socketOpen) {
+        this.helloSent = true;
+        this.settleHelloSentWaiters(null);
+        for (const listener of [...this.helloSentListeners]) listener();
+      }
+
+      const hello = await helloPromise;
 
       if (hello.type !== "hello") {
         throw new ReinRequestError(clientProto("internal", "helloUnexpected"));
@@ -1869,7 +2041,6 @@ export class ReinClient {
         journalChanged = true;
       }
       if (journalId !== null) this.journalId = journalId;
-      this.snapshotRequired = false;
       // The cursor the daemon accepted and replayed from on this socket; null
       // for a live-edge start, a refused or timed-out subscribe, or a skip.
       let resumedFrom: number | null = null;
@@ -1889,6 +2060,48 @@ export class ReinClient {
         transportDetail: null,
       });
 
+      // Check whether the pipelined subscribe's journal and `thread_watch`
+      // filter still match what `hello` reported.
+      const desiredFollowed =
+        this.threadWatchSupported && this.followedThreads
+          ? [...this.followedThreads()].sort()
+          : null;
+      const seedJournalMatches =
+        pipelinedSubscribe === null ||
+        pipelinedSubscribe.seedJournalId === null ||
+        (journalId !== null && pipelinedSubscribe.seedJournalId === journalId);
+      const pipelinedMatches =
+        pipelinedSubscribe !== null &&
+        !journalChanged &&
+        seedJournalMatches &&
+        JSON.stringify(pipelinedSubscribe.followedThreads) === JSON.stringify(desiredFollowed);
+
+      // Events have no subscription id. Keep the old replay quarantined
+      // until its ordered answer arrives, even if Hello finished first.
+      // Without that boundary a live-edge subscribe could promote history
+      // (including old approval requests) to live notifications.
+      if (pipelinedSubscribe && !pipelinedMatches) {
+        const superseded = await pipelinedSubscribe.promise.catch(() => null);
+        if (this.transport !== transport || !this.socketOpen) return;
+        if (this.subscribeId !== null) {
+          this.abandonTransport(transport, 1000, "superseded subscribe timed out");
+          return;
+        }
+        // A live-edge subscribe sends no history. A resume can release live
+        // events before its reply, so discard only the replay it identifies.
+        // Without a boundary we cannot safely promote any of it to news.
+        if (pipelinedSubscribe.sinceSeq !== null) {
+          const through = superseded?.type === "subscribed" ? superseded.replay_through : null;
+          this.replayBuffer =
+            through == null ? [] : this.replayBuffer.filter(({ seq }) => seq > through);
+          // The forwarder keeps sending after this reply. A replacement
+          // replay can include those live events too.
+          this.supersededReplayThrough = through ?? null;
+        } else {
+          this.supersededReplayThrough = 0;
+        }
+      }
+
       try {
         // On the first connection nothing was delivered, so start at the live
         // edge; after a reconnect ask for the gap and let the daemon replay it
@@ -1896,35 +2109,58 @@ export class ReinClient {
         // served, which is the only honest replay boundary: a live event can
         // arrive before this answer and must not be mistaken for history.
         let resumeFrom = Math.max(this.lastSeq, this.ackSeq);
-        // A first connect may resume from a cursor an earlier run saved with
-        // its threads, so only the gap since then is sent (ADR-094). It is
-        // used once, and only on the journal it was saved from.
         const seed = this.cursorSeed;
         this.cursorSeed = null;
-        if (resumeFrom === 0 && seed !== null && journalId !== null) {
-          const saved = await withDeadline(seed, CURSOR_SEED_WAIT_MS);
-          if (saved && saved.journalId === journalId && saved.seq > 0) {
-            this.lastSeq = saved.seq;
-            this.ackSeq = saved.seq;
-            resumeFrom = saved.seq;
+
+        this.holdingSubscribeFinish = false;
+        let answer: ResponseOf<"subscribe">;
+        if (pipelinedSubscribe && pipelinedMatches) {
+          if (
+            pipelinedSubscribe.seedJournalId !== null &&
+            pipelinedSubscribe.sinceSeq !== null &&
+            pipelinedSubscribe.sinceSeq > 0
+          ) {
+            this.lastSeq = pipelinedSubscribe.sinceSeq;
+            this.ackSeq = pipelinedSubscribe.sinceSeq;
+            resumeFrom = pipelinedSubscribe.sinceSeq;
+          } else {
+            resumeFrom = pipelinedSubscribe.sinceSeq ?? 0;
           }
+          followedThreads = pipelinedSubscribe.followedThreads;
+          const deferred = this.deferredSubscribeResult;
+          this.deferredSubscribeResult = null;
+          if (deferred !== null) {
+            this.applySubscribeResult(deferred);
+          }
+          answer = await pipelinedSubscribe.promise;
+        } else {
+          this.deferredSubscribeResult = null;
+          // A first connect may resume from a cursor an earlier run saved with
+          // its threads, so only the gap since then is sent (ADR-094). It is
+          // used once, and only on the journal it was saved from.
+          if (resumeFrom === 0 && seed !== null && journalId !== null) {
+            const saved = await withDeadline(seed, CURSOR_SEED_WAIT_MS);
+            if (saved && saved.journalId === journalId && saved.seq > 0) {
+              this.lastSeq = saved.seq;
+              this.ackSeq = saved.seq;
+              resumeFrom = saved.seq;
+            }
+          }
+          // The set goes with the subscribe, so the replay of the gap is
+          // filtered like the live stream (ADR-114); the daemon applies it
+          // before replaying, whatever happens to the answer.
+          followedThreads = desiredFollowed;
+          answer = await this.request(
+            {
+              type: "subscribe",
+              topics: this.options.topics ?? ["all"],
+              since_seq: resumeFrom > 0 ? resumeFrom : null,
+              accepts_snapshot: true,
+              ...(followedThreads ? { thread_ids: followedThreads } : {}),
+            },
+            { timeoutMs: 6_000 },
+          );
         }
-        // The set goes with the subscribe, so the replay of the gap is
-        // filtered like the live stream (ADR-114); the daemon applies it
-        // before replaying, whatever happens to the answer.
-        if (this.threadWatchSupported && this.followedThreads) {
-          followedThreads = [...this.followedThreads()].sort();
-        }
-        const answer = await this.request(
-          {
-            type: "subscribe",
-            topics: this.options.topics ?? ["all"],
-            since_seq: resumeFrom > 0 ? resumeFrom : null,
-            accepts_snapshot: true,
-            ...(followedThreads ? { thread_ids: followedThreads } : {}),
-          },
-          { timeoutMs: 6_000 },
-        );
         // The answer was already read as it arrived (`handleMessage`): a skip
         // or a reset set `snapshotRequired`. Only a resume the daemon accepted
         // at or past the cursor confirms it.
@@ -1987,6 +2223,8 @@ export class ReinClient {
       this.holdingAvailable = false;
       this.heldAvailable = undefined;
       this.heldAppearance = undefined;
+      this.holdingSubscribeFinish = false;
+      this.deferredSubscribeResult = null;
       const proto = error instanceof ReinRequestError ? error.proto : null;
       // A refused credential or a daemon that does not speak this protocol
       // will refuse again: wait for the person instead of retrying.
@@ -2133,39 +2371,10 @@ export class ReinClient {
       // not make the held frames older or newer than they are.
       if (frame.id === this.subscribeId) {
         this.subscribeId = null;
-        if ("Ok" in frame.result) {
-          const answer = frame.result.Ok;
-          if (answer.type === "subscribed") {
-            const head = answer.replay_through ?? 0;
-            // A head below the cursor asked from means this journal never
-            // issued that cursor: it was wiped or replaced. An older daemon
-            // says so only this way (it answers its own head); a newer one
-            // also sets `snapshot_required` for a client that can reload.
-            const behind = this.subscribeSince !== null && head < this.subscribeSince;
-            if (answer.snapshot_required || behind) {
-              // No history was sent: the gap is skipped, and the cursors move
-              // to the head the daemon went live at. Held frames are live.
-              // Anything at or below the head is covered by the reload, so a
-              // frame queued before the answer is not folded over the gap.
-              this.lastSeq = head;
-              this.ackSeq = head;
-              this.subscribeSince = null;
-              this.snapshotRequired = true;
-            }
-            this.finishSubscribe(answer.replay_through ?? null, true);
-          } else if (answer.type === "ack") {
-            // An older daemon acknowledges the subscribe without naming a
-            // boundary. A live-edge subscribe (`since_seq: null`) replayed
-            // nothing, so the held frames are news; a resumed one is history.
-            this.finishSubscribe(null, true);
-          } else {
-            // Any other successful answer is not a subscribe acceptance.
-            this.finishSubscribe(null, false);
-          }
+        if (this.holdingSubscribeFinish) {
+          this.deferredSubscribeResult = frame.result;
         } else {
-          // A refused subscribe has no boundary. Held frames cannot be the
-          // gap replay the daemon declined to send, so treat them as history.
-          this.finishSubscribe(null, false);
+          this.applySubscribeResult(frame.result);
         }
       }
       const pending = this.pending.get(frame.id);
@@ -2361,13 +2570,13 @@ export class ReinClient {
         }
         return;
       }
-      if (frame.seq <= this.lastSeq) return;
       if (this.replaying) {
-        // Hold replay frames until the subscribe reply marks the gap closed,
-        // then deliver them in sequence order.
+        // Until hello confirms the journal, lastSeq may belong to the old
+        // one. flushReplay deduplicates the held frames in sequence order.
         this.replayBuffer.push({ seq: frame.seq, event: frame.event });
         return;
       }
+      if (frame.seq <= this.lastSeq) return;
       this.lastSeq = frame.seq;
       for (const listener of this.eventListeners) {
         listener({ seq: frame.seq, event: frame.event });
@@ -2378,10 +2587,10 @@ export class ReinClient {
   /**
    * Delivers the events held while the subscribe was open.
    *
-   * `replayThrough` is the journal head the daemon served the subscribe at:
-   * envelopes at or below it are the replay (history), and anything above it
-   * arrived live after the daemon went live and must be treated as news. When
-   * the subscribe failed there is no boundary, so everything held is history.
+   * `replayThrough` is the final head to acknowledge. The first accepted
+   * subscribe determines where history ends, even when changing the followed
+   * threads required a second subscribe. Without a boundary a resume's held
+   * frames are history.
    *
    * `firstConnect` says the subscribe asked from the live edge
    * (`since_seq: null`). Nothing was replayed in that case, whatever boundary
@@ -2394,17 +2603,23 @@ export class ReinClient {
   private flushReplay(replayThrough: number | null, firstConnect = false): void {
     if (!this.replaying) return;
     this.replaying = false;
+    const historyThrough = this.supersededReplayThrough ?? replayThrough;
+    // A snapshot already advanced lastSeq to its head. Within the skipped
+    // gap only deliver notifications known to be live, once each. Leave
+    // transcript detail to the complete reload (ADR-094).
+    let deliveredThrough = this.snapshotRequired
+      ? (this.supersededReplayThrough ?? this.lastSeq)
+      : this.lastSeq;
     const pending = this.replayBuffer.splice(0).sort((left, right) => left.seq - right.seq);
     for (const envelope of pending) {
-      if (envelope.seq <= this.lastSeq) continue;
-      this.lastSeq = envelope.seq;
-      // Held frames on a resumed subscribe are history from before this client
-      // caught up. Tagging them is what lets the notifier tell a burst of old
-      // approvals from a live one. A first connect has no history to tell.
-      const isReplay =
-        !firstConnect && (replayThrough !== null ? envelope.seq <= replayThrough : true);
+      if (envelope.seq <= deliveredThrough) continue;
+      deliveredThrough = envelope.seq;
+      if (envelope.seq <= this.lastSeq && !isNotificationEvent(envelope.event)) continue;
+      this.lastSeq = Math.max(this.lastSeq, envelope.seq);
+      const isReplay = !firstConnect && (historyThrough === null || envelope.seq <= historyThrough);
       const replayed: EventEnvelope = {
-        ...envelope,
+        seq: envelope.seq,
+        event: envelope.event,
         ...(isReplay ? { replayed: true } : {}),
       };
       for (const listener of this.eventListeners) {
@@ -2434,10 +2649,49 @@ export class ReinClient {
     this.flushReplay(replayThrough, firstConnect);
   }
 
+  private applySubscribeResult(result: Extract<ServerFrame, { kind: "response" }>["result"]): void {
+    if ("Ok" in result) {
+      const answer = result.Ok;
+      if (answer.type === "subscribed") {
+        const head = answer.replay_through ?? 0;
+        // A head below the cursor asked from means this journal never
+        // issued that cursor: it was wiped or replaced. An older daemon
+        // says so only this way (it answers its own head); a newer one
+        // also sets `snapshot_required` for a client that can reload.
+        const behind = this.subscribeSince !== null && head < this.subscribeSince;
+        if (answer.snapshot_required || behind) {
+          // No history was sent. The reload covers the gap through this
+          // head. flushReplay preserves notifications from the live stream
+          // that a superseded subscribe already opened.
+          this.lastSeq = head;
+          this.ackSeq = head;
+          this.subscribeSince = null;
+          this.snapshotRequired = true;
+        }
+        this.finishSubscribe(answer.replay_through ?? null, true);
+      } else if (answer.type === "ack") {
+        // An older daemon acknowledges the subscribe without naming a
+        // boundary. A live-edge subscribe (`since_seq: null`) replayed
+        // nothing, so the held frames are news; a resumed one is history.
+        this.finishSubscribe(null, true);
+      } else {
+        // Any other successful answer is not a subscribe acceptance.
+        this.finishSubscribe(null, false);
+      }
+    } else {
+      // A refused subscribe has no boundary. Held frames cannot be the
+      // gap replay the daemon declined to send, so treat them as history.
+      this.finishSubscribe(null, false);
+    }
+  }
+
   private handleClose(code: number, reason: string, source?: ClientErrorSource): void {
     const wasOnline = this.handshaken;
     this.endSession();
     this.socketOpen = false;
+    this.helloSent = false;
+    this.holdingSubscribeFinish = false;
+    this.deferredSubscribeResult = null;
     this.transportDegraded = false;
     this.transport = null;
     this.stopLiveness();
@@ -2652,7 +2906,8 @@ export class ReinClient {
     const delay = options.immediate
       ? 0
       : options.relayRestart
-        ? Math.round(Math.random() * RELAY_RESTART_JITTER_MS)
+        ? RELAY_RESTART_MIN_JITTER_MS +
+          Math.round(Math.random() * (RELAY_RESTART_MAX_JITTER_MS - RELAY_RESTART_MIN_JITTER_MS))
         : this.retryDelay(maxAttempts);
     this.setSnapshot({
       status: "degraded",

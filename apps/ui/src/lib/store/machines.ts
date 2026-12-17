@@ -21,7 +21,8 @@ import type { HostSummary, MachineColor, ThreadSummary } from "@/gen";
 
 /**
  * `local` for this device's own way in, `machine:<id>` for a computer on the
- * account, `ssh:<id>` for one the desktop added over SSH (ADR-142).
+ * account, `ssh:<id>` for one the desktop added over SSH (ADR-142),
+ * `wsl:<distro>` for a WSL distribution reached directly over loopback (ADR-179).
  */
 export type MachineKey = string;
 
@@ -42,6 +43,16 @@ export function sshIdOf(key: MachineKey | null): string | null {
   return key?.startsWith("ssh:") ? key.slice("ssh:".length) : null;
 }
 
+/** A WSL distribution reached directly over loopback by the desktop (ADR-179). */
+export function wslMachineKey(distro: string): MachineKey {
+  return `wsl:${distro}`;
+}
+
+/** The distribution name of a direct WSL machine key, or null for any other key. */
+export function wslDistroOf(key: MachineKey | null): string | null {
+  return key?.startsWith("wsl:") ? key.slice("wsl:".length) : null;
+}
+
 /** The rein-connect machine id a key names, or null for this device's own way in. */
 export function machineIdOf(key: MachineKey | null): string | null {
   return key?.startsWith("machine:") ? key.slice("machine:".length) : null;
@@ -52,7 +63,7 @@ export type MachineInfo = {
   key: MachineKey;
   /** Connect's name for it; for `local`, the daemon's own host name once known. */
   name: string;
-  kind: "local" | "account" | "ssh";
+  kind: "local" | "account" | "ssh" | "wsl";
   /** The rein-connect machine id, when it has one. */
   machineId: string | null;
   /**

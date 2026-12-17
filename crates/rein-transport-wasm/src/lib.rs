@@ -178,6 +178,19 @@ impl Core {
         Ok(())
     }
 
+    fn prepare_upgrade_handshake(&mut self, index: usize, now: u64) -> Result<Vec<u8>, String> {
+        let path = self.path(index)?;
+        self.engine
+            .prepare_upgrade_handshake(path, now)
+            .map_err(|error| error.to_string())
+    }
+
+    fn seed_path_rtt(&mut self, index: usize, sample_ms: u32) -> Result<(), String> {
+        let path = self.path(index)?;
+        self.engine.seed_path_rtt(path, sample_ms);
+        Ok(())
+    }
+
     fn closed(&mut self, index: usize, reason: &str, now: u64) -> Result<(), String> {
         let path = self.path(index)?;
         let effects = self.engine.on_path_closed(path, now);
@@ -487,6 +500,31 @@ impl SecureTransport {
             .map_err(js_error)?;
         self.flush();
         Ok(())
+    }
+
+    /// Starts the plain `Noise_IK` handshake before dialing a direct WebSocket
+    /// and returns message 1 so browsers can piggyback it on `/secure?hs=<hex>`
+    /// (ADR-178). Callers still send the returned packet on `onopen` for 2.7.0
+    /// daemon compatibility; newer daemons consume `?hs` on upgrade and drop
+    /// the single byte-identical fallback frame.
+    pub fn prepare_upgrade_handshake(
+        &mut self,
+        index: u32,
+        now_ms: f64,
+    ) -> Result<js_sys::Uint8Array, JsError> {
+        let bytes = self
+            .core
+            .prepare_upgrade_handshake(index as usize, now_ms as u64)
+            .map_err(js_error)?;
+        Ok(js_sys::Uint8Array::from(bytes.as_slice()))
+    }
+
+    /// Seeds a path's initial smoothed RTT from an out-of-band estimate
+    /// (e.g. the browser `/secure?hs=` WebSocket upgrade span, ADR-178).
+    pub fn seed_path_rtt(&mut self, index: u32, sample_ms: u32) -> Result<(), JsError> {
+        self.core
+            .seed_path_rtt(index as usize, sample_ms)
+            .map_err(js_error)
     }
 
     /// Marks a socket as closed.

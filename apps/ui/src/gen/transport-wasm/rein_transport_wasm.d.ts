@@ -65,6 +65,14 @@ export class SecureTransport {
      */
     path_restarting(index: number, now_ms: number): void;
     /**
+     * Starts the plain `Noise_IK` handshake before dialing a direct WebSocket
+     * and returns message 1 so browsers can piggyback it on `/secure?hs=<hex>`
+     * (ADR-178). Callers still send the returned packet on `onopen` for 2.7.0
+     * daemon compatibility; newer daemons consume `?hs` on upgrade and drop
+     * the single byte-identical fallback frame.
+     */
+    prepare_upgrade_handshake(index: number, now_ms: number): Uint8Array;
+    /**
      * Feeds one binary packet received on a socket.
      */
     receive(index: number, bytes: Uint8Array | number[], now_ms: number): void;
@@ -82,6 +90,11 @@ export class SecureTransport {
      * The current resume token, when the daemon has issued one.
      */
     resume_token_hex(): string;
+    /**
+     * Seeds a path's initial smoothed RTT from an out-of-band estimate
+     * (e.g. the browser `/secure?hs=` WebSocket upgrade span, ADR-178).
+     */
+    seed_path_rtt(index: number, sample_ms: number): void;
     /**
      * Queues one application frame.
      */
@@ -173,10 +186,12 @@ export interface InitOutput {
     readonly securetransport_path_closed: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly securetransport_path_open: (a: number, b: number, c: number) => [number, number];
     readonly securetransport_path_restarting: (a: number, b: number, c: number) => [number, number];
+    readonly securetransport_prepare_upgrade_handshake: (a: number, b: number, c: number) => [number, number, number];
     readonly securetransport_receive: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly securetransport_redial_now: (a: number, b: number) => void;
     readonly securetransport_remove_path: (a: number, b: number, c: number) => [number, number];
     readonly securetransport_resume_token_hex: (a: number) => [number, number];
+    readonly securetransport_seed_path_rtt: (a: number, b: number, c: number) => [number, number];
     readonly securetransport_send: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly securetransport_start: (a: number, b: number) => [number, number];
     readonly securetransport_status_json: (a: number) => [number, number];

@@ -53,5 +53,10 @@
   "projects": {
     "title": "Projects",
     "lead": "Bring in the projects and recent conversations your agents already have on this computer."
+  },
+  "wsl": {
+    "title": "WSL distributions",
+    "lead": "Install rein headless in each WSL distribution so your Linux workspaces show up as their own computers.",
+    "installing": "Installing in WSL…"
   }
 }

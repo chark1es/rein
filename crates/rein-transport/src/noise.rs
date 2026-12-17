@@ -74,8 +74,19 @@ pub struct Handshake {
 }
 
 impl Handshake {
-    /// Builds an initiator and produces handshake message 1.
+    /// Builds an initiator and produces handshake message 1 with an empty payload.
     pub fn start_initiator(config: &HandshakeConfig<'_>) -> Result<(Self, Vec<u8>), NoiseError> {
+        Self::start_initiator_with_payload(config, &[])
+    }
+
+    /// Builds an initiator and produces handshake message 1 carrying `payload`.
+    ///
+    /// Callers must pass an empty payload for `IKpsk2`, where message 1 does
+    /// not yet mix the pairing secret in.
+    pub fn start_initiator_with_payload(
+        config: &HandshakeConfig<'_>,
+        payload: &[u8],
+    ) -> Result<(Self, Vec<u8>), NoiseError> {
         let expected = *config
             .remote_static
             .ok_or(NoiseError::MissingRemoteStatic)?;
@@ -104,7 +115,7 @@ impl Handshake {
         let mut state = builder.build_initiator().map_err(noise_error)?;
         let mut message = vec![0u8; 65_535];
         let written = state
-            .write_message(&[], &mut message)
+            .write_message(payload, &mut message)
             .map_err(noise_error)?;
         message.truncate(written);
         Ok((
@@ -146,12 +157,15 @@ impl Handshake {
         })
     }
 
-    /// Consumes one handshake message and returns the reply to send, if any.
-    pub fn read(&mut self, message: &[u8]) -> Result<Option<Vec<u8>>, NoiseError> {
+    /// Consumes one handshake message and returns the decrypted payload without
+    /// writing a reply. Call [`Self::write_reply`] when it is this side's turn.
+    pub fn read_payload(&mut self, message: &[u8]) -> Result<Vec<u8>, NoiseError> {
         let mut payload = vec![0u8; 65_535];
-        self.state
+        let len = self
+            .state
             .read_message(message, &mut payload)
             .map_err(|error| NoiseError::Handshake(format!("{error}")))?;
+        payload.truncate(len);
         if !self.initiator && self.expected_remote.is_none() {
             let remote = self
                 .state
@@ -164,17 +178,28 @@ impl Handshake {
             key.copy_from_slice(remote);
             self.expected_remote = Some(key);
         }
+        Ok(payload)
+    }
+
+    /// Writes the next handshake reply carrying `payload`, if it is this side's turn.
+    pub fn write_reply(&mut self, payload: &[u8]) -> Result<Option<Vec<u8>>, NoiseError> {
         if !self.state.is_handshake_finished() && self.state.is_my_turn() {
             let mut reply = vec![0u8; 65_535];
             let written = self
                 .state
-                .write_message(&[], &mut reply)
+                .write_message(payload, &mut reply)
                 .map_err(noise_error)?;
             reply.truncate(written);
             Ok(Some(reply))
         } else {
             Ok(None)
         }
+    }
+
+    /// Consumes one handshake message and returns the reply to send, if any.
+    pub fn read(&mut self, message: &[u8]) -> Result<Option<Vec<u8>>, NoiseError> {
+        let _ = self.read_payload(message)?;
+        self.write_reply(&[])
     }
 
     /// Whether both sides have completed the handshake.

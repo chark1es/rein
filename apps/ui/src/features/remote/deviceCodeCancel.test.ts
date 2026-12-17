@@ -36,6 +36,7 @@ vi.mock("./connect", async (original) => ({
   }),
 }));
 
+import { pollDeviceGrant, startDeviceGrant } from "./connect";
 import { cancelLogin, getRemoteState, signInWithDeviceCode } from "./remoteStore";
 
 const APPROVED = {
@@ -78,5 +79,58 @@ describe("cancelling a device-code sign-in", () => {
     expect(state.user).toBeNull();
     expect(state.phase).toBe("signed_out");
     expect(grant.polls).toBe(1);
+  });
+
+  it("ignores a slow startDeviceGrant that resolves after cancel", async () => {
+    type StartResp = Awaited<ReturnType<typeof startDeviceGrant>>;
+    const gate: { resolve: ((value: StartResp) => void) | null } = { resolve: null };
+    vi.mocked(startDeviceGrant).mockImplementationOnce(
+      () =>
+        new Promise<StartResp>((resolve) => {
+          gate.resolve = resolve;
+        }),
+    );
+    const pending = signInWithDeviceCode("orbit");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(gate.resolve).not.toBeNull();
+    cancelLogin();
+    gate.resolve?.({
+      grant_id: "grant_late",
+      user_code: "LATE-CODE",
+      verification_uri: "https://id.example/device",
+      verification_uri_complete: "https://id.example/device?user_code=LATE-CODE",
+      expires_in: 600n,
+      interval: 1n,
+    });
+    expect(await pending).toBeNull();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(getRemoteState().login).toBeNull();
+    expect(getRemoteState().phase).toBe("signed_out");
+    expect(grant.polls).toBe(0);
+  });
+
+  it("retries transient poll errors and clears login on terminal poll failure", async () => {
+    vi.mocked(pollDeviceGrant)
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      .mockRejectedValueOnce(Object.assign(new Error("unavailable"), { status: 503 }))
+      .mockRejectedValueOnce(Object.assign(new Error("bad grant"), { status: 400 }));
+    await signInWithDeviceCode("orbit");
+    expect(getRemoteState().login?.grantId).toBe("grant_1");
+
+    // First poll: network error -> stays waiting for retry (backoff to 2s)
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(getRemoteState().login?.grantId).toBe("grant_1");
+    expect(getRemoteState().phase).toBe("signing_in");
+
+    // Second poll: 503 -> stays waiting for retry (backoff to 4s)
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(getRemoteState().login?.grantId).toBe("grant_1");
+    expect(getRemoteState().phase).toBe("signing_in");
+
+    // Third poll: terminal 400 -> surfaces error AND clears login so UI leaves DeviceCodePanel
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(getRemoteState().phase).toBe("error");
+    expect(getRemoteState().login).toBeNull();
+    expect(getRemoteState().busy).toBeNull();
   });
 });

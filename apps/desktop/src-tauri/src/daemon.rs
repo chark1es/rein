@@ -27,16 +27,9 @@ use crate::takeover::{self, Takeover};
 /// The local daemon's loopback port (`reind serve` default).
 pub const LOCAL_PORT: u16 = 47800;
 
-/// The loopback port requested from a daemon running inside WSL.
-///
-/// WSL2 forwards loopback listeners to Windows, so this is reachable as
-/// `127.0.0.1:47801` without a proxy.
-#[cfg(windows)]
-pub const WSL_PORT: u16 = 47801;
-
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(800);
 const START_TIMEOUT: Duration = Duration::from_secs(10);
-const POLL_INTERVAL: Duration = Duration::from_millis(150);
+const START_POLL_STEPS_MS: [u64; 4] = [15, 30, 50, 100];
 
 /// One daemon host the desktop shell can connect to.
 #[derive(Clone, Debug, Serialize)]
@@ -83,6 +76,11 @@ pub struct DaemonState {
     /// Set once this launch has looked at a daemon it did not start
     /// (`takeover`, ADR-099).
     takeover_checked: AtomicBool,
+    /// Woken when the bundled sidecar announces `ToShell::Ready` on its
+    /// control channel or exits (ADR-178).
+    ready_notify: Arc<tokio::sync::Notify>,
+    /// Bound port announced by the latest `ToShell::Ready` from our sidecar.
+    ready_port: Mutex<Option<u16>>,
 }
 
 /// The daemon process this shell spawned.
@@ -382,12 +380,22 @@ impl shutdown::UpdateStop for LiveUpdateStop<'_> {
 
 /// Starts the sidecar again after a failed update install stopped it.
 pub async fn restart_after_failed_install(app: &AppHandle) -> bool {
+    if crate::wsl::is_wsl_only_active(app) {
+        return true;
+    }
     app.state::<DaemonState>().allow_respawn();
     ensure_local(app).await
 }
 
 /// Builds the local endpoint, starting the sidecar when nothing answers.
+///
+/// When WSL-only mode is enabled and available (ADR-179), the chosen WSL
+/// distribution's `reind` serves as this computer and the Windows sidecar
+/// never starts.
 pub async fn local_endpoint(app: &AppHandle) -> DaemonEndpoint {
+    if let Some(wsl_primary) = crate::wsl::primary_endpoint(app).await {
+        return wsl_primary;
+    }
     let online = ensure_local(app).await;
     let token = local_token(app).await.unwrap_or_default();
     DaemonEndpoint {
@@ -400,48 +408,10 @@ pub async fn local_endpoint(app: &AppHandle) -> DaemonEndpoint {
     }
 }
 
-/// Lists WSL hosts and, when `activate` names one, starts its daemon.
-#[cfg(windows)]
-pub async fn wsl_endpoints(activate: Option<&str>) -> Vec<DaemonEndpoint> {
-    let mut endpoints = Vec::new();
-
-    for distro in platform::wsl_distros() {
-        let probe = distro.clone();
-        let token = tauri::async_runtime::spawn_blocking(move || {
-            platform::wsl_output(&probe, &["reind", "token"]).or_else(|| {
-                platform::wsl_output(&probe, &[crate::legacy::LEGACY_DAEMON_BINARY, "token"])
-            })
-        })
-        .await
-        .ok()
-        .flatten();
-
-        let mut online = is_healthy(WSL_PORT);
-        if !online
-            && activate == Some(distro.as_str())
-            && platform::start_wsl_daemon(&distro, WSL_PORT)
-        {
-            diagnostics::info(&format!("starting reind inside WSL distribution {distro}"));
-            online = wait_for_health(WSL_PORT, START_TIMEOUT).await;
-        }
-
-        endpoints.push(DaemonEndpoint {
-            kind: EndpointKind::Wsl,
-            host_label: distro.clone(),
-            ws_url: ws_url(WSL_PORT),
-            token: token.unwrap_or_default(),
-            online,
-            distro: Some(distro),
-        });
-    }
-
-    endpoints
-}
-
-/// No WSL hosts outside Windows.
-#[cfg(not(windows))]
-pub async fn wsl_endpoints(_activate: Option<&str>) -> Vec<DaemonEndpoint> {
-    Vec::new()
+/// Lists WSL hosts (each on its own dedicated loopback port, ADR-179) and,
+/// when `activate` names one, installs/starts its daemon.
+pub async fn wsl_endpoints(app: &AppHandle, activate: Option<&str>) -> Vec<DaemonEndpoint> {
+    crate::wsl::wsl_endpoints(app, activate).await
 }
 
 /// Loads the UI with the chosen endpoint.
@@ -481,6 +451,7 @@ pub async fn bootstrap(app: AppHandle) {
         diagnostics::warn(&format!("could not show the main window: {error}"));
     }
     let _ = window.set_focus();
+    crate::wsl::spawn_background_reconcile(app);
 }
 
 /// Ensures something answers on the local daemon port.
@@ -489,10 +460,23 @@ pub async fn bootstrap(app: AppHandle) {
 /// down held the data directory) is started again after a short backoff, a
 /// bounded number of times ([`SpawnAttempts`]).
 async fn ensure_local(app: &AppHandle) -> bool {
-    take_over_leftovers(app).await;
+    let mut port_state = take_over_leftovers(app).await;
     loop {
-        if is_healthy(LOCAL_PORT) {
-            return true;
+        match port_state {
+            PortState::AlreadyHealthy => return true,
+            PortState::NotListening => {
+                // `take_over_leftovers` just saw ECONNREFUSED on the loopback
+                // port; skip a duplicate `/healthz` probe before spawning.
+                port_state = PortState::CheckAgain;
+            }
+            PortState::CheckAgain => {
+                let healthy = tauri::async_runtime::spawn_blocking(|| is_healthy(LOCAL_PORT))
+                    .await
+                    .unwrap_or(false);
+                if healthy {
+                    return true;
+                }
+            }
         }
         let Some(launch) = launch_local(app).await else {
             return false;
@@ -537,43 +521,81 @@ const TAKEOVER_HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
 /// How often a busy leftover is asked whether its turns finished.
 const TAKEOVER_IDLE_POLL: Duration = Duration::from_secs(15);
 
+/// What the single startup probe observed on [`LOCAL_PORT`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PortState {
+    /// A healthy daemon is already answering and was kept.
+    AlreadyHealthy,
+    /// Nothing was listening (`ECONNREFUSED`), so we can spawn immediately.
+    NotListening,
+    /// Caller should run a normal health check.
+    CheckAgain,
+}
+
+struct TakeoverOutcome {
+    deferred: Option<u32>,
+    port_state: PortState,
+}
+
 /// Once per launch, before the first start: a daemon that runs this
 /// install's bundled binary but that this launch did not start is replaced
 /// by this app's own, like T3 Code does with a backend an earlier desktop
 /// left (ADR-099). Never while turns run: then it waits for them in the
 /// background and uses the old daemon meanwhile.
-async fn take_over_leftovers(app: &AppHandle) {
+async fn take_over_leftovers(app: &AppHandle) -> PortState {
     if app
         .state::<DaemonState>()
         .takeover_checked
         .swap(true, Ordering::SeqCst)
     {
-        return;
+        return PortState::CheckAgain;
     }
     let handle = app.clone();
-    let deferred = tauri::async_runtime::spawn_blocking(move || check_takeover(&handle))
+    let outcome = tauri::async_runtime::spawn_blocking(move || check_takeover(&handle))
         .await
         .ok()
-        .flatten();
-    if let Some(silent_polls) = deferred {
+        .unwrap_or(TakeoverOutcome {
+            deferred: None,
+            port_state: PortState::CheckAgain,
+        });
+    if let Some(silent_polls) = outcome.deferred {
         let handle = app.clone();
         tauri::async_runtime::spawn(replace_when_idle(handle, silent_polls));
     }
+    outcome.port_state
 }
 
 /// Decides about the daemon that holds the port, and replaces it now when
-/// that is the decision. `Some(silent polls so far)` when the replacement
-/// waits: for running turns, or for a silent leftover to answer.
-fn check_takeover(app: &AppHandle) -> Option<u32> {
+/// that is the decision. `deferred` is `Some(silent polls so far)` when the
+/// replacement waits: for running turns, or for a silent leftover to answer.
+fn check_takeover(app: &AppHandle) -> TakeoverOutcome {
     if !app.state::<Quitting>().may_spawn_sidecar() {
-        return None;
+        return TakeoverOutcome {
+            deferred: None,
+            port_state: PortState::CheckAgain,
+        };
     }
-    let health = read_health(LOCAL_PORT, TAKEOVER_HEALTH_TIMEOUT);
-    if health.is_none() && !port_held(LOCAL_PORT) {
-        // Nothing holds the port: the normal start runs this app's own.
-        return None;
-    }
-    let identity = bundled_identity()?;
+    let health = match probe_health(LOCAL_PORT, TAKEOVER_HEALTH_TIMEOUT) {
+        HealthProbe::NotListening => {
+            // Nothing holds the port: skip redundant probes and start our own.
+            return TakeoverOutcome {
+                deferred: None,
+                port_state: PortState::NotListening,
+            };
+        }
+        HealthProbe::ConnectedSilent => None,
+        HealthProbe::Healthy(health) => Some(health),
+    };
+    let Some(identity) = bundled_identity() else {
+        return TakeoverOutcome {
+            deferred: None,
+            port_state: if health.is_some() {
+                PortState::AlreadyHealthy
+            } else {
+                PortState::CheckAgain
+            },
+        };
+    };
     // Found by executable, so a leftover that does not answer still counts.
     let leftovers = match find_leftovers(app, &identity) {
         Ok(leftovers) => leftovers,
@@ -582,7 +604,14 @@ fn check_takeover(app: &AppHandle) -> Option<u32> {
                 "could not look for a reind left by an earlier launch ({error}); \
                  using the daemon on the local port as it is"
             ));
-            return None;
+            return TakeoverOutcome {
+                deferred: None,
+                port_state: if health.is_some() {
+                    PortState::AlreadyHealthy
+                } else {
+                    PortState::CheckAgain
+                },
+            };
         }
     };
     let version = app.package_info().version.to_string();
@@ -596,23 +625,39 @@ fn check_takeover(app: &AppHandle) -> Option<u32> {
                 "a daemon holds the local port but does not answer, and it is not this \
                  install's; it is left running",
             );
-            None
+            TakeoverOutcome {
+                deferred: None,
+                port_state: PortState::CheckAgain,
+            }
         }
-        Takeover::Keep => None,
+        Takeover::Keep => TakeoverOutcome {
+            deferred: None,
+            port_state: PortState::AlreadyHealthy,
+        },
         Takeover::Foreign { version: theirs } => {
             diagnostics::warn(&format!(
                 "the daemon on the local port is reind {} from another install, not this \
                  app's {version}; it is left running",
                 theirs.as_deref().unwrap_or("of an unknown version")
             ));
-            None
+            TakeoverOutcome {
+                deferred: None,
+                port_state: if health.is_some() {
+                    PortState::AlreadyHealthy
+                } else {
+                    PortState::CheckAgain
+                },
+            }
         }
         Takeover::Replace => {
             diagnostics::info(&format!(
                 "replacing reind {theirs} left by an earlier launch with this app's {version}"
             ));
             stop_leftovers(&identity, &leftovers);
-            None
+            TakeoverOutcome {
+                deferred: None,
+                port_state: PortState::CheckAgain,
+            }
         }
         Takeover::ReplaceWhenIdle {
             active_turns: Some(active_turns),
@@ -621,14 +666,20 @@ fn check_takeover(app: &AppHandle) -> Option<u32> {
                 "reind {theirs} left by an earlier launch runs {active_turns} turn(s); it \
                  is replaced with this app's {version} once they finish"
             ));
-            Some(0)
+            TakeoverOutcome {
+                deferred: Some(0),
+                port_state: PortState::AlreadyHealthy,
+            }
         }
         Takeover::ReplaceWhenIdle { active_turns: None } => {
             diagnostics::info(&format!(
                 "reind left by an earlier launch holds the local port but does not answer; \
                  it is replaced with this app's {version} if it stays silent"
             ));
-            Some(1)
+            TakeoverOutcome {
+                deferred: Some(1),
+                port_state: PortState::CheckAgain,
+            }
         }
     }
 }
@@ -650,9 +701,11 @@ fn replace_when_idle(
                 return;
             }
             let (health, held) = tauri::async_runtime::spawn_blocking(|| {
-                let health = read_health(LOCAL_PORT, TAKEOVER_HEALTH_TIMEOUT);
-                let held = health.is_some() || port_held(LOCAL_PORT);
-                (health, held)
+                match probe_health(LOCAL_PORT, TAKEOVER_HEALTH_TIMEOUT) {
+                    HealthProbe::NotListening => (None, false),
+                    HealthProbe::ConnectedSilent => (None, true),
+                    HealthProbe::Healthy(health) => (Some(health), true),
+                }
             })
             .await
             .unwrap_or((None, true));
@@ -713,11 +766,12 @@ fn find_leftovers(app: &AppHandle, identity: &leftovers::Identity) -> Result<Vec
     }
 }
 
-/// Whether anything accepts a connection on a loopback port, answering or
-/// not.
-fn port_held(port: u16) -> bool {
-    let address = SocketAddr::from(([127, 0, 0, 1], port));
-    TcpStream::connect_timeout(&address, HEALTH_TIMEOUT).is_ok()
+/// Outcome of one TCP + HTTP `/healthz` probe. Distinguishing a refused
+/// connect from a silent listener avoids a second `port_held` dial.
+enum HealthProbe {
+    NotListening,
+    ConnectedSilent,
+    Healthy(takeover::Health),
 }
 
 /// Stops each leftover, gracefully where the platform allows, and waits for
@@ -740,19 +794,26 @@ fn stop_leftovers(identity: &leftovers::Identity, pids: &[u32]) {
 }
 
 /// What `/healthz` on a loopback port reports, each step bounded by
-/// `timeout`.
-fn read_health(port: u16, timeout: Duration) -> Option<takeover::Health> {
+/// `timeout`, in a single TCP connection.
+fn probe_health(port: u16, timeout: Duration) -> HealthProbe {
     let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&address, timeout).ok()?;
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, timeout) else {
+        return HealthProbe::NotListening;
+    };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let request =
         format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-    stream.write_all(request.as_bytes()).ok()?;
+    if stream.write_all(request.as_bytes()).is_err() {
+        return HealthProbe::ConnectedSilent;
+    }
     // The answer is a few hundred bytes; cap it anyway.
     let mut response = Vec::new();
     let _ = stream.take(64 * 1024).read_to_end(&mut response);
-    takeover::parse_health(&String::from_utf8_lossy(&response))
+    match takeover::parse_health(&String::from_utf8_lossy(&response)) {
+        Some(health) => HealthProbe::Healthy(health),
+        None => HealthProbe::ConnectedSilent,
+    }
 }
 
 /// What a launch attempt did.
@@ -803,17 +864,27 @@ async fn launch_local(app: &AppHandle) -> Option<Launch> {
     .flatten()
 }
 
-/// Waits for the port to answer, giving up early when our sidecar exits.
+/// Waits for the daemon to announce `ToShell::Ready` on its control channel or
+/// answer `/healthz` (fallback for older daemons), giving up immediately when
+/// our sidecar exits (ADR-178).
 async fn wait_for_start(app: &AppHandle, launch: Launch) -> Start {
     if launch == Launch::Failed {
         return Start::Exited;
     }
+    let state = app.state::<DaemonState>();
+    let notify = Arc::clone(&state.ready_notify);
     let deadline = Instant::now() + START_TIMEOUT;
+    let mut poll_step: usize = 0;
     loop {
-        if is_healthy(LOCAL_PORT) {
+        // Register the wake-up before checking state so a `Ready` or exit
+        // signal arriving in between is never missed.
+        let mut notified = std::pin::pin!(notify.notified());
+        notified.as_mut().enable();
+
+        if *lock(&state.ready_port) == Some(LOCAL_PORT) {
             return Start::Healthy;
         }
-        let exited = lock(&app.state::<DaemonState>().sidecar)
+        let exited = lock(&state.sidecar)
             .as_ref()
             .is_some_and(StopTarget::has_exited);
         if exited {
@@ -822,7 +893,25 @@ async fn wait_for_start(app: &AppHandle, launch: Launch) -> Start {
         if Instant::now() >= deadline {
             return Start::TimedOut;
         }
-        tokio::time::sleep(POLL_INTERVAL).await;
+        let delay = Duration::from_millis(
+            START_POLL_STEPS_MS[poll_step.min(START_POLL_STEPS_MS.len() - 1)],
+        );
+        poll_step = poll_step.saturating_add(1);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if tokio::time::timeout(delay.min(remaining), notified)
+            .await
+            .is_err()
+        {
+            if *lock(&state.ready_port) == Some(LOCAL_PORT) {
+                return Start::Healthy;
+            }
+            let healthy = tauri::async_runtime::spawn_blocking(|| is_healthy(LOCAL_PORT))
+                .await
+                .unwrap_or(false);
+            if healthy {
+                return Start::Healthy;
+            }
+        }
     }
 }
 
@@ -858,6 +947,7 @@ fn settle_local(
 /// Synchronous, and does not register the child: the caller settles it
 /// under the spawn gate.
 fn spawn_local(app: &AppHandle) -> Result<Sidecar, String> {
+    *lock(&app.state::<DaemonState>().ready_port) = None;
     let shell = app.shell();
     let sidecar = shell
         .sidecar("reind")
@@ -947,7 +1037,17 @@ async fn drain(
             CommandEvent::Stdout(line) if crate::control::is_control(&line) => {
                 // In order: each line is admitted before the next is read.
                 if let Some(message) = crate::control::decode(&line) {
-                    crate::remote_updates::receive(&app, message);
+                    match message {
+                        crate::control::ToShell::Ready { port, journal_id } => {
+                            let state = app.state::<DaemonState>();
+                            *lock(&state.ready_port) = Some(port);
+                            if let Some(id) = journal_id.as_deref().and_then(parse_journal_id) {
+                                *lock(&state.local_journal) = Some(id);
+                            }
+                            state.ready_notify.notify_waiters();
+                        }
+                        other => crate::remote_updates::receive(&app, other),
+                    }
                 }
             }
             CommandEvent::Stdout(line) => {
@@ -961,6 +1061,7 @@ async fn drain(
             }
             CommandEvent::Terminated(payload) => {
                 exited.store(true, Ordering::SeqCst);
+                app.state::<DaemonState>().ready_notify.notify_waiters();
                 diagnostics::info(&format!("bundled reind exited (code {:?})", payload.code));
                 return;
             }
@@ -968,22 +1069,30 @@ async fn drain(
         }
     }
     exited.store(true, Ordering::SeqCst);
+    app.state::<DaemonState>().ready_notify.notify_waiters();
 }
 
 /// How long `reind token` may run. It reads a file; a stop waits on it.
 const TOKEN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Reads the local access token through `reind token`, caching it for the
-/// lifetime of the shell.
+/// Reads the local access token directly from `<data_dir>/access_token` when
+/// available, falling back to `reind token` only if the file is missing or
+/// unreadable, and caches it for the lifetime of the shell (ADR-178).
 ///
 /// Running `reind token` launches the bundled binary, which on Windows locks
-/// `reind.exe` like the sidecar does. So it goes through the spawn gate and
-/// never runs once a quit or an update's handoff has begun: then this is the
-/// cached token or `None`.
+/// `reind.exe` like the sidecar does. Reading the file directly avoids a cold
+/// subprocess spawn; the fallback still goes through the spawn gate.
 async fn local_token(app: &AppHandle) -> Option<String> {
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = handle.state::<DaemonState>();
+        if let Some(cached) = lock(&state.local_token).clone() {
+            return Some(cached);
+        }
+        if let Some(token) = read_local_token_file() {
+            *lock(&state.local_token) = Some(token.clone());
+            return Some(token);
+        }
         let quitting = handle.state::<Quitting>();
         lifecycle::cached_or_launch(&state.local_token, &state.spawn_gate, &quitting, || {
             run_token(&handle, Instant::now() + TOKEN_TIMEOUT)
@@ -992,6 +1101,24 @@ async fn local_token(app: &AppHandle) -> Option<String> {
     .await
     .ok()
     .flatten()
+}
+
+/// Reads `<data_dir>/access_token` matching `rein-daemon::config::default_data_dir`.
+fn read_local_token_file() -> Option<String> {
+    if let Some(explicit) = std::env::var_os("REIN_DATA_DIR")
+        .or_else(|| std::env::var_os("H4RN_DATA_DIR"))
+        .filter(|value| !value.is_empty())
+    {
+        return read_token_from_dir(std::path::Path::new(&explicit));
+    }
+    let base = dirs::data_dir()?;
+    read_token_from_dir(&base.join("rein")).or_else(|| read_token_from_dir(&base.join("h4rn")))
+}
+
+fn read_token_from_dir(dir: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read_to_string(dir.join("access_token")).ok()?;
+    let token = raw.trim().to_owned();
+    (!token.is_empty()).then_some(token)
 }
 
 /// Runs `reind token`, the bundled sidecar first, then `reind` (or a 1.x
@@ -1027,6 +1154,9 @@ fn run_token(app: &AppHandle, deadline: Instant) -> Option<String> {
 /// the daemon's data folder was reset. `None` while there is no journal, or it
 /// cannot be read.
 pub async fn local_journal_id(app: &AppHandle, seen: Option<String>) -> Option<String> {
+    if crate::wsl::is_wsl_only_active(app) {
+        return crate::wsl::primary_journal_id(app).await;
+    }
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = handle.state::<DaemonState>();
@@ -1104,22 +1234,9 @@ fn answers_within(port: u16, timeout: Duration) -> bool {
     }
 }
 
-#[cfg(windows)]
-async fn wait_for_health(port: u16, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if is_healthy(port) {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(POLL_INTERVAL).await;
-    }
-}
-
-/// Builds `index.html?daemon=<ws_url>&token=<token>` on top of the shell's own
-/// origin, so the UI keeps loading from `frontendDist` and keeps its CSP.
+/// Builds `index.html?daemon=<ws_url>&token=<token>[&wsl_primary=<distro>]` on
+/// top of the shell's own origin, so the UI keeps loading from `frontendDist`
+/// and keeps its CSP.
 fn ui_url(app: &AppHandle, view: &Webview, endpoint: &DaemonEndpoint) -> tauri::Url {
     let mut url = base_url(app, view);
     // Keep the root path: the UI's router treats `/` as the inbox and would
@@ -1128,16 +1245,21 @@ fn ui_url(app: &AppHandle, view: &Webview, endpoint: &DaemonEndpoint) -> tauri::
     if url.path().is_empty() {
         url.set_path("/");
     }
+    apply_endpoint_query(&mut url, endpoint);
+    url
+}
+
+fn apply_endpoint_query(url: &mut tauri::Url, endpoint: &DaemonEndpoint) {
     url.set_query(None);
     url.set_fragment(None);
-    {
-        let mut query = url.query_pairs_mut();
-        query.append_pair("daemon", &endpoint.ws_url);
-        if !endpoint.token.is_empty() {
-            query.append_pair("token", &endpoint.token);
-        }
+    let mut query = url.query_pairs_mut();
+    query.append_pair("daemon", &endpoint.ws_url);
+    if !endpoint.token.is_empty() {
+        query.append_pair("token", &endpoint.token);
     }
-    url
+    if let Some(distro) = endpoint.distro.as_deref().filter(|d| !d.is_empty()) {
+        query.append_pair("wsl_primary", distro);
+    }
 }
 
 fn base_url(app: &AppHandle, view: &Webview) -> tauri::Url {
@@ -1189,15 +1311,55 @@ mod tests {
         assert_eq!(parse_journal_id(&format!("jrn_{}", "a".repeat(200))), None);
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn wsl_websocket_url_uses_the_wsl_port() {
-        assert_eq!(ws_url(WSL_PORT), "ws://127.0.0.1:47801/ws");
-    }
-
     #[test]
     fn health_check_rejects_a_closed_port() {
         // Port 9 (discard) is not a daemon; connection refused, not a panic.
         assert!(!is_healthy(9));
+        assert!(matches!(
+            probe_health(9, Duration::from_millis(50)),
+            HealthProbe::NotListening
+        ));
+    }
+
+    #[test]
+    fn read_token_from_dir_reads_and_trims_access_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(read_token_from_dir(dir.path()), None);
+        std::fs::write(dir.path().join("access_token"), "  tok_abc123 \n").expect("write");
+        assert_eq!(
+            read_token_from_dir(dir.path()).as_deref(),
+            Some("tok_abc123")
+        );
+        std::fs::write(dir.path().join("access_token"), "   \n").expect("write blank");
+        assert_eq!(read_token_from_dir(dir.path()), None);
+    }
+
+    #[test]
+    fn apply_endpoint_query_carries_wsl_primary_when_present() {
+        let mut url = tauri::Url::parse("http://tauri.localhost/").expect("url");
+        let wsl_ep = DaemonEndpoint {
+            kind: EndpointKind::Local,
+            host_label: "Ubuntu (WSL)".into(),
+            ws_url: "ws://127.0.0.1:47801/ws".into(),
+            token: "tok-wsl".into(),
+            online: true,
+            distro: Some("Ubuntu".into()),
+        };
+        apply_endpoint_query(&mut url, &wsl_ep);
+        let pairs: std::collections::BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(
+            pairs.get("daemon").map(String::as_str),
+            Some("ws://127.0.0.1:47801/ws")
+        );
+        assert_eq!(pairs.get("token").map(String::as_str), Some("tok-wsl"));
+        assert_eq!(pairs.get("wsl_primary").map(String::as_str), Some("Ubuntu"));
+
+        let local_ep = DaemonEndpoint {
+            distro: None,
+            ..wsl_ep
+        };
+        apply_endpoint_query(&mut url, &local_ep);
+        let pairs: std::collections::BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+        assert!(!pairs.contains_key("wsl_primary"));
     }
 }
