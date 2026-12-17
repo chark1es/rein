@@ -89,7 +89,7 @@ impl ScriptOutput {
 pub struct HealthInfo {
     pub version: String,
     pub active_turns: u64,
-    pub running_installs: u64,
+    pub running_installs: Option<u64>,
     pub uptime_ms: u64,
 }
 
@@ -141,10 +141,7 @@ fn health_from_json(parsed: &serde_json::Value) -> Option<HealthInfo> {
     let active_turns = parsed.get("active_turns")?.as_u64()?;
     // A legacy daemon without an install count can serve connections, but
     // cannot prove that it is safe to interrupt an installation.
-    let running_installs = parsed
-        .get("running_installs")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(u64::MAX);
+    let running_installs = parsed.get("running_installs").and_then(|v| v.as_u64());
     let uptime_ms = parsed.get("uptime_ms")?.as_u64()?;
     Some(HealthInfo {
         version,
@@ -197,11 +194,14 @@ pub fn parse_loopback_proof_response(
     let Some(resp_proof) = parsed.get("proof").and_then(|v| v.as_str()) else {
         return ProofOutcome::Failed;
     };
+    let Some(installs) = health.running_installs else {
+        return ProofOutcome::Failed;
+    };
     let expected = hmac_sha256_hex(
         expected_token.as_bytes(),
         format!(
             "rein-loopback-proof-v1:{nonce}:{expected_journal_id}:{}:{}:{}:{}",
-            health.version, health.active_turns, health.running_installs, health.uptime_ms
+            health.version, health.active_turns, installs, health.uptime_ms
         )
         .as_bytes(),
     );
@@ -891,11 +891,17 @@ mod tests {
             Some(HealthInfo {
                 version: "2.7.0".into(),
                 active_turns: 1,
-                running_installs: 2,
+                running_installs: Some(2),
                 uptime_ms: 4200,
             })
         );
 
+        let legacy = ok.replace("\"running_installs\":2,", "");
+        assert_eq!(
+            parse_healthz_response(&legacy).unwrap().running_installs,
+            None
+        );
+        assert!(parse_healthz_response(&ok.replace("\"active_turns\":1,", "")).is_none());
         let wrong_service = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html>ok</html>";
         assert_eq!(parse_healthz_response(wrong_service), None);
 
@@ -922,7 +928,7 @@ mod tests {
             ProofOutcome::Verified(HealthInfo {
                 version: "2.7.0".into(),
                 active_turns: 0,
-                running_installs: 0,
+                running_installs: Some(0),
                 uptime_ms: 500,
             })
         );

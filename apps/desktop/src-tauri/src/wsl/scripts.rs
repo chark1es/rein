@@ -98,42 +98,30 @@ impl DistroProbe {
     }
 }
 
-/// Shared POSIX `/proc` owner inspection snippet (isolated to this distro's PID
-/// namespace, exact `argv[0]` basename `reind|h4rnd`, matching `socket:[inode]`
-/// on `127.0.0.1:<port>`, plus `/proc/<pid>/stat` start ticks and `exe`).
+/// Locate the installed executable and its exact loopback listener in the
+/// distro PID namespace. Failure to inspect the TCP table is inconclusive.
 fn proc_owner_check_snippet(port: u16) -> String {
     format!(
-        "port={port}\n\
-         hex_port=$(printf '%04X' \"$port\")\n\
-         listen_pid=\"\"\n\
-         listen_ticks=\"\"\n\
-         listen_exe=\"\"\n\
-         # Verify via /proc (always available in WSL2, isolated to this distro's PID namespace).\n\
-         inodes=\"$(awk -v hp=\"$hex_port\" '$4==\"0A\" && ($2==(\"0100007F:\" hp) || $2==(\"00000000:\" hp)) {{ print $10 }}' /proc/net/tcp 2>/dev/null || true)\"\n\
-         if [ -n \"$inodes\" ]; then\n\
-           for p in /proc/[0-9]*; do\n\
-             pid=\"${{p#/proc/}}\"\n\
-             argv0=\"$(tr '\\0' '\\n' < \"$p/cmdline\" 2>/dev/null | head -n 1 || true)\"\n\
-             base=\"${{argv0##*/}}\"\n\
-             case \"$base\" in\n\
-               reind|h4rnd) ;;\n\
-               *) continue ;;\n\
-             esac\n\
-             for ino in $inodes; do\n\
-               if ls -l \"$p/fd\" 2>/dev/null | grep -Fq \"socket:[$ino]\"; then\n\
-                 listen_pid=\"$pid\"\n\
-                 listen_ticks=\"$(awk '{{ sub(/^.*\\) /, \"\"); print $20 }}' \"$p/stat\" 2>/dev/null || true)\"\n\
-                 raw_exe=\"$(readlink \"$p/exe\" 2>/dev/null || true)\"\n\
-                 listen_exe=\"${{raw_exe% (deleted)}}\"\n\
-                 break\n\
-               fi\n\
-             done\n\
-             [ -n \"$listen_pid\" ] && break\n\
-           done\n\
-         fi\n\
-         printf 'listening_pid=%s\\n' \"$listen_pid\"\n\
-         printf 'listening_start_ticks=%s\\n' \"$listen_ticks\"\n\
-         printf 'listening_exe=%s\\n' \"$listen_exe\"\n"
+        r#"port={port}
+address=$(printf '0100007F:%04X' "$port")
+inode=$(awk -v addr="$address" '$4=="0A" && $2==addr {{ print $10 }}' /proc/net/tcp) || exit 2
+listen_pid=
+listen_ticks=
+listen_exe=
+if [ -n "$inode" ] && [ -n "$bin" ]; then
+  expected=$(readlink -f "$bin") || exit 2
+  for p in /proc/[0-9]*; do
+    raw_exe=$(readlink "$p/exe" 2>/dev/null) || continue
+    [ "${{raw_exe% (deleted)}}" = "$expected" ] || continue
+    ls -l "$p/fd" 2>/dev/null | grep -Fq "socket:[$inode]" || continue
+    [ -z "$listen_pid" ] || exit 2
+    listen_pid=${{p#/proc/}}
+    listen_ticks=$(awk '{{ sub(/^.*\) /, ""); print $20 }}' "$p/stat") || exit 2
+    listen_exe=$expected
+  done
+fi
+printf 'listening_pid=%s\nlistening_start_ticks=%s\nlistening_exe=%s\n' "$listen_pid" "$listen_ticks" "$listen_exe"
+"#
     )
 }
 
@@ -146,31 +134,9 @@ fn proc_owner_check_snippet(port: u16) -> String {
 /// / `.bashrc` hooks (like `nvm` init or `ssh-agent`) never run on probes
 /// (Opus P1-1). Use [`build_login_path_script`] only before configure/spawn.
 pub fn build_probe_script(expected_port: Option<u16>) -> String {
-    let port_check = match expected_port {
-        Some(port) => proc_owner_check_snippet(port),
-        None => "printf 'listening_pid=\\nlistening_start_ticks=\\nlistening_exe=\\n'\n".to_owned(),
-    };
-
+    let identity = build_minimal_identity_probe_script(expected_port);
     format!(
-        r#"set -u
-export PATH="$HOME/.local/bin:$HOME/.rein/bin:$PATH"
-bin=""
-if [ -x "$HOME/.local/bin/reind" ]; then
-  bin="$HOME/.local/bin/reind"
-elif command -v reind >/dev/null 2>&1; then
-  bin="$(command -v reind)"
-elif command -v h4rnd >/dev/null 2>&1; then
-  bin="$(command -v h4rnd)"
-fi
-printf 'reind_path=%s\n' "$bin"
-if [ -n "$bin" ]; then
-  ver="$("$bin" --version 2>/dev/null | head -n 1 || true)"
-  printf 'reind_version=%s\n' "$ver"
-  jid="$("$bin" journal-id 2>/dev/null | head -n 1 || true)"
-  printf 'journal_id=%s\n' "$jid"
-  tok="$("$bin" token 2>/dev/null | head -n 1 || true)"
-  printf 'token=%s\n' "$tok"
-fi
+        r#"{identity}
 systemd="no"
 service_active="no"
 linger="no"
@@ -202,7 +168,7 @@ if [ -f "$name_file" ] && grep -q '"name"[[:space:]]*:[[:space:]]*"' "$name_file
 else
   printf 'has_custom_name=no\n'
 fi
-{port_check}"#
+"#
     )
 }
 
@@ -225,6 +191,7 @@ elif command -v reind >/dev/null 2>&1; then
 elif command -v h4rnd >/dev/null 2>&1; then
   bin="$(command -v h4rnd)"
 fi
+if [ -d /run/systemd/system ]; then printf 'systemd=yes\n'; fi
 printf 'reind_path=%s\n' "$bin"
 if [ -n "$bin" ]; then
   ver="$("$bin" --version 2>/dev/null | head -n 1 || true)"
@@ -236,14 +203,6 @@ if [ -n "$bin" ]; then
 fi
 {port_check}"#
     )
-}
-
-/// Lightweight `/proc`-only owner probe (Opus P1-1): checks only who owns
-/// `127.0.0.1:<port>` inside this distro's PID namespace (no `reind` exec, no
-/// login shell). Used when a running daemon's `uptime_ms` resets or version
-/// changes.
-pub fn build_owner_probe_script(port: u16) -> String {
-    format!("set -u\n{}", proc_owner_check_snippet(port))
 }
 
 /// Captures the distribution's login-shell `PATH` once right before configure
@@ -283,8 +242,21 @@ pub fn parse_login_path_output(stdout: &str) -> Option<String> {
     sanitize_login_path(stdout)
 }
 
+/// Only an explicit empty path from a completed probe means absent. A
+/// truncated result or an unreadable installed version cannot justify install.
+pub fn checked_probe(stdout: &str) -> Result<DistroProbe, String> {
+    let probe = parse_probe_output(stdout);
+    if !stdout.lines().any(|l| l.starts_with("reind_path="))
+        || !stdout.lines().any(|l| l.starts_with("listening_exe="))
+        || (probe.reind_path.is_some() && probe.reind_version.is_none())
+    {
+        return Err("incomplete WSL identity probe".into());
+    }
+    Ok(probe)
+}
+
 /// Parses key=value lines printed by [`build_probe_script`],
-/// [`build_minimal_identity_probe_script`], or [`build_owner_probe_script`].
+/// [`build_minimal_identity_probe_script`].
 pub fn parse_probe_output(stdout: &str) -> DistroProbe {
     let mut probe = DistroProbe::default();
     for line in stdout.lines() {
@@ -424,19 +396,23 @@ pub fn build_configure_script(
     lines.join("\n") + "\n"
 }
 
-/// Builds the script that restarts a running systemd service after a binary
-/// upgrade (updating the bind port and login-shell PATH drop-in first).
-pub fn build_systemd_restart_script(
-    reind_bin: &str,
-    port: u16,
-    login_path: Option<&str>,
-) -> String {
-    let mut lines = vec!["set -eu".to_owned(), format!("bin={}", sh_quote(reind_bin))];
+/// Finish updating the environment before the final idle observation.
+pub fn build_systemd_prepare_script(login_path: Option<&str>) -> String {
+    let mut lines = vec!["set -eu".to_owned()];
     lines.extend(systemd_path_dropin_lines(login_path));
-    lines.push(format!("\"$bin\" --bind 127.0.0.1:{port} service install"));
-    lines.push("systemctl --user daemon-reload >/dev/null 2>&1 || true".to_owned());
-    lines.push("\"$bin\" service restart".to_owned());
+    lines.push("systemctl --user daemon-reload".to_owned());
     lines.join("\n") + "\n"
+}
+
+/// Restart only the service currently serving the verified socket.
+pub fn build_systemd_restart_script(owner: &OwnedProcess) -> String {
+    format!(
+        r#"set -eu
+[ "$(systemctl --user show reind.service -p MainPID --value)" = "{}" ]
+systemctl --user restart reind.service
+"#,
+        owner.pid
+    )
 }
 
 /// Builds the POSIX `sh -c` wrapper string used by `spawn_daemon` on
@@ -529,6 +505,19 @@ mod tests {
     }
 
     #[test]
+    fn only_complete_probe_can_establish_absence() {
+        assert!(checked_probe("").is_err());
+        assert!(checked_probe("reind_path=\n").is_err());
+        assert!(checked_probe("reind_path=/bin/reind\nlistening_exe=\n").is_err());
+        assert!(
+            checked_probe("reind_path=\nlistening_exe=\n")
+                .unwrap()
+                .reind_path
+                .is_none()
+        );
+    }
+
+    #[test]
     fn probe_script_never_runs_login_shell_and_parses_owned_process() {
         let script = build_probe_script(Some(47801));
         assert!(
@@ -536,7 +525,6 @@ mod tests {
             "steady-state / identity probes must never invoke a login shell"
         );
         assert!(!build_minimal_identity_probe_script(Some(47801)).contains(" -lc "));
-        assert!(!build_owner_probe_script(47801).contains(" -lc "));
         assert!(build_login_path_script().contains(" -lc "));
 
         let out = "\
