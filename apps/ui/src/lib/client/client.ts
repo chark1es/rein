@@ -648,6 +648,19 @@ export function isTransientEvent(event: Event): boolean {
   );
 }
 
+/** Live inputs to the notifier and rewind toast that a snapshot cannot reproduce. */
+function isNotificationEvent(event: Event): boolean {
+  return (
+    event.type === "approval_requested" ||
+    event.type === "approval_resolved" ||
+    event.type === "turn_started" ||
+    event.type === "turn_completed" ||
+    event.type === "error" ||
+    event.type === "thread_upserted" ||
+    event.type === "rewind_fell_back"
+  );
+}
+
 type Pending = {
   id: number;
   body: ClientRequest;
@@ -972,6 +985,8 @@ export class ReinClient {
   /** Events between socket open and the subscribe reply, sorted on flush. */
   private replaying = false;
   private replayBuffer: EventEnvelope[] = [];
+  /** The first subscribe went live here, even if its replacement serves a later head. */
+  private supersededReplayThrough: number | null = null;
   /** The id of the subscribe answer this socket is still owed, if any. */
   private subscribeId: number | null = null;
   /** `since_seq` of that subscribe; null means it started at the live edge. */
@@ -1863,6 +1878,7 @@ export class ReinClient {
         // the subscribe replay resumes exactly where the previous socket
         // stopped.
         this.replaying = true;
+        this.supersededReplayThrough = null;
         this.replayBuffer = [];
         this.heldWatermark = 0;
         void this.performHello();
@@ -2078,10 +2094,12 @@ export class ReinClient {
           const through = superseded?.type === "subscribed" ? superseded.replay_through : null;
           this.replayBuffer =
             through == null ? [] : this.replayBuffer.filter(({ seq }) => seq > through);
+          // The forwarder keeps sending after this reply. A replacement
+          // replay can include those live events too.
+          this.supersededReplayThrough = through ?? null;
+        } else {
+          this.supersededReplayThrough = 0;
         }
-        // A replacement resume may send the same sequence again as history.
-        // Keep the first copy live when flushReplay sorts and deduplicates.
-        for (const envelope of this.replayBuffer) envelope.replayed = false;
       }
 
       try {
@@ -2569,10 +2587,10 @@ export class ReinClient {
   /**
    * Delivers the events held while the subscribe was open.
    *
-   * `replayThrough` is the journal head the daemon served the subscribe at:
-   * envelopes at or below it are the replay (history), and anything above it
-   * arrived live after the daemon went live and must be treated as news. When
-   * the subscribe failed there is no boundary, so everything held is history.
+   * `replayThrough` is the final head to acknowledge. The first accepted
+   * subscribe determines where history ends, even when changing the followed
+   * threads required a second subscribe. Without a boundary a resume's held
+   * frames are history.
    *
    * `firstConnect` says the subscribe asked from the live edge
    * (`since_seq: null`). Nothing was replayed in that case, whatever boundary
@@ -2585,17 +2603,20 @@ export class ReinClient {
   private flushReplay(replayThrough: number | null, firstConnect = false): void {
     if (!this.replaying) return;
     this.replaying = false;
+    const historyThrough = this.supersededReplayThrough ?? replayThrough;
+    // A snapshot already advanced lastSeq to its head. Within the skipped
+    // gap only deliver notifications known to be live, once each. Leave
+    // transcript detail to the complete reload (ADR-094).
+    let deliveredThrough = this.snapshotRequired
+      ? (this.supersededReplayThrough ?? this.lastSeq)
+      : this.lastSeq;
     const pending = this.replayBuffer.splice(0).sort((left, right) => left.seq - right.seq);
     for (const envelope of pending) {
-      if (envelope.seq <= this.lastSeq) continue;
-      this.lastSeq = envelope.seq;
-      // Held frames on a resumed subscribe are history from before this client
-      // caught up. Tagging them is what lets the notifier tell a burst of old
-      // approvals from a live one. A first connect has no history to tell.
-      const isReplay =
-        envelope.replayed !== false &&
-        !firstConnect &&
-        (replayThrough === null || envelope.seq <= replayThrough);
+      if (envelope.seq <= deliveredThrough) continue;
+      deliveredThrough = envelope.seq;
+      if (envelope.seq <= this.lastSeq && !isNotificationEvent(envelope.event)) continue;
+      this.lastSeq = Math.max(this.lastSeq, envelope.seq);
+      const isReplay = !firstConnect && (historyThrough === null || envelope.seq <= historyThrough);
       const replayed: EventEnvelope = {
         seq: envelope.seq,
         event: envelope.event,
@@ -2639,10 +2660,9 @@ export class ReinClient {
         // also sets `snapshot_required` for a client that can reload.
         const behind = this.subscribeSince !== null && head < this.subscribeSince;
         if (answer.snapshot_required || behind) {
-          // No history was sent: the gap is skipped, and the cursors move
-          // to the head the daemon went live at. Held frames are live.
-          // Anything at or below the head is covered by the reload, so a
-          // frame queued before the answer is not folded over the gap.
+          // No history was sent. The reload covers the gap through this
+          // head. flushReplay preserves notifications from the live stream
+          // that a superseded subscribe already opened.
           this.lastSeq = head;
           this.ackSeq = head;
           this.subscribeSince = null;

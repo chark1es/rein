@@ -3804,55 +3804,128 @@ describe("connect pipelining (ADR-178)", () => {
     client.stop();
   });
 
-  it.each([null, 42])(
-    "keeps a live approval when followed threads change during hello (since=%s)",
-    async (since) => {
-      const replies: Reply[] = [];
-      const { client, transports, events } = harness(
-        () =>
-          new FakeTransport((frame, reply) => {
-            if (frame.body.type !== "hello" && frame.body.type !== "subscribe") return false;
-            replies.push(reply);
-            return true;
-          }),
-      );
-      let followed = ["thr_1"];
-      client.followThreads(() => followed);
-      if (since !== null) {
-        client.seedCursor(Promise.resolve({ journalId: "jrn_new", seq: since }));
-        await settle();
-      }
-      const ready = new Promise<ReadyInfo>((resolve) => client.onReady(resolve));
-      client.start();
-      followed = ["thr_2"];
-      replies[0]?.({
-        type: "hello",
-        protocol_version: 1,
-        server_version: "2.7.0",
-        device_id: "dev_test",
-        daemon_machine_id: null,
-        local_host: "host_test",
-        hosts: [],
-        daemon_timezone: "UTC",
-        journal_id: "jrn_new",
-        thread_watch: true,
-      });
+  async function switchFollowedThreads(since: number | null) {
+    const replies: Reply[] = [];
+    const { client, transports, events } = harness(
+      () =>
+        new FakeTransport((frame, reply) => {
+          if (frame.body.type !== "hello" && frame.body.type !== "subscribe") return false;
+          replies.push(reply);
+          return true;
+        }),
+    );
+    let followed = ["thr_1"];
+    client.followThreads(() => followed);
+    if (since !== null) {
+      client.seedCursor(Promise.resolve({ journalId: "jrn_new", seq: since }));
       await settle();
-      const transport = transports[0];
-      expect(transport?.sent[1]?.body).toMatchObject({ since_seq: since, thread_ids: ["thr_1"] });
-      transport?.emit(44, approvalEvent("new"));
+    }
+    const ready = new Promise<ReadyInfo>((resolve) => client.onReady(resolve));
+    client.start();
+    followed = ["thr_2"];
+    replies[0]?.({
+      type: "hello",
+      protocol_version: 1,
+      server_version: "2.7.0",
+      device_id: "dev_test",
+      daemon_machine_id: null,
+      local_host: "host_test",
+      hosts: [],
+      daemon_timezone: "UTC",
+      journal_id: "jrn_new",
+      thread_watch: true,
+    });
+    await settle();
+    const transport = transports[0];
+    expect(transport?.sent[1]?.body).toMatchObject({ since_seq: since, thread_ids: ["thr_1"] });
+    return { client, transport, replies, events, ready };
+  }
+
+  it.each([
+    { since: null, timing: "before" },
+    { since: 42, timing: "before" },
+    { since: 42, timing: "after" },
+  ])(
+    "keeps a live approval $timing the first answer when followed threads change during hello (since=$since)",
+    async ({ since, timing }) => {
+      const { client, transport, replies, events, ready } = await switchFollowedThreads(since);
+      if (timing === "before") transport?.emit(44, approvalEvent("new"));
       replies[1]?.({ type: "subscribed", replay_through: since === null ? 44 : 43 });
       await settle();
       expect(transport?.sent[2]?.body).toMatchObject({ since_seq: since, thread_ids: ["thr_2"] });
-      // A replacement resume may replay the same event as history.
-      if (since !== null) transport?.emit(44, approvalEvent("new"));
+      if (timing === "after") transport?.emit(44, approvalEvent("new"));
+      // The replacement replays history and a second copy of the live approval.
+      if (since !== null) {
+        transport?.emit(43, approvalEvent("historical"));
+        transport?.emit(44, approvalEvent("new"));
+      }
       replies[2]?.({ type: "subscribed", replay_through: 44 });
       expect((await ready).followedThreads).toEqual(["thr_2"]);
-      expect(events).toEqual([{ seq: 44, event: approvalEvent("new") }]);
+      expect(events).toEqual([
+        ...(since === null
+          ? []
+          : [{ seq: 43, event: approvalEvent("historical"), replayed: true }]),
+        { seq: 44, event: approvalEvent("new") },
+      ]);
       expect(client.cursor()).toEqual({ journalId: "jrn_new", seq: 44 });
       client.stop();
     },
   );
+
+  it("keeps a live approval when the replacement subscription requires a snapshot", async () => {
+    const { client, transport, replies, events, ready } = await switchFollowedThreads(42);
+    transport?.emit(3000, approvalEvent("historical"));
+    transport?.emit(3001, approvalEvent("new"));
+    replies[1]?.({ type: "subscribed", replay_through: 3000 });
+    await settle();
+    expect(transport?.sent[2]?.body).toMatchObject({ since_seq: 42, thread_ids: ["thr_2"] });
+    replies[2]?.({ type: "subscribed", replay_through: 3001, snapshot_required: true });
+    expect(await ready).toMatchObject({
+      followedThreads: ["thr_2"],
+      snapshotRequired: true,
+      resumedFrom: null,
+    });
+    transport?.emit(3001, approvalEvent("new"));
+    expect(events).toEqual([{ seq: 3001, event: approvalEvent("new") }]);
+    expect(client.cursor()).toEqual({ journalId: "jrn_new", seq: 3001 });
+    client.stop();
+  });
+
+  it("skips partial transcript detail but preserves live notifications through a snapshot", async () => {
+    const { client, transport, replies, events, ready } = await switchFollowedThreads(42);
+    replies[1]?.({ type: "subscribed", replay_through: 3000 });
+    await settle();
+    transport?.emit(3001, approvalEvent("first"));
+    transport?.emit(3001, approvalEvent("first"));
+    transport?.emit(3002, {
+      type: "message_delta",
+      thread_id: "thr_1",
+      turn_id: "turn_1",
+      item_id: "item_1",
+      text: "partial",
+    });
+    transport?.emit(3003, approvalEvent("second"));
+    // Resolving the first approval must still cancel its queued notification.
+    const resolved: Event = {
+      type: "approval_resolved",
+      thread_id: "t1",
+      approval_id: "first",
+      option_id: null,
+      by_device: null,
+    };
+    transport?.emit(3004, resolved);
+    transport?.emit(3005, approvalEvent("after snapshot"));
+    replies[2]?.({ type: "subscribed", replay_through: 3004, snapshot_required: true });
+    await ready;
+    expect(events).toEqual([
+      { seq: 3001, event: approvalEvent("first") },
+      { seq: 3003, event: approvalEvent("second") },
+      { seq: 3004, event: resolved },
+      { seq: 3005, event: approvalEvent("after snapshot") },
+    ]);
+    expect(client.cursor()).toEqual({ journalId: "jrn_new", seq: 3005 });
+    client.stop();
+  });
 
   it.each(["immediate", "delayed", "live before reply"])(
     "drains a superseded journal replay before switching to live events (%s)",
