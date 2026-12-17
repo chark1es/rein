@@ -9,8 +9,15 @@
  * reaching the composer. Non-WSL hosts keep the exact native attachment
  * behaviour unchanged.
  */
-import { type DragEvent, useState } from "react";
+import { type DragEvent, useEffect, useId, useRef, useState } from "react";
+import {
+  DROP_WINDOW_MS,
+  duplicateDrop,
+  registerNativeDropTarget,
+  withoutNativeFolders,
+} from "@/features/wsl/nativeDrop";
 import { isWindowsPath, translateWindowsPathForWsl } from "@/features/wsl/wslPaths";
+import { wslShell } from "@/lib/platform/wslShell";
 
 /** Converts a `file://` URI (including `file:///C:/...` and `file://wsl.localhost/...`) to an OS path. */
 export function fileUriToPath(uri: string): string | null {
@@ -88,6 +95,10 @@ function carriesUriList(event: DragEvent<HTMLElement>): boolean {
   return Array.from(event.dataTransfer?.types ?? []).includes("text/uri-list");
 }
 
+function carriesPlainText(event: DragEvent<HTMLElement>): boolean {
+  return Array.from(event.dataTransfer?.types ?? []).includes("text/plain");
+}
+
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName;
@@ -110,7 +121,40 @@ export function useFileDrop(
   const wslDistro = options.wslDistro ?? null;
   const isWsl = Boolean(wslDistro);
 
+  const addFilesRef = useRef(addFiles);
+  addFilesRef.current = addFiles;
+  const onDropPathsRef = useRef(options.onDropPaths);
+  onDropPathsRef.current = options.onDropPaths;
+  const dropId = useId();
+  const acceptsPaths = Boolean(options.onDropPaths);
+  const pending = useRef(new Map<File, ReturnType<typeof setTimeout>>());
+  useEffect(() => {
+    if (!enabled || !wslDistro || !acceptsPaths) return;
+    const queue = pending.current;
+    const stop = registerNativeDropTarget(dropId, (entries) => {
+      for (const [file, timer] of queue) {
+        const match = entries.find((e) => e.path.split(/[\\/]/).pop() === file.name);
+        if (!match) continue;
+        clearTimeout(timer);
+        queue.delete(file);
+        if (!match.isDir) addFilesRef.current([file]);
+      }
+      const dirs = entries.filter((e) => e.isDir).map((e) => e.path);
+      if (dirs.length && !duplicateDrop(dropId, dirs, true)) {
+        onDropPathsRef.current?.(
+          dirs.map((path) => formatDroppedPath(translateWindowsPathForWsl(path, wslDistro))),
+        );
+      }
+    });
+    return () => {
+      stop();
+      for (const timer of queue.values()) clearTimeout(timer);
+      queue.clear();
+    };
+  }, [dropId, enabled, wslDistro, acceptsPaths]);
+
   const handlers = {
+    "data-wsl-drop": isWsl && enabled && acceptsPaths ? dropId : undefined,
     onDragEnter: (event: DragEvent<HTMLElement>) => {
       if (!enabled) return;
       if (carriesFiles(event)) {
@@ -122,7 +166,7 @@ export function useFileDrop(
         isWsl &&
         options.onDropPaths &&
         carriesUriList(event) &&
-        !isEditableTarget(event.target)
+        (!isEditableTarget(event.target) || !carriesPlainText(event))
       ) {
         event.preventDefault();
         setDragging(true);
@@ -135,14 +179,15 @@ export function useFileDrop(
         event.dataTransfer.dropEffect = "copy";
         return;
       }
-      // For WSL hosts, allow non-editable surfaces to accept URI drops while
-      // leaving text/editable drags to the browser so ordinary textarea
-      // editing is never interrupted.
+      // For WSL hosts, claim URI-only drags even over the composer textarea
+      // (so Chromium/WebView2 always delivers `drop` for `file://` URIs while
+      // leaving `text/plain` + `text/uri-list` web-link/prose drags natively
+      // accepted by the textarea and inspected on `drop`).
       if (
         isWsl &&
         options.onDropPaths &&
         carriesUriList(event) &&
-        !isEditableTarget(event.target)
+        (!isEditableTarget(event.target) || !carriesPlainText(event))
       ) {
         event.preventDefault();
         event.dataTransfer.dropEffect = "copy";
@@ -172,28 +217,50 @@ export function useFileDrop(
         if (!enabled) return;
         const files = Array.from(event.dataTransfer.files);
         const droppedPaths = extractDroppedPaths(event.dataTransfer, wslDistro);
-        // Dropped folders appear as 0-byte typeless File entries in WebView2;
-        // hand their translated Linux paths to `onDropPaths` when available.
-        const attachable = files.filter((file) => file.size > 0 || file.type !== "");
-        if (attachable.length > 0) {
-          addFiles(attachable);
-        } else if (droppedPaths.length > 0 && options.onDropPaths) {
-          options.onDropPaths(droppedPaths.map(formatDroppedPath));
-        } else if (files.length > 0) {
-          addFiles(files);
+        const attached = files.filter((file) => file.size || file.type);
+        if (attached.length) addFiles(attached);
+        if (!attached.length && droppedPaths.length && options.onDropPaths) {
+          if (!duplicateDrop(dropId, droppedPaths))
+            options.onDropPaths(droppedPaths.map(formatDroppedPath));
+        } else {
+          const empty = withoutNativeFolders(
+            dropId,
+            files.filter((file) => !file.size && !file.type),
+          );
+          if (!empty.length) return;
+          if (!acceptsPaths || !wslShell()?.onNativeDrop) addFiles(empty);
+          else
+            for (const file of empty) {
+              const timer = setTimeout(() => {
+                pending.current.delete(file);
+                addFilesRef.current([file]);
+              }, DROP_WINDOW_MS);
+              pending.current.set(file, timer);
+            }
         }
         return;
       }
 
       // Path-only drop for WSL (e.g. `text/uri-list` `file://` or a plain
-      // Windows/UNC path dragged into the composer): only claim when the
-      // payload actually parses as recognized paths so ordinary text and
-      // `https://` link drops remain unaffected.
+      // Windows/UNC path dragged onto either composer chrome or the textarea):
+      // only claim when the payload actually parses as recognized paths so
+      // ordinary text and `https://` link drops remain unaffected.
       if (!enabled || !options.onDropPaths) return;
       const droppedPaths = extractDroppedPaths(event.dataTransfer, wslDistro);
       if (droppedPaths.length === 0) return;
       event.preventDefault();
-      options.onDropPaths(droppedPaths.map(formatDroppedPath));
+      if (duplicateDrop(dropId, droppedPaths)) return;
+      const paths = droppedPaths.map(formatDroppedPath);
+      const editor = event.target;
+      if (
+        editor instanceof HTMLTextAreaElement &&
+        editor.value &&
+        !editor.readOnly &&
+        !editor.disabled
+      ) {
+        editor.setRangeText(paths.join(" "), editor.selectionStart, editor.selectionEnd, "end");
+        editor.dispatchEvent(new Event("input", { bubbles: true }));
+      } else options.onDropPaths(paths);
     },
   };
   return { dragging, handlers };

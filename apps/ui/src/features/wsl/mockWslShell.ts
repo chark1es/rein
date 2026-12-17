@@ -37,6 +37,7 @@ export function installMockWslShell(): void {
               running: true,
               wslVersion: 2,
               state: "running",
+              verified: true,
               installedVersion: "2.7.0",
               port: 47801,
               systemd: true,
@@ -47,6 +48,7 @@ export function installMockWslShell(): void {
               running: false,
               wslVersion: 2,
               state: "not_installed",
+              verified: false,
               systemd: false,
             },
           ],
@@ -66,6 +68,7 @@ export function installMockWslShell(): void {
               running: true,
               wslVersion: 2,
               state: "running",
+              verified: true,
               installedVersion: "2.7.0",
               port: 47801,
               systemd: true,
@@ -76,6 +79,7 @@ export function installMockWslShell(): void {
               running: false,
               wslVersion: 2,
               state: "update_available",
+              verified: true,
               installedVersion: "2.6.0",
               port: 47802,
               systemd: true,
@@ -86,6 +90,7 @@ export function installMockWslShell(): void {
               running: false,
               wslVersion: 2,
               state: "not_installed",
+              verified: false,
               systemd: false,
             },
           ],
@@ -106,6 +111,7 @@ export function installMockWslShell(): void {
           ...d,
           running: true,
           state: "running",
+          verified: true,
           installedVersion: snapshot.desktopVersion,
           port: d.port ?? 47801 + i,
         })),
@@ -122,6 +128,7 @@ export function installMockWslShell(): void {
             ...rest,
             running: true,
             state: "running",
+            verified: true,
             installedVersion: snapshot.desktopVersion,
             port: d.port ?? 47801 + i,
           };
@@ -134,7 +141,7 @@ export function installMockWslShell(): void {
         ...snapshot,
         distros: snapshot.distros.map((d) =>
           d.state === "update_available"
-            ? { ...d, state: "running", installedVersion: snapshot.desktopVersion }
+            ? { ...d, state: "running", verified: true, installedVersion: snapshot.desktopVersion }
             : d,
         ),
       });
@@ -155,6 +162,19 @@ export function installMockWslShell(): void {
     dismissFallback: async () => {
       publish({ ...snapshot, fallbackNotice: null });
       return snapshot;
+    },
+    connectEndpoint: async (distro) => {
+      const entry = snapshot.distros.find((d) => d.name.toLowerCase() === distro.toLowerCase());
+      if (!entry?.verified || !entry.port) {
+        throw new Error("unverified");
+      }
+      return {
+        distro: entry.name,
+        port: entry.port,
+        wsUrl: entry.wsUrl ?? `ws://127.0.0.1:${entry.port}/ws`,
+        token: entry.token ?? `mock-token-${entry.name}`,
+        journalId: entry.journalId ?? `mock-journal-${entry.name}`,
+      };
     },
     onState: (listener) => {
       listeners.add(listener);

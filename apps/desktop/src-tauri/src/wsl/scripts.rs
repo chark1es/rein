@@ -42,7 +42,18 @@ pub fn sanitize_login_path(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-/// Result of probing one WSL distribution.
+/// Shutdown checks the recorded PID, start ticks, canonical executable and
+/// listening port against the distro's procfs before both TERM and KILL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedProcess {
+    pub pid: u32,
+    pub start_ticks: u64,
+    pub exe_path: String,
+    pub port: u16,
+}
+
+/// Result of probing one WSL distribution (side-effect-free: never runs a login
+/// shell or sources `.profile` / `.bashrc`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DistroProbe {
     pub reind_path: Option<String>,
@@ -54,69 +65,75 @@ pub struct DistroProbe {
     pub journal_id: Option<String>,
     pub token: Option<String>,
     /// PID of `reind` inside THIS distribution verified to be listening on the
-    /// expected loopback port (proves this distro owns the port).
+    /// expected loopback port (proves this distro owns the port in Linux).
     pub listening_pid: Option<u32>,
-    /// Login-shell `PATH` captured from the distro's default user shell so
-    /// harnesses installed via `nvm`, `npm`, `bun`, `cargo`, etc. are found.
-    pub login_path: Option<String>,
+    /// `/proc/<pid>/stat` start time in clock ticks for `listening_pid`.
+    pub listening_start_ticks: Option<u64>,
+    /// Canonical executable path (`readlink /proc/<pid>/exe`, minus ` (deleted)`)
+    /// for `listening_pid`.
+    pub listening_exe: Option<String>,
 }
 
-/// Builds a single fast POSIX `sh` script that inspects a WSL distribution's
-/// `reind` installation, systemd user manager, linger status, computer name,
-/// journal id, token, login-shell `PATH`, and (when `expected_port` is given)
-/// whether this distro's own `reind` process is listening on `127.0.0.1:<port>`.
-/// Runs as the distro's default user without `sudo`.
-pub fn build_probe_script(expected_port: Option<u16>) -> String {
-    let port_check = match expected_port {
-        Some(port) => format!(
-            "port={port}\n\
-             hex_port=$(printf '%04X' \"$port\")\n\
-             listen_pid=\"\"\n\
-             # Verify via /proc (always available in WSL2, isolated to this distro's PID namespace).\n\
-             inodes=\"$(awk -v hp=\"$hex_port\" '$4==\"0A\" && ($2==(\"0100007F:\" hp) || $2==(\"00000000:\" hp)) {{ print $10 }}' /proc/net/tcp 2>/dev/null || true)\"\n\
-             if [ -n \"$inodes\" ]; then\n\
-               for p in /proc/[0-9]*; do\n\
-                 pid=\"${{p#/proc/}}\"\n\
-                 argv0=\"$(tr '\\0' '\\n' < \"$p/cmdline\" 2>/dev/null | head -n 1 || true)\"\n\
-                 base=\"${{argv0##*/}}\"\n\
-                 case \"$base\" in\n\
-                   reind|h4rnd) ;;\n\
-                   *) continue ;;\n\
-                 esac\n\
-                 for ino in $inodes; do\n\
-                   if ls -l \"$p/fd\" 2>/dev/null | grep -Fq \"socket:[$ino]\"; then\n\
-                     listen_pid=\"$pid\"\n\
-                     break\n\
-                   fi\n\
-                 done\n\
-                 [ -n \"$listen_pid\" ] && break\n\
-               done\n\
-             fi\n\
-             printf 'listening_pid=%s\\n' \"$listen_pid\"\n"
-        ),
-        None => "printf 'listening_pid=\\n'\n".to_owned(),
-    };
+impl DistroProbe {
+    /// Builds a validated [`OwnedProcess`] when the probe found a complete
+    /// process identity (`pid`, `start_ticks`, `exe_path`) bound to `port`.
+    pub fn owned_process(&self, port: u16) -> Option<OwnedProcess> {
+        let pid = self.listening_pid.filter(|p| *p > 0)?;
+        let start_ticks = self.listening_start_ticks.filter(|t| *t > 0)?;
+        let exe_path = self
+            .listening_exe
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_owned();
+        Some(OwnedProcess {
+            pid,
+            start_ticks,
+            exe_path,
+            port,
+        })
+    }
+}
 
+/// Locate the installed executable and its exact loopback listener in the
+/// distro PID namespace. Failure to inspect the TCP table is inconclusive.
+fn proc_owner_check_snippet(port: u16) -> String {
     format!(
-        r#"set -u
-export PATH="$HOME/.local/bin:$HOME/.rein/bin:$PATH"
-bin=""
-if [ -x "$HOME/.local/bin/reind" ]; then
-  bin="$HOME/.local/bin/reind"
-elif command -v reind >/dev/null 2>&1; then
-  bin="$(command -v reind)"
-elif command -v h4rnd >/dev/null 2>&1; then
-  bin="$(command -v h4rnd)"
+        r#"port={port}
+address=$(printf '0100007F:%04X' "$port")
+inode=$(awk -v addr="$address" '$4=="0A" && $2==addr {{ print $10 }}' /proc/net/tcp) || exit 2
+listen_pid=
+listen_ticks=
+listen_exe=
+if [ -n "$inode" ] && [ -n "$bin" ]; then
+  expected=$(readlink -f "$bin") || exit 2
+  for p in /proc/[0-9]*; do
+    raw_exe=$(readlink "$p/exe" 2>/dev/null) || continue
+    [ "${{raw_exe% (deleted)}}" = "$expected" ] || continue
+    readlink "$p"/fd/* 2>/dev/null | grep -Fxq "socket:[$inode]" || continue
+    [ -z "$listen_pid" ] || exit 2
+    listen_pid=${{p#/proc/}}
+    listen_ticks=$(awk '{{ sub(/^.*\) /, ""); print $20 }}' "$p/stat") || exit 2
+    listen_exe=$expected
+  done
 fi
-printf 'reind_path=%s\n' "$bin"
-if [ -n "$bin" ]; then
-  ver="$("$bin" --version 2>/dev/null | head -n 1 || true)"
-  printf 'reind_version=%s\n' "$ver"
-  jid="$("$bin" journal-id 2>/dev/null | head -n 1 || true)"
-  printf 'journal_id=%s\n' "$jid"
-  tok="$("$bin" token 2>/dev/null | head -n 1 || true)"
-  printf 'token=%s\n' "$tok"
-fi
+printf 'listening_pid=%s\nlistening_start_ticks=%s\nlistening_exe=%s\n' "$listen_pid" "$listen_ticks" "$listen_exe"
+"#
+    )
+}
+
+/// Builds a side-effect-free POSIX `sh` script that inspects a WSL
+/// distribution's `reind` installation, systemd user manager, linger status,
+/// computer name, journal id, token, and (when `expected_port` is given)
+/// whether this distro's own `reind` process owns `127.0.0.1:<port>`.
+///
+/// Deliberately does **NOT** spawn a login shell (`$SHELL -lc`), so `.profile`
+/// / `.bashrc` hooks (like `nvm` init or `ssh-agent`) never run on probes.
+/// Use [`build_login_path_script`] only before configure/spawn.
+pub fn build_probe_script(expected_port: Option<u16>) -> String {
+    let identity = build_minimal_identity_probe_script(expected_port);
+    format!(
+        r#"{identity}
 systemd="no"
 service_active="no"
 linger="no"
@@ -148,7 +165,48 @@ if [ -f "$name_file" ] && grep -q '"name"[[:space:]]*:[[:space:]]*"' "$name_file
 else
   printf 'has_custom_name=no\n'
 fi
-{port_check}
+"#
+    )
+}
+
+/// Ultra-minimal bounded identity probe retry: skips systemd,
+/// linger, computer name, and login shells; checks only `reind` binary/version,
+/// `journal_id`, `token`, and `/proc` socket owner.
+pub fn build_minimal_identity_probe_script(expected_port: Option<u16>) -> String {
+    let port_check = match expected_port {
+        Some(port) => proc_owner_check_snippet(port),
+        None => "printf 'listening_pid=\\nlistening_start_ticks=\\nlistening_exe=\\n'\n".to_owned(),
+    };
+    format!(
+        r#"set -u
+export PATH="$HOME/.local/bin:$HOME/.rein/bin:$PATH"
+bin=""
+if [ -x "$HOME/.local/bin/reind" ]; then
+  bin="$HOME/.local/bin/reind"
+elif command -v reind >/dev/null 2>&1; then
+  bin="$(command -v reind)"
+elif command -v h4rnd >/dev/null 2>&1; then
+  bin="$(command -v h4rnd)"
+fi
+if [ -d /run/systemd/system ]; then printf 'systemd=yes\n'; fi
+printf 'reind_path=%s\n' "$bin"
+if [ -n "$bin" ]; then
+  ver="$("$bin" --version 2>/dev/null | head -n 1 || true)"
+  printf 'reind_version=%s\n' "$ver"
+  jid="$("$bin" journal-id 2>/dev/null | head -n 1 || true)"
+  printf 'journal_id=%s\n' "$jid"
+  tok="$("$bin" token 2>/dev/null | head -n 1 || true)"
+  printf 'token=%s\n' "$tok"
+fi
+{port_check}"#
+    )
+}
+
+/// Captures the distribution's login-shell `PATH` once right before configure
+/// or spawn. Never invoked on healthy supervisor ticks.
+pub fn build_login_path_script() -> String {
+    format!(
+        r#"set -u
 login_shell="${{SHELL:-}}"
 if [ -z "$login_shell" ] || [ ! -x "$login_shell" ]; then
   if [ -x /bin/bash ]; then
@@ -163,13 +221,39 @@ if [ -z "$captured" ]; then
 fi
 printf 'login_path=%s\n' "$captured"
 "#,
-        port_check = port_check,
         start = PATH_START_MARKER,
         end = PATH_END_MARKER,
     )
 }
 
-/// Parses key=value lines printed by [`build_probe_script`].
+/// Parses `login_path=...` printed by [`build_login_path_script`].
+pub fn parse_login_path_output(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(val) = line.strip_prefix("login_path=") {
+            if let Some(clean) = sanitize_login_path(val) {
+                return Some(clean);
+            }
+        }
+    }
+    sanitize_login_path(stdout)
+}
+
+/// Only an explicit empty path from a completed probe means absent. A
+/// truncated result or an unreadable installed version cannot justify install.
+pub fn checked_probe(stdout: &str) -> Result<DistroProbe, String> {
+    let probe = parse_probe_output(stdout);
+    if !stdout.lines().any(|l| l.starts_with("reind_path="))
+        || !stdout.lines().any(|l| l.starts_with("listening_exe="))
+        || (probe.reind_path.is_some() && probe.reind_version.is_none())
+    {
+        return Err("incomplete WSL identity probe".into());
+    }
+    Ok(probe)
+}
+
+/// Parses key=value lines printed by [`build_probe_script`],
+/// [`build_minimal_identity_probe_script`].
 pub fn parse_probe_output(stdout: &str) -> DistroProbe {
     let mut probe = DistroProbe::default();
     for line in stdout.lines() {
@@ -194,8 +278,11 @@ pub fn parse_probe_output(stdout: &str) -> DistroProbe {
             "listening_pid" if !value.is_empty() => {
                 probe.listening_pid = value.parse::<u32>().ok().filter(|pid| *pid > 0);
             }
-            "login_path" if !value.is_empty() => {
-                probe.login_path = sanitize_login_path(value);
+            "listening_start_ticks" if !value.is_empty() => {
+                probe.listening_start_ticks = value.parse::<u64>().ok().filter(|t| *t > 0);
+            }
+            "listening_exe" if !value.is_empty() => {
+                probe.listening_exe = Some(value.to_owned());
             }
             _ => {}
         }
@@ -277,11 +364,6 @@ fn systemd_path_dropin_lines(login_path: Option<&str>) -> Vec<String> {
 /// Builds the script that configures a distro's computer name (when unset) and
 /// installs/starts `reind.service` via `reind --bind 127.0.0.1:<port> service install`
 /// when systemd is running.
-///
-/// When `has_systemd` is `true`, also attempts passwordless `loginctl enable-linger`
-/// and writes a systemd user drop-in carrying the distro's login-shell `PATH`.
-/// When `has_systemd` is `false`, this only sets the computer name and ensures
-/// the token exists; the desktop shell then supervises `reind serve` directly.
 pub fn build_configure_script(
     reind_bin: &str,
     port: u16,
@@ -311,24 +393,30 @@ pub fn build_configure_script(
     lines.join("\n") + "\n"
 }
 
-/// Builds the script that restarts a running systemd service after a binary
-/// upgrade (updating the bind port and login-shell PATH drop-in first).
-pub fn build_systemd_restart_script(
-    reind_bin: &str,
-    port: u16,
-    login_path: Option<&str>,
-) -> String {
-    let mut lines = vec!["set -eu".to_owned(), format!("bin={}", sh_quote(reind_bin))];
+/// Finish updating the environment before the final idle observation.
+pub fn build_systemd_prepare_script(login_path: Option<&str>) -> String {
+    let mut lines = vec!["set -eu".to_owned()];
     lines.extend(systemd_path_dropin_lines(login_path));
-    lines.push(format!("\"$bin\" --bind 127.0.0.1:{port} service install"));
-    lines.push("systemctl --user daemon-reload >/dev/null 2>&1 || true".to_owned());
-    lines.push("\"$bin\" service restart".to_owned());
+    lines.push("systemctl --user daemon-reload".to_owned());
     lines.join("\n") + "\n"
+}
+
+/// Restart only the service currently serving the verified socket.
+pub fn build_systemd_restart_script(owner: &OwnedProcess) -> String {
+    format!(
+        r#"set -eu
+[ "$(systemctl --user show reind.service -p MainPID --value)" = "{}" ]
+systemctl --user restart reind.service
+"#,
+        owner.pid
+    )
 }
 
 /// Builds the POSIX `sh -c` wrapper string used by `spawn_daemon` on
 /// non-systemd distributions. Exports the captured login-shell `PATH`, writes
-/// the owned PID file for coordinated shutdown, and `exec`s `reind serve`.
+/// the exact owned process identity (`pid`, `start_ticks`, canonical `exe`,
+/// `port`) before `exec` (which preserves PID and `/proc/$$/stat` start ticks),
+/// and `exec`s `reind serve`.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn build_supervised_serve_command(
     reind_bin: &str,
@@ -339,68 +427,57 @@ pub fn build_supervised_serve_command(
     if let Some(path) = login_path.and_then(sanitize_login_path) {
         parts.push(format!("export PATH={}", sh_quote(&path)));
     }
+    parts.push(format!("bin={}", sh_quote(reind_bin)));
     parts.push("state_dir=\"${XDG_DATA_HOME:-$HOME/.local/share}/rein\"".to_owned());
     parts.push("mkdir -p \"$state_dir\"".to_owned());
+    parts.push(
+        "canon_exe=\"$(readlink -f \"$bin\" 2>/dev/null || printf '%s' \"$bin\")\"".to_owned(),
+    );
+    parts.push("ticks=\"$(awk '{ sub(/^.*\\) /, \"\"); print $20 }' \"/proc/$$/stat\" 2>/dev/null || true)\"".to_owned());
     parts.push(format!(
-        "printf '%s\\n' \"$$\" > \"$state_dir/wsl-{port}.pid\""
+        "printf 'pid=%s\\nstart_ticks=%s\\nexe=%s\\nport={port}\\n' \"$$\" \"$ticks\" \"$canon_exe\" > \"$state_dir/wsl-{port}.owner\""
     ));
-    parts.push(format!(
-        "exec {} serve --bind 127.0.0.1:{port}",
-        sh_quote(reind_bin)
-    ));
+    parts.push(format!("exec \"$canon_exe\" serve --bind 127.0.0.1:{port}"));
     parts.join("; ")
 }
 
-/// Builds a script that gracefully stops ONLY the `reind` process serving
-/// `127.0.0.1:<port>` inside this distribution (`SIGTERM`, bounded wait, then
-/// `SIGKILL`), so upgrades and desktop quit never leave an orphan old listener
-/// answering `/healthz`.
-pub fn build_stop_daemon_script(port: u16, known_pid: Option<u32>) -> String {
-    let known_line = match known_pid {
-        Some(pid) => format!("pids=\"{pid}\""),
-        None => "pids=\"\"".to_owned(),
-    };
+/// The wrapper writes this tuple before exec. Observing an unrelated reind
+/// in a later refresh does not give us permission to stop it. Require the
+/// launch record, exact NUL-separated command, start time, executable and
+/// listening socket at both signal boundaries.
+pub fn build_stop_daemon_script(owner: &OwnedProcess) -> String {
     format!(
-        "set -u\n\
-         port={port}\n\
-         pidfile=\"${{XDG_DATA_HOME:-$HOME/.local/share}}/rein/wsl-$port.pid\"\n\
-         {known_line}\n\
-         if [ -f \"$pidfile\" ]; then\n\
-           pf=\"$(tr -dc '0-9' < \"$pidfile\" 2>/dev/null || true)\"\n\
-           [ -n \"$pf\" ] && pids=\"$pids $pf\"\n\
-         fi\n\
-         # Also match any reind inside this distro explicitly bound to this port.\n\
-         for p in /proc/[0-9]*; do\n\
-           pid=\"${{p#/proc/}}\"\n\
-           cmd=\"$(tr '\\0' ' ' < \"$p/cmdline\" 2>/dev/null || true)\"\n\
-           case \"$cmd\" in\n\
-             *reind*serve*127.0.0.1:$port*|*h4rnd*serve*127.0.0.1:$port*)\n\
-               pids=\"$pids $pid\" ;;\n\
-           esac\n\
-         done\n\
-         for pid in $pids; do\n\
-           [ -d \"/proc/$pid\" ] || continue\n\
-           cmd=\"$(tr '\\0' ' ' < \"/proc/$pid/cmdline\" 2>/dev/null || true)\"\n\
-           case \"$cmd\" in\n\
-             *reind*|*h4rnd*) kill -TERM \"$pid\" 2>/dev/null || true ;;\n\
-           esac\n\
-         done\n\
-         for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do\n\
-           alive=0\n\
-           for pid in $pids; do\n\
-             [ -d \"/proc/$pid\" ] && alive=1\n\
-           done\n\
-           [ \"$alive\" -eq 0 ] && break\n\
-           sleep 0.2\n\
-         done\n\
-         for pid in $pids; do\n\
-           [ -d \"/proc/$pid\" ] || continue\n\
-           cmd=\"$(tr '\\0' ' ' < \"/proc/$pid/cmdline\" 2>/dev/null || true)\"\n\
-           case \"$cmd\" in\n\
-             *reind*|*h4rnd*) kill -KILL \"$pid\" 2>/dev/null || true ;;\n\
-           esac\n\
-         done\n\
-         rm -f \"$pidfile\" 2>/dev/null || true\n"
+        r#"set -u
+pid={pid}
+expected_ticks={ticks}
+expected_exe={exe}
+port={port}
+ownerfile="${{XDG_DATA_HOME:-$HOME/.local/share}}/rein/wsl-$port.owner"
+[ "$pid" -gt 1 ] && [ "$expected_ticks" -gt 0 ] && [ -n "$expected_exe" ] || exit 2
+address=$(printf '0100007F:%04X' "$port")
+verify_owner() {{
+  printf 'pid=%s\nstart_ticks=%s\nexe=%s\nport=%s\n' "$pid" "$expected_ticks" "$expected_exe" "$port" | cmp -s - "$ownerfile" || return 1
+  p="/proc/$pid"
+  raw_exe=$(readlink "$p/exe") || return 1
+  [ "${{raw_exe% (deleted)}}" = "$expected_exe" ] || return 1
+  printf '%s\0' "$expected_exe" serve --bind "127.0.0.1:$port" | cmp -s - "$p/cmdline" || return 1
+  inode=$(awk -v addr="$address" '$4=="0A" && $2==addr {{print $10}}' /proc/net/tcp) || return 1
+  [ -n "$inode" ] && readlink "$p"/fd/* 2>/dev/null | grep -Fxq "socket:[$inode]" || return 1
+  [ "$(awk '{{ sub(/^.*\) /, ""); print $20 }}' "$p/stat")" = "$expected_ticks" ]
+}}
+verify_owner || exit 2
+kill -TERM "$pid" || exit 2
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  [ -d "/proc/$pid" ] || exit 0
+  sleep 0.2
+done
+verify_owner || exit 2
+kill -KILL "$pid"
+"#,
+        pid = owner.pid,
+        ticks = owner.start_ticks,
+        exe = sh_quote(&owner.exe_path),
+        port = owner.port,
     )
 }
 
@@ -425,7 +502,28 @@ mod tests {
     }
 
     #[test]
-    fn parses_probe_output_with_pid_linger_and_login_path() {
+    fn only_complete_probe_can_establish_absence() {
+        assert!(checked_probe("").is_err());
+        assert!(checked_probe("reind_path=\n").is_err());
+        assert!(checked_probe("reind_path=/bin/reind\nlistening_exe=\n").is_err());
+        assert!(
+            checked_probe("reind_path=\nlistening_exe=\n")
+                .unwrap()
+                .reind_path
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn probe_script_never_runs_login_shell_and_parses_owned_process() {
+        let script = build_probe_script(Some(47801));
+        assert!(
+            !script.contains(" -lc "),
+            "steady-state / identity probes must never invoke a login shell"
+        );
+        assert!(!build_minimal_identity_probe_script(Some(47801)).contains(" -lc "));
+        assert!(build_login_path_script().contains(" -lc "));
+
         let out = "\
 reind_path=/home/alice/.local/bin/reind\r\n\
 reind_version=reind 2.7.0\r\n\
@@ -436,7 +534,8 @@ service_active=yes\r\n\
 linger=yes\r\n\
 has_custom_name=no\r\n\
 listening_pid=4242\r\n\
-login_path=motd __REIN_PATH_START__/home/alice/.nvm/bin:/usr/bin__REIN_PATH_END__\r\n";
+listening_start_ticks=987654\r\n\
+listening_exe=/home/alice/.local/bin/reind\r\n";
         let probe = parse_probe_output(out);
         assert_eq!(
             probe.reind_path.as_deref(),
@@ -449,9 +548,20 @@ login_path=motd __REIN_PATH_START__/home/alice/.nvm/bin:/usr/bin__REIN_PATH_END_
         assert!(probe.service_active);
         assert!(probe.linger);
         assert!(!probe.has_custom_name);
-        assert_eq!(probe.listening_pid, Some(4242));
         assert_eq!(
-            probe.login_path.as_deref(),
+            probe.owned_process(47801),
+            Some(OwnedProcess {
+                pid: 4242,
+                start_ticks: 987654,
+                exe_path: "/home/alice/.local/bin/reind".into(),
+                port: 47801,
+            })
+        );
+        assert_eq!(
+            parse_login_path_output(
+                "login_path=motd __REIN_PATH_START__/home/alice/.nvm/bin:/usr/bin__REIN_PATH_END__\r\n"
+            )
+            .as_deref(),
             Some("/home/alice/.nvm/bin:/usr/bin")
         );
     }
@@ -488,24 +598,133 @@ login_path=motd __REIN_PATH_START__/home/alice/.nvm/bin:/usr/bin__REIN_PATH_END_
     }
 
     #[test]
-    fn supervised_serve_command_exports_login_path_and_records_pid() {
+    fn supervised_serve_command_exports_login_path_and_records_owner_identity() {
         let cmd = build_supervised_serve_command(
             "/home/alice/.local/bin/reind",
             47801,
             Some("/home/alice/.nvm/versions/node/v22/bin:/usr/bin"),
         );
         assert!(cmd.contains("export PATH='/home/alice/.nvm/versions/node/v22/bin:/usr/bin'"));
-        assert!(cmd.contains("wsl-47801.pid"));
-        assert!(cmd.contains("exec '/home/alice/.local/bin/reind' serve --bind 127.0.0.1:47801"));
+        assert!(cmd.contains("wsl-47801.owner"));
+        assert!(cmd.contains("start_ticks="));
+        assert!(cmd.contains("exec \"$canon_exe\" serve --bind 127.0.0.1:47801"));
     }
 
     #[test]
-    fn stop_daemon_script_targets_owned_port_and_pid() {
-        let script = build_stop_daemon_script(47801, Some(1234));
-        assert!(script.contains("port=47801"));
-        assert!(script.contains("pids=\"1234\""));
-        assert!(script.contains("wsl-$port.pid"));
+    fn stop_daemon_script_verifies_exact_owner_without_scanning_unrelated_processes() {
+        let owner = OwnedProcess {
+            pid: 1234,
+            start_ticks: 555666,
+            exe_path: "/home/alice/.local/bin/reind".into(),
+            port: 47801,
+        };
+        let script = build_stop_daemon_script(&owner);
+        assert!(script.contains("pid=1234"));
+        assert!(script.contains("expected_ticks=555666"));
+        assert!(script.contains("expected_exe='/home/alice/.local/bin/reind'"));
+        assert_eq!(script.matches("verify_owner || exit 2").count(), 2);
+        assert!(script.contains("cmp -s - \"$ownerfile\""));
+        assert!(script.contains(r#"readlink "$p"/fd/* 2>/dev/null | grep -Fxq "socket:[$inode]""#));
         assert!(script.contains("kill -TERM"));
         assert!(script.contains("kill -KILL"));
+        // Must NEVER scan `/proc/[0-9]*` for substring matches.
+        assert!(!script.contains("/proc/[0-9]*"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stop_daemon_script_never_signals_wrapper_text_arg_or_reused_pid() {
+        use std::process::{Command, Stdio};
+
+        // 1. Wrapper shell carrying `reind serve --bind 127.0.0.1:47888` in its `-c` string.
+        let mut wrapper = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "sleep 30 # /home/alice/.local/bin/reind serve --bind 127.0.0.1:47888",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn wrapper");
+
+        // 2. Unrelated process carrying the daemon command as a plain text argument.
+        let mut decoy = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "sleep 30",
+                "--",
+                "/home/alice/.local/bin/reind",
+                "serve",
+                "--bind",
+                "127.0.0.1:47888",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn decoy");
+
+        // Read wrapper's real start_ticks to also test mismatched exe & reused-PID ticks.
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", wrapper.id())).unwrap();
+        let real_ticks: u64 = stat
+            .rsplit_once(") ")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .nth(19)
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        let cases = [
+            // Wrapper shell with matching ticks but wrong executable (`/bin/sh` != `reind`).
+            OwnedProcess {
+                pid: wrapper.id(),
+                start_ticks: real_ticks,
+                exe_path: "/home/alice/.local/bin/reind".into(),
+                port: 47888,
+            },
+            // Reused PID: same PID, different start_ticks.
+            OwnedProcess {
+                pid: wrapper.id(),
+                start_ticks: real_ticks.saturating_add(9999),
+                exe_path: "/bin/sh".into(),
+                port: 47888,
+            },
+            // Process with `reind serve --bind 127.0.0.1:47888` as plain text arguments.
+            OwnedProcess {
+                pid: decoy.id(),
+                start_ticks: real_ticks,
+                exe_path: "/home/alice/.local/bin/reind".into(),
+                port: 47888,
+            },
+        ];
+
+        for owner in &cases {
+            let script = build_stop_daemon_script(owner);
+            let status = Command::new("/bin/sh")
+                .args(["-c", &script])
+                .status()
+                .expect("run stop script");
+            assert_eq!(
+                status.code(),
+                Some(2),
+                "stop script must fail closed (exit 2) for decoy/reused owner {owner:?}"
+            );
+            assert!(
+                wrapper.try_wait().unwrap().is_none(),
+                "wrapper process must not be signalled"
+            );
+            assert!(
+                decoy.try_wait().unwrap().is_none(),
+                "decoy process must not be signalled"
+            );
+        }
+
+        let _ = wrapper.kill();
+        let _ = wrapper.wait();
+        let _ = decoy.kill();
+        let _ = decoy.wait();
     }
 }

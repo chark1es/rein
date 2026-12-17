@@ -1,6 +1,7 @@
 import { DEMO_SCENARIO, isDemoMode } from "@/features/demo/demoMode";
 import { readActiveRemote } from "@/features/remote/active";
 import { createRemoteTransportFactory } from "@/features/remote/remoteTransport";
+import { createWslPrimaryClient } from "@/features/wsl/wslClient";
 import { hostedRefusesPairing, isHostedWeb } from "@/lib/platform/hosted";
 import { peekSecret } from "@/lib/platform/secrets";
 import { ReinClient } from "./client";
@@ -350,7 +351,10 @@ export function createLocalClient(config: BootConfig = readBootConfig()): ReinCl
   }
 
   const url = config.daemonUrl ?? DEFAULT_WS_URL;
-  const client = new ReinClient({ url, token: config.token, transportLabel: "direct" });
+  const client =
+    config.wslPrimary && config.token && isLoopbackWsUrl(url)
+      ? createWslPrimaryClient(config.wslPrimary, url, config.token)
+      : new ReinClient({ url, token: config.token, transportLabel: "direct" });
   // The desktop's own daemon is reached this way only: its token, over
   // loopback (ADR-142). The mark is half of the proof `ownDaemonClient`
   // needs; the other half is the hello's journal id.

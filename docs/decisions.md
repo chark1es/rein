@@ -14340,11 +14340,19 @@ into a WSL computer were not translated.
    `<app_config_dir>/wsl.json`. Port `47800` remains reserved for the Windows sidecar. Each WSL
    distribution receives its own non-colliding port, passed to `reind serve --bind 127.0.0.1:<port>`
    or written into its systemd unit via `reind --bind 127.0.0.1:<port> service install`
-   (`render_systemd_unit_with_bind`). Before marking a distro `running` or disclosing its access
-   token, the shell verifies inside the distribution's own PID namespace (`/proc/net/tcp` +
-   `/proc/<pid>/fd`) that this distro's `reind` owns the listening socket and answers valid `reind`
-   JSON on `/healthz` (`status == "ok"` and non-empty `version`). Occupied persisted ports are
-   reallocated; full port exhaustion fails explicitly into the `failed` state with Retry.
+   (`render_systemd_unit_with_bind`). An inconclusive probe gets a bounded retry without profile
+   or service-manager work. Continued uncertainty preserves the assignment and prevents install,
+   restart and reassignment. Confirmed conflicts can be reallocated.
+
+   On each dial, including automatic retries for `LOCAL_MACHINE`, the shell checks the
+   distribution's listener and challenges `/loopback-proof` with a fresh nonce. The HMAC binds
+   the journal, version, activity counts and uptime. A 404 allows legacy liveness checks only.
+   A successful HTTP probe cannot authenticate the next TCP socket. The WebView receives a
+   single-use loopback capability. A shell bridge opens the actual socket inside the distribution,
+   matches both ends in `/proc/net/tcp` and checks the accepted descriptor against the installed
+   executable before forwarding the upgrade with the daemon token. This also covers legacy
+   daemons, port reuse and distinct Windows and Linux listeners on the same port. An endpoint
+   change invalidates existing clients and pending dials.
 3. **One-click headless install reusing `install.sh`, with startup separated from upgrades.**
    Nothing is installed automatically. From Settings → Hosts → WSL or the Welcome page,
    **Install rein in WSL** installs `reind` matching the desktop's version into every user
@@ -14352,23 +14360,27 @@ into a WSL computer were not translated.
    `apps/site/public/install.sh` (`REIN_VERSION=<desktop>`, `REIN_NO_UP=1`) rather than duplicating
    a second downloader. WSL-only startup only starts/adopts an already-installed compatible `reind`
    (installing synchronously only if the binary is missing). Upgrades for managed distros run in the
-   background only when `/healthz` reports `active_turns == 0`, downloading before stopping the old
-   daemon so offline/busy daemons stay up uninterrupted. Unsigned local builds support
+   background. After staging and preparing the launch environment, a fresh authenticated sample
+   must show zero active turns and zero running harness installs before restart. Unknown counts
+   defer restart. The serving version drives retries while the installed version controls downloads.
+   Unsigned local builds support
    `REIN_WSL_LOCAL_REIND` (SHA-256 verified across the copy) and `REIN_WSL_DISTRO_FILTER` for
    testing against throwaway imported distributions; signed release builds ignore both.
-4. **Supervision, login-shell `PATH`, computer naming, direct fast path, and bound ADR-096 sign-in.**
-   Probes capture the distro's login-shell `PATH` (`$SHELL -lc`), propagating it via a systemd user
+4. **Supervision and bound ADR-096 sign-in.** Only launch and upgrade capture the distro's
+   login-shell `PATH` (`$SHELL -lc`), propagating it via a systemd user
    drop-in (`~/.config/systemd/user/reind.service.d/10-wsl-path.conf`) or supervised wrapper export
    so `nvm`/npm/bun harnesses are found. When systemd runs in a distribution, `reind service install`
    is paired with passwordless `loginctl enable-linger` (best-effort) and a lightweight desktop
-   keepalive session; otherwise the desktop supervises `reind serve` with a periodic watchdog,
-   bounded restart backoff, and coordinated Linux `SIGTERM`/`SIGKILL` shutdown before killing the
-   wrapper (verifying the serving version and journal after restart). Each distribution gets a
-   default name `<distro> (<Windows host>)` when unnamed (ADR-141), connects directly over loopback
+   keepalive session. Otherwise the desktop supervises `reind serve`. Healthy ticks use only
+   child status and loopback HTTP. Restart delays cap at 30 seconds and reset on sustained health
+   or explicit Retry. Each supervised signal requires the wrapper's launch record, matching PID,
+   start time, executable, exact arguments and listening socket. Each distribution gets a
+   default name `<distro> (<Windows host>)` when unnamed (ADR-141), connects via the local bridge
    (`wsl:<distro>` in `machineSync`, deduplicated against account machines like `ssh:<id>`), and
    automatically signs in to rein-connect via ADR-096 — enumerating already-ready clients at startup
    and on every session/approval transition, releasing transient attempts for retry, and binding
    approval to the live client, the distro-side probed `journal_id`, and the current session.
+   A verified daemon remains eligible during a pending update.
 5. **Use WSL only (like T3 Code's `wslOnly`).** When enabled in `wsl.json`, `daemon::local_endpoint`
    delegates to `wsl::primary_endpoint`, making the chosen distribution's `reind` "this computer"
    (`LOCAL_MACHINE`, proven by `own_daemon` through its `journal-id` and carried to the UI via
@@ -14382,16 +14394,16 @@ into a WSL computer were not translated.
    translate Windows drive (`C:\x` → `/mnt/c/x`) and WSL UNC (`\\wsl$\Distro\…` /
    `\\wsl.localhost\Distro\…` → `/…`) paths in Add project and drag-and-drop onto WSL computers.
    WSL composers accept recognized path-only drops and shell-quote paths containing spaces without
-   changing non-WSL `useFileDrop` behaviour or interrupting textarea editing; the desktop window
-   forwards native OS drops (`rein://native-drop`) so Add project opens Files-only Explorer folder
-   drops even when WebView2 withholds paths.
+   changing non-WSL `useFileDrop` behaviour. The desktop forwards native paths, directory flags
+   and coordinates so only the target composer or Add project handles a Files-only Explorer drop.
+   The UI deduplicates browser events, preserves empty files and translates textarea drops at
+   the caret.
 
 ### Consequences
 
-- Multiple WSL distributions run side by side without port collisions and appear on every device on
-  the account while keeping direct loopback speed on the Windows desktop.
-- `daemon.rs` stays nearly untouched (a 3-line hook into `crate::wsl`), keeping shell lifecycle
-  complexity isolated in `apps/desktop/src-tauri/src/wsl/`.
+- The desktop can connect to several distributions without sending a daemon credential to a
+  Windows listener. Each live connection uses a `wsl.exe` bridge and requires Bash 4.3+ with
+  `/dev/tcp`, readable procfs and GNU `readlink` in the distribution.
 - `reind --bind <addr> service install` writes the chosen `REIN_BIND` (and legacy `H4RN_BIND`) into
   the systemd unit and preserves an existing unit's bind when `--bind` is omitted, so `reind update`
   and ADR-095 remote updates probe and restart the right port automatically.

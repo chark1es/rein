@@ -10,6 +10,11 @@
 import { useSyncExternalStore } from "react";
 import { type WslDistroStatus, type WslStatusSnapshot, wslShell } from "@/lib/platform/wslShell";
 import { installMockWslShell } from "./mockWslShell";
+import {
+  invalidateWslEndpoint,
+  resetWslClientsForTests,
+  syncWslDistroEndpoints,
+} from "./wslClient";
 import { isWindowsPath, translateWindowsPathForWsl } from "./wslPaths";
 
 export type WslStoreState = {
@@ -30,20 +35,70 @@ const listeners = new Set<() => void>();
 const computerListeners = new Set<() => void>();
 
 let lastConnectableSignature = "";
+const lastDistroEndpoints = new Map<string, string>();
+
+// A serving daemon can be verified while a newer binary is waiting on disk.
+function isDistroVerified(entry: WslDistroStatus): boolean {
+  return entry.verified === true;
+}
+
+function endpointSignature(entry: WslDistroStatus): string {
+  return `${isDistroVerified(entry) ? 1 : 0}|${entry.wsUrl ?? ""}|${entry.port ?? ""}|${entry.journalId ?? ""}`;
+}
+
+function reconcileDistroEndpoints(snapshot: WslStatusSnapshot | null): void {
+  if (!snapshot?.available) {
+    for (const key of [...lastDistroEndpoints.keys()]) {
+      invalidateWslEndpoint(key);
+    }
+    syncWslDistroEndpoints([]);
+    lastDistroEndpoints.clear();
+    return;
+  }
+
+  syncWslDistroEndpoints(snapshot.distros);
+
+  const seen = new Set<string>();
+  for (const distro of snapshot.distros) {
+    const key = distro.name.toLowerCase();
+    seen.add(key);
+    const nextSig = endpointSignature(distro);
+    const prevSig = lastDistroEndpoints.get(key);
+    lastDistroEndpoints.set(key, nextSig);
+    // Invalidate live sockets (including `LOCAL_MACHINE` in WSL-only mode)
+    // whenever a distro's verified state, port/URL, or journal changes.
+    if (prevSig !== undefined && prevSig !== nextSig) {
+      invalidateWslEndpoint(distro.name);
+    }
+  }
+  for (const key of [...lastDistroEndpoints.keys()]) {
+    if (!seen.has(key)) {
+      lastDistroEndpoints.delete(key);
+      invalidateWslEndpoint(key);
+    }
+  }
+}
 
 function connectableSignature(snapshot: WslStatusSnapshot | null): string {
   if (!snapshot?.available) return "";
   const primary = snapshot.activePrimaryDistro?.toLowerCase() ?? null;
   return snapshot.distros
     .filter(
-      (d) => Boolean(d.wsUrl && d.token) && (primary === null || d.name.toLowerCase() !== primary),
+      (d) =>
+        isDistroVerified(d) &&
+        Boolean(d.wsUrl && d.token) &&
+        (primary === null || d.name.toLowerCase() !== primary),
     )
     .map((d) => `${d.name}:${d.wsUrl}:${d.token}`)
     .join("|");
 }
 
 function setState(patch: Partial<WslStoreState>): void {
+  const prevSnapshot = state.snapshot;
   state = { ...state, ...patch };
+  if (state.snapshot !== prevSnapshot) {
+    reconcileDistroEndpoints(state.snapshot);
+  }
   for (const listener of [...listeners]) listener();
   const sig = connectableSignature(state.snapshot);
   if (sig !== lastConnectableSignature) {
@@ -79,7 +134,9 @@ export function connectableWslDistros(): Array<WslDistroStatus & { wsUrl: string
   const primary = snap.activePrimaryDistro?.toLowerCase() ?? null;
   return snap.distros.filter(
     (d): d is WslDistroStatus & { wsUrl: string; token: string } =>
-      Boolean(d.wsUrl && d.token) && (primary === null || d.name.toLowerCase() !== primary),
+      isDistroVerified(d) &&
+      Boolean(d.wsUrl && d.token) &&
+      (primary === null || d.name.toLowerCase() !== primary),
   );
 }
 
@@ -97,14 +154,16 @@ export function onWslStoreChange(listener: () => void): () => void {
 
 /**
  * Trusted distro-side journal id reported directly by the desktop shell's
- * `wsl.exe` probe for `distro`, or `null` unless the distro is currently
- * verified running with a non-empty journal id (ADR-096, ADR-179).
+ * `wsl.exe` probe for `distro`, or `null` unless the distro currently has a
+ * cryptographically verified listener (whether up-to-date `"running"` or
+ * `"update_available"` awaiting an idle restart) with a non-empty journal id
+ * (ADR-096, ADR-179).
  */
 export function trustedWslJournalId(distro: string): string | null {
   const snap = state.snapshot;
   if (!snap?.available) return null;
   const entry = snap.distros.find((d) => d.name.toLowerCase() === distro.toLowerCase());
-  if (entry?.state !== "running") return null;
+  if (!entry || !isDistroVerified(entry)) return null;
   const journalId = entry.journalId?.trim() ?? "";
   return journalId.length > 0 ? journalId : null;
 }
@@ -258,6 +317,8 @@ export function resetWslStoreForTests(): void {
   unsubscribeShell = null;
   started = false;
   lastConnectableSignature = "";
+  lastDistroEndpoints.clear();
+  resetWslClientsForTests();
   state = { snapshot: null, loaded: false, busy: false, error: null };
   for (const listener of [...listeners]) listener();
 }

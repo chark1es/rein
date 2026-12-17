@@ -24,6 +24,12 @@ pub const LIST_TIMEOUT: Duration = Duration::from_secs(8);
 /// Timeout for probing one distribution.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Timeout for the minimal bounded retry probe or `/proc`-only owner probe.
+pub const FAST_PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Timeout for capturing login-shell `PATH` before configure/spawn.
+pub const LOGIN_PATH_TIMEOUT: Duration = Duration::from_secs(8);
+
 /// Timeout for installing `reind` inside a distribution (network download + verify).
 pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -72,36 +78,57 @@ impl ScriptOutput {
     }
 }
 
-/// Parsed `/healthz` JSON payload returned by a genuine `reind` listener.
+/// Parsed `/healthz` or `/loopback-proof` JSON payload returned by a genuine
+/// `reind` listener.
 ///
 /// Requiring `status == "ok"` and a non-empty `version` rejects arbitrary
-/// HTTP 200 services occupying a saved port, and `active_turns` lets upgrades
-/// wait until the daemon is idle before restarting (ADR-179).
+/// HTTP 200 services occupying a saved port, and `active_turns` +
+/// `running_installs` let upgrades wait until the daemon is idle before
+/// restarting (ADR-179).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HealthInfo {
     pub version: String,
     pub active_turns: u64,
+    pub running_installs: Option<u64>,
     pub uptime_ms: u64,
 }
 
-/// Parses a raw HTTP response from `GET /healthz` into [`HealthInfo`].
-/// Returns `None` for non-200 responses or non-`reind` bodies.
-pub fn parse_healthz_response(raw: &str) -> Option<HealthInfo> {
+/// Result of challenging `GET /loopback-proof?nonce=<hex>` on `127.0.0.1:<port>`
+/// against a distro's expected `(token, journal_id)` without ever sending the
+/// token over TCP.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProofOutcome {
+    /// Listener cryptographically proved knowledge of `(token, journal_id)` via
+    /// an HMAC over the challenge, journal, version, work counts and uptime.
+    Verified(HealthInfo),
+    /// Listener answered HTTP 404 (pre-proof 2.7.0 daemon); caller may fall back
+    /// to `/healthz` + distro-side `/proc` ownership probe.
+    Unsupported,
+    /// Listener unreachable, non-200/404, malformed JSON, wrong `journal_id`,
+    /// or invalid HMAC proof (fail closed; never send credentials).
+    Failed,
+}
+
+fn split_http_response(raw: &str) -> Option<(u16, &str)> {
     let (head, body) = raw
         .split_once("\r\n\r\n")
         .or_else(|| raw.split_once("\n\n"))?;
     let status_line = head.lines().next()?;
-    if !(status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200")) {
-        return None;
-    }
+    let code = status_line.split_whitespace().nth(1)?.parse::<u16>().ok()?;
+    Some((code, body))
+}
+
+fn parse_json_body(body: &str) -> Option<serde_json::Value> {
     let trimmed = body.trim();
-    // Handle chunked transfer encoding if ever used by a proxy/server.
     let json_slice = if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
         &trimmed[start..=end]
     } else {
         return None;
     };
-    let parsed: serde_json::Value = serde_json::from_str(json_slice).ok()?;
+    serde_json::from_str(json_slice).ok()
+}
+
+fn health_from_json(parsed: &serde_json::Value) -> Option<HealthInfo> {
     if parsed.get("status").and_then(|v| v.as_str()) != Some("ok") {
         return None;
     }
@@ -111,24 +138,81 @@ pub fn parse_healthz_response(raw: &str) -> Option<HealthInfo> {
         .map(str::trim)
         .filter(|v| !v.is_empty())?
         .to_owned();
-    let active_turns = parsed
-        .get("active_turns")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let uptime_ms = parsed
-        .get("uptime_ms")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
+    let active_turns = parsed.get("active_turns")?.as_u64()?;
+    // A legacy daemon without an install count can serve connections, but
+    // cannot prove that it is safe to interrupt an installation.
+    let running_installs = parsed.get("running_installs").and_then(|v| v.as_u64());
+    let uptime_ms = parsed.get("uptime_ms")?.as_u64()?;
     Some(HealthInfo {
         version,
         active_turns,
+        running_installs,
         uptime_ms,
     })
 }
 
-/// Probes `http://127.0.0.1:<port>/healthz` on the local host and parses the
-/// `reind` JSON payload under a short timeout.
-pub fn fetch_loopback_health(port: u16, timeout: Duration) -> Option<HealthInfo> {
+/// Parses a raw HTTP response from `GET /healthz` into [`HealthInfo`].
+/// Returns `None` for non-200 responses or non-`reind` bodies.
+pub fn parse_healthz_response(raw: &str) -> Option<HealthInfo> {
+    let (code, body) = split_http_response(raw)?;
+    if code != 200 {
+        return None;
+    }
+    let parsed = parse_json_body(body)?;
+    health_from_json(&parsed)
+}
+
+/// Validates a raw HTTP response from `GET /loopback-proof?nonce=<nonce>`
+/// against the distro's expected `token` and `journal_id`.
+pub fn parse_loopback_proof_response(
+    raw: &str,
+    nonce: &str,
+    expected_token: &str,
+    expected_journal_id: &str,
+) -> ProofOutcome {
+    let Some((code, body)) = split_http_response(raw) else {
+        return ProofOutcome::Failed;
+    };
+    if code == 404 {
+        return ProofOutcome::Unsupported;
+    }
+    if code != 200 {
+        return ProofOutcome::Failed;
+    }
+    let Some(parsed) = parse_json_body(body) else {
+        return ProofOutcome::Failed;
+    };
+    let Some(health) = health_from_json(&parsed) else {
+        return ProofOutcome::Failed;
+    };
+    let Some(resp_journal) = parsed.get("journal_id").and_then(|v| v.as_str()) else {
+        return ProofOutcome::Failed;
+    };
+    if resp_journal != expected_journal_id {
+        return ProofOutcome::Failed;
+    }
+    let Some(resp_proof) = parsed.get("proof").and_then(|v| v.as_str()) else {
+        return ProofOutcome::Failed;
+    };
+    let Some(installs) = health.running_installs else {
+        return ProofOutcome::Failed;
+    };
+    let expected = hmac_sha256_hex(
+        expected_token.as_bytes(),
+        format!(
+            "rein-loopback-proof-v1:{nonce}:{expected_journal_id}:{}:{}:{}:{}",
+            health.version, health.active_turns, installs, health.uptime_ms
+        )
+        .as_bytes(),
+    );
+    if constant_time_eq(resp_proof.as_bytes(), expected.as_bytes()) {
+        ProofOutcome::Verified(health)
+    } else {
+        ProofOutcome::Failed
+    }
+}
+
+fn fetch_loopback_http(port: u16, path_and_query: &str, timeout: Duration) -> Option<String> {
     use std::io::{Read, Write};
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -136,8 +220,9 @@ pub fn fetch_loopback_health(port: u16, timeout: Duration) -> Option<HealthInfo>
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
-    let request =
-        format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let request = format!(
+        "GET {path_and_query} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
     stream.write_all(request.as_bytes()).ok()?;
 
     let mut buffer = [0_u8; 4096];
@@ -152,8 +237,48 @@ pub fn fetch_loopback_health(port: u16, timeout: Duration) -> Option<HealthInfo>
     if total == 0 {
         return None;
     }
-    let text = String::from_utf8_lossy(&buffer[..total]);
+    Some(String::from_utf8_lossy(&buffer[..total]).into_owned())
+}
+
+/// Probes `http://127.0.0.1:<port>/healthz` on the local host and parses the
+/// `reind` JSON payload under a short timeout.
+pub fn fetch_loopback_health(port: u16, timeout: Duration) -> Option<HealthInfo> {
+    let text = fetch_loopback_http(port, "/healthz", timeout)?;
     parse_healthz_response(&text)
+}
+
+/// Challenges `http://127.0.0.1:<port>/loopback-proof?nonce=<random>` and
+/// verifies that the listener knows `(expected_token, expected_journal_id)`
+/// without sending the token over TCP.
+pub fn fetch_loopback_proof(
+    port: u16,
+    expected_token: &str,
+    expected_journal_id: &str,
+    timeout: Duration,
+) -> ProofOutcome {
+    if expected_token.trim().is_empty() || expected_journal_id.trim().is_empty() {
+        return ProofOutcome::Failed;
+    }
+    let Some(nonce) = generate_nonce_hex() else {
+        return ProofOutcome::Failed;
+    };
+    let Some(text) = fetch_loopback_http(port, &format!("/loopback-proof?nonce={nonce}"), timeout)
+    else {
+        return ProofOutcome::Failed;
+    };
+    parse_loopback_proof_response(&text, &nonce, expected_token, expected_journal_id)
+}
+
+/// Generates a 128-bit lowercase hex challenge nonce from the OS CSPRNG.
+pub fn generate_nonce_hex() -> Option<String> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).ok()?;
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Some(out)
 }
 
 /// Pluggable boundary for running WSL commands and probing loopback ports.
@@ -197,6 +322,16 @@ pub trait WslRunner: Send + Sync {
 
     /// Probes `/healthz` on `127.0.0.1:<port>` and parses `reind`'s JSON.
     fn probe_port_health(&self, port: u16) -> Option<HealthInfo>;
+
+    /// Cryptographically challenges `127.0.0.1:<port>/loopback-proof` to prove
+    /// the listener possesses `(expected_token, expected_journal_id)` before
+    /// any bearer credential is sent over `/ws`.
+    fn verify_loopback_proof(
+        &self,
+        port: u16,
+        expected_token: &str,
+        expected_journal_id: &str,
+    ) -> ProofOutcome;
 }
 
 /// Real Windows `wsl.exe` runner. On non-Windows platforms it reports WSL
@@ -257,7 +392,7 @@ fn wsl_service_registered() -> bool {
 }
 
 #[cfg(windows)]
-fn wsl_exe_path() -> std::path::PathBuf {
+pub(super) fn wsl_exe_path() -> std::path::PathBuf {
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_owned());
     std::path::PathBuf::from(windir)
         .join("System32")
@@ -325,12 +460,15 @@ impl WslRunner for SystemWslRunner {
         #[cfg(windows)]
         {
             let wsl = wsl_exe_path();
-            // Use `-e` (`--exec`) instead of `--` so we invoke POSIX `sh`
-            // directly without going through the user's login shell, and pass
-            // `--cd ~` so Windows cwd translation warnings never interfere.
-            let args = ["-d", distro, "--cd", "~", "-e", "sh", "-s"];
-            let output =
-                run_raw_bytes_with_stdin(&wsl, &args, Some(script.as_bytes().to_vec()), timeout)?;
+            // Use `-e` (`--exec`) instead of `--` so `wsl.exe` invokes `sh -s`
+            // directly without a login-shell layer that can distort stdin/args,
+            // and `--cd ~` so UNC worktree paths never fail translation.
+            let output = run_raw_bytes_with_stdin(
+                &wsl,
+                &["-d", distro, "--cd", "~", "-e", "sh", "-s"],
+                Some(script.as_bytes().to_vec()),
+                timeout,
+            )?;
             Ok(ScriptOutput {
                 code: output.code,
                 stdout: super::parse::decode_wsl_output(&output.stdout),
@@ -349,24 +487,32 @@ impl WslRunner for SystemWslRunner {
         #[cfg(windows)]
         {
             let wsl = wsl_exe_path();
-            // `-e` preserves Windows backslashes in `windows_path` (whereas
-            // `--` routes through a Linux shell that strips backslashes).
-            let args = ["-d", distro, "-e", "wslpath", "-u", windows_path];
-            if let Ok(output) = run_raw_bytes(&wsl, &args, WSLPATH_TIMEOUT) {
+            // `-e` (`--exec`) passes `windows_path` straight to `wslpath`
+            // without a Linux shell eating Windows backslashes.
+            if let Ok(output) = run_raw_bytes(
+                &wsl,
+                &[
+                    "-d",
+                    distro,
+                    "--cd",
+                    "~",
+                    "-e",
+                    "wslpath",
+                    "-u",
+                    windows_path,
+                ],
+                WSLPATH_TIMEOUT,
+            ) {
                 if !output.timed_out && output.code == Some(0) {
                     let decoded = super::parse::decode_wsl_output(&output.stdout);
                     let trimmed = decoded.trim();
-                    if trimmed.starts_with('/') {
+                    if !trimmed.is_empty() {
                         return trimmed.to_owned();
                     }
                 }
             }
-            translate_windows_path_for_wsl(windows_path, Some(distro))
         }
-        #[cfg(not(windows))]
-        {
-            translate_windows_path_for_wsl(windows_path, Some(distro))
-        }
+        translate_windows_path_for_wsl(windows_path, Some(distro))
     }
 
     fn spawn_daemon(
@@ -379,17 +525,18 @@ impl WslRunner for SystemWslRunner {
         #[cfg(windows)]
         {
             let wsl = wsl_exe_path();
-            let cmd = super::scripts::build_supervised_serve_command(reind_bin, port, login_path);
+            let serve_cmd =
+                super::scripts::build_supervised_serve_command(reind_bin, port, login_path);
             let mut command = Command::new(wsl);
             command
-                .args(["-d", distro, "--cd", "~", "-e", "sh", "-c", &cmd])
+                .args(["-d", distro, "--cd", "~", "-e", "sh", "-c", &serve_cmd])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             crate::ssh::runner::hide_console(&mut command);
             command
                 .spawn()
-                .map_err(|error| format!("could not start reind in {distro}: {error}"))
+                .map_err(|error| format!("could not start reind in WSL {distro}: {error}"))
         }
         #[cfg(not(windows))]
         {
@@ -441,6 +588,20 @@ impl WslRunner for SystemWslRunner {
     fn probe_port_health(&self, port: u16) -> Option<HealthInfo> {
         fetch_loopback_health(port, Duration::from_millis(800))
     }
+
+    fn verify_loopback_proof(
+        &self,
+        port: u16,
+        expected_token: &str,
+        expected_journal_id: &str,
+    ) -> ProofOutcome {
+        fetch_loopback_proof(
+            port,
+            expected_token,
+            expected_journal_id,
+            Duration::from_millis(800),
+        )
+    }
 }
 
 /// Raw byte output from a bounded child process (needed for UTF-16LE `wsl.exe` output).
@@ -478,38 +639,37 @@ fn run_raw_bytes_with_stdin(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     crate::ssh::runner::hide_console(&mut command);
+
     let mut child = command
         .spawn()
-        .map_err(|error| format!("could not start {}: {error}", program.display()))?;
+        .map_err(|error| format!("could not launch {}: {error}", program.display()))?;
 
-    let writer = stdin_bytes.and_then(|bytes| {
-        let mut pipe = child.stdin.take()?;
-        Some(std::thread::spawn(move || {
-            let _ = pipe.write_all(&bytes);
-        }))
+    let writer = stdin_bytes.map(|bytes| {
+        let stdin = child.stdin.take();
+        std::thread::spawn(move || {
+            if let Some(mut pipe) = stdin {
+                let _ = pipe.write_all(&bytes);
+                let _ = pipe.flush();
+            }
+        })
     });
 
-    let read_pipe = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut buf);
-            }
-            buf
-        })
-    };
-    let stdout = read_pipe(
-        child
-            .stdout
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
-    let stderr = read_pipe(
-        child
-            .stderr
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let stdout = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = out_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = err_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
 
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
@@ -520,11 +680,12 @@ fn run_raw_bytes_with_stdin(
                 if Instant::now() >= deadline {
                     timed_out = true;
                     let _ = child.kill();
-                    break child.wait().ok();
+                    let _ = child.wait();
+                    break None;
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
-            Err(error) => return Err(format!("could not wait for {}: {error}", program.display())),
+            Err(_) => break None,
         }
     };
 
@@ -544,9 +705,7 @@ fn run_raw_bytes_with_stdin(
     })
 }
 
-/// Computes lowercase hex SHA-256 of `data` without pulling in an extra crate
-/// dependency for the desktop shell (FIPS 180-4).
-pub fn sha256_hex(data: &[u8]) -> String {
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -618,12 +777,66 @@ pub fn sha256_hex(data: &[u8]) -> String {
         }
     }
 
+    let mut out = [0_u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Computes lowercase hex SHA-256 of `data` without pulling in an extra crate
+/// dependency for the desktop shell (FIPS 180-4).
+pub fn sha256_hex(data: &[u8]) -> String {
+    let bytes = sha256_bytes(data);
     let mut hex = String::with_capacity(64);
-    for word in h {
+    for byte in bytes {
         use std::fmt::Write;
-        let _ = write!(&mut hex, "{word:08x}");
+        let _ = write!(&mut hex, "{byte:02x}");
     }
     hex
+}
+
+/// Computes lowercase hex RFC 2104 HMAC-SHA256 over `key` and `message`.
+pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+    const BLOCK: usize = 64;
+    let mut key_block = [0_u8; BLOCK];
+    if key.len() > BLOCK {
+        key_block[..32].copy_from_slice(&sha256_bytes(key));
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut inner = Vec::with_capacity(BLOCK + message.len());
+    for byte in key_block {
+        inner.push(byte ^ 0x36);
+    }
+    inner.extend_from_slice(message);
+    let inner_digest = sha256_bytes(&inner);
+
+    let mut outer = [0_u8; BLOCK + 32];
+    for (i, byte) in key_block.iter().enumerate() {
+        outer[i] = byte ^ 0x5c;
+    }
+    outer[BLOCK..].copy_from_slice(&inner_digest);
+    let tag = sha256_bytes(&outer);
+
+    let mut hex = String::with_capacity(64);
+    for byte in tag {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 #[cfg(test)]
@@ -631,7 +844,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sha256_matches_standard_test_vectors() {
+    fn sha256_and_hmac_match_standard_test_vectors() {
         assert_eq!(
             sha256_hex(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -639,6 +852,10 @@ mod tests {
         assert_eq!(
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
     }
 
@@ -668,21 +885,73 @@ mod tests {
     #[test]
     fn parse_healthz_response_validates_rein_json_and_rejects_other_http_200() {
         let ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n\
-                  {\"status\":\"ok\",\"version\":\"2.7.0\",\"threads\":2,\"active_turns\":1,\"uptime_ms\":4200}";
+                  {\"status\":\"ok\",\"version\":\"2.7.0\",\"threads\":2,\"active_turns\":1,\"running_installs\":2,\"uptime_ms\":4200}";
         assert_eq!(
             parse_healthz_response(ok),
             Some(HealthInfo {
                 version: "2.7.0".into(),
                 active_turns: 1,
+                running_installs: Some(2),
                 uptime_ms: 4200,
             })
         );
 
+        let legacy = ok.replace("\"running_installs\":2,", "");
+        assert_eq!(
+            parse_healthz_response(&legacy).unwrap().running_installs,
+            None
+        );
+        assert!(parse_healthz_response(&ok.replace("\"active_turns\":1,", "")).is_none());
         let wrong_service = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html>ok</html>";
         assert_eq!(parse_healthz_response(wrong_service), None);
 
         let non_200 =
             "HTTP/1.1 503 Service Unavailable\r\n\r\n{\"status\":\"ok\",\"version\":\"2.7.0\"}";
         assert_eq!(parse_healthz_response(non_200), None);
+    }
+
+    #[test]
+    fn parse_loopback_proof_verifies_hmac_rejects_impostors_and_detects_404_fallback() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let token = "tok_secret_distro";
+        let journal = "jrn_distro_1";
+        let good_hmac = hmac_sha256_hex(
+            token.as_bytes(),
+            format!("rein-loopback-proof-v1:{nonce}:{journal}:2.7.0:0:0:500").as_bytes(),
+        );
+        let ok = format!(
+            "HTTP/1.1 200 OK\r\n\r\n\
+             {{\"status\":\"ok\",\"version\":\"2.7.0\",\"journal_id\":\"{journal}\",\"active_turns\":0,\"running_installs\":0,\"uptime_ms\":500,\"proof\":\"{good_hmac}\"}}"
+        );
+        assert_eq!(
+            parse_loopback_proof_response(&ok, nonce, token, journal),
+            ProofOutcome::Verified(HealthInfo {
+                version: "2.7.0".into(),
+                active_turns: 0,
+                running_installs: Some(0),
+                uptime_ms: 500,
+            })
+        );
+
+        assert_eq!(
+            parse_loopback_proof_response(&ok.replace("500", "501"), nonce, token, journal),
+            ProofOutcome::Failed
+        );
+        // Wrong token (e.g. Windows daemon on the same port with its own token) -> Failed!
+        assert_eq!(
+            parse_loopback_proof_response(&ok, nonce, "tok_other", journal),
+            ProofOutcome::Failed
+        );
+        // Wrong journal -> Failed!
+        assert_eq!(
+            parse_loopback_proof_response(&ok, nonce, token, "jrn_other"),
+            ProofOutcome::Failed
+        );
+        // Legacy pre-proof daemon returning 404 -> Unsupported (allows fallback).
+        let legacy = "HTTP/1.1 404 Not Found\r\n\r\nnot found";
+        assert_eq!(
+            parse_loopback_proof_response(legacy, nonce, token, journal),
+            ProofOutcome::Unsupported
+        );
     }
 }
