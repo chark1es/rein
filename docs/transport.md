@@ -158,6 +158,19 @@ man-in-the-middle cannot substitute its own key. With a PSK, `IKpsk2` also
 authenticates the client, which is what lets the daemon add a new device to
 the allowlist on first pairing.
 
+For already-paired plain `IK` connections (never `IKpsk2`), new peers fold
+`Control::Open` and `Control::Welcome` into the `IK` message 1 and message 2
+payloads (`b"RO"` / `b"RW"` tags, [ADR-163](decisions.md#adr-163-one-rtt-plain-ik-openwelcome-upgrade-handshake-piggyback-pipelined-bootstrap-and-non-blocking-daemon-startup))
+so session establishment completes in one handshake RTT. Because plain `IK`
+message 1 is replayable, a 1-RTT resume validates the session read-only and
+defers attaching or mutating session state until the initiator's first encrypted
+transport record decrypts under the new ephemeral keys (on an idle resume, the
+client sends a bare `Ack` in the same flight). Native WebSocket dials also
+carry the hex-encoded message 1 packet in the `x-rein-handshake` HTTP upgrade
+header; a daemon that accepts it echoes `x-rein-handshake: 1` on `101 Switching
+Protocols` and emits message 2 immediately, while a 2.7.0 daemon ignores the
+header and receives the exact same message 1 as the first binary frame.
+
 The prologue is `rein-transport/1 || session_id`, binding each Noise channel
 to one logical session. A channel from another session cannot be replayed onto
 this one even if keys were somehow shared.
@@ -955,6 +968,8 @@ every re-dial, and a fresh restart dials the current addresses.
 | `crates/rein-transport/tests/multipath.rs` | Reorder/duplication, failover with no loss or duplication in under 2 s, hysteretic switch-back, resume without replay, per-kind path timeouts, re-dial while degraded with jittered backoff and no new session, offline after the resume grace, `redial_now`, a refused resume ending the session, a replacement beside a dead socket taking over once it answers (ADR-113). |
 | `rein-transport` `server` tests | A session detached for 60 s resumes its application loop; after the grace, or with a wrong token, the resume is refused as `session expired`; detached sessions per device are capped. |
 | `crates/rein-daemon/tests/secure.rs` | Real daemon over Noise WebSocket: `CreateThread` with `FakeHarness`, revoked device, PSK pairing, a quiet session keeps its path, an idle session resumes after its path detaches. |
+| `crates/rein-daemon/tests/connect_reliability.rs` | Failure-injection coverage: socket drop, half-open socket, daemon restart, relay restart, slow relay, invalid/expired token, offline computer, concurrent clients, and `x-rein-handshake` fallback. |
+| `crates/rein-daemon/tests/connect_timing.rs` | Reproducible p50/p95 latency benchmarks for direct, relay, reconnect (drop, half-open, daemon restart, relay restart), and desktop cold/warm local start (ignored by default). |
 | `crates/rein-daemon/tests/remote.rs` | Docker-backed end-to-end remote access: device grant, connect pairing, relay-only `CreateThread`, direct-to-relay failover under 2 s, revocation and audit. Run with `./scripts/test-remote.sh`. |
 | `scripts/wasm-relay-client.mjs` | The wasm core, driven from Node, completes a real Noise session over the connect relay, sends `Hello` and receives the host list. Also run by `./scripts/test-remote.sh`. |
 | `rein-transport-wasm` `handshake_smoke` | The same core handshake natively and under `wasm-pack test --node`. |

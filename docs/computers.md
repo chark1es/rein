@@ -251,3 +251,9 @@ each one costs a sixth of the idle traffic of the computer in front. Each comput
 device the live text of only the threads you have open on it, so one you are not reading sends
 just each turn's start and end and its thread list changes, never the words. A quick reconnect to
 a computer that has not restarted keeps its thread list instead of reading it again.
+
+Connecting and reconnecting to a computer pipelines `Hello`, `Subscribe`, and initial reads into a
+single round trip on top of the 1-RTT plain `Noise_IK` handshake, and desktop cold start binds the
+local daemon without waiting for slow harness `--version` probes (harnesses appear as soon as the
+background probes finish) while signalling readiness directly over the desktop control channel
+([ADR-163](decisions.md#adr-163-one-rtt-plain-ik-openwelcome-upgrade-handshake-piggyback-pipelined-bootstrap-and-non-blocking-daemon-startup)).

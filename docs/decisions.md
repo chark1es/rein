@@ -13298,3 +13298,97 @@ origin, never the app's) and has no top-navigation grant.
   or page.
 - The `browser` work builds on these pieces: the scanner, the tunnel, the forward crate and the
   forward plumbing in the view.
+
+## ADR-163: One-RTT plain IK open/welcome, upgrade handshake piggyback, pipelined bootstrap, and non-blocking daemon startup
+
+- **Status:** Accepted
+- **Date:** 2026-12-16
+
+### Context
+
+Connecting to a computer and recovering from transient socket or relay drops took more round trips
+and fixed sleeps than the protocol required:
+
+1. **Extra round trips on `/secure`.** Plain `Noise_IK` message 1 and message 2 carried empty
+   payloads, followed by a separate `Control::Open`/`Control::Welcome` RTT, and WebSocket upgrade
+   waited a full RTT before sending message 1. On the application layer, `ReinClient` waited
+   sequentially for `Hello`, `cursorSeed`, `Subscribe`, and `ListThreads`.
+2. **Outbound path theft on half-open sockets.** `ServerSession` tracked `active_path`, but the
+   daemon's flush loop ignored `path_id`, letting a dying half-open socket steal outbound responses
+   ahead of a freshly resumed path until `path_timeout` elapsed.
+3. **Relay hot-path database work and restart jitter.** Opening a client relay stream ran six
+   sequential Postgres queries (including awaiting `touch_device` and `audit` on the socket loop).
+   On a relay restart (`1012`), daemons jittered `0..5 s` while clients jittered `0..3 s`, causing
+   most clients to arrive before their daemon re-registered and enter backoff.
+4. **Slow desktop cold and warm start.** `DaemonBuilder::build` blocked binding TCP for up to 10 s
+   running `hosts.detect_installed()` (`--version` subprocesses taking ~5 s on real machines),
+   while the desktop shell probed `/healthz` multiple times, polled every 150 ms, and spawned
+   `reind token` / `reind journal-id` subprocesses.
+5. **Add-a-computer edge cases.** Device-code polling aborted on single transient errors without
+   clearing `login` (stranding the UI on a dead code panel), `cancelLogin` did not cancel an
+   in-flight `startDeviceGrant`, `waitForHostApproval` slept 2 s blindly even after connection
+   readiness, `ApproveComputerPage` lacked stale-response guards and post-approval follow-up
+   refreshes, `computerSignIn` coalesced `replace: true` into a non-replacing run and slept 1 s
+   before its first poll, and SSH forward startup polled at a fixed 250 ms.
+
+### Decision
+
+1. **1-RTT plain `Noise_IK` with replay-safe deferred resume.** Plain `Noise_IK` (never `IKpsk2`,
+   whose message 1 does not prove PSK possession) piggybacks `b"RO" || Open` in message 1 and
+   `b"RW" || ack || ack_bits || Welcome` in message 2. Older 2.7.0 daemons ignore the message 1
+   payload and send an empty message 2, causing new clients to fall back automatically to the 2-RTT
+   `Open`/`Welcome` flow; older 2.7.0 clients send an empty message 1 and are served identically.
+   Because plain `Noise_IK` message 1 is replayable without proving ephemeral-key (`ee`) liveness,
+   1-RTT `Resume` validates the session read-only on message 1 and defers `attach`, state mutation,
+   and `LivePath` registration until the initiator's first encrypted transport record decrypts under
+   the new channel (on an idle resume, the client sends a bare `Ack` in the same flight). Unconfirmed
+   1-RTT `New` sessions get only `handshake_timeout` grace and sort below confirmed sessions in
+   `max_detached_per_device`.
+2. **Optional `x-rein-handshake` HTTP upgrade header.** Native WebSocket clients attach hex-encoded
+   plain `IK` message 1 on `GET /secure` (`x-rein-handshake`, bounded to 4 KiB on the daemon). A
+   supporting daemon echoes `x-rein-handshake: 1` on `101 Switching Protocols` and immediately
+   produces message 2 without waiting for a binary frame; against a 2.7.0 daemon that omits the
+   response header, the client sends the exact same message 1 binary frame upon upgrade.
+3. **Strict `active_path` outbound routing, `TCP_NODELAY`, and immediate first redial.**
+   `ServerSession` updates `active_path` when a confirmed path delivers records and `server.rs`
+   flushes outbound records strictly on `active_path`. Native WebSocket dials set `TCP_NODELAY`.
+   `TransportEngine` seeds initial RTT from handshake duration and performs the first redial on a
+   degraded session immediately (rate-limited by `last_redial_ms`).
+4. **Single-query relay open and aligned restart jitter.** `rein-connect` authorizes a relay open
+   (`machine` + `device_may_reach` + `machine_enabled` for target and own machine) in one Postgres
+   query and moves `touch_device` and `audit("relay.opened")` off the hot read loop. On relay
+   restart (`1012`), daemons re-register within `0..800 ms` and clients re-dial in `300..1200 ms`,
+   so daemons reconnect first.
+5. **Pipelined client bootstrap and parallel startup.** `ReinClient` tracks its sequence cursor
+   eagerly, pipelines `Hello` + `Subscribe` (and read-only core bootstrap RPCs) in one flight with
+   automatic fallback on journal change or older daemons, and starts reconnect retry at 25 ms.
+   `SecureTransport` overlaps WASM load, storage reads, and relay URL minting. `machineSync` stops
+   waiting `OWN_MACHINE_WAIT_MS` as soon as the local daemon answers `hello` online with
+   `daemonMachineId: null`.
+6. **Non-blocking harness detection, `ToShell::Ready`, and direct token read.**
+   `DaemonBuilder::build` starts `hosts.detect_installed()` concurrently with opening stores and
+   binds after a 75 ms grace (slow CLIs finish in the background and push via `hosts.changes`).
+   Under `REIN_DESKTOP_CONTROL=stdio`, `reind serve` emits `ToShell::Ready { port, journal_id }` on
+   stdout right after binding. The desktop shell collapses duplicate `/healthz` probes into one
+   `probe_health` call, wakes `wait_for_start` immediately on `ToShell::Ready` (with adaptive
+   15→100 ms fallback for older daemons), caches `journal_id`, and reads `<data_dir>/access_token`
+   directly before falling back to `reind token`.
+7. **Hardened add-a-computer flows.** `remoteStore` guards `signInWithDeviceCode` with
+   `signInAttempt` (bumped on `cancelLogin`), retries transient device-grant poll errors with
+   backoff, clears `login` on terminal failure, and wakes `waitForHostApproval` immediately on
+   connection readiness or abandonment. `ApproveComputerPage` adds request-sequence/unmount guards
+   and bounded follow-up machine refreshes. `computerSignIn` uses adaptive 200→500→1000 ms polling
+   and never coalesces `replace: true` into a non-replacing run. SSH forward startup polls
+   adaptively (25→50→100→250 ms) and wakes immediately on stop.
+
+### Consequences
+
+- Direct connect, relay connect, socket-drop/half-open/daemon-restart/relay-restart reconnect, and
+  desktop cold/warm start are all >50% faster at p50 without regressing p95.
+- Wire compatibility with rein 2.7.0 daemons, clients, desktop shells, and relays is preserved in
+  both directions with zero schema migrations.
+- Replayed plain `IK` message 1 packets cannot disrupt or take over a live session, and `IKpsk2`
+  pairing proof-of-possession semantics remain unchanged.
+- Connected clients on a cold-started daemon may briefly see an empty harness list until the
+  background `--version` probes finish and push their `hosts.changes` update.
+

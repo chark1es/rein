@@ -3,6 +3,18 @@
 All notable changes to rein are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses semantic versioning.
 
+## Unreleased
+
+### Changed
+
+- **Faster, more reliable computer connect, reconnect, and desktop startup.** Folded plain
+  `Noise_IK` `Open`/`Welcome` into a single replay-safe RTT (with optional `x-rein-handshake`
+  upgrade piggyback and full 2.7.0 fallback), pipelined `Hello`/`Subscribe`/bootstrap reads,
+  combined relay open authorization into one Postgres query with aligned relay-restart jitter,
+  fixed half-open path outbound frame theft on the daemon, made local daemon harness detection
+  non-blocking with a direct desktop `Ready` signal and token file read, and hardened
+  add-a-computer sign-in, approval, and SSH forward startup (ADR-163).
+
 ## 2.7.0 — 2026-12-15
 
 The right panel gets a real browser and a device viewer, and you can add another computer over
