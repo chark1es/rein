@@ -3804,44 +3804,64 @@ describe("connect pipelining (ADR-178)", () => {
     client.stop();
   });
 
-  it("re-subscribes from live edge when hello reports a different journal id than the pipelined seed", async () => {
-    const { client, transports } = harness(
-      () =>
-        new FakeTransport((frame, reply) => {
-          if (frame.body.type === "hello") {
-            reply({
-              type: "hello",
-              protocol_version: 1,
-              server_version: "2.7.0",
-              device_id: "dev_test",
-              daemon_machine_id: null,
-              local_host: "host_test",
-              hosts: [],
-              daemon_timezone: "UTC",
-              journal_id: "jrn_new",
-            });
-            return true;
-          }
-          return false;
-        }),
-    );
+  it.each([false, true])(
+    "drains a superseded journal replay before switching to live events (delayed=%s)",
+    async (delayed) => {
+      const replies: Reply[] = [];
+      const { client, transports } = harness(
+        () =>
+          new FakeTransport((frame, reply) => {
+            if (frame.body.type === "hello") {
+              reply({
+                type: "hello",
+                protocol_version: 1,
+                server_version: "2.7.0",
+                device_id: "dev_test",
+                daemon_machine_id: null,
+                local_host: "host_test",
+                hosts: [],
+                daemon_timezone: "UTC",
+                journal_id: "jrn_new",
+              });
+              return true;
+            }
+            if (delayed && frame.body.type === "subscribe") {
+              replies.push(reply);
+              return true;
+            }
+            return false;
+          }),
+      );
 
-    client.seedCursor(Promise.resolve({ journalId: "jrn_old", seq: 42 }));
-    await settle();
-    const seenEvents: EventEnvelope[] = [];
-    client.onEvent((env) => seenEvents.push(env));
-    const ready = new Promise<ReadyInfo>((resolve) => client.onReady(resolve));
-    client.start();
-    const info = await ready;
-    const subscribes = transports[0]?.sent.filter((frame) => frame.body.type === "subscribe") ?? [];
-    expect(subscribes.length).toBe(2);
-    expect(subscribes[0]?.body).toMatchObject({ since_seq: 42 });
-    expect(subscribes[1]?.body).toMatchObject({ since_seq: null });
-    expect(info.journalId).toBe("jrn_new");
-    expect(info.resumedFrom).toBeNull();
-    expect(seenEvents).toEqual([]);
-    client.stop();
-  });
+      client.seedCursor(Promise.resolve({ journalId: "jrn_old", seq: 42 }));
+      await settle();
+      const seenEvents: EventEnvelope[] = [];
+      client.onEvent((env) => seenEvents.push(env));
+      const ready = new Promise<ReadyInfo>((resolve) => client.onReady(resolve));
+      client.start();
+      if (delayed) {
+        await settle();
+        expect(replies).toHaveLength(1);
+        transports[0]?.emit(43, approvalEvent("historical"));
+        replies[0]?.({ type: "subscribed", replay_through: 43 });
+        await settle();
+        expect(replies).toHaveLength(2);
+        replies[1]?.({ type: "subscribed", replay_through: 43 });
+      }
+      const info = await ready;
+      const subscribes =
+        transports[0]?.sent.filter((frame) => frame.body.type === "subscribe") ?? [];
+      expect(subscribes.length).toBe(2);
+      expect(subscribes[0]?.body).toMatchObject({ since_seq: 42 });
+      expect(subscribes[1]?.body).toMatchObject({ since_seq: null });
+      expect(info.journalId).toBe("jrn_new");
+      expect(info.resumedFrom).toBeNull();
+      expect(seenEvents).toEqual([]);
+      transports[0]?.emit(44, approvalEvent("new"));
+      expect(seenEvents).toEqual([{ seq: 44, event: approvalEvent("new") }]);
+      client.stop();
+    },
+  );
 
   it("pipelines subscribe and onHelloSent list_threads even with followedThreads and non-zero cursor", async () => {
     const replies: Array<() => void> = [];

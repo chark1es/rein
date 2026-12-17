@@ -2044,6 +2044,35 @@ export class ReinClient {
         transportDetail: null,
       });
 
+      // Check whether the pipelined subscribe's journal and `thread_watch`
+      // filter still match what `hello` reported.
+      const desiredFollowed =
+        this.threadWatchSupported && this.followedThreads
+          ? [...this.followedThreads()].sort()
+          : null;
+      const seedJournalMatches =
+        pipelinedSubscribe === null ||
+        pipelinedSubscribe.seedJournalId === null ||
+        (journalId !== null && pipelinedSubscribe.seedJournalId === journalId);
+      const pipelinedMatches =
+        pipelinedSubscribe !== null &&
+        !journalChanged &&
+        seedJournalMatches &&
+        JSON.stringify(pipelinedSubscribe.followedThreads) === JSON.stringify(desiredFollowed);
+
+      // Events have no subscription id. Keep the old replay quarantined
+      // until its ordered answer arrives, even if Hello finished first.
+      // Without that boundary a live-edge subscribe could promote history
+      // (including old approval requests) to live notifications.
+      if (pipelinedSubscribe && !pipelinedMatches) {
+        await pipelinedSubscribe.promise.catch(() => undefined);
+        if (this.transport !== transport || !this.socketOpen) return;
+        if (this.subscribeId !== null) {
+          this.abandonTransport(transport, 1000, "superseded subscribe timed out");
+          return;
+        }
+      }
+
       try {
         // On the first connection nothing was delivered, so start at the live
         // edge; after a reconnect ask for the gap and let the daemon replay it
@@ -2053,22 +2082,6 @@ export class ReinClient {
         let resumeFrom = Math.max(this.lastSeq, this.ackSeq);
         const seed = this.cursorSeed;
         this.cursorSeed = null;
-
-        // Check whether the pipelined subscribe's journal and `thread_watch`
-        // filter still match what `hello` reported.
-        const desiredFollowed =
-          this.threadWatchSupported && this.followedThreads
-            ? [...this.followedThreads()].sort()
-            : null;
-        const seedJournalMatches =
-          pipelinedSubscribe === null ||
-          pipelinedSubscribe.seedJournalId === null ||
-          (journalId !== null && pipelinedSubscribe.seedJournalId === journalId);
-        const pipelinedMatches =
-          pipelinedSubscribe !== null &&
-          !journalChanged &&
-          seedJournalMatches &&
-          JSON.stringify(pipelinedSubscribe.followedThreads) === JSON.stringify(desiredFollowed);
 
         this.holdingSubscribeFinish = false;
         let answer: ResponseOf<"subscribe">;
