@@ -218,10 +218,16 @@ pub const RELAY_RESTARTING_DETAIL: &str = "relay_restarting";
 
 /// Shortest wait before re-dialing a restarting relay, giving daemons time to
 /// re-register first so clients do not trip `daemon_offline` (ADR-178).
-const RELAY_RESTART_MIN_JITTER_MS: u64 = 300;
+const RELAY_RESTART_MIN_JITTER_MS: u64 = 800;
 
-/// Longest wait before re-dialing a restarting relay.
-const RELAY_RESTART_MAX_JITTER_MS: u64 = 1_200;
+/// Longest wait before re-dialing a restarting relay (stays under the 3 s
+/// recovery budget while giving daemons a 0–1.5 s herd-spread window).
+const RELAY_RESTART_MAX_JITTER_MS: u64 = 2_200;
+
+/// Minimum time a path must stay `Ready` before its redial backoff resets, so a
+/// flapping peer that accepts, sends one frame and drops keeps exponential
+/// backoff (ADR-092, ADR-178).
+const STABLE_CONNECTION_MS: u64 = 5_000;
 
 /// While a better path is waiting for its switch-back confirmations, how soon
 /// the next evaluation runs.
@@ -273,6 +279,9 @@ struct PathRuntime {
     /// When this path last emitted `Effect::Redial`, to guard immediate first
     /// re-dials against tight reconnect loops.
     last_redial_ms: Option<u64>,
+    /// When this path most recently reached `Ready` (received `Welcome`), used
+    /// to clear redial backoff only after [`STABLE_CONNECTION_MS`].
+    ready_since_ms: Option<u64>,
 }
 
 /// One client transport session across several paths.
@@ -395,6 +404,7 @@ impl TransportEngine {
                 handshake_sent_ms: None,
                 piggybacked_open: false,
                 last_redial_ms: None,
+                ready_since_ms: None,
             },
         );
         id
@@ -441,12 +451,20 @@ impl TransportEngine {
     /// Initializes the plain `Noise_IK` handshake before dialing a WebSocket
     /// path and returns the encoded message 1 packet so native clients can
     /// carry it in the `x-rein-handshake` HTTP upgrade header (ADR-178).
+    ///
+    /// Clears `handshake_sent_ms` so pre-TCP connect time is not counted as the
+    /// Noise round trip; callers seed RTT once the upgrade actually completes
+    /// ([`Self::seed_path_rtt`]) or mark when a fallback binary frame hits the
+    /// wire ([`Self::note_handshake_sent`]).
     pub fn prepare_upgrade_handshake(
         &mut self,
         path: PathId,
         now_ms: u64,
     ) -> Result<Vec<u8>, EngineError> {
         let effects = self.start_handshake(path, now_ms, false)?;
+        if let Some(runtime) = self.paths.get_mut(&path) {
+            runtime.handshake_sent_ms = None;
+        }
         effects
             .into_iter()
             .find_map(|effect| match effect {
@@ -454,6 +472,27 @@ impl TransportEngine {
                 _ => None,
             })
             .ok_or(EngineError::Protocol("handshake produced no message 1"))
+    }
+
+    /// Marks the instant a previously prepared handshake message 1 actually hit
+    /// the wire (for example on fallback to a 2.7.0 daemon that ignored the
+    /// upgrade header).
+    pub fn note_handshake_sent(&mut self, path: PathId, now_ms: u64) {
+        if let Some(runtime) = self.paths.get_mut(&path) {
+            runtime.handshake_sent_ms = Some(now_ms);
+        }
+    }
+
+    /// Seeds a path's smoothed RTT from an out-of-band 1-RTT measurement (such
+    /// as the HTTP upgrade + Noise response time after TCP connect).
+    pub fn seed_path_rtt(&mut self, path: PathId, sample_ms: u32) {
+        let sample = sample_ms.max(1);
+        if let Some(runtime) = self.paths.get_mut(&path) {
+            runtime.rtt_ms = Some(match runtime.rtt_ms {
+                Some(previous) => ((u64::from(previous) * 3 + u64::from(sample)) / 4) as u32,
+                None => sample,
+            });
+        }
     }
 
     fn start_handshake(
@@ -570,6 +609,13 @@ impl TransportEngine {
             if runtime.state == TransportPathState::Disabled {
                 return effects;
             }
+            if let Some(since) = runtime.ready_since_ms
+                && now_ms.saturating_sub(since) >= STABLE_CONNECTION_MS
+            {
+                runtime.redial_attempts = 0;
+                runtime.last_redial_ms = None;
+            }
+            runtime.ready_since_ms = None;
             runtime.awaiting_welcome = false;
             runtime.open_had_ticket = false;
             runtime.piggybacked_open = false;
@@ -846,6 +892,7 @@ impl TransportEngine {
                 }
                 TransportPathState::Failed if established && runtime.dialing_since.is_none() => {
                     runtime.redial_attempts = 0;
+                    runtime.last_redial_ms = None;
                     runtime.redial_at = Some(now_ms);
                     runtime.redial_pinned = false;
                 }
@@ -971,7 +1018,6 @@ impl TransportEngine {
             });
         }
         if piggybacked && let Some((welcome, ack, _ack_bits)) = decode_handshake_welcome(&payload) {
-            let was_resume = runtime.open_had_ticket;
             runtime.confirmed = true;
             runtime.wake_deadline = None;
             runtime.awaiting_welcome = false;
@@ -979,17 +1025,16 @@ impl TransportEngine {
             self.last_authenticated_ms = now_ms;
             self.apply_peer_ack(ack);
             self.on_control(path, welcome, now_ms, &mut effects)?;
-            // On a 1-RTT resume the daemon defers attaching this path until it
-            // decrypts our first transport record (`ee` proof-of-liveness,
-            // ADR-178). If `flush` did not already send a data record on this
-            // path (e.g. an idle reconnect or standby), send a bare `Ack` in
-            // the same flight so the path attaches immediately without an extra
-            // RTT.
-            if was_resume
-                && !effects.iter().any(
-                    |effect| matches!(effect, Effect::Send { path: target, .. } if *target == path),
-                )
-            {
+            // On a 1-RTT handshake (`New` or `Resume`), the daemon defers
+            // creating the app session or attaching the path until it decrypts
+            // our first transport record (`ee` proof-of-liveness, ADR-178). If
+            // `flush` did not already send a data record on this path (e.g. an
+            // idle connect, idle reconnect, or standby), send a bare `Ack` in
+            // the same flight so the daemon confirms immediately without an
+            // extra RTT.
+            if !effects.iter().any(
+                |effect| matches!(effect, Effect::Send { path: target, .. } if *target == path),
+            ) {
                 let (local_ack, local_ack_bits) = self.session.ack_state();
                 let mut ack_effects = Vec::new();
                 if self
@@ -1073,12 +1118,11 @@ impl TransportEngine {
         plaintext.fill(0);
         match record.kind {
             RecordKind::Data | RecordKind::Ack => {
-                if record.kind == RecordKind::Data
-                    && let Some(runtime) = self.paths.get_mut(&path)
+                if let Some(runtime) = self.paths.get_mut(&path)
+                    && let Some(since) = runtime.ready_since_ms
+                    && now_ms.saturating_sub(since) >= STABLE_CONNECTION_MS
                 {
-                    // Authenticated application data proves this path did real
-                    // work since its last redial, so a later socket drop gets
-                    // an immediate first redial without loop-throttling.
+                    runtime.redial_attempts = 0;
                     runtime.last_redial_ms = None;
                 }
                 let incoming = Incoming {
@@ -1140,12 +1184,12 @@ impl TransportEngine {
                 };
                 self.session.apply_peer_position(recv_next);
                 // `send_next` is the daemon's next new sequence, not the
-                // oldest it may retransmit. The client's own receive position
-                // is what it can accept, and it already sent that in `Open`.
-                // Only jump forward when the daemon lost state and is behind
-                // us; never skip records it is about to retransmit.
+                // oldest it may retransmit. Once the session is already
+                // established on the client, a delayed `Welcome` on a second
+                // path must never rewind `recv_next` below what another path
+                // already delivered (ADR-178).
                 let local_recv_next = self.session.recv_next();
-                if send_next < local_recv_next {
+                if !self.established && send_next < local_recv_next {
                     self.session.reset_incoming(send_next);
                 }
                 self.ticket = Some(ticket);
@@ -1154,7 +1198,7 @@ impl TransportEngine {
                 if let Some(runtime) = self.paths.get_mut(&path) {
                     runtime.state = TransportPathState::Ready;
                     runtime.failure = None;
-                    runtime.redial_attempts = 0;
+                    runtime.ready_since_ms = Some(now_ms);
                     runtime.awaiting_welcome = false;
                 }
                 self.silent_refusals = 0;
@@ -1535,7 +1579,7 @@ impl TransportEngine {
                 && runtime.redial_at.is_none()
                 && runtime
                     .last_redial_ms
-                    .is_none_or(|prev| now_ms.saturating_sub(prev) >= initial);
+                    .is_none_or(|prev| now_ms.saturating_sub(prev) >= STABLE_CONNECTION_MS);
             let delay = if immediate_first {
                 0
             } else {
@@ -1795,6 +1839,13 @@ impl TransportEngine {
             if runtime.state == TransportPathState::Disabled {
                 return;
             }
+            if let Some(since) = runtime.ready_since_ms
+                && runtime.last_packet_ms.saturating_sub(since) >= STABLE_CONNECTION_MS
+            {
+                runtime.redial_attempts = 0;
+                runtime.last_redial_ms = None;
+            }
+            runtime.ready_since_ms = None;
             runtime.state = TransportPathState::Failed;
             runtime.channel = None;
             runtime.handshake = None;
@@ -2166,5 +2217,268 @@ mod tests {
         assert_eq!(engine.path_state(path), Some(TransportPathState::Probing));
         engine.tick(11_100);
         assert_eq!(engine.path_state(path), Some(TransportPathState::Failed));
+    }
+
+    #[test]
+    fn slow_welcome_cannot_rewind_established_client_receive_position() {
+        use crate::wire::encode_handshake_welcome;
+        let daemon = DeviceIdentity::generate().unwrap();
+        let identity = DeviceIdentity::generate().unwrap();
+        let session = [7u8; SESSION_ID_LEN];
+        let mut engine = TransportEngine::new(EngineConfig::new(
+            session,
+            identity.clone(),
+            daemon.public().noise_public,
+        ))
+        .unwrap();
+        let path_a = engine.add_path(PathSpec {
+            kind: TransportPathKind::Direct,
+            endpoint: "direct".into(),
+        });
+        let path_b = engine.add_path(PathSpec {
+            kind: TransportPathKind::Relay,
+            endpoint: "relay".into(),
+        });
+        // Establish path A and advance client's receive position to 3 via two
+        // delivered records.
+        let mut srv_a = Handshake::start_responder(&HandshakeConfig {
+            session_id: &session,
+            local_static: daemon.noise_secret(),
+            remote_static: None,
+            psk: None,
+        })
+        .unwrap();
+        let msg1_a = engine
+            .on_path_open(path_a, 0)
+            .unwrap()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::Send { packet, .. } => Some(Packet::decode(&packet).unwrap().body),
+                _ => None,
+            })
+            .unwrap();
+        srv_a.read_payload(&msg1_a).unwrap();
+        let welcome_a = encode_handshake_welcome(
+            &Control::Welcome {
+                token: [3u8; TOKEN_LEN],
+                recv_next: 1,
+                send_next: 1,
+            },
+            0,
+            0,
+        );
+        let msg2_a = srv_a.write_reply(&welcome_a).unwrap().unwrap();
+        let mut srv_ch_a = srv_a.into_channel(RekeyLimits::default()).unwrap();
+        engine
+            .on_packet(
+                path_a,
+                &Packet {
+                    kind: PacketKind::Handshake,
+                    session_id: session,
+                    body: msg2_a,
+                }
+                .encode(),
+                10,
+            )
+            .unwrap();
+
+        // Start path B's handshake early so its Welcome carries stale send_next=1.
+        let mut srv_b = Handshake::start_responder(&HandshakeConfig {
+            session_id: &session,
+            local_static: daemon.noise_secret(),
+            remote_static: None,
+            psk: None,
+        })
+        .unwrap();
+        let msg1_b = engine
+            .on_path_open(path_b, 15)
+            .unwrap()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::Send { packet, .. } => Some(Packet::decode(&packet).unwrap().body),
+                _ => None,
+            })
+            .unwrap();
+        srv_b.read_payload(&msg1_b).unwrap();
+        let stale_welcome_b = encode_handshake_welcome(
+            &Control::Welcome {
+                token: [3u8; TOKEN_LEN],
+                recv_next: 1,
+                send_next: 1,
+            },
+            0,
+            0,
+        );
+        let msg2_b = srv_b.write_reply(&stale_welcome_b).unwrap().unwrap();
+
+        // Deliver two server records on path A -> client recv_next advances to 3.
+        for seq in 1..=2u64 {
+            let rec = Record {
+                kind: RecordKind::Data,
+                binary: false,
+                msg_id: seq,
+                frag_index: 0,
+                frag_last: true,
+                seq,
+                ack: 0,
+                ack_bits: 0,
+                payload: format!("ev-{seq}").into_bytes(),
+            };
+            let pkt = Packet {
+                kind: PacketKind::Record,
+                session_id: session,
+                body: srv_ch_a.seal(&rec.encode_plaintext().unwrap()).unwrap(),
+            }
+            .encode();
+            engine.on_packet(path_a, &pkt, 20 + seq * 5).unwrap();
+        }
+        assert_eq!(engine.session.recv_next(), 3);
+
+        // Now path B's delayed Welcome(send_next=1) arrives: it must NOT rewind recv_next!
+        engine
+            .on_packet(
+                path_b,
+                &Packet {
+                    kind: PacketKind::Handshake,
+                    session_id: session,
+                    body: msg2_b,
+                }
+                .encode(),
+                50,
+            )
+            .unwrap();
+        assert_eq!(
+            engine.session.recv_next(),
+            3,
+            "slow Welcome on an established session must not rewind client recv_next"
+        );
+    }
+
+    #[test]
+    fn flapping_peer_keeps_redial_backoff_until_stable() {
+        use crate::wire::encode_handshake_welcome;
+        let daemon = DeviceIdentity::generate().unwrap();
+        let identity = DeviceIdentity::generate().unwrap();
+        let session = [8u8; SESSION_ID_LEN];
+        let mut engine = TransportEngine::new(EngineConfig::new(
+            session,
+            identity,
+            daemon.public().noise_public,
+        ))
+        .unwrap();
+        let path = engine.add_path(PathSpec {
+            kind: TransportPathKind::Direct,
+            endpoint: "direct".into(),
+        });
+
+        // Helper: complete a 1-RTT handshake and deliver one Data record.
+        let complete_and_deliver_one = |engine: &mut TransportEngine, now: u64, seq: u64| {
+            let mut srv = Handshake::start_responder(&HandshakeConfig {
+                session_id: &session,
+                local_static: daemon.noise_secret(),
+                remote_static: None,
+                psk: None,
+            })
+            .unwrap();
+            let msg1 = engine
+                .on_path_open(path, now)
+                .unwrap()
+                .into_iter()
+                .find_map(|e| match e {
+                    Effect::Send { packet, .. } => Some(Packet::decode(&packet).unwrap().body),
+                    _ => None,
+                })
+                .unwrap();
+            srv.read_payload(&msg1).unwrap();
+            let welcome = encode_handshake_welcome(
+                &Control::Welcome {
+                    token: [4u8; TOKEN_LEN],
+                    recv_next: 1,
+                    send_next: seq,
+                },
+                0,
+                0,
+            );
+            let msg2 = srv.write_reply(&welcome).unwrap().unwrap();
+            let mut ch = srv.into_channel(RekeyLimits::default()).unwrap();
+            engine
+                .on_packet(
+                    path,
+                    &Packet {
+                        kind: PacketKind::Handshake,
+                        session_id: session,
+                        body: msg2,
+                    }
+                    .encode(),
+                    now + 5,
+                )
+                .unwrap();
+            let rec = Record {
+                kind: RecordKind::Data,
+                binary: false,
+                msg_id: seq,
+                frag_index: 0,
+                frag_last: true,
+                seq,
+                ack: 0,
+                ack_bits: 0,
+                payload: b"blip".to_vec(),
+            };
+            let pkt = Packet {
+                kind: PacketKind::Record,
+                session_id: session,
+                body: ch.seal(&rec.encode_plaintext().unwrap()).unwrap(),
+            }
+            .encode();
+            engine.on_packet(path, &pkt, now + 10).unwrap();
+        };
+
+        // Initial connect, then first drop gets an immediate redial (delay 0).
+        complete_and_deliver_one(&mut engine, 0, 1);
+        let drop1 = engine.on_path_closed(path, 20);
+        assert!(
+            drop1
+                .iter()
+                .any(|e| matches!(e, Effect::Redial { path: p } if *p == path)),
+            "first drop on a fresh path redials immediately"
+        );
+
+        // Flapping cycle 1: reconnects, delivers 1 Data frame, drops 20 ms later.
+        // Because uptime < STABLE_CONNECTION_MS, backoff MUST apply (no immediate redial).
+        complete_and_deliver_one(&mut engine, 25, 2);
+        let drop2 = engine.on_path_closed(path, 45);
+        assert!(
+            !drop2.iter().any(|e| matches!(e, Effect::Redial { .. })),
+            "flapping peer must not get immediate redial after only 20 ms uptime"
+        );
+        let wait1 = engine.next_deadline(45).unwrap() - 45;
+        assert!(
+            wait1 >= 125,
+            "expected first backoff >= 125 ms, got {wait1}"
+        );
+
+        // Wait until redial fires, flap again: backoff must keep growing.
+        let t2 = 45 + wait1;
+        let _ = engine.tick(t2);
+        complete_and_deliver_one(&mut engine, t2, 3);
+        let drop3 = engine.on_path_closed(path, t2 + 20);
+        assert!(!drop3.iter().any(|e| matches!(e, Effect::Redial { .. })));
+        let wait2 = engine.next_deadline(t2 + 20).unwrap() - (t2 + 20);
+        assert!(
+            wait2 >= 250,
+            "expected second flapping backoff >= 250 ms, got {wait2}"
+        );
+
+        // Now stay up past STABLE_CONNECTION_MS, then drop: immediate redial returns!
+        let t3 = t2 + 20 + wait2;
+        let _ = engine.tick(t3);
+        complete_and_deliver_one(&mut engine, t3, 4);
+        let drop_stable = engine.on_path_closed(path, t3 + STABLE_CONNECTION_MS + 100);
+        assert!(
+            drop_stable
+                .iter()
+                .any(|e| matches!(e, Effect::Redial { path: p } if *p == path)),
+            "after staying up >= STABLE_CONNECTION_MS, a drop redials immediately again"
+        );
     }
 }

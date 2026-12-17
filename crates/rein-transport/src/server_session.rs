@@ -341,6 +341,10 @@ pub struct ServerSession {
     /// liveness) has arrived on this session. A 1-RTT `New` session starts
     /// unconfirmed so a replayed message 1 cannot pin full `resume_grace`.
     pub confirmed: bool,
+    /// Monotonic counter incremented whenever inbound or outbound sequence
+    /// state advances, so a delayed 1-RTT resume cannot reset a session that
+    /// moved forward while its handshake was in flight.
+    state_epoch: u64,
 }
 
 impl ServerSession {
@@ -358,6 +362,7 @@ impl ServerSession {
             created_ms: now_ms,
             last_seen_ms: now_ms,
             confirmed: true,
+            state_epoch: 0,
         })
     }
 
@@ -373,7 +378,13 @@ impl ServerSession {
             created_ms: now_ms,
             last_seen_ms: now_ms,
             confirmed: true,
+            state_epoch: 0,
         }
+    }
+
+    /// Current sequence-state epoch for detecting concurrent advancement.
+    pub fn state_epoch(&self) -> u64 {
+        self.state_epoch
     }
 
     /// Records the authenticated device for this session.
@@ -394,12 +405,15 @@ impl ServerSession {
         client_send_next: u64,
         now_ms: u64,
     ) -> Result<Control, SessionError> {
-        self.attach_path(path, client_recv_next, client_send_next, now_ms, true)
+        self.attach_path(path, client_recv_next, client_send_next, now_ms, true, true)
     }
 
-    /// Attaches a new path, optionally promoting it to `active_path` only when
-    /// no other path is currently active (used for unconfirmed 1-RTT resumes so
-    /// a replayed message 1 cannot hijack a live path).
+    /// Attaches a new path.
+    ///
+    /// When another path is already attached (`was_live`) or `allow_reset` is
+    /// `false` (for example a 1-RTT resume whose handshake overlapped traffic
+    /// on another path), positions are kept strictly monotonic and the
+    /// incoming/outgoing windows are never reset.
     pub fn attach_path(
         &mut self,
         path: PathId,
@@ -407,27 +421,37 @@ impl ServerSession {
         client_send_next: u64,
         now_ms: u64,
         promote_active: bool,
+        allow_reset: bool,
     ) -> Result<Control, SessionError> {
+        let was_live = !self.attached.is_empty();
         self.attached.insert(path);
         if promote_active || self.active_path.is_none() {
             self.active_path = Some(path);
         }
         self.last_seen_ms = now_ms;
         // The client's receive position proves which of our records it has.
+        let oldest_before = self.layer.oldest_unacked();
         self.layer.apply_peer_position(client_recv_next);
-        if self.layer.next_seq() > client_recv_next
-            && self
-                .layer
-                .oldest_unacked()
-                .is_none_or(|oldest| oldest > client_recv_next)
-        {
-            // The retransmit buffer no longer covers the client's position
-            // (a long outage or a client restart). Continue from where the
-            // client actually is; the application protocol replays its own gap.
-            self.layer.reset_outgoing(client_recv_next);
+        if self.layer.oldest_unacked() != oldest_before {
+            self.state_epoch = self.state_epoch.saturating_add(1);
         }
-        if client_send_next < self.layer.recv_next() {
-            self.layer.reset_incoming(client_send_next);
+        if allow_reset && !was_live {
+            if self.layer.next_seq() > client_recv_next
+                && self
+                    .layer
+                    .oldest_unacked()
+                    .is_none_or(|oldest| oldest > client_recv_next)
+            {
+                // The retransmit buffer no longer covers the client's position
+                // (a long outage or a client restart). Continue from where the
+                // client actually is; the application protocol replays its own gap.
+                self.layer.reset_outgoing(client_recv_next);
+                self.state_epoch = self.state_epoch.saturating_add(1);
+            }
+            if client_send_next < self.layer.recv_next() {
+                self.layer.reset_incoming(client_send_next);
+                self.state_epoch = self.state_epoch.saturating_add(1);
+            }
         }
         let (recv_next, send_next) = self.layer.resume_state();
         Ok(Control::Welcome {
@@ -471,13 +495,20 @@ impl ServerSession {
         if self.attached.contains(&path) {
             self.active_path = Some(path);
         }
+        let prev_recv = self.layer.recv_next();
+        let prev_oldest = self.layer.oldest_unacked();
         self.layer.on_record(record, now_ms)?;
+        if self.layer.recv_next() != prev_recv || self.layer.oldest_unacked() != prev_oldest {
+            self.state_epoch = self.state_epoch.saturating_add(1);
+        }
         Ok(self.layer.take_deliveries())
     }
 
     /// Queues one outgoing frame.
     pub fn send(&mut self, frame: AppFrame, now_ms: u64) -> Result<(), SessionError> {
-        self.layer.enqueue(frame, now_ms)
+        self.layer.enqueue(frame, now_ms)?;
+        self.state_epoch = self.state_epoch.saturating_add(1);
+        Ok(())
     }
 
     /// Whether a frame of `payload_len` bytes fits the retransmit window now.
@@ -649,5 +680,85 @@ mod tests {
         };
         let frames = session.on_record(1, record, 0).unwrap();
         assert_eq!(frames, vec![AppFrame::text("hello")]);
+    }
+
+    #[test]
+    fn attaching_a_second_path_with_stale_positions_never_rewinds_or_duplicates() {
+        let mut session = ServerSession::with_token([10u8; SESSION_ID_LEN], [2u8; TOKEN_LEN], 0);
+        let _ = session.attach(1, 1, 1, 0).unwrap();
+        let epoch_at_msg1 = session.state_epoch();
+
+        // Path 1 delivers write-1 (seq 1), sends reply-1 (seq 1), gets reply-1
+        // acked, and queues unacked event-2 (seq 2).
+        let req1 = Incoming {
+            kind: IncomingKind::Data,
+            binary: false,
+            msg_id: 1,
+            frag_index: 0,
+            frag_last: true,
+            seq: 1,
+            ack: 0,
+            ack_bits: 0,
+            payload: b"write-1".to_vec(),
+        };
+        assert_eq!(
+            session.on_record(1, req1.clone(), 10).unwrap(),
+            vec![AppFrame::text("write-1")]
+        );
+        session.send(AppFrame::text("reply-1"), 15).unwrap();
+        let _ = session.sendable(15, false);
+        let ack_reply1 = Incoming {
+            kind: IncomingKind::Ack,
+            binary: false,
+            msg_id: 0,
+            frag_index: 0,
+            frag_last: true,
+            seq: 0,
+            ack: 1,
+            ack_bits: 0,
+            payload: Vec::new(),
+        };
+        let _ = session.on_record(1, ack_reply1, 20).unwrap();
+        session.send(AppFrame::text("event-2"), 25).unwrap();
+        assert_eq!(session.layer.resume_state(), (2, 3));
+        assert_eq!(session.layer.oldest_unacked(), Some(2));
+        assert!(session.state_epoch() > epoch_at_msg1);
+
+        // Path 2 now finishes a delayed resume with stale (1, 1): must NOT
+        // rewind incoming seqs or drop unacked event-2.
+        let _ = session.attach_path(2, 1, 1, 30, true, false).unwrap();
+        assert_eq!(session.layer.resume_state(), (2, 3));
+        assert_eq!(session.layer.oldest_unacked(), Some(2));
+
+        // Even if path 1 also detached before path 3's delayed proof arrived,
+        // `allow_reset = false` (epoch advanced) must still forbid rewinding.
+        session.detach(1);
+        session.detach(2);
+        let _ = session.attach_path(3, 1, 1, 35, true, false).unwrap();
+        assert_eq!(session.layer.resume_state(), (2, 3));
+        assert_eq!(session.layer.oldest_unacked(), Some(2));
+
+        // A delayed retransmission of write-1 (seq 1) must be dropped as a
+        // duplicate, never delivered twice.
+        assert_eq!(
+            session.on_record(3, req1, 40).unwrap(),
+            Vec::<AppFrame>::new()
+        );
+        // write-2 (seq 2) delivers immediately in order.
+        let req2 = Incoming {
+            kind: IncomingKind::Data,
+            binary: false,
+            msg_id: 2,
+            frag_index: 0,
+            frag_last: true,
+            seq: 2,
+            ack: 1,
+            ack_bits: 0,
+            payload: b"write-2".to_vec(),
+        };
+        assert_eq!(
+            session.on_record(3, req2, 45).unwrap(),
+            vec![AppFrame::text("write-2")]
+        );
     }
 }

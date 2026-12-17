@@ -236,6 +236,8 @@ type Generation = u64;
 
 enum PathEvent {
     Opened(PathId, Generation),
+    HandshakeSent(PathId, Generation),
+    HandshakeRtt(PathId, Generation, u32),
     Message(PathId, Generation, Vec<u8>),
     Closed(PathId, Generation, String),
 }
@@ -341,6 +343,14 @@ async fn supervise(
                 let result = match event {
                     PathEvent::Opened(id, generation) if current(id, generation) => {
                         engine.on_path_open(id, now)
+                    }
+                    PathEvent::HandshakeSent(id, generation) if current(id, generation) => {
+                        engine.note_handshake_sent(id, now);
+                        Ok(Vec::new())
+                    }
+                    PathEvent::HandshakeRtt(id, generation, rtt_ms) if current(id, generation) => {
+                        engine.seed_path_rtt(id, rtt_ms);
+                        Ok(Vec::new())
                     }
                     PathEvent::Message(id, generation, bytes) if current(id, generation) => {
                         engine.on_packet(id, &bytes, now)
@@ -609,19 +619,55 @@ async fn run_websocket(
             .headers_mut()
             .insert(HeaderName::from_static(HANDSHAKE_UPGRADE_HEADER), value);
     }
+    let is_tls = request
+        .uri()
+        .scheme_str()
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("wss"));
+    let Some(raw_host) = request.uri().host() else {
+        return format!("WebSocket {url} missing host");
+    };
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(raw_host)
+        .to_owned();
+    let port = request
+        .uri()
+        .port_u16()
+        .unwrap_or(if is_tls { 443 } else { 80 });
+    let tcp_started = Instant::now();
+    let tcp = match tokio::net::TcpStream::connect((host.as_str(), port)).await {
+        Ok(stream) => stream,
+        Err(error) => return format!("WebSocket {url} failed: {error}"),
+    };
+    let tcp_rtt = tcp_started.elapsed();
+    let _ = tcp.set_nodelay(true);
+    let upgrade_started = Instant::now();
     let (socket, response) =
-        match tokio_tungstenite::connect_async_with_config(request, None, true).await {
+        match tokio_tungstenite::client_async_tls_with_config(request, tcp, None, None).await {
             Ok(connected) => connected,
             Err(error) => return format!("WebSocket {url} failed: {error}"),
         };
+    let upgrade_rtt = upgrade_started.elapsed();
     let (mut sink, mut stream) = socket.split();
     if let Some(packet) = initial_handshake {
         let server_accepted = response
             .headers()
             .get(HANDSHAKE_UPGRADE_HEADER)
             .is_some_and(|value| value.as_bytes() == b"1");
-        if !server_accepted && let Err(error) = sink.send(Message::Binary(packet.into())).await {
-            return format!("WebSocket write failed: {error}");
+        if server_accepted {
+            // Seed a true 1-RTT sample: HTTP upgrade + Noise on `ws://`, or
+            // TCP SYN/SYN-ACK on `wss://` (excluding the extra TLS RTT).
+            let rtt_sample = if is_tls { tcp_rtt } else { upgrade_rtt };
+            let rtt_ms = rtt_sample.as_millis().clamp(1, u32::MAX as u128) as u32;
+            let _ = events
+                .send(PathEvent::HandshakeRtt(id, generation, rtt_ms))
+                .await;
+        } else {
+            let _ = events.send(PathEvent::HandshakeSent(id, generation)).await;
+            if let Err(error) = sink.send(Message::Binary(packet.into())).await {
+                return format!("WebSocket write failed: {error}");
+            }
         }
     } else if events
         .send(PathEvent::Opened(id, generation))

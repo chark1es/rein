@@ -948,13 +948,24 @@ impl SecureService {
                             send_next: srv_send_next,
                         };
                         let (ack, ack_bits) = guard.ack_state();
-                        Some((Arc::clone(&endpoint), welcome, ack, ack_bits))
+                        let snapshot_epoch = guard.state_epoch();
+                        let snapshot_was_live = !guard.attached.is_empty();
+                        Some((
+                            Arc::clone(&endpoint),
+                            welcome,
+                            ack,
+                            ack_bits,
+                            snapshot_epoch,
+                            snapshot_was_live,
+                        ))
                     }
                 } else {
                     None
                 }
             };
-            let Some((endpoint, welcome, ack, ack_bits)) = candidate else {
+            let Some((endpoint, welcome, ack, ack_bits, snapshot_epoch, snapshot_was_live)) =
+                candidate
+            else {
                 let _ = reject(&mut *link, session_id, RejectReason::SessionExpired).await;
                 return Err(SecureError::NotPaired);
             };
@@ -966,11 +977,177 @@ impl SecureService {
             tokio::spawn(async move {
                 service
                     .serve_pending_resume(
-                        endpoint, path_id, path, link, device, recv_next, send_next,
+                        endpoint,
+                        path_id,
+                        path,
+                        link,
+                        device,
+                        recv_next,
+                        send_next,
+                        snapshot_epoch,
+                        snapshot_was_live,
                     )
                     .await;
             });
             return Ok(AcceptOutcome::Resumed { session_id });
+        }
+
+        // For a 1-RTT `New` (`token = None`), `IK` message 1 is likewise
+        // replayable: send `Welcome` in message 2 but defer registering the
+        // session and returning `AcceptOutcome::New` until the initiator proves
+        // `ee` possession with a valid encrypted transport record (ADR-178).
+        if one_rtt && token.is_none() {
+            {
+                let mut sessions = self
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                self.evict_stale(&mut sessions, now);
+                if sessions.contains_key(&session_id) {
+                    return Err(SecureError::Protocol("session id is already in use"));
+                }
+            }
+            let mut session = ServerSession::new(session_id, now)?;
+            session.set_device(device);
+            let ticket = ResumeTicket {
+                session_id,
+                token: session.token,
+            };
+            let (srv_recv_next, srv_send_next) = session.layer.resume_state();
+            let welcome = Control::Welcome {
+                token: session.token,
+                recv_next: srv_recv_next,
+                send_next: srv_send_next,
+            };
+            let (ack, ack_bits) = session.ack_state();
+            let welcome_payload = encode_handshake_welcome(&welcome, ack, ack_bits);
+            let reply = path.finish_handshake(&welcome_payload)?;
+            send_handshake(&mut *link, session_id, reply).await?;
+
+            // Wait for the first encrypted transport record proving `ee`
+            // liveness (bounded by `accept_with_initial_packet`'s timeout).
+            let Some(bytes) = link
+                .recv_packet()
+                .await
+                .map_err(|error| SecureError::Link(error.to_string()))?
+            else {
+                return Err(SecureError::Closed);
+            };
+            let packet = Packet::decode(&bytes)?;
+            if packet.kind != PacketKind::Record || packet.session_id != session_id {
+                return Err(SecureError::Protocol(
+                    "expected an encrypted record after 1-RTT handshake",
+                ));
+            }
+            let Ok(mut plaintext) = path.open(&packet.body) else {
+                let _ = reject(&mut *link, session_id, RejectReason::NotPaired).await;
+                return Err(SecureError::Rejected(RejectReason::NotPaired));
+            };
+            let record = Record::decode_plaintext(&plaintext);
+            plaintext.fill(0);
+            let record = record?;
+            if self.paths_held.load(Ordering::SeqCst) {
+                return Err(SecureError::Link("paths are held".into()));
+            }
+            if let Err(reason) = self.policy_snapshot().authorize(&device, false) {
+                let _ = reject(&mut *link, session_id, reason).await;
+                return Err(SecureError::Rejected(reason));
+            }
+
+            let confirm_now = self.now_ms();
+            let _ = session.attach_path(path_id, recv_next, send_next, confirm_now, true, false)?;
+            session.confirmed = true;
+            let session = Arc::new(Mutex::new(session));
+            let (frames, frames_rx) = mpsc::channel(256);
+            let (commands, commands_rx) = mpsc::unbounded_channel();
+            let endpoint = Arc::new(SessionEndpoint {
+                session: Arc::clone(&session),
+                frames,
+                commands,
+                closed: Arc::new(AtomicBool::new(false)),
+                notify: Arc::new(tokio::sync::Notify::new()),
+                live_paths: AtomicUsize::new(0),
+                liveness: watch::channel(false).0,
+                ever_live: Arc::new(AtomicBool::new(false)),
+            });
+            {
+                let mut sessions = self
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                self.evict_stale(&mut sessions, confirm_now);
+                if sessions.contains_key(&session_id) {
+                    return Err(SecureError::Protocol("session id is already in use"));
+                }
+                sessions.insert(session_id, Arc::clone(&endpoint));
+            }
+            let mut link: Box<dyn Link> = Box::new(BoundedWrites {
+                inner: link,
+                timeout: self.options.path_timeout * 2,
+            });
+            let mut idle_since = confirm_now;
+            if !self
+                .handle_record(
+                    &endpoint.session,
+                    path_id,
+                    &mut path,
+                    &mut *link,
+                    &endpoint.frames,
+                    &mut idle_since,
+                    session_id,
+                    record,
+                )
+                .await
+                || !flush(
+                    &endpoint.session,
+                    path_id,
+                    &mut path,
+                    &mut *link,
+                    self.now_ms(),
+                    self.options.ack_delay_ms,
+                    false,
+                )
+                .await
+            {
+                endpoint.closed.store(true, Ordering::SeqCst);
+                lock(&endpoint.session).detach(path_id);
+                endpoint.notify.notify_waiters();
+                let mut sessions = self
+                    .sessions
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                sessions.remove(&session_id);
+                return Err(SecureError::Closed);
+            }
+
+            let service = Arc::clone(self);
+            let path_endpoint = Arc::clone(&endpoint);
+            let live_path = LivePath::new(Arc::clone(&endpoint));
+            tokio::spawn(async move {
+                let _live = live_path;
+                service
+                    .serve_path_bounded(path_endpoint, path_id, path, link)
+                    .await;
+            });
+            let loop_service = Arc::clone(self);
+            let loop_endpoint = Arc::clone(&endpoint);
+            tokio::spawn(async move {
+                loop_service.run_commands(loop_endpoint, commands_rx).await;
+            });
+
+            return Ok(AcceptOutcome::New(SessionHandle {
+                session_id,
+                device,
+                ticket,
+                path: path_id,
+                frames: frames_rx,
+                commands: endpoint.commands.clone(),
+                closed: Arc::clone(&endpoint.closed),
+                liveness: SessionLiveness {
+                    attached: endpoint.liveness.subscribe(),
+                    ever_live: Arc::clone(&endpoint.ever_live),
+                },
+            }));
         }
 
         let attached = 'attach: {
@@ -1374,11 +1551,20 @@ impl SecureService {
         endpoint: Arc<SessionEndpoint>,
         path_id: PathId,
         mut path: ServerPath,
-        mut link: Box<dyn Link>,
+        link: Box<dyn Link>,
         device: [u8; KEY_LEN],
         recv_next: u64,
         send_next: u64,
+        snapshot_epoch: u64,
+        snapshot_was_live: bool,
     ) {
+        // Apply the write bound before any replay or first flush so a peer that
+        // stalls after its proof record cannot hold `LivePath` or `active_path`
+        // indefinitely (ADR-178).
+        let mut link: Box<dyn Link> = Box::new(BoundedWrites {
+            inner: link,
+            timeout: self.options.path_timeout * 2,
+        });
         let Ok(Ok(Some(bytes))) =
             tokio::time::timeout(self.options.handshake_timeout, link.recv_packet()).await
         else {
@@ -1391,10 +1577,12 @@ impl SecureService {
         if packet.kind != PacketKind::Record || packet.session_id != session_id {
             return;
         }
-        let Ok(plaintext) = path.open(&packet.body) else {
+        let Ok(mut plaintext) = path.open(&packet.body) else {
             return;
         };
-        let Ok(record) = Record::decode_plaintext(&plaintext) else {
+        let record = Record::decode_plaintext(&plaintext);
+        plaintext.fill(0);
+        let Ok(record) = record else {
             return;
         };
         if endpoint.closed.load(Ordering::SeqCst)
@@ -1411,7 +1599,16 @@ impl SecureService {
             {
                 return;
             }
-            if guard.attach(path_id, recv_next, send_next, now).is_err() {
+            // Only allow resetting sequence spaces when the session was already
+            // detached at message 1, is still detached now, and did not advance
+            // while this handshake was in flight (a genuine client restart).
+            let allow_reset = !snapshot_was_live
+                && guard.attached.is_empty()
+                && guard.state_epoch() == snapshot_epoch;
+            if guard
+                .attach_path(path_id, recv_next, send_next, now, true, allow_reset)
+                .is_err()
+            {
                 return;
             }
             let (ack, ack_bits) = guard.ack_state();
@@ -1466,23 +1663,33 @@ impl SecureService {
             return;
         }
         let _live = live_path;
-        self.serve_path(endpoint, path_id, path, link).await;
+        self.serve_path_bounded(endpoint, path_id, path, link).await;
     }
 
     async fn serve_path(
         &self,
         endpoint: Arc<SessionEndpoint>,
         path_id: PathId,
-        mut path: ServerPath,
+        path: ServerPath,
         link: Box<dyn Link>,
     ) {
         // Twice the path timeout: long enough that a slow link with a full
         // send buffer is not churned, short enough that a half-open socket
         // cannot hold the session.
-        let mut link: Box<dyn Link> = Box::new(BoundedWrites {
+        let link: Box<dyn Link> = Box::new(BoundedWrites {
             inner: link,
             timeout: self.options.path_timeout * 2,
         });
+        self.serve_path_bounded(endpoint, path_id, path, link).await;
+    }
+
+    async fn serve_path_bounded(
+        &self,
+        endpoint: Arc<SessionEndpoint>,
+        path_id: PathId,
+        mut path: ServerPath,
+        mut link: Box<dyn Link>,
+    ) {
         let mut idle_since = self.now_ms();
         let mut last_wake = 0u64;
         let session_id = session_id_of(&endpoint.session);
@@ -3101,10 +3308,13 @@ mod tests {
             effects.iter().any(|e| matches!(e, Effect::Established(_))),
             "client should establish on msg2 in 1 RTT without sending Control::Open"
         );
-        assert!(
-            !effects.iter().any(|e| matches!(e, Effect::Send { .. })),
-            "no follow-up Control::Open record should be sent to a 1-RTT daemon"
-        );
+        // Forward the bare Ack proof-of-liveness emitted ahead of `Established`
+        // so the daemon confirms `ee` possession and creates the session handle.
+        for effect in &effects {
+            if let Effect::Send { packet, .. } = effect {
+                client_link.send_packet(packet.clone()).await.unwrap();
+            }
+        }
         assert_eq!(engine.path_rtt(path), Some(35));
 
         let Ok(AcceptOutcome::New(mut handle)) = accept.await.unwrap() else {
@@ -3339,6 +3549,11 @@ mod tests {
             .unwrap();
         let msg2 = client1.recv_packet().await.unwrap().expect("msg2");
         let effects = engine.on_packet(path1, &msg2, 20).unwrap();
+        for effect in &effects {
+            if let Effect::Send { packet, .. } = effect {
+                client1.send_packet(packet.clone()).await.unwrap();
+            }
+        }
         let ticket = effects
             .iter()
             .find_map(|e| match e {
@@ -3479,5 +3694,345 @@ mod tests {
             }
         }
         assert!(got_reply);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_multipath_resume_cannot_rewind_live_session_or_duplicate_writes() {
+        use crate::engine::{Effect, EngineConfig, PathSpec, TransportEngine};
+        use rein_protocol::TransportPathKind;
+
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [86u8; SESSION_ID_LEN];
+
+        // 1. Establish path A via 1-RTT New (positions are (1, 1)).
+        let (mut client_a, server_a) = mem_pair();
+        let accept_a = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.accept(Box::new(server_a)).await }
+        });
+        let cfg = EngineConfig::new(
+            session,
+            device.clone(),
+            service.public_identity().noise_public,
+        );
+        let mut engine = TransportEngine::new(cfg).unwrap();
+        let path_a = engine.add_path(PathSpec {
+            kind: TransportPathKind::Direct,
+            endpoint: "direct".into(),
+        });
+        for e in engine.on_path_open(path_a, 0).unwrap() {
+            if let Effect::Send { packet, .. } = e {
+                client_a.send_packet(packet).await.unwrap();
+            }
+        }
+        let msg2_a = client_a.recv_packet().await.unwrap().expect("msg2 a");
+        for e in engine.on_packet(path_a, &msg2_a, 10).unwrap() {
+            if let Effect::Send { packet, .. } = e {
+                client_a.send_packet(packet).await.unwrap();
+            }
+        }
+        let Ok(AcceptOutcome::New(mut handle)) = accept_a.await.unwrap() else {
+            panic!("expected new session");
+        };
+
+        // 2. Path B starts a 1-RTT resume while positions are still (1, 1),
+        //    captures msg2, and holds its proof record back in flight.
+        let (mut client_b, server_b) = mem_pair();
+        let accept_b = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.accept(Box::new(server_b)).await }
+        });
+        let path_b = engine.add_path(PathSpec {
+            kind: TransportPathKind::Relay,
+            endpoint: "relay".into(),
+        });
+        for e in engine.on_path_open(path_b, 20).unwrap() {
+            if let Effect::Send { packet, .. } = e {
+                client_b.send_packet(packet).await.unwrap();
+            }
+        }
+        let msg2_b = client_b.recv_packet().await.unwrap().expect("msg2 b");
+        assert!(matches!(
+            accept_b.await.unwrap(),
+            Ok(AcceptOutcome::Resumed { .. })
+        ));
+
+        // 3. While path B's proof is delayed, path A advances BOTH directions:
+        //    client sends write-1 (seq 1), daemon delivers it, replies with
+        //    reply-1 (seq 1), client receives and acks reply-1, and daemon
+        //    queues event-2 (seq 2, unacked).
+        for e in engine.send(AppFrame::text("write-1"), 30).unwrap() {
+            if let Effect::Send { packet, .. } = e {
+                client_a.send_packet(packet).await.unwrap();
+            }
+        }
+        assert_eq!(handle.recv().await, Some(AppFrame::text("write-1")));
+
+        handle.send(AppFrame::text("reply-1")).unwrap();
+        let reply1_pkt = client_a.recv_packet().await.unwrap().expect("reply-1 pkt");
+        let reply1_effects = engine.on_packet(path_a, &reply1_pkt, 40).unwrap();
+        assert!(
+            reply1_effects
+                .iter()
+                .any(|e| matches!(e, Effect::Frame(f) if f == &AppFrame::text("reply-1")))
+        );
+        // Send an ack on path A so reply-1 leaves the server's unacked window.
+        for e in engine.tick(200) {
+            if let Effect::Send { packet, .. } = e {
+                client_a.send_packet(packet).await.unwrap();
+            }
+        }
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
+
+        // Server queues event-2 (seq 2) while path A is held off from reading it.
+        handle.send(AppFrame::text("event-2")).unwrap();
+        tokio::task::yield_now().await;
+
+        // 4. Now deliver path B's delayed msg2 (carrying stale Welcome(1, 1))
+        //    and send path B's proof record to the daemon!
+        let mut proof_b = Vec::new();
+        for e in engine.on_packet(path_b, &msg2_b, 260).unwrap() {
+            if let Effect::Send { path, packet } = e
+                && path == path_b
+            {
+                proof_b.push(packet);
+            }
+        }
+        assert!(!proof_b.is_empty(), "path B emits its proof record");
+        for pkt in proof_b {
+            client_b.send_packet(pkt).await.unwrap();
+        }
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
+
+        // Server positions MUST NOT have rewound to (1, 1), and event-2 MUST
+        // still be retained (next_seq == 3, recv_next == 2).
+        {
+            let sessions = service.sessions.lock().unwrap();
+            let ep = sessions.get(&session).unwrap();
+            let guard = lock(&ep.session);
+            assert!(
+                guard.layer.recv_next() >= 2,
+                "delayed resume must not rewind server recv_next (got {})",
+                guard.layer.recv_next()
+            );
+            assert!(
+                guard.layer.next_seq() >= 3,
+                "delayed resume must not rewind server next_seq (got {})",
+                guard.layer.next_seq()
+            );
+            assert_eq!(
+                guard.layer.oldest_unacked(),
+                Some(2),
+                "unacked event-2 must stay in the outbound window"
+            );
+        }
+
+        // 5. Send write-2 (seq 2); it must arrive immediately without waiting
+        //    for a rewound seq 1.
+        for e in engine.send(AppFrame::text("write-2"), 320).unwrap() {
+            if let Effect::Send { path, packet } = e {
+                if path == path_a {
+                    client_a.send_packet(packet).await.unwrap();
+                } else {
+                    client_b.send_packet(packet).await.unwrap();
+                }
+            }
+        }
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), handle.recv())
+                .await
+                .expect("write-2 arrives cleanly"),
+            Some(AppFrame::text("write-2")),
+            "write-1 must not execute twice and write-2 must not stall"
+        );
+
+        // 6. event-2 must arrive exactly once across A/B (retained output).
+        let mut received_event2 = 0usize;
+        for (path, link) in [(path_a, &mut client_a), (path_b, &mut client_b)] {
+            while let Ok(Ok(Some(pkt))) =
+                tokio::time::timeout(Duration::from_millis(50), link.recv_packet()).await
+            {
+                for e in engine.on_packet(path, &pkt, 400).unwrap() {
+                    if let Effect::Frame(f) = e
+                        && f == AppFrame::text("event-2")
+                    {
+                        received_event2 += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            received_event2, 1,
+            "event-2 must be retained and delivered exactly once"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_rtt_resume_with_stuck_link_detaches_within_write_timeout() {
+        use crate::engine::{Effect, EngineConfig, PathSpec, TransportEngine};
+        use rein_protocol::TransportPathKind;
+
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [87u8; SESSION_ID_LEN];
+
+        // 1. Establish path 1 via 1-RTT New, then close it so the session detaches.
+        let (mut client1, server1) = mem_pair();
+        let accept1 = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.accept(Box::new(server1)).await }
+        });
+        let cfg = EngineConfig::new(
+            session,
+            device.clone(),
+            service.public_identity().noise_public,
+        );
+        let mut engine = TransportEngine::new(cfg).unwrap();
+        let path1 = engine.add_path(PathSpec {
+            kind: TransportPathKind::Direct,
+            endpoint: "direct".into(),
+        });
+        for e in engine.on_path_open(path1, 0).unwrap() {
+            if let Effect::Send { packet, .. } = e {
+                client1.send_packet(packet).await.unwrap();
+            }
+        }
+        let msg2 = client1.recv_packet().await.unwrap().expect("msg2");
+        for e in engine.on_packet(path1, &msg2, 10).unwrap() {
+            if let Effect::Send { packet, .. } = e {
+                client1.send_packet(packet).await.unwrap();
+            }
+        }
+        let Ok(AcceptOutcome::New(handle)) = accept1.await.unwrap() else {
+            panic!("expected new session");
+        };
+        drop(client1);
+        tokio::time::advance(Duration::from_millis(50)).await;
+        tokio::task::yield_now().await;
+
+        // Queue pending outbound output while detached.
+        handle.send(AppFrame::text("pending-replay")).unwrap();
+        tokio::task::yield_now().await;
+
+        // 2. Resume on path 2 over a `StuckLink` that hangs on writes once the
+        //    first flush starts after proof arrives.
+        let (mut client2, server2) = mem_pair();
+        let stuck = Arc::new(AtomicBool::new(false));
+        let accept2 = tokio::spawn({
+            let service = Arc::clone(&service);
+            let link = StuckLink {
+                inner: server2,
+                stuck: Arc::clone(&stuck),
+            };
+            async move { service.accept(Box::new(link)).await }
+        });
+        let path2 = engine.add_path(PathSpec {
+            kind: TransportPathKind::Relay,
+            endpoint: "relay".into(),
+        });
+        for e in engine.on_path_open(path2, 60).unwrap() {
+            if let Effect::Send { packet, .. } = e {
+                client2.send_packet(packet).await.unwrap();
+            }
+        }
+        let msg2_b = client2.recv_packet().await.unwrap().expect("msg2 b");
+        assert!(matches!(
+            accept2.await.unwrap(),
+            Ok(AcceptOutcome::Resumed { .. })
+        ));
+
+        // Freeze writes on path 2 BEFORE sending the proof record so the first
+        // replay write inside `serve_pending_resume` hits the stuck socket.
+        stuck.store(true, Ordering::SeqCst);
+        for e in engine.on_packet(path2, &msg2_b, 70).unwrap() {
+            if let Effect::Send { path, packet } = e
+                && path == path2
+            {
+                client2.send_packet(packet).await.unwrap();
+            }
+        }
+
+        // Advance past `path_timeout * 2` (10 s) and assert the stuck path
+        // detached cleanly and released `LivePath`.
+        let detached = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if service.attached_path_count(&session) == Some(0) {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(
+            detached.is_ok(),
+            "a 1-RTT resume whose first flush hangs must detach within the write bound"
+        );
+        drop(client2);
+        drop(handle);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replayed_one_rtt_new_msg1_never_creates_app_session() {
+        use crate::engine::{Effect, EngineConfig, PathSpec, TransportEngine};
+        use rein_protocol::TransportPathKind;
+
+        let device = DeviceIdentity::generate().unwrap();
+        let service = allowed_service(&device);
+        let session = [88u8; SESSION_ID_LEN];
+
+        // Capture a valid plain-IK 1-RTT New msg1.
+        let cfg = EngineConfig::new(
+            session,
+            device.clone(),
+            service.public_identity().noise_public,
+        );
+        let mut engine = TransportEngine::new(cfg).unwrap();
+        let path = engine.add_path(PathSpec {
+            kind: TransportPathKind::Direct,
+            endpoint: "direct".into(),
+        });
+        let msg1 = engine
+            .on_path_open(path, 0)
+            .unwrap()
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::Send { packet, .. } => Some(packet),
+                _ => None,
+            })
+            .expect("msg1");
+
+        // Attacker replays msg1 and sends a bogus transport record (or closes).
+        let (mut attacker_client, attacker_server) = mem_pair();
+        let accept = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { service.accept(Box::new(attacker_server)).await }
+        });
+        attacker_client.send_packet(msg1).await.unwrap();
+        let _msg2 = attacker_client.recv_packet().await.unwrap().expect("msg2");
+        assert_eq!(
+            service.session_count(),
+            0,
+            "1-RTT New must not register a session before the first record decrypts"
+        );
+        attacker_client
+            .send_packet(
+                Packet {
+                    kind: PacketKind::Record,
+                    session_id: session,
+                    body: vec![0x55; 64],
+                }
+                .encode(),
+            )
+            .await
+            .unwrap();
+        let outcome = accept.await.unwrap();
+        assert!(
+            matches!(outcome, Err(SecureError::Rejected(RejectReason::NotPaired))),
+            "forged proof must fail accept without returning AcceptOutcome::New"
+        );
+        assert_eq!(service.session_count(), 0);
     }
 }
