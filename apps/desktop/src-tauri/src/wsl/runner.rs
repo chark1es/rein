@@ -95,11 +95,11 @@ pub struct HealthInfo {
 
 /// Result of challenging `GET /loopback-proof?nonce=<hex>` on `127.0.0.1:<port>`
 /// against a distro's expected `(token, journal_id)` without ever sending the
-/// token over TCP (GPT P0-4, Opus P2-1).
+/// token over TCP.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProofOutcome {
     /// Listener cryptographically proved knowledge of `(token, journal_id)` via
-    /// `HMAC-SHA256(token, "rein-loopback-proof-v1:<nonce>:<journal_id>")`.
+    /// an HMAC over the challenge, journal, version, work counts and uptime.
     Verified(HealthInfo),
     /// Listener answered HTTP 404 (pre-proof 2.7.0 daemon); caller may fall back
     /// to `/healthz` + distro-side `/proc` ownership probe.

@@ -177,7 +177,7 @@ export function useFileDrop(
       // For WSL hosts, claim URI-only drags even over the composer textarea
       // (so Chromium/WebView2 always delivers `drop` for `file://` URIs while
       // leaving `text/plain` + `text/uri-list` web-link/prose drags natively
-      // accepted by the textarea and inspected on `drop`, Opus P2-3).
+      // accepted by the textarea and inspected on `drop`).
       if (
         isWsl &&
         options.onDropPaths &&
@@ -245,7 +245,7 @@ export function useFileDrop(
       // Path-only drop for WSL (e.g. `text/uri-list` `file://` or a plain
       // Windows/UNC path dragged onto either composer chrome or the textarea):
       // only claim when the payload actually parses as recognized paths so
-      // ordinary text and `https://` link drops remain unaffected (Opus P2-3).
+      // ordinary text and `https://` link drops remain unaffected.
       if (!enabled || !options.onDropPaths) return;
       const droppedPaths = extractDroppedPaths(event.dataTransfer, wslDistro);
       if (droppedPaths.length === 0) return;

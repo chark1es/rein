@@ -43,7 +43,7 @@ pub fn sanitize_login_path(raw: &str) -> Option<String> {
 }
 
 /// Verified identity of a `reind` process owned by rein inside one WSL distro
-/// (GPT P0-5): PID + `/proc/<pid>/stat` start ticks + canonical executable path
+/// PID + `/proc/<pid>/stat` start ticks + canonical executable path
 /// + loopback listening port. Shutdown revalidates this exact identity before
 /// `SIGTERM` and again before `SIGKILL` so unrelated processes, wrapper shells,
 /// or reused PIDs are never signalled.
@@ -131,8 +131,8 @@ printf 'listening_pid=%s\nlistening_start_ticks=%s\nlistening_exe=%s\n' "$listen
 /// whether this distro's own `reind` process owns `127.0.0.1:<port>`.
 ///
 /// Deliberately does **NOT** spawn a login shell (`$SHELL -lc`), so `.profile`
-/// / `.bashrc` hooks (like `nvm` init or `ssh-agent`) never run on probes
-/// (Opus P1-1). Use [`build_login_path_script`] only before configure/spawn.
+/// / `.bashrc` hooks (like `nvm` init or `ssh-agent`) never run on probes.
+/// Use [`build_login_path_script`] only before configure/spawn.
 pub fn build_probe_script(expected_port: Option<u16>) -> String {
     let identity = build_minimal_identity_probe_script(expected_port);
     format!(
@@ -172,7 +172,7 @@ fi
     )
 }
 
-/// Ultra-minimal bounded identity probe retry (GPT P1-8): skips systemd,
+/// Ultra-minimal bounded identity probe retry: skips systemd,
 /// linger, computer name, and login shells; checks only `reind` binary/version,
 /// `journal_id`, `token`, and `/proc` socket owner.
 pub fn build_minimal_identity_probe_script(expected_port: Option<u16>) -> String {
@@ -206,7 +206,7 @@ fi
 }
 
 /// Captures the distribution's login-shell `PATH` once right before configure
-/// or spawn (Opus P1-1, Opus P2-3). Never invoked on healthy supervisor ticks.
+/// or spawn. Never invoked on healthy supervisor ticks.
 pub fn build_login_path_script() -> String {
     format!(
         r#"set -u

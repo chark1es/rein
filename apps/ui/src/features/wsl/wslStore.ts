@@ -37,15 +37,9 @@ const computerListeners = new Set<() => void>();
 let lastConnectableSignature = "";
 const lastDistroEndpoints = new Map<string, string>();
 
-/**
- * Whether `entry` has a cryptographically verified loopback listener.
- * Tracked independently of `state === "update_available"` so a verified older
- * daemon still enrols and serves until its idle upgrade runs (GPT P1-9).
- * Falls back to `state === "running"` only for older fixtures that omit
- * `verified`.
- */
+// A serving daemon can be verified while a newer binary is waiting on disk.
 function isDistroVerified(entry: WslDistroStatus): boolean {
-  return entry.verified ?? entry.state === "running";
+  return entry.verified === true;
 }
 
 function endpointSignature(entry: WslDistroStatus): string {

@@ -27,7 +27,7 @@ export type WslDistroStatus = {
   wslVersion: number;
   state: DistroInstallState;
   /**
-   * Whether the desktop shell has cryptographically verified that this
+   * Whether the desktop shell has verified that this
    * distribution's own `reind` answers on its loopback port (independent of
    * `state === "update_available"`, ADR-179).
    */
@@ -85,9 +85,8 @@ export type WslShell = {
   translatePath(distro: string, path: string): Promise<string>;
   dismissFallback(): Promise<WslStatusSnapshot>;
   /**
-   * Verifies `distro`'s loopback listener via `/loopback-proof` right before
-   * opening or redialling a WebSocket, returning fresh credentials only on
-   * cryptographic match (ADR-179).
+   * Requests a one-use WebSocket bridge for this attempt only (ADR-179).
+   * The Linux daemon token stays in the shell.
    */
   connectEndpoint?(distro: string): Promise<WslVerifiedEndpoint>;
   onState(listener: (snapshot: WslStatusSnapshot) => void): () => void;

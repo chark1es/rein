@@ -111,6 +111,7 @@ export function installMockWslShell(): void {
           ...d,
           running: true,
           state: "running",
+          verified: true,
           installedVersion: snapshot.desktopVersion,
           port: d.port ?? 47801 + i,
         })),
@@ -127,6 +128,7 @@ export function installMockWslShell(): void {
             ...rest,
             running: true,
             state: "running",
+            verified: true,
             installedVersion: snapshot.desktopVersion,
             port: d.port ?? 47801 + i,
           };
@@ -139,7 +141,7 @@ export function installMockWslShell(): void {
         ...snapshot,
         distros: snapshot.distros.map((d) =>
           d.state === "update_available"
-            ? { ...d, state: "running", installedVersion: snapshot.desktopVersion }
+            ? { ...d, state: "running", verified: true, installedVersion: snapshot.desktopVersion }
             : d,
         ),
       });

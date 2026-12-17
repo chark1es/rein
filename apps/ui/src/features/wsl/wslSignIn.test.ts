@@ -149,6 +149,7 @@ function makeSnapshot(journalId = "jrn_ubuntu_trusted"): WslStatusSnapshot {
         running: true,
         wslVersion: 2,
         state: "running",
+        verified: true,
         installedVersion: "2.7.0",
         port: 47801,
         systemd: true,

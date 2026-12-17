@@ -110,7 +110,7 @@ pub struct WslDistroStatus {
     pub running: bool,
     /// True iff the loopback listener is currently verified as THIS distro's
     /// `reind` (independent of whether `state` is `running` or
-    /// `update_available`, GPT P1-9).
+    /// `update_available`).
     pub verified: bool,
     pub wsl_version: u8,
     pub state: DistroInstallState,
@@ -131,7 +131,7 @@ pub struct WslDistroStatus {
 
 /// Freshly verified loopback connection target returned by
 /// `wsl_connect_endpoint` right before every initial WebSocket connect and
-/// every automatic redial (GPT P0-4).
+/// every automatic redial.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WslVerifiedEndpoint {
@@ -144,7 +144,7 @@ pub struct WslVerifiedEndpoint {
 
 /// One OS-dropped file or directory delivered over `rein://native-drop`,
 /// carrying `is_dir` from the OS filesystem so the composer distinguishes
-/// typeless Explorer folders from genuine 0-byte empty files (GPT P2-12).
+/// typeless Explorer folders from genuine 0-byte empty files.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeDropEntry {
@@ -173,7 +173,7 @@ pub struct WslStatusSnapshot {
 /// Preserves restart history across short-lived starts until the daemon stays
 /// continuously healthy for [`BACKOFF_RESET_AFTER`] (or an explicit manual
 /// Retry resets it), and caps the delay at [`MAX_SUPERVISOR_BACKOFF_SECS`]
-/// instead of giving up permanently (GPT P2-11, Opus P2-5).
+/// instead of giving up permanently.
 #[derive(Clone, Debug, Default)]
 struct RestartBackoff {
     attempts: u32,
@@ -253,10 +253,8 @@ struct Inner {
     keepalives: BTreeMap<String, Child>,
 }
 
-/// Returns `true` only when `probe` carries a non-empty token & journal id AND
-/// `proof` cryptographically proved this distro owns the loopback listener (or,
-/// on legacy pre-proof 2.7.0 daemons answering 404, `probe.listening_pid` +
-/// valid `/healthz` confirm ownership).
+/// Verify a health observation for a known distro process. A legacy response
+/// may establish liveness but is never sufficient to authorize a restart.
 fn resolve_verified_health(
     runner: &dyn WslRunner,
     port: u16,
@@ -573,7 +571,7 @@ impl WslManager {
     /// Probes a distribution and, if the full identity probe fails or times
     /// out, retries once with a minimal bounded identity probe (no systemd, no
     /// login profile) before failing closed so an inconclusive probe is NEVER
-    /// mistaken for an absent binary (GPT P1-8).
+    /// mistaken for an absent binary.
     fn probe_distro_with_retry(
         &self,
         distro: &str,
@@ -603,7 +601,7 @@ impl WslManager {
 
     /// Captures the distro's login-shell `PATH` only right before configuring
     /// or spawning `reind` (never on steady-state probes or healthy supervisor
-    /// ticks, Opus P1-1 / Opus P2-3).
+    /// ticks).
     fn capture_login_path(&self, distro: &str) -> Option<String> {
         let out = self
             .runner
@@ -737,10 +735,7 @@ impl WslManager {
         policy: InstallPolicy,
     ) -> Result<(u16, DistroProbe, HealthInfo), String> {
         let mut port = initial_port;
-        // Distinguish inconclusive probe failure from confirmed absence
-        // (GPT P1-8): retry once with a minimal bounded identity probe, and on
-        // failure return Err WITHOUT installing, rewriting the persisted port,
-        // or restarting anything!
+        // An inconclusive probe cannot authorize install, port changes or restart.
         let initial_probe = self.probe_distro_with_retry(distro, Some(port))?;
         let initial_verified_health =
             resolve_verified_health(self.runner.as_ref(), port, &initial_probe);
@@ -904,7 +899,7 @@ impl WslManager {
                 }
             }
             // Hold the distro open while the desktop runs so WSL never
-            // idle-terminates the distro and its user systemd service (Opus P1-4).
+            // idle-terminates the distro and its user systemd service.
             self.ensure_keepalive(distro);
         } else {
             let configure = build_configure_script(
@@ -953,7 +948,7 @@ impl WslManager {
 
         // Re-probe after startup to collect the live owned PID + start ticks +
         // exe + token + journal id, then cryptographically verify the Windows
-        // loopback listener against that distro's identity (GPT P0-4, GPT P1-6).
+        // loopback listener against that distro's identity.
         let final_probe = self.probe_distro_with_retry(distro, Some(port))?;
         let health =
             resolve_verified_health(self.runner.as_ref(), port, &final_probe).ok_or_else(|| {
@@ -1341,7 +1336,7 @@ impl WslManager {
         self.supervise_managed_once(Instant::now(), on_change);
     }
 
-    /// One supervision pass (Opus P1-1, GPT P2-11, Opus P2-5):
+    /// One supervision pass:
     ///
     /// In the healthy steady state this performs ONLY an in-memory `try_wait`
     /// on managed children plus a cheap loopback proof/health HTTP check — ZERO
@@ -1925,9 +1920,7 @@ pub fn wsl_dismiss_fallback(app: AppHandle, state: State<'_, WslState>) -> WslSt
     snap
 }
 
-/// Cryptographically verifies `distro`'s loopback listener right before every
-/// WebSocket connect and redial, returning a fresh `{ wsUrl, token, journalId }`
-/// only when the listener proves ownership (GPT P0-4).
+/// Return a single-use bridge for a verified distro. No daemon bearer crosses IPC.
 #[tauri::command]
 pub async fn wsl_connect_endpoint(
     app: AppHandle,
@@ -2977,7 +2970,7 @@ mod tests {
 
     #[test]
     fn listener_swap_between_connect_and_redial_refuses_token_and_invalidates() {
-        // GPT P0-4: initial connect_endpoint succeeds; then the daemon goes down
+        // initial connect_endpoint succeeds; then the daemon goes down
         // and an unrelated listener takes over 47801. On redial, connect_endpoint
         // MUST fail closed without handing out the token and emit an invalidated
         // snapshot (`verified=false`, `token=None`).
@@ -3037,7 +3030,7 @@ mod tests {
 
     #[test]
     fn healthy_supervisor_ticks_run_zero_wsl_scripts_or_login_shells() {
-        // Opus P1-1: steady-state healthy ticks must run 0 wsl.exe scripts and
+        // steady-state healthy ticks must run 0 wsl.exe scripts and
         // 0 login-shell PATH captures.
         let runner = FakeWslRunner::new(vec![WslDistroInfo {
             name: "rein-test-1".into(),
@@ -3071,7 +3064,7 @@ mod tests {
 
     #[test]
     fn upgrade_defers_commit_when_turn_or_install_starts_during_download_and_retries_staged() {
-        // GPT P1-7 / Opus P2-2: daemon is idle when download begins, then a
+        // daemon is idle when download begins, then a
         // phone turn (or harness install) starts DURING the download. Commit
         // MUST defer without interrupting the running 2.6.0 daemon, keep
         // UpdateAvailable + verified=true, and commit on the next retry without
@@ -3184,7 +3177,7 @@ mod tests {
 
     #[test]
     fn inconclusive_probe_never_installs_rewrites_port_or_restarts() {
-        // GPT P1-8: timed-out/failed probes MUST NOT assume reind is absent,
+        // timed-out/failed probes MUST NOT assume reind is absent,
         // trigger downloads, rewrite persisted ports, or restart daemons.
         let runner = FakeWslRunner::new(vec![WslDistroInfo {
             name: "rein-test-1".into(),
@@ -3260,7 +3253,7 @@ mod tests {
 
     #[test]
     fn flapping_daemon_accumulates_backoff_across_short_lived_starts_and_never_gives_up() {
-        // GPT P2-11 / Opus P2-5: a daemon that starts, passes startup health,
+        // a daemon that starts, passes startup health,
         // and crashes 1 second later MUST accumulate backoff across attempts
         // (not reset on every StartOnly), cap delay at 30s without giving up
         // permanently after 5 attempts, and reset on explicit Retry.
@@ -3402,7 +3395,7 @@ mod tests {
             "rein-test-nosysd must be cryptographically verified"
         );
 
-        // 2b. Live HMAC `/loopback-proof` verification (GPT P0-4): verify the
+        // 2b. Live HMAC `/loopback-proof` verification: verify the
         //     freshly built Linux `reind` answers `/loopback-proof` directly
         //     with `ProofOutcome::Verified` (NOT legacy 404 fallback) and that
         //     `connect_endpoint` succeeds for both distros.
@@ -3468,7 +3461,7 @@ mod tests {
                 ep.distro
             );
         }
-        // 3. Login-shell PATH propagation (Opus P2-3): both distros' running `reind`
+        // 3. Login-shell PATH propagation: both distros' running `reind`
         //    processes must see `~/.nvm/versions/node/v22.0.0/bin` in their environment PATH.
         for (distro, port) in [
             ("rein-test-sysd", sysd_port),
@@ -3494,7 +3487,7 @@ mod tests {
             );
         }
 
-        // 4. Systemd survival + recovery after `wsl.exe --terminate rein-test-sysd` (Opus P1-4).
+        // 4. Systemd survival + recovery after `wsl.exe --terminate rein-test-sysd`.
         std::thread::sleep(Duration::from_secs(10));
         assert!(
             runner.probe_port_health(sysd_port).is_some(),
@@ -3531,7 +3524,7 @@ mod tests {
             Some(sysd_journal.as_str())
         );
 
-        // 5. Coordinated non-systemd shutdown with live decoy processes (GPT P0-5):
+        // 5. Coordinated non-systemd shutdown with live decoy processes:
         //    spawn a text-arg decoy and a wrapper shell whose cmdline carries
         //    `reind serve --bind 127.0.0.1:<nosysd_port>`. `stop_supervised`
         //    MUST stop our owned `reind` (zero orphan listener) while leaving
@@ -3590,7 +3583,7 @@ mod tests {
         );
         eprintln!("E2E verified owned reind exited cleanly while both decoys survived!");
 
-        // 6. Listener swap between connect and redial (GPT P0-4): bind an
+        // 6. Listener swap between connect and redial: bind an
         //    unrelated Windows HTTP listener forging `/healthz` on `nosysd_port`.
         //    (a) Redialling via `mgr.connect_endpoint` on the ALREADY-connected
         //        manager MUST fail closed (token never disclosed, verified=false).
