@@ -16,6 +16,10 @@ export function useWslDetail() {
     switch (detail) {
       case "wsl_bridge_Bash_required":
         return t("wslFallback.bridge");
+      case "wsl_bridge_failed":
+        return t("wslFallback.bridgeFailed");
+      case "wsl_bridge_timeout":
+        return t("wslFallback.bridgeTimeout");
       case "wsl_service_unknown":
         return t("wslFallback.service");
       case "wsl_service_migration":

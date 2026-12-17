@@ -115,6 +115,40 @@ describe("WslSection", () => {
     expect(shell.state).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    ["wsl_bridge_failed", /Could not verify the connection/],
+    ["wsl_bridge_timeout", /connection check timed out/],
+  ] as const)(
+    "explains %s without recommending Bash or an unsafe restart",
+    async (error, message) => {
+      setWslShellForTests(
+        createShell({
+          available: true,
+          wslOnly: false,
+          wslOnlyDistro: null,
+          activePrimaryDistro: null,
+          restartRequired: false,
+          fallbackNotice: null,
+          desktopVersion: "2.7.0",
+          distros: [
+            {
+              name: "Ubuntu",
+              isDefault: true,
+              running: true,
+              wslVersion: 2,
+              state: "failed",
+              systemd: true,
+              error,
+            },
+          ],
+        }),
+      );
+      render(<WslSection />);
+      expect(await screen.findByText(message)).toBeTruthy();
+      expect(screen.queryByText(/Bash|Restart and update/)).toBeNull();
+    },
+  );
+
   it("explains the missing bridge and requires a separate legacy restart action", async () => {
     const shell = createShell({
       available: true,

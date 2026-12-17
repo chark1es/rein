@@ -104,7 +104,9 @@ pub enum ProofOutcome {
     /// Listener answered HTTP 404 (pre-proof 2.7.0 daemon); caller may fall back
     /// to `/healthz` + distro-side `/proc` ownership probe.
     Unsupported,
-    /// Listener unreachable, non-200/404, malformed JSON, wrong `journal_id`,
+    /// No complete response. Refuse this dial, but confirm before evicting others.
+    Unreachable,
+    /// Listener returned non-200/404, malformed JSON, wrong `journal_id`,
     /// or invalid HMAC proof (fail closed; never send credentials).
     Failed,
 }
@@ -231,7 +233,7 @@ fn fetch_loopback_http(port: u16, path_and_query: &str, timeout: Duration) -> Op
         match stream.read(&mut buffer[total..]) {
             Ok(0) => break,
             Ok(n) => total += n,
-            Err(_) => break,
+            Err(_) => return None,
         }
     }
     if total == 0 {
@@ -264,7 +266,7 @@ pub fn fetch_loopback_proof(
     };
     let Some(text) = fetch_loopback_http(port, &format!("/loopback-proof?nonce={nonce}"), timeout)
     else {
-        return ProofOutcome::Failed;
+        return ProofOutcome::Unreachable;
     };
     parse_loopback_proof_response(&text, &nonce, expected_token, expected_journal_id)
 }
