@@ -40,8 +40,8 @@ use crate::keys::DeviceIdentity;
 use crate::noise::{Handshake, HandshakeConfig, NoiseError, RekeyLimits, SecureChannel};
 use crate::session::{AppFrame, Incoming, IncomingKind, ResumeTicket, SessionError, SessionLayer};
 use crate::wire::{
-    Control, Packet, PacketKind, Record, RecordKind, RejectReason, SessionId, TOKEN_LEN, WireError,
-    decode_handshake_welcome, encode_handshake_open,
+    Control, OpenMode, Packet, PacketKind, Record, RecordKind, RejectReason, SessionId, TOKEN_LEN,
+    WireError, decode_handshake_welcome, encode_handshake_open,
 };
 
 /// Opaque handle for one candidate path.
@@ -265,7 +265,9 @@ struct PathRuntime {
     /// That `Open` presented the resume ticket. Only such an `Open` can be
     /// refused as a stale resume; a ticketless one that loses a race to the
     /// session's first `Welcome` is dropped for a different reason.
-    open_had_ticket: bool,
+    open_token: Option<[u8; TOKEN_LEN]>,
+    /// Detect an Open overtaken by traffic on a sibling path.
+    open_positions: (u64, u64),
     /// The scheduled re-dial time was asked for (a restarting relay) and is
     /// not pulled forward by the backoff.
     redial_pinned: bool,
@@ -310,6 +312,9 @@ pub struct TransportEngine {
     /// Paths that completed Noise, sent `Open` with a ticket, and were closed
     /// before any `Welcome`: how an older daemon refuses a stale ticket.
     silent_refusals: u32,
+    /// Random identifier for this engine instance so the daemon can
+    /// distinguish a fresh restart from a continuing multipath engine (ADR-178).
+    engine_id: u64,
 }
 
 impl std::fmt::Debug for TransportEngine {
@@ -342,6 +347,10 @@ impl TransportEngine {
             ));
         }
         let ticket = config.resume;
+        let mut engine_id_bytes = [0u8; 8];
+        getrandom::fill(&mut engine_id_bytes)
+            .map_err(|_| EngineError::Protocol("could not generate engine id"))?;
+        let engine_id = u64::from_le_bytes(engine_id_bytes);
         Ok(Self {
             session: SessionLayer::new(),
             paths: BTreeMap::new(),
@@ -359,8 +368,17 @@ impl TransportEngine {
             last_authenticated_ms: 0,
             rng: seed_from(&config.session_id),
             silent_refusals: 0,
+            engine_id,
             config,
         })
+    }
+
+    fn open_mode(&self) -> OpenMode {
+        if self.established {
+            OpenMode::Continuing(self.engine_id)
+        } else {
+            OpenMode::Fresh(self.engine_id)
+        }
     }
 
     /// Session id.
@@ -398,7 +416,8 @@ impl TransportEngine {
                 redial_attempts: 0,
                 wake_deadline: None,
                 awaiting_welcome: false,
-                open_had_ticket: false,
+                open_token: None,
+                open_positions: (1, 1),
                 redial_pinned: false,
                 active_since_ms: 0,
                 handshake_sent_ms: None,
@@ -511,11 +530,13 @@ impl TransportEngine {
         };
         let token = self.ticket.map(|ticket| ticket.token);
         let (recv_next, send_next) = self.session.resume_state();
+        let mode = self.open_mode();
         let open_payload = if psk.is_none() {
             Some(encode_handshake_open(&Control::Open {
                 token,
                 recv_next,
                 send_next,
+                mode,
             }))
         } else {
             None
@@ -542,7 +563,8 @@ impl TransportEngine {
         runtime.wake_deadline = None;
         runtime.awaiting_welcome = false;
         runtime.piggybacked_open = open_payload.is_some();
-        runtime.open_had_ticket = open_payload.is_some() && token.is_some();
+        runtime.open_token = token;
+        runtime.open_positions = (recv_next, send_next);
         runtime.handshake_sent_ms = Some(now_ms);
         runtime.handshake = Some(handshake);
         runtime.channel = None;
@@ -586,7 +608,7 @@ impl TransportEngine {
             && self
                 .paths
                 .get(&path)
-                .is_some_and(|runtime| runtime.awaiting_welcome && runtime.open_had_ticket);
+                .is_some_and(|runtime| runtime.awaiting_welcome && runtime.open_token.is_some());
         if silently_refused {
             self.silent_refusals += 1;
             // Before any `Welcome`, a refusal on the last path standing is
@@ -617,7 +639,7 @@ impl TransportEngine {
             }
             runtime.ready_since_ms = None;
             runtime.awaiting_welcome = false;
-            runtime.open_had_ticket = false;
+            runtime.open_token = None;
             runtime.piggybacked_open = false;
             runtime.handshake_sent_ms = None;
             runtime.state = TransportPathState::Failed;
@@ -726,13 +748,18 @@ impl TransportEngine {
                 let reason = parsed
                     .map(RejectReason::as_str)
                     .unwrap_or("peer rejected the path");
-                // Once this side presented a ticket, any refusal means the
-                // daemon will not take this session on any path: end it now.
-                // Revoked and unsupported keep their words (the caller stops);
-                // anything else is an expired session, and the caller starts
-                // a fresh one at once. Without a ticket, a revoke still ends
-                // everything; other rejects are path-local.
-                if self.ticket.is_some() || parsed == Some(RejectReason::Revoked) {
+                // A losing ticketless dial, or a refusal of a ticket already
+                // rotated by a sibling Welcome, affects only that path. A
+                // stale snapshot can be retried if the engine has advanced
+                // since Open. Otherwise abandon the incompatible session.
+                let current = self.ticket.map(|t| t.token);
+                let refused_current = self.paths.get(&path).is_some_and(|p| {
+                    p.open_token.is_some()
+                        && p.open_token == current
+                        && (parsed != Some(RejectReason::PositionMismatch)
+                            || p.open_positions == self.session.resume_state())
+                });
+                if refused_current || parsed == Some(RejectReason::Revoked) {
                     let reason = match parsed {
                         Some(RejectReason::Revoked | RejectReason::Unsupported) => reason,
                         _ => SESSION_EXPIRED_REASON,
@@ -1021,20 +1048,25 @@ impl TransportEngine {
             runtime.confirmed = true;
             runtime.wake_deadline = None;
             runtime.awaiting_welcome = false;
-            runtime.open_had_ticket = false;
             self.last_authenticated_ms = now_ms;
-            self.apply_peer_ack(ack);
-            self.on_control(path, welcome, now_ms, &mut effects)?;
+            self.on_control(path, welcome, ack, now_ms, &mut effects)?;
             // On a 1-RTT handshake (`New` or `Resume`), the daemon defers
             // creating the app session or attaching the path until it decrypts
             // our first transport record (`ee` proof-of-liveness, ADR-178). If
-            // `flush` did not already send a data record on this path (e.g. an
-            // idle connect, idle reconnect, or standby), send a bare `Ack` in
-            // the same flight so the daemon confirms immediately without an
-            // extra RTT.
-            if !effects.iter().any(
-                |effect| matches!(effect, Effect::Send { path: target, .. } if *target == path),
-            ) {
+            // this path was accepted (`Ready`) and `flush` did not already send
+            // a data record on it, send a bare `Ack` in the same flight so the
+            // daemon confirms immediately without an extra RTT.
+            let is_ready = self.paths.get(&path).is_some_and(|runtime| {
+                matches!(
+                    runtime.state,
+                    TransportPathState::Ready | TransportPathState::Active
+                )
+            });
+            if is_ready
+                && !effects.iter().any(
+                    |effect| matches!(effect, Effect::Send { path: target, .. } if *target == path),
+                )
+            {
                 let (local_ack, local_ack_bits) = self.session.ack_state();
                 let mut ack_effects = Vec::new();
                 if self
@@ -1062,14 +1094,17 @@ impl TransportEngine {
         runtime.state = TransportPathState::Probing;
         runtime.awaiting_welcome = true;
         let token = self.ticket.map(|ticket| ticket.token);
-        runtime.open_had_ticket = token.is_some();
         let (recv_next, send_next) = self.session.resume_state();
+        runtime.open_token = token;
+        runtime.open_positions = (recv_next, send_next);
+        let mode = self.open_mode();
         self.send_control(
             path,
             &Control::Open {
                 token,
                 recv_next,
                 send_next,
+                mode,
             },
             &mut effects,
         )?;
@@ -1152,8 +1187,7 @@ impl TransportEngine {
             }
             RecordKind::Control => {
                 let control = Control::decode(&record.payload)?;
-                self.apply_peer_ack(record.ack);
-                self.on_control(path, control, now_ms, &mut effects)?;
+                self.on_control(path, control, record.ack, now_ms, &mut effects)?;
             }
         }
         Ok(effects)
@@ -1169,6 +1203,7 @@ impl TransportEngine {
         &mut self,
         path: PathId,
         control: Control,
+        header_ack: u64,
         now_ms: u64,
         effects: &mut Vec<Effect>,
     ) -> Result<(), EngineError> {
@@ -1182,23 +1217,35 @@ impl TransportEngine {
                     session_id: self.config.session_id,
                     token,
                 };
-                self.session.apply_peer_position(recv_next);
-                // `send_next` is the daemon's next new sequence, not the
-                // oldest it may retransmit. Once the session is already
-                // established on the client, a delayed `Welcome` on a second
-                // path must never rewind `recv_next` below what another path
-                // already delivered (ADR-178).
-                let local_recv_next = self.session.recv_next();
-                if !self.established && send_next < local_recv_next {
-                    self.session.reset_incoming(send_next);
+                if self.established {
+                    if self.ticket != Some(ticket)
+                        || recv_next > self.session.next_seq()
+                        || header_ack >= self.session.next_seq()
+                    {
+                        self.fail_path(path, "conflicting welcome".into());
+                        self.recover(now_ms, effects);
+                        self.schedule_redials(now_ms, effects);
+                        self.maybe_emit_status(effects, false, None, true);
+                        return Ok(());
+                    }
+                    self.session.apply_peer_position(recv_next);
+                    self.apply_peer_ack(header_ack);
+                } else {
+                    // Before establishment writes are held in queued, outside
+                    // the sequence window. A legacy 2-RTT daemon may still
+                    // retransmit from 1 even when send_next is higher.
+                    let legacy = self.paths.get(&path).is_some_and(|p| p.awaiting_welcome);
+                    self.session
+                        .set_resume_state(if legacy { 1 } else { send_next }, recv_next);
+                    self.ticket = Some(ticket);
                 }
-                self.ticket = Some(ticket);
                 let first = !self.established;
                 self.established = true;
                 if let Some(runtime) = self.paths.get_mut(&path) {
                     runtime.state = TransportPathState::Ready;
                     runtime.failure = None;
                     runtime.ready_since_ms = Some(now_ms);
+                    runtime.open_token = Some(token);
                     runtime.awaiting_welcome = false;
                 }
                 self.silent_refusals = 0;
@@ -1211,9 +1258,11 @@ impl TransportEngine {
                 self.maybe_emit_status(effects, true, Some("session established"), true);
             }
             Control::Ping { nonce, sent_ms } => {
+                self.apply_peer_ack(header_ack);
                 self.send_control(path, &Control::Pong { nonce, sent_ms }, effects)?;
             }
             Control::Pong { nonce, sent_ms } => {
+                self.apply_peer_ack(header_ack);
                 if let Some(runtime) = self.paths.get_mut(&path)
                     && runtime
                         .pending_ping
@@ -2480,5 +2529,122 @@ mod tests {
                 .any(|e| matches!(e, Effect::Redial { path: p } if *p == path)),
             "after staying up >= STABLE_CONNECTION_MS, a drop redials immediately again"
         );
+    }
+
+    #[test]
+    fn established_engine_rejects_conflicting_welcome_without_disrupting_active_path() {
+        let daemon = DeviceIdentity::generate().unwrap();
+        let client = DeviceIdentity::generate().unwrap();
+        let session = [0x99u8; SESSION_ID_LEN];
+        let mut engine = TransportEngine::new(EngineConfig::new(
+            session,
+            client,
+            daemon.public().noise_public,
+        ))
+        .unwrap();
+        let pa = engine.add_path(PathSpec {
+            kind: TransportPathKind::Direct,
+            endpoint: "direct".into(),
+        });
+        let pb = engine.add_path(PathSpec {
+            kind: TransportPathKind::Relay,
+            endpoint: "relay".into(),
+        });
+        let extract_msg1 = |effects: Vec<Effect>| -> Vec<u8> {
+            effects
+                .into_iter()
+                .find_map(|e| match e {
+                    Effect::Send { packet, .. } => Some(Packet::decode(&packet).unwrap().body),
+                    _ => None,
+                })
+                .expect("msg1")
+        };
+        let msg1_a = extract_msg1(engine.on_path_open(pa, 0).unwrap());
+        let msg1_b = extract_msg1(engine.on_path_open(pb, 0).unwrap());
+
+        let token_a = [0xAAu8; TOKEN_LEN];
+        let token_b = [0xBBu8; TOKEN_LEN];
+
+        // Path A completes with token_a and establishes the engine.
+        let mut hs_a = Handshake::start_responder(&HandshakeConfig {
+            session_id: &session,
+            local_static: daemon.noise_secret(),
+            remote_static: None,
+            psk: None,
+        })
+        .unwrap();
+        let _ = hs_a.read_payload(&msg1_a).unwrap();
+        let welcome_a = crate::wire::encode_handshake_welcome(
+            &Control::Welcome {
+                token: token_a,
+                recv_next: 1,
+                send_next: 1,
+            },
+            0,
+            0,
+        );
+        let msg2_a = hs_a.write_reply(&welcome_a).unwrap().unwrap();
+        let _ = engine
+            .on_packet(
+                pa,
+                &Packet {
+                    kind: PacketKind::Handshake,
+                    session_id: session,
+                    body: msg2_a,
+                }
+                .encode(),
+                10,
+            )
+            .unwrap();
+        assert_eq!(engine.ticket().map(|t| t.token), Some(token_a));
+        assert_eq!(engine.active_path(), Some(pa));
+
+        engine.send(AppFrame::text("pending"), 12).unwrap();
+        // A conflicting ticket must fail only B. Neither its position
+        // nor its header acknowledgement can retire the pending request.
+        let mut hs_b = Handshake::start_responder(&HandshakeConfig {
+            session_id: &session,
+            local_static: daemon.noise_secret(),
+            remote_static: None,
+            psk: None,
+        })
+        .unwrap();
+        let _ = hs_b.read_payload(&msg1_b).unwrap();
+        let welcome_b = crate::wire::encode_handshake_welcome(
+            &Control::Welcome {
+                token: token_b,
+                recv_next: 2,
+                send_next: 1,
+            },
+            1,
+            0,
+        );
+        let msg2_b = hs_b.write_reply(&welcome_b).unwrap().unwrap();
+        let effects_b = engine
+            .on_packet(
+                pb,
+                &Packet {
+                    kind: PacketKind::Handshake,
+                    session_id: session,
+                    body: msg2_b,
+                }
+                .encode(),
+                15,
+            )
+            .unwrap();
+        assert!(
+            !effects_b.iter().any(|e| matches!(e, Effect::Closed { .. })),
+            "conflicting Welcome on path B must never close the session"
+        );
+        assert!(
+            !effects_b
+                .iter()
+                .any(|e| matches!(e, Effect::Send { path, .. } if *path == pb)),
+            "rejected path B must not emit a proof Ack"
+        );
+        assert_eq!(engine.ticket().map(|t| t.token), Some(token_a));
+        assert_eq!(engine.active_path(), Some(pa));
+        assert_eq!(engine.session.unacked_records(), 1);
+        assert_eq!(engine.path_state(pb), Some(TransportPathState::Failed));
     }
 }

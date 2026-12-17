@@ -18,7 +18,7 @@ use crate::engine::PathId;
 use crate::keys::{DeviceIdentity, KEY_LEN};
 use crate::noise::{Handshake, HandshakeConfig, NoiseError, RekeyLimits, SecureChannel};
 use crate::session::{AppFrame, Incoming, Outgoing, SessionError, SessionLayer};
-use crate::wire::{Control, RejectReason, SessionId, TOKEN_LEN};
+use crate::wire::{Control, OpenMode, RejectReason, SessionId, TOKEN_LEN};
 
 /// The daemon's retransmit timeout.
 const SERVER_RTO_MS: u64 = 250;
@@ -337,14 +337,20 @@ pub struct ServerSession {
     /// [`ServerSession::mark_seen`]). The resume grace counts from here, so
     /// narrowing this to application frames evicts idle devices on resume.
     pub last_seen_ms: u64,
-    /// Whether at least one authenticated transport record (proving `ee`
-    /// liveness) has arrived on this session. A 1-RTT `New` session starts
-    /// unconfirmed so a replayed message 1 cannot pin full `resume_grace`.
-    pub confirmed: bool,
-    /// Monotonic counter incremented whenever inbound or outbound sequence
-    /// state advances, so a delayed 1-RTT resume cannot reset a session that
-    /// moved forward while its handshake was in flight.
-    state_epoch: u64,
+    /// Client engine instance currently owning this logical session (ADR-178).
+    ///
+    /// `None` for sessions opened by legacy 2.7.0 peers that omit `OpenMode`.
+    engine_id: Option<u64>,
+}
+
+/// Outcome of attaching a path to a [`ServerSession`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AttachResult {
+    /// `Control::Welcome` reflecting the authoritative post-attach positions.
+    pub welcome: Control,
+    /// True when a fresh engine replaced a prior engine instance and detached
+    /// every previously attached path.
+    pub detached_others: bool,
 }
 
 impl ServerSession {
@@ -361,8 +367,7 @@ impl ServerSession {
             attached: BTreeSet::new(),
             created_ms: now_ms,
             last_seen_ms: now_ms,
-            confirmed: true,
-            state_epoch: 0,
+            engine_id: None,
         })
     }
 
@@ -377,14 +382,8 @@ impl ServerSession {
             attached: BTreeSet::new(),
             created_ms: now_ms,
             last_seen_ms: now_ms,
-            confirmed: true,
-            state_epoch: 0,
+            engine_id: None,
         }
-    }
-
-    /// Current sequence-state epoch for detecting concurrent advancement.
-    pub fn state_epoch(&self) -> u64 {
-        self.state_epoch
     }
 
     /// Records the authenticated device for this session.
@@ -397,7 +396,34 @@ impl ServerSession {
         self.token.ct_eq(candidate).into()
     }
 
-    /// Attaches a new path and reconciles the two sequence spaces.
+    /// Check positions at Open arrival, before promising a Welcome. At proof
+    /// time other paths may have advanced legitimately. They share the same
+    /// engine and therefore the same windows.
+    #[cfg(any(feature = "native", test))]
+    pub(crate) fn validate_open(
+        &self,
+        recv_next: u64,
+        send_next: u64,
+        mode: OpenMode,
+    ) -> Result<bool, RejectReason> {
+        match mode {
+            OpenMode::Legacy => Ok(false),
+            OpenMode::Fresh(id) => Ok(self.engine_id != Some(id)),
+            OpenMode::Continuing(id) => {
+                if self.engine_id != Some(id) {
+                    return Err(RejectReason::SessionExpired);
+                }
+                let end = self.layer.next_seq();
+                let start = self.layer.oldest_unacked().unwrap_or(end);
+                if !(start..=end).contains(&recv_next) || send_next < self.layer.recv_next() {
+                    return Err(RejectReason::PositionMismatch);
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// Attaches a new path using legacy 2.7.0 reconciliation rules.
     pub fn attach(
         &mut self,
         path: PathId,
@@ -405,59 +431,69 @@ impl ServerSession {
         client_send_next: u64,
         now_ms: u64,
     ) -> Result<Control, SessionError> {
-        self.attach_path(path, client_recv_next, client_send_next, now_ms, true, true)
+        self.attach_with_mode(
+            path,
+            client_recv_next,
+            client_send_next,
+            now_ms,
+            OpenMode::Legacy,
+        )
+        .map(|result| result.welcome)
     }
 
-    /// Attaches a new path.
-    ///
-    /// When another path is already attached (`was_live`) or `allow_reset` is
-    /// `false` (for example a 1-RTT resume whose handshake overlapped traffic
-    /// on another path), positions are kept strictly monotonic and the
-    /// incoming/outgoing windows are never reset.
-    pub fn attach_path(
+    /// Commit an authenticated Open. A delayed sibling proof can only
+    /// acknowledge records, even if it started as Fresh before the winner.
+    pub(crate) fn attach_with_mode(
         &mut self,
         path: PathId,
         client_recv_next: u64,
         client_send_next: u64,
         now_ms: u64,
-        promote_active: bool,
-        allow_reset: bool,
-    ) -> Result<Control, SessionError> {
-        let was_live = !self.attached.is_empty();
+        mode: OpenMode,
+    ) -> Result<AttachResult, SessionError> {
+        let mut detached_others = false;
+        match mode {
+            OpenMode::Fresh(id) if self.engine_id != Some(id) => {
+                self.engine_id = Some(id);
+                detached_others = !self.attached.is_empty();
+                self.attached.clear();
+                self.layer = SessionLayer::new();
+            }
+            OpenMode::Legacy => {
+                // Exact 2.7.0 reconciliation, including with live paths.
+                self.layer.apply_peer_position(client_recv_next);
+                if self.layer.next_seq() > client_recv_next
+                    && self
+                        .layer
+                        .oldest_unacked()
+                        .is_none_or(|oldest| oldest > client_recv_next)
+                {
+                    self.layer.reset_outgoing(client_recv_next);
+                }
+                if client_send_next < self.layer.recv_next() {
+                    self.layer.reset_incoming(client_send_next);
+                }
+            }
+            OpenMode::Fresh(id) | OpenMode::Continuing(id) => {
+                if self.engine_id != Some(id) {
+                    return Err(SessionError::BadTicket);
+                }
+                if matches!(mode, OpenMode::Continuing(_)) {
+                    self.layer.apply_peer_position(client_recv_next);
+                }
+            }
+        }
         self.attached.insert(path);
-        if promote_active || self.active_path.is_none() {
-            self.active_path = Some(path);
-        }
+        self.active_path = Some(path);
         self.last_seen_ms = now_ms;
-        // The client's receive position proves which of our records it has.
-        let oldest_before = self.layer.oldest_unacked();
-        self.layer.apply_peer_position(client_recv_next);
-        if self.layer.oldest_unacked() != oldest_before {
-            self.state_epoch = self.state_epoch.saturating_add(1);
-        }
-        if allow_reset && !was_live {
-            if self.layer.next_seq() > client_recv_next
-                && self
-                    .layer
-                    .oldest_unacked()
-                    .is_none_or(|oldest| oldest > client_recv_next)
-            {
-                // The retransmit buffer no longer covers the client's position
-                // (a long outage or a client restart). Continue from where the
-                // client actually is; the application protocol replays its own gap.
-                self.layer.reset_outgoing(client_recv_next);
-                self.state_epoch = self.state_epoch.saturating_add(1);
-            }
-            if client_send_next < self.layer.recv_next() {
-                self.layer.reset_incoming(client_send_next);
-                self.state_epoch = self.state_epoch.saturating_add(1);
-            }
-        }
         let (recv_next, send_next) = self.layer.resume_state();
-        Ok(Control::Welcome {
-            token: self.token,
-            recv_next,
-            send_next,
+        Ok(AttachResult {
+            welcome: Control::Welcome {
+                token: self.token,
+                recv_next,
+                send_next,
+            },
+            detached_others,
         })
     }
 
@@ -479,7 +515,6 @@ impl ServerSession {
     /// stay resumable after its path detaches.
     pub fn mark_seen(&mut self, now_ms: u64) {
         self.last_seen_ms = now_ms;
-        self.confirmed = true;
     }
 
     /// Applies one received record and makes `path` the active outbound path
@@ -491,24 +526,18 @@ impl ServerSession {
         record: Incoming,
         now_ms: u64,
     ) -> Result<Vec<AppFrame>, SessionError> {
+        if !self.attached.contains(&path) {
+            return Err(SessionError::BadTicket);
+        }
         self.mark_seen(now_ms);
-        if self.attached.contains(&path) {
-            self.active_path = Some(path);
-        }
-        let prev_recv = self.layer.recv_next();
-        let prev_oldest = self.layer.oldest_unacked();
+        self.active_path = Some(path);
         self.layer.on_record(record, now_ms)?;
-        if self.layer.recv_next() != prev_recv || self.layer.oldest_unacked() != prev_oldest {
-            self.state_epoch = self.state_epoch.saturating_add(1);
-        }
         Ok(self.layer.take_deliveries())
     }
 
     /// Queues one outgoing frame.
     pub fn send(&mut self, frame: AppFrame, now_ms: u64) -> Result<(), SessionError> {
-        self.layer.enqueue(frame, now_ms)?;
-        self.state_epoch = self.state_epoch.saturating_add(1);
-        Ok(())
+        self.layer.enqueue(frame, now_ms)
     }
 
     /// Whether a frame of `payload_len` bytes fits the retransmit window now.
@@ -678,6 +707,7 @@ mod tests {
             ack_bits: 0,
             payload: b"hello".to_vec(),
         };
+        session.attach(1, 1, 1, 0).unwrap();
         let frames = session.on_record(1, record, 0).unwrap();
         assert_eq!(frames, vec![AppFrame::text("hello")]);
     }
@@ -685,8 +715,10 @@ mod tests {
     #[test]
     fn attaching_a_second_path_with_stale_positions_never_rewinds_or_duplicates() {
         let mut session = ServerSession::with_token([10u8; SESSION_ID_LEN], [2u8; TOKEN_LEN], 0);
-        let _ = session.attach(1, 1, 1, 0).unwrap();
-        let epoch_at_msg1 = session.state_epoch();
+        let engine_a = 0xAA01u64;
+        let _ = session
+            .attach_with_mode(1, 1, 1, 0, OpenMode::Fresh(engine_a))
+            .unwrap();
 
         // Path 1 delivers write-1 (seq 1), sends reply-1 (seq 1), gets reply-1
         // acked, and queues unacked event-2 (seq 2).
@@ -722,19 +754,32 @@ mod tests {
         session.send(AppFrame::text("event-2"), 25).unwrap();
         assert_eq!(session.layer.resume_state(), (2, 3));
         assert_eq!(session.layer.oldest_unacked(), Some(2));
-        assert!(session.state_epoch() > epoch_at_msg1);
 
-        // Path 2 now finishes a delayed resume with stale (1, 1): must NOT
-        // rewind incoming seqs or drop unacked event-2.
-        let _ = session.attach_path(2, 1, 1, 30, true, false).unwrap();
+        // Path 2 from the same continuing engine finishes a delayed resume with
+        // stale (1, 1): must NOT rewind incoming seqs or drop unacked event-2.
+        let _ = session
+            .attach_with_mode(2, 1, 1, 30, OpenMode::Continuing(engine_a))
+            .unwrap();
         assert_eq!(session.layer.resume_state(), (2, 3));
         assert_eq!(session.layer.oldest_unacked(), Some(2));
 
-        // Even if path 1 also detached before path 3's delayed proof arrived,
-        // `allow_reset = false` (epoch advanced) must still forbid rewinding.
+        // A stale Open arriving only now is refused. A current Open
+        // may still replay the retained record without rewinding.
+        for (recv_next, send_next) in [(1, 2), (2, 1), (4, 2)] {
+            assert_eq!(
+                session.validate_open(recv_next, send_next, OpenMode::Continuing(engine_a)),
+                Err(RejectReason::PositionMismatch)
+            );
+        }
+        assert_eq!(
+            session.validate_open(2, 2, OpenMode::Continuing(engine_a)),
+            Ok(false)
+        );
         session.detach(1);
         session.detach(2);
-        let _ = session.attach_path(3, 1, 1, 35, true, false).unwrap();
+        let _ = session
+            .attach_with_mode(3, 2, 2, 35, OpenMode::Continuing(engine_a))
+            .unwrap();
         assert_eq!(session.layer.resume_state(), (2, 3));
         assert_eq!(session.layer.oldest_unacked(), Some(2));
 
@@ -757,8 +802,30 @@ mod tests {
             payload: b"write-2".to_vec(),
         };
         assert_eq!(
-            session.on_record(3, req2, 45).unwrap(),
+            session.on_record(3, req2.clone(), 45).unwrap(),
             vec![AppFrame::text("write-2")]
+        );
+
+        // A genuinely fresh restarted engine (engine_b != engine_a) resets
+        // positions and detaches path 3 even while path 3 is still attached.
+        let engine_b = 0xBB02u64;
+        let restart = session
+            .attach_with_mode(4, 1, 1, 50, OpenMode::Fresh(engine_b))
+            .unwrap();
+        assert!(restart.detached_others);
+        assert!(session.on_record(3, req2, 51).is_err());
+        assert_eq!(
+            session.attached.iter().copied().collect::<Vec<_>>(),
+            vec![4]
+        );
+        assert_eq!(session.layer.resume_state(), (1, 1));
+        assert_eq!(session.layer.oldest_unacked(), None);
+
+        // Superseded engine_a is refused if it tries to continue after engine_b.
+        assert!(
+            session
+                .attach_with_mode(5, 1, 1, 55, OpenMode::Continuing(engine_a))
+                .is_err()
         );
     }
 }
