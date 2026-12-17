@@ -4292,8 +4292,20 @@ mod tests {
         //        manager MUST fail closed (token never disclosed, verified=false).
         //    (b) Fresh `mgr2.refresh` also refuses to disclose token, and
         //        `mgr2.start_distro` reallocates to a fresh port passing HMAC proof.
-        let fake_listener =
-            TcpListener::bind(("127.0.0.1", nosysd_port)).expect("bind fake listener");
+        // wslrelay can hold the Windows bind briefly after Linux has
+        // stopped accepting connections. Wait only for this exact port.
+        let deadline = Instant::now() + WSL_START_TIMEOUT;
+        let fake_listener = loop {
+            match TcpListener::bind(("127.0.0.1", nosysd_port)) {
+                Ok(listener) => break listener,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(WSL_POLL_INTERVAL);
+                }
+                Err(e) => panic!("bind fake listener on {nosysd_port}: {e}"),
+            }
+        };
         let stop_fake = Arc::new(AtomicBool::new(false));
         let stop_fake_bg = stop_fake.clone();
         fake_listener.set_nonblocking(true).unwrap();
