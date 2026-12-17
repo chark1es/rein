@@ -27,11 +27,9 @@ For each distribution, rein runs as that distribution's default user without `su
    idempotent: a distribution already at the desktop's version or newer skips downloading.
 2. **Dedicated loopback port and listener verification.** Each distribution gets its own stable port
    in `127.0.0.1:47801`–`47899` (saved in `wsl.json`), so multiple distributions never collide on a
-   shared port. Before trusting a running listener or disclosing a distro's access token, the
-   desktop verifies inside the distribution's own PID namespace (`/proc/net/tcp` + `/proc/<pid>/fd`)
-   that this distribution's `reind` owns the socket and answers valid `reind` JSON on `/healthz`.
-   If a saved port is occupied by another process, rein reallocates to a free port (or fails
-   explicitly into the failed state with **Retry** if all 99 ports are exhausted).
+   shared port. A failed probe gets one short retry. If the result is still uncertain, rein
+   keeps the port assignment and leaves the installation alone. If another process owns the port,
+   rein looks for a free one. If all 99 ports are occupied, the row offers **Retry**.
 3. **Login-shell `PATH`.** Rein captures the distribution's login-shell `PATH` (`$SHELL -lc`) so
    harnesses and CLIs installed through `nvm`, `npm`, `bun`, or `cargo` are visible to `reind`
    (written to `~/.config/systemd/user/reind.service.d/10-wsl-path.conf` on systemd distros and
@@ -46,9 +44,16 @@ For each distribution, rein runs as that distribution's default user without `su
      terminated (for example via `wsl --terminate`), the desktop supervisor automatically brings
      `reind.service` back up with bounded backoff.
    - Where `systemd` is not running, the desktop supervises `reind serve` with periodic health
-     checks and bounded-backoff restarts, and performs a coordinated Linux `SIGTERM`/`SIGKILL`
-     shutdown before killing the `wsl.exe` wrapper on update or quit so no orphaned daemon lingers.
-6. **Connect and sign in.** The desktop connects directly over loopback (fast path). When you are
+     checks. Before sending either `SIGTERM` or `SIGKILL`, rein checks the launch record, PID,
+     start time, executable, command and listening socket. If ownership is unclear, it leaves
+     the process running.
+   - Healthy checks run over loopback without starting a shell. Repeated failures slow retries
+     to once every 30 seconds. Thirty seconds of continuous health or **Retry** resets the delay.
+6. **Connect and sign in.** For every connection and reconnection the desktop opens a socket
+   inside the selected distribution and checks that the installed `reind` accepted it before
+   sending credentials. This needs Bash 4.3+ with `/dev/tcp`, readable Linux `/proc`, `awk` and
+   standard command-line tools including GNU `readlink`. The WebView gets a one-use connection
+   key. The daemon token stays out of the WebView and off Windows loopback. When you are
    signed in to rein-connect (including if you installed from Welcome before signing in, or once a
    waiting device is approved), the desktop signs each verified WSL daemon in to your account
    without a code (ADR-096), binding approval to the active client, the distro-side probed
@@ -60,15 +65,16 @@ still finish; the failed row shows the reason and a **Retry** button.
 
 ## Keeping WSL daemons updated
 
-- **Startup never blocks on downloads or interrupts active turns.** Launching the desktop starts or
-  adopts an already-installed compatible `reind` immediately.
-- **Coordinated idle upgrades after desktop updates.** In the background after launch (and
-  periodically every minute), rein checks managed WSL distributions whose serving version lags the
-  desktop's version. If `/healthz` reports `active_turns == 0`, rein downloads and verifies the new
-  binary before stopping the old process, restarts it, and verifies the serving `/healthz` version
-  and journal id. If a daemon is busy (`active_turns > 0`) or offline, the running daemon stays up
-  and uninterrupted; the row shows **Update available** until it becomes idle or you press
-  **Update** / **Update all** in **Settings → Hosts → WSL**.
+- At startup rein uses the installed daemon, even if an update is available. A verified
+  computer can still sign in while its update is pending.
+- After launch and once a minute, rein checks for managed distributions running an older
+  version. It downloads and verifies the binary before restarting the daemon. Just before
+  restart, it checks again for active turns and running harness installs. If either is busy or
+  unknown, the current process stays up. The row shows **Update available** until the new
+  version is serving. A later attempt reuses the downloaded binary.
+- Older daemons without authenticated activity counts can still connect. Rein leaves their
+  running process alone. Restart the distribution when your work is finished to pick up a
+  staged binary.
 - **Systemd distributions** also advertise `reind`'s standalone updater (ADR-095), so **Update** and
   **Update all** in Settings → Hosts work from any device.
 
@@ -99,9 +105,9 @@ translates it to the distribution's Linux path:
   available, with a pure `/mnt/<drive>/...` fallback)
 - `\\wsl$\Distro\home\alice\repo` and `\\wsl.localhost\Distro\home\alice\repo` → `/home/alice/repo`
 - In WSL composers, dropped paths containing spaces are single-quoted (`'/mnt/c/My Projects/app'`)
-  while ordinary text editing and non-WSL drag-and-drop remain unchanged. In **Add project**,
-  Explorer folder drops that withhold paths from WebView2 receive their OS path from the desktop
-  window (`rein://native-drop`).
+  and dropping a path on the text box inserts it at the caret. When WebView2 withholds a
+  folder path, the desktop routes the Explorer drop to the composer or **Add project** under
+  the pointer. A matching browser event is handled only once. Empty files remain files.
 
 ## Development overrides (unsigned builds only)
 
