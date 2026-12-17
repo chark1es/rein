@@ -34,6 +34,12 @@ pub enum ToShell {
     Commit { request_id: String },
     /// Stop or forget a preparation.
     Cancel { request_id: String },
+    /// The loopback listener is bound and accepting connections (ADR-163).
+    Ready {
+        port: u16,
+        #[serde(default)]
+        journal_id: Option<String>,
+    },
 }
 
 /// What the shell tells the daemon.
@@ -145,6 +151,20 @@ mod tests {
             decode(b"\x1erein-control {\"type\":\"commit\",\"request_id\":\"r1\"}\r\n"),
             Some(ToShell::Commit {
                 request_id: "r1".into()
+            })
+        );
+        assert_eq!(
+            decode(b"\x1erein-control {\"type\":\"ready\",\"port\":47800,\"journal_id\":\"jrn_abc\"}\n"),
+            Some(ToShell::Ready {
+                port: 47800,
+                journal_id: Some("jrn_abc".into()),
+            })
+        );
+        assert_eq!(
+            decode(b"\x1erein-control {\"type\":\"ready\",\"port\":47800}\n"),
+            Some(ToShell::Ready {
+                port: 47800,
+                journal_id: None,
             })
         );
         assert_eq!(decode(b"2026-12-06T10:00:00Z INFO reind ready"), None);

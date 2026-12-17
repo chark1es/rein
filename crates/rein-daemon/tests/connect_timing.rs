@@ -385,8 +385,9 @@ async fn wait_established(client: &mut Client) -> rein_transport::session::Resum
     }
 }
 
-/// Runs the application connect sequence (Hello -> Subscribe -> ListThreads)
-/// matching the shipping client's protocol sequence.
+/// Runs the application connect sequence (`Hello` + `Subscribe` + `ListThreads`
+/// pipelined in one flight) matching the shipping client's protocol sequence
+/// (ADR-163).
 async fn run_app_handshake_and_list(client: &mut Client) {
     client
         .send(encode_frame(
@@ -398,9 +399,6 @@ async fn run_app_handshake_and_list(client: &mut Client) {
         ))
         .await
         .expect("send hello");
-    let hello = recv_response(client, 1).await;
-    assert!(matches!(hello, ResponseBody::Hello { .. }));
-
     client
         .send(encode_frame(
             2,
@@ -413,9 +411,6 @@ async fn run_app_handshake_and_list(client: &mut Client) {
         ))
         .await
         .expect("send subscribe");
-    let sub = recv_response(client, 2).await;
-    assert!(matches!(sub, ResponseBody::Subscribed { .. }));
-
     client
         .send(encode_frame(
             3,
@@ -425,8 +420,44 @@ async fn run_app_handshake_and_list(client: &mut Client) {
         ))
         .await
         .expect("send list_threads");
-    let threads = recv_response(client, 3).await;
-    assert!(matches!(threads, ResponseBody::Threads { .. }));
+
+    let mut got_hello = false;
+    let mut got_sub = false;
+    let mut got_list = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while !(got_hello && got_sub && got_list) {
+        let event = tokio::time::timeout_at(deadline, client.recv())
+            .await
+            .expect("timed out waiting for pipelined connect responses")
+            .expect("client channel closed");
+        match event {
+            ClientEvent::Frame(frame) if !frame.binary => {
+                let text = String::from_utf8_lossy(&frame.payload);
+                if let Ok(ServerFrame::Response { id, result }) =
+                    serde_json::from_str::<ServerFrame>(&text)
+                {
+                    let body = result.expect("daemon returned error response");
+                    match id {
+                        1 => {
+                            assert!(matches!(body, ResponseBody::Hello { .. }));
+                            got_hello = true;
+                        }
+                        2 => {
+                            assert!(matches!(body, ResponseBody::Subscribed { .. }));
+                            got_sub = true;
+                        }
+                        3 => {
+                            assert!(matches!(body, ResponseBody::Threads { .. }));
+                            got_list = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ClientEvent::Closed { reason } => panic!("client closed unexpectedly: {reason}"),
+            _ => {}
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1025,6 +1056,52 @@ async fn t2_relay_connect_timing() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
+    // Wait until the daemon's background account-device sync has admitted this
+    // client key before starting the timed loop (a fast daemon registers on the
+    // relay slightly before `/v1/devices` populates its allowlist).
+    let warmup_proxy = DelayProxy::start(relay.addr, Duration::ZERO).await;
+    let warmup_connector = Arc::new(ProxiedRelayConnector {
+        client: Arc::clone(&client_connect),
+        proxy_addr: warmup_proxy.addr,
+        machine_id: machine_id.clone(),
+        device_id: client_dev_id.clone(),
+    });
+    let allowlist_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut sid = [0u8; SESSION_ID_LEN];
+        rand::fill(&mut sid);
+        let cfg = EngineConfig::new(sid, client_id.clone(), daemon.daemon_pub);
+        let path = ClientPath::relay(
+            Arc::clone(&warmup_connector) as Arc<dyn RelayConnector>,
+            "relay",
+            None,
+        );
+        let mut probe =
+            Client::connect(ClientConfig::new(cfg, vec![path])).expect("warmup relay connect");
+        let mut admitted = false;
+        let step_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while let Ok(Some(event)) = tokio::time::timeout_at(step_deadline, probe.recv()).await {
+            match event {
+                ClientEvent::Established(_) => {
+                    admitted = true;
+                    break;
+                }
+                ClientEvent::Closed { .. } => break,
+                _ => {}
+            }
+        }
+        probe.close().await;
+        if admitted {
+            break;
+        }
+        assert!(
+            Instant::now() < allowlist_deadline,
+            "daemon did not admit account client on relay"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    warmup_proxy.stop().await;
+
     let runs = bench_runs();
     for one_way_ms in [0u64, 50u64] {
         let proxy = DelayProxy::start(relay.addr, Duration::from_millis(one_way_ms)).await;
@@ -1206,69 +1283,61 @@ fn check_health_sync(port: u16, timeout: Duration) -> bool {
     }
 }
 
-async fn ws_send_recv(
-    socket: &mut tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-    id: u64,
-    body: ClientRequest,
-) -> ResponseBody {
-    let text = serde_json::to_string(&ClientFrame { id, body }).unwrap();
-    socket.send(Message::Text(text.into())).await.unwrap();
-    loop {
-        let msg = socket.next().await.unwrap().unwrap();
-        if let Message::Text(text) = msg {
-            if let Ok(ServerFrame::Response { id: rid, result }) =
-                serde_json::from_str::<ServerFrame>(&text)
-            {
-                if rid == id {
-                    return result.expect("ok response");
-                }
-            }
-        }
-    }
-}
-
 async fn ws_hello_subscribe_list(port: u16, token: &str) {
     let url = format!("ws://127.0.0.1:{port}/ws?token={token}");
-    let (mut socket, _) = tokio_tungstenite::connect_async(&url)
+    let (mut socket, _) = tokio_tungstenite::connect_async_with_config(&url, None, true)
         .await
         .expect("connect local ws");
 
-    let _ = ws_send_recv(
-        &mut socket,
-        1,
-        ClientRequest::Hello {
-            protocol_version: PROTOCOL_VERSION,
-            device: test_device(),
+    let frames = [
+        ClientFrame {
+            id: 1,
+            body: ClientRequest::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                device: test_device(),
+            },
         },
-    )
-    .await;
-    let _ = ws_send_recv(
-        &mut socket,
-        2,
-        ClientRequest::Subscribe {
-            topics: vec![Topic::All],
-            since_seq: None,
-            accepts_snapshot: true,
-            thread_ids: None,
+        ClientFrame {
+            id: 2,
+            body: ClientRequest::Subscribe {
+                topics: vec![Topic::All],
+                since_seq: None,
+                accepts_snapshot: true,
+                thread_ids: None,
+            },
         },
-    )
-    .await;
-    let _ = ws_send_recv(
-        &mut socket,
-        3,
-        ClientRequest::ListThreads {
-            filter: Default::default(),
+        ClientFrame {
+            id: 3,
+            body: ClientRequest::ListThreads {
+                filter: Default::default(),
+            },
         },
-    )
-    .await;
+    ];
+    for frame in frames {
+        let text = serde_json::to_string(&frame).unwrap();
+        socket.send(Message::Text(text.into())).await.unwrap();
+    }
+    let mut got = [false; 3];
+    while got.iter().any(|done| !*done) {
+        let msg = socket.next().await.unwrap().unwrap();
+        if let Message::Text(text) = msg
+            && let Ok(ServerFrame::Response { id, result }) =
+                serde_json::from_str::<ServerFrame>(&text)
+        {
+            let _ = result.expect("ok response");
+            if (1..=3).contains(&id) {
+                got[(id - 1) as usize] = true;
+            }
+        }
+    }
     let _ = socket.close(None).await;
 }
 
 #[tokio::test]
 #[ignore]
 async fn t4_desktop_local_start_timing() {
+    use std::io::{BufRead, BufReader};
+
     let reind = env!("CARGO_BIN_EXE_reind");
     let runs = bench_runs().min(10);
     let mut cold_samples = Vec::with_capacity(runs);
@@ -1279,18 +1348,13 @@ async fn t4_desktop_local_start_timing() {
         let port = free_port();
         let bind = format!("127.0.0.1:{port}");
 
-        // --- Cold start: reproduces apps/desktop/src-tauri/src/daemon.rs ---
-        // 1. take_over_leftovers -> read_health + port_held; ensure_local -> is_healthy
-        // 2. spawn `reind serve`
-        // 3. poll /healthz every 150ms (POLL_INTERVAL)
-        // 4. spawn `reind token` subprocess
-        // 5. connect /ws?token=... and run Hello -> Subscribe -> ListThreads
+        // --- Cold start: reproduces updated apps/desktop/src-tauri/src/daemon.rs ---
+        // 1. Single startup probe (NotListening -> spawn immediately)
+        // 2. Spawn `reind serve` with REIN_DESKTOP_CONTROL=stdio
+        // 3. Wait for `ToShell::Ready` on stdout (zero 150ms polling lag)
+        // 4. Read `<data_dir>/access_token` directly from disk
+        // 5. Connect /ws?token=... and pipeline Hello + Subscribe + ListThreads
         let t0 = Instant::now();
-        let _ = check_health_sync(port, Duration::from_millis(800));
-        let _ = TcpStream::connect_timeout(
-            &SocketAddr::from(([127, 0, 0, 1], port)),
-            Duration::from_millis(800),
-        );
         let _ = check_health_sync(port, Duration::from_millis(800));
 
         let mut child = Command::new(reind)
@@ -1303,34 +1367,56 @@ async fn t4_desktop_local_start_timing() {
                 "off",
                 "serve",
             ])
-            .stdout(Stdio::null())
+            .env("REIN_DESKTOP_CONTROL", "stdio")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn reind serve");
 
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while !check_health_sync(port, Duration::from_millis(800)) {
-            assert!(Instant::now() < deadline, "reind did not become healthy");
-            tokio::time::sleep(Duration::from_millis(150)).await;
-        }
-        let token_out = Command::new(reind)
-            .args(["--data-dir", dir.path().to_str().unwrap(), "token"])
-            .output()
-            .expect("run reind token");
-        let token = String::from_utf8_lossy(&token_out.stdout).trim().to_owned();
+        let stdout = child.stdout.take().expect("piped stdout");
+        let ready = tokio::task::spawn_blocking(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            let prefix = rein_daemon::host_update::desktop::CONTROL_PREFIX;
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).expect("read stdout");
+                assert!(n > 0, "reind exited before emitting ToShell::Ready");
+                if let Some(json) = line.trim_end_matches(['\r', '\n']).strip_prefix(prefix)
+                    && let Ok(rein_daemon::host_update::desktop::ToShell::Ready {
+                        port: ready_port,
+                        ..
+                    }) = serde_json::from_str::<rein_daemon::host_update::desktop::ToShell>(json)
+                {
+                    return ready_port;
+                }
+            }
+        });
+        let ready_port = tokio::time::timeout(Duration::from_secs(15), ready)
+            .await
+            .expect("timed out waiting for ToShell::Ready")
+            .expect("stdout reader join");
+        assert_eq!(ready_port, port);
+
+        let token = std::fs::read_to_string(dir.path().join("access_token"))
+            .expect("read access_token directly")
+            .trim()
+            .to_owned();
         assert!(!token.is_empty(), "empty token");
         ws_hello_subscribe_list(port, &token).await;
         cold_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
 
         // --- Warm start: daemon already running ---
+        // 1. Single startup probe (AlreadyHealthy -> skip duplicate check)
+        // 2. Read `<data_dir>/access_token` directly from disk
+        // 3. Connect /ws?token=... and pipeline Hello + Subscribe + ListThreads
         let t_warm = Instant::now();
         assert!(check_health_sync(port, Duration::from_millis(800)));
-        assert!(check_health_sync(port, Duration::from_millis(800)));
-        let token_out = Command::new(reind)
-            .args(["--data-dir", dir.path().to_str().unwrap(), "token"])
-            .output()
-            .expect("run reind token");
-        let token = String::from_utf8_lossy(&token_out.stdout).trim().to_owned();
+        let token = std::fs::read_to_string(dir.path().join("access_token"))
+            .expect("read access_token directly")
+            .trim()
+            .to_owned();
         ws_hello_subscribe_list(port, &token).await;
         warm_samples.push(t_warm.elapsed().as_secs_f64() * 1000.0);
 

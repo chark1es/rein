@@ -1061,6 +1061,14 @@ impl TransportEngine {
         plaintext.fill(0);
         match record.kind {
             RecordKind::Data | RecordKind::Ack => {
+                if record.kind == RecordKind::Data
+                    && let Some(runtime) = self.paths.get_mut(&path)
+                {
+                    // Authenticated application data proves this path did real
+                    // work since its last redial, so a later socket drop gets
+                    // an immediate first redial without loop-throttling.
+                    runtime.last_redial_ms = None;
+                }
                 let incoming = Incoming {
                     kind: if record.kind == RecordKind::Ack {
                         IncomingKind::Ack
