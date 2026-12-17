@@ -199,7 +199,14 @@ describe("snapshot required", () => {
       () => replayed(90),
       (socket) => socket.emit(90),
     );
-    const second = new Daemon("jrn_b", () => replayed(3));
+    const second = new Daemon(
+      "jrn_b",
+      () => replayed(3),
+      (socket) => {
+        // Live on the new journal before hello has reset the old cursor.
+        if (socket.subscribes.length === 1) socket.emit(4);
+      },
+    );
     vi.useFakeTimers();
     try {
       const { client, events, ready } = boot([first, second]);
@@ -220,8 +227,10 @@ describe("snapshot required", () => {
         snapshotRequired: true,
         resumedFrom: null,
       });
-      second.emit(4);
-      expect(events.at(-1)).toMatchObject({ seq: 4 });
+      expect(events.map((event) => event.seq)).toEqual([90, 4]);
+      expect(client.cursor()).toEqual({ journalId: "jrn_b", seq: 4 });
+      second.emit(5);
+      expect(events.at(-1)).toMatchObject({ seq: 5 });
     } finally {
       vi.useRealTimers();
     }

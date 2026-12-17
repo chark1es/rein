@@ -3804,11 +3804,62 @@ describe("connect pipelining (ADR-178)", () => {
     client.stop();
   });
 
-  it.each([false, true])(
-    "drains a superseded journal replay before switching to live events (delayed=%s)",
-    async (delayed) => {
+  it.each([null, 42])(
+    "keeps a live approval when followed threads change during hello (since=%s)",
+    async (since) => {
       const replies: Reply[] = [];
-      const { client, transports } = harness(
+      const { client, transports, events } = harness(
+        () =>
+          new FakeTransport((frame, reply) => {
+            if (frame.body.type !== "hello" && frame.body.type !== "subscribe") return false;
+            replies.push(reply);
+            return true;
+          }),
+      );
+      let followed = ["thr_1"];
+      client.followThreads(() => followed);
+      if (since !== null) {
+        client.seedCursor(Promise.resolve({ journalId: "jrn_new", seq: since }));
+        await settle();
+      }
+      const ready = new Promise<ReadyInfo>((resolve) => client.onReady(resolve));
+      client.start();
+      followed = ["thr_2"];
+      replies[0]?.({
+        type: "hello",
+        protocol_version: 1,
+        server_version: "2.7.0",
+        device_id: "dev_test",
+        daemon_machine_id: null,
+        local_host: "host_test",
+        hosts: [],
+        daemon_timezone: "UTC",
+        journal_id: "jrn_new",
+        thread_watch: true,
+      });
+      await settle();
+      const transport = transports[0];
+      expect(transport?.sent[1]?.body).toMatchObject({ since_seq: since, thread_ids: ["thr_1"] });
+      transport?.emit(44, approvalEvent("new"));
+      replies[1]?.({ type: "subscribed", replay_through: since === null ? 44 : 43 });
+      await settle();
+      expect(transport?.sent[2]?.body).toMatchObject({ since_seq: since, thread_ids: ["thr_2"] });
+      // A replacement resume may replay the same event as history.
+      if (since !== null) transport?.emit(44, approvalEvent("new"));
+      replies[2]?.({ type: "subscribed", replay_through: 44 });
+      expect((await ready).followedThreads).toEqual(["thr_2"]);
+      expect(events).toEqual([{ seq: 44, event: approvalEvent("new") }]);
+      expect(client.cursor()).toEqual({ journalId: "jrn_new", seq: 44 });
+      client.stop();
+    },
+  );
+
+  it.each(["immediate", "delayed", "live before reply"])(
+    "drains a superseded journal replay before switching to live events (%s)",
+    async (timing) => {
+      const delayed = timing !== "immediate";
+      const replies: Reply[] = [];
+      const { client, transports, events } = harness(
         () =>
           new FakeTransport((frame, reply) => {
             if (frame.body.type === "hello") {
@@ -3835,18 +3886,21 @@ describe("connect pipelining (ADR-178)", () => {
 
       client.seedCursor(Promise.resolve({ journalId: "jrn_old", seq: 42 }));
       await settle();
-      const seenEvents: EventEnvelope[] = [];
-      client.onEvent((env) => seenEvents.push(env));
       const ready = new Promise<ReadyInfo>((resolve) => client.onReady(resolve));
       client.start();
       if (delayed) {
         await settle();
         expect(replies).toHaveLength(1);
         transports[0]?.emit(43, approvalEvent("historical"));
+        if (timing === "live before reply") transports[0]?.emit(44, approvalEvent("new"));
         replies[0]?.({ type: "subscribed", replay_through: 43 });
         await settle();
         expect(replies).toHaveLength(2);
-        replies[1]?.({ type: "subscribed", replay_through: 43 });
+        expect(events).toEqual([]);
+        replies[1]?.({
+          type: "subscribed",
+          replay_through: timing === "live before reply" ? 44 : 43,
+        });
       }
       const info = await ready;
       const subscribes =
@@ -3856,9 +3910,14 @@ describe("connect pipelining (ADR-178)", () => {
       expect(subscribes[1]?.body).toMatchObject({ since_seq: null });
       expect(info.journalId).toBe("jrn_new");
       expect(info.resumedFrom).toBeNull();
-      expect(seenEvents).toEqual([]);
+      if (timing === "live before reply") {
+        expect(events).toEqual([{ seq: 44, event: approvalEvent("new") }]);
+      } else {
+        expect(events).toEqual([]);
+      }
       transports[0]?.emit(44, approvalEvent("new"));
-      expect(seenEvents).toEqual([{ seq: 44, event: approvalEvent("new") }]);
+      expect(events).toEqual([{ seq: 44, event: approvalEvent("new") }]);
+      expect(client.cursor()).toEqual({ journalId: "jrn_new", seq: 44 });
       client.stop();
     },
   );

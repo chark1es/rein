@@ -2065,12 +2065,23 @@ export class ReinClient {
       // Without that boundary a live-edge subscribe could promote history
       // (including old approval requests) to live notifications.
       if (pipelinedSubscribe && !pipelinedMatches) {
-        await pipelinedSubscribe.promise.catch(() => undefined);
+        const superseded = await pipelinedSubscribe.promise.catch(() => null);
         if (this.transport !== transport || !this.socketOpen) return;
         if (this.subscribeId !== null) {
           this.abandonTransport(transport, 1000, "superseded subscribe timed out");
           return;
         }
+        // A live-edge subscribe sends no history. A resume can release live
+        // events before its reply, so discard only the replay it identifies.
+        // Without a boundary we cannot safely promote any of it to news.
+        if (pipelinedSubscribe.sinceSeq !== null) {
+          const through = superseded?.type === "subscribed" ? superseded.replay_through : null;
+          this.replayBuffer =
+            through == null ? [] : this.replayBuffer.filter(({ seq }) => seq > through);
+        }
+        // A replacement resume may send the same sequence again as history.
+        // Keep the first copy live when flushReplay sorts and deduplicates.
+        for (const envelope of this.replayBuffer) envelope.replayed = false;
       }
 
       try {
@@ -2106,17 +2117,6 @@ export class ReinClient {
           answer = await pipelinedSubscribe.promise;
         } else {
           this.deferredSubscribeResult = null;
-          if (pipelinedSubscribe) {
-            // A pipelined subscribe whose journal or watch filter changed is
-            // discarded without flushing its buffered frames, and superseded by
-            // the fresh subscribe below (ADR-094).
-            this.subscribeId = null;
-            this.subscribeSince = null;
-            this.replaying = true;
-            this.replayBuffer = [];
-            this.heldWatermark = 0;
-            this.snapshotRequired = false;
-          }
           // A first connect may resume from a cursor an earlier run saved with
           // its threads, so only the gap since then is sent (ADR-094). It is
           // used once, and only on the journal it was saved from.
@@ -2552,13 +2552,13 @@ export class ReinClient {
         }
         return;
       }
-      if (frame.seq <= this.lastSeq) return;
       if (this.replaying) {
-        // Hold replay frames until the subscribe reply marks the gap closed,
-        // then deliver them in sequence order.
+        // Until hello confirms the journal, lastSeq may belong to the old
+        // one. flushReplay deduplicates the held frames in sequence order.
         this.replayBuffer.push({ seq: frame.seq, event: frame.event });
         return;
       }
+      if (frame.seq <= this.lastSeq) return;
       this.lastSeq = frame.seq;
       for (const listener of this.eventListeners) {
         listener({ seq: frame.seq, event: frame.event });
@@ -2593,9 +2593,12 @@ export class ReinClient {
       // caught up. Tagging them is what lets the notifier tell a burst of old
       // approvals from a live one. A first connect has no history to tell.
       const isReplay =
-        !firstConnect && (replayThrough !== null ? envelope.seq <= replayThrough : true);
+        envelope.replayed !== false &&
+        !firstConnect &&
+        (replayThrough === null || envelope.seq <= replayThrough);
       const replayed: EventEnvelope = {
-        ...envelope,
+        seq: envelope.seq,
+        event: envelope.event,
         ...(isReplay ? { replayed: true } : {}),
       };
       for (const listener of this.eventListeners) {
