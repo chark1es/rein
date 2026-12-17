@@ -85,6 +85,9 @@ fn forward(
     capability: &str,
     bearer: &str,
 ) -> io::Result<()> {
+    // Winsock inherits the listener's nonblocking mode. A WouldBlock while
+    // waiting for the browser's first frame would tear down the WSL pipe.
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_nodelay(true)?;
     let mut header = Vec::new();
