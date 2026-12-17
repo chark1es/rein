@@ -62,7 +62,7 @@ impl ScriptOutput {
             .lines()
             .rev()
             .chain(self.stdout.lines().rev())
-            .map(str::trim)
+            .map(|line| line.trim_matches(|ch: char| ch.is_whitespace() || ch == '\0'))
             .find(|line| !line.is_empty());
         match (detail, self.code) {
             (Some(line), _) => line.to_owned(),
@@ -230,20 +230,16 @@ impl WslRunner for SystemWslRunner {
         #[cfg(windows)]
         {
             let wsl = wsl_exe_path();
-            let args = vec![
-                "-d".to_owned(),
-                distro.to_owned(),
-                "--".to_owned(),
-                "sh".to_owned(),
-                "-s".to_owned(),
-            ];
+            // Use `-e` (`--exec`) instead of `--` so we invoke POSIX `sh`
+            // directly without going through the user's login shell, and pass
+            // `--cd ~` so Windows cwd translation warnings never interfere.
+            let args = ["-d", distro, "--cd", "~", "-e", "sh", "-s"];
             let output =
-                crate::ssh::runner::run(&wsl, &args, Some(script.as_bytes().to_vec()), timeout)
-                    .map_err(|error| format!("could not run wsl.exe: {error}"))?;
+                run_raw_bytes_with_stdin(&wsl, &args, Some(script.as_bytes().to_vec()), timeout)?;
             Ok(ScriptOutput {
                 code: output.code,
-                stdout: output.stdout,
-                stderr: output.stderr,
+                stdout: super::parse::decode_wsl_output(&output.stdout),
+                stderr: super::parse::decode_wsl_output(&output.stderr),
                 timed_out: output.timed_out,
             })
         }
@@ -258,17 +254,13 @@ impl WslRunner for SystemWslRunner {
         #[cfg(windows)]
         {
             let wsl = wsl_exe_path();
-            let args = vec![
-                "-d".to_owned(),
-                distro.to_owned(),
-                "--".to_owned(),
-                "wslpath".to_owned(),
-                "-u".to_owned(),
-                windows_path.to_owned(),
-            ];
-            if let Ok(output) = crate::ssh::runner::run(&wsl, &args, None, WSLPATH_TIMEOUT) {
+            // `-e` preserves Windows backslashes in `windows_path` (whereas
+            // `--` routes through a Linux shell that strips backslashes).
+            let args = ["-d", distro, "-e", "wslpath", "-u", windows_path];
+            if let Ok(output) = run_raw_bytes(&wsl, &args, WSLPATH_TIMEOUT) {
                 if !output.timed_out && output.code == Some(0) {
-                    let trimmed = output.stdout.trim();
+                    let decoded = super::parse::decode_wsl_output(&output.stdout);
+                    let trimmed = decoded.trim();
                     if trimmed.starts_with('/') {
                         return trimmed.to_owned();
                     }
@@ -293,7 +285,7 @@ impl WslRunner for SystemWslRunner {
                     distro,
                     "--cd",
                     "~",
-                    "--",
+                    "-e",
                     reind_bin,
                     "serve",
                     "--bind",
@@ -339,19 +331,40 @@ struct RawOutput {
 
 #[cfg(windows)]
 fn run_raw_bytes(program: &Path, args: &[&str], timeout: Duration) -> Result<RawOutput, String> {
-    use std::io::Read;
+    run_raw_bytes_with_stdin(program, args, None, timeout)
+}
+
+#[cfg(windows)]
+fn run_raw_bytes_with_stdin(
+    program: &Path,
+    args: &[&str],
+    stdin_bytes: Option<Vec<u8>>,
+    timeout: Duration,
+) -> Result<RawOutput, String> {
+    use std::io::{Read, Write};
     use std::time::Instant;
 
     let mut command = Command::new(program);
     command
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(if stdin_bytes.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     crate::ssh::runner::hide_console(&mut command);
     let mut child = command
         .spawn()
         .map_err(|error| format!("could not start {}: {error}", program.display()))?;
+
+    let writer = stdin_bytes.and_then(|bytes| {
+        let mut pipe = child.stdin.take()?;
+        Some(std::thread::spawn(move || {
+            let _ = pipe.write_all(&bytes);
+        }))
+    });
 
     let read_pipe = |pipe: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
@@ -391,6 +404,10 @@ fn run_raw_bytes(program: &Path, args: &[&str], timeout: Duration) -> Result<Raw
             Err(error) => return Err(format!("could not wait for {}: {error}", program.display())),
         }
     };
+
+    if let Some(writer) = writer {
+        let _ = writer.join();
+    }
 
     Ok(RawOutput {
         code: if timed_out {
@@ -512,9 +529,16 @@ mod tests {
 
         let err = ScriptOutput {
             code: Some(1),
-            stderr: "line one\nrein install: curl missing\n".into(),
+            stderr: "line one\nrein install: curl missing\n\0\n".into(),
             ..Default::default()
         };
         assert_eq!(err.failure_reason(), "rein install: curl missing");
+
+        let only_nuls = ScriptOutput {
+            code: Some(1),
+            stderr: "\0\0\n\0".into(),
+            ..Default::default()
+        };
+        assert_eq!(only_nuls.failure_reason(), "WSL command exited with code 1");
     }
 }
