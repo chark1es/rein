@@ -95,7 +95,7 @@ class DelayedMockTransport implements Transport {
           thread_watch: true,
         };
       } else if (frame.body.type === "subscribe") {
-        body = { type: "subscribed", replay_through: 0 };
+        body = { type: "subscribed", replay_through: 42, snapshot_required: false };
       } else if (frame.body.type === "list_threads") {
         body = { type: "threads", threads: [] };
       } else {
@@ -123,22 +123,24 @@ class DelayedMockTransport implements Transport {
   }
 }
 
-const EMPTY_FILTER = {
+const PROD_FILTER = {
   tabs: [],
   host: null,
   harness: null,
   search: null,
-  include_snoozed: false,
+  include_snoozed: true,
   include_children: false,
-  include_side_chats: false,
+  include_side_chats: true,
 };
 
 describe.skipIf(!ENABLED)("ReinClient connect timing benchmark", () => {
-  it("measures initial connect and socket-drop reconnect at 50ms one-way RTT", async () => {
+  it("measures production ReinClient cold connect and socket-drop reconnect at 50ms one-way RTT", async () => {
     const runs = Number(process.env.REIN_BENCH_RUNS ?? "20");
     const oneWayMs = 50;
 
-    // 1. Initial connect -> ready + first list_threads
+    // 1. Production cold start: followedThreads provider registered, non-zero
+    //    saved cursor (settled while transport opens), and appStore's
+    //    `onHelloSent` prefetch consumed in `onReady`.
     const initialSamples: number[] = [];
     for (let i = 0; i < runs; i += 1) {
       const t0 = performance.now();
@@ -149,32 +151,41 @@ describe.skipIf(!ENABLED)("ReinClient connect timing benchmark", () => {
           device_id: "dev_bench",
           name: "Bench",
           platform: "web",
-          app_version: "2.7.0",
+          app_version: "2.8.0",
         },
       });
+      client.followThreads(() => ["thr_1"]);
       client.seedCursor(
         new Promise((resolve) =>
-          setTimeout(() => resolve({ journalId: "journal-bench-1", seq: 0 }), 5),
+          setTimeout(() => resolve({ journalId: "journal-bench-1", seq: 42 }), 5),
         ),
       );
-      client.start();
-      await Promise.all([
-        new Promise<void>((resolve) => {
-          client.onReady(() => resolve());
-        }),
-        client.request(
-          { type: "list_threads", filter: EMPTY_FILTER },
+      let prefetchedList: Promise<unknown> | null = null;
+      client.onHelloSent(() => {
+        prefetchedList = client.request(
+          { type: "list_threads", filter: PROD_FILTER },
           { pipelineAfterHello: true },
-        ),
-      ]);
+        );
+        void prefetchedList.catch(() => undefined);
+      });
+      const done = new Promise<void>((resolve, reject) => {
+        client.onReady(() => {
+          const list =
+            prefetchedList ?? client.request({ type: "list_threads", filter: PROD_FILTER });
+          void list.then(() => resolve(), reject);
+        });
+      });
+      client.start();
+      await done;
       initialSamples.push(performance.now() - t0);
       client.stop();
     }
-    summarize("TS_ReinClient_connect_oneway_50ms", initialSamples);
+    summarize("TS_ReinClient_prod_connect_oneway_50ms", initialSamples);
     expect(initialSamples.length).toBe(runs);
 
-    // 2. Socket drop -> reconnect -> ready + list_threads (independent drops)
-    const reconnectSamples: number[] = [];
+    // 2. Production warm socket-drop reconnect: followedThreads registered,
+    //    non-zero cursor (seq 42), warm resume skips list_threads (ADR-114).
+    const warmReconnectSamples: number[] = [];
     for (let i = 0; i < runs; i += 1) {
       const ref: { transport: DelayedMockTransport | null } = { transport: null };
       const client = new ReinClient({
@@ -188,9 +199,53 @@ describe.skipIf(!ENABLED)("ReinClient connect timing benchmark", () => {
           device_id: "dev_bench",
           name: "Bench",
           platform: "web",
-          app_version: "2.7.0",
+          app_version: "2.8.0",
         },
       });
+      client.followThreads(() => ["thr_1"]);
+      let onNextReady: (() => void) | null = null;
+      client.onReady(() => {
+        onNextReady?.();
+      });
+      await new Promise<void>((resolve) => {
+        onNextReady = resolve;
+        client.start();
+      });
+      // Advance cursor past 0 so reconnect exercises a real non-zero since_seq.
+      expect(client.cursor().seq).toBe(42);
+
+      const t0 = performance.now();
+      const readyAgain = new Promise<void>((resolve) => {
+        onNextReady = resolve;
+      });
+      ref.transport?.dropNow();
+      await readyAgain;
+      warmReconnectSamples.push(performance.now() - t0);
+      client.stop();
+    }
+    summarize("TS_ReinClient_prod_warm_reconnect_oneway_50ms", warmReconnectSamples);
+    expect(warmReconnectSamples.length).toBe(runs);
+
+    // 3. Production reconnect with list-on-ready (e.g. daemon restart / list
+    //    reload, with followedThreads + non-zero cursor).
+    const fullReconnectSamples: number[] = [];
+    for (let i = 0; i < runs; i += 1) {
+      const ref: { transport: DelayedMockTransport | null } = { transport: null };
+      const client = new ReinClient({
+        url: "ws://127.0.0.1:1/ws",
+        transportFactory: () => {
+          const next = new DelayedMockTransport(oneWayMs);
+          ref.transport = next;
+          return next;
+        },
+        device: {
+          device_id: "dev_bench",
+          name: "Bench",
+          platform: "web",
+          app_version: "2.8.0",
+        },
+      });
+      client.followThreads(() => ["thr_1"]);
       let onNextReady: (() => void) | null = null;
       client.onReady(() => {
         onNextReady?.();
@@ -201,21 +256,19 @@ describe.skipIf(!ENABLED)("ReinClient connect timing benchmark", () => {
       });
 
       const t0 = performance.now();
-      const readyAgain = new Promise<void>((resolve) => {
-        onNextReady = resolve;
+      const doneAgain = new Promise<void>((resolve, reject) => {
+        onNextReady = () => {
+          void client
+            .request({ type: "list_threads", filter: PROD_FILTER })
+            .then(() => resolve(), reject);
+        };
       });
       ref.transport?.dropNow();
-      await Promise.all([
-        readyAgain,
-        client.request(
-          { type: "list_threads", filter: EMPTY_FILTER },
-          { pipelineAfterHello: true },
-        ),
-      ]);
-      reconnectSamples.push(performance.now() - t0);
+      await doneAgain;
+      fullReconnectSamples.push(performance.now() - t0);
       client.stop();
     }
-    summarize("TS_ReinClient_reconnect_drop_oneway_50ms", reconnectSamples);
-    expect(reconnectSamples.length).toBe(runs);
+    summarize("TS_ReinClient_prod_reconnect_list_oneway_50ms", fullReconnectSamples);
+    expect(fullReconnectSamples.length).toBe(runs);
   }, 60_000);
 });

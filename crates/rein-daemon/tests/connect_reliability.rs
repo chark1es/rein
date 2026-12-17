@@ -804,6 +804,126 @@ async fn upgrade_handshake_header_accepted_and_malformed_falls_back() {
     );
     let _ = ws2.close(None).await;
 
+    // 3. Browser `/secure?hs=<hex>` path: no custom HTTP header, sends duplicate
+    //    binary `msg1` on open (2.7.0 fallback), daemon drops the duplicate and
+    //    answers a real `Hello` RPC immediately after `msg2`.
+    let mut sid3 = [0u8; SESSION_ID_LEN];
+    rand::fill(&mut sid3);
+    let mut engine3 = rein_transport::engine::TransportEngine::new(EngineConfig::new(
+        sid3,
+        client_id.clone(),
+        daemon.daemon_pub,
+    ))
+    .expect("engine3");
+    let path3 = engine3.add_path(rein_transport::engine::PathSpec {
+        kind: TransportPathKind::Direct,
+        endpoint: format!("ws://{}/secure", daemon.addr),
+    });
+    let msg1_q = engine3
+        .prepare_upgrade_handshake(path3, 0)
+        .expect("prepare ?hs= msg1");
+    let q_url = format!("ws://{}/secure?hs={}", daemon.addr, hex::encode(&msg1_q));
+    let (mut ws3, resp3) = tokio_tungstenite::connect_async_with_config(&q_url, None, true)
+        .await
+        .expect("upgrade with ?hs= query");
+    assert_eq!(
+        resp3
+            .headers()
+            .get(HANDSHAKE_UPGRADE_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("1"),
+        "daemon must echo x-rein-handshake: 1 when accepting ?hs= query handshake"
+    );
+    // Send duplicate binary msg1 just like browser `secure.ts` on `onopen`.
+    ws3.send(Message::Binary(msg1_q.into()))
+        .await
+        .expect("send duplicate fallback msg1");
+    let msg2_q = tokio::time::timeout(Duration::from_secs(5), ws3.next())
+        .await
+        .expect("?hs= msg2 timeout")
+        .expect("?hs= stream open")
+        .expect("?hs= ws msg");
+    let Message::Binary(bytes3) = msg2_q else {
+        panic!("expected binary handshake reply on ?hs=, got {msg2_q:?}");
+    };
+    let effects3 = engine3
+        .on_packet(path3, &bytes3, 1)
+        .expect("read ?hs= msg2");
+    assert!(
+        effects3
+            .iter()
+            .any(|e| matches!(e, rein_transport::engine::Effect::Established(_))),
+        "browser ?hs= handshake must establish immediately on msg2"
+    );
+    for effect in effects3 {
+        if let rein_transport::engine::Effect::Send { packet, .. } = effect {
+            ws3.send(Message::Binary(packet.into()))
+                .await
+                .expect("send ack");
+        }
+    }
+    for effect in engine3
+        .send(
+            encode_frame(
+                1,
+                ClientRequest::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    device: test_device("browser-hs"),
+                },
+            ),
+            2,
+        )
+        .expect("send hello over ?hs=")
+    {
+        if let rein_transport::engine::Effect::Send { packet, .. } = effect {
+            ws3.send(Message::Binary(packet.into()))
+                .await
+                .expect("send hello packet");
+        }
+    }
+    let mut got_hello = false;
+    let hello_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !got_hello {
+        let frame = tokio::time::timeout_at(hello_deadline, ws3.next())
+            .await
+            .expect("hello reply timeout over ?hs=")
+            .expect("ws3 open")
+            .expect("ws3 msg");
+        if let Message::Binary(data) = frame {
+            for eff in engine3
+                .on_packet(path3, &data, 3)
+                .expect("decrypt hello reply")
+            {
+                if let rein_transport::engine::Effect::Frame(app) = eff
+                    && !app.binary
+                    && let Ok(ServerFrame::Response { id: 1, result }) =
+                        serde_json::from_str::<ServerFrame>(&String::from_utf8_lossy(&app.payload))
+                {
+                    assert!(matches!(
+                        result.expect("hello ok"),
+                        ResponseBody::Hello { .. }
+                    ));
+                    got_hello = true;
+                }
+            }
+        }
+    }
+    let _ = ws3.close(None).await;
+
+    // 4. Malformed ?hs= query -> daemon omits `x-rein-handshake: 1` and still upgrades cleanly.
+    let (mut ws4, resp4) = tokio_tungstenite::connect_async_with_config(
+        &format!("ws://{}/secure?hs=not-valid-hex!!!", daemon.addr),
+        None,
+        true,
+    )
+    .await
+    .expect("upgrade with malformed ?hs=");
+    assert!(
+        resp4.headers().get(HANDSHAKE_UPGRADE_HEADER).is_none(),
+        "daemon must not echo x-rein-handshake: 1 for malformed ?hs="
+    );
+    let _ = ws4.close(None).await;
+
     daemon.stop().await;
 }
 

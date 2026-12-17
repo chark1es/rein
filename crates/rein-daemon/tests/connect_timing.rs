@@ -35,7 +35,9 @@ use rein_protocol::{
     ServerFrame, Topic, TransportPathKind,
 };
 use rein_transport::client::{Client, ClientConfig, ClientEvent, ClientPath};
-use rein_transport::engine::{EngineConfig, SESSION_EXPIRED_REASON};
+use rein_transport::engine::{
+    Effect, EngineConfig, PathSpec, SESSION_EXPIRED_REASON, TransportEngine,
+};
 use rein_transport::keys::{DeviceIdentity, FileKeyStore, load_or_create};
 use rein_transport::relay::{
     RelayConnector, RelayError, RelayFrame as WireRelayFrame, RelayRequest,
@@ -387,10 +389,61 @@ async fn wait_established(client: &mut Client) -> rein_transport::session::Resum
     }
 }
 
-/// Runs the application connect sequence (`Hello` + `Subscribe` + `ListThreads`
-/// pipelined in one flight) matching the shipping client's protocol sequence
-/// (ADR-178).
+/// Runs the application connect sequence (`Hello` + `Subscribe` + `ListThreads`)
+/// matching the shipping client's protocol sequence (ADR-178).
+///
+/// Set `REIN_BENCH_SEQ=sequential` to run the pre-ADR-178 sequential round-trip
+/// sequence (`Hello` → wait → `Subscribe` → wait → `ListThreads`) with the exact
+/// same harness for apples-to-apples comparisons.
 async fn run_app_handshake_and_list(client: &mut Client) {
+    let sequential = std::env::var("REIN_BENCH_SEQ").as_deref() == Ok("sequential");
+    if sequential {
+        client
+            .send(encode_frame(
+                1,
+                ClientRequest::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    device: test_device(),
+                },
+            ))
+            .await
+            .expect("send hello");
+        assert!(matches!(
+            recv_response(client, 1).await,
+            ResponseBody::Hello { .. }
+        ));
+        client
+            .send(encode_frame(
+                2,
+                ClientRequest::Subscribe {
+                    topics: vec![Topic::All],
+                    since_seq: None,
+                    accepts_snapshot: true,
+                    thread_ids: None,
+                },
+            ))
+            .await
+            .expect("send subscribe");
+        assert!(matches!(
+            recv_response(client, 2).await,
+            ResponseBody::Subscribed { .. }
+        ));
+        client
+            .send(encode_frame(
+                3,
+                ClientRequest::ListThreads {
+                    filter: Default::default(),
+                },
+            ))
+            .await
+            .expect("send list_threads");
+        assert!(matches!(
+            recv_response(client, 3).await,
+            ResponseBody::Threads { .. }
+        ));
+        return;
+    }
+
     client
         .send(encode_frame(
             1,
@@ -512,6 +565,206 @@ async fn t1_direct_connect_timing() {
     daemon.stop().await;
 }
 
+/// Measures the exact browser/WASM direct wire path shipped to desktop, phone,
+/// and web clients (`apps/ui/src/lib/client/secure.ts` + `rein-transport-wasm`):
+/// `GET /secure?hs=<hex(msg1)>` with zero custom HTTP headers, duplicate binary
+/// `msg1` sent on `onopen` (2.7.0 fallback), followed by pipelined
+/// `Hello + Subscribe + ListThreads` (or sequential when `REIN_BENCH_SEQ=sequential`).
+#[tokio::test]
+#[ignore]
+async fn t1_browser_query_hs_connect_timing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let client_id = DeviceIdentity::generate().expect("client identity");
+    let daemon = RunningDaemon::start(
+        dir.path(),
+        "127.0.0.1:0".parse().unwrap(),
+        Some(client_id.public().noise_public),
+    )
+    .await;
+
+    let runs = bench_runs();
+    let sequential = std::env::var("REIN_BENCH_SEQ").as_deref() == Ok("sequential");
+
+    for one_way_ms in [0u64, 50u64] {
+        let proxy = DelayProxy::start(daemon.addr, Duration::from_millis(one_way_ms)).await;
+        let mut samples = Vec::with_capacity(runs);
+
+        for _ in 0..runs {
+            let mut session_id = [0u8; SESSION_ID_LEN];
+            rand::fill(&mut session_id);
+            let cfg = EngineConfig::new(session_id, client_id.clone(), daemon.daemon_pub);
+            let mut engine = TransportEngine::new(cfg).expect("transport engine");
+            let path_id = engine.add_path(PathSpec {
+                kind: TransportPathKind::Direct,
+                endpoint: format!("ws://{}/secure", proxy.addr),
+            });
+
+            let t0 = Instant::now();
+            let now = || t0.elapsed().as_millis() as u64;
+            let msg1 = engine
+                .prepare_upgrade_handshake(path_id, now())
+                .expect("prepare ?hs= msg1");
+            let url = format!("ws://{}/secure?hs={}", proxy.addr, hex::encode(&msg1));
+            let (mut socket, _) = tokio_tungstenite::connect_async_with_config(&url, None, true)
+                .await
+                .expect("browser ws connect");
+            // Exact 2.7.0 fallback sent in `secure.ts` on `onopen`.
+            socket
+                .send(Message::Binary(msg1.into()))
+                .await
+                .expect("send fallback msg1");
+
+            let mut got = [false; 3];
+            let mut established = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            while got.iter().any(|done| !*done) {
+                let msg = tokio::time::timeout_at(deadline, socket.next())
+                    .await
+                    .expect("timed out waiting for browser ws packet")
+                    .expect("browser ws closed")
+                    .expect("browser ws error");
+                let Message::Binary(bytes) = msg else {
+                    continue;
+                };
+                let effects = engine
+                    .on_packet(path_id, &bytes, now())
+                    .expect("engine on_packet");
+                let mut outgoing = Vec::new();
+                for effect in effects {
+                    match effect {
+                        Effect::Send { packet, .. } => outgoing.push(packet),
+                        Effect::Established(_) => {
+                            established = true;
+                            let hello = engine
+                                .send(
+                                    encode_frame(
+                                        1,
+                                        ClientRequest::Hello {
+                                            protocol_version: PROTOCOL_VERSION,
+                                            device: test_device(),
+                                        },
+                                    ),
+                                    now(),
+                                )
+                                .expect("send hello");
+                            for eff in hello {
+                                if let Effect::Send { packet, .. } = eff {
+                                    outgoing.push(packet);
+                                }
+                            }
+                            if !sequential {
+                                for frame in [
+                                    encode_frame(
+                                        2,
+                                        ClientRequest::Subscribe {
+                                            topics: vec![Topic::All],
+                                            since_seq: None,
+                                            accepts_snapshot: true,
+                                            thread_ids: None,
+                                        },
+                                    ),
+                                    encode_frame(
+                                        3,
+                                        ClientRequest::ListThreads {
+                                            filter: Default::default(),
+                                        },
+                                    ),
+                                ] {
+                                    for eff in engine.send(frame, now()).expect("send pipelined") {
+                                        if let Effect::Send { packet, .. } = eff {
+                                            outgoing.push(packet);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Effect::Frame(frame) if !frame.binary => {
+                            let text = String::from_utf8_lossy(&frame.payload);
+                            if let Ok(ServerFrame::Response { id, result }) =
+                                serde_json::from_str::<ServerFrame>(&text)
+                            {
+                                let body = result.expect("daemon returned error response");
+                                match id {
+                                    1 => {
+                                        assert!(matches!(body, ResponseBody::Hello { .. }));
+                                        got[0] = true;
+                                        if sequential {
+                                            for eff in engine
+                                                .send(
+                                                    encode_frame(
+                                                        2,
+                                                        ClientRequest::Subscribe {
+                                                            topics: vec![Topic::All],
+                                                            since_seq: None,
+                                                            accepts_snapshot: true,
+                                                            thread_ids: None,
+                                                        },
+                                                    ),
+                                                    now(),
+                                                )
+                                                .expect("send subscribe")
+                                            {
+                                                if let Effect::Send { packet, .. } = eff {
+                                                    outgoing.push(packet);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    2 => {
+                                        assert!(matches!(body, ResponseBody::Subscribed { .. }));
+                                        got[1] = true;
+                                        if sequential {
+                                            for eff in engine
+                                                .send(
+                                                    encode_frame(
+                                                        3,
+                                                        ClientRequest::ListThreads {
+                                                            filter: Default::default(),
+                                                        },
+                                                    ),
+                                                    now(),
+                                                )
+                                                .expect("send list_threads")
+                                            {
+                                                if let Effect::Send { packet, .. } = eff {
+                                                    outgoing.push(packet);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    3 => {
+                                        assert!(matches!(body, ResponseBody::Threads { .. }));
+                                        got[2] = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for packet in outgoing {
+                    socket
+                        .send(Message::Binary(packet.into()))
+                        .await
+                        .expect("send packet");
+                }
+            }
+            assert!(established);
+            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+            let _ = socket.close(None).await;
+        }
+
+        summarize(
+            &format!("T1_browser_query_hs_oneway_{one_way_ms}ms"),
+            &samples,
+        );
+        proxy.stop().await;
+    }
+
+    daemon.stop().await;
+}
+
 // ---------------------------------------------------------------------------
 // T3a: Reconnect after socket drop (direct)
 // ---------------------------------------------------------------------------
@@ -531,22 +784,25 @@ async fn t3a_socket_drop_reconnect_timing() {
     let runs = bench_runs();
     for one_way_ms in [0u64, 50u64] {
         let proxy = DelayProxy::start(daemon.addr, Duration::from_millis(one_way_ms)).await;
-        let mut session_id = [0u8; SESSION_ID_LEN];
-        rand::fill(&mut session_id);
-        let cfg = EngineConfig::new(session_id, client_id.clone(), daemon.daemon_pub);
-        let path = ClientPath::websocket(
-            TransportPathKind::Direct,
-            format!("ws://{}/secure", proxy.addr),
-        );
-        let mut client =
-            Client::connect(ClientConfig::new(cfg, vec![path])).expect("connect client");
-        let _ = wait_established(&mut client).await;
-        run_app_handshake_and_list(&mut client).await;
-
         let mut samples = Vec::with_capacity(runs);
+
         for req_id in (10u64..).take(runs) {
-            // Brief settle so any delayed ack finishes before we cut the socket.
+            // Use an independent fresh session per drop so each sample measures
+            // the first socket drop on a healthy session rather than triggering
+            // flapping-peer redial backoff from 20 drops 15ms apart.
+            let mut session_id = [0u8; SESSION_ID_LEN];
+            rand::fill(&mut session_id);
+            let cfg = EngineConfig::new(session_id, client_id.clone(), daemon.daemon_pub);
+            let path = ClientPath::websocket(
+                TransportPathKind::Direct,
+                format!("ws://{}/secure", proxy.addr),
+            );
+            let mut client =
+                Client::connect(ClientConfig::new(cfg, vec![path])).expect("connect client");
+            let _ = wait_established(&mut client).await;
+            run_app_handshake_and_list(&mut client).await;
             tokio::time::sleep(Duration::from_millis(15)).await;
+
             let t0 = Instant::now();
             proxy.drop_active();
             client
@@ -561,10 +817,10 @@ async fn t3a_socket_drop_reconnect_timing() {
             let resp = recv_response(&mut client, req_id).await;
             assert!(matches!(resp, ResponseBody::Threads { .. }));
             samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+            client.close().await;
         }
 
         summarize(&format!("T3a_socket_drop_oneway_{one_way_ms}ms"), &samples);
-        client.close().await;
         proxy.stop().await;
     }
 
@@ -585,20 +841,21 @@ async fn t3a_half_open_reconnect_timing() {
 
     let runs = bench_runs().min(5);
     let proxy = DelayProxy::start(daemon.addr, Duration::from_millis(50)).await;
-    let mut session_id = [0u8; SESSION_ID_LEN];
-    rand::fill(&mut session_id);
-    let cfg = EngineConfig::new(session_id, client_id.clone(), daemon.daemon_pub);
-    let path = ClientPath::websocket(
-        TransportPathKind::Direct,
-        format!("ws://{}/secure", proxy.addr),
-    );
-    let mut client = Client::connect(ClientConfig::new(cfg, vec![path])).expect("connect client");
-    let _ = wait_established(&mut client).await;
-    run_app_handshake_and_list(&mut client).await;
-
     let mut samples = Vec::with_capacity(runs);
     for req_id in (50u64..).take(runs) {
+        let mut session_id = [0u8; SESSION_ID_LEN];
+        rand::fill(&mut session_id);
+        let cfg = EngineConfig::new(session_id, client_id.clone(), daemon.daemon_pub);
+        let path = ClientPath::websocket(
+            TransportPathKind::Direct,
+            format!("ws://{}/secure", proxy.addr),
+        );
+        let mut client =
+            Client::connect(ClientConfig::new(cfg, vec![path])).expect("connect client");
+        let _ = wait_established(&mut client).await;
+        run_app_handshake_and_list(&mut client).await;
         tokio::time::sleep(Duration::from_millis(15)).await;
+
         let t0 = Instant::now();
         proxy.freeze_active();
         client
@@ -613,10 +870,10 @@ async fn t3a_half_open_reconnect_timing() {
         let resp = recv_response(&mut client, req_id).await;
         assert!(matches!(resp, ResponseBody::Threads { .. }));
         samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        client.close().await;
     }
 
     summarize("T3a_half_open_oneway_50ms", &samples);
-    client.close().await;
     proxy.stop().await;
     daemon.stop().await;
 }
@@ -732,21 +989,18 @@ struct RelayServer {
 }
 
 impl RelayServer {
-    async fn start(bind: SocketAddr, db_url: &str) -> Self {
-        Self::start_with_keys(bind, db_url, random_b64(32), random_b64(32)).await
-    }
-
-    async fn start_with_keys(
-        bind: SocketAddr,
+    async fn start_with_listener(
+        listener: TcpListener,
         db_url: &str,
         kek: String,
         signing_key: String,
+        aliases: Vec<String>,
     ) -> Self {
-        let listener = TcpListener::bind(bind).await.expect("bind relay");
         let addr = listener.local_addr().expect("relay addr");
         let base_url = format!("http://{addr}");
         let mut config = ConnectConfig {
             public_base_url: base_url.clone(),
+            public_base_url_aliases: aliases,
             database_url: db_url.to_owned(),
             kek: kek.clone(),
             signing_key: Some(signing_key.clone()),
@@ -774,6 +1028,17 @@ impl RelayServer {
         }
     }
 
+    async fn start_with_keys_and_aliases(
+        bind: SocketAddr,
+        db_url: &str,
+        kek: String,
+        signing_key: String,
+        aliases: Vec<String>,
+    ) -> Self {
+        let listener = TcpListener::bind(bind).await.expect("bind relay");
+        Self::start_with_listener(listener, db_url, kek, signing_key, aliases).await
+    }
+
     async fn graceful_stop(self) {
         self.state.relay.begin_shutdown();
         let _ = tokio::time::timeout(Duration::from_secs(3), self.state.relay.drained()).await;
@@ -787,6 +1052,28 @@ impl RelayServer {
         let _ = self.task.await;
         self.state.store.pool().close().await;
     }
+}
+
+/// Builds a `ConnectClient` whose `POST /v1/relay/token` HTTP mint traffic
+/// traverses `proxy_addr`, so relay benchmarks honestly include the URL mint RTT.
+fn proxied_connect_client(
+    source_dir: &Path,
+    proxy_addr: SocketAddr,
+    identity: &DeviceIdentity,
+) -> ConnectClient {
+    let mut creds = Credentials::load(source_dir)
+        .expect("load credentials")
+        .expect("credentials present");
+    creds.connect_url = format!("http://{proxy_addr}");
+    let proxy_dir = source_dir.join(format!("proxy-{}", proxy_addr.port()));
+    std::fs::create_dir_all(&proxy_dir).expect("create proxy creds dir");
+    creds.save(&proxy_dir).expect("save proxied credentials");
+    ConnectClient::new(
+        &proxy_dir,
+        identity.clone(),
+        ProofKey::ephemeral(identity.clone()),
+    )
+    .expect("proxied connect client")
 }
 
 async fn mint_login(
@@ -1004,7 +1291,24 @@ async fn t2_relay_connect_timing() {
         println!("SKIP T2_relay: REIN_TEST_DATABASE_URL is not set");
         return;
     };
-    let relay = RelayServer::start("127.0.0.1:0".parse().unwrap(), &db_url).await;
+    let relay_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind relay listener");
+    let relay_addr = relay_listener.local_addr().expect("relay addr");
+    let proxy_0 = DelayProxy::start(relay_addr, Duration::from_millis(0)).await;
+    let proxy_50 = DelayProxy::start(relay_addr, Duration::from_millis(50)).await;
+    let aliases = vec![
+        format!("http://{}", proxy_0.addr),
+        format!("http://{}", proxy_50.addr),
+    ];
+    let relay = RelayServer::start_with_listener(
+        relay_listener,
+        &db_url,
+        random_b64(32),
+        random_b64(32),
+        aliases,
+    )
+    .await;
     let daemon_dir = tempfile::tempdir().expect("daemon dir");
     let client_dir = tempfile::tempdir().expect("client dir");
 
@@ -1099,10 +1403,16 @@ async fn t2_relay_connect_timing() {
     warmup_proxy.stop().await;
 
     let runs = bench_runs();
-    for one_way_ms in [0u64, 50u64] {
-        let proxy = DelayProxy::start(relay.addr, Duration::from_millis(one_way_ms)).await;
+    for (one_way_ms, proxy) in [(0u64, proxy_0), (50u64, proxy_50)] {
+        // Route POST /v1/relay/token through `proxy` so the URL mint RTT is
+        // honestly included in the relay connect measurement.
+        let proxied_client = Arc::new(proxied_connect_client(
+            client_dir.path(),
+            proxy.addr,
+            &client_id,
+        ));
         let connector = Arc::new(ProxiedRelayConnector {
-            client: Arc::clone(&client_connect),
+            client: proxied_client,
             proxy_addr: proxy.addr,
             machine_id: machine_id.clone(),
             device_id: client_dev_id.clone(),
@@ -1143,8 +1453,20 @@ async fn t3c_relay_restart_timing() {
         println!("SKIP T3c_relay_restart: REIN_TEST_DATABASE_URL is not set");
         return;
     };
-    let mut relay = RelayServer::start("127.0.0.1:0".parse().unwrap(), &db_url).await;
-    let relay_addr = relay.addr;
+    let relay_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind relay listener");
+    let relay_addr = relay_listener.local_addr().expect("relay addr");
+    let proxy = DelayProxy::start(relay_addr, Duration::from_millis(50)).await;
+    let aliases = vec![format!("http://{}", proxy.addr)];
+    let mut relay = RelayServer::start_with_listener(
+        relay_listener,
+        &db_url,
+        random_b64(32),
+        random_b64(32),
+        aliases.clone(),
+    )
+    .await;
     let daemon_dir = tempfile::tempdir().expect("daemon dir");
     let client_dir = tempfile::tempdir().expect("client dir");
 
@@ -1174,11 +1496,15 @@ async fn t3c_relay_restart_timing() {
     )
     .await;
     let client_connect = Arc::new(client_connect);
+    let proxied_client = Arc::new(proxied_connect_client(
+        client_dir.path(),
+        proxy.addr,
+        &client_id,
+    ));
 
     let runs = bench_runs().min(10);
-    let proxy = DelayProxy::start(relay_addr, Duration::from_millis(50)).await;
     let connector = Arc::new(ProxiedRelayConnector {
-        client: Arc::clone(&client_connect),
+        client: proxied_client,
         proxy_addr: proxy.addr,
         machine_id: machine_id.clone(),
         device_id: client_dev_id.clone(),
@@ -1223,7 +1549,14 @@ async fn t3c_relay_restart_timing() {
         let signing_key = relay.signing_key.clone();
         let t0 = Instant::now();
         relay.graceful_stop().await;
-        relay = RelayServer::start_with_keys(relay_addr, &db_url, kek, signing_key).await;
+        relay = RelayServer::start_with_keys_and_aliases(
+            relay_addr,
+            &db_url,
+            kek,
+            signing_key,
+            aliases.clone(),
+        )
+        .await;
 
         let req_id = 100 + run as u64;
         client
