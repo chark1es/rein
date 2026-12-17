@@ -24,19 +24,51 @@ export function duplicateDrop(id: string, paths: string[], native = false): bool
   return false;
 }
 
-// When native arrives first, only discard directory placeholders. The same
-// gesture can also contain genuine empty files that still need attaching.
-export function withoutNativeFolders(id: string, files: File[]) {
-  if (!last?.native || last.id !== id || Date.now() - last.at >= DROP_WINDOW_MS) return files;
-  const names = [...last.names];
-  const remaining = files.filter((file) => {
-    const index = names.indexOf(file.name);
-    if (index === -1) return true;
-    names.splice(index, 1);
-    return false;
-  });
-  if (remaining.length !== files.length) last = undefined;
-  return remaining;
+// Wry can replace WebView2's drop target entirely. Pair the two reports
+// within one composer, then use File objects when present and paths for the
+// remaining entries. A lone report is complete after the pairing window.
+export function composerDrops(insert: (paths: string[]) => void, attach: (files: File[]) => void) {
+  type Report = { native: NativeDropEntry[]; files: File[]; timer?: ReturnType<typeof setTimeout> };
+  const pending = new Set<Report>();
+  function finish(report: Report) {
+    pending.delete(report);
+    clearTimeout(report.timer);
+    const files = [...report.files];
+    const paths = [];
+    for (const entry of report.native) {
+      const index = files.findIndex((file) => file.name === entry.path.split(/[\\/]/).pop());
+      if (entry.isDir || index < 0) paths.push(entry.path);
+      if (entry.isDir && index >= 0) files.splice(index, 1);
+    }
+    if (paths.length) insert(paths);
+    if (files.length) attach(files);
+  }
+  function receive(native: NativeDropEntry[], files: File[]) {
+    const match = [...pending].find((report) =>
+      (native.length ? native : report.native).some((entry) =>
+        (files.length ? files : report.files).some(
+          (file) => file.name === entry.path.split(/[\\/]/).pop(),
+        ),
+      ),
+    );
+    if (match) {
+      if (native.length) match.native = native;
+      else match.files = files;
+      finish(match);
+    } else {
+      const report: Report = { native, files };
+      pending.add(report);
+      report.timer = setTimeout(() => finish(report), DROP_WINDOW_MS);
+    }
+  }
+  return {
+    native: (entries: NativeDropEntry[]) => receive(entries, []),
+    files: (files: File[]) => receive([], files),
+    dispose() {
+      for (const report of pending) clearTimeout(report.timer);
+      pending.clear();
+    },
+  };
 }
 
 export function registerNativeDropTarget(id: string, onDrop: (entries: NativeDropEntry[]) => void) {
