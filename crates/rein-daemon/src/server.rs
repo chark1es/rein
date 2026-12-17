@@ -263,6 +263,7 @@ pub fn router(state: AppState) -> Router {
     let outside = Arc::clone(&state.outside);
     let mcp = mcp_router(state.clone());
     core_routes()
+        .route("/loopback-proof", get(loopback_proof))
         .route("/webhooks/{secret}", post(webhook_post))
         .route("/webhooks/workflows/{secret}", post(workflow_webhook_post))
         .merge(guest_router())
@@ -973,13 +974,127 @@ async fn secure_mcp_handler(State(state): State<AppState>, ws: WebSocketUpgrade)
 pub async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
     let threads = state.manager.list_threads(&Default::default()).await.len();
     let active_turns = state.manager.active_turn_count().await;
+    let running_installs = state.harness_versions.machine_installs().in_flight();
     Json(json!({
         "status": "ok",
         "version": crate::version(),
         "threads": threads,
         "active_turns": active_turns,
+        "running_installs": running_installs,
         "uptime_ms": state.started.elapsed().as_millis() as u64,
     }))
+}
+
+/// Computes RFC 2104 HMAC-SHA256 and encodes the 32-byte tag as lowercase hex.
+pub(crate) fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    const BLOCK: usize = 64;
+    let mut key_block = [0_u8; BLOCK];
+    if key.len() > BLOCK {
+        let digest = Sha256::digest(key);
+        key_block[..digest.len()].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36_u8; BLOCK];
+    let mut opad = [0x5c_u8; BLOCK];
+    for i in 0..BLOCK {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let tag = outer.finalize();
+
+    let mut out = String::with_capacity(64);
+    for byte in tag {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Loopback-only challenge/response identity proof (ADR-179).
+///
+/// Proves that the listener on `127.0.0.1:<port>` possesses this daemon's local
+/// access token and journal id before a client discloses the bearer token on
+/// `/ws` (initial connect or automatic redial). Never exposes the token itself.
+async fn loopback_proof(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !peer_is_loopback(peer) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ProtoError::new(
+                ProtoErrorCode::Unauthorized,
+                "the loopback proof endpoint is loopback-only",
+                "Connect locally over loopback",
+            )),
+        )
+            .into_response();
+    }
+
+    let Some(nonce) = query.get("nonce").map(String::as_str) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "missing nonce" })),
+        )
+            .into_response();
+    };
+    if nonce.len() < 16 || nonce.len() > 128 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid nonce" })),
+        )
+            .into_response();
+    }
+
+    let token = match state.tokens.load() {
+        Ok(Some(tok)) => tok,
+        _ => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "access token unavailable" })),
+            )
+                .into_response();
+        }
+    };
+    let Some(journal_id) = state.manager.journal_id().await else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "journal id unavailable" })),
+        )
+            .into_response();
+    };
+
+    let active_turns = state.manager.active_turn_count().await;
+    let running_installs = state.harness_versions.machine_installs().in_flight();
+    let payload = format!("rein-loopback-proof-v1:{nonce}:{journal_id}");
+    let proof = hmac_sha256_hex(token.as_bytes(), payload.as_bytes());
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "version": crate::version(),
+            "journal_id": journal_id,
+            "active_turns": active_turns,
+            "running_installs": running_installs,
+            "uptime_ms": state.started.elapsed().as_millis() as u64,
+            "proof": proof,
+        })),
+    )
+        .into_response()
 }
 
 async fn ws_handler(
@@ -5753,5 +5868,92 @@ mod tests {
             .await
             .expect("the forwarder ends");
         assert!(connection.overflowed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn hmac_sha256_hex_matches_rfc4231_vectors() {
+        // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+        assert_eq!(
+            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // Key longer than 64-byte block size.
+        let long_key = vec![0xaa_u8; 131];
+        assert_eq!(
+            hmac_sha256_hex(
+                &long_key,
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            ),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    #[tokio::test]
+    async fn loopback_proof_proves_token_and_journal_and_rejects_bad_requests() {
+        use axum::body::to_bytes;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let (_data, state, _thread_id) = replay_fixture().await;
+        let token = state
+            .tokens
+            .load_or_create()
+            .expect("provision token for proof test");
+        let journal_id = state.manager.journal_id().await.expect("journal_id");
+        let nonce = "0123456789abcdef0123456789abcdef";
+
+        let app = router(state.clone());
+        let mut req = Request::builder()
+            .uri(format!("/loopback-proof?nonce={nonce}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55555))));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["journal_id"], journal_id);
+        assert_eq!(body["running_installs"], 0);
+        let expected = hmac_sha256_hex(
+            token.as_bytes(),
+            format!("rein-loopback-proof-v1:{nonce}:{journal_id}").as_bytes(),
+        );
+        assert_eq!(body["proof"], expected);
+
+        // Bad / short nonce is rejected.
+        let mut bad_req = Request::builder()
+            .uri("/loopback-proof?nonce=short")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        bad_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55555))));
+        let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Non-loopback peer is rejected.
+        let mut remote_req = Request::builder()
+            .uri(format!("/loopback-proof?nonce={nonce}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        remote_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 9], 55555))));
+        let remote_resp = app.oneshot(remote_req).await.unwrap();
+        assert_eq!(remote_resp.status(), StatusCode::FORBIDDEN);
+
+        // Not mounted on the LAN/network router.
+        let net_app = network_router(state);
+        let mut net_req = Request::builder()
+            .uri(format!("/loopback-proof?nonce={nonce}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        net_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 55555))));
+        let net_resp = net_app.oneshot(net_req).await.unwrap();
+        assert_eq!(net_resp.status(), StatusCode::NOT_FOUND);
     }
 }
