@@ -914,8 +914,7 @@ async fn wait_for_start(app: &AppHandle, launch: Launch) -> Start {
     loop {
         // Register the wake-up before checking state so a `Ready` or exit
         // signal arriving in between is never missed.
-        let notified = notify.notified();
-        tokio::pin!(notified);
+        let mut notified = std::pin::pin!(notify.notified());
         notified.as_mut().enable();
 
         if *lock(&state.ready_port) == Some(LOCAL_PORT) {
@@ -935,20 +934,18 @@ async fn wait_for_start(app: &AppHandle, launch: Launch) -> Start {
         );
         poll_step = poll_step.saturating_add(1);
         let remaining = deadline.saturating_duration_since(Instant::now());
-        tokio::select! {
-            () = &mut notified => {
-                // Woken by `ToShell::Ready` or sidecar termination; re-check immediately.
+        if tokio::time::timeout(delay.min(remaining), notified)
+            .await
+            .is_err()
+        {
+            if *lock(&state.ready_port) == Some(LOCAL_PORT) {
+                return Start::Healthy;
             }
-            () = tokio::time::sleep(delay.min(remaining)) => {
-                if *lock(&state.ready_port) == Some(LOCAL_PORT) {
-                    return Start::Healthy;
-                }
-                let healthy = tauri::async_runtime::spawn_blocking(|| is_healthy(LOCAL_PORT))
-                    .await
-                    .unwrap_or(false);
-                if healthy {
-                    return Start::Healthy;
-                }
+            let healthy = tauri::async_runtime::spawn_blocking(|| is_healthy(LOCAL_PORT))
+                .await
+                .unwrap_or(false);
+            if healthy {
+                return Start::Healthy;
             }
         }
     }
