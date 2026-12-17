@@ -177,7 +177,7 @@ printf 'listening_pid=%s\nlistening_start_ticks=%s\nlistening_exe=%s\n' "$listen
 // Repeat this same check in the committing shell to catch a changed owner.
 const SERVICE_IDENTITY: &str = r#"
 service_identity() {
-  props=$(systemctl --user show reind.service -p ActiveState -p MainPID) || return 1
+  props=$(systemctl --user show reind.service -p ActiveState -p MainPID) || return 2
   pid=$(printf '%s\n' "$props" | awk -F= '$1=="MainPID" {print $2}')
   state=$(printf '%s\n' "$props" | awk -F= '$1=="ActiveState" {print $2}')
   case "$state:$pid" in
@@ -248,7 +248,22 @@ if [ -d /run/systemd/system ]; then
     # before its daemon binds. Sample the candidate port after that wait.
     for delay in 0 1 1 1 1 1; do
       [ "$delay" = 0 ] || sleep "$delay"
-      service=$(service_identity) && break
+      if service=$(service_identity); then
+        break
+      elif [ "$?" = 2 ]; then
+        # A failed query is not a unit waiting to bind. Only supervise
+        # directly if the user manager is unreachable and no unit exists.
+        service=unknown
+        if ! systemctl --user show -p Version >/dev/null 2>&1; then
+          systemd=no
+          for dir in "${{XDG_CONFIG_HOME:-$HOME/.config}}" "$HOME/.config" "${{XDG_DATA_HOME:-$HOME/.local/share}}" "${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}}" /etc /run /usr/local/lib /usr/lib /usr/local/share /usr/share; do
+            for unit in "$dir/systemd/user/reind.service" "$dir/systemd/user/h4rnd.service"; do
+              if [ -e "$unit" ] || [ -L "$unit" ]; then systemd=yes; fi
+            done
+          done
+        fi
+        break
+      fi
       service=unknown
     done
     me="$(id -un 2>/dev/null || true)"
@@ -620,6 +635,41 @@ mod tests {
                 .reind_path
                 .is_none()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreachable_user_manager_skips_wait_and_only_falls_back_without_a_unit() {
+        let dir = tempfile::tempdir().unwrap();
+        let units = dir.path().join("systemd/user");
+        std::fs::create_dir_all(&units).unwrap();
+        // Run the generated shell, with an isolated unit search path and
+        // a failing bus. A sleep would signal a spurious cold-start wait.
+        let script = build_probe_script(None)
+            .replace(binary_identity(), "set -u\nbin=''\necho reind_path=")
+            .replace("[ -d /run/systemd/system ]", "true")
+            .replace(
+                " /etc /run /usr/local/lib /usr/lib /usr/local/share /usr/share",
+                "",
+            );
+        let run = |manager: &str| {
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("systemctl() {{ {manager}; }}\nloginctl() {{ return 1; }}\nsleep() {{ exit 88; }}\n{script}"))
+                .env_clear()
+                .env("HOME", dir.path())
+                .env("XDG_CONFIG_HOME", dir.path())
+                .env("XDG_RUNTIME_DIR", dir.path())
+                .output().unwrap();
+            assert!(output.status.success());
+            checked_probe(&String::from_utf8(output.stdout).unwrap()).unwrap()
+        };
+        assert!(!run("return 1").systemd);
+        assert!(run(r#"[ "$3" = -p ]"#).systemd);
+        std::fs::write(units.join("reind.service"), "").unwrap();
+        let blocked = run("return 1");
+        assert!(blocked.systemd);
+        assert_eq!(blocked.service, ServiceState::Unknown);
     }
 
     #[test]
