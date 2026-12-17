@@ -13,7 +13,9 @@ When the Windows desktop app starts, it checks whether WSL is installed (`WSLSer
 
 Internal container and VM helper distributions are skipped automatically (`docker-desktop`,
 `docker-desktop-data`, `rancher-desktop*`, `podman-machine*`). Refreshing the list never boots a
-stopped distribution that rein does not already manage.
+stopped distribution that rein does not already manage. If WSL becomes unavailable or the list
+cannot load, rein retries automatically with a delay of up to 30 seconds. You can also choose
+**Refresh** in Settings → Hosts → WSL.
 
 ## Installing rein in every WSL distribution
 
@@ -42,17 +44,23 @@ For each distribution, rein runs as that distribution's default user without `su
      so the user manager survives after shell exit, and keeps a lightweight keepalive session while
      the desktop runs so WSL does not idle-terminate the distribution. If the distribution is
      terminated (for example via `wsl --terminate`), the desktop supervisor automatically brings
-     `reind.service` back up with bounded backoff.
+     `reind.service` back up with bounded backoff. If a previous installation uses another
+     port such as 47800, rein checks the running service before moving it to its assigned port.
+     Finish any turns and harness installs, then choose **Retry**. If rein cannot identify the
+     service, check `systemctl --user status reind.service` in that distribution.
    - Where `systemd` is not running, the desktop supervises `reind serve` with periodic health
      checks. Before sending either `SIGTERM` or `SIGKILL`, rein checks the launch record, PID,
      start time, executable, command and listening socket. If ownership is unclear, it leaves
      the process running.
-   - Healthy checks run over loopback without starting a shell. Repeated failures slow retries
+   - Healthy checks run over loopback without starting a shell. A single missed check gets a
+     second attempt before rein disconnects sessions. Repeated failures slow retries
      to once every 30 seconds. Thirty seconds of continuous health or **Retry** resets the delay.
 6. **Connect and sign in.** For every connection and reconnection the desktop opens a socket
    inside the selected distribution and checks that the installed `reind` accepted it before
    sending credentials. This needs Bash 4.3+ with `/dev/tcp`, readable Linux `/proc`, `awk` and
-   standard command-line tools including GNU `readlink`. The WebView gets a one-use connection
+   standard command-line tools including GNU `readlink`. Rein tests the bridge before showing
+   **Running** or using a distribution as this computer. If Bash is missing, install it in that
+   distribution and choose **Retry**. The WebView gets a one-use connection
    key. The daemon token stays out of the WebView and off Windows loopback. When you are
    signed in to rein-connect (including if you installed from Welcome before signing in, or once a
    waiting device is approved), the desktop signs each verified WSL daemon in to your account
@@ -72,9 +80,10 @@ still finish; the failed row shows the reason and a **Retry** button.
   restart, it checks again for active turns and running harness installs. If either is busy or
   unknown, the current process stays up. The row shows **Update available** until the new
   version is serving. A later attempt reuses the downloaded binary.
-- Older daemons without authenticated activity counts can still connect. Rein leaves their
-  running process alone. Restart the distribution when your work is finished to pick up a
-  staged binary.
+- Older daemons can report turns but cannot report harness installs. Choose **Update** to
+  download the new version. Once all installs have finished, choose **Restart and update** on
+  that distribution. Rein checks again for active turns before restarting. Automatic updates
+  never make this confirmation for you.
 - **Systemd distributions** also advertise `reind`'s standalone updater (ADR-095), so **Update** and
   **Update all** in Settings → Hosts work from any device.
 
@@ -107,7 +116,8 @@ translates it to the distribution's Linux path:
 - In WSL composers, dropped paths containing spaces are single-quoted (`'/mnt/c/My Projects/app'`)
   and dropping a path on the text box inserts it at the caret. When WebView2 withholds a
   folder path, the desktop routes the Explorer drop to the composer or **Add project** under
-  the pointer. A matching browser event is handled only once. Empty files remain files.
+  the pointer. If Explorer sends only paths, rein inserts translated paths for files and
+  folders. If the browser also supplies files, they attach once, including empty files.
 
 ## Development overrides (unsigned builds only)
 
