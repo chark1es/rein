@@ -112,12 +112,40 @@ where
         }
     }
 
-    // Prefer a port that is neither assigned to another distro nor bound on
-    // Windows right now; fall back to the first unassigned port in range if
-    // probing is unavailable.
+    // Require a port that is neither assigned to another distro nor occupied
+    // externally on Windows right now (ADR-179). Never fall back to a busy
+    // port, which could hand a WSL token to an unrelated listener.
     let chosen = (WSL_PORT_START..=WSL_PORT_END)
-        .find(|port| !taken_by_others.contains(port) && is_port_free(*port))
-        .or_else(|| (WSL_PORT_START..=WSL_PORT_END).find(|port| !taken_by_others.contains(port)))?;
+        .find(|port| !taken_by_others.contains(port) && is_port_free(*port))?;
+
+    let entry = config.distros.entry(distro.to_owned()).or_default();
+    entry.port = chosen;
+    Some(chosen)
+}
+
+/// Allocates a fresh free port for `distro`, avoiding `exclude_port` (for
+/// example when a previously persisted port is now occupied by an unrelated
+/// process). Returns `None` if no free port remains.
+pub fn reallocate_port<F>(
+    config: &mut WslConfig,
+    distro: &str,
+    exclude_port: u16,
+    is_port_free: F,
+) -> Option<u16>
+where
+    F: Fn(u16) -> bool,
+{
+    let taken_by_others: HashSet<u16> = config
+        .distros
+        .iter()
+        .filter(|(name, _)| !name.eq_ignore_ascii_case(distro))
+        .map(|(_, record)| record.port)
+        .filter(|port| *port >= WSL_PORT_START && *port <= WSL_PORT_END)
+        .collect();
+
+    let chosen = (WSL_PORT_START..=WSL_PORT_END).find(|port| {
+        *port != exclude_port && !taken_by_others.contains(port) && is_port_free(*port)
+    })?;
 
     let entry = config.distros.entry(distro.to_owned()).or_default();
     entry.port = chosen;
@@ -208,6 +236,26 @@ mod tests {
         );
         let repaired = allocate_port(&mut cfg, "Ubuntu", |_| true).unwrap();
         assert_eq!(repaired, 47802);
+    }
+
+    #[test]
+    fn allocate_port_fails_closed_when_all_ports_occupied_or_assigned() {
+        let mut cfg = WslConfig::default();
+        // Every port occupied externally -> must return None, never a busy port.
+        assert_eq!(allocate_port(&mut cfg, "Ubuntu", |_| false), None);
+
+        // Reallocation avoids the occupied saved port.
+        cfg.distros.insert(
+            "Ubuntu".into(),
+            ManagedDistro {
+                port: 47801,
+                installed: true,
+                ..Default::default()
+            },
+        );
+        let moved = reallocate_port(&mut cfg, "Ubuntu", 47801, |p| p != 47801 && p != 47802);
+        assert_eq!(moved, Some(47803));
+        assert_eq!(cfg.distros["Ubuntu"].port, 47803);
     }
 
     #[test]

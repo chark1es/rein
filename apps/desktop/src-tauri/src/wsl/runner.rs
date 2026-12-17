@@ -72,6 +72,90 @@ impl ScriptOutput {
     }
 }
 
+/// Parsed `/healthz` JSON payload returned by a genuine `reind` listener.
+///
+/// Requiring `status == "ok"` and a non-empty `version` rejects arbitrary
+/// HTTP 200 services occupying a saved port, and `active_turns` lets upgrades
+/// wait until the daemon is idle before restarting (ADR-179).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HealthInfo {
+    pub version: String,
+    pub active_turns: u64,
+    pub uptime_ms: u64,
+}
+
+/// Parses a raw HTTP response from `GET /healthz` into [`HealthInfo`].
+/// Returns `None` for non-200 responses or non-`reind` bodies.
+pub fn parse_healthz_response(raw: &str) -> Option<HealthInfo> {
+    let (head, body) = raw
+        .split_once("\r\n\r\n")
+        .or_else(|| raw.split_once("\n\n"))?;
+    let status_line = head.lines().next()?;
+    if !(status_line.starts_with("HTTP/1.1 200") || status_line.starts_with("HTTP/1.0 200")) {
+        return None;
+    }
+    let trimmed = body.trim();
+    // Handle chunked transfer encoding if ever used by a proxy/server.
+    let json_slice = if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        &trimmed[start..=end]
+    } else {
+        return None;
+    };
+    let parsed: serde_json::Value = serde_json::from_str(json_slice).ok()?;
+    if parsed.get("status").and_then(|v| v.as_str()) != Some("ok") {
+        return None;
+    }
+    let version = parsed
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())?
+        .to_owned();
+    let active_turns = parsed
+        .get("active_turns")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let uptime_ms = parsed
+        .get("uptime_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    Some(HealthInfo {
+        version,
+        active_turns,
+        uptime_ms,
+    })
+}
+
+/// Probes `http://127.0.0.1:<port>/healthz` on the local host and parses the
+/// `reind` JSON payload under a short timeout.
+pub fn fetch_loopback_health(port: u16, timeout: Duration) -> Option<HealthInfo> {
+    use std::io::{Read, Write};
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let request =
+        format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).ok()?;
+
+    let mut buffer = [0_u8; 4096];
+    let mut total = 0usize;
+    while total < buffer.len() {
+        match stream.read(&mut buffer[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(_) => break,
+        }
+    }
+    if total == 0 {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&buffer[..total]);
+    parse_healthz_response(&text)
+}
+
 /// Pluggable boundary for running WSL commands and probing loopback ports.
 pub trait WslRunner: Send + Sync {
     /// Whether WSL is installed and usable on this machine.
@@ -92,16 +176,27 @@ pub trait WslRunner: Send + Sync {
     /// `wslpath -u` when available and falling back to pure translation.
     fn wslpath_to_linux(&self, distro: &str, windows_path: &str) -> String;
 
-    /// Spawns `reind serve --bind 127.0.0.1:<port>` inside `distro` and
-    /// returns the `wsl.exe` child handle for desktop supervision (used when
-    /// systemd is not running in the distribution).
-    fn spawn_daemon(&self, distro: &str, reind_bin: &str, port: u16) -> Result<Child, String>;
+    /// Spawns `reind serve --bind 127.0.0.1:<port>` inside `distro` with the
+    /// distro's captured login-shell `PATH` and returns the `wsl.exe` child
+    /// handle for desktop supervision (used when systemd is not running).
+    fn spawn_daemon(
+        &self,
+        distro: &str,
+        reind_bin: &str,
+        port: u16,
+        login_path: Option<&str>,
+    ) -> Result<Child, String>;
+
+    /// Spawns a lightweight silent keepalive `wsl.exe` session inside a
+    /// systemd-enabled distro so WSL never idle-terminates the distro (and its
+    /// user `reind.service`) while the desktop runs.
+    fn spawn_keepalive(&self, distro: &str) -> Result<Child, String>;
 
     /// Whether `127.0.0.1:<port>` can be bound right now on the Windows host.
     fn is_port_free(&self, port: u16) -> bool;
 
-    /// Whether `/healthz` answers HTTP 200 on `127.0.0.1:<port>`.
-    fn is_port_healthy(&self, port: u16) -> bool;
+    /// Probes `/healthz` on `127.0.0.1:<port>` and parses `reind`'s JSON.
+    fn probe_port_health(&self, port: u16) -> Option<HealthInfo>;
 }
 
 /// Real Windows `wsl.exe` runner. On non-Windows platforms it reports WSL
@@ -274,7 +369,36 @@ impl WslRunner for SystemWslRunner {
         }
     }
 
-    fn spawn_daemon(&self, distro: &str, reind_bin: &str, port: u16) -> Result<Child, String> {
+    fn spawn_daemon(
+        &self,
+        distro: &str,
+        reind_bin: &str,
+        port: u16,
+        login_path: Option<&str>,
+    ) -> Result<Child, String> {
+        #[cfg(windows)]
+        {
+            let wsl = wsl_exe_path();
+            let cmd = super::scripts::build_supervised_serve_command(reind_bin, port, login_path);
+            let mut command = Command::new(wsl);
+            command
+                .args(["-d", distro, "--cd", "~", "-e", "sh", "-c", &cmd])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            crate::ssh::runner::hide_console(&mut command);
+            command
+                .spawn()
+                .map_err(|error| format!("could not start reind in {distro}: {error}"))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (distro, reind_bin, port, login_path);
+            Err("WSL is only available on Windows".to_owned())
+        }
+    }
+
+    fn spawn_keepalive(&self, distro: &str) -> Result<Child, String> {
         #[cfg(windows)]
         {
             let wsl = wsl_exe_path();
@@ -286,10 +410,9 @@ impl WslRunner for SystemWslRunner {
                     "--cd",
                     "~",
                     "-e",
-                    reind_bin,
-                    "serve",
-                    "--bind",
-                    &format!("127.0.0.1:{port}"),
+                    "sh",
+                    "-c",
+                    "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done",
                 ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -297,11 +420,11 @@ impl WslRunner for SystemWslRunner {
             crate::ssh::runner::hide_console(&mut command);
             command
                 .spawn()
-                .map_err(|error| format!("could not start reind in {distro}: {error}"))
+                .map_err(|error| format!("could not start WSL keepalive for {distro}: {error}"))
         }
         #[cfg(not(windows))]
         {
-            let _ = (distro, reind_bin, port);
+            let _ = distro;
             Err("WSL is only available on Windows".to_owned())
         }
     }
@@ -315,8 +438,8 @@ impl WslRunner for SystemWslRunner {
         TcpListener::bind(addr).is_ok()
     }
 
-    fn is_port_healthy(&self, port: u16) -> bool {
-        crate::daemon::is_healthy(port)
+    fn probe_port_health(&self, port: u16) -> Option<HealthInfo> {
+        fetch_loopback_health(port, Duration::from_millis(800))
     }
 }
 
@@ -540,5 +663,26 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(only_nuls.failure_reason(), "WSL command exited with code 1");
+    }
+
+    #[test]
+    fn parse_healthz_response_validates_rein_json_and_rejects_other_http_200() {
+        let ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n\
+                  {\"status\":\"ok\",\"version\":\"2.7.0\",\"threads\":2,\"active_turns\":1,\"uptime_ms\":4200}";
+        assert_eq!(
+            parse_healthz_response(ok),
+            Some(HealthInfo {
+                version: "2.7.0".into(),
+                active_turns: 1,
+                uptime_ms: 4200,
+            })
+        );
+
+        let wrong_service = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html>ok</html>";
+        assert_eq!(parse_healthz_response(wrong_service), None);
+
+        let non_200 =
+            "HTTP/1.1 503 Service Unavailable\r\n\r\n{\"status\":\"ok\",\"version\":\"2.7.0\"}";
+        assert_eq!(parse_healthz_response(non_200), None);
     }
 }
