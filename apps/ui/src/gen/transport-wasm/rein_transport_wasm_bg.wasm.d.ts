@@ -20,6 +20,7 @@ export const securetransport_on_ticket: (a: number, b: any) => void;
 export const securetransport_path_closed: (a: number, b: number, c: number, d: number, e: number) => [number, number];
 export const securetransport_path_open: (a: number, b: number, c: number) => [number, number];
 export const securetransport_path_restarting: (a: number, b: number, c: number) => [number, number];
+export const securetransport_prepare_upgrade_handshake: (a: number, b: number, c: number) => [number, number, number];
 export const securetransport_receive: (a: number, b: number, c: number, d: number, e: number) => [number, number];
 export const securetransport_redial_now: (a: number, b: number) => void;
 export const securetransport_remove_path: (a: number, b: number, c: number) => [number, number];

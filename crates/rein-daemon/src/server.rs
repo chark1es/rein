@@ -1039,6 +1039,7 @@ async fn ws_handler(
 async fn secure_handler(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -1059,20 +1060,38 @@ async fn secure_handler(
         rein_transport::server::LinkOrigin::Remote
     };
     // Optional plain `Noise_IK` message 1 piggybacked on the HTTP upgrade
-    // header so upgrade and handshake share one RTT (ADR-178). Bounded to 4 KiB
-    // to prevent oversized header allocations.
-    let initial_packet = headers
+    // (`x-rein-handshake` header for native clients, or `?hs=<hex>` query param
+    // for browser WebSockets) so upgrade and handshake share one RTT (ADR-178).
+    // Bounded to 4 KiB hex to prevent oversized allocations.
+    let decode_upgrade_hs = |text: &str| -> Option<Vec<u8>> {
+        if text.is_empty() || text.len() > 4096 {
+            return None;
+        }
+        let bytes = hex::decode(text).ok()?;
+        let packet = rein_transport::wire::Packet::decode(&bytes).ok()?;
+        (packet.kind == rein_transport::wire::PacketKind::Handshake).then_some(bytes)
+    };
+    let header_packet = headers
         .get(rein_transport::wire::HANDSHAKE_UPGRADE_HEADER)
         .and_then(|value| value.to_str().ok())
-        .filter(|text| !text.is_empty() && text.len() <= 4096)
-        .and_then(|text| hex::decode(text).ok())
-        .filter(|bytes| {
-            rein_transport::wire::Packet::decode(bytes)
-                .is_ok_and(|packet| packet.kind == rein_transport::wire::PacketKind::Handshake)
-        });
+        .and_then(decode_upgrade_hs);
+    let (initial_packet, from_query) = match header_packet {
+        Some(bytes) => (Some(bytes), false),
+        None => match query.get("hs").and_then(|value| decode_upgrade_hs(value)) {
+            Some(bytes) => (Some(bytes), true),
+            None => (None, false),
+        },
+    };
     let accepted_upgrade_hs = initial_packet.is_some();
     let mut response = ws.on_upgrade(move |socket| async move {
-        let link = Box::new(WsLink { socket });
+        let link: Box<dyn rein_transport::server::Link> = if from_query {
+            Box::new(DropDuplicateInitialLink {
+                inner: WsLink { socket },
+                expected: initial_packet.clone(),
+            })
+        } else {
+            Box::new(WsLink { socket })
+        };
         match service
             .accept_with_initial_packet(link, origin, initial_packet)
             .await
@@ -1185,6 +1204,33 @@ impl Link for WsLink {
                 Some(Err(error)) => return Err(LinkError::Transport(error.to_string())),
             }
         }
+    }
+}
+
+/// Drops at most one leading binary frame that matches the `?hs=` upgrade
+/// query parameter byte-for-byte, so browser WebSockets can safely send the
+/// same message 1 on `onopen` for 2.7.0 compatibility (ADR-178).
+struct DropDuplicateInitialLink {
+    inner: WsLink,
+    expected: Option<Vec<u8>>,
+}
+
+#[async_trait::async_trait]
+impl Link for DropDuplicateInitialLink {
+    async fn send_packet(&mut self, packet: Vec<u8>) -> Result<(), LinkError> {
+        self.inner.send_packet(packet).await
+    }
+
+    async fn recv_packet(&mut self) -> Result<Option<Vec<u8>>, LinkError> {
+        let Some(packet) = self.inner.recv_packet().await? else {
+            return Ok(None);
+        };
+        if let Some(expected) = self.expected.take()
+            && packet == expected
+        {
+            return self.inner.recv_packet().await;
+        }
+        Ok(Some(packet))
     }
 }
 

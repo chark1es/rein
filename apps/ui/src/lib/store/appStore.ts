@@ -53,7 +53,7 @@ import type {
   WorktreeRequest,
 } from "@/gen";
 import { isTurnRunning } from "@/lib/agent";
-import type { ReinClient } from "@/lib/client/client";
+import type { ReinClient, ResponseOf } from "@/lib/client/client";
 import { neverDispatched, outcomeUnknown, withAvailableVersion } from "@/lib/client/client";
 import { createClientFromEnv, readBootConfig } from "@/lib/client/config";
 import { clientProto, clientSource, toProtoError } from "@/lib/client/errors";
@@ -2233,6 +2233,37 @@ function withMachineInfo(
   return { ...machines, [key]: next };
 }
 
+function defaultListThreadsFilter() {
+  return {
+    tabs: [],
+    host: null,
+    harness: null,
+    search: null,
+    include_snoozed: true,
+    include_children: false,
+    // Side chats stay in the store so their panel and a link to one still
+    // work after a reload; the sidebar's partition leaves them out of the
+    // rows (ADR-112). An older daemon ignores the field and has none.
+    include_side_chats: true,
+  };
+}
+
+/**
+ * In-flight `list_threads` requests pipelined right behind `hello` +
+ * `subscribe` (ADR-178), consumed by `loadThreads` / `listBackground` on
+ * `ready` (or discarded on a warm resume that keeps its existing list).
+ */
+const prefetchedLists = new WeakMap<ReinClient, Promise<ResponseOf<"list_threads">>>();
+
+function shouldPrefetchList(app: ReinClient): boolean {
+  if (app === client) {
+    return listedHostKey === null || listedBootId === null || getState().savedData !== null;
+  }
+  const key = clientKeys.get(app);
+  const entry = key !== undefined ? background.get(key) : undefined;
+  return entry !== undefined && (!entry.listed || entry.listedBoot === null);
+}
+
 function wireClient(app: ReinClient): void {
   if (wiredClients.has(app)) return;
   wiredClients.add(app);
@@ -2242,7 +2273,25 @@ function wireClient(app: ReinClient): void {
   // another thread's tokens (ADR-114), wherever the computer is by then.
   app.followThreads(() => followedThreadIdsOf(app));
 
+  // Pipeline the initial thread list in the same RTT as `hello` + `subscribe`
+  // whenever this connection does not already hold a live list from the
+  // current daemon run (ADR-178). Warm resumes keep their list (ADR-114) and
+  // skip prefetching.
+  app.onHelloSent?.(() => {
+    if (!shouldPrefetchList(app)) return;
+    const promise = app.request(
+      {
+        type: "list_threads",
+        filter: defaultListThreadsFilter(),
+      },
+      { pipelineAfterHello: true },
+    );
+    void promise.catch(() => undefined);
+    prefetchedLists.set(app, promise);
+  });
+
   app.onStatus((connection) => {
+    if (connection.status === "offline") prefetchedLists.delete(app);
     // An unreachable computer's load is not shown and offers no Stop while
     // it retries; what an offline one said is stale (ADR-140).
     noteHostLoadConnection(app, connection.status === "online");
@@ -2384,6 +2433,7 @@ function wireClient(app: ReinClient): void {
     // over whatever the daemon says the threads look like.
     resetThreadUndo();
     syncThreadWatch();
+    if (keepList) prefetchedLists.delete(app);
     void (keepList ? keepThreadList() : loadThreads()).then(() => {
       // Another computer came to the front meanwhile: this one's logs are
       // caught up when it is back.
@@ -2608,7 +2658,8 @@ function backgroundReady(app: ReinClient, info: ReadyInfo): void {
   }));
   noteMachineHello(app, info);
   syncThreadWatch();
-  if (!keepList) void listBackground(key, app);
+  if (keepList) prefetchedLists.delete(app);
+  else void listBackground(key, app);
   noteMachineReady(key);
 }
 
@@ -2616,19 +2667,13 @@ function backgroundReady(app: ReinClient, info: ReadyInfo): void {
 async function listBackground(key: MachineKey, app: ReinClient): Promise<void> {
   const forBoot = background.get(key)?.ready?.daemonBootId ?? null;
   try {
-    const response = await app.request({
-      type: "list_threads",
-      filter: {
-        tabs: [],
-        host: null,
-        harness: null,
-        search: null,
-        include_snoozed: true,
-        include_children: false,
-        // As the front's own list: side chats are listed under their thread.
-        include_side_chats: true,
-      },
-    });
+    const prefetched = prefetchedLists.get(app);
+    if (prefetched) prefetchedLists.delete(app);
+    const response = await (prefetched ??
+      app.request({
+        type: "list_threads",
+        filter: defaultListThreadsFilter(),
+      }));
     if (response.type !== "threads") return;
     const entry = background.get(key);
     if (!entry || entry.client !== app) return;
@@ -3807,21 +3852,14 @@ export async function loadThreads(): Promise<void> {
   const state = getState();
   if (!state.loadingThreads) setState({ ...state, loadingThreads: true });
   try {
-    const response = await getClient().request({
-      type: "list_threads",
-      filter: {
-        tabs: [],
-        host: null,
-        harness: null,
-        search: null,
-        include_snoozed: true,
-        include_children: false,
-        // Side chats stay in the store so their panel and a link to one still
-        // work after a reload; the sidebar's partition leaves them out of the
-        // rows (ADR-112). An older daemon ignores the field and has none.
-        include_side_chats: true,
-      },
-    });
+    const target = getClient();
+    const prefetched = prefetchedLists.get(target);
+    if (prefetched) prefetchedLists.delete(target);
+    const response = await (prefetched ??
+      target.request({
+        type: "list_threads",
+        filter: defaultListThreadsFilter(),
+      }));
     if (response.type !== "threads") return;
     const current = getState();
     const threads: Record<ThreadId, ThreadSummary> = {

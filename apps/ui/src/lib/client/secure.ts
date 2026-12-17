@@ -965,11 +965,34 @@ export class SecureTransport implements Transport {
   /** Opens `url` as socket `id` of path `index`. */
   private openPath(index: number, id: number, url: string): void {
     const current = () => !this.closedByUs && this.socketIds[index] === id;
-    if (this.isRelay(index)) this.relayConnIds[index] = randomHex(16);
+    const relay = this.isRelay(index);
+    if (relay) this.relayConnIds[index] = randomHex(16);
+
+    // On direct WebSocket paths, piggyback plain `Noise_IK` message 1 in
+    // `/secure?hs=<hex>` so the daemon processes it during the HTTP upgrade
+    // and emits message 2 in the same flight as `101 Switching Protocols`
+    // (−1 full RTT across desktop, phone, and web, ADR-178). On `onopen` we
+    // still send the exact same binary frame as a 2.7.0 fallback; newer
+    // daemons drop the single byte-identical duplicate.
+    let dialUrl = url;
+    let upgradeHandshake: Uint8Array | null = null;
+    if (!relay && this.wasm && typeof this.wasm.prepare_upgrade_handshake === "function") {
+      try {
+        const packet = this.wasm.prepare_upgrade_handshake(index, nowMs());
+        if (packet.length > 0 && packet.length * 2 <= 4096) {
+          upgradeHandshake = packet;
+          const sep = url.includes("?") ? "&" : "?";
+          dialUrl = `${url}${sep}hs=${bytesToHex(packet)}`;
+        }
+      } catch {
+        // Fall back to starting the handshake in `onopen`.
+        upgradeHandshake = null;
+      }
+    }
 
     let socket: WebSocket;
     try {
-      socket = new WebSocket(url);
+      socket = new WebSocket(dialUrl);
     } catch (error) {
       this.handlers?.onError(
         error instanceof Error
@@ -995,7 +1018,7 @@ export class SecureTransport implements Transport {
     socket.onopen = () => {
       if (!current()) return;
       this.clearOpenTimer(id);
-      if (this.isRelay(index)) {
+      if (relay) {
         // A relay that accepted this socket is reachable and this device is
         // signed in: an older mint or presence failure no longer applies.
         this.pathFailures[index] = null;
@@ -1003,11 +1026,18 @@ export class SecureTransport implements Transport {
         // first Noise packet on the same socket.
         this.sendRelayOpen(index, socket);
       }
-      try {
-        this.wasm?.path_open(index, nowMs());
-      } catch (error) {
-        this.reportFailure(error);
-        return;
+      if (upgradeHandshake) {
+        // Harmless 2.7.0 fallback: an older daemon ignores `?hs=` and expects
+        // message 1 as the first binary frame; a newer daemon drops this one
+        // duplicate after already sending message 2 behind `101`.
+        this.sendPathPacket(index, socket, upgradeHandshake);
+      } else {
+        try {
+          this.wasm?.path_open(index, nowMs());
+        } catch (error) {
+          this.reportFailure(error);
+          return;
+        }
       }
       // A new path probes and handshakes on the core's tick: tick fast.
       this.noteTraffic();
@@ -1979,6 +2009,14 @@ export function decodeBase64Url(value: string): Uint8Array | null {
   } catch {
     return null;
   }
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let index = 0; index < bytes.length; index += 1) {
+    out += bytes[index].toString(16).padStart(2, "0");
+  }
+  return out;
 }
 
 function randomHex(bytes: number): string {

@@ -65,6 +65,14 @@ export class SecureTransport {
      */
     path_restarting(index: number, now_ms: number): void;
     /**
+     * Starts the plain `Noise_IK` handshake before dialing a direct WebSocket
+     * and returns message 1 so browsers can piggyback it on `/secure?hs=<hex>`
+     * (ADR-178). Callers still send the returned packet on `onopen` for 2.7.0
+     * daemon compatibility; newer daemons consume `?hs` on upgrade and drop
+     * the single byte-identical fallback frame.
+     */
+    prepare_upgrade_handshake(index: number, now_ms: number): Uint8Array;
+    /**
      * Feeds one binary packet received on a socket.
      */
     receive(index: number, bytes: Uint8Array | number[], now_ms: number): void;
@@ -173,6 +181,7 @@ export interface InitOutput {
     readonly securetransport_path_closed: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly securetransport_path_open: (a: number, b: number, c: number) => [number, number];
     readonly securetransport_path_restarting: (a: number, b: number, c: number) => [number, number];
+    readonly securetransport_prepare_upgrade_handshake: (a: number, b: number, c: number) => [number, number, number];
     readonly securetransport_receive: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly securetransport_redial_now: (a: number, b: number) => void;
     readonly securetransport_remove_path: (a: number, b: number, c: number) => [number, number];

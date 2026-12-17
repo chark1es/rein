@@ -211,9 +211,10 @@ describe("snapshot required", () => {
       // The reconnect backoff is 1 ms in this harness.
       await vi.advanceTimersByTimeAsync(20);
 
-      // A new journal's sequences start over: no resume past its head, and no
-      // cursor of the old one is offered as confirmed.
-      expect(second.subscribes[0]).toMatchObject({ since_seq: null });
+      // A new journal's sequences start over: any optimistic pipelined
+      // subscribe is superseded by a live-edge subscribe (`since_seq: null`),
+      // and no cursor of the old journal is offered as confirmed.
+      expect(second.subscribes.at(-1)).toMatchObject({ since_seq: null });
       expect(ready[1]).toMatchObject({
         journalId: "jrn_b",
         snapshotRequired: true,

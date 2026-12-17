@@ -2343,15 +2343,16 @@ describe("ReinClient", () => {
     expect(info.daemonBootId).toBe("boot_1");
     followed = [];
 
-    // A daemon that does not filter is never sent the field.
+    // A daemon that does not filter supersedes the optimistic subscribe with
+    // one carrying no `thread_ids` field and reports `followedThreads: null`.
     const older = hello(false);
     const other = harness(() => older);
     other.client.followThreads(() => ["t1"]);
     const olderReady = new Promise<ReadyInfo>((resolve) => other.client.onReady(resolve));
     other.client.start();
     await settle();
-    const olderSubscribe = older.sent.find((frame) => frame.body.type === "subscribe");
-    expect(olderSubscribe?.body).not.toHaveProperty("thread_ids");
+    const olderSubscribes = older.sent.filter((frame) => frame.body.type === "subscribe");
+    expect(olderSubscribes.at(-1)?.body).not.toHaveProperty("thread_ids");
     expect((await olderReady).followedThreads).toBeNull();
   });
 
@@ -3114,9 +3115,9 @@ describe("a relay restart (ADR-089, council r1)", () => {
       expect(client.getSnapshot()).toMatchObject({
         status: "degraded",
         attempt: 0,
-        nextRetryAt: Date.now() + 750,
+        nextRetryAt: Date.now() + 1_500,
       });
-      await vi.advanceTimersByTimeAsync(750);
+      await vi.advanceTimersByTimeAsync(1_500);
       expect(transports.length).toBe(2);
       expect(client.getSnapshot().status).toBe("online");
 
@@ -3329,7 +3330,7 @@ describe("the newest evidence wins (ADR-092, council r2)", () => {
         });
       closeWith(transports[0], "relayRestarting", 1012);
       expect(diagnose()).toMatchObject({ reason: "relay_restarting" });
-      await vi.advanceTimersByTimeAsync(300);
+      await vi.advanceTimersByTimeAsync(800);
       expect(transports.length).toBe(2);
       closeWith(transports[1], "relayHostOffline");
       expect(diagnose()).toMatchObject({ reason: "host_offline" });
@@ -3827,14 +3828,92 @@ describe("connect pipelining (ADR-178)", () => {
 
     client.seedCursor(Promise.resolve({ journalId: "jrn_old", seq: 42 }));
     await settle();
+    const seenEvents: EventEnvelope[] = [];
+    client.onEvent((env) => seenEvents.push(env));
     const ready = new Promise<ReadyInfo>((resolve) => client.onReady(resolve));
     client.start();
     const info = await ready;
     const subscribes = transports[0]?.sent.filter((frame) => frame.body.type === "subscribe") ?? [];
-    expect(subscribes.length).toBe(1);
-    expect(subscribes[0]?.body).toMatchObject({ since_seq: null });
+    expect(subscribes.length).toBe(2);
+    expect(subscribes[0]?.body).toMatchObject({ since_seq: 42 });
+    expect(subscribes[1]?.body).toMatchObject({ since_seq: null });
     expect(info.journalId).toBe("jrn_new");
     expect(info.resumedFrom).toBeNull();
+    expect(seenEvents).toEqual([]);
+    client.stop();
+  });
+
+  it("pipelines subscribe and onHelloSent list_threads even with followedThreads and non-zero cursor", async () => {
+    const replies: Array<() => void> = [];
+    const { client, transports } = harness(
+      () =>
+        new FakeTransport((frame, reply) => {
+          replies.push(() => {
+            if (frame.body.type === "hello") {
+              reply({
+                type: "hello",
+                protocol_version: 1,
+                server_version: "2.8.0",
+                device_id: "dev_test",
+                daemon_machine_id: null,
+                local_host: "host_test",
+                hosts: [],
+                daemon_timezone: "UTC",
+                journal_id: "jrn_live",
+                thread_watch: true,
+              });
+            } else if (frame.body.type === "subscribe") {
+              reply({ type: "subscribed", replay_through: 42, snapshot_required: false });
+            } else if (frame.body.type === "list_threads") {
+              reply({ type: "threads", threads: [] });
+            }
+          });
+          return true;
+        }),
+    );
+
+    client.followThreads(() => ["thr_1"]);
+    client.seedCursor(Promise.resolve({ journalId: "jrn_live", seq: 42 }));
+    await settle();
+    let listPromise: Promise<unknown> | null = null;
+    client.onHelloSent(() => {
+      listPromise = client.request(
+        {
+          type: "list_threads",
+          filter: {
+            tabs: [],
+            host: null,
+            harness: null,
+            search: null,
+            include_snoozed: true,
+            include_children: false,
+            include_side_chats: true,
+          },
+        },
+        { pipelineAfterHello: true },
+      );
+    });
+
+    const ready = new Promise<ReadyInfo>((resolve) => client.onReady(resolve));
+    client.start();
+    await settle();
+
+    // All three frames (`hello`, `subscribe` with `since_seq` + `thread_ids`,
+    // and `list_threads`) were sent in one flight before any reply arrived.
+    expect(transports[0]?.sent.map((frame) => frame.body.type)).toEqual([
+      "hello",
+      "subscribe",
+      "list_threads",
+    ]);
+    expect(transports[0]?.sent[1]?.body).toMatchObject({
+      since_seq: 42,
+      thread_ids: ["thr_1"],
+    });
+    for (const answer of replies) answer();
+    const info = await ready;
+    expect(info.resumedFrom).toBe(42);
+    expect(info.followedThreads).toEqual(["thr_1"]);
+    await expect(listPromise).resolves.toMatchObject({ type: "threads", threads: [] });
     client.stop();
   });
 });
