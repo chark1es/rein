@@ -3536,26 +3536,40 @@ mod tests {
         //    `reind serve --bind 127.0.0.1:<nosysd_port>`. `stop_supervised`
         //    MUST stop our owned `reind` (zero orphan listener) while leaving
         //    BOTH decoy processes untouched!
-        let decoy_spawn = runner
-            .run_script(
-                "rein-test-nosysd",
-                &format!(
-                    "nohup sh -c 'sleep 120; :' _ '/home/tester/.local/bin/reind serve --bind 127.0.0.1:{nosysd_port}' >/dev/null 2>&1 </dev/null & p1=$!\n\
-                     nohup sh -c 'sleep 120; :' _ 'reind' 'serve' '--bind' '127.0.0.1:{nosysd_port}' >/dev/null 2>&1 </dev/null & p2=$!\n\
-                     printf '%s %s\\n' \"$p1\" \"$p2\"\n"
-                ),
-                Duration::from_secs(10),
-            )
-            .expect("spawn decoys");
-        let decoy_pids: Vec<&str> = decoy_spawn.stdout.split_whitespace().collect();
-        assert_eq!(
-            decoy_pids.len(),
-            2,
-            "expected two decoy PIDs, got {:?}",
-            decoy_spawn.stdout
-        );
-        let (decoy1, decoy2) = (decoy_pids[0].to_owned(), decoy_pids[1].to_owned());
-        eprintln!("E2E spawned decoy PIDs in rein-test-nosysd: {decoy1}, {decoy2}");
+        // Keep a foreground WSL session for each decoy. Background processes
+        // can be reaped by WSL when their launching session ends, even with nohup.
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        let bind = format!("127.0.0.1:{nosysd_port}");
+        let text = format!("/home/tester/.local/bin/reind serve --bind {bind}");
+        let mut decoys =
+            [vec![text.as_str()], vec!["reind", "serve", "--bind", &bind]].map(|args| {
+                let mut child = Command::new("wsl.exe")
+                    .args([
+                        "-d",
+                        "rein-test-nosysd",
+                        "--cd",
+                        "~",
+                        "-e",
+                        "sh",
+                        "-c",
+                        "echo $$; read -r line || exit 0",
+                        "_",
+                    ])
+                    .args(args)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut pid = String::new();
+                BufReader::new(child.stdout.take().unwrap())
+                    .read_line(&mut pid)
+                    .unwrap();
+                let pid = pid.trim().parse::<u32>().unwrap();
+                assert!(child.try_wait().unwrap().is_none());
+                eprintln!("E2E spawned decoy PID in rein-test-nosysd: {pid}");
+                child
+            });
 
         // A reused PID must be rejected even with the right path and socket.
         let mut stale = mgr
@@ -3572,22 +3586,14 @@ mod tests {
             runner.probe_port_health(nosysd_port).is_none(),
             "non-systemd reind must not remain orphaned on port {nosysd_port} after stop_supervised"
         );
-        let decoy_alive = runner
-            .run_script(
-                "rein-test-nosysd",
-                &format!(
-                    "a=0; b=0; kill -0 {decoy1} 2>/dev/null && a=1; kill -0 {decoy2} 2>/dev/null && b=1; \
-                     kill -9 {decoy1} {decoy2} 2>/dev/null || true; printf '%s %s\\n' \"$a\" \"$b\""
-                ),
-                Duration::from_secs(10),
-            )
-            .expect("check decoy survival");
-        assert_eq!(
-            decoy_alive.stdout.trim(),
-            "1 1",
-            "both decoy processes must survive stop_supervised untouched (got {:?})",
-            decoy_alive.stdout
-        );
+        for child in &mut decoys {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "decoy stopped unexpectedly"
+            );
+            drop(child.stdin.take());
+            assert!(child.wait().unwrap().success());
+        }
         eprintln!("E2E verified owned reind exited cleanly while both decoys survived!");
 
         // 6. Listener swap between connect and redial: bind an
