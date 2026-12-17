@@ -29,8 +29,6 @@ pub const LOCAL_PORT: u16 = 47800;
 
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(800);
 const START_TIMEOUT: Duration = Duration::from_secs(10);
-#[cfg(windows)]
-const POLL_INTERVAL: Duration = Duration::from_millis(150);
 const START_POLL_STEPS_MS: [u64; 4] = [15, 30, 50, 100];
 
 /// One daemon host the desktop shell can connect to.
@@ -1236,8 +1234,9 @@ fn answers_within(port: u16, timeout: Duration) -> bool {
     }
 }
 
-/// Builds `index.html?daemon=<ws_url>&token=<token>` on top of the shell's own
-/// origin, so the UI keeps loading from `frontendDist` and keeps its CSP.
+/// Builds `index.html?daemon=<ws_url>&token=<token>[&wsl_primary=<distro>]` on
+/// top of the shell's own origin, so the UI keeps loading from `frontendDist`
+/// and keeps its CSP.
 fn ui_url(app: &AppHandle, view: &Webview, endpoint: &DaemonEndpoint) -> tauri::Url {
     let mut url = base_url(app, view);
     // Keep the root path: the UI's router treats `/` as the inbox and would
@@ -1246,16 +1245,21 @@ fn ui_url(app: &AppHandle, view: &Webview, endpoint: &DaemonEndpoint) -> tauri::
     if url.path().is_empty() {
         url.set_path("/");
     }
+    apply_endpoint_query(&mut url, endpoint);
+    url
+}
+
+fn apply_endpoint_query(url: &mut tauri::Url, endpoint: &DaemonEndpoint) {
     url.set_query(None);
     url.set_fragment(None);
-    {
-        let mut query = url.query_pairs_mut();
-        query.append_pair("daemon", &endpoint.ws_url);
-        if !endpoint.token.is_empty() {
-            query.append_pair("token", &endpoint.token);
-        }
+    let mut query = url.query_pairs_mut();
+    query.append_pair("daemon", &endpoint.ws_url);
+    if !endpoint.token.is_empty() {
+        query.append_pair("token", &endpoint.token);
     }
-    url
+    if let Some(distro) = endpoint.distro.as_deref().filter(|d| !d.is_empty()) {
+        query.append_pair("wsl_primary", distro);
+    }
 }
 
 fn base_url(app: &AppHandle, view: &Webview) -> tauri::Url {
@@ -1328,5 +1332,34 @@ mod tests {
         );
         std::fs::write(dir.path().join("access_token"), "   \n").expect("write blank");
         assert_eq!(read_token_from_dir(dir.path()), None);
+    }
+
+    #[test]
+    fn apply_endpoint_query_carries_wsl_primary_when_present() {
+        let mut url = tauri::Url::parse("http://tauri.localhost/").expect("url");
+        let wsl_ep = DaemonEndpoint {
+            kind: EndpointKind::Local,
+            host_label: "Ubuntu (WSL)".into(),
+            ws_url: "ws://127.0.0.1:47801/ws".into(),
+            token: "tok-wsl".into(),
+            online: true,
+            distro: Some("Ubuntu".into()),
+        };
+        apply_endpoint_query(&mut url, &wsl_ep);
+        let pairs: std::collections::BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+        assert_eq!(
+            pairs.get("daemon").map(String::as_str),
+            Some("ws://127.0.0.1:47801/ws")
+        );
+        assert_eq!(pairs.get("token").map(String::as_str), Some("tok-wsl"));
+        assert_eq!(pairs.get("wsl_primary").map(String::as_str), Some("Ubuntu"));
+
+        let local_ep = DaemonEndpoint {
+            distro: None,
+            ..wsl_ep
+        };
+        apply_endpoint_query(&mut url, &local_ep);
+        let pairs: std::collections::BTreeMap<_, _> = url.query_pairs().into_owned().collect();
+        assert!(!pairs.contains_key("wsl_primary"));
     }
 }
