@@ -464,90 +464,46 @@ pub fn build_supervised_serve_command(
     parts.push(format!(
         "printf 'pid=%s\\nstart_ticks=%s\\nexe=%s\\nport={port}\\n' \"$$\" \"$ticks\" \"$canon_exe\" > \"$state_dir/wsl-{port}.owner\""
     ));
-    parts.push(format!("exec \"$bin\" serve --bind 127.0.0.1:{port}"));
+    parts.push(format!("exec \"$canon_exe\" serve --bind 127.0.0.1:{port}"));
     parts.join("; ")
 }
 
-/// Builds a strict fail-closed shutdown script (GPT P0-5) that signals ONLY the
-/// exact owned `reind` process identified by `owner` (PID + `/proc/<pid>/stat`
-/// start ticks + exact canonical executable + exact NUL-separated argv +
-/// listening socket on `127.0.0.1:<port>`).
-///
-/// Revalidates process identity immediately before `SIGTERM` (with socket
-/// ownership check) and again immediately before `SIGKILL` (exact PID +
-/// `start_ticks` + `exe` + argv, without requiring the socket to still be open
-/// during graceful drain). Never scans `/proc` by argument substring and fails
-/// closed (exit 2, no signal sent) whenever ownership is ambiguous or changed.
+/// The wrapper writes this tuple before exec. Observing an unrelated reind
+/// in a later refresh does not give us permission to stop it. Require the
+/// launch record, exact NUL-separated command, start time, executable and
+/// listening socket at both signal boundaries.
 pub fn build_stop_daemon_script(owner: &OwnedProcess) -> String {
-    let expected_exe = sh_quote(&owner.exe_path);
     format!(
-        "set -u\n\
-         pid={pid}\n\
-         expected_ticks={ticks}\n\
-         expected_exe={exe}\n\
-         port={port}\n\
-         hex_port=$(printf '%04X' \"$port\")\n\
-         ownerfile=\"${{XDG_DATA_HOME:-$HOME/.local/share}}/rein/wsl-$port.owner\"\n\
-         if [ \"$pid\" -le 0 ] || [ \"$expected_ticks\" -le 0 ] || [ -z \"$expected_exe\" ]; then\n\
-           exit 2\n\
-         fi\n\
-         verify_owner() {{\n\
-           check_sock=\"$1\"\n\
-           [ -d \"/proc/$pid\" ] || return 1\n\
-           cur_ticks=\"$(awk '{{ sub(/^.*\\) /, \"\"); print $20 }}' \"/proc/$pid/stat\" 2>/dev/null || true)\"\n\
-           [ \"$cur_ticks\" = \"$expected_ticks\" ] || return 1\n\
-           raw_exe=\"$(readlink \"/proc/$pid/exe\" 2>/dev/null || true)\"\n\
-           cur_exe=\"${{raw_exe% (deleted)}}\"\n\
-           [ \"$cur_exe\" = \"$expected_exe\" ] || return 1\n\
-           argv0=\"$(tr '\\0' '\\n' < \"/proc/$pid/cmdline\" 2>/dev/null | head -n 1 || true)\"\n\
-           base=\"${{argv0##*/}}\"\n\
-           case \"$base\" in\n\
-             reind|h4rnd) ;;\n\
-             *) return 1 ;;\n\
-           esac\n\
-           has_serve=0\n\
-           has_bind=0\n\
-           while IFS= read -r arg; do\n\
-             [ \"$arg\" = \"serve\" ] && has_serve=1\n\
-             [ \"$arg\" = \"127.0.0.1:$port\" ] && has_bind=1\n\
-           done <<EOF_ARGS\n\
-$(tr '\\0' '\\n' < \"/proc/$pid/cmdline\" 2>/dev/null || true)\n\
-EOF_ARGS\n\
-           [ \"$has_serve\" -eq 1 ] && [ \"$has_bind\" -eq 1 ] || return 1\n\
-           if [ \"$check_sock\" = \"1\" ]; then\n\
-             inodes=\"$(awk -v hp=\"$hex_port\" '$4==\"0A\" && ($2==(\"0100007F:\" hp) || $2==(\"00000000:\" hp)) {{ print $10 }}' /proc/net/tcp 2>/dev/null || true)\"\n\
-             [ -n \"$inodes\" ] || return 1\n\
-             matched=0\n\
-             for ino in $inodes; do\n\
-               if ls -l \"/proc/$pid/fd\" 2>/dev/null | grep -Fq \"socket:[$ino]\"; then\n\
-                 matched=1\n\
-                 break\n\
-               fi\n\
-             done\n\
-             [ \"$matched\" -eq 1 ] || return 1\n\
-           fi\n\
-           return 0\n\
-         }}\n\
-         if ! verify_owner 1; then\n\
-           exit 2\n\
-         fi\n\
-         kill -TERM \"$pid\" 2>/dev/null || true\n\
-         for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do\n\
-           if ! verify_owner 0; then\n\
-             rm -f \"$ownerfile\" 2>/dev/null || true\n\
-             exit 0\n\
-           fi\n\
-           sleep 0.2\n\
-         done\n\
-         if verify_owner 0; then\n\
-           kill -KILL \"$pid\" 2>/dev/null || true\n\
-         else\n\
-           exit 2\n\
-         fi\n\
-         rm -f \"$ownerfile\" 2>/dev/null || true\n",
+        r#"set -u
+pid={pid}
+expected_ticks={ticks}
+expected_exe={exe}
+port={port}
+ownerfile="${{XDG_DATA_HOME:-$HOME/.local/share}}/rein/wsl-$port.owner"
+[ "$pid" -gt 1 ] && [ "$expected_ticks" -gt 0 ] && [ -n "$expected_exe" ] || exit 2
+address=$(printf '0100007F:%04X' "$port")
+verify_owner() {{
+  printf 'pid=%s\nstart_ticks=%s\nexe=%s\nport=%s\n' "$pid" "$expected_ticks" "$expected_exe" "$port" | cmp -s - "$ownerfile" || return 1
+  p="/proc/$pid"
+  raw_exe=$(readlink "$p/exe") || return 1
+  [ "${{raw_exe% (deleted)}}" = "$expected_exe" ] || return 1
+  printf '%s\0' "$expected_exe" serve --bind "127.0.0.1:$port" | cmp -s - "$p/cmdline" || return 1
+  inode=$(awk -v addr="$address" '$4=="0A" && $2==addr {{print $10}}' /proc/net/tcp) || return 1
+  [ -n "$inode" ] && ls -l "$p/fd" | grep -Fq "socket:[$inode]" || return 1
+  [ "$(awk '{{ sub(/^.*\) /, ""); print $20 }}' "$p/stat")" = "$expected_ticks" ]
+}}
+verify_owner || exit 2
+kill -TERM "$pid" || exit 2
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  [ -d "/proc/$pid" ] || exit 0
+  sleep 0.2
+done
+verify_owner || exit 2
+kill -KILL "$pid"
+"#,
         pid = owner.pid,
         ticks = owner.start_ticks,
-        exe = expected_exe,
+        exe = sh_quote(&owner.exe_path),
         port = owner.port,
     )
 }
@@ -666,7 +622,7 @@ listening_exe=/home/alice/.local/bin/reind\r\n";
         assert!(cmd.contains("export PATH='/home/alice/.nvm/versions/node/v22/bin:/usr/bin'"));
         assert!(cmd.contains("wsl-47801.owner"));
         assert!(cmd.contains("start_ticks="));
-        assert!(cmd.contains("exec \"$bin\" serve --bind 127.0.0.1:47801"));
+        assert!(cmd.contains("exec \"$canon_exe\" serve --bind 127.0.0.1:47801"));
     }
 
     #[test]
@@ -681,15 +637,15 @@ listening_exe=/home/alice/.local/bin/reind\r\n";
         assert!(script.contains("pid=1234"));
         assert!(script.contains("expected_ticks=555666"));
         assert!(script.contains("expected_exe='/home/alice/.local/bin/reind'"));
-        assert!(script.contains("verify_owner 1"));
-        assert!(script.contains("verify_owner 0"));
+        assert_eq!(script.matches("verify_owner || exit 2").count(), 2);
+        assert!(script.contains("cmp -s - \"$ownerfile\""));
         assert!(script.contains("kill -TERM"));
         assert!(script.contains("kill -KILL"));
         // Must NEVER scan `/proc/[0-9]*` for substring matches.
         assert!(!script.contains("/proc/[0-9]*"));
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn stop_daemon_script_never_signals_wrapper_text_arg_or_reused_pid() {
         use std::process::{Command, Stdio};

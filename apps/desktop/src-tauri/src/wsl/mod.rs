@@ -958,7 +958,7 @@ impl WslManager {
                         "refusing to stop reind in {distro} on 127.0.0.1:{port}: process ownership could not be verified"
                     ));
                 };
-                self.stop_supervised_one(distro, Some(&owned));
+                self.stop_supervised_one(distro, &owned)?;
                 if !self.wait_for_port_stopped(port, WSL_STOP_WAIT_TIMEOUT) {
                     return Err(format!(
                         "previous reind in {distro} did not release 127.0.0.1:{port} before upgrade"
@@ -1787,22 +1787,28 @@ impl WslManager {
             .collect()
     }
 
-    fn stop_supervised_one(&self, distro: &str, owner: Option<&OwnedProcess>) {
-        // Coordinated fail-closed shutdown inside the distro FIRST so ONLY the
-        // exact verified owned `reind` process (PID + start ticks + exe + argv
-        // + socket) is signalled; ambiguous ownership sends NO Linux signal
-        // (GPT P0-5).
-        if let Some(owned) = owner {
-            let script = build_stop_daemon_script(owned);
-            let _ = self
-                .runner
-                .run_script(distro, &script, Duration::from_secs(8));
+    fn stop_owned_process(&self, distro: &str, owner: &OwnedProcess) -> Result<(), String> {
+        let out = self.runner.run_script(
+            distro,
+            &build_stop_daemon_script(owner),
+            Duration::from_secs(8),
+        )?;
+        if !out.success() {
+            return Err(format!(
+                "could not confirm the supervised process in {distro}: {}",
+                out.failure_reason()
+            ));
         }
-        let child = self.lock().supervised.remove(distro);
-        if let Some(mut child) = child {
+        Ok(())
+    }
+
+    fn stop_supervised_one(&self, distro: &str, owner: &OwnedProcess) -> Result<(), String> {
+        self.stop_owned_process(distro, owner)?;
+        if let Some(mut child) = self.lock().supervised.remove(distro) {
             let _ = child.kill();
             let _ = child.wait();
         }
+        Ok(())
     }
 
     /// Stops every desktop-supervised non-systemd WSL daemon and every systemd
@@ -1819,17 +1825,10 @@ impl WslManager {
             let children: Vec<SupervisedTarget> = std::mem::take(&mut inner.supervised)
                 .into_iter()
                 .map(|(distro, child)| {
-                    let port = inner
-                        .config
-                        .distros
+                    let owner = inner
+                        .runtime
                         .get(&distro)
-                        .map(|m| m.port)
-                        .filter(|p| *p > 0);
-                    let owner = inner.runtime.get(&distro).and_then(|rt| {
-                        rt.owned_process.clone().or_else(|| {
-                            port.and_then(|p| rt.probe.as_ref().and_then(|pr| pr.owned_process(p)))
-                        })
-                    });
+                        .and_then(|rt| rt.owned_process.clone());
                     SupervisedTarget {
                         distro,
                         child,
@@ -1849,14 +1848,13 @@ impl WslManager {
         } in children
         {
             if let Some(owned) = owner.as_ref() {
-                let script = build_stop_daemon_script(owned);
-                let _ = self
-                    .runner
-                    .run_script(&distro, &script, Duration::from_secs(6));
+                if let Err(error) = self.stop_owned_process(&distro, owned) {
+                    diagnostics::warn(&error);
+                }
             }
+            // This is our own wsl.exe child, never a PID from the distro.
             let _ = child.kill();
             let _ = child.wait();
-            diagnostics::info(&format!("stopped desktop-supervised reind in WSL {distro}"));
         }
         for mut child in keepalives {
             let _ = child.kill();
@@ -3737,6 +3735,13 @@ mod tests {
         let (decoy1, decoy2) = (decoy_pids[0].to_owned(), decoy_pids[1].to_owned());
         eprintln!("E2E spawned decoy PIDs in rein-test-nosysd: {decoy1}, {decoy2}");
 
+        // A reused PID must be rejected even with the right path and socket.
+        let mut stale = mgr
+            .probe_owner_only("rein-test-nosysd", nosysd_port)
+            .unwrap();
+        stale.start_ticks += 1;
+        assert!(mgr.stop_owned_process("rein-test-nosysd", &stale).is_err());
+        assert!(runner.probe_port_health(nosysd_port).is_some());
         mgr.stop_supervised();
         std::thread::sleep(Duration::from_millis(500));
         assert!(
