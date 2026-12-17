@@ -52,11 +52,14 @@ impl Drop for AbortOnDrop {
     }
 }
 
+type FaultConn = (JoinHandle<()>, Arc<std::sync::atomic::AtomicBool>);
+type DelayQueue = Arc<Mutex<VecDeque<(Instant, Vec<u8>)>>>;
+
 /// Ordered TCP fault-injection proxy supporting latency, instant drop, and
 /// selective half-open freeze of existing connections only.
 struct FaultProxy {
     addr: SocketAddr,
-    connections: Arc<Mutex<Vec<(JoinHandle<()>, Arc<std::sync::atomic::AtomicBool>)>>>,
+    connections: Arc<Mutex<Vec<FaultConn>>>,
     accept_task: JoinHandle<()>,
 }
 
@@ -66,8 +69,7 @@ impl FaultProxy {
             .await
             .expect("bind fault proxy");
         let addr = listener.local_addr().expect("proxy addr");
-        let connections: Arc<Mutex<Vec<(JoinHandle<()>, Arc<std::sync::atomic::AtomicBool>)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        let connections: Arc<Mutex<Vec<FaultConn>>> = Arc::new(Mutex::new(Vec::new()));
         let conns = Arc::clone(&connections);
 
         let accept_task = tokio::spawn(async move {
@@ -136,7 +138,7 @@ async fn forward_delayed(
     delay: Duration,
     frozen: Arc<std::sync::atomic::AtomicBool>,
 ) {
-    let queue: Arc<Mutex<VecDeque<(Instant, Vec<u8>)>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let queue: DelayQueue = Arc::new(Mutex::new(VecDeque::new()));
     let notify = Arc::new(Notify::new());
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
 

@@ -991,8 +991,20 @@ impl TransportEngine {
                 )
             {
                 let (local_ack, local_ack_bits) = self.session.ack_state();
-                let _ =
-                    self.send_record(path, Record::ack(local_ack, local_ack_bits), &mut effects);
+                let mut ack_effects = Vec::new();
+                if self
+                    .send_record(
+                        path,
+                        Record::ack(local_ack, local_ack_bits),
+                        &mut ack_effects,
+                    )
+                    .is_ok()
+                {
+                    // Queue the proof-of-liveness record before `Established`
+                    // so the socket transmits it immediately.
+                    ack_effects.extend(effects);
+                    effects = ack_effects;
+                }
             }
             return Ok(effects);
         }

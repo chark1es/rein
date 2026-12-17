@@ -841,6 +841,7 @@ mod tests {
         let server_task = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut extracted: Option<Vec<u8>> = None;
+            #[allow(clippy::result_large_err)]
             let ws =
                 tokio_tungstenite::accept_hdr_async(stream, |req: &Request, mut resp: Response| {
                     if let Some(raw) = req

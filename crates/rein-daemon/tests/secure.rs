@@ -1368,11 +1368,21 @@ async fn an_idle_session_resumes_after_its_path_detaches() {
     .expect("the idle session resumes within its grace");
 
     // The resume attached to the existing session, and it still answers.
+    // On 1-RTT resume the daemon attaches as soon as the initiator's first
+    // encrypted record (`Ack` proof-of-liveness) arrives over loopback
+    // (ADR-163), so wait briefly for that packet to land.
     assert_eq!(
         service.session_count(),
         1,
         "the resume must not start a second session"
     );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while service.attached_path_count(&ticket.session_id) != Some(1) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the resumed path attaches once its proof-of-liveness record arrives");
     assert_eq!(service.attached_path_count(&ticket.session_id), Some(1));
     let mut resumed = SecureClient {
         client: resumed,

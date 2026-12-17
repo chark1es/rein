@@ -199,13 +199,15 @@ impl DelayProxy {
     }
 }
 
+type DelayQueue = Arc<Mutex<VecDeque<(Instant, Vec<u8>)>>>;
+
 async fn forward_delayed(
     mut reader: tokio::net::tcp::OwnedReadHalf,
     mut writer: tokio::net::tcp::OwnedWriteHalf,
     delay: Duration,
     frozen: Arc<std::sync::atomic::AtomicBool>,
 ) {
-    let queue: Arc<Mutex<VecDeque<(Instant, Vec<u8>)>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let queue: DelayQueue = Arc::new(Mutex::new(VecDeque::new()));
     let notify = Arc::new(Notify::new());
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
@@ -542,14 +544,11 @@ async fn t3a_socket_drop_reconnect_timing() {
         run_app_handshake_and_list(&mut client).await;
 
         let mut samples = Vec::with_capacity(runs);
-        let mut next_id = 10u64;
-        for _ in 0..runs {
+        for req_id in (10u64..).take(runs) {
             // Brief settle so any delayed ack finishes before we cut the socket.
             tokio::time::sleep(Duration::from_millis(15)).await;
             let t0 = Instant::now();
             proxy.drop_active();
-            let req_id = next_id;
-            next_id += 1;
             client
                 .send(encode_frame(
                     req_id,
@@ -598,13 +597,10 @@ async fn t3a_half_open_reconnect_timing() {
     run_app_handshake_and_list(&mut client).await;
 
     let mut samples = Vec::with_capacity(runs);
-    let mut next_id = 50u64;
-    for _ in 0..runs {
+    for req_id in (50u64..).take(runs) {
         tokio::time::sleep(Duration::from_millis(15)).await;
         let t0 = Instant::now();
         proxy.freeze_active();
-        let req_id = next_id;
-        next_id += 1;
         client
             .send(encode_frame(
                 req_id,
