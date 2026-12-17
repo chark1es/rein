@@ -26,6 +26,12 @@ export type WslDistroStatus = {
   running: boolean;
   wslVersion: number;
   state: DistroInstallState;
+  /**
+   * Whether the desktop shell has cryptographically verified that this
+   * distribution's own `reind` answers on its loopback port (independent of
+   * `state === "update_available"`, ADR-179).
+   */
+  verified?: boolean;
   installedVersion?: string;
   port?: number;
   systemd: boolean;
@@ -33,6 +39,21 @@ export type WslDistroStatus = {
   wsUrl?: string;
   token?: string;
   journalId?: string;
+};
+
+/** Freshly verified loopback endpoint returned by `wsl_connect_endpoint` (ADR-179). */
+export type WslVerifiedEndpoint = {
+  distro: string;
+  port: number;
+  wsUrl: string;
+  token: string;
+  journalId: string;
+};
+
+/** One native OS drag-and-drop entry emitted by the Tauri window (`rein://native-drop`). */
+export type NativeDropEntry = {
+  path: string;
+  isDir: boolean;
 };
 
 export type WslFallbackNotice =
@@ -61,9 +82,15 @@ export type WslShell = {
   relaunch(): Promise<void>;
   translatePath(distro: string, path: string): Promise<string>;
   dismissFallback(): Promise<WslStatusSnapshot>;
+  /**
+   * Verifies `distro`'s loopback listener via `/loopback-proof` right before
+   * opening or redialling a WebSocket, returning fresh credentials only on
+   * cryptographic match (ADR-179).
+   */
+  connectEndpoint?(distro: string): Promise<WslVerifiedEndpoint>;
   onState(listener: (snapshot: WslStatusSnapshot) => void): () => void;
-  /** Native OS drag-and-drop paths delivered by the Tauri window (`rein://native-drop`). */
-  onNativeDrop?(listener: (paths: string[]) => void): () => void;
+  /** Native OS drag-and-drop entries delivered by the Tauri window (`rein://native-drop`). */
+  onNativeDrop?(listener: (entries: NativeDropEntry[]) => void): () => void;
 };
 
 const EVENT_WSL_STATE = "rein://wsl-state";
@@ -102,6 +129,7 @@ export function wslShell(): WslShell | null {
     relaunch: () => shell.invoke<void>("wsl_relaunch"),
     translatePath: (distro, path) => shell.invoke<string>("wsl_translate_path", { distro, path }),
     dismissFallback: () => shell.invoke<WslStatusSnapshot>("wsl_dismiss_fallback"),
+    connectEndpoint: (distro) => shell.invoke<WslVerifiedEndpoint>("wsl_connect_endpoint", { distro }),
     onState: (listener) => {
       let disposed = false;
       let unlisten: (() => void) | null = null;
@@ -117,7 +145,16 @@ export function wslShell(): WslShell | null {
     onNativeDrop: (listener) => {
       let disposed = false;
       let unlisten: (() => void) | null = null;
-      void listenOnShell<string[]>(EVENT_NATIVE_DROP, listener).then((fn) => {
+      void listenOnShell<Array<NativeDropEntry | string>>(EVENT_NATIVE_DROP, (raw) => {
+        const entries: NativeDropEntry[] = raw
+          .map((item) =>
+            typeof item === "string"
+              ? { path: item, isDir: false }
+              : { path: item.path, isDir: Boolean(item.isDir) },
+          )
+          .filter((entry) => entry.path.trim().length > 0);
+        if (entries.length > 0) listener(entries);
+      }).then((fn) => {
         if (disposed) fn();
         else unlisten = fn;
       });

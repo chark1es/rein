@@ -294,6 +294,7 @@ pub fn run() {
             wsl::wsl_relaunch,
             wsl::wsl_translate_path,
             wsl::wsl_dismiss_fallback,
+            wsl::wsl_connect_endpoint,
         ]))
         .setup(move |app| {
             let handle = app.handle().clone();

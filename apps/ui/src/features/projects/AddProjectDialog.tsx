@@ -28,11 +28,11 @@ import {
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
 import { clearPendingAdd, markAdded } from "@/features/newThread/continueAfterAdd";
+import { noteDomPathDropHandled, registerNativeDropTarget } from "@/features/wsl/nativeDrop";
 import { isWindowsPath, wslDistroFromPlatform } from "@/features/wsl/wslPaths";
 import { translatePathForWsl } from "@/features/wsl/wslStore";
 import type { DirectoryListing, ProjectSource } from "@/gen";
 import { machineName } from "@/hooks/use-inbox-input";
-import { wslShell } from "@/lib/platform/wslShell";
 import {
   closeAddProject,
   connectedMachines,
@@ -123,18 +123,21 @@ function FolderBrowser({
   );
 
   // Desktop shell fallback for Files-only Explorer folder drops where WebView2
-  // withholds the folder path from HTML5 `DataTransfer` (ADR-179).
+  // withholds the folder path from HTML5 `DataTransfer` (ADR-179). Registered
+  // at `"dialog"` priority so an open Add Project dialog wins over the composer.
   useEffect(() => {
-    const shell = wslShell();
-    if (!shell?.onNativeDrop) return;
-    return shell.onNativeDrop((paths) => {
-      const first = paths[0]?.trim();
-      if (!first) return;
-      const now = Date.now();
-      const prev = lastDropRef.current;
-      if (prev && prev.raw === first && now - prev.at < 250) return;
-      lastDropRef.current = { raw: first, at: now };
-      openPath(first);
+    return registerNativeDropTarget({
+      priority: "dialog",
+      onDrop: (entries) => {
+        const first = entries[0]?.path.trim();
+        if (!first) return false;
+        const now = Date.now();
+        const prev = lastDropRef.current;
+        if (prev && prev.raw === first && now - prev.at < 250) return true;
+        lastDropRef.current = { raw: first, at: now };
+        openPath(first);
+        return true;
+      },
     });
   }, [openPath]);
 
@@ -162,6 +165,7 @@ function FolderBrowser({
         const first = dropped[0];
         if (first) {
           lastDropRef.current = { raw: first, at: Date.now() };
+          noteDomPathDropHandled();
           openPath(first);
         }
       }}

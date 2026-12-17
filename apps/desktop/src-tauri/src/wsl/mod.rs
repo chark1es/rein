@@ -37,13 +37,14 @@ use crate::platform;
 
 use self::parse::{WslDistroInfo, default_computer_name, is_version_older};
 use self::runner::{
-    CONFIGURE_TIMEOUT, HealthInfo, INSTALL_TIMEOUT, PROBE_TIMEOUT, SystemWslRunner, WslRunner,
-    sha256_hex,
+    CONFIGURE_TIMEOUT, FAST_PROBE_TIMEOUT, HealthInfo, INSTALL_TIMEOUT, LOGIN_PATH_TIMEOUT,
+    PROBE_TIMEOUT, ProofOutcome, SystemWslRunner, WslRunner, sha256_hex,
 };
 use self::scripts::{
-    DistroProbe, build_configure_script, build_install_local_binary_script,
-    build_install_via_install_sh, build_probe_script, build_stop_daemon_script,
-    build_systemd_restart_script, parse_probe_output,
+    DistroProbe, OwnedProcess, build_configure_script, build_install_local_binary_script,
+    build_install_via_install_sh, build_login_path_script, build_minimal_identity_probe_script,
+    build_owner_probe_script, build_probe_script, build_stop_daemon_script,
+    build_systemd_restart_script, parse_login_path_output, parse_probe_output,
 };
 use self::store::{
     FILE_NAME, WslConfig, WslFallbackNotice, allocate_port, load_from, reallocate_port,
@@ -65,10 +66,11 @@ const WSL_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const WSL_STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(6);
 /// Interval between background supervisor ticks.
 const SUPERVISOR_TICK: Duration = Duration::from_secs(5);
-/// Maximum consecutive automatic restart attempts before backing off until a
-/// manual action or distro recovery.
-const MAX_SUPERVISOR_ATTEMPTS: u32 = 5;
-/// How long a daemon must stay healthy before its restart backoff resets.
+/// Maximum capped delay between consecutive automatic supervisor restarts
+/// (never gives up forever; e.g. recovers after `wsl --update`).
+const MAX_SUPERVISOR_BACKOFF_SECS: u64 = 30;
+/// How long a daemon must stay continuously healthy before its restart backoff
+/// resets (short-lived flapping starts keep accumulating backoff).
 const BACKOFF_RESET_AFTER: Duration = Duration::from_secs(30);
 
 /// Lifecycle state of `reind` inside one WSL distribution.
@@ -104,6 +106,10 @@ pub struct WslDistroStatus {
     pub name: String,
     pub is_default: bool,
     pub running: bool,
+    /// True iff the loopback listener is currently verified as THIS distro's
+    /// `reind` (independent of whether `state` is `running` or
+    /// `update_available`, GPT P1-9).
+    pub verified: bool,
     pub wsl_version: u8,
     pub state: DistroInstallState,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -121,6 +127,29 @@ pub struct WslDistroStatus {
     pub journal_id: Option<String>,
 }
 
+/// Freshly verified loopback connection target returned by
+/// `wsl_connect_endpoint` right before every initial WebSocket connect and
+/// every automatic redial (GPT P0-4).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WslVerifiedEndpoint {
+    pub distro: String,
+    pub port: u16,
+    pub ws_url: String,
+    pub token: String,
+    pub journal_id: String,
+}
+
+/// One OS-dropped file or directory delivered over `rein://native-drop`,
+/// carrying `is_dir` from the OS filesystem so the composer distinguishes
+/// typeless Explorer folders from genuine 0-byte empty files (GPT P2-12).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeDropEntry {
+    pub path: String,
+    pub is_dir: bool,
+}
+
 /// Snapshot returned by `wsl_*` commands and emitted on `rein://wsl-state`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -135,7 +164,12 @@ pub struct WslStatusSnapshot {
     pub distros: Vec<WslDistroStatus>,
 }
 
-/// Bounded exponential backoff state for supervised restarts.
+/// Capped exponential backoff state for supervised restarts.
+///
+/// Preserves restart history across short-lived starts until the daemon stays
+/// continuously healthy for [`BACKOFF_RESET_AFTER`] (or an explicit manual
+/// Retry resets it), and caps the delay at [`MAX_SUPERVISOR_BACKOFF_SECS`]
+/// instead of giving up permanently (GPT P2-11, Opus P2-5).
 #[derive(Clone, Debug, Default)]
 struct RestartBackoff {
     attempts: u32,
@@ -145,15 +179,12 @@ struct RestartBackoff {
 
 impl RestartBackoff {
     fn can_attempt(&self, now: Instant) -> bool {
-        if self.attempts >= MAX_SUPERVISOR_ATTEMPTS {
-            return false;
-        }
         self.next_retry_at.is_none_or(|at| now >= at)
     }
 
     fn record_attempt(&mut self, now: Instant) {
         self.attempts = self.attempts.saturating_add(1);
-        let secs = (1_u64 << self.attempts.min(5)).min(30);
+        let secs = (1_u64 << self.attempts.min(5)).min(MAX_SUPERVISOR_BACKOFF_SECS);
         self.next_retry_at = Some(now + Duration::from_secs(secs));
         self.healthy_since = None;
     }
@@ -167,6 +198,10 @@ impl RestartBackoff {
             None => self.healthy_since = Some(now),
             _ => {}
         }
+    }
+
+    fn note_unhealthy(&mut self) {
+        self.healthy_since = None;
     }
 
     fn reset(&mut self) {
@@ -183,9 +218,14 @@ struct DistroRuntime {
     error: Option<String>,
     probe: Option<DistroProbe>,
     health: Option<HealthInfo>,
-    /// True only when Windows `/healthz` returned valid `reind` JSON AND the
-    /// distro-side probe proved THIS distribution's own `reind` process owns
-    /// the listening socket AND provided a non-empty token + journal id.
+    /// Version staged on disk (when a binary download completed but restart
+    /// was deferred because turns or harness installs were active).
+    staged_version: Option<String>,
+    /// Exact Linux process identity owned by rein for fail-closed shutdown.
+    owned_process: Option<OwnedProcess>,
+    /// True only when Windows loopback verified THIS distro's `reind` (via
+    /// HMAC `/loopback-proof`, or legacy `/healthz` + `/proc` owner fallback on
+    /// HTTP 404) AND both token and journal id are non-empty.
     verified_healthy: bool,
     backoff: RestartBackoff,
 }
@@ -214,30 +254,36 @@ struct Inner {
     keepalives: BTreeMap<String, Child>,
 }
 
-/// Returns `true` only when `probe` and `health` jointly prove that this exact
-/// WSL distribution's `reind` owns the listener on its port and has both a
-/// non-empty access token and journal id.
-fn is_verified_distro_listener(probe: &DistroProbe, health: Option<&HealthInfo>) -> bool {
-    let Some(health) = health else {
-        return false;
-    };
-    if probe.listening_pid.is_none() {
-        return false;
-    }
-    let has_token = probe
+/// Returns `true` only when `probe` carries a non-empty token & journal id AND
+/// `proof` cryptographically proved this distro owns the loopback listener (or,
+/// on legacy pre-proof 2.7.0 daemons answering 404, `probe.listening_pid` +
+/// valid `/healthz` confirm ownership).
+fn resolve_verified_health(
+    runner: &dyn WslRunner,
+    port: u16,
+    probe: &DistroProbe,
+) -> Option<HealthInfo> {
+    let token = probe
         .token
         .as_deref()
-        .is_some_and(|tok| !tok.trim().is_empty());
-    let has_journal = probe
+        .map(str::trim)
+        .filter(|tok| !tok.is_empty())?;
+    let journal = probe
         .journal_id
         .as_deref()
-        .is_some_and(|jid| !jid.trim().is_empty());
-    if !has_token || !has_journal {
-        return false;
+        .map(str::trim)
+        .filter(|jid| !jid.is_empty())?;
+    if probe.listening_pid.is_none() {
+        return None;
     }
-    // Reject if the serving listener claims a completely different major/minor
-    // than the verified binary on disk when no upgrade is in progress.
-    !health.version.trim().is_empty()
+    match runner.verify_loopback_proof(port, token, journal) {
+        ProofOutcome::Verified(health) => Some(health),
+        // Legacy fallback only when `/loopback-proof` returned HTTP 404.
+        ProofOutcome::Unsupported => runner.probe_port_health(port),
+        // Any failed proof (e.g. Windows process shadowing the same port in
+        // NAT mode) MUST fail closed even when Linux `listening_pid` is set!
+        ProofOutcome::Failed => None,
+    }
 }
 
 /// Injectable WSL manager (tested directly with a fake [`WslRunner`]).
@@ -325,28 +371,35 @@ impl WslManager {
                 .collect()
         };
 
-        let mut results: Vec<(String, Option<HealthInfo>, Option<DistroProbe>, bool)> = Vec::new();
+        let mut results: Vec<(
+            String,
+            Option<HealthInfo>,
+            Option<DistroProbe>,
+            Option<u16>,
+            bool,
+        )> = Vec::new();
         for (distro, port) in to_probe {
-            let health = port.and_then(|p| self.runner.probe_port_health(p));
             // Only shell into distros that are already running so refresh never
             // boots a user's stopped distribution. Notice we do NOT boot a
             // stopped distro just because an unrelated process answers on its
             // saved port!
             let probe = if distro.running {
-                self.probe_distro(&distro.name, port)
+                self.probe_distro(&distro.name, port).ok()
             } else {
                 None
             };
-            let verified = probe
-                .as_ref()
-                .is_some_and(|p| is_verified_distro_listener(p, health.as_ref()));
-            results.push((distro.name, health, probe, verified));
+            let verified_health = match (port, probe.as_ref()) {
+                (Some(p), Some(pr)) => resolve_verified_health(self.runner.as_ref(), p, pr),
+                _ => None,
+            };
+            let verified = verified_health.is_some();
+            results.push((distro.name, verified_health, probe, port, verified));
         }
 
         let now = Instant::now();
         let mut inner = self.lock();
         let mut config_dirty = false;
-        for (name, health, probe, verified) in results {
+        for (name, health, probe, port, verified) in results {
             let serving_version = health
                 .as_ref()
                 .filter(|_| verified)
@@ -365,8 +418,18 @@ impl WslManager {
             rt.verified_healthy = verified;
             if verified {
                 rt.backoff.note_healthy(now);
+            } else {
+                rt.backoff.note_unhealthy();
             }
             if let Some(probe) = probe {
+                if let Some(p) = port {
+                    if let Some(owned) = probe.owned_process(p) {
+                        rt.owned_process = Some(owned);
+                    }
+                }
+                if let Some(disk_ver) = probe.reind_version.clone() {
+                    rt.staged_version = Some(disk_ver);
+                }
                 rt.probe = Some(probe);
             }
         }
@@ -471,6 +534,7 @@ impl WslManager {
             name: info.name.clone(),
             is_default: info.is_default,
             running: info.running || verified_healthy,
+            verified: verified_healthy,
             wsl_version: info.wsl_version,
             state,
             installed_version,
@@ -483,15 +547,75 @@ impl WslManager {
         }
     }
 
-    fn probe_distro(&self, distro: &str, expected_port: Option<u16>) -> Option<DistroProbe> {
-        let output = self
-            .runner
-            .run_script(distro, &build_probe_script(expected_port), PROBE_TIMEOUT)
-            .ok()?;
+    fn probe_distro(
+        &self,
+        distro: &str,
+        expected_port: Option<u16>,
+    ) -> Result<DistroProbe, String> {
+        let output =
+            self.runner
+                .run_script(distro, &build_probe_script(expected_port), PROBE_TIMEOUT)?;
         if !output.success() {
+            return Err(output.failure_reason());
+        }
+        Ok(parse_probe_output(&output.stdout))
+    }
+
+    /// Probes a distribution and, if the full identity probe fails or times
+    /// out, retries once with a minimal bounded identity probe (no systemd, no
+    /// login profile) before failing closed so an inconclusive probe is NEVER
+    /// mistaken for an absent binary (GPT P1-8).
+    fn probe_distro_with_retry(
+        &self,
+        distro: &str,
+        expected_port: Option<u16>,
+    ) -> Result<DistroProbe, String> {
+        match self.probe_distro(distro, expected_port) {
+            Ok(probe) => Ok(probe),
+            Err(first_err) => {
+                let retry = self.runner.run_script(
+                    distro,
+                    &build_minimal_identity_probe_script(expected_port),
+                    FAST_PROBE_TIMEOUT,
+                );
+                match retry {
+                    Ok(out) if out.success() => Ok(parse_probe_output(&out.stdout)),
+                    Ok(out) => Err(format!(
+                        "could not probe WSL distribution {distro} (retry failed: {})",
+                        out.failure_reason()
+                    )),
+                    Err(err) => Err(format!(
+                        "could not probe WSL distribution {distro} ({first_err}; retry: {err})"
+                    )),
+                }
+            }
+        }
+    }
+
+    /// Lightweight `/proc`-only owner refresh (no login shell, no `reind` exec).
+    fn probe_owner_only(&self, distro: &str, port: u16) -> Option<OwnedProcess> {
+        let out = self
+            .runner
+            .run_script(distro, &build_owner_probe_script(port), FAST_PROBE_TIMEOUT)
+            .ok()?;
+        if !out.success() {
             return None;
         }
-        Some(parse_probe_output(&output.stdout))
+        parse_probe_output(&out.stdout).owned_process(port)
+    }
+
+    /// Captures the distro's login-shell `PATH` only right before configuring
+    /// or spawning `reind` (never on steady-state probes or healthy supervisor
+    /// ticks, Opus P1-1 / Opus P2-3).
+    fn capture_login_path(&self, distro: &str) -> Option<String> {
+        let out = self
+            .runner
+            .run_script(distro, &build_login_path_script(), LOGIN_PATH_TIMEOUT)
+            .ok()?;
+        if !out.success() {
+            return None;
+        }
+        parse_login_path_output(&out.stdout)
     }
 
     /// Installs (or updates/starts) `reind` in one distribution. Idempotent: if
@@ -571,8 +695,17 @@ impl WslManager {
                     rt.error = None;
                     rt.verified_healthy = true;
                     rt.health = Some(health.clone());
+                    rt.owned_process = probe.owned_process(*final_port);
+                    rt.staged_version = probe.reind_version.clone();
                     rt.probe = Some(probe.clone());
-                    rt.backoff.reset();
+                    // Explicit user actions (Install / Retry / Update) reset
+                    // restart backoff immediately; automatic supervisor starts
+                    // preserve restart history until sustained health (GPT P2-11).
+                    if policy == InstallPolicy::InstallOrUpgrade {
+                        rt.backoff.reset();
+                    } else {
+                        rt.backoff.note_healthy(Instant::now());
+                    }
                     let managed = inner.config.distros.entry(distro.to_owned()).or_default();
                     managed.port = *final_port;
                     managed.installed = true;
@@ -606,15 +739,22 @@ impl WslManager {
         policy: InstallPolicy,
     ) -> Result<(u16, DistroProbe, HealthInfo), String> {
         let mut port = initial_port;
-        let initial_probe = self.probe_distro(distro, Some(port)).unwrap_or_default();
-        let initial_health = self.runner.probe_port_health(port);
-        let initial_verified = is_verified_distro_listener(&initial_probe, initial_health.as_ref());
+        // Distinguish inconclusive probe failure from confirmed absence
+        // (GPT P1-8): retry once with a minimal bounded identity probe, and on
+        // failure return Err WITHOUT installing, rewriting the persisted port,
+        // or restarting anything!
+        let initial_probe = self.probe_distro_with_retry(distro, Some(port))?;
+        let initial_verified_health =
+            resolve_verified_health(self.runner.as_ref(), port, &initial_probe);
+        let initial_verified = initial_verified_health.is_some();
 
-        // Security check (GPT P0-2): if our persisted port is NOT owned by this
-        // distro's `reind` (`listening_pid.is_none()`) AND something else is
-        // listening on Windows `127.0.0.1:<port>`, NEVER disclose the token or
-        // adopt that listener — reallocate a genuinely free port or fail closed!
-        if initial_probe.listening_pid.is_none() && !self.runner.is_port_free(port) {
+        // Security check (GPT P0-2, GPT P0-4): if our persisted port is NOT
+        // verified as THIS distro's `reind` (either nothing in Linux owns it, OR
+        // a Windows process is shadowing the port in NAT mode so cryptographic
+        // proof failed!) AND something is holding Windows `127.0.0.1:<port>`,
+        // NEVER disclose the token or adopt that listener — reallocate a free
+        // port or fail closed!
+        if !initial_verified && !self.runner.is_port_free(port) {
             let new_port = {
                 let mut inner = self.lock();
                 let next = reallocate_port(&mut inner.config, distro, port, |p| {
@@ -642,44 +782,40 @@ impl WslManager {
         }
 
         let has_binary = initial_probe.reind_path.is_some();
-        let needs_binary = match policy {
+        let disk_needs_download = match policy {
             InstallPolicy::StartOnly => !has_binary,
             InstallPolicy::InstallOrUpgrade => !matches!(
                 initial_probe.reind_version.as_deref(),
                 Some(ver) if !is_version_older(ver, &self.desktop_version)
             ),
         };
+        let serving_needs_restart = policy == InstallPolicy::InstallOrUpgrade
+            && initial_verified_health
+                .as_ref()
+                .is_some_and(|h| is_version_older(&h.version, &self.desktop_version));
 
-        // Idle check before upgrading a running daemon (GPT P1-7 / Opus P1-3):
-        // never interrupt active turns!
-        if needs_binary && initial_verified {
-            if let Some(health) = initial_health.as_ref() {
-                if health.active_turns > 0 {
-                    return Err(format!(
-                        "cannot update {distro} while {} turn(s) are active; will retry when idle",
-                        health.active_turns
-                    ));
-                }
-            }
-        }
-
+        // Prepare phase (GPT P1-7, Opus P2-2): download & atomically stage the
+        // new binary on disk BEFORE stopping/restarting any running daemon so
+        // offline/download failures leave the existing daemon running and
+        // untouched.
         let mut upgraded_binary = false;
-        if needs_binary {
-            // Download & atomically place the new binary BEFORE stopping any
-            // running daemon so offline/download failures leave the existing
-            // daemon untouched and serving.
+        if disk_needs_download {
             self.install_binary(distro)?;
             upgraded_binary = true;
+            let mut inner = self.lock();
+            let rt = inner.runtime.entry(distro.to_owned()).or_default();
+            rt.staged_version = Some(self.desktop_version.clone());
         }
 
-        let probe_after_install = self.probe_distro(distro, Some(port)).ok_or_else(|| {
-            format!("could not verify installed reind inside WSL distribution {distro}")
-        })?;
+        let probe_after_install = if upgraded_binary {
+            self.probe_distro_with_retry(distro, Some(port))?
+        } else {
+            initial_probe.clone()
+        };
         let reind_bin = probe_after_install.reind_path.clone().ok_or_else(|| {
             format!("reind binary was not found inside WSL distribution {distro} after install")
         })?;
         let expected_version = probe_after_install.reind_version.clone();
-        let login_path = probe_after_install.login_path.clone();
 
         let desired_name = if probe_after_install.has_custom_name {
             None
@@ -687,29 +823,66 @@ impl WslManager {
             Some(default_computer_name(distro, &self.windows_host))
         };
 
-        let current_health = self.runner.probe_port_health(port);
-        let already_verified =
-            is_verified_distro_listener(&probe_after_install, current_health.as_ref());
+        let current_verified_health =
+            resolve_verified_health(self.runner.as_ref(), port, &probe_after_install);
+        let already_verified = current_verified_health.is_some();
+        let needs_upgrade_commit = upgraded_binary || serving_needs_restart;
 
-        // Fast path: already verified healthy, no binary upgrade, and (for
-        // systemd) service is active -> adopt immediately without restarting or
-        // interrupting anything. For `StartOnly` (WSL-only startup / supervisor)
-        // never re-run `service install` just to set a default computer name.
+        // Fast path: already verified healthy, no pending upgrade commit, and
+        // (for systemd) service is active -> adopt immediately without
+        // restarting, spawning a login shell, or interrupting anything.
         if already_verified
-            && !upgraded_binary
+            && !needs_upgrade_commit
             && (policy == InstallPolicy::StartOnly || desired_name.is_none())
             && (!probe_after_install.systemd || probe_after_install.service_active)
         {
             if probe_after_install.systemd {
                 self.ensure_keepalive(distro);
             }
-            if let Some(health) = current_health {
+            if let Some(health) = current_verified_health {
                 return Ok((port, probe_after_install, health));
             }
         }
 
+        // Commit-time idle check (GPT P1-7, Opus P2-2): re-check fresh health
+        // RIGHT BEFORE committing a restart/shutdown of a running daemon (after
+        // download finished!). Defer on active turns, running harness installs,
+        // or unknown health (never interrupt active work; staged binary stays
+        // on disk and retries when idle).
+        if needs_upgrade_commit && (initial_verified || probe_after_install.listening_pid.is_some())
+        {
+            let commit_health =
+                resolve_verified_health(self.runner.as_ref(), port, &probe_after_install);
+            match commit_health {
+                None => {
+                    return Err(format!(
+                        "cannot restart {distro} while daemon health is unknown; update is staged and will retry when idle"
+                    ));
+                }
+                Some(h) if h.active_turns > 0 || h.running_installs > 0 => {
+                    // Keep the serving daemon marked verified & UpdateAvailable so
+                    // it stays connected and retries automatically once idle.
+                    let mut inner = self.lock();
+                    let rt = inner.runtime.entry(distro.to_owned()).or_default();
+                    rt.verified_healthy = true;
+                    rt.health = Some(h.clone());
+                    rt.staged_version = expected_version.clone();
+                    rt.probe = Some(probe_after_install.clone());
+                    return Err(format!(
+                        "cannot update {distro} while {} turn(s) and {} install(s) are active; update is staged and will retry when idle",
+                        h.active_turns, h.running_installs
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+
+        // Capture login-shell PATH ONLY right here before configuring or
+        // spawning `reind` (Opus P1-1 / Opus P2-3).
+        let login_path = self.capture_login_path(distro);
+
         if probe_after_install.systemd {
-            if upgraded_binary && already_verified {
+            if needs_upgrade_commit && already_verified {
                 let restart = build_systemd_restart_script(&reind_bin, port, login_path.as_deref());
                 let out = self
                     .runner
@@ -758,22 +931,33 @@ impl WslManager {
                     out.failure_reason()
                 ));
             }
-            if upgraded_binary && (already_verified || probe_after_install.listening_pid.is_some())
+            if needs_upgrade_commit
+                && (already_verified || probe_after_install.listening_pid.is_some())
             {
-                // Coordinated Linux shutdown (GPT P1-6): stop the owned Linux
-                // `reind` process on `port` and wait for `port` to close before
-                // spawning the new binary so an old listener can never pass health.
-                self.stop_supervised_one(distro, Some(port), probe_after_install.listening_pid);
+                // Strict fail-closed Linux shutdown (GPT P0-5, GPT P1-6): only
+                // signal the exact verified owned process (PID + start ticks +
+                // exact executable + listening socket).
+                let owned = probe_after_install.owned_process(port).or_else(|| {
+                    self.lock()
+                        .runtime
+                        .get(distro)
+                        .and_then(|rt| rt.owned_process.clone())
+                        .filter(|o| o.port == port)
+                });
+                let Some(owned) = owned else {
+                    return Err(format!(
+                        "refusing to stop reind in {distro} on 127.0.0.1:{port}: process ownership could not be verified"
+                    ));
+                };
+                self.stop_supervised_one(distro, Some(&owned));
                 if !self.wait_for_port_stopped(port, WSL_STOP_WAIT_TIMEOUT) {
                     return Err(format!(
                         "previous reind in {distro} did not release 127.0.0.1:{port} before upgrade"
                     ));
                 }
             }
-            let still_running = is_verified_distro_listener(
-                &probe_after_install,
-                self.runner.probe_port_health(port).as_ref(),
-            );
+            let still_running =
+                resolve_verified_health(self.runner.as_ref(), port, &probe_after_install).is_some();
             if !still_running {
                 let child =
                     self.runner
@@ -786,22 +970,21 @@ impl WslManager {
             }
         }
 
-        let health = self
+        let _initial_up = self
             .wait_for_port_health(port, WSL_START_TIMEOUT)
             .ok_or_else(|| format!("reind did not answer on 127.0.0.1:{port} inside {distro}"))?;
 
-        // Re-probe after startup to confirm THIS distro's PID owns `port`,
-        // collect the live journal id & non-empty token, and verify the serving
-        // version matches the binary we installed (GPT P0-2, GPT P1-6).
-        let final_probe = self.probe_distro(distro, Some(port)).ok_or_else(|| {
-            format!("could not verify running reind identity inside WSL distribution {distro}")
-        })?;
-        if !is_verified_distro_listener(&final_probe, Some(&health)) {
-            return Err(format!(
-                "listener on 127.0.0.1:{port} could not be verified as {distro}'s reind (missing PID, token, or journal id)"
-            ));
-        }
-        if upgraded_binary {
+        // Re-probe after startup to collect the live owned PID + start ticks +
+        // exe + token + journal id, then cryptographically verify the Windows
+        // loopback listener against that distro's identity (GPT P0-4, GPT P1-6).
+        let final_probe = self.probe_distro_with_retry(distro, Some(port))?;
+        let health =
+            resolve_verified_health(self.runner.as_ref(), port, &final_probe).ok_or_else(|| {
+                format!(
+                    "listener on 127.0.0.1:{port} failed identity proof for WSL distribution {distro}"
+                )
+            })?;
+        if needs_upgrade_commit {
             if let Some(expected) = expected_version.as_deref() {
                 if health.version != expected {
                     return Err(format!(
@@ -975,7 +1158,7 @@ impl WslManager {
             }
             if let Some(p) = port {
                 if let Some(health) = self.runner.probe_port_health(p) {
-                    if health.active_turns > 0 {
+                    if health.active_turns > 0 || health.running_installs > 0 {
                         continue;
                     }
                 }
@@ -1181,19 +1364,33 @@ impl WslManager {
         self.supervise_managed_once(Instant::now(), on_change);
     }
 
-    /// One supervision pass: polls managed children (both non-systemd `reind`
-    /// wrappers — including the WSL-only primary — and systemd keepalives) and
-    /// restarts any crashed/terminated managed distribution under bounded
-    /// exponential backoff.
+    /// One supervision pass (Opus P1-1, GPT P2-11, Opus P2-5):
+    ///
+    /// In the healthy steady state this performs ONLY an in-memory `try_wait`
+    /// on managed children plus a cheap loopback proof/health HTTP check — ZERO
+    /// `wsl.exe` spawns, ZERO login shells, and ZERO `/proc` scans. Full probes
+    /// run only on state change (uptime reset, version change, missing cached
+    /// identity, or restart).
     pub fn supervise_managed_once(
         &self,
         now: Instant,
         on_change: &(dyn Fn(&WslStatusSnapshot) + Send + Sync),
     ) {
+        struct ManagedCheck {
+            distro: String,
+            port: u16,
+            wrapper_exited: bool,
+            systemd: bool,
+            cached_token: Option<String>,
+            cached_journal: Option<String>,
+            prev_health: Option<HealthInfo>,
+            was_verified: bool,
+        }
+
         if self.stopping.load(Ordering::SeqCst) {
             return;
         }
-        let managed: Vec<(String, u16, bool)> = {
+        let managed: Vec<ManagedCheck> = {
             let mut inner = self.lock();
             if !inner.available {
                 return;
@@ -1231,64 +1428,271 @@ impl WslManager {
                             .any(|d| d.eq_ignore_ascii_case(name))
                 })
                 .map(|(name, rec)| {
+                    let rt = inner.runtime.get(name);
+                    let probe = rt.and_then(|r| r.probe.as_ref());
                     let wrapper_exited = exited_children.iter().any(|e| e == name)
                         || exited_keepalives.iter().any(|e| e == name);
-                    (name.clone(), rec.port, wrapper_exited)
+                    ManagedCheck {
+                        distro: name.clone(),
+                        port: rec.port,
+                        wrapper_exited,
+                        systemd: probe.map(|p| p.systemd).unwrap_or(!rec.desktop_supervised),
+                        cached_token: probe.and_then(|p| p.token.clone()),
+                        cached_journal: probe.and_then(|p| p.journal_id.clone()),
+                        prev_health: rt.and_then(|r| r.health.clone()),
+                        was_verified: rt.is_some_and(|r| r.verified_healthy),
+                    }
                 })
                 .collect()
         };
 
-        for (distro, port, wrapper_exited) in managed {
+        for item in managed {
             if self.stopping.load(Ordering::SeqCst) {
                 return;
             }
-            let health = self.runner.probe_port_health(port);
-            let probe = if health.is_some() {
-                self.probe_distro(&distro, Some(port))
-            } else {
-                None
-            };
-            let healthy = probe
-                .as_ref()
-                .is_some_and(|p| is_verified_distro_listener(p, health.as_ref()));
+            let distro = item.distro;
+            let port = item.port;
 
-            if healthy {
-                if probe.as_ref().is_some_and(|p| p.systemd) {
+            // Cheap steady-state loopback check: zero `wsl.exe` spawns when
+            // cached `(token, journal_id)` passes HMAC `/loopback-proof`!
+            let verified_health = match (
+                item.cached_token
+                    .as_deref()
+                    .filter(|t| !t.trim().is_empty()),
+                item.cached_journal
+                    .as_deref()
+                    .filter(|j| !j.trim().is_empty()),
+            ) {
+                (Some(tok), Some(jid)) => match self.runner.verify_loopback_proof(port, tok, jid) {
+                    ProofOutcome::Verified(h) => Some(h),
+                    ProofOutcome::Unsupported => {
+                        // Legacy pre-proof daemon: cheap `/healthz` check; only
+                        // refresh `/proc` owner when health changes.
+                        let h = self.runner.probe_port_health(port);
+                        match h {
+                            Some(health) if item.was_verified => {
+                                let changed = item.prev_health.as_ref().is_none_or(|prev| {
+                                    health.uptime_ms < prev.uptime_ms
+                                        || health.version != prev.version
+                                });
+                                if changed {
+                                    if let Some(owned) = self.probe_owner_only(&distro, port) {
+                                        let mut inner = self.lock();
+                                        let rt = inner.runtime.entry(distro.clone()).or_default();
+                                        rt.owned_process = Some(owned);
+                                        Some(health)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    Some(health)
+                                }
+                            }
+                            Some(health) => {
+                                if let Some(owned) = self.probe_owner_only(&distro, port) {
+                                    let mut inner = self.lock();
+                                    let rt = inner.runtime.entry(distro.clone()).or_default();
+                                    rt.owned_process = Some(owned);
+                                    Some(health)
+                                } else {
+                                    None
+                                }
+                            }
+                            None => None,
+                        }
+                    }
+                    ProofOutcome::Failed => None,
+                },
+                _ => {
+                    // No cached token/journal yet (e.g. fresh launch): check
+                    // `/healthz` first; only probe distro if port is answering.
+                    if self.runner.probe_port_health(port).is_some() {
+                        if let Ok(probe) = self.probe_distro_with_retry(&distro, Some(port)) {
+                            let h = resolve_verified_health(self.runner.as_ref(), port, &probe);
+                            if h.is_some() {
+                                let mut inner = self.lock();
+                                let rt = inner.runtime.entry(distro.clone()).or_default();
+                                rt.owned_process = probe.owned_process(port);
+                                rt.staged_version = probe.reind_version.clone();
+                                rt.probe = Some(probe);
+                            }
+                            h
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            if let Some(health) = verified_health {
+                let restarted_externally = item.prev_health.as_ref().is_some_and(|prev| {
+                    health.uptime_ms < prev.uptime_ms || health.version != prev.version
+                });
+                let refreshed_owner = if restarted_externally {
+                    self.probe_owner_only(&distro, port)
+                } else {
+                    None
+                };
+                if item.systemd && item.wrapper_exited {
                     self.ensure_keepalive(&distro);
                 }
                 let mut inner = self.lock();
                 if let Some(rt) = inner.runtime.get_mut(&distro) {
                     rt.verified_healthy = true;
-                    rt.health = health;
+                    rt.health = Some(health);
+                    if let Some(owned) = refreshed_owner {
+                        rt.owned_process = Some(owned);
+                    }
                     rt.backoff.note_healthy(now);
                 }
                 continue;
             }
 
-            // Daemon is down (or wrapper exited and port stopped answering).
-            let allowed = {
+            // Daemon is down or failed identity proof (e.g. listener swapped!).
+            let (allowed, invalidated_snap) = {
                 let mut inner = self.lock();
                 let rt = inner.runtime.entry(distro.clone()).or_default();
+                let was_verified = rt.verified_healthy;
                 rt.verified_healthy = false;
-                if rt.installing {
+                rt.health = None;
+                rt.backoff.note_unhealthy();
+                let snap = was_verified.then(|| self.build_snapshot(&inner));
+                let allowed = if rt.installing {
                     false
                 } else if rt.backoff.can_attempt(now) {
                     rt.backoff.record_attempt(now);
                     true
                 } else {
                     false
-                }
+                };
+                (allowed, snap)
             };
+            if let Some(snap) = invalidated_snap {
+                on_change(&snap);
+            }
             if !allowed {
                 continue;
             }
             diagnostics::info(&format!(
-                "restarting managed WSL daemon in {distro} (wrapper_exited={wrapper_exited})"
+                "restarting managed WSL daemon in {distro} (wrapper_exited={})",
+                item.wrapper_exited
             ));
             if let Err(error) = self.start_distro(&distro, on_change) {
                 diagnostics::warn(&format!(
                     "WSL supervisor restart failed for {distro}: {error}"
                 ));
+            }
+        }
+    }
+
+    /// Verifies right before a WebSocket connect or redial that the listener
+    /// answering on `distro`'s loopback port cryptographically proves knowledge
+    /// of `distro`'s `(token, journal_id)`, returning fresh connection
+    /// credentials or failing closed so a swapped/foreign listener can never
+    /// receive the bearer token (GPT P0-4, Opus P2-1).
+    pub fn connect_endpoint(
+        &self,
+        distro: &str,
+        on_change: &(dyn Fn(&WslStatusSnapshot) + Send + Sync),
+    ) -> Result<WslVerifiedEndpoint, String> {
+        let (canonical_name, port, cached_token, cached_journal) = {
+            let inner = self.lock();
+            let entry = inner
+                .config
+                .distros
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(distro))
+                .map(|(name, rec)| (name.clone(), rec.port));
+            let Some((name, port)) = entry.filter(|(_, p)| *p > 0) else {
+                return Err(format!("WSL distribution {distro} has no assigned port"));
+            };
+            let probe = inner.runtime.get(&name).and_then(|rt| rt.probe.as_ref());
+            (
+                name,
+                port,
+                probe.and_then(|p| p.token.clone()),
+                probe.and_then(|p| p.journal_id.clone()),
+            )
+        };
+
+        let (token, journal_id) = match (
+            cached_token.filter(|t| !t.trim().is_empty()),
+            cached_journal.filter(|j| !j.trim().is_empty()),
+        ) {
+            (Some(t), Some(j)) => (t, j),
+            _ => {
+                let probe = self.probe_distro_with_retry(&canonical_name, Some(port))?;
+                let tok = probe
+                    .token
+                    .clone()
+                    .filter(|t| !t.trim().is_empty())
+                    .ok_or_else(|| {
+                        format!("WSL distribution {canonical_name} has no access token")
+                    })?;
+                let jid = probe
+                    .journal_id
+                    .clone()
+                    .filter(|j| !j.trim().is_empty())
+                    .ok_or_else(|| {
+                        format!("WSL distribution {canonical_name} has no journal id")
+                    })?;
+                let mut inner = self.lock();
+                let rt = inner.runtime.entry(canonical_name.clone()).or_default();
+                rt.owned_process = probe.owned_process(port);
+                rt.probe = Some(probe);
+                (tok, jid)
+            }
+        };
+
+        let verified_health = match self.runner.verify_loopback_proof(port, &token, &journal_id) {
+            ProofOutcome::Verified(health) => Some(health),
+            ProofOutcome::Unsupported => {
+                // Legacy pre-proof 2.7.0 daemon: require both `/healthz` AND a
+                // fresh `/proc` owner check inside this distro's PID namespace.
+                let health = self.runner.probe_port_health(port);
+                let owned = self.probe_owner_only(&canonical_name, port);
+                match (health, owned) {
+                    (Some(h), Some(o)) => {
+                        let mut inner = self.lock();
+                        let rt = inner.runtime.entry(canonical_name.clone()).or_default();
+                        rt.owned_process = Some(o);
+                        Some(h)
+                    }
+                    _ => None,
+                }
+            }
+            ProofOutcome::Failed => None,
+        };
+
+        match verified_health {
+            Some(health) => {
+                let mut inner = self.lock();
+                let rt = inner.runtime.entry(canonical_name.clone()).or_default();
+                rt.verified_healthy = true;
+                rt.health = Some(health);
+                Ok(WslVerifiedEndpoint {
+                    distro: canonical_name,
+                    port,
+                    ws_url: format!("ws://127.0.0.1:{port}/ws"),
+                    token,
+                    journal_id,
+                })
+            }
+            None => {
+                let snap = {
+                    let mut inner = self.lock();
+                    let rt = inner.runtime.entry(canonical_name.clone()).or_default();
+                    rt.verified_healthy = false;
+                    rt.health = None;
+                    rt.backoff.note_unhealthy();
+                    self.build_snapshot(&inner)
+                };
+                on_change(&snap);
+                Err(format!(
+                    "listener on 127.0.0.1:{port} failed identity proof for WSL {canonical_name}"
+                ))
             }
         }
     }
@@ -1310,7 +1714,7 @@ impl WslManager {
         if cached.is_some() {
             return cached;
         }
-        let probe = self.probe_distro(&distro, port)?;
+        let probe = self.probe_distro(&distro, port).ok()?;
         if let Some(id) = probe.journal_id.clone() {
             self.lock().active_primary_journal = Some(id.clone());
             return Some(id);
@@ -1374,11 +1778,13 @@ impl WslManager {
             .collect()
     }
 
-    fn stop_supervised_one(&self, distro: &str, port: Option<u16>, known_pid: Option<u32>) {
-        // Coordinated shutdown inside the distro FIRST so the Linux `reind`
-        // process exits cleanly instead of surviving the Windows `wsl.exe` kill.
-        if let Some(port) = port {
-            let script = build_stop_daemon_script(port, known_pid);
+    fn stop_supervised_one(&self, distro: &str, owner: Option<&OwnedProcess>) {
+        // Coordinated fail-closed shutdown inside the distro FIRST so ONLY the
+        // exact verified owned `reind` process (PID + start ticks + exe + argv
+        // + socket) is signalled; ambiguous ownership sends NO Linux signal
+        // (GPT P0-5).
+        if let Some(owned) = owner {
+            let script = build_stop_daemon_script(owned);
             let _ = self
                 .runner
                 .run_script(distro, &script, Duration::from_secs(8));
@@ -1396,8 +1802,7 @@ impl WslManager {
         struct SupervisedTarget {
             distro: String,
             child: Child,
-            port: Option<u16>,
-            pid: Option<u32>,
+            owner: Option<OwnedProcess>,
         }
         self.stopping.store(true, Ordering::SeqCst);
         let (children, keepalives) = {
@@ -1411,16 +1816,15 @@ impl WslManager {
                         .get(&distro)
                         .map(|m| m.port)
                         .filter(|p| *p > 0);
-                    let pid = inner
-                        .runtime
-                        .get(&distro)
-                        .and_then(|rt| rt.probe.as_ref())
-                        .and_then(|p| p.listening_pid);
+                    let owner = inner.runtime.get(&distro).and_then(|rt| {
+                        rt.owned_process.clone().or_else(|| {
+                            port.and_then(|p| rt.probe.as_ref().and_then(|pr| pr.owned_process(p)))
+                        })
+                    });
                     SupervisedTarget {
                         distro,
                         child,
-                        port,
-                        pid,
+                        owner,
                     }
                 })
                 .collect();
@@ -1432,12 +1836,11 @@ impl WslManager {
         for SupervisedTarget {
             distro,
             mut child,
-            port,
-            pid,
+            owner,
         } in children
         {
-            if let Some(port) = port {
-                let script = build_stop_daemon_script(port, pid);
+            if let Some(owned) = owner.as_ref() {
+                let script = build_stop_daemon_script(owned);
                 let _ = self
                     .runner
                     .run_script(&distro, &script, Duration::from_secs(6));
@@ -1505,21 +1908,30 @@ fn emit_state(app: &AppHandle, snapshot: &WslStatusSnapshot) {
     );
 }
 
-/// Emits native OS dropped file/folder paths to the main webview so Add project
-/// can browse dragged Explorer folders even when WebView2 withholds their path.
+/// Emits native OS dropped file/folder entries (including `is_dir` from the OS
+/// filesystem) to the main webview so Add project and WSL composers can handle
+/// Files-only Explorer folder drops without misclassifying genuine 0-byte files.
 pub fn emit_native_drop(app: &AppHandle, paths: &[PathBuf]) {
-    let strings: Vec<String> = paths
+    let entries: Vec<NativeDropEntry> = paths
         .iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
+        .filter_map(|p| {
+            let path = p.to_string_lossy().into_owned();
+            if path.is_empty() {
+                return None;
+            }
+            Some(NativeDropEntry {
+                path,
+                is_dir: p.is_dir(),
+            })
+        })
         .collect();
-    if strings.is_empty() {
+    if entries.is_empty() {
         return;
     }
     let _ = app.emit_to(
         tauri::EventTarget::webview(crate::main_view::MAIN),
         EVENT_NATIVE_DROP,
-        strings,
+        entries,
     );
 }
 
@@ -1711,6 +2123,24 @@ pub fn wsl_dismiss_fallback(app: AppHandle, state: State<'_, WslState>) -> WslSt
     snap
 }
 
+/// Cryptographically verifies `distro`'s loopback listener right before every
+/// WebSocket connect and redial, returning a fresh `{ wsUrl, token, journalId }`
+/// only when the listener proves ownership (GPT P0-4).
+#[tauri::command]
+pub async fn wsl_connect_endpoint(
+    app: AppHandle,
+    state: State<'_, WslState>,
+    distro: String,
+) -> Result<WslVerifiedEndpoint, String> {
+    let manager = state.manager.clone();
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        manager.connect_endpoint(&distro, &|snap| emit_state(&handle, snap))
+    })
+    .await
+    .map_err(|error| format!("WSL endpoint verification interrupted: {error}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use self::runner::ScriptOutput;
@@ -1721,8 +2151,25 @@ mod tests {
     struct RunningFake {
         port: u16,
         pid: u32,
+        start_ticks: u64,
         version: String,
         active_turns: u64,
+        running_installs: u64,
+        uptime_ms: u64,
+    }
+
+    impl RunningFake {
+        fn new(port: u16, pid: u32, version: &str) -> Self {
+            Self {
+                port,
+                pid,
+                start_ticks: 100_000 + u64::from(pid),
+                version: version.to_owned(),
+                active_turns: 0,
+                running_installs: 0,
+                uptime_ms: 1000,
+            }
+        }
     }
 
     struct FakeWslRunner {
@@ -1732,11 +2179,17 @@ mod tests {
         systemd: Mutex<HashSet<String>>,
         /// Per-distro running reind process inside that distro's PID namespace.
         distro_listeners: Mutex<HashMap<String, RunningFake>>,
-        /// Unrelated external listeners occupying Windows loopback ports.
+        /// Unrelated external listeners occupying Windows loopback ports (even
+        /// if a Linux distro also listens on the same port in NAT mode!).
         external_listeners: Mutex<HashMap<u16, Option<HealthInfo>>>,
         /// Distros configured to return an empty token.
         empty_tokens: Mutex<HashSet<String>>,
         fail_install: Mutex<HashSet<String>>,
+        /// Number of upcoming probe scripts to time out/fail per distro.
+        fail_probes_remaining: Mutex<HashMap<String, usize>>,
+        /// Optional hook invoked right when `REIN_VERSION=` download runs (lets
+        /// tests start a turn or harness install DURING download!).
+        on_download: Mutex<Option<Box<dyn Fn(&str) + Send>>>,
         /// Simulates an old Linux process surviving the stop script on a port.
         sticky_ports: Mutex<HashSet<u16>>,
         /// If true, all ports appear busy externally.
@@ -1757,6 +2210,8 @@ mod tests {
                 external_listeners: Mutex::new(HashMap::new()),
                 empty_tokens: Mutex::new(HashSet::new()),
                 fail_install: Mutex::new(HashSet::new()),
+                fail_probes_remaining: Mutex::new(HashMap::new()),
+                on_download: Mutex::new(None),
                 sticky_ports: Mutex::new(HashSet::new()),
                 all_ports_busy: Mutex::new(false),
                 scripts_run: Mutex::new(Vec::new()),
@@ -1804,7 +2259,39 @@ mod tests {
                 .unwrap()
                 .push((distro.to_owned(), script.to_owned()));
 
-            if script.contains("reind_path=") {
+            if script.contains("login_path=") && !script.contains("reind_path=") {
+                return Ok(ScriptOutput {
+                    code: Some(0),
+                    stdout: "login_path=__REIN_PATH_START__/home/user/.nvm/bin:/usr/bin__REIN_PATH_END__\n"
+                        .to_owned(),
+                    stderr: String::new(),
+                    timed_out: false,
+                });
+            }
+
+            if script.contains("reind_path=") || script.contains("listening_start_ticks=") {
+                let should_fail = {
+                    let mut map = self.fail_probes_remaining.lock().unwrap();
+                    if let Some(rem) = map.get_mut(distro) {
+                        if *rem > 0 {
+                            *rem -= 1;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if should_fail {
+                    return Ok(ScriptOutput {
+                        code: None,
+                        stdout: String::new(),
+                        stderr: "probe timed out\n".into(),
+                        timed_out: true,
+                    });
+                }
+
                 let version = self.installed.lock().unwrap().get(distro).cloned();
                 let has_systemd = self.systemd.lock().unwrap().contains(distro);
                 let empty_tok = self.empty_tokens.lock().unwrap().contains(distro);
@@ -1812,13 +2299,21 @@ mod tests {
                     line.strip_prefix("port=")
                         .and_then(|p| p.trim().parse::<u16>().ok())
                 });
-                let listening_pid = self
+                let listener = self
                     .distro_listeners
                     .lock()
                     .unwrap()
                     .get(distro)
                     .filter(|r| expected_port.is_none_or(|p| p == r.port))
-                    .map(|r| r.pid);
+                    .cloned();
+                let (pid_str, ticks_str, exe_str) = match listener {
+                    Some(r) => (
+                        r.pid.to_string(),
+                        r.start_ticks.to_string(),
+                        "/home/user/.local/bin/reind".to_owned(),
+                    ),
+                    None => (String::new(), String::new(), String::new()),
+                };
                 let out = match version {
                     Some(ver) => format!(
                         "reind_path=/home/user/.local/bin/reind\n\
@@ -1829,16 +2324,16 @@ mod tests {
                          service_active={}\n\
                          linger=yes\n\
                          has_custom_name=no\n\
-                         listening_pid={}\n\
-                         login_path=__REIN_PATH_START__/home/user/.nvm/bin:/usr/bin__REIN_PATH_END__\n",
+                         listening_pid={pid_str}\n\
+                         listening_start_ticks={ticks_str}\n\
+                         listening_exe={exe_str}\n",
                         if empty_tok {
                             String::new()
                         } else {
                             format!("tok_{distro}")
                         },
                         if has_systemd { "yes" } else { "no" },
-                        if listening_pid.is_some() { "yes" } else { "no" },
-                        listening_pid.map(|p| p.to_string()).unwrap_or_default(),
+                        if !pid_str.is_empty() { "yes" } else { "no" },
                     ),
                     None => format!(
                         "reind_path=\n\
@@ -1846,8 +2341,9 @@ mod tests {
                          service_active=no\n\
                          linger=no\n\
                          has_custom_name=no\n\
-                         listening_pid=\n\
-                         login_path=__REIN_PATH_START__/home/user/.nvm/bin:/usr/bin__REIN_PATH_END__\n",
+                         listening_pid={pid_str}\n\
+                         listening_start_ticks={ticks_str}\n\
+                         listening_exe={exe_str}\n",
                         if has_systemd { "yes" } else { "no" }
                     ),
                 };
@@ -1872,6 +2368,9 @@ mod tests {
                     .lock()
                     .unwrap()
                     .insert(distro.to_owned(), "2.7.0".to_owned());
+                if let Some(hook) = self.on_download.lock().unwrap().as_ref() {
+                    hook(distro);
+                }
                 return Ok(ScriptOutput {
                     code: Some(0),
                     stdout: "Installed\n".into(),
@@ -1881,13 +2380,27 @@ mod tests {
             }
 
             if script.contains("kill -TERM") {
-                if let Some(port) = script.lines().find_map(|line| {
+                let port = script.lines().find_map(|line| {
                     line.strip_prefix("port=")
                         .and_then(|p| p.trim().parse::<u16>().ok())
-                }) {
+                });
+                let expected_pid = script.lines().find_map(|line| {
+                    line.strip_prefix("pid=")
+                        .and_then(|p| p.trim().parse::<u32>().ok())
+                });
+                let expected_ticks = script.lines().find_map(|line| {
+                    line.strip_prefix("expected_ticks=")
+                        .and_then(|t| t.trim().parse::<u64>().ok())
+                });
+                if let Some(port) = port {
                     if !self.sticky_ports.lock().unwrap().contains(&port) {
                         let mut listeners = self.distro_listeners.lock().unwrap();
-                        if listeners.get(distro).is_some_and(|r| r.port == port) {
+                        let matches_owner = listeners.get(distro).is_some_and(|r| {
+                            r.port == port
+                                && expected_pid.is_none_or(|p| p == r.pid)
+                                && expected_ticks.is_none_or(|t| t == r.start_ticks)
+                        });
+                        if matches_owner {
                             listeners.remove(distro);
                         }
                     }
@@ -1914,12 +2427,7 @@ mod tests {
                             .unwrap_or_else(|| "2.7.0".into());
                         self.distro_listeners.lock().unwrap().insert(
                             distro.to_owned(),
-                            RunningFake {
-                                port,
-                                pid: 1000 + u32::from(port),
-                                version: ver,
-                                active_turns: 0,
-                            },
+                            RunningFake::new(port, 1000 + u32::from(port), &ver),
                         );
                     }
                 }
@@ -1960,12 +2468,7 @@ mod tests {
             if !self.sticky_ports.lock().unwrap().contains(&port) {
                 self.distro_listeners.lock().unwrap().insert(
                     distro.to_owned(),
-                    RunningFake {
-                        port,
-                        pid: 2000 + u32::from(port),
-                        version: ver,
-                        active_turns: 0,
-                    },
+                    RunningFake::new(port, 2000 + u32::from(port), &ver),
                 );
             }
             Self::spawn_dummy_child()
@@ -2006,8 +2509,42 @@ mod tests {
                 .map(|r| HealthInfo {
                     version: r.version.clone(),
                     active_turns: r.active_turns,
-                    uptime_ms: 1000,
+                    running_installs: r.running_installs,
+                    uptime_ms: r.uptime_ms,
                 })
+        }
+
+        fn verify_loopback_proof(
+            &self,
+            port: u16,
+            expected_token: &str,
+            expected_journal_id: &str,
+        ) -> ProofOutcome {
+            // If an external Windows listener holds `port`, it shadows WSL's
+            // NAT relay on Windows loopback and CANNOT prove knowledge of the
+            // distro's `(token, journal_id)` even if Linux also listens!
+            if self.external_listeners.lock().unwrap().contains_key(&port) {
+                return ProofOutcome::Failed;
+            }
+            let listeners = self.distro_listeners.lock().unwrap();
+            let Some((name, r)) = listeners.iter().find(|(_, r)| r.port == port) else {
+                return ProofOutcome::Failed;
+            };
+            if self.empty_tokens.lock().unwrap().contains(name) {
+                return ProofOutcome::Failed;
+            }
+            if expected_token == format!("tok_{name}")
+                && expected_journal_id == format!("jrn_{name}")
+            {
+                ProofOutcome::Verified(HealthInfo {
+                    version: r.version.clone(),
+                    active_turns: r.active_turns,
+                    running_installs: r.running_installs,
+                    uptime_ms: r.uptime_ms,
+                })
+            } else {
+                ProofOutcome::Failed
+            }
         }
     }
 
@@ -2120,6 +2657,7 @@ mod tests {
             Some(HealthInfo {
                 version: "2.7.0".into(),
                 active_turns: 0,
+                running_installs: 0,
                 uptime_ms: 9999,
             }),
         );
@@ -2235,15 +2773,13 @@ mod tests {
             .unwrap()
             .insert("rein-test-1".into(), "2.6.0".into());
         // Already serving a busy phone-initiated turn on 47801, and offline!
-        runner.distro_listeners.lock().unwrap().insert(
-            "rein-test-1".into(),
-            RunningFake {
-                port: 47801,
-                pid: 555,
-                version: "2.6.0".into(),
-                active_turns: 1,
-            },
-        );
+        let mut fake = RunningFake::new(47801, 555, "2.6.0");
+        fake.active_turns = 1;
+        runner
+            .distro_listeners
+            .lock()
+            .unwrap()
+            .insert("rein-test-1".into(), fake);
         runner
             .fail_install
             .lock()
@@ -2293,24 +2829,27 @@ mod tests {
             mgr.snapshot().distros[0].state,
             DistroInstallState::UpdateAvailable
         );
+        assert!(
+            mgr.snapshot().distros[0].verified,
+            "verified older daemon must report verified=true even with update_available"
+        );
 
-        // Busy upgrade refuses to interrupt the active turn.
-        let busy_err = mgr.install_distro("rein-test-1", &|_| {}).unwrap_err();
-        assert!(busy_err.contains("turn(s) are active"));
-
-        // Once idle, an offline upgrade fails cleanly while keeping the 2.6.0
-        // daemon alive and running (no stop, no fallback).
-        runner
-            .distro_listeners
-            .lock()
-            .unwrap()
-            .get_mut("rein-test-1")
-            .unwrap()
-            .active_turns = 0;
+        // Offline download failure keeps the 2.6.0 daemon alive (no stop, no fallback).
         let offline_err = mgr.install_distro("rein-test-1", &|_| {}).unwrap_err();
         assert!(offline_err.contains("network unreachable"));
         assert!(runner.probe_port_health(47801).is_some());
         assert!(mgr.is_wsl_only_active());
+
+        // Once online, binary stages on disk and commit-time idle check refuses
+        // to interrupt the active turn while keeping 2.6.0 serving.
+        runner.fail_install.lock().unwrap().remove("rein-test-1");
+        let busy_err = mgr.install_distro("rein-test-1", &|_| {}).unwrap_err();
+        assert!(busy_err.contains("turn(s)") && busy_err.contains("active"));
+        assert_eq!(
+            runner.probe_port_health(47801).unwrap().version,
+            "2.6.0",
+            "busy daemon must remain serving 2.6.0"
+        );
         mgr.stop_supervised();
     }
 
@@ -2327,15 +2866,11 @@ mod tests {
             .lock()
             .unwrap()
             .insert("rein-test-1".into(), "2.6.0".into());
-        runner.distro_listeners.lock().unwrap().insert(
-            "rein-test-1".into(),
-            RunningFake {
-                port: 47801,
-                pid: 999,
-                version: "2.6.0".into(),
-                active_turns: 0,
-            },
-        );
+        runner
+            .distro_listeners
+            .lock()
+            .unwrap()
+            .insert("rein-test-1".into(), RunningFake::new(47801, 999, "2.6.0"));
         // Simulate old process ignoring stop and keeping 47801 open.
         runner.sticky_ports.lock().unwrap().insert(47801);
 
@@ -2513,15 +3048,11 @@ mod tests {
             .lock()
             .unwrap()
             .insert("rein-test-1".into(), "2.6.0".into());
-        runner.distro_listeners.lock().unwrap().insert(
-            "rein-test-1".into(),
-            RunningFake {
-                port: 47801,
-                pid: 888,
-                version: "2.6.0".into(),
-                active_turns: 0,
-            },
-        );
+        runner
+            .distro_listeners
+            .lock()
+            .unwrap()
+            .insert("rein-test-1".into(), RunningFake::new(47801, 888, "2.6.0"));
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join(FILE_NAME);
         let mut cfg = WslConfig::default();
@@ -2554,6 +3085,407 @@ mod tests {
             updated.distros[0].installed_version.as_deref(),
             Some("2.7.0")
         );
+        mgr.stop_supervised();
+    }
+
+    #[test]
+    fn same_port_in_windows_and_linux_namespaces_fails_proof_and_reallocates() {
+        // GPT P0-4 / Opus P2-1: BOTH a live Linux reind in rein-test-1 AND a
+        // separate Windows process bind 127.0.0.1:47801 in their respective
+        // namespaces. Because the Windows listener cannot answer the HMAC
+        // challenge for rein-test-1's token+journal, refresh MUST withhold the
+        // token and start_distro MUST reallocate to 47802!
+        let runner = FakeWslRunner::new(vec![WslDistroInfo {
+            name: "rein-test-1".into(),
+            is_default: true,
+            running: true,
+            wsl_version: 2,
+        }]);
+        runner
+            .installed
+            .lock()
+            .unwrap()
+            .insert("rein-test-1".into(), "2.7.0".into());
+        runner
+            .distro_listeners
+            .lock()
+            .unwrap()
+            .insert("rein-test-1".into(), RunningFake::new(47801, 444, "2.7.0"));
+        runner.external_listeners.lock().unwrap().insert(
+            47801,
+            Some(HealthInfo {
+                version: "2.7.0".into(),
+                active_turns: 0,
+                running_installs: 0,
+                uptime_ms: 500,
+            }),
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join(FILE_NAME);
+        let mut cfg = WslConfig::default();
+        cfg.distros.insert(
+            "rein-test-1".into(),
+            store::ManagedDistro {
+                port: 47801,
+                installed: true,
+                desktop_supervised: true,
+                version: Some("2.7.0".into()),
+            },
+        );
+        save_to(&config_path, &cfg).unwrap();
+
+        let mgr = WslManager::new(
+            runner.clone(),
+            config_path,
+            "2.7.0".into(),
+            "WORKBOX".into(),
+            false,
+        );
+        let snap = mgr.refresh();
+        assert!(!snap.distros[0].verified);
+        assert!(snap.distros[0].token.is_none());
+        assert!(snap.distros[0].ws_url.is_none());
+        assert!(mgr.connect_endpoint("rein-test-1", &|_| {}).is_err());
+
+        let started = mgr.start_distro("rein-test-1", &|_| {}).unwrap();
+        assert_eq!(started.port, Some(47802));
+        assert!(started.verified);
+        let verified_ep = mgr.connect_endpoint("rein-test-1", &|_| {}).unwrap();
+        assert_eq!(verified_ep.port, 47802);
+        mgr.stop_supervised();
+    }
+
+    #[test]
+    fn listener_swap_between_connect_and_redial_refuses_token_and_invalidates() {
+        // GPT P0-4: initial connect_endpoint succeeds; then the daemon goes down
+        // and an unrelated listener takes over 47801. On redial, connect_endpoint
+        // MUST fail closed without handing out the token and emit an invalidated
+        // snapshot (`verified=false`, `token=None`).
+        let runner = FakeWslRunner::new(vec![WslDistroInfo {
+            name: "rein-test-1".into(),
+            is_default: true,
+            running: true,
+            wsl_version: 2,
+        }]);
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = WslManager::new(
+            runner.clone(),
+            dir.path().join(FILE_NAME),
+            "2.7.0".into(),
+            "WORKBOX".into(),
+            false,
+        );
+        let _ = mgr.install_distro("rein-test-1", &|_| {}).unwrap();
+        let first = mgr.connect_endpoint("rein-test-1", &|_| {}).unwrap();
+        assert_eq!(first.port, 47801);
+        assert_eq!(first.token, "tok_rein-test-1");
+
+        // Swap listener on 47801 between connect and redial!
+        runner
+            .distro_listeners
+            .lock()
+            .unwrap()
+            .remove("rein-test-1");
+        runner.external_listeners.lock().unwrap().insert(
+            47801,
+            Some(HealthInfo {
+                version: "2.7.0".into(),
+                active_turns: 0,
+                running_installs: 0,
+                uptime_ms: 100,
+            }),
+        );
+
+        let emitted = Mutex::new(Vec::<WslStatusSnapshot>::new());
+        let redial = mgr.connect_endpoint("rein-test-1", &|snap| {
+            emitted.lock().unwrap().push(snap.clone());
+        });
+        assert!(
+            redial.is_err(),
+            "redial must fail closed after listener swap"
+        );
+        let last = emitted
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("emitted invalidated snap");
+        assert!(!last.distros[0].verified);
+        assert!(last.distros[0].token.is_none());
+        assert!(last.distros[0].ws_url.is_none());
+        mgr.stop_supervised();
+    }
+
+    #[test]
+    fn healthy_supervisor_ticks_run_zero_wsl_scripts_or_login_shells() {
+        // Opus P1-1: steady-state healthy ticks must run 0 wsl.exe scripts and
+        // 0 login-shell PATH captures.
+        let runner = FakeWslRunner::new(vec![WslDistroInfo {
+            name: "rein-test-1".into(),
+            is_default: true,
+            running: true,
+            wsl_version: 2,
+        }]);
+        runner.systemd.lock().unwrap().insert("rein-test-1".into());
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = WslManager::new(
+            runner.clone(),
+            dir.path().join(FILE_NAME),
+            "2.7.0".into(),
+            "WORKBOX".into(),
+            false,
+        );
+        let _ = mgr.install_distro("rein-test-1", &|_| {}).unwrap();
+
+        let scripts_before = runner.scripts_run.lock().unwrap().len();
+        let base = Instant::now();
+        for i in 1..=10 {
+            mgr.supervise_managed_once(base + Duration::from_secs(i * 5), &|_| {});
+        }
+        let scripts_after = runner.scripts_run.lock().unwrap().len();
+        assert_eq!(
+            scripts_after, scripts_before,
+            "10 healthy supervisor ticks must spawn 0 wsl.exe scripts / login shells"
+        );
+        mgr.stop_supervised();
+    }
+
+    #[test]
+    fn upgrade_defers_commit_when_turn_or_install_starts_during_download_and_retries_staged() {
+        // GPT P1-7 / Opus P2-2: daemon is idle when download begins, then a
+        // phone turn (or harness install) starts DURING the download. Commit
+        // MUST defer without interrupting the running 2.6.0 daemon, keep
+        // UpdateAvailable + verified=true, and commit on the next retry without
+        // re-downloading once idle!
+        let runner = FakeWslRunner::new(vec![WslDistroInfo {
+            name: "rein-test-1".into(),
+            is_default: true,
+            running: true,
+            wsl_version: 2,
+        }]);
+        runner.systemd.lock().unwrap().insert("rein-test-1".into());
+        runner
+            .installed
+            .lock()
+            .unwrap()
+            .insert("rein-test-1".into(), "2.6.0".into());
+        runner
+            .distro_listeners
+            .lock()
+            .unwrap()
+            .insert("rein-test-1".into(), RunningFake::new(47801, 777, "2.6.0"));
+
+        // Hook starts a turn + harness install right during the binary download!
+        let runner_for_hook = runner.clone();
+        *runner.on_download.lock().unwrap() = Some(Box::new(move |distro| {
+            if let Some(live) = runner_for_hook
+                .distro_listeners
+                .lock()
+                .unwrap()
+                .get_mut(distro)
+            {
+                live.active_turns = 1;
+                live.running_installs = 1;
+            }
+        }));
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join(FILE_NAME);
+        let mut cfg = WslConfig::default();
+        cfg.distros.insert(
+            "rein-test-1".into(),
+            store::ManagedDistro {
+                port: 47801,
+                installed: true,
+                desktop_supervised: false,
+                version: Some("2.6.0".into()),
+            },
+        );
+        save_to(&config_path, &cfg).unwrap();
+
+        let mgr = WslManager::new(
+            runner.clone(),
+            config_path,
+            "2.7.0".into(),
+            "WORKBOX".into(),
+            false,
+        );
+        let deferred = mgr.install_distro("rein-test-1", &|_| {}).unwrap_err();
+        assert!(deferred.contains("turn(s)") && deferred.contains("install(s)"));
+        // 2.6.0 daemon was NOT restarted, still verified & still UpdateAvailable!
+        assert_eq!(runner.probe_port_health(47801).unwrap().version, "2.6.0");
+        let snap = mgr.snapshot();
+        assert_eq!(snap.distros[0].state, DistroInstallState::UpdateAvailable);
+        assert!(snap.distros[0].verified);
+
+        // Turn finishes, but harness install is STILL running -> still defers!
+        runner
+            .distro_listeners
+            .lock()
+            .unwrap()
+            .get_mut("rein-test-1")
+            .unwrap()
+            .active_turns = 0;
+        let still_installing = mgr.install_distro("rein-test-1", &|_| {}).unwrap_err();
+        assert!(still_installing.contains("1 install(s)"));
+        assert_eq!(runner.probe_port_health(47801).unwrap().version, "2.6.0");
+
+        // Harness install finishes -> commits the ALREADY-STAGED binary with 0 re-downloads!
+        runner
+            .distro_listeners
+            .lock()
+            .unwrap()
+            .get_mut("rein-test-1")
+            .unwrap()
+            .running_installs = 0;
+        let scripts_before = runner.scripts_run.lock().unwrap().len();
+        let committed = mgr.install_distro("rein-test-1", &|_| {}).unwrap();
+        assert_eq!(committed.state, DistroInstallState::Running);
+        assert_eq!(committed.installed_version.as_deref(), Some("2.7.0"));
+        {
+            let scripts = runner.scripts_run.lock().unwrap();
+            assert!(
+                scripts[scripts_before..]
+                    .iter()
+                    .all(|(_, s)| !s.contains("REIN_VERSION=")),
+                "staged binary must commit without re-downloading"
+            );
+        }
+        mgr.stop_supervised();
+    }
+
+    #[test]
+    fn inconclusive_probe_never_installs_rewrites_port_or_restarts() {
+        // GPT P1-8: timed-out/failed probes MUST NOT assume reind is absent,
+        // trigger downloads, rewrite persisted ports, or restart daemons.
+        let runner = FakeWslRunner::new(vec![WslDistroInfo {
+            name: "rein-test-1".into(),
+            is_default: true,
+            running: true,
+            wsl_version: 2,
+        }]);
+        runner
+            .installed
+            .lock()
+            .unwrap()
+            .insert("rein-test-1".into(), "2.7.0".into());
+        runner
+            .distro_listeners
+            .lock()
+            .unwrap()
+            .insert("rein-test-1".into(), RunningFake::new(47805, 666, "2.7.0"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join(FILE_NAME);
+        let mut cfg = WslConfig::default();
+        cfg.distros.insert(
+            "rein-test-1".into(),
+            store::ManagedDistro {
+                port: 47805,
+                installed: true,
+                desktop_supervised: true,
+                version: Some("2.7.0".into()),
+            },
+        );
+        save_to(&config_path, &cfg).unwrap();
+
+        let mgr = WslManager::new(
+            runner.clone(),
+            config_path.clone(),
+            "2.7.0".into(),
+            "WORKBOX".into(),
+            false,
+        );
+
+        // Case A: Both initial probe AND minimal retry fail -> error returned,
+        // 0 downloads, persisted port 47805 preserved, 0 spawns/restarts!
+        runner
+            .fail_probes_remaining
+            .lock()
+            .unwrap()
+            .insert("rein-test-1".into(), 2);
+        let err = mgr.start_distro("rein-test-1", &|_| {}).unwrap_err();
+        assert!(err.contains("could not probe"));
+        assert_eq!(load_from(&config_path).distros["rein-test-1"].port, 47805);
+        assert!(runner.spawned_login_paths.lock().unwrap().is_empty());
+        {
+            let scripts = runner.scripts_run.lock().unwrap();
+            assert!(
+                scripts.iter().all(|(_, s)| !s.contains("REIN_VERSION=")),
+                "inconclusive probe must never trigger install"
+            );
+        }
+
+        // Case B: First probe fails, minimal retry succeeds -> adopts healthy
+        // daemon on 47805 with 0 downloads and 0 port rewrites!
+        runner
+            .fail_probes_remaining
+            .lock()
+            .unwrap()
+            .insert("rein-test-1".into(), 1);
+        let ok = mgr.start_distro("rein-test-1", &|_| {}).unwrap();
+        assert_eq!(ok.port, Some(47805));
+        assert!(ok.verified);
+        assert!(runner.spawned_login_paths.lock().unwrap().is_empty());
+        mgr.stop_supervised();
+    }
+
+    #[test]
+    fn flapping_daemon_accumulates_backoff_across_short_lived_starts_and_never_gives_up() {
+        // GPT P2-11 / Opus P2-5: a daemon that starts, passes startup health,
+        // and crashes 1 second later MUST accumulate backoff across attempts
+        // (not reset on every StartOnly), cap delay at 30s without giving up
+        // permanently after 5 attempts, and reset on explicit Retry.
+        let runner = FakeWslRunner::new(vec![WslDistroInfo {
+            name: "rein-test-1".into(),
+            is_default: true,
+            running: true,
+            wsl_version: 2,
+        }]);
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = WslManager::new(
+            runner.clone(),
+            dir.path().join(FILE_NAME),
+            "2.7.0".into(),
+            "WORKBOX".into(),
+            false,
+        );
+        let _ = mgr.install_distro("rein-test-1", &|_| {}).unwrap();
+
+        let mut now = Instant::now();
+        // Simulate 7 consecutive short-lived starts (passing health briefly then crashing):
+        // Attempt 1 -> 2s, 2 -> 4s, 3 -> 8s, 4 -> 16s, 5 -> 30s, 6 -> 30s, 7 -> 30s!
+        for expected_attempt in 1..=7_u32 {
+            runner
+                .distro_listeners
+                .lock()
+                .unwrap()
+                .remove("rein-test-1");
+            // 1 second before backoff expires: supervisor MUST NOT restart yet (for attempt > 1).
+            if expected_attempt > 1 {
+                mgr.supervise_managed_once(now - Duration::from_secs(1), &|_| {});
+                assert!(
+                    runner.probe_port_health(47801).is_none(),
+                    "backoff must block early restart before attempt {expected_attempt}"
+                );
+            }
+            mgr.supervise_managed_once(now, &|_| {});
+            assert!(
+                runner.probe_port_health(47801).is_some(),
+                "supervisor must restart on attempt {expected_attempt} (never give up forever)"
+            );
+            let attempts = mgr.lock().runtime["rein-test-1"].backoff.attempts;
+            assert_eq!(
+                attempts, expected_attempt,
+                "short-lived StartOnly must preserve backoff attempt count"
+            );
+            let delay_secs = (1_u64 << expected_attempt.min(5)).min(MAX_SUPERVISOR_BACKOFF_SECS);
+            now += Duration::from_secs(delay_secs);
+        }
+
+        // Explicit manual Retry (`install_distro`) resets backoff immediately!
+        let _ = mgr.install_distro("rein-test-1", &|_| {}).unwrap();
+        assert_eq!(mgr.lock().runtime["rein-test-1"].backoff.attempts, 0);
         mgr.stop_supervised();
     }
 
@@ -2618,6 +3550,53 @@ mod tests {
         assert!(nosysd.token.as_deref().is_some_and(|t| !t.is_empty()));
         let sysd_journal = sysd.journal_id.clone().expect("sysd journal_id");
         assert!(!sysd_journal.is_empty());
+        assert!(
+            sysd.verified,
+            "rein-test-sysd must be cryptographically verified"
+        );
+        assert!(
+            nosysd.verified,
+            "rein-test-nosysd must be cryptographically verified"
+        );
+
+        // 2b. Live HMAC `/loopback-proof` verification (GPT P0-4): verify the
+        //     freshly built Linux `reind` answers `/loopback-proof` directly
+        //     with `ProofOutcome::Verified` (NOT legacy 404 fallback) and that
+        //     `connect_endpoint` succeeds for both distros.
+        let sysd_ep = mgr
+            .connect_endpoint("rein-test-sysd", &|_| {})
+            .expect("connect_endpoint rein-test-sysd");
+        let nosysd_ep = mgr
+            .connect_endpoint("rein-test-nosysd", &|_| {})
+            .expect("connect_endpoint rein-test-nosysd");
+        assert_eq!(sysd_ep.port, sysd_port);
+        assert_eq!(nosysd_ep.port, nosysd_port);
+        assert!(
+            matches!(
+                runner.verify_loopback_proof(sysd_ep.port, &sysd_ep.token, &sysd_ep.journal_id),
+                ProofOutcome::Verified(_)
+            ),
+            "live reind in rein-test-sysd must pass /loopback-proof HMAC verification"
+        );
+        assert!(
+            matches!(
+                runner.verify_loopback_proof(
+                    nosysd_ep.port,
+                    &nosysd_ep.token,
+                    &nosysd_ep.journal_id
+                ),
+                ProofOutcome::Verified(_)
+            ),
+            "live reind in rein-test-nosysd must pass /loopback-proof HMAC verification"
+        );
+        // Wrong token must fail cryptographic proof even against the real reind.
+        assert!(
+            matches!(
+                runner.verify_loopback_proof(nosysd_ep.port, "wrong-token", &nosysd_ep.journal_id),
+                ProofOutcome::Failed
+            ),
+            "wrong token must fail /loopback-proof"
+        );
 
         // 3. Login-shell PATH propagation (Opus P2-3): both distros' running `reind`
         //    processes must see `~/.nvm/versions/node/v22.0.0/bin` in their environment PATH.
@@ -2678,17 +3657,62 @@ mod tests {
             Some(sysd_journal.as_str())
         );
 
-        // 5. Coordinated non-systemd shutdown (GPT P1-6): stop_supervised leaves ZERO orphan listener.
+        // 5. Coordinated non-systemd shutdown with live decoy processes (GPT P0-5):
+        //    spawn a text-arg decoy and a wrapper shell whose cmdline carries
+        //    `reind serve --bind 127.0.0.1:<nosysd_port>`. `stop_supervised`
+        //    MUST stop our owned `reind` (zero orphan listener) while leaving
+        //    BOTH decoy processes untouched!
+        let decoy_spawn = runner
+            .run_script(
+                "rein-test-nosysd",
+                &format!(
+                    "nohup sh -c 'sleep 120' _ '/home/tester/.local/bin/reind serve --bind 127.0.0.1:{nosysd_port}' >/dev/null 2>&1 </dev/null & p1=$!\n\
+                     nohup sh -c 'exec sleep 120' _ 'reind' 'serve' '--bind' '127.0.0.1:{nosysd_port}' >/dev/null 2>&1 </dev/null & p2=$!\n\
+                     printf '%s %s\\n' \"$p1\" \"$p2\"\n"
+                ),
+                Duration::from_secs(10),
+            )
+            .expect("spawn decoys");
+        let decoy_pids: Vec<&str> = decoy_spawn.stdout.split_whitespace().collect();
+        assert_eq!(
+            decoy_pids.len(),
+            2,
+            "expected two decoy PIDs, got {:?}",
+            decoy_spawn.stdout
+        );
+        let (decoy1, decoy2) = (decoy_pids[0].to_owned(), decoy_pids[1].to_owned());
+        eprintln!("E2E spawned decoy PIDs in rein-test-nosysd: {decoy1}, {decoy2}");
+
         mgr.stop_supervised();
         std::thread::sleep(Duration::from_millis(500));
         assert!(
             runner.probe_port_health(nosysd_port).is_none(),
             "non-systemd reind must not remain orphaned on port {nosysd_port} after stop_supervised"
         );
+        let decoy_alive = runner
+            .run_script(
+                "rein-test-nosysd",
+                &format!(
+                    "a=0; b=0; kill -0 {decoy1} 2>/dev/null && a=1; kill -0 {decoy2} 2>/dev/null && b=1; \
+                     kill -9 {decoy1} {decoy2} 2>/dev/null || true; printf '%s %s\\n' \"$a\" \"$b\""
+                ),
+                Duration::from_secs(10),
+            )
+            .expect("check decoy survival");
+        assert_eq!(
+            decoy_alive.stdout.trim(),
+            "1 1",
+            "both decoy processes must survive stop_supervised untouched (got {:?})",
+            decoy_alive.stdout
+        );
+        eprintln!("E2E verified owned reind exited cleanly while both decoys survived!");
 
-        // 6. Wrong listener on persisted port (GPT P0-2): bind an unrelated HTTP 200
-        //    listener on `nosysd_port` on Windows, verify refresh refuses to disclose
-        //    token, and start_distro reallocates to a fresh port.
+        // 6. Listener swap between connect and redial (GPT P0-4): bind an
+        //    unrelated Windows HTTP listener forging `/healthz` on `nosysd_port`.
+        //    (a) Redialling via `mgr.connect_endpoint` on the ALREADY-connected
+        //        manager MUST fail closed (token never disclosed, verified=false).
+        //    (b) Fresh `mgr2.refresh` also refuses to disclose token, and
+        //        `mgr2.start_distro` reallocates to a fresh port passing HMAC proof.
         let fake_listener =
             TcpListener::bind(("127.0.0.1", nosysd_port)).expect("bind fake listener");
         let stop_fake = Arc::new(AtomicBool::new(false));
@@ -2699,14 +3723,37 @@ mod tests {
                 if let Ok((mut stream, _)) = fake_listener.accept() {
                     let mut buf = [0_u8; 256];
                     let _ = stream.read(&mut buf);
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok",
+                    let body = r#"{"status":"ok","version":"2.7.0","active_turns":0,"running_installs":0,"uptime_ms":50}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
                     );
+                    let _ = stream.write_all(resp.as_bytes());
                 } else {
                     std::thread::sleep(Duration::from_millis(20));
                 }
             }
         });
+
+        // (a) Redial on the original manager after listener swap MUST fail closed!
+        let redial_after_swap = mgr.connect_endpoint("rein-test-nosysd", &|_| {});
+        assert!(
+            redial_after_swap.is_err(),
+            "connect_endpoint redial MUST fail closed when a different listener takes over port {nosysd_port}"
+        );
+        let invalidated = mgr
+            .snapshot()
+            .distros
+            .into_iter()
+            .find(|d| d.name == "rein-test-nosysd")
+            .expect("nosysd");
+        assert!(!invalidated.verified);
+        assert!(invalidated.token.is_none() && invalidated.ws_url.is_none());
+        eprintln!(
+            "E2E verified redial refused after listener swap on {nosysd_port}: {:?}",
+            redial_after_swap.err()
+        );
 
         let mgr2 = WslManager::new(
             runner.clone(),
@@ -2722,6 +3769,7 @@ mod tests {
             .find(|d| d.name == "rein-test-nosysd")
             .expect("nosysd");
         assert_ne!(nosysd_imp.state, DistroInstallState::Running);
+        assert!(!nosysd_imp.verified);
         assert!(
             nosysd_imp.token.is_none() && nosysd_imp.ws_url.is_none(),
             "must never disclose token or ws_url to an unverified listener"
@@ -2736,8 +3784,13 @@ mod tests {
             "must reallocate away from occupied port {nosysd_port}"
         );
         assert_eq!(reallocated.state, DistroInstallState::Running);
+        assert!(reallocated.verified);
+        let reallocated_ep = mgr2
+            .connect_endpoint("rein-test-nosysd", &|_| {})
+            .expect("connect_endpoint on reallocated port");
+        assert_eq!(reallocated_ep.port, new_nosysd_port);
         eprintln!(
-            "E2E reallocated rein-test-nosysd from occupied {nosysd_port} -> {new_nosysd_port}"
+            "E2E reallocated rein-test-nosysd from occupied {nosysd_port} -> {new_nosysd_port} (HMAC verified)"
         );
 
         stop_fake.store(true, Ordering::SeqCst);

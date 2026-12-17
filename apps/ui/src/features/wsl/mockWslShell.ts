@@ -37,6 +37,7 @@ export function installMockWslShell(): void {
               running: true,
               wslVersion: 2,
               state: "running",
+              verified: true,
               installedVersion: "2.7.0",
               port: 47801,
               systemd: true,
@@ -47,6 +48,7 @@ export function installMockWslShell(): void {
               running: false,
               wslVersion: 2,
               state: "not_installed",
+              verified: false,
               systemd: false,
             },
           ],
@@ -66,6 +68,7 @@ export function installMockWslShell(): void {
               running: true,
               wslVersion: 2,
               state: "running",
+              verified: true,
               installedVersion: "2.7.0",
               port: 47801,
               systemd: true,
@@ -76,6 +79,7 @@ export function installMockWslShell(): void {
               running: false,
               wslVersion: 2,
               state: "update_available",
+              verified: true,
               installedVersion: "2.6.0",
               port: 47802,
               systemd: true,
@@ -86,6 +90,7 @@ export function installMockWslShell(): void {
               running: false,
               wslVersion: 2,
               state: "not_installed",
+              verified: false,
               systemd: false,
             },
           ],
@@ -155,6 +160,19 @@ export function installMockWslShell(): void {
     dismissFallback: async () => {
       publish({ ...snapshot, fallbackNotice: null });
       return snapshot;
+    },
+    connectEndpoint: async (distro) => {
+      const entry = snapshot.distros.find((d) => d.name.toLowerCase() === distro.toLowerCase());
+      if (!entry || !entry.verified || !entry.port) {
+        throw new Error(`WSL distribution ${distro} is not verified`);
+      }
+      return {
+        distro: entry.name,
+        port: entry.port,
+        wsUrl: entry.wsUrl ?? `ws://127.0.0.1:${entry.port}/ws`,
+        token: entry.token ?? `mock-token-${entry.name}`,
+        journalId: entry.journalId ?? `mock-journal-${entry.name}`,
+      };
     },
     onState: (listener) => {
       listeners.add(listener);

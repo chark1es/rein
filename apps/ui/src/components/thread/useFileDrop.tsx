@@ -9,8 +9,14 @@
  * reaching the composer. Non-WSL hosts keep the exact native attachment
  * behaviour unchanged.
  */
-import { type DragEvent, useState } from "react";
+import { type DragEvent, useEffect, useRef, useState } from "react";
+import {
+  noteDomPathDropHandled,
+  registerNativeDropTarget,
+  wasNativeDropHandledRecently,
+} from "@/features/wsl/nativeDrop";
 import { isWindowsPath, translateWindowsPathForWsl } from "@/features/wsl/wslPaths";
+import { wslShell } from "@/lib/platform/wslShell";
 
 /** Converts a `file://` URI (including `file:///C:/...` and `file://wsl.localhost/...`) to an OS path. */
 export function fileUriToPath(uri: string): string | null {
@@ -88,6 +94,10 @@ function carriesUriList(event: DragEvent<HTMLElement>): boolean {
   return Array.from(event.dataTransfer?.types ?? []).includes("text/uri-list");
 }
 
+function carriesPlainText(event: DragEvent<HTMLElement>): boolean {
+  return Array.from(event.dataTransfer?.types ?? []).includes("text/plain");
+}
+
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName;
@@ -101,6 +111,8 @@ export type FileDropOptions = {
   onDropPaths?: ((paths: string[]) => void) | undefined;
 };
 
+const NATIVE_DROP_GRACE_MS = 50;
+
 export function useFileDrop(
   enabled: boolean,
   addFiles: (files: File[]) => void,
@@ -109,6 +121,58 @@ export function useFileDrop(
   const [dragging, setDragging] = useState(false);
   const wslDistro = options.wslDistro ?? null;
   const isWsl = Boolean(wslDistro);
+
+  const addFilesRef = useRef(addFiles);
+  addFilesRef.current = addFiles;
+  const onDropPathsRef = useRef(options.onDropPaths);
+  onDropPathsRef.current = options.onDropPaths;
+  const pendingEmptyRef = useRef<{
+    files: File[];
+    timer: ReturnType<typeof setTimeout>;
+  } | null>(null);
+
+  const clearPendingEmpty = () => {
+    const pending = pendingEmptyRef.current;
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    pendingEmptyRef.current = null;
+  };
+
+  // Register active WSL composers with the priority-ordered native drop router
+  // so Files-only Explorer folder drops (which WebView2 delivers as 0-byte
+  // typeless File entries with no text path) are translated and inserted as
+  // paths, while genuine empty files (`isDir: false`, e.g. `.gitkeep`) still
+  // attach via `addFiles` (GPT P2-12).
+  useEffect(() => {
+    if (!isWsl || !enabled || !wslDistro || !options.onDropPaths) return;
+    return registerNativeDropTarget({
+      priority: "composer",
+      onDrop: (entries) => {
+        const dirs = entries.filter((entry) => entry.isDir);
+        if (dirs.length === 0) {
+          // Confirmed file drop (including genuine 0-byte files like `.gitkeep`):
+          // flush any waiting 0-byte DOM drop immediately and do not swallow it.
+          const pending = pendingEmptyRef.current;
+          if (pending) {
+            clearTimeout(pending.timer);
+            pendingEmptyRef.current = null;
+            addFilesRef.current(pending.files);
+          }
+          return false;
+        }
+        // Confirmed folder drop: discard any bogus 0-byte DOM folder placeholder
+        // and pass the translated, shell-quoted Linux paths to the composer.
+        clearPendingEmpty();
+        const translated = dirs.map((entry) =>
+          formatDroppedPath(translateWindowsPathForWsl(entry.path, wslDistro)),
+        );
+        onDropPathsRef.current?.(translated);
+        return true;
+      },
+    });
+  }, [isWsl, enabled, wslDistro, Boolean(options.onDropPaths)]);
+
+  useEffect(() => () => clearPendingEmpty(), []);
 
   const handlers = {
     onDragEnter: (event: DragEvent<HTMLElement>) => {
@@ -122,7 +186,7 @@ export function useFileDrop(
         isWsl &&
         options.onDropPaths &&
         carriesUriList(event) &&
-        !isEditableTarget(event.target)
+        (!isEditableTarget(event.target) || !carriesPlainText(event))
       ) {
         event.preventDefault();
         setDragging(true);
@@ -135,14 +199,15 @@ export function useFileDrop(
         event.dataTransfer.dropEffect = "copy";
         return;
       }
-      // For WSL hosts, allow non-editable surfaces to accept URI drops while
-      // leaving text/editable drags to the browser so ordinary textarea
-      // editing is never interrupted.
+      // For WSL hosts, claim URI-only drags even over the composer textarea
+      // (so Chromium/WebView2 always delivers `drop` for `file://` URIs while
+      // leaving `text/plain` + `text/uri-list` web-link/prose drags natively
+      // accepted by the textarea and inspected on `drop`, Opus P2-3).
       if (
         isWsl &&
         options.onDropPaths &&
         carriesUriList(event) &&
-        !isEditableTarget(event.target)
+        (!isEditableTarget(event.target) || !carriesPlainText(event))
       ) {
         event.preventDefault();
         event.dataTransfer.dropEffect = "copy";
@@ -178,21 +243,40 @@ export function useFileDrop(
         if (attachable.length > 0) {
           addFiles(attachable);
         } else if (droppedPaths.length > 0 && options.onDropPaths) {
-          options.onDropPaths(droppedPaths.map(formatDroppedPath));
+          noteDomPathDropHandled();
+          if (!wasNativeDropHandledRecently()) {
+            options.onDropPaths(droppedPaths.map(formatDroppedPath));
+          }
         } else if (files.length > 0) {
-          addFiles(files);
+          if (wasNativeDropHandledRecently()) {
+            // Tauri `rein://native-drop` already delivered this folder path.
+            return;
+          }
+          if (options.onDropPaths && wslShell()?.onNativeDrop) {
+            clearPendingEmpty();
+            const timer = setTimeout(() => {
+              pendingEmptyRef.current = null;
+              if (!wasNativeDropHandledRecently()) {
+                addFilesRef.current(files);
+              }
+            }, NATIVE_DROP_GRACE_MS);
+            pendingEmptyRef.current = { files, timer };
+          } else {
+            addFiles(files);
+          }
         }
         return;
       }
 
       // Path-only drop for WSL (e.g. `text/uri-list` `file://` or a plain
-      // Windows/UNC path dragged into the composer): only claim when the
-      // payload actually parses as recognized paths so ordinary text and
-      // `https://` link drops remain unaffected.
+      // Windows/UNC path dragged onto either composer chrome or the textarea):
+      // only claim when the payload actually parses as recognized paths so
+      // ordinary text and `https://` link drops remain unaffected (Opus P2-3).
       if (!enabled || !options.onDropPaths) return;
       const droppedPaths = extractDroppedPaths(event.dataTransfer, wslDistro);
       if (droppedPaths.length === 0) return;
       event.preventDefault();
+      noteDomPathDropHandled();
       options.onDropPaths(droppedPaths.map(formatDroppedPath));
     },
   };
