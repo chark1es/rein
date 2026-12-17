@@ -23,7 +23,7 @@ import {
 } from "./approveComputer";
 import { ConnectSignIn } from "./ConnectSignIn";
 import { RemoteFailure } from "./remoteError";
-import { refreshMachines, useRemote } from "./remoteStore";
+import { getRemoteState, refreshMachines, useRemote } from "./remoteStore";
 import { currentConnectClient, loadConnectClient } from "./session";
 
 type Step =
@@ -46,16 +46,34 @@ export function ApproveComputerPage() {
   const signedIn = phase === "signed_in" && user !== null;
   const account = user ? (user.email ?? user.display_name ?? user.id) : "";
 
+  const mounted = useRef(true);
+  const requestSeq = useRef(0);
+  const followUpTimers = useRef<ReturnType<typeof setTimeout>[]>([]);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      requestSeq.current += 1;
+      for (const timer of followUpTimers.current) clearTimeout(timer);
+      followUpTimers.current = [];
+    };
+  }, []);
+
   const find = useCallback(async (value: string) => {
     const clean = cleanCode(value);
     if (!clean) return;
+    const seq = ++requestSeq.current;
     setFailure(null);
     setStep({ kind: "looking" });
     try {
       const client = currentConnectClient() ?? (await loadConnectClient());
       if (!client) throw new RemoteFailure({ kind: "connectStatus", params: { status: 401 } });
-      setStep({ kind: "found", grant: await lookUp(client, clean) });
+      const found = await lookUp(client, clean);
+      if (!mounted.current || seq !== requestSeq.current) return;
+      setStep({ kind: "found", grant: found });
     } catch (error) {
+      if (!mounted.current || seq !== requestSeq.current) return;
       setFailure(approveFailure(error));
       setStep({ kind: "enter" });
     }
@@ -72,15 +90,37 @@ export function ApproveComputerPage() {
   }, [signedIn, find]);
 
   const confirm = async (grant: DeviceGrantLookupResponse) => {
+    const seq = ++requestSeq.current;
     setFailure(null);
     setStep({ kind: "approving", grant });
     try {
       const client = currentConnectClient() ?? (await loadConnectClient());
       if (!client) throw new RemoteFailure({ kind: "connectStatus", params: { status: 401 } });
-      await approve(client, grant.user_code);
+      const approved = await approve(client, grant.user_code);
+      if (!mounted.current || seq !== requestSeq.current) return;
       void refreshMachines();
+      // `reind up` finishes its relay dial shortly after approval lands; follow
+      // up a few bounded times so the new computer appears connected without a
+      // reload, stopping as soon as it is already online.
+      const approvedMachineId = approved.device?.machine_id ?? null;
+      for (const timer of followUpTimers.current) clearTimeout(timer);
+      followUpTimers.current = [800, 2_000, 4_000].map((delayMs) =>
+        setTimeout(() => {
+          if (!mounted.current) return;
+          if (
+            approvedMachineId &&
+            getRemoteState().machines.some(
+              (machine) => machine.id === approvedMachineId && machine.online,
+            )
+          ) {
+            return;
+          }
+          void refreshMachines();
+        }, delayMs),
+      );
       setStep({ kind: "approved", name: grant.machine_name ?? t("approve.unnamed") });
     } catch (error) {
+      if (!mounted.current || seq !== requestSeq.current) return;
       setFailure(approveFailure(error));
       setStep({ kind: "found", grant });
     }

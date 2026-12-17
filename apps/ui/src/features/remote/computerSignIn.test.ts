@@ -96,7 +96,8 @@ describe("computer sign-in", () => {
       replace: false,
     });
     expect(deps.approve).toHaveBeenCalledWith(TARGET, "grant-1", "ABCD-1234");
-    expect(deps.delay).toHaveBeenCalledWith(SIGN_IN_POLL_MS);
+    expect(deps.delay).toHaveBeenNthCalledWith(1, 200);
+    expect(deps.delay).toHaveBeenNthCalledWith(2, 500);
     expect(runner.getPhase()).toEqual({ kind: "reachable" });
   });
 
@@ -257,7 +258,9 @@ describe("computer sign-in", () => {
     await runner.run({ auto: true });
     expect(runner.getPhase()).toEqual({ kind: "failed", reason: "timeout" });
     expect(deps.cancel).toHaveBeenCalled();
-    expect(deps.delay.mock.calls.length).toBe(SIGN_IN_WAIT_MS / SIGN_IN_POLL_MS);
+    const totalWaited = deps.delay.mock.calls.reduce((sum, [ms]) => sum + ms, 0);
+    expect(totalWaited).toBeGreaterThanOrEqual(SIGN_IN_WAIT_MS);
+    expect(totalWaited).toBeLessThan(SIGN_IN_WAIT_MS + SIGN_IN_POLL_MS);
   });
 
   it("retries on the button after a failure, and shows progress at once", async () => {
@@ -656,5 +659,55 @@ describe("a desktop that waits for approval (ADR-121)", () => {
     await Promise.all(runs);
     expect(deps.start).toHaveBeenCalledTimes(1);
     stop();
+  });
+
+  it("starts a fresh attempt when replace=true is requested during an in-flight non-replacing run", async () => {
+    let releaseFirst: (() => void) | null = null;
+    const relayStatus = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            releaseFirst = () => resolve(status({ state: "not_signed_in" }));
+          }),
+      )
+      .mockResolvedValueOnce(status({ state: "not_signed_in" }))
+      .mockResolvedValue(status({ state: "connected" }));
+    const deps = fakes({ relayStatus });
+    const runner = createComputerSignIn(deps);
+
+    const first = runner.run({ replace: false, auto: true });
+    await Promise.resolve();
+    const second = runner.run({ replace: true });
+    expect(second).not.toBe(first);
+
+    releaseFirst?.();
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    expect(firstResult).toBe("stale");
+    expect(secondResult).toBe("done");
+    expect(deps.start).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ connect_url: TARGET.connectUrl, replace: true }),
+    );
+    expect(runner.getPhase().kind).toBe("reachable");
+  });
+
+  it("polls quickly first (200ms) instead of waiting a full second after approval", async () => {
+    const delays: number[] = [];
+    const deps = fakes({
+      relayStatus: vi
+        .fn()
+        .mockResolvedValueOnce(status({ state: "not_signed_in" }))
+        .mockResolvedValueOnce(status({ state: "connecting" }))
+        .mockResolvedValue(status({ state: "connected" })),
+      delay: vi.fn(async (ms: number) => {
+        delays.push(ms);
+      }),
+    });
+    const runner = createComputerSignIn(deps);
+    await runner.run();
+    expect(delays[0]).toBe(200);
+    expect(delays[1]).toBe(500);
+    expect(runner.getPhase().kind).toBe("reachable");
   });
 });

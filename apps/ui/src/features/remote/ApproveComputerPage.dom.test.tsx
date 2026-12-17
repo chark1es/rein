@@ -103,4 +103,26 @@ describe("approving a computer from the link `reind up` printed (ADR-121)", () =
     render(<ApproveComputerPage />);
     expect(screen.queryByRole("button", { name: "Account & relay" })).toBeNull();
   });
+
+  it("ignores a stale lookup response when the page unmounts before it lands", async () => {
+    let resolveLookup: ((value: typeof grant) => void) | null = null;
+    client.lookupDeviceGrant.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveLookup = resolve;
+        }),
+    );
+    const view = render(<ApproveComputerPage />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(client.lookupDeviceGrant).toHaveBeenCalledTimes(1);
+    view.unmount();
+    await act(async () => {
+      resolveLookup?.(grant);
+      await Promise.resolve();
+    });
+    // No unhandled rejection or state update on unmounted component.
+    expect(client.approveDeviceGrantByCode).not.toHaveBeenCalled();
+  });
 });

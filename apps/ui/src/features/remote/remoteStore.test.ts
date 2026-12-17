@@ -214,6 +214,20 @@ describe("QR pairing", () => {
     expect(host.toasts.at(-1)?.title).toContain("Paired with atlas");
   });
 
+  it("completes immediately when the handshake lands without waiting for the 2s retry timer", async () => {
+    const client = fakeClient();
+    setConnectClient(client as never);
+    expect(await pairMachine(qrLink())).toBe(false);
+
+    const confirmation = confirmPairingSas();
+    await vi.advanceTimersByTimeAsync(0);
+    handshake(MACHINE.id);
+    // Zero timer advance needed: `waitForHostApproval` wakes directly on `onConnectionReady`.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await confirmation).toBe(true);
+    expect(getRemoteState().sasConfirm).toBeNull();
+  });
+
   it("does not report success when the host never approves", async () => {
     const client = fakeClient();
     setConnectClient(client as never);

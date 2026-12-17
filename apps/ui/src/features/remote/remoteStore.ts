@@ -1860,6 +1860,7 @@ export async function signIn(provider: string): Promise<void> {
  */
 export async function signInWithDeviceCode(provider: string): Promise<DeviceCodeLogin | null> {
   const state = remoteStore.getState();
+  const attempt = ++signInAttempt;
   // A browser sign-in left open is over; its tab must not sign in later.
   clearPendingLogin();
   patch({ phase: "signing_in", busy: { kind: "requestingCode" }, error: null });
@@ -1867,6 +1868,7 @@ export async function signInWithDeviceCode(provider: string): Promise<DeviceCode
     const start = await startWithUsableKey((device) =>
       startDeviceGrant(state.connectUrl, provider, device),
     );
+    if (attempt !== signInAttempt) return null;
     const login: DeviceCodeLogin = {
       grantId: start.grant_id,
       userCode: start.user_code,
@@ -1878,13 +1880,29 @@ export async function signInWithDeviceCode(provider: string): Promise<DeviceCode
     void pollLogin(login, Number(start.interval));
     return login;
   } catch (error) {
-    patch({ phase: "error", busy: null, error: describe(error) });
+    if (attempt === signInAttempt) {
+      patch({ phase: "error", login: null, busy: null, error: describe(error) });
+    }
     return null;
   }
 }
 
+const MAX_CONSECUTIVE_POLL_ERRORS = 4;
+
+function isTransientPollError(error: unknown): boolean {
+  if (isDeviceRevoked(error)) return false;
+  const status = (error as { status?: unknown } | null)?.status;
+  if (typeof status === "number") {
+    return status === 408 || status === 429 || status >= 500;
+  }
+  // Network drops, aborts and timeouts carry no HTTP status.
+  return true;
+}
+
 async function pollLogin(login: DeviceCodeLogin, intervalSecs: number): Promise<void> {
-  let interval = Math.max(1, intervalSecs);
+  const baseInterval = Math.max(1, intervalSecs);
+  let interval = baseInterval;
+  let consecutiveErrors = 0;
   const connectUrl = remoteStore.getState().connectUrl;
   // Cancel, a new code or a sign-out replaces `login`; this grant then stops,
   // so a late approval of a cancelled code cannot sign this device in.
@@ -1895,6 +1913,7 @@ async function pollLogin(login: DeviceCodeLogin, intervalSecs: number): Promise<
     let result: Awaited<ReturnType<typeof pollDeviceGrant>>;
     try {
       result = await pollDeviceGrant(connectUrl, login.grantId);
+      consecutiveErrors = 0;
     } catch (error) {
       if (!current()) return;
       if (isDeviceRevoked(error)) {
@@ -1911,7 +1930,14 @@ async function pollLogin(login: DeviceCodeLogin, intervalSecs: number): Promise<
         });
         return;
       }
-      patch({ phase: "error", busy: null, error: describe(error) });
+      if (isTransientPollError(error) && consecutiveErrors + 1 < MAX_CONSECUTIVE_POLL_ERRORS) {
+        consecutiveErrors += 1;
+        interval = Math.min(interval * 2, 10);
+        continue;
+      }
+      // Clear `login` too so the UI leaves the device-code panel instead of
+      // stranding the person on a dead code whose poll loop already exited.
+      patch({ phase: "error", login: null, busy: null, error: describe(error) });
       return;
     }
     if (!current()) return;
@@ -1997,6 +2023,7 @@ export function setConnectUrl(url: string): void {
 
 /** Abandons a pending device-authorization grant. */
 export function cancelLogin(): void {
+  signInAttempt += 1;
   patch({ login: null, busy: null, phase: "signed_out" });
 }
 
@@ -3098,11 +3125,21 @@ async function waitForHostApproval(
 ): Promise<ApprovalOutcome> {
   const stillChosen = () => isCurrent() && remoteStore.getState().activeMachineId === machineId;
   let reached = false;
-  const stop = onConnectionReady((ready) => {
+  let wake: (() => void) | null = null;
+  const nudge = () => {
+    const fn = wake;
+    wake = null;
+    fn?.();
+  };
+  const stopReady = onConnectionReady((ready) => {
     if (!stillChosen() || ready.machineId !== machineId) return;
     // The daemon names its own machine when it knows it; it must agree.
     if (ready.daemonMachineId !== null && ready.daemonMachineId !== machineId) return;
     reached = true;
+    nudge();
+  });
+  const stopStore = remoteStore.subscribe(() => {
+    if (!stillChosen()) nudge();
   });
   try {
     restartConnection();
@@ -3111,11 +3148,27 @@ async function waitForHostApproval(
       if (!stillChosen()) return "abandoned";
       if (reached) return "approved";
       if (getAppState().connection.status === "offline") restartConnection();
-      await new Promise((resolve) => setTimeout(resolve, HOST_APPROVAL_RETRY_MS));
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(
+          () => {
+            wake = null;
+            resolve();
+          },
+          Math.min(HOST_APPROVAL_RETRY_MS, remaining),
+        );
+        wake = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
     }
     return stillChosen() && reached ? "approved" : stillChosen() ? "timedOut" : "abandoned";
   } finally {
-    stop();
+    wake = null;
+    stopReady();
+    stopStore();
   }
 }
 

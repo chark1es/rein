@@ -26,6 +26,9 @@ pub const REACH_TIMEOUT: Duration = Duration::from_secs(20);
 /// How often a running forward is looked at.
 const POLL: Duration = Duration::from_millis(250);
 
+/// Adaptive health-poll cadence while a new forward is coming up (ADR-163).
+const STARTUP_POLL_STEPS_MS: [u64; 4] = [25, 50, 100, 250];
+
 /// How long one health check through the forward may take.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -314,6 +317,7 @@ fn run_forward(
     // Up once the daemon answers through it.
     let started = Instant::now();
     let mut up_since: Option<Instant> = None;
+    let mut startup_poll_step: usize = 0;
     // A kick that arrived before this dial is spent by it.
     signal.take_kick();
     loop {
@@ -354,7 +358,18 @@ fn run_forward(
                 }
             }
         }
-        std::thread::sleep(POLL);
+        if up_since.is_none() {
+            let delay = Duration::from_millis(
+                STARTUP_POLL_STEPS_MS[startup_poll_step.min(STARTUP_POLL_STEPS_MS.len() - 1)],
+            );
+            startup_poll_step = startup_poll_step.saturating_add(1);
+            if signal.sleep(delay) {
+                stop_child(&mut child);
+                return Ended::Stopped;
+            }
+        } else {
+            std::thread::sleep(POLL);
+        }
     }
 }
 
