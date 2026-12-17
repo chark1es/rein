@@ -285,8 +285,8 @@ pub fn generate_nonce_hex() -> Option<String> {
 
 /// Pluggable boundary for running WSL commands and probing loopback ports.
 pub trait WslRunner: Send + Sync {
-    /// Whether WSL is installed and usable on this machine.
-    fn is_available(&self) -> bool;
+    /// Some(false) means WSL is absent. A failed check is retryable.
+    fn is_available(&self) -> Option<bool>;
 
     /// Lists user WSL distributions (internal helper distros already filtered).
     fn list_distros(&self) -> Result<Vec<WslDistroInfo>, String>;
@@ -368,7 +368,7 @@ impl SystemWslRunner {
 }
 
 #[cfg(windows)]
-fn wsl_service_registered() -> bool {
+fn wsl_service_registered() -> Option<bool> {
     let reg = Path::new("reg.exe");
     let query = |key: &str| -> Option<bool> {
         let out = crate::ssh::runner::run(
@@ -378,7 +378,7 @@ fn wsl_service_registered() -> bool {
             SERVICE_QUERY_TIMEOUT,
         )
         .ok()?;
-        Some(!out.timed_out && out.code == Some(0))
+        (!out.timed_out).then_some(out.code? == 0)
     };
 
     // Match T3 Code's DesktopWslEnvironment: System32\wsl.exe is an install
@@ -387,10 +387,13 @@ fn wsl_service_registered() -> bool {
     // to trusting wsl.exe.
     let root_readable = query(r"HKLM\SYSTEM\CurrentControlSet\Services").unwrap_or(false);
     if !root_readable {
-        return true;
+        return Some(true);
     }
-    query(r"HKLM\SYSTEM\CurrentControlSet\Services\WSLService").unwrap_or(false)
-        || query(r"HKLM\SYSTEM\CurrentControlSet\Services\LxssManager").unwrap_or(false)
+    match query(r"HKLM\SYSTEM\CurrentControlSet\Services\WSLService") {
+        Some(true) => Some(true),
+        Some(false) => query(r"HKLM\SYSTEM\CurrentControlSet\Services\LxssManager"),
+        None => None,
+    }
 }
 
 #[cfg(windows)]
@@ -402,14 +405,17 @@ pub(super) fn wsl_exe_path() -> std::path::PathBuf {
 }
 
 impl WslRunner for SystemWslRunner {
-    fn is_available(&self) -> bool {
+    fn is_available(&self) -> Option<bool> {
         #[cfg(windows)]
         {
-            wsl_exe_path().is_file() && wsl_service_registered()
+            if !wsl_exe_path().try_exists().ok()? {
+                return Some(false);
+            }
+            wsl_service_registered()
         }
         #[cfg(not(windows))]
         {
-            false
+            Some(false)
         }
     }
 

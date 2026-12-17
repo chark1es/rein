@@ -262,6 +262,19 @@ struct Inner {
     keepalives: BTreeMap<String, Child>,
 }
 
+impl Inner {
+    fn discovery_unavailable(&mut self, available: Option<bool>, now: Instant) {
+        self.seen_wsl |= available == Some(true);
+        self.available = false;
+        self.discovered.clear();
+        if available == Some(false) {
+            self.discovery.reset();
+        } else {
+            self.discovery.record_attempt(now);
+        }
+    }
+}
+
 #[derive(PartialEq, Eq)]
 enum HealthFailure {
     Unreachable,
@@ -342,7 +355,7 @@ impl WslManager {
         signed_release: bool,
     ) -> Self {
         let config = load_from(&config_path);
-        let available = runner.is_available();
+        let available = runner.is_available() == Some(true);
         Self {
             runner,
             config_path,
@@ -385,7 +398,9 @@ impl WslManager {
 
     fn refresh_at(&self, now: Instant) -> WslStatusSnapshot {
         let available = self.runner.is_available();
-        let discovered = available.then(|| self.runner.list_distros()).transpose();
+        let discovered = (available == Some(true))
+            .then(|| self.runner.list_distros())
+            .transpose();
         let discovered = match discovered {
             Ok(Some(list)) => list,
             failure => {
@@ -393,10 +408,7 @@ impl WslManager {
                     diagnostics::warn(&format!("could not list WSL distributions: {error}"));
                 }
                 let mut inner = self.lock();
-                inner.seen_wsl |= available;
-                inner.available = false;
-                inner.discovery.record_attempt(now);
-                inner.discovered.clear();
+                inner.discovery_unavailable(available, now);
                 return self.build_snapshot(&inner);
             }
         };
@@ -1356,13 +1368,14 @@ impl WslManager {
         }
 
         let available = self.runner.is_available();
-        let listed = available.then(|| self.runner.list_distros()).transpose();
+        let listed = (available == Some(true))
+            .then(|| self.runner.list_distros())
+            .transpose();
         let distros = match listed {
             Ok(Some(distros)) => distros,
             _ => {
                 let mut inner = self.lock();
-                inner.discovery.record_attempt(Instant::now());
-                inner.available = false;
+                inner.discovery_unavailable(available, Instant::now());
                 inner.fallback_notice = Some(WslFallbackNotice::WslUnavailable);
                 inner.active_primary_distro = None;
                 let snap = self.build_snapshot(&inner);
@@ -1374,11 +1387,11 @@ impl WslManager {
 
         let target = {
             let mut inner = self.lock();
-            inner.available = available;
+            inner.available = true;
             inner.discovery.reset();
             inner.seen_wsl = true;
             inner.discovered = distros.clone();
-            match resolve_wsl_only_target(available, &inner.config, &distros) {
+            match resolve_wsl_only_target(true, &inner.config, &distros) {
                 Ok(target) => target,
                 Err(notice) => {
                     diagnostics::warn(&format!(
@@ -2166,7 +2179,7 @@ mod tests {
 
     type DownloadHook = Box<dyn Fn(&str) + Send>;
     struct FakeWslRunner {
-        available: Mutex<bool>,
+        available: Mutex<Option<bool>>,
         list_error: AtomicBool,
         proof_timeout: AtomicBool,
         distros: Mutex<Vec<WslDistroInfo>>,
@@ -2200,7 +2213,7 @@ mod tests {
     impl FakeWslRunner {
         fn new(distros: Vec<WslDistroInfo>) -> Arc<Self> {
             Arc::new(Self {
-                available: Mutex::new(true),
+                available: Mutex::new(Some(true)),
                 list_error: AtomicBool::new(false),
                 proof_timeout: AtomicBool::new(false),
                 distros: Mutex::new(distros),
@@ -2243,7 +2256,7 @@ mod tests {
     }
 
     impl WslRunner for FakeWslRunner {
-        fn is_available(&self) -> bool {
+        fn is_available(&self) -> Option<bool> {
             *self.available.lock().unwrap()
         }
 
@@ -2620,6 +2633,37 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_absence_stops_discovery_even_after_an_error_or_primary_fallback() {
+        let runner = FakeWslRunner::new(sample_distros());
+        *runner.available.lock().unwrap() = Some(false);
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = WslManager::new(
+            runner.clone(),
+            dir.path().join(FILE_NAME),
+            "2.7.0".into(),
+            "PC".into(),
+            true,
+        );
+        let now = Instant::now();
+        let no_retry = || {
+            mgr.supervise_managed_once(now + Duration::from_secs(60), &|_| {
+                panic!("unexpected discovery")
+            })
+        };
+        assert!(!mgr.refresh_at(now).available);
+        no_retry();
+        *runner.available.lock().unwrap() = Some(true);
+        runner.list_error.store(true, Ordering::SeqCst);
+        assert!(mgr.refresh_at(now).discovery_failed);
+        *runner.available.lock().unwrap() = Some(false);
+        assert!(!mgr.refresh_at(now).discovery_failed);
+        no_retry();
+        mgr.lock().config.wsl_only = true;
+        assert!(mgr.startup_primary_endpoint(&|_| {}).is_none());
+        no_retry();
+    }
+
+    #[test]
     fn discovery_retries_unavailability_and_errors_but_not_empty_success() {
         let runner = FakeWslRunner::new(sample_distros());
         let dir = tempfile::tempdir().unwrap();
@@ -2632,10 +2676,10 @@ mod tests {
         );
         mgr.install_distro("rein-test-1", &|_| {}).unwrap();
         runner.distro_listeners.lock().unwrap().clear();
-        *runner.available.lock().unwrap() = false;
+        *runner.available.lock().unwrap() = None;
         let now = Instant::now();
         assert!(mgr.refresh_at(now).discovery_failed);
-        *runner.available.lock().unwrap() = true;
+        *runner.available.lock().unwrap() = Some(true);
         runner.list_error.store(true, Ordering::SeqCst);
         for seconds in [2, 6, 14, 30, 60] {
             mgr.supervise_managed_once(now + Duration::from_secs(seconds), &|_| {});
@@ -3885,7 +3929,11 @@ mod tests {
         let runner = Arc::new(SystemWslRunner {
             signed_release: false,
         });
-        assert!(runner.is_available(), "WSL must be available on Windows");
+        assert_eq!(
+            runner.is_available(),
+            Some(true),
+            "WSL must be available on Windows"
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join(FILE_NAME);
