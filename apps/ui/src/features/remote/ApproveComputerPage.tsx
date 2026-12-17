@@ -86,7 +86,16 @@ export function ApproveComputerPage() {
   useEffect(() => {
     if (!signedIn || lookedUpLink.current) return;
     lookedUpLink.current = true;
-    if (linkCode.current) void find(linkCode.current);
+    if (!linkCode.current) return;
+    let settled = false;
+    void find(linkCode.current).finally(() => {
+      settled = true;
+    });
+    return () => {
+      // Under React StrictMode the initial effect runs setup → cleanup → setup;
+      // if cleanup invalidated the in-flight lookup, allow the remount to retry.
+      if (!settled) lookedUpLink.current = false;
+    };
   }, [signedIn, find]);
 
   const confirm = async (grant: DeviceGrantLookupResponse) => {

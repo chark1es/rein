@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ensureNamespaces } from "@/lib/i18n";
 
@@ -47,6 +48,13 @@ const grant = {
   expires_at: new Date(Date.now() + 5 * 60_000).toISOString(),
 };
 
+const renderPage = () =>
+  render(
+    <StrictMode>
+      <ApproveComputerPage />
+    </StrictMode>,
+  );
+
 describe("approving a computer from the link `reind up` printed (ADR-121)", () => {
   it("looks the link's code up, shows the computer, and approves it", async () => {
     client.lookupDeviceGrant.mockResolvedValue(grant);
@@ -54,7 +62,7 @@ describe("approving a computer from the link `reind up` printed (ADR-121)", () =
       device: { machine_id: "machine-1" },
     });
     await act(async () => {
-      render(<ApproveComputerPage />);
+      renderPage();
     });
     expect(client.lookupDeviceGrant).toHaveBeenCalledWith("G795-S6KT");
     expect(screen.getByText("build-box")).toBeTruthy();
@@ -73,7 +81,7 @@ describe("approving a computer from the link `reind up` printed (ADR-121)", () =
       Object.assign(new Error("nope"), { code: "grant_not_found", status: 404 }),
     );
     await act(async () => {
-      render(<ApproveComputerPage />);
+      renderPage();
     });
     expect(screen.getByRole("alert").textContent).toContain(
       "No computer is waiting with that code",
@@ -83,7 +91,7 @@ describe("approving a computer from the link `reind up` printed (ADR-121)", () =
 
   it("asks a signed-out person to sign in first", () => {
     remoteStore.setState({ ...getRemoteState(), phase: "signed_out", user: null });
-    render(<ApproveComputerPage />);
+    renderPage();
     expect(screen.getByText("Sign in to your rein account first.")).toBeTruthy();
     expect(client.lookupDeviceGrant).not.toHaveBeenCalled();
   });
@@ -91,7 +99,7 @@ describe("approving a computer from the link `reind up` printed (ADR-121)", () =
   it("has a back button to Account & relay on a phone, where it is a pushed screen", () => {
     stubPhoneLayout(true);
     try {
-      render(<ApproveComputerPage />);
+      renderPage();
       fireEvent.click(screen.getByRole("button", { name: "Account & relay" }));
       expect(getAppState().ui.route).toMatchObject({ path: "/settings/account" });
     } finally {
@@ -100,7 +108,7 @@ describe("approving a computer from the link `reind up` printed (ADR-121)", () =
   });
 
   it("has no phone nav on a desktop", () => {
-    render(<ApproveComputerPage />);
+    renderPage();
     expect(screen.queryByRole("button", { name: "Account & relay" })).toBeNull();
   });
 
@@ -112,11 +120,11 @@ describe("approving a computer from the link `reind up` printed (ADR-121)", () =
           resolveLookup = resolve;
         }),
     );
-    const view = render(<ApproveComputerPage />);
+    const view = renderPage();
     await act(async () => {
       await Promise.resolve();
     });
-    expect(client.lookupDeviceGrant).toHaveBeenCalledTimes(1);
+    expect(client.lookupDeviceGrant).toHaveBeenCalled();
     view.unmount();
     await act(async () => {
       resolveLookup?.(grant);

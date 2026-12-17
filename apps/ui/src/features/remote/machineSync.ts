@@ -440,6 +440,7 @@ export function startMachineSync(): void {
   let lastFocus: MachineKey | null = null;
   let lastElsewhere: object | null = null;
   let lastOwn: string | null = null;
+  let lastLocalAnswered = false;
   let lastKeys = "";
   let lastOverSsh = "";
   let lastOverWsl = "";
@@ -449,7 +450,18 @@ export function startMachineSync(): void {
       state.focus === LOCAL_MACHINE
         ? state.daemonMachineId
         : (state.elsewhere[LOCAL_MACHINE]?.daemonMachineId ?? null);
-    if (state.focus === lastFocus && state.elsewhere === lastElsewhere && own === lastOwn) return;
+    const localAnswered =
+      state.focus === LOCAL_MACHINE
+        ? state.connection?.status === "online"
+        : state.elsewhere?.[LOCAL_MACHINE]?.connection?.status === "online";
+    if (
+      state.focus === lastFocus &&
+      state.elsewhere === lastElsewhere &&
+      own === lastOwn &&
+      localAnswered === lastLocalAnswered
+    ) {
+      return;
+    }
     const keys = Object.keys(state.elsewhere).join(",");
     // An SSH or WSL computer's hello naming its account machine (ADR-142, ADR-179).
     const overSsh = [...sshMachineIds()].sort().join(",");
@@ -457,12 +469,14 @@ export function startMachineSync(): void {
     const changed =
       state.focus !== lastFocus ||
       own !== lastOwn ||
+      localAnswered !== lastLocalAnswered ||
       keys !== lastKeys ||
       overSsh !== lastOverSsh ||
       overWsl !== lastOverWsl;
     lastFocus = state.focus;
     lastElsewhere = state.elsewhere;
     lastOwn = own;
+    lastLocalAnswered = localAnswered;
     lastKeys = keys;
     lastOverSsh = overSsh;
     lastOverWsl = overWsl;
