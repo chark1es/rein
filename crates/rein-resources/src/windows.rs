@@ -340,10 +340,11 @@ mod tests {
         // If Windows read that rate as 25% of the whole machine instead of
         // the parent, only the 1-core parent would bind, and the
         // single-threaded worker would get about 1 core on any host with 4+
-        // logical CPUs (0.5 on two).
+        // logical CPUs (0.5 on two). A 1-CPU host gets a 0.5-core parent
+        // instead, so the misread rate (50% of the machine) still reads 0.5.
         let host = capacity().unwrap();
         let parent = Limits {
-            cpu: 1000,
+            cpu: if host.cpu <= 1000 { 500 } else { 1000 },
             bytes: 128 * super::super::MIB,
         };
         let outer = Group::limited(parent, host).unwrap();
@@ -453,12 +454,15 @@ mod tests {
     // playwright-core and its preinstalled Chrome. No network navigation.
     // Prints how long each step took, for the CI log.
     const BROWSER_DRIVER: &str = r#"
+        const start = Date.now();
         (async () => {
-            const t0 = Date.now();
+            const t0 = start;
             const { chromium } = require('playwright-core');
             const t1 = Date.now();
+            console.error(`Browser driver: require ${t1 - t0} ms`);
             const browser = await chromium.launch({ channel: 'chrome', timeout: 120000 });
             const t2 = Date.now();
+            console.error(`Browser driver: launch ${t2 - t1} ms`);
             try {
                 const page = await browser.newPage();
                 await page.setContent('<title>Rein test</title>');
@@ -466,8 +470,11 @@ mod tests {
             } finally {
                 await browser.close();
             }
-            console.error(`Browser driver: require ${t1 - t0} ms, launch ${t2 - t1} ms, page and close ${Date.now() - t2} ms`);
-        })().catch(error => { console.error(error); process.exit(1); });
+            console.error(`Browser driver: page and close ${Date.now() - t2} ms`);
+        })().catch(error => {
+            console.error(`Browser driver failed after ${Date.now() - start} ms:`, error);
+            process.exit(1);
+        });
     "#;
 
     /// Start the browser driver suspended, let `attach` place it in its
