@@ -117,7 +117,7 @@ impl AntigravityHarness {
             .map_err(|error| map_acp_error(error, HarnessKind::Antigravity))?;
         match crate::acp::session_start(&client, spec, antigravity_policy(), &spec.workspace).await
         {
-            Ok(session) => Ok(session),
+            Ok(mut session) => {session.enable_prompt_steering(&install.version);Ok(session)},
             Err(error) => {
                 client.kill();
                 Err(error)
