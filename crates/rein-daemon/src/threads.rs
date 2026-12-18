@@ -26106,16 +26106,11 @@ fn user_item_id(turn_id: &TurnId) -> String {
     format!("item_user_{}", turn_suffix(turn_id))
 }
 
-/// A fresh client-facing id for one approval cue.
-///
-/// The harness's request ids are only unique inside one session, so they are
-/// never shown to clients: a daemon-minted id is what a client answers.
 /// Refuses, on the live session, the requests a settled turn left open
 /// (ADR-196, like t3code #54073).
 ///
-/// The card already came down with the settlement, so an agent still blocked
-/// on one of them gets a Deny instead of waiting forever. Deny, not Cancel: a
-/// Cancel can abandon whatever turn the session runs next. The answer is sent
+/// The card already came down with the settlement, so release an agent
+/// still waiting on it without affecting future turns. The answer is sent
 /// from a task because the caller holds the record lock, and a Stop takes the
 /// session lock before the record lock. A request the agent no longer waits
 /// for is refused by the adapter, which is fine.
@@ -26126,11 +26121,17 @@ fn refuse_dropped_approvals(
 ) {
     tokio::spawn(async move {
         let mut session = session.lock().await;
+        let decision = match session.kind() {
+            // ACP cancellation is scoped to the request. Deny can select
+            // reject_always and change the user's future permissions.
+            HarnessKind::Acp | HarnessKind::Antigravity => ApprovalDecision::Cancel,
+            // A cancel here could interrupt the next turn.
+            HarnessKind::ClaudeCode | HarnessKind::Codex | HarnessKind::Opencode => {
+                ApprovalDecision::Deny
+            }
+        };
         for provider_id in provider_ids {
-            if let Err(error) = session
-                .respond_approval(&provider_id, ApprovalDecision::Deny, None)
-                .await
-            {
+            if let Err(error) = session.respond_approval(&provider_id, decision, None).await {
                 tracing::debug!(
                     thread = %thread_id,
                     %error,
@@ -26141,6 +26142,10 @@ fn refuse_dropped_approvals(
     });
 }
 
+/// A fresh client-facing id for one approval cue.
+///
+/// The harness's request ids are only unique inside one session, so they are
+/// never shown to clients: a daemon-minted id is what a client answers.
 fn approval_cue_id() -> String {
     let id = ThreadId::new_uuid_v7();
     let suffix = id

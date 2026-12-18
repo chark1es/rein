@@ -43,14 +43,17 @@ async fn running_thread(
     (tempfile::TempDir, rein_harness::SendCount),
 ) {
     let workspace = tempfile::tempdir().expect("tempdir");
+    let kind = rein_harness::Harness::kind(&harness);
     let (harness, sends) = harness.with_send_count();
     let host = HostId::new("host_test");
     let manager = open_test_manager(harness, host.clone()).await;
     let events = manager.subscribe();
-    let created = manager
-        .create_thread(new_thread(host, workspace.path(), "first"))
-        .await
-        .expect("create");
+    let mut request = new_thread(host, workspace.path(), "first");
+    request.harness = kind;
+    if kind == HarnessKind::Acp {
+        request.agent_id = Some("test-acp".into());
+    }
+    let created = manager.create_thread(request).await.expect("create");
     tokio::time::timeout(Duration::from_secs(10), sends.wait_for(1))
         .await
         .expect("the prompt reached the session");
@@ -456,6 +459,52 @@ async fn a_settled_turn_resolves_its_own_open_approval() {
     );
     assert!(handle.lock().await.pending_approvals.is_empty());
     manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn settlement_cancels_only_the_current_acp_permission_request() {
+    for kind in [HarnessKind::Acp, HarnessKind::Antigravity] {
+        let (harness, injector) = FakeHarness::with_events(Vec::new())
+            .with_kind(kind)
+            .with_instance("test-acp")
+            .with_event_injector();
+        let (harness, answers) = harness.with_approval_answers();
+        let (manager, mut events, _thread_id, turn_id, handle, _workspace) =
+            running_thread(harness).await;
+        injector.emit(HarnessEvent::ApprovalRequested {
+            approval_id: "permission".into(),
+            kind: ApprovalKind::Command,
+            prompt: "run the tests?".into(),
+            options: ["reject_always", "reject_once"]
+                .into_iter()
+                .map(|id| rein_protocol::ApprovalOption {
+                    id: id.into(),
+                    label: id.into(),
+                    decision: Some(ApprovalDecision::Deny),
+                })
+                .collect(),
+            native_subagent: None,
+            questions: Vec::new(),
+        });
+        approval_cue(&handle, "permission").await;
+        injector.emit(HarnessEvent::TurnCompleted {
+            status: TurnStatus::Failed,
+            usage: Usage::default(),
+        });
+        until_completed(&mut events, &turn_id).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while answers.get().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the session received a response");
+        assert_eq!(
+            answers.get(),
+            [("permission".into(), ApprovalDecision::Cancel, None)]
+        );
+        manager.shutdown().await;
+    }
 }
 
 /// A Claude background subagent (ADR-155) asks over stdio while the main
