@@ -50,7 +50,7 @@ use crate::fs::{FsError, FsService, MAX_RESPONSE_BYTES, file_fits_frame, omit_fi
 use crate::hosts::HostInventory;
 use crate::mcp::McpService;
 use crate::remote::{RemoteAudit, SessionOrigin};
-use crate::terminal::{Attached, OpenSpec, QueryReply, TerminalManager, run_viewer};
+use crate::terminal::{OpenSpec, QueryReply, TerminalManager, Viewer};
 use crate::threads::ThreadManager;
 
 mod forward;
@@ -2945,43 +2945,47 @@ impl Connection {
                     cols,
                     rows,
                     reply_positions_v2,
-                } => self
-                    .state
-                    .terminals
-                    .attach(
-                        &terminal_id,
-                        self.viewer_id,
+                    snapshot_parts,
+                } => {
+                    let terminals = Arc::clone(&self.state.terminals);
+                    let viewer_id = self.viewer_id;
+                    let limit = self.frame_limit();
+                    let viewer = Viewer::for_connection(
                         self.tx.clone(),
-                        cols,
-                        rows,
-                        reply_positions_v2,
-                    )
-                    .map(|attached| {
-                        let Attached {
-                            terminal,
-                            snapshot,
-                            output,
+                        limit,
+                        snapshot_parts.unwrap_or(false),
+                    );
+                    match tokio::task::spawn_blocking(move || {
+                        terminals.attach(
+                            &terminal_id,
+                            viewer_id,
                             viewer,
-                            session,
-                        } = attached;
-                        let start_seq = snapshot.seq;
-                        let ansi = snapshot.ansi;
-                        // The viewer task frames output and applies backpressure
-                        // until this connection closes or the terminal exits.
-                        tokio::spawn(run_viewer(
-                            session,
-                            self.viewer_id,
-                            viewer,
-                            output,
-                            start_seq,
-                        ));
-                        ResponseBody::TerminalAttached {
-                            terminal,
-                            snapshot: ansi,
-                            start_seq,
-                        }
+                            cols,
+                            rows,
+                            reply_positions_v2,
+                        )
                     })
-                    .map_err(crate::terminal::TerminalError::into_proto),
+                    .await
+                    {
+                        Ok(Ok(mut attached)) => {
+                            let reply = response_frame(id, attached.response(), limit);
+                            if self.send(Outbound::Text(reply)).await.is_ok() {
+                                tokio::spawn(attached.run(viewer_id));
+                            } else {
+                                attached
+                                    .session
+                                    .remove_viewer_if(viewer_id, &attached.viewer);
+                            }
+                            return None;
+                        }
+                        Ok(Err(error)) => Err(error.into_proto()),
+                        Err(_) => Err(ProtoError::new(
+                            ProtoErrorCode::Internal,
+                            "Could not capture the terminal screen",
+                            "Attach again",
+                        )),
+                    }
+                }
                 ClientRequest::TerminalList { thread_id } => Ok(ResponseBody::Terminals {
                     terminals: self.state.terminals.list(thread_id.as_ref()),
                 }),

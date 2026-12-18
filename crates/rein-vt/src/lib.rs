@@ -148,12 +148,67 @@ impl AlacrittyVt {
         self.term.grid().cursor.point
     }
 
+    /// Copies the current grid so rendering can proceed while new bytes arrive.
+    pub fn capture(&self) -> SnapshotGrid {
+        SnapshotGrid {
+            grid: self.term.grid().clone(),
+            show_cursor: self.term.mode().contains(TermMode::SHOW_CURSOR),
+        }
+    }
+}
+
+/// The immutable screen state at one output position.
+pub struct SnapshotGrid {
+    grid: alacritty_terminal::grid::Grid<Cell>,
+    show_cursor: bool,
+}
+
+impl SnapshotGrid {
+    /// Renders at most the requested bytes, trimming the oldest lines first.
+    pub fn render_capped(&self, max_bytes: usize) -> String {
+        let max_bytes = max_bytes.min(MAX_SNAPSHOT_BYTES);
+        let grid = &self.grid;
+        let bottom = grid.bottommost_line();
+        let top = grid.topmost_line();
+        let total_lines = (bottom.0 - top.0 + 1) as usize;
+        let keep = total_lines.min(MAX_SCROLLBACK_LINES);
+        let mut start = Line(bottom.0 - keep as i32 + 1);
+        let rendered = self.render(start, bottom);
+        if rendered.len() <= max_bytes {
+            return rendered;
+        }
+
+        // The byte budget is the hard limit; trim the oldest lines until the
+        // snapshot fits. A binary search keeps the number of renders small even
+        // for a pathological grid.
+        let mut low = 0usize;
+        let mut high = keep.saturating_sub(1);
+        while low < high {
+            let mid = (low + high) / 2;
+            let candidate_start = Line(bottom.0 - (keep - mid) as i32 + 1);
+            let candidate = self.render(candidate_start, bottom);
+            if candidate.len() <= max_bytes {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        start = Line(bottom.0 - (keep - low) as i32 + 1);
+        let final_render = self.render(start, bottom);
+        if final_render.len() <= max_bytes {
+            final_render
+        } else {
+            // Even a single line is too large (a viewer asked for 1000 columns
+            // and the line is full of wide characters). Cut on a char boundary.
+            truncate_on_char_boundary(final_render, max_bytes)
+        }
+    }
+
     /// Renders the last `max_lines` grid lines, oldest first.
     fn render(&self, start_line: Line, end_line: Line) -> String {
-        let grid = self.term.grid();
+        let grid = &self.grid;
         let last_column = grid.last_column();
-        let mut out =
-            String::with_capacity(((self.cols as usize + 8) * self.rows as usize).max(64));
+        let mut out = String::with_capacity(((grid.columns() + 8) * grid.screen_lines()).max(64));
         let mut style = Style::default();
         out.push_str("\x1b[0m");
         let mut first_line = true;
@@ -169,7 +224,7 @@ impl AlacrittyVt {
         }
 
         out.push_str("\x1b[0m");
-        if !self.term.mode().contains(TermMode::SHOW_CURSOR) {
+        if !self.show_cursor {
             out.push_str("\x1b[?25l");
         }
         self.append_cursor(&mut out, start_line);
@@ -177,7 +232,7 @@ impl AlacrittyVt {
     }
 
     fn append_cursor(&self, out: &mut String, start_line: Line) {
-        let point = self.cursor_point();
+        let point = self.grid.cursor.point;
         let row = point.line.0 - start_line.0;
         let row = row.max(0) as usize + 1;
         out.push_str(&format!("\x1b[{row};{}H", point.column.0 + 1));
@@ -204,41 +259,7 @@ impl TerminalModel for AlacrittyVt {
     }
 
     fn snapshot(&self) -> String {
-        let grid = self.term.grid();
-        let bottom = grid.bottommost_line();
-        let top = grid.topmost_line();
-        let total_lines = (bottom.0 - top.0 + 1) as usize;
-        let keep = total_lines.min(MAX_SCROLLBACK_LINES);
-        let mut start = Line(bottom.0 - keep as i32 + 1);
-        let rendered = self.render(start, bottom);
-        if rendered.len() <= MAX_SNAPSHOT_BYTES {
-            return rendered;
-        }
-
-        // The byte budget is the hard limit; trim the oldest lines until the
-        // snapshot fits. A binary search keeps the number of renders small even
-        // for a pathological grid.
-        let mut low = 0usize;
-        let mut high = keep.saturating_sub(1);
-        while low < high {
-            let mid = (low + high) / 2;
-            let candidate_start = Line(bottom.0 - (keep - mid) as i32 + 1);
-            let candidate = self.render(candidate_start, bottom);
-            if candidate.len() <= MAX_SNAPSHOT_BYTES {
-                high = mid;
-            } else {
-                low = mid + 1;
-            }
-        }
-        start = Line(bottom.0 - (keep - low) as i32 + 1);
-        let final_render = self.render(start, bottom);
-        if final_render.len() <= MAX_SNAPSHOT_BYTES {
-            final_render
-        } else {
-            // Even a single line is too large (a viewer asked for 1000 columns
-            // and the line is full of wide characters). Cut on a char boundary.
-            truncate_on_char_boundary(final_render, MAX_SNAPSHOT_BYTES)
-        }
+        self.capture().render_capped(MAX_SNAPSHOT_BYTES)
     }
 
     fn cols(&self) -> u16 {
@@ -307,7 +328,9 @@ fn truncate_on_char_boundary(mut text: String, max: usize) -> String {
     if text.len() <= max {
         return text;
     }
-    let mut cut = max;
+    let Some(mut cut) = max.checked_sub("\x1b[0m".len()) else {
+        return String::new();
+    };
     while cut > 0 && !text.is_char_boundary(cut) {
         cut -= 1;
     }
@@ -582,6 +605,22 @@ mod tests {
         assert!(snapshot.len() <= MAX_SNAPSHOT_BYTES);
         assert!(snapshot.lines().count() <= MAX_SCROLLBACK_LINES + 4);
         assert!(snapshot.contains("line 6499"));
+    }
+
+    #[test]
+    fn captured_grid_is_stable_and_obeys_even_a_one_line_budget() {
+        let mut model = AlacrittyVt::new(80, 1);
+        feed(&mut model, "oldest\r\nmiddle\r\nnewest日本語");
+        let grid = model.capture();
+        feed(&mut model, "\r\nlater");
+        let snapshot = grid.render_capped(34);
+        assert!(snapshot.len() <= 34);
+        assert!(snapshot.contains("newest日本語"));
+        assert!(!snapshot.contains("oldest"));
+        assert!(!snapshot.contains("later"));
+        for budget in 0..34 {
+            assert!(grid.render_capped(budget).len() <= budget);
+        }
     }
 
     #[test]

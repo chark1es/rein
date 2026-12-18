@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use portable_pty::{Child, ChildKiller, MasterPty, PtySize};
 use rein_protocol::{
-    BinaryFrame, BinaryKind, CREDIT_MAX_BYTES, CREDIT_MAX_CHUNKS, HostId, TerminalExit,
-    TerminalExitNotice, TerminalId, TerminalInfo, ThreadId,
+    BINARY_HEADER_LEN, BinaryFrame, BinaryKind, CREDIT_MAX_BYTES, CREDIT_MAX_CHUNKS, HostId,
+    TerminalExit, TerminalExitNotice, TerminalId, TerminalInfo, ThreadId,
 };
 use rein_vt::{AlacrittyVt, TerminalModel};
 use tokio::sync::{Notify, broadcast, mpsc, watch};
@@ -77,6 +77,9 @@ pub struct Snapshot {
 pub struct Viewer {
     /// Connection outbound queue.
     pub tx: mpsc::Sender<Outbound>,
+    /// Maximum binary payload, excluding the frame header.
+    payload_limit: usize,
+    snapshot_parts: bool,
     /// Outstanding credit.
     pub credit: Mutex<Credit>,
     /// Wakes the viewer when an ack frees credit or the viewer is detached.
@@ -88,12 +91,82 @@ pub struct Viewer {
 impl Viewer {
     /// Creates a viewer with a full credit window.
     pub fn new(tx: mpsc::Sender<Outbound>) -> Self {
+        Self::for_connection(tx, Some(rein_transport::DEFAULT_MAX_FRAME_BYTES), false)
+    }
+
+    pub(crate) fn for_connection(
+        tx: mpsc::Sender<Outbound>,
+        frame_limit: Option<usize>,
+        snapshot_parts: bool,
+    ) -> Self {
         Self {
+            payload_limit: frame_limit.map_or(rein_vt::MAX_SNAPSHOT_BYTES, |limit| {
+                limit - BINARY_HEADER_LEN
+            }),
+            snapshot_parts,
             tx,
             credit: Mutex::new(Credit::default()),
             notify: Notify::new(),
             closed: AtomicBool::new(false),
         }
+    }
+
+    pub(super) fn snapshot_limit(&self) -> usize {
+        if self.snapshot_parts {
+            rein_vt::MAX_SNAPSHOT_BYTES
+        } else {
+            self.payload_limit
+        }
+    }
+
+    pub(super) fn needs_parts(&self, snapshot: &Snapshot) -> bool {
+        snapshot.ansi.len() > self.payload_limit
+    }
+
+    /// Only the last part commits this snapshot as delivered. A detached
+    /// viewer must stop even if it was waiting for an outbound slot.
+    pub(super) async fn send_snapshot(&self, stream_id: u32, snapshot: &Snapshot) -> bool {
+        let data = snapshot.ansi.as_bytes();
+        let multipart = self.needs_parts(snapshot);
+        let size = if multipart {
+            self.payload_limit - 8
+        } else {
+            self.payload_limit
+        };
+        for (index, slice) in data.chunks(size).enumerate() {
+            let Ok(permit) = self.tx.reserve().await else {
+                return false;
+            };
+            if self.closed.load(Ordering::SeqCst) {
+                return false;
+            }
+            let offset = index * size;
+            let frame = if multipart {
+                let mut payload = Vec::with_capacity(8 + slice.len());
+                payload.extend_from_slice(&(offset as u32).to_le_bytes());
+                payload.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                payload.extend_from_slice(slice);
+                BinaryFrame {
+                    kind: BinaryKind::PtySnapshotPart,
+                    stream_id,
+                    seq: snapshot.seq,
+                    payload,
+                }
+                .encode()
+            } else {
+                snapshot_frame(stream_id, snapshot)
+            };
+            if offset + slice.len() == data.len() {
+                self.record_snapshot_sent(snapshot.seq);
+                if multipart {
+                    // Charge one window until xterm acknowledges the whole
+                    // snapshot. Repeated lag must not queue more large replays.
+                    self.record_sent(snapshot.seq, CREDIT_MAX_BYTES as usize);
+                }
+            }
+            permit.send(Outbound::Binary(frame));
+        }
+        true
     }
 
     /// Marks the viewer closed and wakes its task.
@@ -513,12 +586,25 @@ impl Session {
 
     /// A consistent ANSI snapshot and the sequence it replaces.
     pub fn snapshot(&self) -> Snapshot {
+        self.snapshot_capped(rein_vt::MAX_SNAPSHOT_BYTES)
+    }
+
+    /// Capture the sequence with the grid, then release the reader's lock
+    /// before rendering or searching for the largest suffix that fits.
+    pub fn snapshot_capped(&self, max_bytes: usize) -> Snapshot {
         let screen = lock(&self.screen);
+        let (grid, seq, cols, rows) = (
+            screen.vt.capture(),
+            screen.seq,
+            screen.vt.cols(),
+            screen.vt.rows(),
+        );
+        drop(screen);
         Snapshot {
-            ansi: screen.vt.snapshot(),
-            seq: screen.seq,
-            cols: screen.vt.cols(),
-            rows: screen.vt.rows(),
+            ansi: grid.render_capped(max_bytes),
+            seq,
+            cols,
+            rows,
         }
     }
 
@@ -1972,18 +2058,17 @@ pub async fn run_viewer(
                             missed,
                             "terminal viewer fell behind; sending a snapshot"
                         );
-                        while let Ok(chunk) = output.try_recv() {
-                            last_seq = last_seq.max(chunk.seq);
-                        }
-                        let snapshot = session.snapshot();
-                        viewer.begin_resync();
-                        let frame = snapshot_frame(stream_id, &snapshot);
-                        if viewer.tx.send(Outbound::Binary(frame)).await.is_err() {
+                        if viewer.snapshot_parts && !viewer.wait_for_credit(1).await {
                             break;
                         }
-                        // The viewer can only answer queries from raw output
-                        // it receives after this snapshot.
-                        viewer.record_snapshot_sent(snapshot.seq);
+                        output = session.subscribe();
+                        let source = Arc::clone(&session);
+                        let limit = viewer.snapshot_limit();
+                        let Ok(snapshot) = tokio::task::spawn_blocking(move || source.snapshot_capped(limit)).await else { break };
+                        viewer.begin_resync();
+                        if !viewer.send_snapshot(stream_id, &snapshot).await {
+                            break;
+                        }
                         last_seq = snapshot.seq;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -2201,6 +2286,83 @@ mod tests {
         #[cfg(windows)]
         fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
             None
+        }
+    }
+
+    fn output_session() -> Arc<Session> {
+        let pty = portable_pty::native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 160,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open pty");
+        let writer = pty.master.take_writer().expect("pty writer");
+        Arc::new(Session::new(
+            TerminalId::new("term_output"),
+            1,
+            None,
+            HostId::new("host_test"),
+            "/tmp".into(),
+            "/bin/sh".into(),
+            160,
+            24,
+            pty.master,
+            Box::new(ReapedChild),
+            writer,
+        ))
+    }
+
+    #[tokio::test]
+    async fn lagged_viewer_fits_the_paired_frame_limit() {
+        let session = output_session();
+        let output = session.subscribe();
+        let parts_output = session.subscribe();
+        let line = format!("\x1b[32m{}\x1b[0m\r\n", "x".repeat(130));
+        for _ in 0..6000 {
+            session.push_output(line.as_bytes());
+        }
+        let full = session.snapshot();
+        assert!(full.ansi.len() > rein_transport::DEFAULT_MAX_FRAME_BYTES);
+        let limit = crate::fs::MAX_RESPONSE_BYTES;
+        for (parts, output) in [(false, output), (true, parts_output)] {
+            let (tx, mut rx) = mpsc::channel(1);
+            let viewer = Arc::new(Viewer::for_connection(tx, Some(limit), parts));
+            let task = tokio::spawn(run_viewer(session.clone(), 1, viewer.clone(), output, 0));
+            let mut joined = Vec::new();
+            loop {
+                let Some(Outbound::Binary(bytes)) = rx.recv().await else {
+                    panic!("expected snapshot")
+                };
+                assert!(
+                    bytes.len() <= limit && bytes.len() <= rein_transport::DEFAULT_MAX_FRAME_BYTES
+                );
+                let frame = BinaryFrame::decode(&bytes).unwrap();
+                assert_eq!(frame.seq, full.seq);
+                if !parts {
+                    assert_eq!(frame.kind, BinaryKind::PtySnapshot);
+                    assert!(frame.payload.len() > limit - 256);
+                    break;
+                }
+                assert_eq!(frame.kind, BinaryKind::PtySnapshotPart);
+                assert_eq!(frame.payload[..4], (joined.len() as u32).to_le_bytes());
+                assert_eq!(frame.payload[4..8], (full.ansi.len() as u32).to_le_bytes());
+                joined.extend_from_slice(&frame.payload[8..]);
+                if joined.len() >= full.ansi.len() {
+                    assert_eq!(joined, full.ansi.as_bytes());
+                    break;
+                }
+            }
+            assert_eq!(viewer.snapshot_through(), full.seq);
+            if parts {
+                assert!(futures::poll!(Box::pin(viewer.wait_for_credit(1))).is_pending());
+                assert!(!viewer.raw_contains(full.seq));
+                viewer.ack(full.seq);
+            }
+            assert!(viewer.wait_for_credit(1).await);
+            viewer.close();
+            task.await.unwrap();
         }
     }
 

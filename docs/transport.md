@@ -92,6 +92,14 @@ most 256 KiB of events; a client that asks with `skip_summaries` gets the
 transcript without `thread_upserted` events, which cost nothing against a page,
 so a long thread needs far fewer round trips (ADR-101).
 
+When a terminal opens or catches up after falling behind, the daemon sends the
+screen and recent scrollback. A paired client that asks for `snapshot_parts`
+gets a large snapshot in binary pieces and applies them together. Older clients
+get the newest lines that fit. Local WebSocket viewers keep the full snapshot.
+The daemon groups small reads for up to 2 ms or 64 KiB before assigning an
+output sequence. Each viewer receives the exit message after its final output,
+even when it had to wait for credit (ADR-192).
+
 Padding to 256-byte buckets hides exact prompt and chunk sizes from the relay.
 It is not a defence against traffic analysis over time.
 

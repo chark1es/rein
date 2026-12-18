@@ -252,6 +252,46 @@ describe("terminal controller query replies", () => {
     Reflect.deleteProperty(globalThis, "MutationObserver");
   });
 
+  it("applies a multipart snapshot once, including a split UTF-8 character", async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    const { term, controller, binary } = await startController([], 0, { requests });
+    expect(requests.find((body) => body.type === "terminal_attach")?.snapshot_parts).toBe(true);
+    const write = vi.spyOn(term, "write");
+    const reset = vi.spyOn(term, "reset");
+    const data = new TextEncoder().encode("日本語");
+    const part = (seq: number, start: number, end: number, total = data.length) => {
+      const payload = new Uint8Array(8 + end - start);
+      const header = new DataView(payload.buffer);
+      header.setUint32(0, start, true);
+      header.setUint32(4, total, true);
+      payload.set(data.subarray(start, end), 8);
+      const bytes = encodeBinaryFrame({
+        kind: BinaryKind.PtySnapshotPart,
+        streamId: TERMINAL_INFO.stream_id,
+        seq,
+        payload,
+      });
+      binary.handler?.(bytes.buffer as ArrayBuffer);
+    };
+    part(1, 0, 2, 0xffff_ffff);
+    part(2, 0, 2);
+    part(2, 3, data.length); // gap
+    part(3, 0, 2);
+    part(4, 2, data.length); // wrong sequence
+    part(5, 0, 2);
+    expect(reset).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    part(5, 2, data.length);
+    expect(reset).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledWith(data, expect.any(Function));
+    term.finishWrite();
+    pushOutput(binary, 5, "covered");
+    pushOutput(binary, 6, "next");
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(write).toHaveBeenLastCalledWith(new TextEncoder().encode("next"), expect.any(Function));
+    controller.dispose();
+  });
+
   it("attaches without opening a shell, and leaves the terminal running when the view goes", async () => {
     const requests: Array<Record<string, unknown>> = [];
     const shells: string[] = [];

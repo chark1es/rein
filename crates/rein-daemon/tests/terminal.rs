@@ -287,6 +287,7 @@ impl Client {
                 cols: Some(cols),
                 rows: Some(rows),
                 reply_positions_v2,
+                snapshot_parts: None,
             })
             .await
             .expect("attach terminal")
@@ -895,7 +896,7 @@ async fn slow_viewer_resyncs_from_a_snapshot() {
         .attach(
             &terminal.terminal_id,
             viewer_id,
-            tx,
+            Viewer::new(tx),
             Some(80),
             Some(24),
             true,
@@ -1192,7 +1193,7 @@ fn attach_viewer_declaring(
         .attach(
             &terminal.terminal_id,
             viewer_id,
-            tx,
+            Viewer::new(tx),
             Some(80),
             Some(24),
             reply_positions_v2,
@@ -2621,7 +2622,7 @@ async fn terminals_nobody_views_are_closed_after_their_grace() {
         .attach(
             &viewed.terminal_id,
             manager.next_viewer_id(),
-            tx,
+            Viewer::new(tx),
             Some(80),
             Some(24),
             true,

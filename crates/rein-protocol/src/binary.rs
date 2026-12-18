@@ -10,7 +10,7 @@
 //! 3       1     kind        BinaryKind (1 = pty_output, 2 = pty_snapshot,
 //!                           3 = pty_input, 4 = blob_chunk, 5 = ack,
 //!                           6 = resize, 7 = tunnel_data,
-//!                           8 = tunnel_ack)
+//!                           8 = tunnel_ack, 9 = device_frame, 10 = pty_snapshot_part)
 //! 4       4     stream_id   u32
 //! 8       8     seq         u64, per-stream monotonic
 //! 16      ...   payload     rest of the message
@@ -149,6 +149,9 @@ pub enum BinaryKind {
     /// One JPEG still of a watched device's screen, daemon to client
     /// (ADR-153); `seq` counts the stills on that stream.
     DeviceFrame = 9,
+    /// One ordered slice of a snapshot at this sequence (ADR-192).
+    /// Payload starts with byte offset and total size as little-endian u32s.
+    PtySnapshotPart = 10,
 }
 
 impl BinaryKind {
@@ -164,6 +167,7 @@ impl BinaryKind {
             7 => Some(Self::TunnelData),
             8 => Some(Self::TunnelAck),
             9 => Some(Self::DeviceFrame),
+            10 => Some(Self::PtySnapshotPart),
             _ => None,
         }
     }
@@ -277,6 +281,7 @@ mod tests {
         for kind in [
             BinaryKind::PtyOutput,
             BinaryKind::PtySnapshot,
+            BinaryKind::PtySnapshotPart,
             BinaryKind::PtyInput,
             BinaryKind::BlobChunk,
             BinaryKind::Ack,

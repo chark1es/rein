@@ -1834,6 +1834,107 @@ async fn a_view_only_device_cannot_confirm_a_pending_pairing() {
     daemon.stop().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn large_terminal_snapshot_keeps_the_secure_socket_open() {
+    let identity = device_identity();
+    let policy = PairingPolicy::new([identity.public().noise_public]);
+    let daemon = boot(Arc::new(secure(
+        SecureOptions::new(device_identity()).with_policy(policy),
+    )))
+    .await;
+    let mut client = SecureClient::connect(&daemon, identity, None).await;
+    client.hello().await;
+    let host = host_of(&mut client).await;
+    let ResponseBody::TerminalOpened { terminal } = client
+        .request(ClientRequest::TerminalOpen {
+            thread_id: None,
+            host: host.clone(),
+            cwd: daemon.workspace.to_string_lossy().into_owned(),
+            shell: Some("/bin/sh".into()),
+            args: vec![
+                "-c".into(),
+                r#"awk 'BEGIN { for (i=1;i<=6000;i++) printf "line %d %0130d\n", i, i }'"#.into(),
+            ],
+            cols: 160,
+            rows: 24,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected terminal")
+    };
+    tokio::time::timeout(SECURE_WAIT, async {
+        loop {
+            let ResponseBody::Terminals { terminals } = client
+                .request(ClientRequest::TerminalList { thread_id: None })
+                .await
+                .unwrap()
+            else {
+                panic!("expected list")
+            };
+            if terminals
+                .iter()
+                .any(|t| t.terminal_id == terminal.terminal_id && t.exit.is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("terminal exited");
+
+    for snapshot_parts in [None, Some(true)] {
+        let ResponseBody::TerminalAttached {
+            snapshot,
+            start_seq,
+            ..
+        } = client
+            .request(ClientRequest::TerminalAttach {
+                terminal_id: terminal.terminal_id.clone(),
+                cols: Some(160),
+                rows: Some(24),
+                reply_positions_v2: true,
+                snapshot_parts,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected attach")
+        };
+        if snapshot_parts.is_none() {
+            assert!(snapshot.contains("line 6000 "));
+            assert!(snapshot.len() < rein_transport::DEFAULT_MAX_FRAME_BYTES);
+        } else {
+            assert!(snapshot.is_empty());
+            assert_eq!(start_seq, 0);
+            let mut joined = Vec::new();
+            loop {
+                let SecureFrame::Binary(bytes) = client.next_any().await else {
+                    continue;
+                };
+                assert!(bytes.len() <= rein_transport::DEFAULT_MAX_FRAME_BYTES);
+                let frame = BinaryFrame::decode(&bytes).unwrap();
+                assert_eq!(frame.kind, BinaryKind::PtySnapshotPart);
+                assert_eq!(frame.stream_id, terminal.stream_id);
+                assert_eq!(frame.payload[..4], (joined.len() as u32).to_le_bytes());
+                let total = u32::from_le_bytes(frame.payload[4..8].try_into().unwrap()) as usize;
+                joined.extend_from_slice(&frame.payload[8..]);
+                if joined.len() == total {
+                    break;
+                }
+            }
+            assert!(joined.len() > rein_transport::DEFAULT_MAX_FRAME_BYTES);
+            let ansi = String::from_utf8(joined).unwrap();
+            assert!(ansi.contains("line 1100 ") && ansi.contains("line 6000 "));
+        }
+        assert_eq!(host_of(&mut client).await, host);
+    }
+    client.close().await;
+    daemon.stop().await;
+}
+
 #[tokio::test]
 async fn terminal_ownership_uses_the_verified_device_not_the_hello_claim() {
     // Regression for E8: a remote client may claim any device id in Hello.

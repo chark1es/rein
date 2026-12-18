@@ -14427,3 +14427,29 @@ into a WSL computer were not translated.
 - `reind --bind <addr> service install` writes the chosen `REIN_BIND` (and legacy `H4RN_BIND`) into
   the systemd unit and preserves an existing unit's bind when `--bind` is omitted, so `reind update`
   and ADR-095 remote updates probe and restart the right port automatically.
+
+## ADR-192: Bound terminal snapshots and order output per viewer
+
+**Status:** Accepted
+
+A terminal snapshot can contain 8 MiB of ANSI, while a paired connection closes
+on an application frame over 512 KiB. On attach and resync, a blocking worker
+copies the grid and its sequence under the screen lock, then renders outside
+the lock. Older paired clients get the newest lines that fit the connection
+budget, allowing for the binary header. Loopback keeps its existing limit.
+
+A viewer can opt in with `snapshot_parts` on attach. For an oversized snapshot
+the daemon sends binary kind 10 with the same stream and sequence on every
+part. Two little-endian u32 values give the byte offset and total byte count.
+On attach the daemon first answers with the stream id and an empty snapshot at
+sequence zero. The viewer joins contiguous bytes up to the 8 MiB cap, resets
+the terminal once, and acknowledges the completed snapshot. An older daemon
+ignores the opt-in and sends its usual snapshot.
+
+A session batches PTY reads until 2 ms after the first byte or 64 KiB, then
+assigns one sequence for all viewers. This preserves the query identities
+from ADR-007 and keeps the existing eight-chunk, 64 KiB credit window. A
+deadline thread can flush an echo while the reader waits. The Windows startup
+cursor query and the end of the stream force a flush. Process waiters still
+learn of exit at reap time. Each viewer waits for the final output sequence
+and a free outbound slot before it sends the exit message.

@@ -96,6 +96,9 @@ All notable changes to rein are recorded here. The format follows
 - **Computer names stick after a refresh or reconnect.** The hosts menu and Settings keep the
   name you saved while rein-connect catches up. You can also clear a computer's name in
   Settings → Devices to use its host name again.
+- **Busy terminals keep their connection.** A large terminal history can no longer disconnect
+  a paired phone or computer when it catches up. Small bursts of output travel together,
+  and the exit message follows the last line.
 
 ## 2.7.0 — 2026-12-15
 

@@ -31,8 +31,8 @@ use chrono::Utc;
 use futures::future::BoxFuture;
 use portable_pty::{PtySize, native_pty_system};
 use rein_protocol::{
-    DeviceInfo, HostId, ProtoError, ProtoErrorCode, TerminalId, TerminalInfo, TerminalShell,
-    ThreadId,
+    DeviceInfo, HostId, ProtoError, ProtoErrorCode, ResponseBody, TerminalId, TerminalInfo,
+    TerminalShell, ThreadId,
 };
 use rein_vt::{MAX_COLUMNS, MAX_ROWS, MIN_COLUMNS, MIN_ROWS};
 use tokio::sync::broadcast;
@@ -44,7 +44,6 @@ pub use session::{
     run_viewer,
 };
 
-use crate::server::Outbound;
 use session::{Session, lock};
 
 /// Everything the daemon needs to spawn one terminal.
@@ -81,6 +80,38 @@ pub struct Attached {
     pub viewer: Arc<Viewer>,
     /// Session the viewer belongs to.
     pub session: Arc<Session>,
+}
+
+impl Attached {
+    /// Large negotiated snapshots follow the reply as a resync. Send the
+    /// stream id first so a new viewer can immediately route those parts.
+    pub(crate) fn response(&mut self) -> ResponseBody {
+        let (snapshot, start_seq) = if self.viewer.needs_parts(&self.snapshot) {
+            (String::new(), 0)
+        } else {
+            (std::mem::take(&mut self.snapshot.ansi), self.snapshot.seq)
+        };
+        ResponseBody::TerminalAttached {
+            terminal: self.terminal.clone(),
+            snapshot,
+            start_seq,
+        }
+    }
+
+    pub(crate) async fn run(self, viewer_id: ViewerId) {
+        if self.viewer.needs_parts(&self.snapshot)
+            && !self
+                .viewer
+                .send_snapshot(self.session.stream_id(), &self.snapshot)
+                .await
+        {
+            self.session.remove_viewer_if(viewer_id, &self.viewer);
+            return;
+        }
+        let seq = self.snapshot.seq;
+        drop(self.snapshot);
+        run_viewer(self.session, viewer_id, self.viewer, self.output, seq).await;
+    }
 }
 
 /// Terminal failures that map onto [`ProtoError`].
@@ -330,7 +361,7 @@ impl TerminalManager {
         &self,
         terminal_id: &TerminalId,
         viewer_id: ViewerId,
-        tx: tokio::sync::mpsc::Sender<Outbound>,
+        viewer: Viewer,
         cols: Option<u16>,
         rows: Option<u16>,
         reply_positions_v2: bool,
@@ -341,7 +372,7 @@ impl TerminalManager {
         let rows = clamp_rows(rows.unwrap_or(current.rows));
 
         let output = session.subscribe();
-        let viewer = Arc::new(Viewer::new(tx));
+        let viewer = Arc::new(viewer);
         session.add_viewer(
             viewer_id,
             cols,
@@ -349,9 +380,10 @@ impl TerminalManager {
             reply_positions_v2,
             Arc::clone(&viewer),
         );
-        let snapshot = session.snapshot();
-        // The snapshot replaces everything older, so the window starts empty.
-        viewer.reset_credit(snapshot.seq);
+        let snapshot = session.snapshot_capped(viewer.snapshot_limit());
+        if !viewer.needs_parts(&snapshot) {
+            viewer.reset_credit(snapshot.seq);
+        }
 
         Ok(Attached {
             terminal: session.info(),
