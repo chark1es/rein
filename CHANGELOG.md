@@ -74,6 +74,19 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **One agent killed for using too much memory no longer takes every session down with it.**
+  On Linux and WSL, the kernel kills an agent that hits rein's memory budget, and systemd used to
+  stop all of `reind` with it: every thread, terminal and the link to your other devices. The
+  service now keeps running (`OOMPolicy=continue`), and the thread shows that a process was
+  killed under memory pressure. A service installed by an older release picks this up when the
+  updated daemon starts.
+- **Memory and CPU warnings are right inside containers and limited services.** The load notice
+  now reads rein's own memory and CPU limits instead of the whole machine's, so it no longer says
+  memory is fine while new work is refused for low memory, and it warns when the container's CPUs
+  are saturated even though the host is idle.
+- **Agent limits follow a computer whose memory or CPUs change while rein runs.** After a live
+  resize of a VM or container, rein rewrites its workload limits instead of keeping those from
+  when it started.
 - **The model picker stays open after you choose a model.** You can adjust reasoning or speed
   right away, or try another model. If you choose several in quick succession, rein keeps your
   last choice and waits for the computer to accept it before applying your reasoning or speed

@@ -21,6 +21,12 @@ the daemon and other apps.
 These are ceilings. Other programs can still use that room and more. CPU limits apply
 over scheduling intervals, so brief spikes are possible.
 
+The budgets follow the computer. When its memory or CPUs change while rein runs (a virtual
+machine or container resized live, Hyper-V dynamic memory, WSL started again with another
+size), rein rewrites every limit at the next launch or within a minute. A larger computer stops
+throttling agents at the old size, and a smaller one gets limits that fit what is there before
+the system runs out. Changes in memory smaller than 1/64 are ignored.
+
 The same budget follows a harness's commands, builds, test runners, browser workers such
 as Playwright, and their descendants. A delegated agent running as a separate session on
 the same host shares its top-level thread's budget. Local CLI title generation
@@ -52,7 +58,12 @@ a failed command. An interrupted program can leave partial output or lose unsave
 - **Linux** uses [cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html) in a private
   delegated unit with CPU, memory and `cgroup.kill`. The packaged systemd user unit
   requests `Delegate=cpu memory`. Existing installations need the updated unit and
-  a service restart. The daemon stays in a separate control group. Rein respects
+  a service restart. It also sets `OOMPolicy=continue`: when the kernel kills an agent at its
+  memory budget, only that process goes. Without it, systemd stops the whole unit, which ends
+  every session and terminal on that computer. A unit written by an older release gets the
+  setting from a drop-in (`reind.service.d/50-rein-oom-policy.conf`) the first time the new
+  daemon starts under it, unless you set an `OOMPolicy` yourself; `reind service uninstall`
+  removes it. The daemon stays in a separate control group. Rein respects
   inherited quotas, sets `cpu.max` and `memory.max`, starts reclaim at 90% of each
   memory budget and disables workload swap where supported. File cache can count.
   A session restart kills its old workload group. The service manager cleans up the
@@ -189,7 +200,11 @@ true and a Stop could not reach it; they come back when it reconnects.
 
 ## Platforms
 
-- **Linux:** everything above. Memory is the kernel's `MemAvailable`.
+- **Linux:** everything above. Memory is the kernel's `MemAvailable`. In a container or a service
+  with limits (`docker --memory --cpus`, `MemoryMax=`, `CPUQuota=`), memory and CPU are rein's
+  own: the total is the smaller of the computer's memory and the limit, what is available is the
+  same figure that lets new work start, and the CPU is idle only as far as both the quota and the
+  computer have room.
 - **macOS:** memory follows the system's own memory-pressure level (normal, warning, critical)
   instead of a figure, so the notice says no amount. Disk space, load and the agents named work
   as on Linux; the process list comes from `ps`.
