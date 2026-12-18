@@ -40,8 +40,8 @@ mod main_view;
 mod platform;
 mod port_forward;
 mod preview;
-mod remote_update;
 mod reload_policy;
+mod remote_update;
 mod remote_updates;
 mod renderer;
 mod settings;
@@ -162,7 +162,8 @@ pub fn run() {
     // A dead page reloads with a backoff (ADR-220); Windows and Linux watch
     // it in setup (`renderer::watch`).
     #[cfg(target_os = "macos")]
-    let builder = builder.on_web_content_process_terminate(renderer::on_web_content_process_terminate);
+    let builder =
+        builder.on_web_content_process_terminate(renderer::on_web_content_process_terminate);
     let app = builder
         // A second launch focuses the running app instead of starting another
         // daemon and window. On Linux the AppIndicator can exist without a

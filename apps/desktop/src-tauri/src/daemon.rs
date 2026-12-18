@@ -136,29 +136,28 @@ impl LoginEnv {
         let spawned = std::thread::Builder::new()
             .name("rein-login-env".to_owned())
             .spawn(move || {
-                let vars =
-                    match rein_shell_env::login_environment(rein_shell_env::DEFAULT_TIMEOUT) {
-                        Ok(vars) => {
-                            // Names only: values can name private paths.
-                            let names: Vec<&str> =
-                                vars.iter().map(|(name, _)| name.as_str()).collect();
-                            diagnostics::info(&format!(
-                                "login shell environment for reind: {}",
-                                if names.is_empty() {
-                                    "nothing to add".to_owned()
-                                } else {
-                                    names.join(", ")
-                                }
-                            ));
-                            vars
-                        }
-                        Err(error) => {
-                            diagnostics::info(&format!(
-                                "reind runs without the login shell's environment: {error}"
-                            ));
-                            Vec::new()
-                        }
-                    };
+                let vars = match rein_shell_env::login_environment(rein_shell_env::DEFAULT_TIMEOUT)
+                {
+                    Ok(vars) => {
+                        // Names only: values can name private paths.
+                        let names: Vec<&str> = vars.iter().map(|(name, _)| name.as_str()).collect();
+                        diagnostics::info(&format!(
+                            "login shell environment for reind: {}",
+                            if names.is_empty() {
+                                "nothing to add".to_owned()
+                            } else {
+                                names.join(", ")
+                            }
+                        ));
+                        vars
+                    }
+                    Err(error) => {
+                        diagnostics::info(&format!(
+                            "reind runs without the login shell's environment: {error}"
+                        ));
+                        Vec::new()
+                    }
+                };
                 this.finish(vars);
             });
         if let Err(error) = spawned {

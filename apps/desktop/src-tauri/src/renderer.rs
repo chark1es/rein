@@ -74,9 +74,7 @@ pub fn on_main_death(app: &AppHandle, what: &str) {
         ));
         return;
     };
-    let wait = recovery
-        .reload_at
-        .saturating_duration_since(Instant::now());
+    let wait = recovery.reload_at.saturating_duration_since(Instant::now());
     diagnostics::warn(&format!(
         "the window's page ended ({what}); reloading it in {} s",
         wait.as_secs_f32().ceil()

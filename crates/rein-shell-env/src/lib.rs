@@ -179,9 +179,8 @@ fn find_line_start(text: &str, line: &str, from: usize) -> Option<usize> {
         let start = search + found;
         let end = start + line.len();
         let at_line_start = start == 0 || text.as_bytes()[start - 1] == b'\n';
-        let at_line_end = end == text.len()
-            || text.as_bytes()[end] == b'\n'
-            || text[end..].starts_with("\r\n");
+        let at_line_end =
+            end == text.len() || text.as_bytes()[end] == b'\n' || text[end..].starts_with("\r\n");
         if at_line_start && at_line_end {
             return Some(start);
         }
@@ -244,7 +243,8 @@ pub fn login_environment(timeout: Duration) -> Result<Vec<(String, String)>, Cap
 /// The person's login shell: `$SHELL` when it is an absolute path that
 /// exists, else the account's shell from the user database.
 pub fn login_shell() -> Option<std::path::PathBuf> {
-    let usable = |shell: std::path::PathBuf| (shell.is_absolute() && shell.exists()).then_some(shell);
+    let usable =
+        |shell: std::path::PathBuf| (shell.is_absolute() && shell.exists()).then_some(shell);
     std::env::var_os("SHELL")
         .map(std::path::PathBuf::from)
         .and_then(usable)
@@ -439,7 +439,10 @@ mod tests {
         };
         let captured = vec![
             ("PATH".to_owned(), "/Users/me/.nvm/bin:/usr/bin".to_owned()),
-            ("SSH_AUTH_SOCK".to_owned(), "/Users/me/1password.sock".to_owned()),
+            (
+                "SSH_AUTH_SOCK".to_owned(),
+                "/Users/me/1password.sock".to_owned(),
+            ),
             ("LANG".to_owned(), "en_US.UTF-8".to_owned()),
             ("NODE_EXTRA_CA_CERTS".to_owned(), "/etc/corp.pem".to_owned()),
         ];
@@ -494,8 +497,12 @@ mod tests {
             &dir,
             "echo 'welcome!'\nexport PATH=/from/rc:/usr/bin:/bin\nexport NODE_EXTRA_CA_CERTS=/etc/corp.pem\nshift\nexec /bin/sh -c \"$1\"",
         );
-        let captured = capture(&shell, &["PATH", "NODE_EXTRA_CA_CERTS", "LANG_UNSET_X"], DEFAULT_TIMEOUT)
-            .expect("the shell answers");
+        let captured = capture(
+            &shell,
+            &["PATH", "NODE_EXTRA_CA_CERTS", "LANG_UNSET_X"],
+            DEFAULT_TIMEOUT,
+        )
+        .expect("the shell answers");
         assert_eq!(
             captured,
             vec![
@@ -516,7 +523,10 @@ mod tests {
         let started = std::time::Instant::now();
         let result = capture(&shell, &["PATH"], Duration::from_millis(300));
         assert!(matches!(result, Err(CaptureError::TimedOut)), "{result:?}");
-        assert!(started.elapsed() < Duration::from_secs(5), "never blocks past the deadline");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "never blocks past the deadline"
+        );
     }
 
     #[cfg(unix)]
