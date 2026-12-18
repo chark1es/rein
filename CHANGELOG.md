@@ -82,6 +82,10 @@ All notable changes to rein are recorded here. The format follows
   link that arrives while the app is in the background waits until you look at it, and release
   builds refuse daemon-and-token links. See
   [docs/mobile.md](docs/mobile.md) (ADR-230).
+- **Codex turns stop showing Working when the app-server exits.** rein reports the exit and
+  starts a fresh process for your next message. A reconnect or a stray line from a launcher
+  no longer marks the turn failed. Approvals disappear when Codex resolves them, and unfinished
+  tools stop showing Running when the turn ends.
 - **The model picker stays open after you choose a model.** You can adjust reasoning or speed
   right away, or try another model. If you choose several in quick succession, rein keeps your
   last choice and waits for the computer to accept it before applying your reasoning or speed
