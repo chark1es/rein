@@ -90,6 +90,17 @@ All notable changes to rein are recorded here. The format follows
   not have arrived. Several new worktrees that start from origin at once share one fetch. On Windows rein runs Git for Windows' real `git.exe` instead of its launcher, and on
   macOS it skips the `/usr/bin/git` xcrun shim, so each git call starts one process instead of
   two (ADR-194).
+- **Windows CI no longer fails at random on the resource-limit tests.** The CPU cap test
+  measured the worker's whole life, including the burst Windows allows a new job before it
+  enforces the cap, so it sometimes read 0.34 cores for a 0.25-core cap. It now measures a
+  two-second window after that burst, inside a 1-core parent so a broken cap reads 0.5 or more.
+  The Playwright test starts Chrome once with no limits before the run inside a thread's jobs, so
+  a cold Chrome start on a fresh runner no longer hits a 15 s launch timeout; it now prints how
+  long each step took.
+- **Codex turns stop showing Working when the app-server exits.** rein reports the exit and
+  starts a fresh process for your next message. A reconnect or a stray line from a launcher
+  no longer marks the turn failed. Approvals disappear when Codex resolves them, and unfinished
+  tools stop showing Running when the turn ends.
 - **The model picker stays open after you choose a model.** You can adjust reasoning or speed
   right away, or try another model. If you choose several in quick succession, rein keeps your
   last choice and waits for the computer to accept it before applying your reasoning or speed
