@@ -1,6 +1,11 @@
 import { useTranslation } from "react-i18next";
 
-import { approvalPromptText } from "@/features/subagents/subagentStore";
+import {
+  approvalPromptText,
+  useApprovalAskerLine,
+  useApprovalPlaceText,
+  useApprovalUnreachable,
+} from "@/features/subagents/subagentStore";
 import type { ThreadSummary } from "@/gen";
 import { respondApproval } from "@/lib/store/appStore";
 import type { ApprovalItem } from "@/lib/store/projection";
@@ -26,6 +31,9 @@ export function PlainApprovalAnswer({
   onDone: () => void;
 }) {
   const { t } = useTranslation("thread");
+  const place = useApprovalPlaceText(thread, approval, thread.thread_id);
+  const asker = useApprovalAskerLine(thread.thread_id, approval);
+  const unreachable = useApprovalUnreachable(thread.thread_id, approval);
   const draft = useQuestionDraft(approval);
   const answer = (decision: "approve" | "deny", optionId?: string) => {
     void respondApproval(thread.thread_id, approval.approvalId, decision, optionId);
@@ -34,7 +42,19 @@ export function PlainApprovalAnswer({
   const isQuestion = approval.approvalKind === "question";
   const isPlan = approval.approvalKind === "plan";
   return (
-    <div className="flex flex-col gap-3" data-plain-approval>
+    <div className="flex flex-col gap-3 wrap-anywhere" data-plain-approval>
+      <div>
+        {asker ? <div data-approval-asker>{asker}</div> : null}
+        <div>
+          {place.harness} · {place.host}
+        </div>
+        {place.workspace ? (
+          <div className="q-mono">
+            {t("approval.phone.folder")} · {place.workspace}
+          </div>
+        ) : null}
+        {unreachable ? <div>{unreachable}</div> : null}
+      </div>
       {isQuestion ? (
         <PlainQuestionFields
           draft={draft}
