@@ -125,7 +125,7 @@ import { LOCAL_MACHINE, type MachineKey } from "@/lib/store/machines";
 import { groupOf } from "@/lib/threadGroups";
 import { cn } from "@/lib/utils";
 import { hostStatus } from "./hostStatus";
-import { sidebarSpeaksFor, useConnectionProblem } from "./useConnectionProblem";
+import { useSidebarOfflineNotice } from "./useConnectionProblem";
 
 const SKELETON_WIDTHS: Array<[string, string]> = [
   ["78%", "42%"],
@@ -754,7 +754,7 @@ function ThreadsSidebar() {
   const connection = useSidebarConnection();
   const lastConnectedAt = useApp((state) => state.connection.lastConnectedAt);
   // Said once: a blocked reason belongs to the banner (ADR-092).
-  const { problem: connectionProblem } = useConnectionProblem({ effects: false });
+  const showOfflineNotice = useSidebarOfflineNotice();
   // A phone with no computer is not offline (ADR-083).
   const noComputer = useApp((state) => state.noComputer);
   const inboxInput = useInboxInput();
@@ -861,10 +861,7 @@ function ThreadsSidebar() {
         </div>
       </div>
 
-      {!error &&
-      !noComputer &&
-      !frontAsleep &&
-      sidebarSpeaksFor(connectionProblem, connection.status) ? (
+      {!error && !noComputer && !frontAsleep && showOfflineNotice ? (
         <OfflineNotice
           connection={{ lastConnectedAt }}
           remoteName={stored?.machineName ?? null}

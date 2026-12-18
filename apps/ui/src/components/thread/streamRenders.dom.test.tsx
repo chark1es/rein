@@ -101,6 +101,25 @@ afterEach(() => {
  * nothing else. Not the sidebar, not the other turns, not for another thread.
  */
 describe("streaming render budget", () => {
+  it("ignores an error-only connection update while online", () => {
+    const connection = { ...initial.connection, status: "online" as const };
+    store.setState({ ...initial, connection });
+    let commits = 0;
+    render(
+      <Profiler id="sidebar" onRender={() => (commits += 1)}>
+        <Sidebar />
+      </Profiler>,
+    );
+    commits = 0;
+    act(() =>
+      store.setState({
+        ...getState(),
+        connection: { ...connection, error: { code: "internal", message: "detail", hint: null } },
+      }),
+    );
+    expect(commits).toBe(0);
+  });
+
   it("redraws only the streaming turn, and never the sidebar", () => {
     const history = foldEvents(
       createThreadLog(),

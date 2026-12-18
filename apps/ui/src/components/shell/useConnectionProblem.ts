@@ -169,6 +169,21 @@ export function sidebarSpeaksFor(
   return status === "offline" && problem?.severity !== "blocked";
 }
 
+/** Only the offline notice decision can change the thread list. Blocked
+ * problems have no display delay, so this needs no banner timer. */
+export function useSidebarOfflineNotice(): boolean {
+  const deviceOnline = useDeviceOnline();
+  const { facts } = useRemoteFacts();
+  return useApp(
+    ({ connection: snapshot }) =>
+      snapshot.status === "offline" &&
+      sidebarSpeaksFor(
+        diagnoseConnection({ snapshot, deviceOnline, remote: facts }),
+        snapshot.status,
+      ),
+  );
+}
+
 /**
  * When the threads on screen were saved, while they come from this device's
  * cache and no live daemon has reconciled them yet (`AppState.savedData`,
