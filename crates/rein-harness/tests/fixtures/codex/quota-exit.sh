@@ -7,6 +7,9 @@ while IFS= read -r line; do
         *'"method":"turn/start"'*)
             printf '{"id":%s,"result":{"turn":{"id":"turn"}}}\n' "$id"
             while [ ! -f queued ]; do sleep 0.05; done
+            if [ -f limit-first ]; then
+                echo '{"method":"error","params":{"willRetry":false,"error":{"message":"try later","codexErrorInfo":"usageLimitExceeded"}}}'
+            fi
             echo '429 Too Many Requests resets in 2h' >&2
             exit 1 ;;
         *'"method":"thread/start"'*)

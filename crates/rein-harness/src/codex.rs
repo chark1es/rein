@@ -402,12 +402,23 @@ struct CodexSettings {
     fast: bool,
 }
 
+/// What stderr can still tell the daemon if Codex exits without completing
+/// the turn. A status notification can change AgentState before turn/started,
+/// so the displayed state alone cannot answer this.
+#[derive(Clone, Copy, Debug)]
+enum ExitLimit {
+    Ignore,
+    Detect,
+    MissingReset,
+}
+
 /// State the session exposes from the parser running on the stdout task.
 #[derive(Debug)]
 struct SharedState {
     session_id: Option<String>,
     model: Option<String>,
     state: AgentState,
+    exit_limit: ExitLimit,
     last_turn: Option<TurnReport>,
     touched_paths: Vec<String>,
     turn_id: Option<String>,
@@ -430,6 +441,7 @@ impl SharedState {
             session_id: None,
             model: None,
             state: AgentState::Idle,
+            exit_limit: ExitLimit::Ignore,
             last_turn: None,
             touched_paths: Vec::new(),
             turn_id: None,
@@ -967,11 +979,16 @@ impl HarnessSession for CodexSession {
         let names_effort = params.get("effort").is_some();
         // Mark the turn open before asking: Codex can die right after it
         // acknowledges, and the exit report must then see a turn in flight.
-        let before = std::mem::replace(&mut lock(&self.shared).state, AgentState::Thinking);
+        let before = {
+            let mut shared = lock(&self.shared);
+            shared.exit_limit = ExitLimit::Detect;
+            std::mem::replace(&mut shared.state, AgentState::Thinking)
+        };
         let result = match self.request("turn/start", params).await {
             Ok(result) => result,
             Err(error) => {
                 let mut shared = lock(&self.shared);
+                shared.exit_limit = ExitLimit::Ignore;
                 if shared.state == AgentState::Thinking {
                     shared.state = before;
                 }
@@ -1496,6 +1513,23 @@ fn spawn_stdout_reader(
                         state.turn_id = Some(turn_id.to_string());
                     }
                     state.state = parser.agent_state();
+                    for event in &events {
+                        match event {
+                            HarnessEvent::TurnCompleted { .. }
+                            | HarnessEvent::Error { .. }
+                            | HarnessEvent::LimitHit {
+                                reset_at: Some(_), ..
+                            } => {
+                                state.exit_limit = ExitLimit::Ignore;
+                            }
+                            HarnessEvent::LimitHit { reset_at: None, .. }
+                                if matches!(state.exit_limit, ExitLimit::Detect) =>
+                            {
+                                state.exit_limit = ExitLimit::MissingReset;
+                            }
+                            _ => {}
+                        }
+                    }
                     state.touched_paths = parser.touched_paths().to_vec();
                     state.last_turn = parser.last_turn().cloned();
                 }

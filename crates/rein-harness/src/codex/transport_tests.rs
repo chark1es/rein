@@ -348,6 +348,60 @@ async fn a_mid_turn_quota_exit_raises_one_limit_before_the_report() {
 }
 
 #[tokio::test]
+async fn a_quota_exit_only_supplies_a_missing_reset() {
+    for message in [
+        Some("try later"),
+        Some("resets at 2035-11-13T15:00:00Z"),
+        None,
+    ] {
+        let frame = match message {
+            Some(message) => json!({"method":"error","params":{"willRetry":false,
+                "error":{"message":message,"codexErrorInfo":"usageLimitExceeded"}}}),
+            // An unrelated update before turn/started must not hide the open turn.
+            None => json!({"method":"account/rateLimits/updated","params":{"rateLimits":{}}}),
+        };
+        let mut session = peer(&format!(
+            r#"
+      printf '{{"id":%s,"result":{{"turn":{{"id":"turn"}}}}}}\n' "$id"
+      echo '{frame}'
+      echo '429 Too Many Requests resets in 2h' >&2
+      exit 1"#,
+        ))
+        .await;
+        let events = session.events();
+        session.send(input()).await.unwrap();
+        let events = timeout(BOUND, events.collect::<Vec<_>>()).await.unwrap();
+        let limits: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::LimitHit {
+                    reset_at,
+                    auto_resume,
+                } => Some((*reset_at, *auto_resume)),
+                _ => None,
+            })
+            .collect();
+        let Some(HarnessEvent::TransportClosed {
+            reset_at: Some(reset),
+            ..
+        }) = events.last()
+        else {
+            panic!("missing exit reset");
+        };
+        match message {
+            Some("try later") => assert_eq!(limits, [(None, false), (Some(*reset), true)]),
+            Some(_) => {
+                let [(Some(original), true)] = limits[..] else {
+                    panic!("expected only the original limit, got {limits:?}");
+                };
+                assert_eq!(original.to_rfc3339(), "2035-11-13T15:00:00+00:00");
+            }
+            None => assert_eq!(limits, [(Some(*reset), true)]),
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_slow_consumer_receives_the_whole_turn_before_exit() {
     let count = EVENT_CHANNEL_CAPACITY + 1;
     let mut session = peer(&format!(

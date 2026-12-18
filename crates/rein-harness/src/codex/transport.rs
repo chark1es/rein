@@ -130,27 +130,19 @@ impl Supervisor {
 
         let limit = limit::detect_limit(&tail, &Value::Null, chrono::Utc::now());
         let reset_at = limit.as_ref().and_then(|signal| signal.reset_at);
-        // A turn that dies on a quota with no limit frame reaches the daemon
-        // only through this report, which mid-turn keeps just the message.
-        // Raise the typed limit first, as the ACP bridge does, so the turn
-        // pauses instead of the next queued prompt starting at once. An idle
-        // death and a turn that already reported its limit keep the single
-        // path through the report's reset.
-        let mid_turn = matches!(
-            lock(&self.shared).state,
-            AgentState::Thinking
-                | AgentState::Searching
-                | AgentState::Reading
-                | AgentState::Editing
-                | AgentState::RunningTool
-                | AgentState::AwaitingApproval
-        );
-        if mid_turn && let Some(signal) = limit {
+        // Mid-turn the daemon holds only the exit message for settlement.
+        // Send a typed limit first, but never rearm a reset from stdout.
+        let report_limit = match lock(&self.shared).exit_limit {
+            ExitLimit::Ignore => false,
+            ExitLimit::Detect => limit.is_some(),
+            ExitLimit::MissingReset => reset_at.is_some(),
+        };
+        if report_limit {
             let _ = self
                 .events
                 .send(HarnessEvent::LimitHit {
-                    reset_at: signal.reset_at,
-                    auto_resume: signal.reset_at.is_some(),
+                    reset_at,
+                    auto_resume: reset_at.is_some(),
                 })
                 .await;
         }

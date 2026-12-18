@@ -34529,7 +34529,21 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn codex_mid_turn_quota_exit_pauses_the_queue() {
+        assert_codex_quota_exit_pauses_queue(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_mid_turn_quota_exit_supplies_a_missing_reset() {
+        assert_codex_quota_exit_pauses_queue(true).await;
+    }
+
+    #[cfg(unix)]
+    async fn assert_codex_quota_exit_pauses_queue(report_limit_first: bool) {
         let workspace = tempfile::tempdir().expect("tempdir");
+        if report_limit_first {
+            std::fs::write(workspace.path().join("limit-first"), []).expect("select fixture");
+        }
         let harness = rein_harness::CodexHarness::with_install(rein_harness::HarnessInstall {
             path: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../rein-harness/tests/fixtures/codex/quota-exit.sh"),
@@ -34559,12 +34573,15 @@ mod tests {
             .expect("second prompt queued");
 
         std::fs::write(workspace.path().join("queued"), []).expect("release Codex");
-        let mut limits = 0;
+        let mut limits = Vec::new();
         loop {
             match next_event(&mut events).await.event {
-                Event::UsageLimitHit { auto_resume, .. } => {
-                    assert!(auto_resume);
-                    limits += 1;
+                Event::UsageLimitHit {
+                    reset_at,
+                    auto_resume,
+                    ..
+                } => {
+                    limits.push((reset_at.is_some(), auto_resume));
                 }
                 Event::TurnCompleted { status, .. } => {
                     assert_eq!(status, TurnStatus::Failed);
@@ -34573,8 +34590,14 @@ mod tests {
                 _ => {}
             }
         }
-        assert_eq!(limits, 1);
-        assert_eq!(meter.schedules().await.expect("schedules").len(), 1);
+        if report_limit_first {
+            assert_eq!(limits, [(false, false), (true, true)]);
+        } else {
+            assert_eq!(limits, [(true, true)]);
+        }
+        let schedules = meter.schedules().await.expect("schedules");
+        assert_eq!(schedules.len(), 1);
+        assert_eq!(schedules[0].attempt, 0, "the reset was armed only once");
         let summary = manager
             .thread_summary(&created.thread_id)
             .await
