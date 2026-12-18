@@ -11,6 +11,7 @@ import type {
 } from "@/gen";
 import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
+import type { MachineRef } from "@/lib/store/appStore";
 
 /**
  * The Changes tab's data layer.
@@ -163,10 +164,7 @@ function failed(path: string, error: unknown): FileRevert {
   return {
     path,
     outcome: "failed",
-    message:
-      proto.code === "conflict"
-        ? i18n.t("thread:changes.errors.conflict")
-        : [proto.message, proto.hint].filter(Boolean).join(" "),
+    message: [proto.message, proto.hint].filter(Boolean).join(" "),
   };
 }
 
@@ -181,6 +179,7 @@ async function deleteCreated(
   request: ChangesRequest,
   thread: ThreadSummary,
   file: FsTurnFile,
+  turnId: TurnId,
 ): Promise<FileRevert> {
   const shown = file.after_etag;
   if (shown === null) {
@@ -198,6 +197,7 @@ async function deleteCreated(
       workspace: thread.workspace_path,
       path: file.path,
       base_etag: shown,
+      revert: turnAgainst(thread, turnId),
     });
   } catch (error) {
     if (toProtoError(error).code !== "not_found") throw error;
@@ -219,7 +219,7 @@ async function deleteCreated(
  * panel is showing: with "vs HEAD", HEAD's bytes would also discard earlier
  * turns' and the person's uncommitted work, and a file an earlier turn
  * created would read as new and be deleted. Whether the revert deletes is
- * the turn's own fact (`before_etag === null`), never a diff's. Every write
+ * the turn's own checkpoint fact (`baseline === "absent"`), never a diff's. Every write
  * and delete carries the etag the panel listed, so a file changed since is
  * left alone and reported.
  *
@@ -234,8 +234,9 @@ export async function revertFile(
   shown: FsDiff | null,
 ): Promise<FileRevert> {
   try {
-    if (file.baseline === "absent") return await deleteCreated(request, thread, file);
-    if (file.before_etag === null) {
+    if (file.baseline === "absent" && file.before_etag === null)
+      return await deleteCreated(request, thread, file, turnId);
+    if (file.baseline !== "present" || file.before_etag === null) {
       // No pre-turn bytes and no proof the turn created the file: too large
       // to keep, a lost blob, or an older daemon that cannot say.
       return {
@@ -250,10 +251,10 @@ export async function revertFile(
     }
     const against = turnAgainst(thread, turnId);
     const resolved =
-      shown && sameAgainst(shown.against, against)
+      shown && shown.path === file.path && sameAgainst(shown.against, against)
         ? shown
         : await loadFileDiff(request, thread, file.path, against);
-    if (!resolved) {
+    if (!resolved || resolved.path !== file.path || !sameAgainst(resolved.against, against)) {
       return {
         path: file.path,
         outcome: "skipped",
@@ -267,7 +268,7 @@ export async function revertFile(
         message: i18n.t("thread:changes.errors.binary"),
       };
     }
-    if (resolved.before === null) {
+    if (resolved.before === null || resolved.baseline === "unavailable") {
       // The file existed before the turn but its bytes were not kept (or are
       // too large to send): there is nothing safe to put back.
       return {
@@ -282,6 +283,7 @@ export async function revertFile(
       workspace: thread.workspace_path,
       path: file.path,
       content: resolved.before,
+      revert: against,
       // `null` when the turn deleted the file: write only while it is still gone.
       base_etag: file.after_etag,
     });
@@ -321,6 +323,7 @@ function sameAgainst(a: DiffAgainst, b: DiffAgainst): boolean {
  * longer match.
  */
 export type RevertPlan = {
+  owner: MachineRef;
   thread: ThreadSummary;
   turnId: TurnId;
   files: FsTurnFile[];

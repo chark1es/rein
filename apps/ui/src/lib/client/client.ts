@@ -1180,6 +1180,7 @@ export class ReinClient {
   private secretsSupported = false;
   /** Whether `fs_delete` honours `base_etag` (`hello.guarded_delete`, ADR-222). */
   private guardedDeleteSupported = false;
+  private guardedRevertSupported = false;
   private snapshot: ConnectionSnapshot;
   private readonly transportFactory: (context: {
     url: string;
@@ -1717,6 +1718,13 @@ export class ReinClient {
     }
     // An older daemon ignores `base_etag` and deletes whatever the path holds,
     // so a delete that depends on it is never sent there (ADR-222).
+    if (
+      (body.type === "fs_write" || body.type === "fs_delete") &&
+      body.revert &&
+      !this.guardedRevertSupported
+    ) {
+      throw new ReinRequestError(clientProto("unsupported", "guardedRevertUnsupported"));
+    }
     if (isGuardedDelete(body) && !this.guardedDeleteSupported) {
       throw new ReinRequestError(clientProto("unsupported", "guardedDeleteUnsupported"));
     }
@@ -2075,6 +2083,7 @@ export class ReinClient {
       this.machineAppearanceSupported = hello.machine_appearance ?? false;
       this.secretsSupported = hello.secrets ?? false;
       this.guardedDeleteSupported = hello.guarded_delete ?? false;
+      this.guardedRevertSupported = hello.guarded_revert ?? false;
 
       const reconnected = this.everReady;
       this.everReady = true;

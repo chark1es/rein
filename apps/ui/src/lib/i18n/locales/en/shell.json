@@ -431,6 +431,10 @@
       "message": "This computer can't show devices yet.",
       "hint": "Update rein on that computer to see its simulators, emulators and Android phones."
     },
+    "guardedRevertUnsupported": {
+      "message": "This computer cannot verify the pre-turn checkpoint.",
+      "hint": "Update rein on that computer and try Revert again."
+    },
     "guardedDeleteUnsupported": {
       "message": "This computer can't safely delete a file a turn created yet.",
       "hint": "Update rein on that computer, then revert again. Nothing was deleted."

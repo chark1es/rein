@@ -1309,6 +1309,26 @@ describe("ReinClient", () => {
     );
     client.start();
     await settle();
+    // A daemon with only the first delete guard still follows linked writes
+    // and cannot verify a checkpoint for either mutation.
+    const review = {
+      host: "host_test",
+      workspace: "/w",
+      path: "a.ts",
+      base_etag: "e1",
+      revert: { kind: "agent_turn", thread_id: "th", turn_id: "turn" },
+    } as const;
+    await expect(
+      client.request({ type: "fs_write", ...review, content: "before" }),
+    ).rejects.toMatchObject({ proto: { code: "unsupported" } });
+    await expect(client.request({ type: "fs_delete", ...review })).rejects.toMatchObject({
+      proto: { code: "unsupported" },
+    });
+    expect(
+      transports[0]?.sent.some(
+        (frame) => frame.body.type === "fs_write" || frame.body.type === "fs_delete",
+      ),
+    ).toBe(false);
     const deleted = await client.request({
       type: "fs_delete",
       host: "host_test",

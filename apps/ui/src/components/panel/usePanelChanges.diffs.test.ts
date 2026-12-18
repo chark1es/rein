@@ -24,32 +24,36 @@ const files = ["a.ts", "b.ts", "c.ts"].map((path) => ({
 
 vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
-  getClient: () => ({
-    request: async (request: ClientRequest) => {
-      mock.seen.push({
-        type: request.type,
-        ...("path" in request ? { path: request.path as string } : {}),
-      });
-      if (request.type === "fs_turn_changes") {
+  frontMachine: () => "A",
+  machineRef: () => ({
+    machine: "A",
+    client: {
+      request: async (request: ClientRequest) => {
+        mock.seen.push({
+          type: request.type,
+          ...("path" in request ? { path: request.path as string } : {}),
+        });
+        if (request.type === "fs_turn_changes") {
+          return {
+            type: "fs_turn_changes",
+            changes: { thread_id: "th_1", turn_id: "turn_a", files, complete: true, note: null },
+          };
+        }
+        const path = (request as { path: string }).path;
         return {
-          type: "fs_turn_changes",
-          changes: { thread_id: "th_1", turn_id: "turn_a", files, complete: true, note: null },
+          type: "fs_diff",
+          diff: {
+            path,
+            against: { kind: "head" },
+            label: "HEAD",
+            before: "",
+            after: "x\n",
+            binary: false,
+            too_large: false,
+            note: null,
+          },
         };
-      }
-      const path = (request as { path: string }).path;
-      return {
-        type: "fs_diff",
-        diff: {
-          path,
-          against: { kind: "head" },
-          label: "HEAD",
-          before: "",
-          after: "x\n",
-          binary: false,
-          too_large: false,
-          note: null,
-        },
-      };
+      },
     },
   }),
   pushToast: vi.fn(),

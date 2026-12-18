@@ -344,6 +344,7 @@
       "conflict": "The file changed after the diff loaded. Reload and try again.",
       "alreadyGone": "The file is already gone.",
       "noSnapshot": "rein did not keep this file's state from before the turn, so it was left alone.",
+      "stalePlan": "The computer disconnected or this turn was removed. Reopen Changes and select a turn.",
       "unknownBase": "rein on that computer is too old to tell whether this turn created the file, so it was left alone. Update rein there to revert it."
     },
     "card": {

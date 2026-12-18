@@ -3286,6 +3286,7 @@ class MockDaemon {
           appearance: this.appearance,
           secrets: true,
           guarded_delete: true,
+          guarded_revert: true,
         });
         return;
       case "force_stop_agent": {

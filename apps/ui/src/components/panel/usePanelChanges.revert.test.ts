@@ -11,10 +11,15 @@ import { usePanelChanges } from "./usePanelChanges";
  * confirmation reverts exactly what it showed (ADR-222).
  */
 const mock = vi.hoisted(() => ({
+  other: vi.fn(),
+  toast: vi.fn(),
+  connected: true,
+  firstDelete: null as null | (() => Promise<void>),
   sent: [] as ClientRequest[],
   /** Turn lists the fake daemon answers with, by turn id. */
   lists: {} as Record<string, () => Promise<FsTurnChanges>>,
   state: {
+    focus: "A",
     logs: {
       th_1: {
         turns: [
@@ -26,9 +31,8 @@ const mock = vi.hoisted(() => ({
   },
 }));
 
-vi.mock("@/lib/store/appStore", () => ({
-  useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
-  getClient: () => ({
+vi.mock("@/lib/store/appStore", () => {
+  const client = {
     request: async (request: ClientRequest): Promise<ResponseBody> => {
       mock.sent.push(request);
       if (request.type === "fs_turn_changes") {
@@ -64,6 +68,7 @@ vi.mock("@/lib/store/appStore", () => ({
         };
       }
       if (request.type === "fs_delete") {
+        await mock.firstDelete?.();
         return {
           type: "fs_deleted",
           result: { path: request.path, trash_id: "t", trashed_to: "/trash" },
@@ -71,9 +76,20 @@ vi.mock("@/lib/store/appStore", () => ({
       }
       return { type: "ack" };
     },
-  }),
-  pushToast: vi.fn(),
-}));
+  };
+  const other = { request: mock.other };
+  return {
+    useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
+    frontMachine: () => mock.state.focus,
+    sliceFor: () => mock.state,
+    machineRef: (machine = mock.state.focus) =>
+      machine === "A" && !mock.connected
+        ? null
+        : { machine, client: machine === "A" ? client : other },
+    getClient: () => (mock.state.focus === "A" ? client : other),
+    pushToast: mock.toast,
+  };
+});
 
 const thread = { thread_id: "th_1", host: "h", workspace_path: "/w" } as ThreadSummary;
 
@@ -119,6 +135,11 @@ function select(turnId: string) {
 
 afterEach(() => {
   mock.sent = [];
+  mock.state.focus = "A";
+  mock.firstDelete = null;
+  mock.other.mockReset();
+  mock.toast.mockReset();
+  mock.connected = true;
   mock.lists = {};
 });
 
@@ -201,4 +222,67 @@ describe("usePanelChanges revert safety", () => {
     await act(async () => slow.resolve(turnB));
     await waitFor(() => expect(result.current.actionable).toBe(true));
   });
+});
+
+it.each([true, false])(
+  "pins both deletes to the list client and aborts if removed (connected %s)",
+  async (connected) => {
+    mock.lists.turn_b = async () =>
+      list("turn_b", [
+        ...turnA.files,
+        { ...(turnA.files[0] as FsTurnChanges["files"][number]), path: "bar.ts" },
+      ]);
+    const { result } = renderHook(() => usePanelChanges(thread, "none"));
+    await waitFor(() => expect(result.current.actionable).toBe(true));
+    const plan = result.current.planRevert();
+    if (!plan) throw new Error("Missing reviewed plan");
+    const paused = deferred<void>();
+    mock.firstDelete = () => paused.promise;
+    const running = result.current.runRevert(plan);
+    expect(mock.sent.at(-1)?.type).toBe("fs_delete");
+    mock.state.focus = "B";
+    mock.connected = connected;
+    await act(async () => {
+      paused.resolve();
+      await running;
+    });
+    expect(mock.sent.filter((r) => r.type === "fs_delete")).toHaveLength(connected ? 2 : 1);
+    expect(mock.other).not.toHaveBeenCalled();
+  },
+);
+
+it("clears a picked turn removed by a conversation rewind and rejects its open plan", async () => {
+  mock.lists.turn_a = async () => turnA;
+  mock.lists.turn_b = async () => turnB;
+  const { result, rerender } = renderHook(() => usePanelChanges(thread, "none"));
+  select("turn_a");
+  await waitFor(() => expect(result.current.actionable).toBe(true));
+  const plan = result.current.planRevert();
+  if (!plan) throw new Error("Missing reviewed plan");
+  const saved = mock.state.logs.th_1.turns;
+  try {
+    mock.state.logs.th_1.turns = saved.slice(1);
+    rerender();
+    expect(result.current.turnId).toBeNull();
+    expect(result.current.planRevert()).toBeNull();
+    expect(result.current.actionable).toBe(false);
+    await act(async () => result.current.runRevert(plan));
+    expect(mock.sent.some((r) => r.type === "fs_delete")).toBe(false);
+  } finally {
+    mock.state.logs.th_1.turns = saved;
+  }
+});
+
+it("names unavailable and legacy files and explains why they were skipped", async () => {
+  const { baseline: _, ...legacy } = turnA.files[0] as FsTurnChanges["files"][number];
+  mock.lists.turn_b = async () =>
+    list("turn_b", [legacy, { ...legacy, path: "b", baseline: "unavailable" }]);
+  const { result } = renderHook(() => usePanelChanges(thread, "none"));
+  await waitFor(() => expect(result.current.actionable).toBe(true));
+  const plan = result.current.planRevert();
+  if (!plan) throw new Error("Missing reviewed plan");
+  await act(async () => result.current.runRevert(plan));
+  const description = mock.toast.mock.calls[0]?.[0].description;
+  expect(description).toContain("Update rein");
+  expect(description).toContain("left alone");
 });

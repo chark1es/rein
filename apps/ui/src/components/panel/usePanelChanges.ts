@@ -13,7 +13,14 @@ import {
 import type { FsDiff, FsTurnChanges, ThreadSummary, TurnId } from "@/gen";
 import { toProtoError } from "@/lib/client/errors";
 import { formatNumber, i18n, useActiveLocale } from "@/lib/i18n";
-import { getClient, pushToast, useApp } from "@/lib/store/appStore";
+import {
+  frontMachine,
+  type MachineRef,
+  machineRef,
+  pushToast,
+  sliceFor,
+  useApp,
+} from "@/lib/store/appStore";
 import { isRealTurn, latestRealTurn } from "@/lib/store/projection";
 
 export type ChangeMode = "agent" | "head";
@@ -65,6 +72,7 @@ export function usePanelChanges(
   wanted: DiffsWanted = "all",
 ): PanelChanges {
   const threadId = thread?.thread_id ?? null;
+  const machine = useApp(frontMachine);
   const log = useApp((state) => (threadId ? state.logs[threadId] : undefined));
   // The labels are worded when the list is built, so a language switch rebuilds it.
   const locale = useActiveLocale();
@@ -78,9 +86,14 @@ export function usePanelChanges(
     [log?.turns, locale],
   );
 
-  const [pickedTurn, setPickedTurn] = useState<TurnId | null>(null);
+  // null follows the latest turn. After a rewind, wait for an explicit pick.
+  const [pickedTurn, setPickedTurn] = useState<TurnId | null | undefined>(null);
   const [mode, setMode] = useState<ChangeMode>("agent");
-  const [changes, setChanges] = useState<FsTurnChanges | null>(null);
+  const [loaded, setLoaded] = useState<{
+    changes: FsTurnChanges;
+    owner: MachineRef;
+    thread: ThreadSummary;
+  } | null>(null);
   const [diffs, setDiffs] = useState<Record<string, FsDiff | null>>({});
   const [loading, setLoading] = useState(false);
   const [diffsLoading, setDiffsLoading] = useState(false);
@@ -88,19 +101,32 @@ export function usePanelChanges(
   const [nonce, setNonce] = useState(0);
 
   const latestTurn = latestRealTurn(log?.turns)?.id ?? null;
-  const turnId = pickedTurn ?? latestTurn;
+  const selected = pickedTurn === null ? latestTurn : pickedTurn;
+  const turnId = turns.find((turn) => turn.id === selected)?.id ?? null;
+  useEffect(() => {
+    if (pickedTurn != null && turnId === null) setPickedTurn(undefined);
+  }, [pickedTurn, turnId]);
+  const changes = loaded?.changes;
+  const owner = loaded?.owner;
 
   // Only a list that is the selected thread and turn's is shown and acted
   // on. Between picking another turn (or a new turn starting) and its list
   // arriving, the old list would revert the wrong turn's files.
   const listed =
-    changes && changes.thread_id === threadId && changes.turn_id === turnId ? changes : null;
+    changes &&
+    changes.thread_id === threadId &&
+    changes.turn_id === turnId &&
+    loaded?.thread.workspace_path === thread?.workspace_path &&
+    loaded?.thread.host === thread?.host &&
+    owner?.machine === machine
+      ? changes
+      : null;
 
   // A different thread starts from its latest logged turn again.
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset when the selection changes, not when the setter identity does.
   useEffect(() => {
     setPickedTurn(null);
-  }, [threadId]);
+  }, [threadId, machine]);
 
   // The stream's change-set card asks for one turn through a window event.
   useEffect(() => {
@@ -115,8 +141,9 @@ export function usePanelChanges(
   // `nonce` is the explicit reload trigger; it is intentionally not read here.
   // biome-ignore lint/correctness/useExhaustiveDependencies: nonce is a reload trigger
   useEffect(() => {
-    if (!thread || !turnId) {
-      setChanges(null);
+    const source = thread && turnId ? machineRef(machine) : null;
+    if (!source || !thread || !turnId) {
+      setLoaded(null);
       setDiffs({});
       setLoading(false);
       setError(null);
@@ -125,27 +152,27 @@ export function usePanelChanges(
     let cancelled = false;
     setLoading(true);
     setError(null);
-    loadTurnChanges((request) => getClient().request(request), thread, turnId)
+    loadTurnChanges((request) => source.client.request(request), thread, turnId)
       .then((next) => {
         if (cancelled) return;
-        setChanges(next);
+        setLoaded({ changes: next, owner: source, thread });
         setLoading(false);
       })
       .catch((cause: unknown) => {
         if (cancelled) return;
-        setChanges(null);
+        setLoaded(null);
         setLoading(false);
         setError(toProtoError(cause).message);
       });
     return () => {
       cancelled = true;
     };
-  }, [thread, turnId, nonce]);
+  }, [machine, thread, turnId, nonce]);
 
   // A string, so a fresh `{ path }` object each render does not reload.
   const wantedKey = typeof wanted === "string" ? wanted : `path:${wanted.path ?? ""}`;
   useEffect(() => {
-    if (!thread || !listed || listed.files.length === 0 || wantedKey === "none") {
+    if (!owner || !thread || !listed || listed.files.length === 0 || wantedKey === "none") {
       setDiffs({});
       setDiffsLoading(false);
       return;
@@ -163,7 +190,7 @@ export function usePanelChanges(
     setDiffsLoading(true);
     void loadDiffsBounded(
       paths,
-      (path) => loadFileDiff((request) => getClient().request(request), thread, path, against),
+      (path) => loadFileDiff((request) => owner.client.request(request), thread, path, against),
       (path, diff) => setDiffs((current) => ({ ...current, [path]: diff })),
       () => cancelled,
     ).then(() => {
@@ -172,16 +199,18 @@ export function usePanelChanges(
     return () => {
       cancelled = true;
     };
-  }, [thread, listed, mode, wantedKey]);
+  }, [owner, thread, listed, mode, wantedKey]);
 
   const reload = useCallback(() => setNonce((value) => value + 1), []);
 
   const report = useCallback(
-    (results: FileRevert[], total: number) => {
+    (results: FileRevert[], total: number, source: MachineRef) => {
       const done = results.filter(
         (result) => result.outcome === "reverted" || result.outcome === "deleted",
       ).length;
-      const failed = results.filter((result) => result.outcome === "failed");
+      const failed = results.filter(
+        (result) => result.outcome === "failed" || result.outcome === "skipped",
+      );
       pushToast({
         title:
           done === total
@@ -200,7 +229,8 @@ export function usePanelChanges(
           : {}),
         variant: done > 0 ? "success" : "error",
       });
-      reload();
+      if (frontMachine() === source.machine && machineRef(source.machine)?.client === source.client)
+        reload();
     },
     [reload],
   );
@@ -209,29 +239,53 @@ export function usePanelChanges(
 
   const planRevert = useCallback(
     (path?: string): RevertPlan | null => {
-      if (!actionable || !listed || !thread) return null;
+      if (
+        !actionable ||
+        !listed ||
+        !thread ||
+        !owner ||
+        machineRef(owner.machine)?.client !== owner.client
+      )
+        return null;
       const files =
         path === undefined ? listed.files : listed.files.filter((file) => file.path === path);
       if (files.length === 0) return null;
-      return { thread, turnId: listed.turn_id, files, scope: path === undefined ? "all" : "file" };
+      return {
+        owner,
+        thread,
+        turnId: listed.turn_id,
+        files,
+        scope: path === undefined ? "all" : "file",
+      };
     },
-    [actionable, listed, thread],
+    [actionable, listed, thread, owner],
   );
 
-  // A revert always undoes the planned turn, whichever comparison is shown:
-  // the store reuses a shown diff only when it is that turn's.
+  // The diff cache belongs to the live panel. Fetch the plan's own turn
+  // diff on its original client, including after a focus change.
   const runRevert = useCallback(
     async (plan: RevertPlan) => {
+      const { machine, client } = plan.owner;
       const results = await revertFiles(
-        (request) => getClient().request(request),
+        async (request) => {
+          const slice = sliceFor(frontMachine() === machine ? null : machine);
+          const turns = slice?.logs[plan.thread.thread_id]?.turns;
+          if (
+            machineRef(machine)?.client !== client ||
+            !turns?.some((turn) => isRealTurn(turn) && turn.id === plan.turnId)
+          ) {
+            throw new Error(i18n.t("thread:changes.errors.stalePlan"));
+          }
+          return client.request(request);
+        },
         plan.thread,
         plan.turnId,
         plan.files,
-        diffs,
+        {},
       );
-      report(results, plan.files.length);
+      report(results, plan.files.length, plan.owner);
     },
-    [diffs, report],
+    [report],
   );
 
   const added = listed?.files.reduce((sum, file) => sum + file.added, 0) ?? 0;

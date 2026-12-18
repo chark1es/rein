@@ -353,6 +353,7 @@
       "conflict": "El archivo cambió después de cargar el diff. Recarga y vuelve a intentarlo.",
       "alreadyGone": "El archivo ya no existe.",
       "noSnapshot": "rein no guardó el estado de este archivo antes del turno, así que no se tocó.",
+      "stalePlan": "El ordenador se desconectó o se eliminó el turno. Vuelve a abrir Cambios y selecciona un turno.",
       "unknownBase": "rein en ese ordenador es demasiado antiguo para saber si este turno creó el archivo, así que no se tocó. Actualiza rein allí para revertirlo."
     },
     "card": {

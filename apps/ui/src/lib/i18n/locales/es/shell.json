@@ -437,6 +437,10 @@
       "message": "Este ordenador todavía no puede mostrar dispositivos.",
       "hint": "Actualiza rein en ese ordenador para ver sus simuladores, emuladores y teléfonos Android."
     },
+    "guardedRevertUnsupported": {
+      "message": "Este ordenador no puede verificar el punto de control anterior al turno.",
+      "hint": "Actualiza rein en ese ordenador y vuelve a revertir."
+    },
     "guardedDeleteUnsupported": {
       "message": "Este ordenador todavía no puede borrar con seguridad un archivo que creó un turno.",
       "hint": "Actualiza rein en ese ordenador y vuelve a revertir. No se borró nada."

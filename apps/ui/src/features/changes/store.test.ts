@@ -28,6 +28,7 @@ const file: FsTurnFile = {
   added: 4,
   removed: 1,
   before_etag: "before",
+  baseline: "present",
   after_etag: "after",
 };
 
@@ -146,6 +147,7 @@ describe("revertFile", () => {
     expect(seen).toHaveLength(1);
     expect(seen[0]).toMatchObject({
       type: "fs_write",
+      revert: turnDiff.against,
       path: "tests/setup.ts",
       content: "old\n",
       base_etag: "after",
@@ -160,6 +162,7 @@ describe("revertFile", () => {
       added: 1,
       removed: 0,
       before_etag: "after-turn-1",
+      baseline: "present",
       after_etag: "after-turn-2",
     };
     const headView: FsDiff = {
@@ -227,6 +230,7 @@ describe("revertFile", () => {
     expect(seen.map((request) => request.type)).toEqual(["fs_delete"]);
     expect(seen[0]).toMatchObject({
       type: "fs_delete",
+      revert: turnDiff.against,
       path: "tests/new.ts",
       base_etag: "after",
     });
@@ -262,7 +266,7 @@ describe("revertFile", () => {
       },
       thread,
       "turn_2",
-      { ...file, path: "tests/new.ts", before_etag: null },
+      { path: "tests/new.ts", before_etag: null, after_etag: "e", added: 1, removed: 0 },
       null,
     );
     expect(result.outcome).toBe("skipped");
@@ -289,10 +293,31 @@ describe("revertFile", () => {
     expect(result.message).toContain("Update rein");
   });
 
+  test("keeps the link explanation when the daemon refuses a revert", async () => {
+    const result = await revertFile(
+      async () => {
+        throw new ReinRequestError({
+          code: "conflict",
+          message: "Folder is a link. Check its target.",
+          hint: null,
+        });
+      },
+      thread,
+      "turn_2",
+      created,
+      null,
+    );
+    expect(result.message).toContain("link");
+  });
+
   test("reports the daemon's own etag refusal as a change, not a crash", async () => {
     const result = await revertFile(
       async () => {
-        throw new ReinRequestError({ code: "conflict", message: "changed", hint: null });
+        throw new ReinRequestError({
+          code: "conflict",
+          message: "changed after review",
+          hint: null,
+        });
       },
       thread,
       "turn_2",

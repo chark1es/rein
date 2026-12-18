@@ -27,7 +27,8 @@ const mock = vi.hoisted(() => ({
 
 vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
-  getClient: () => ({ request: vi.fn() }),
+  frontMachine: () => "A",
+  machineRef: () => ({ machine: "A", client: { request: vi.fn() } }),
   pushToast: vi.fn(),
 }));
 

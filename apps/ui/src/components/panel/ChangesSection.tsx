@@ -287,5 +287,5 @@ function pickedLabel(
 ): string {
   if (turns.length === 0) return none;
   const picked = turns.find((turn) => turn.id === turnId);
-  return picked?.label ?? turns.at(-1)?.label ?? none;
+  return picked?.label ?? none;
 }
