@@ -976,6 +976,59 @@ describe("foldEvent", () => {
     expect(log.turns[0]?.items[0]).toMatchObject({ streaming: false });
   });
 
+  it("ends a tool call still running when its turn completes", () => {
+    let log = createThreadLog();
+    log = foldEvent(log, { type: "tool_call", thread_id: "t1", turn_id: "turn_1", tool_call: TOOL });
+    log = foldEvent(
+      log,
+      {
+        type: "turn_completed",
+        thread_id: "t1",
+        turn_id: "turn_1",
+        status: "failed",
+        usage: USAGE,
+      },
+      { at: "2026-01-01T00:05:00.000Z" },
+    );
+
+    expect(log.turns[0]?.items[0]).toMatchObject({
+      kind: "tool",
+      toolCall: { status: "failed", completed_at: "2026-01-01T00:05:00.000Z", summary: "bun test" },
+    });
+  });
+
+  it("does not let a late update reopen a tool call on an ended turn", () => {
+    let log = createThreadLog();
+    log = foldEvent(log, { type: "tool_call", thread_id: "t1", turn_id: "turn_1", tool_call: TOOL });
+    log = foldEvent(log, {
+      type: "turn_completed",
+      thread_id: "t1",
+      turn_id: "turn_1",
+      status: "interrupted",
+      usage: USAGE,
+    });
+    log = foldEvent(log, { type: "tool_call", thread_id: "t1", turn_id: "turn_1", tool_call: TOOL });
+    expect(log.turns[0]?.items[0]).toMatchObject({ toolCall: { status: "failed" } });
+
+    // A late call the turn never showed is not shown running either.
+    log = foldEvent(log, {
+      type: "tool_call",
+      thread_id: "t1",
+      turn_id: "turn_1",
+      tool_call: { ...TOOL, tool_call_id: "call_2" },
+    });
+    expect(log.turns[0]?.items[1]).toMatchObject({ toolCall: { status: "failed" } });
+
+    // A real result still lands.
+    log = foldEvent(log, {
+      type: "tool_call",
+      thread_id: "t1",
+      turn_id: "turn_1",
+      tool_call: { ...TOOL, status: "completed", output: "ok" },
+    });
+    expect(log.turns[0]?.items[0]).toMatchObject({ toolCall: { status: "completed" } });
+  });
+
   it("adds a usage-limit item to the running turn", () => {
     let log = createThreadLog();
     log = foldEvent(log, {

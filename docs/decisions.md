@@ -14427,3 +14427,68 @@ into a WSL computer were not translated.
 - `reind --bind <addr> service install` writes the chosen `REIN_BIND` (and legacy `H4RN_BIND`) into
   the systemd unit and preserves an existing unit's bind when `--bind` is omitted, so `reind update`
   and ADR-095 remote updates probe and restart the right port automatically.
+
+## ADR-196: A dead session leaves nothing open, and a panic cannot leave a turn running
+
+**Status:** Accepted (2026-12-17). Extends ADR-151 (open waits), ADR-156 (native subagents stopped
+with their session) and ADR-157 (remote subagents). Ports t3code #33535, #5127, #54073, #37325,
+#39734, #15048 and #6538.
+
+**Problem.** Four things could outlive the session or turn that owned them:
+
+1. An approval or question whose session died, was detached or was retired stayed in
+   `pending_approvals`. It could never be answered, yet the idle reaper counted the thread as busy,
+   rewind refused with "an approval is waiting", auto-settle saw a raised hand and a harness switch
+   counted it. Only a cooperative `ApprovalWithdrawn` or a harness switch removed it.
+2. A tool call still running when its turn ended (the agent was killed mid-command, a transport
+   died, the daemon restarted) stayed `running` in the journal, on every client and in MCP
+   `thread_read` for good.
+3. A panic in a pump, a startup, a delivery or the queue's advance ended only that task. The turn
+   stayed active and the slot stayed live: the thread read Working, sends queued behind it, and Stop
+   wrote an interrupt nothing read. The panic itself went to stderr, outside the log.
+4. The two rewind-fallback notices (and the import's publish) broadcast outside `emit_lock`. Clients
+   keep one global watermark, so a row published ahead of an earlier one made every client drop the
+   earlier one, which could be a `TurnCompleted`.
+
+**Decision.**
+
+1. **Approvals leave with their session.** When a generation leaves the slot (`clear_session`,
+   which `detach_session` and `retire_injected_session` use, and `mark_session_dying`), every
+   approval no current session can answer is dropped. `settle_turn_locked` drops the approvals
+   owned by `WaitOwner::Turn(settled turn)`. Dropped ids wait in `ThreadRecord::dropped_approvals`,
+   and `commit_emit` writes them as the same `ApprovalResolved` / `QuestionAnswered { automatic }`
+   rows the harness switch builds (now one helper, `approval_resolutions`), at the front of the next
+   append. They are cleared only after that append is durable, so a refused write keeps them for the
+   next one. Approvals mirrored from or answered on another computer (`forward` or `remote` set)
+   keep their own lifecycle.
+2. **Tool calls end with their turn.** `ActiveTurn::tools` keeps each running call's last report.
+   `settle_turn_locked` closes the ones still open as `Failed`, `completed_at` now, with the output
+   so far followed by "Stopped when the turn ended.", in the settlement's own append before
+   `TurnCompleted`. The restart path rebuilds the interrupted turn's open calls from the journal and
+   closes them the same way. A closed call's id is remembered with the session generation that ran
+   it (bounded, memory only), and the pump drops that session's later updates for it, so nothing
+   reopens a call or starts a stray card on the next turn. The UI's `turn_completed` fold shows a
+   call still running as failed (an older daemon's rows), and a late `running` row on an ended turn
+   never brings back a spinner. No protocol change: `Failed` already exists.
+3. **Guarded tasks.** `Inner::spawn_guarded(handle, scope, label, future)` runs the pump, the
+   startup, a delivery and the queue's advance under `catch_unwind`. On a panic it logs the task, then
+   under the record lock detaches the session the task owned (the pump's generation, the delivery's
+   session, the generation the startup claimed, recorded through a task-local, or the live session
+   for the advance) and, when nothing is left to finish the turn, settles it `Failed` with "rein hit
+   an internal error; send again to retry" (retryable). A pump reading a dead session's exit report
+   never fails the turn a fresh session runs. `reind` installs a process-wide panic hook that writes
+   the panic through `tracing` with its location, its text cut to 200 characters so a slicing panic
+   cannot copy a payload into the log.
+4. **One publish lane.** Both rewind fallbacks go through `Inner::publish_rewind_fallback`, which
+   holds `emit_lock` across its append and broadcast; the import holds it through its publish. In
+   debug builds `broadcast` asserts that sequence numbers only increase.
+
+**Consequences.**
+
+- A session that dies no longer keeps a thread from being idle-reaped, rewound or auto-settled.
+- A late, real result for a call rein already closed is dropped. The turn has ended; the transcript
+  says the call stopped when it did.
+- A panic in one of these tasks costs the turn it carried, not the thread. A panic elsewhere (a
+  request handler, the tick) is logged but not recovered here.
+- The recovery also releases a native fork's copy gate the panicked generation held, so the
+  source thread is not held until the copy's deadline.

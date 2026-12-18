@@ -39,6 +39,7 @@ async fn async_main() -> anyhow::Result<()> {
     // real process does this; tests never move a home folder.
     config.data_dir = rein_daemon::config::resolve_data_dir(explicit_data_dir.as_deref());
     init_tracing(&config.log_level);
+    rein_daemon::install_panic_hook();
     rein_daemon::legacy::log_startup_notices();
     let result = rein_daemon::run(config, command).await;
     // A git still waiting leads its own process group or job, out of the

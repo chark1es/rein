@@ -74,6 +74,14 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A dead agent no longer leaves cards and spinners behind.** When an agent's process dies, is
+  restarted or is detached, its approval and question cards come down on every device instead of
+  waiting for an answer that cannot arrive, so the thread can be rewound and its next session ended
+  when idle. A turn that ends takes its own open cards with it, and tool calls it still showed as
+  running are shown stopped, after a daemon restart too; a late update never brings the spinner
+  back. If rein itself hits an internal error while running a turn, the turn ends as failed with a
+  note to send again, instead of showing Working for good. Live events can no longer reach a client
+  out of order after a rewind falls back to a handoff or a conversation is imported (ADR-196).
 - **The model picker stays open after you choose a model.** You can adjust reasoning or speed
   right away, or try another model. If you choose several in quick succession, rein keeps your
   last choice and waits for the computer to accept it before applying your reasoning or speed

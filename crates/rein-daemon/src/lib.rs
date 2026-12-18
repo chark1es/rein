@@ -169,6 +169,45 @@ pub fn init_tracing(log_level: &str) {
         .try_init();
 }
 
+/// How much of a panic's text the log keeps, in characters.
+const PANIC_TEXT_CHARS: usize = 200;
+
+/// Writes every panic through `tracing`, with where it happened (ADR-196).
+///
+/// The default hook prints to stderr, outside the log's filter and format.
+/// A task that carries a thread catches its own panic and ends the turn; this
+/// is what puts the panic itself in the log. The text is cut short: a slicing
+/// panic quotes the string it sliced, and the log must not carry a payload.
+pub fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let payload = info.payload();
+        let text = payload
+            .downcast_ref::<&str>()
+            .map(|text| (*text).to_owned())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "a panic without a message".to_owned());
+        let location = info.location().map_or_else(
+            || "an unknown location".to_owned(),
+            |location| format!("{}:{}:{}", location.file(), location.line(), location.column()),
+        );
+        let thread = std::thread::current();
+        tracing::error!(
+            %location,
+            thread = thread.name().unwrap_or("unnamed"),
+            panic = %truncate_panic_text(&text),
+            "rein panicked"
+        );
+    }));
+}
+
+/// `text` cut to [`PANIC_TEXT_CHARS`] characters, on a character boundary.
+fn truncate_panic_text(text: &str) -> String {
+    match text.char_indices().nth(PANIC_TEXT_CHARS) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_owned(),
+    }
+}
+
 /// Runs one CLI command.
 pub async fn run(config: Config, command: Command) -> anyhow::Result<()> {
     match command {
@@ -1098,5 +1137,14 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         task.abort();
+    }
+
+    #[test]
+    fn a_long_panic_text_is_cut_on_a_character_boundary() {
+        let long = "é".repeat(500);
+        let cut = super::truncate_panic_text(&long);
+        assert_eq!(cut.chars().count(), super::PANIC_TEXT_CHARS + 1);
+        assert!(cut.ends_with('…'));
+        assert_eq!(super::truncate_panic_text("short"), "short");
     }
 }
