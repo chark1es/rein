@@ -65,7 +65,7 @@ a failed command. An interrupted program can leave partial output or lose unsave
   memory overrun. Linux also restricts inherited CPU affinity to overlapping subsets
   of a shared pool. macOS has no hard CPU cap here. Sampling can miss bursts. A process
   that detaches before the first sample is still found when the launch ends, by a
-  marker in its environment (`REIN_AGENT_LAUNCH`), unless it serves on a port.
+  marker in its environment (`REIN_AGENT_LAUNCH`), unless it serves on a port or rein cannot check its sockets.
   Shared pages can count more than once. The fallback cannot provide the same
   guarantees as a kernel group. See [Agents stop when the daemon dies](#agents-stop-when-the-daemon-dies)
   for crashes.
@@ -239,9 +239,10 @@ resuming their conversations.
   earlier run left running, and any process of yours that started after one of them and carries
   its marker. It goes by the recorded start time, so a process that only reuses an old pid is
   never touched, and it leaves a still-running daemon's agents alone. If rein cannot read the
-  record, confirm ownership or end a process, it keeps the record for the next start.
+  record, confirm ownership, finish searching for marked jobs or end a process, it keeps
+  the record for the next start.
 - **Windows** needs neither: an agent's Job Object is closed with the daemon, which ends every
   process in it.
 - When a session ends normally, the marker search leaves a process that serves on a port alone
-  (a dev server you may still be previewing). Only a daemon that died takes everything its
-  agents started with it.
+  (a dev server you may still be previewing). It also leaves the process alone when it
+  cannot check all its sockets. After a crash rein also ends verified jobs serving on a port.

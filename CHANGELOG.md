@@ -146,7 +146,8 @@ All notable changes to rein are recorded here. The format follows
 - **Agents stop when the daemon dies.** If rein crashes, is killed or is force-quit with the
   desktop app on macOS or Linux, the agents it started normally stop within seconds. Before
   continuing their conversations, rein checks for leftover agents and detached jobs. It keeps
-  records for retry when it cannot verify ownership or confirm a process exited. See
+  records for retry when it cannot verify ownership, finish the search or confirm a process
+  exited. When a session ends normally, the search spares jobs whose sockets it cannot check. See
   [docs/load-warnings.md](docs/load-warnings.md#agents-stop-when-the-daemon-dies) (ADR-021,
   ADR-202).
 

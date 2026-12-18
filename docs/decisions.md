@@ -14539,25 +14539,27 @@ swept before recovery (#22834) and a launch marker for jobs that detach (#49350)
   can spawn between `pipe()` and setting `FD_CLOEXEC`. An inherited write end can delay EOF
   until that child exits. The startup sweep works independently of the pipe.
 - **Ledger (Unix).** `<data_dir>/agent-processes/<daemon pid>-<daemon start>-<run>.json` holds the boot
-  id (Linux `boot_id`, macOS `kern.boottime`), the daemon's pid and start time, and each agent's
+  id (Linux `boot_id`, macOS `kern.bootsessionuuid`), the daemon's pid and start time, and each agent's
   pid, start time, process group and marker. It is replaced whole through a rename, owner-only,
   not fsynced (a daemon crash keeps the page cache; an OS crash changes the boot id). The agent
   launcher (`rein_harness::agent_process`) records through a hook only the production `serve`
   installs; an entry goes when the agent's handle drops; an empty list removes the file.
   A unique suffix protects pending retries across an in-place restart with the same pid.
 - **Startup sweep.** `DaemonBuilder::build` takes the data folder lock and sweeps before opening
-  the journal. It keeps unreadable records and incomplete identities. With a known owner and
-  boot id it discards records from other boots. On the current boot it requires evidence that
+  the journal. It keeps unreadable records and incomplete identities, including older macOS
+  records with a wall-clock boot time. Only comparable boot UUIDs and a known owner let it
+  discard records from other boots. On the current boot it requires evidence that
   the owner exited, its pid was reused or this daemon replaced it through exec. A failed lookup
   alone cannot establish exit. The agent must still match the recorded pid, start time, user
   and process group before `end_tree`. Independently, the sweep signals same-user jobs that
   started no earlier than the agent and carry its marker. It waits up to 3 s and keeps records
-  for failed or unconfirmed exits.
+  for failed or unconfirmed exits and incomplete process or environment scans.
 - **Marker.** Every Unix agent launch gets `REIN_AGENT_LAUNCH=<128 random bits>`. When a sampled
   (non-cgroup) launch ends, same-user processes started after its leader that carry the marker are
   ended too (`/proc/<pid>/environ`, macOS `KERN_PROCARGS2`), except one serving on a port (a
   listening TCP socket on Linux; any socket on macOS, which has no cheap way to tell them apart),
-  so a normal session end never adds a kill of a dev server. A dead daemon's sweep spares nothing.
+  or one whose sockets could not be checked completely. After a crash the sweep also ends
+  verified jobs that serve on a port.
 - **Delegated cgroups.** In a private unit (only this daemon in the parent), try to remove
   `rein-workloads` deepest first. A busy subtree requires a successful empty read of the existing
   `rein-control/cgroup.procs` before `cgroup.kill`. Wait up to 7 s for a previous watcher to

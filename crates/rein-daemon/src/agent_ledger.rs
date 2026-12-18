@@ -242,7 +242,7 @@ fn sweep_on_boot(
     let Ok(entries) = std::fs::read_dir(&directory) else {
         return report;
     };
-    let Some(now) = boot.filter(|id| !id.trim().is_empty()) else {
+    let Some(now) = boot.and_then(boot_uuid) else {
         return report;
     };
     for entry in entries.flatten() {
@@ -261,12 +261,13 @@ fn sweep_on_boot(
             tracing::warn!(path = %path.display(), "invalid agent ledger, leaving it untouched");
             continue;
         };
-        let (Some(then), Some(owner)) = (ledger.boot_id.as_deref(), ledger.owner) else {
+        // Older macOS records contain a mutable wall-clock boot time.
+        // It cannot be compared with a boot session UUID, even after reboot.
+        let (Some(then), Some(owner)) =
+            (ledger.boot_id.as_deref().and_then(boot_uuid), ledger.owner)
+        else {
             continue;
         };
-        if then.trim().is_empty() {
-            continue;
-        }
         if then != now {
             let _ = std::fs::remove_file(&path);
             continue;
@@ -465,27 +466,35 @@ fn boot_id() -> Option<String> {
         .filter(|id| !id.is_empty())
 }
 
-/// This boot's id: the kernel's boot time.
+fn boot_uuid(id: &str) -> Option<uuid::Uuid> {
+    uuid::Uuid::parse_str(id).ok().filter(|id| !id.is_nil())
+}
+
+/// Unlike kern.boottime, the boot session UUID survives clock corrections.
 #[cfg(target_os = "macos")]
 fn boot_id() -> Option<String> {
-    let mut boot = libc::timeval {
-        tv_sec: 0,
-        tv_usec: 0,
-    };
-    let mut size = std::mem::size_of::<libc::timeval>();
-    let mut name = [libc::CTL_KERN, libc::KERN_BOOTTIME];
-    // SAFETY: a timeval out buffer and its exact size.
-    let status = unsafe {
-        libc::sysctl(
-            name.as_mut_ptr(),
-            2,
-            (&raw mut boot).cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    (status == 0 && boot.tv_sec > 0).then(|| format!("{}.{}", boot.tv_sec, boot.tv_usec))
+    mac_boot_id(|name, buffer| {
+        let mut size = buffer.len();
+        // SAFETY: a NUL-terminated name, writable buffer and its exact size.
+        let status = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                buffer.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (status == 0).then_some(size)
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_boot_id(read: impl FnOnce(&std::ffi::CStr, &mut [u8]) -> Option<usize>) -> Option<String> {
+    let mut buffer = [0; 37]; // hyphenated UUID and terminating NUL
+    let size = read(c"kern.bootsessionuuid", &mut buffer)?;
+    let id = std::ffi::CStr::from_bytes_with_nul(buffer.get(..size)?).ok()?;
+    Some(boot_uuid(id.to_str().ok()?)?.to_string())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -716,13 +725,17 @@ pub(crate) mod tests {
             calls: Mutex::default(),
         };
         let path = data.path().join(DIRECTORY).join("old.json");
+        let boot = uuid::Uuid::now_v7().to_string();
+        let boot = Some(boot.as_str());
         for (then, now, owner, pgid) in [
-            (None, Some("boot"), Some(dead), leader.id()),
-            (Some("boot"), None, Some(dead), leader.id()),
+            (Some("1700000000.123"), boot, Some(dead), leader.id()),
+            (boot, Some("invalid"), Some(dead), leader.id()),
+            (None, boot, Some(dead), leader.id()),
+            (boot, None, Some(dead), leader.id()),
             (Some(""), Some(""), Some(dead), leader.id()),
-            (Some("boot"), Some("boot"), None, leader.id()),
-            (Some("boot"), Some("boot"), Some(live), leader.id()),
-            (Some("boot"), Some("boot"), Some(dead), leader.id() + 1),
+            (boot, boot, None, leader.id()),
+            (boot, boot, Some(live), leader.id()),
+            (boot, boot, Some(dead), leader.id() + 1),
         ] {
             write_ledger(
                 &path,
@@ -747,6 +760,55 @@ pub(crate) mod tests {
             child.kill().unwrap();
             child.wait().unwrap();
         }
+    }
+
+    #[test]
+    fn a_wall_clock_correction_does_not_change_the_mac_boot_session() {
+        let session = uuid::Uuid::now_v7().to_string();
+        let read_boot = |boot_time: &str| {
+            mac_boot_id(|name, buffer| {
+                let value = match name.to_bytes() {
+                    b"kern.bootsessionuuid" => session.as_str(),
+                    b"kern.boottime" => boot_time,
+                    _ => return None,
+                };
+                buffer[..value.len()].copy_from_slice(value.as_bytes());
+                Some(value.len() + 1)
+            })
+        };
+        let before = read_boot("1700000000.123");
+        let after = read_boot("1700003600.123");
+        assert_eq!(before.as_ref(), Some(&session));
+        assert_eq!(after, before);
+        assert!(mac_boot_id(|_, _| None).is_none());
+        assert!(mac_boot_id(|_, _| Some(0)).is_none());
+
+        let data = tempfile::tempdir().unwrap();
+        let mut leader = agent("");
+        let killer = RecordingKiller {
+            unreadable: None,
+            calls: Mutex::default(),
+        };
+        let path = data.path().join(DIRECTORY).join("old.json");
+        write_ledger(
+            &path,
+            &Ledger {
+                boot_id: before,
+                owner: Some(dead_owner()),
+                agents: vec![Agent {
+                    pid: leader.id(),
+                    start: identity(leader.id()),
+                    pgid: leader.id(),
+                    marker: None,
+                }],
+            },
+        )
+        .unwrap();
+        sweep_on_boot(data.path(), &killer, Duration::ZERO, after.as_deref());
+        leader.kill().unwrap();
+        leader.wait().unwrap();
+        assert_eq!(*killer.calls.lock().unwrap(), [leader.id()]);
+        assert!(path.exists());
     }
 
     /// A daemon that still runs keeps its agents; a file from an earlier
@@ -780,7 +842,7 @@ pub(crate) mod tests {
         write_ledger(
             &path,
             &Ledger {
-                boot_id: Some("an-earlier-boot".into()),
+                boot_id: Some(uuid::Uuid::now_v7().to_string()),
                 owner: Some(dead_owner()),
                 agents: vec![Agent {
                     pid: leader.id(),
