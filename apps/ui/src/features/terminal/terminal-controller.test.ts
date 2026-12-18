@@ -7,6 +7,7 @@ import {
   ptyInputReplySeq,
 } from "@/lib/client/binary";
 import type { ReinClient } from "@/lib/client/client";
+import { ReinRequestError } from "@/lib/client/errors";
 import type { TerminalShellChoice } from "./terminal-controller";
 
 /**
@@ -52,9 +53,20 @@ const fakes = vi.hoisted(() => {
     onTitleChange() {
       return { dispose: () => undefined };
     }
-    onResize() {
+    resizeHandler: (() => void) | null = null;
+    onResize(callback: () => void) {
+      this.resizeHandler = callback;
       return { dispose: () => undefined };
     }
+    binaryHandler: ((data: string) => void) | null = null;
+    onBinary(callback: (data: string) => void) {
+      this.binaryHandler = callback;
+      return { dispose: () => undefined };
+    }
+    /** Every reset, so a test can see a re-attach start the screen over. */
+    resets = 0;
+    /** Every write, in order, as text. */
+    written: string[] = [];
     keyHandler: ((event: KeyboardEvent) => boolean) | null = null;
     /** xterm's helper textarea, as far as the controller touches it. */
     textarea = {
@@ -70,14 +82,17 @@ const fakes = vi.hoisted(() => {
       return false;
     }
     private writeCallbacks: Array<(() => void) | undefined> = [];
-    write(_data: string | Uint8Array, callback?: () => void): void {
+    write(data: string | Uint8Array, callback?: () => void): void {
+      this.written.push(typeof data === "string" ? data : new TextDecoder().decode(data));
       // xterm's WriteBuffer keeps writes queued and parses them later, in the
       // order they were handed in. A write without a callback gives the test
       // nothing to observe, so only the callbacks are queued.
       if (callback) this.writeCallbacks.push(callback);
     }
     focus(): void {}
-    reset(): void {}
+    reset(): void {
+      this.resets += 1;
+    }
     dispose(): void {}
 
     /** Acts like xterm finishing the oldest chunk it was given. */
@@ -94,18 +109,33 @@ const fakes = vi.hoisted(() => {
     input(data: string) {
       this.dataHandler?.(data);
     }
+
+    /** Acts like xterm reporting a legacy mouse event, one char per byte. */
+    binaryInput(data: string) {
+      this.binaryHandler?.(data);
+    }
   }
 
   return { FakeTerminal };
 });
 
+const toasts = vi.hoisted(() => ({ pushed: [] as Array<{ title: string; variant?: string }> }));
+
 vi.mock("@xterm/xterm", () => ({ Terminal: fakes.FakeTerminal }));
+vi.mock("@/lib/toast", () => ({
+  pushToast: (input: { title: string; variant?: string }) => {
+    toasts.pushed.push(input);
+    return input.title;
+  },
+}));
 vi.mock("@xterm/addon-fit", () => ({ FitAddon: class {} }));
 vi.mock("@xterm/addon-search", () => ({ SearchAddon: class {} }));
 vi.mock("@xterm/addon-web-links", () => ({ WebLinksAddon: class {} }));
 vi.mock("@xterm/addon-webgl", () => ({ WebglAddon: class {} }));
 
-const { PENDING_FRAMES_MAX, TerminalController } = await import("./terminal-controller");
+const { INPUT_CHUNK_BYTES, PENDING_FRAMES_MAX, TerminalController } = await import(
+  "./terminal-controller"
+);
 
 const TERMINAL_INFO = {
   terminal_id: "term_test",
@@ -154,6 +184,8 @@ function fakeClient(
       return () => undefined;
     },
     onTerminalEvent: () => () => undefined,
+    onStatus: () => () => undefined,
+    onReady: () => () => undefined,
     sendBinary: (bytes: Uint8Array) => {
       const frame = decodeBinaryFrame(bytes);
       if (frame) sent.push(frame);
@@ -684,5 +716,376 @@ describe("terminal controller query replies", () => {
       // Never attached.
       expect(requests.some((body) => body.type === "terminal_attach")).toBe(false);
     });
+  });
+
+  /**
+   * A client whose connection the test drives: status changes, a fresh
+   * hello, and how the daemon answers the next attach or resize.
+   */
+  function linkedClient(sent: BinaryFrame[], options: { attachTo?: string } = {}) {
+    const binary: BinarySink = { handler: null };
+    const requests: Array<Record<string, unknown>> = [];
+    const statusListeners = new Set<(snapshot: { status: string }) => void>();
+    const readyListeners = new Set<() => void>();
+    const link = {
+      binary,
+      requests,
+      /** Answers the next attach; by default the terminal is still there. */
+      attach: null as null | ((body: Record<string, unknown>) => unknown),
+      /** Answers each resize; by default it succeeds. */
+      resize: null as null | ((body: Record<string, unknown>) => unknown),
+      /** Throws instead of sending when set (the transport refusing a frame). */
+      refuse: null as null | ((bytes: Uint8Array) => Error | null),
+      status(status: string) {
+        for (const listener of [...statusListeners]) listener({ status });
+      },
+      ready() {
+        for (const listener of [...readyListeners]) listener();
+      },
+      types: () => requests.map((request) => request.type),
+    };
+    const base = fakeClient(sent, binary, 0, requests);
+    const client = {
+      ...base,
+      onStatus: (listener: (snapshot: { status: string }) => void) => {
+        statusListeners.add(listener);
+        return () => statusListeners.delete(listener);
+      },
+      onReady: (listener: () => void) => {
+        readyListeners.add(listener);
+        return () => readyListeners.delete(listener);
+      },
+      request: async (body: Record<string, unknown>) => {
+        if (
+          body.type === "terminal_attach" &&
+          link.attach &&
+          link.types().includes("terminal_attach")
+        ) {
+          requests.push(body);
+          return link.attach(body);
+        }
+        if (body.type === "terminal_resize" && link.resize) {
+          requests.push(body);
+          return link.resize(body);
+        }
+        return base.request(body as never);
+      },
+      sendBinary: (bytes: Uint8Array) => {
+        const refused = link.refuse?.(bytes);
+        if (refused) throw refused;
+        base.sendBinary(bytes);
+      },
+    } as unknown as ReinClient;
+    return { client, link, attachTo: options.attachTo };
+  }
+
+  async function startLinked(sent: BinaryFrame[], options: { attachTo?: string } = {}) {
+    const { client, link } = linkedClient(sent, options);
+    const statuses: string[] = [];
+    const controller = new TerminalController();
+    await controller.start({
+      client,
+      threadId: null,
+      host: "host_test",
+      cwd: "/tmp",
+      element: { clientWidth: 0, clientHeight: 0 } as HTMLElement,
+      ...(options.attachTo ? { attachTo: options.attachTo } : {}),
+      onStatus: (status) => statuses.push(status.phase),
+    });
+    const term = fakes.FakeTerminal.last;
+    if (!term) throw new Error("xterm was not created");
+    return { controller, term, link, statuses };
+  }
+
+  const flush = async () => {
+    for (let i = 0; i < 5; i += 1) await Promise.resolve();
+  };
+
+  describe("after a reconnect", () => {
+    it("keeps xterm and says it is reconnecting while the connection is down", async () => {
+      const { controller, term, link } = await startLinked([]);
+      link.status("connecting");
+      expect(controller.currentStatus.phase).toBe("reconnecting");
+      // Nothing typed reaches a dead viewer while it is down.
+      expect(term.options.disableStdin).toBe(true);
+      controller.dispose();
+    });
+
+    it("attaches again with the current grid, never opening or closing a shell", async () => {
+      const { controller, term, link } = await startLinked([]);
+      link.status("offline");
+      link.status("connecting");
+      term.cols = 132;
+      term.rows = 40;
+      link.status("online");
+      link.ready();
+      await flush();
+      expect(link.types()).toEqual(["terminal_open", "terminal_attach", "terminal_attach"]);
+      expect(link.requests[2]).toMatchObject({
+        terminal_id: TERMINAL_INFO.terminal_id,
+        cols: 132,
+        rows: 40,
+        reply_positions_v2: true,
+      });
+      expect(controller.currentStatus.phase).toBe("attached");
+      expect(term.options.disableStdin).toBe(false);
+      controller.dispose();
+    });
+
+    it("draws the new snapshot over the old screen and applies output after it", async () => {
+      const sent: BinaryFrame[] = [];
+      const { controller, term, link } = await startLinked(sent);
+      link.attach = () => ({
+        type: "terminal_attached",
+        terminal: TERMINAL_INFO,
+        snapshot: "SNAPSHOT",
+        start_seq: 40,
+      });
+      link.status("connecting");
+      link.status("online");
+      link.ready();
+      await flush();
+      expect(term.resets).toBe(1);
+      expect(term.written.at(-1)).toBe("SNAPSHOT");
+      // Output older than the snapshot is already on it; newer output is drawn.
+      pushOutput(link.binary, 39, "old");
+      pushOutput(link.binary, 41, "new");
+      expect(term.written.at(-1)).toBe("new");
+      expect(term.written).not.toContain("old");
+      controller.dispose();
+    });
+
+    it("takes the stream id from the new attach", async () => {
+      const sent: BinaryFrame[] = [];
+      const { controller, term, link } = await startLinked(sent);
+      link.attach = () => ({
+        type: "terminal_attached",
+        terminal: { ...TERMINAL_INFO, stream_id: 9 },
+        snapshot: "",
+        start_seq: 0,
+      });
+      link.status("offline");
+      link.status("online");
+      link.ready();
+      await flush();
+      term.input("a");
+      expect(sent.map((frame) => frame.streamId)).toEqual([9]);
+      controller.dispose();
+    });
+
+    it("comes back without attaching again when the same connection recovers", async () => {
+      const { controller, link } = await startLinked([]);
+      // A secure session that kept its daemon connection: degraded, then online.
+      link.status("degraded");
+      expect(controller.currentStatus.phase).toBe("reconnecting");
+      link.status("online");
+      await flush();
+      expect(controller.currentStatus.phase).toBe("attached");
+      expect(link.types()).toEqual(["terminal_open", "terminal_attach"]);
+      controller.dispose();
+    });
+
+    it("shows a terminal that closed while away as closed and never opens a new shell", async () => {
+      const { controller, term, link } = await startLinked([]);
+      link.attach = () => {
+        throw new ReinRequestError({
+          code: "not_found",
+          message: "terminal term_test does not exist on this daemon",
+          hint: "List terminals and attach to one that is still open",
+        } as never);
+      };
+      link.status("offline");
+      link.status("online");
+      link.ready();
+      await flush();
+      expect(controller.currentStatus.phase).toBe("closed");
+      expect(link.types().filter((type) => type === "terminal_open")).toHaveLength(1);
+      expect(term.options.disableStdin).toBe(true);
+      controller.dispose();
+    });
+
+    it("attaches a borrowed terminal again", async () => {
+      const { controller, link } = await startLinked([], { attachTo: TERMINAL_INFO.terminal_id });
+      link.status("connecting");
+      link.status("online");
+      link.ready();
+      await flush();
+      expect(link.types()).toEqual(["terminal_attach", "terminal_attach"]);
+      expect(controller.currentStatus.phase).toBe("attached");
+      controller.dispose();
+    });
+
+    it("tells the person when input cannot be sent while reconnecting", async () => {
+      toasts.pushed.length = 0;
+      const sent: BinaryFrame[] = [];
+      const { controller, link } = await startLinked(sent);
+      link.status("connecting");
+      controller.send("ls\r");
+      expect(sent).toEqual([]);
+      expect(toasts.pushed).toHaveLength(1);
+      controller.dispose();
+    });
+  });
+
+  describe("resizing", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+      Object.defineProperty(globalThis, "ResizeObserver", {
+        value: class {
+          observe(): void {}
+          disconnect(): void {}
+        },
+        configurable: true,
+      });
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+      Reflect.deleteProperty(globalThis, "ResizeObserver");
+    });
+
+    async function startSized() {
+      const { client, link } = linkedClient([]);
+      const controller = new TerminalController();
+      await controller.start({
+        client,
+        threadId: null,
+        host: "host_test",
+        cwd: "/tmp",
+        element: { clientWidth: 0, clientHeight: 0 } as HTMLElement,
+      });
+      const term = fakes.FakeTerminal.last;
+      if (!term) throw new Error("xterm was not created");
+      return { controller, term, link };
+    }
+
+    it("sends a failed resize once more with the current grid", async () => {
+      const { controller, term, link } = await startSized();
+      let failures = 0;
+      link.resize = () => {
+        failures += 1;
+        if (failures === 1) {
+          // The grid changed again while the failed request was in flight.
+          term.cols = 120;
+          throw new Error("the daemon was busy");
+        }
+        return { type: "ack" };
+      };
+      term.cols = 100;
+      term.resizeHandler?.();
+      await vi.advanceTimersByTimeAsync(200);
+      const resizes = link.requests.filter((request) => request.type === "terminal_resize");
+      expect(resizes.map((request) => request.cols)).toEqual([100, 120]);
+      controller.dispose();
+    });
+
+    it("retries a failed resize only once", async () => {
+      const { controller, term, link } = await startSized();
+      link.resize = () => {
+        throw new Error("the daemon was busy");
+      };
+      term.cols = 100;
+      term.resizeHandler?.();
+      await vi.advanceTimersByTimeAsync(1000);
+      const resizes = link.requests.filter((request) => request.type === "terminal_resize");
+      expect(resizes).toHaveLength(2);
+      controller.dispose();
+    });
+  });
+
+  describe("large input", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    const joined = (frames: BinaryFrame[]) => {
+      const total = frames.reduce((sum, frame) => sum + frame.payload.length, 0);
+      const bytes = new Uint8Array(total);
+      let offset = 0;
+      for (const frame of frames) {
+        bytes.set(frame.payload, offset);
+        offset += frame.payload.length;
+      }
+      return bytes;
+    };
+
+    it("splits a 2 MB paste into ordered frames that each fit", async () => {
+      const sent: BinaryFrame[] = [];
+      const { controller, term } = await startController(sent);
+      const paste = `\x1b[200~${"echo hello world; ".repeat(120_000)}\x1b[201~`;
+      term.input(paste);
+      expect(sent.length).toBeGreaterThanOrEqual(4);
+      for (const frame of sent) {
+        expect(frame.payload.length).toBeLessThanOrEqual(INPUT_CHUNK_BYTES);
+        expect(frame.payload.length).toBeLessThanOrEqual(512 * 1024);
+      }
+      expect(new TextDecoder().decode(joined(sent))).toBe(paste);
+      controller.dispose();
+    });
+
+    it("never splits a character across frames", async () => {
+      const sent: BinaryFrame[] = [];
+      const { controller, term } = await startController(sent);
+      // Four-byte characters (a surrogate pair each) and three-byte ones, so
+      // a byte cut at 32 KiB lands inside a character.
+      const paste = "a😀é€".repeat(20_000);
+      term.input(paste);
+      expect(sent.length).toBeGreaterThan(1);
+      const strict = new TextDecoder("utf-8", { fatal: true });
+      const pieces = sent.map((frame) => strict.decode(frame.payload));
+      expect(pieces.join("")).toBe(paste);
+      controller.dispose();
+    });
+
+    it("waits out a busy transport and keeps keystrokes behind the paste", async () => {
+      vi.useFakeTimers();
+      const sent: BinaryFrame[] = [];
+      const { controller, term, link } = await startLinked(sent);
+      let refusals = 0;
+      link.refuse = () => {
+        // The third chunk finds the send window full twice.
+        if (sent.length === 2 && refusals < 2) {
+          refusals += 1;
+          return new Error("retransmit window is full");
+        }
+        return null;
+      };
+      const paste = "x".repeat(INPUT_CHUNK_BYTES * 3);
+      term.input(paste);
+      term.input("TYPED");
+      // The paste is still going out: the keystroke waits behind it.
+      expect(sent).toHaveLength(2);
+      expect(sent.map(payload)).not.toContain("TYPED");
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(sent.map(payload).join("")).toBe(`${paste}TYPED`);
+      expect(payload(sent.at(-1) as BinaryFrame)).toBe("TYPED");
+      controller.dispose();
+    });
+
+    it("closes a bracketed paste that was cut short and says so", async () => {
+      toasts.pushed.length = 0;
+      const sent: BinaryFrame[] = [];
+      const { controller, term, link } = await startLinked(sent);
+      // The connection goes after the first chunk.
+      link.refuse = () => (sent.length >= 1 ? new Error("the socket is closed") : null);
+      term.input(`\x1b[200~${"y".repeat(INPUT_CHUNK_BYTES * 3)}\x1b[201~`);
+      expect(sent).toHaveLength(1);
+      expect(toasts.pushed).toHaveLength(1);
+      // Back: the program is told the paste ended before anything else.
+      link.refuse = null;
+      term.input("z");
+      expect(sent.slice(1).map(payload)).toEqual(["\x1b[201~", "z"]);
+      controller.dispose();
+    });
+  });
+
+  it("sends legacy mouse reports byte for byte", async () => {
+    const sent: BinaryFrame[] = [];
+    const { controller, term } = await startController(sent);
+    // X10 encoding: button and coordinates are bytes past 0x7f, not UTF-8.
+    term.binaryInput("\x1b[M \x80\x83");
+    expect(sent).toHaveLength(1);
+    expect(Array.from(sent[0]?.payload ?? [])).toEqual([0x1b, 0x5b, 0x4d, 0x20, 0x80, 0x83]);
+    expect(sent[0]?.seq).toBe(0);
+    controller.dispose();
   });
 });
