@@ -1676,6 +1676,7 @@ fn message_accepted(accepted: crate::threads::AcceptedMessage) -> ResponseBody {
         seq: accepted.seq,
         queued_message_id: accepted.queued_message_id,
         unrecorded: accepted.unrecorded,
+        steer_pending: accepted.steer_pending,
     }
 }
 
@@ -2764,6 +2765,7 @@ impl Connection {
                             total: update.total,
                             revision: update.revision,
                             seq: update.seq,
+                            steer_declined: update.steer_declined,
                         })
                         .map_err(crate::threads::ManagerError::into_proto)
                 }

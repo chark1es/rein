@@ -5818,7 +5818,7 @@ type OutboxEntry = {
 
 /** What one attempt learned. */
 type SendAttempt =
-  | { kind: "accepted"; queuedId: string | null; unrecorded: boolean }
+  | { kind: "accepted"; queuedId: string | null; unrecorded: boolean; steerPending?: boolean }
   | { kind: "unclear"; proto: ProtoError }
   | { kind: "refused"; proto: ProtoError }
   | { kind: "unknown"; proto: ProtoError; neverSent: boolean };
@@ -6001,6 +6001,8 @@ async function attemptSend(entry: OutboxEntry): Promise<SendAttempt> {
       kind: "accepted",
       queuedId: response.queued_message_id ?? null,
       unrecorded: response.unrecorded,
+      // The row is the steer waiting for the agent to read it, not a fallback.
+      steerPending: response.steer_pending === true,
     };
   } catch (error) {
     const proto = toProtoError(error);
@@ -6158,6 +6160,7 @@ async function pumpOutbox(
           if (
             entry.steer &&
             attempt.queuedId &&
+            !attempt.steerPending &&
             entry.observedTurn &&
             sliceFor(machine)?.threads[threadId]?.turn_controls?.steer_mode !== "restart"
           ) {
@@ -6591,6 +6594,10 @@ async function runQueueAction(
       action,
     });
     if (response.type === "queue_updated") {
+      // The agent turned the steer away and the message is first in the queue
+      // (ADR-183): a quiet note, not a failure.
+      if (response.steer_declined)
+        pushToast({ variant: "info", title: i18n.t("shell:composerToasts.steerFallback") });
       // A no-op (a move at the end of the queue) changed nothing and carries no
       // event; replacing newer rows with it would only lose state.
       if (response.seq === 0) return true;
@@ -6612,10 +6619,6 @@ async function runQueueAction(
   } catch (error) {
     const proto = toProtoError(error);
     const unclear = proto.code === "delivery_unclear";
-    if (proto.code === "conflict" && proto.message.includes("The harness declined the steer.")) {
-      pushToast({ variant: "info", title: i18n.t("shell:composerToasts.steerFallback") });
-      return true;
-    }
     pushToast(
       unclear
         ? {

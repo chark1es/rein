@@ -123,6 +123,15 @@ impl HarnessSession for ScrubbedSession {
         self.scrub(result)
     }
 
+    async fn steer_tagged(
+        &mut self,
+        input: UserInput,
+        steer_id: &str,
+    ) -> Result<rein_harness::SteerWrite, HarnessError> {
+        let result = self.inner.steer_tagged(input, steer_id).await;
+        self.scrub(result)
+    }
+
     fn interrupt_handle(&self) -> Option<rein_harness::InterruptHandle> {
         let handle = self.inner.interrupt_handle()?;
         let guard = self.guard.clone();

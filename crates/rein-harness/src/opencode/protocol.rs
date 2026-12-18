@@ -143,22 +143,23 @@ impl OpenCodeParser {
                 events.push(event);
             }
         }
-        let own_steer = self.admission.id().is_some_and(|id| data["inboxID"] == id);
+        let inbox = data["inboxID"].as_str().unwrap_or_default();
+        let own_steer = self.admission.is_pending(inbox);
         // A steer is not a new execution. Its enqueue cannot reset the
         // running execution's accumulated usage or tool state.
-        if own_steer && event_type == "session.inbox.enqueued" {
+        if self.admission.steer_live(inbox).is_some() && event_type == "session.inbox.enqueued" {
             return events;
         }
-        let receipt = match event_type {
+        let receipts = match event_type {
             "session.inbox.delivered" if own_steer => {
                 self.turn_done = false;
-                Some(true)
+                vec![(inbox.to_owned(), true)]
             }
-            "session.inbox.cancelled" if own_steer => Some(false),
-            _ => None,
+            "session.inbox.cancelled" if own_steer => vec![(inbox.to_owned(), false)],
+            _ => Vec::new(),
         };
         events.extend(self.on_event(event_type, data, created));
-        self.admission.observe(receipt, &mut events);
+        self.admission.observe(receipts, &mut events);
         events
     }
 

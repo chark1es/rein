@@ -342,6 +342,8 @@ pub struct FakeHarness {
     steer_rejection: Option<String>,
     /// A test-only definite pre-write failure a steer reports.
     steer_not_sent: Option<String>,
+    /// A test-only receipt model: steers return pending (ADR-183).
+    steer_pending: bool,
     /// A test-only count of interrupts the session received.
     interrupt_count: Option<InterruptCount>,
     /// Cancels still due to fail with a transient error (the session stays
@@ -555,9 +557,18 @@ pub struct SteerCount {
     count: Arc<AtomicUsize>,
     notify: Arc<tokio::sync::Notify>,
     texts: Arc<std::sync::Mutex<Vec<String>>>,
+    ids: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl SteerCount {
+    /// The id the daemon tagged each steer with, in order (ADR-183).
+    pub fn ids(&self) -> Vec<String> {
+        self.ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     /// How many messages have been steered so far.
     pub fn get(&self) -> usize {
         self.count.load(Ordering::SeqCst)
@@ -1010,6 +1021,7 @@ impl Default for FakeHarness {
             steer_failure: None,
             steer_rejection: None,
             steer_not_sent: None,
+            steer_pending: false,
             write_gate: None,
             send_count: None,
             interrupt_count: None,
@@ -1348,6 +1360,15 @@ impl FakeHarness {
     /// so a queued message may safely stay queued.
     pub fn with_steer_rejection(mut self, message: impl Into<String>) -> Self {
         self.steer_rejection = Some(message.into());
+        self
+    }
+
+    /// Makes every steer return [`crate::SteerWrite::Pending`], the way
+    /// Claude Code and OpenCode answer only later (ADR-183). A test reports
+    /// the outcome with an injected [`HarnessEvent::SteerReceipt`] naming the
+    /// id from [`SteerCount::ids`].
+    pub fn with_pending_steers(mut self) -> Self {
+        self.steer_pending = true;
         self
     }
 
@@ -2459,6 +2480,7 @@ impl Harness for FakeHarness {
             steer_failure: self.steer_failure.clone(),
             steer_rejection: self.steer_rejection.clone(),
             steer_not_sent: self.steer_not_sent.clone(),
+            steer_pending: self.steer_pending,
             interrupt_count: self.interrupt_count.clone(),
             interrupt_failures: self.interrupt_failures.clone(),
             interrupt_mode: self.interrupt_mode,
@@ -2563,6 +2585,8 @@ pub struct FakeSession {
     steer_rejection: Option<String>,
     /// A test-only definite pre-write failure a steer reports.
     steer_not_sent: Option<String>,
+    /// A test-only receipt model: steers return pending (ADR-183).
+    steer_pending: bool,
     /// A shared count of cancels this session received.
     interrupt_count: Option<InterruptCount>,
     /// Cancels still due to fail with a transient error.
@@ -2771,6 +2795,27 @@ impl HarnessSession for FakeSession {
             count.note(&input.text);
         }
         Ok(())
+    }
+
+    async fn steer_tagged(
+        &mut self,
+        input: UserInput,
+        steer_id: &str,
+    ) -> Result<crate::SteerWrite, HarnessError> {
+        let pending = self.steer_pending;
+        if pending && let Some(count) = &self.steer_count {
+            count
+                .ids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(steer_id.to_owned());
+        }
+        self.steer(input).await?;
+        Ok(if pending {
+            crate::SteerWrite::Pending
+        } else {
+            crate::SteerWrite::Delivered
+        })
     }
 
     async fn send(&mut self, input: UserInput) -> Result<(), HarnessError> {

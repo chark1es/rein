@@ -435,6 +435,20 @@ pub enum HarnessEvent {
         /// Final usage for the turn.
         usage: Usage,
     },
+    /// The provider answered a steer that [`HarnessSession::steer_tagged`]
+    /// left pending (ADR-183).
+    ///
+    /// Sent before any completion it affects, so the daemon records an
+    /// accepted steer inside the turn and puts a declined one back at the
+    /// queue front before that turn settles. `accepted: false` is definite:
+    /// the provider cancelled or discarded it, or the turn ended (a Stop, a
+    /// failure, a closed transport) before the provider read it.
+    SteerReceipt {
+        /// The id the daemon passed to `steer_tagged`.
+        steer_id: String,
+        /// Whether the provider read it into the running turn.
+        accepted: bool,
+    },
     /// The harness's own goal feature reported a change (ADR-144). Only
     /// Claude Code, whose CLI runs `/goal` itself, sends it.
     Goal {
@@ -791,6 +805,16 @@ impl InterruptHandle {
     }
 }
 
+/// What a successful [`HarnessSession::steer_tagged`] means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SteerWrite {
+    /// The provider took the message into the running turn.
+    Delivered,
+    /// The transport took the message; a [`HarnessEvent::SteerReceipt`] says
+    /// later whether the provider read it.
+    Pending,
+}
+
 /// A running harness session.
 #[async_trait]
 pub trait HarnessSession: Send {
@@ -829,6 +853,23 @@ pub trait HarnessSession: Send {
             harness: self.kind(),
             feature: "steering a running turn".into(),
         })
+    }
+
+    /// [`Self::steer`], naming the steer so a later receipt can answer it.
+    ///
+    /// An adapter whose provider confirms a steer only later (Claude Code's
+    /// command lifecycle, OpenCode's inbox) returns [`SteerWrite::Pending`] as
+    /// soon as its transport took the message, without waiting for the
+    /// receipt, and reports the outcome as [`HarnessEvent::SteerReceipt`]
+    /// with this `steer_id`. Every other adapter keeps the default: its
+    /// `steer` returning is the receipt.
+    async fn steer_tagged(
+        &mut self,
+        input: UserInput,
+        steer_id: &str,
+    ) -> Result<SteerWrite, HarnessError> {
+        let _ = steer_id;
+        self.steer(input).await.map(|()| SteerWrite::Delivered)
     }
 
     /// A separate cancel path for sessions with a control channel.

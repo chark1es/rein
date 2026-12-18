@@ -884,6 +884,20 @@ impl HarnessSession for ClaudeCodeSession {
     }
 
     async fn steer(&mut self, input: UserInput) -> Result<(), HarnessError> {
+        let tag = rein_protocol::QueuedMessageId::new_uuid_v7();
+        self.steer_tagged(input, tag.as_str()).await.map(|_| ())
+    }
+
+    // Claude takes a `priority: "next"` command only at a tool boundary or
+    // after the running turn's `result`, which can be minutes away. The write
+    // returns as soon as stdin took the frame; the reader answers it later
+    // with a `SteerReceipt` and holds a completed `result` until then
+    // (ADR-183).
+    async fn steer_tagged(
+        &mut self,
+        input: UserInput,
+        steer_id: &str,
+    ) -> Result<crate::SteerWrite, HarnessError> {
         if !self.native_steer || input.text.trim_start().starts_with('/') {
             return Err(HarnessError::Unsupported {
                 harness: self.kind,
@@ -891,8 +905,13 @@ impl HarnessSession for ClaudeCodeSession {
             });
         }
         let uuid = rein_protocol::TurnId::new_uuid_v7();
-        let id = uuid.as_str().rsplit('_').next().unwrap_or_default();
-        let bytes = build_user_frame(&input.text, &input.attachments, Some(id))?;
+        let id = uuid
+            .as_str()
+            .rsplit('_')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        let bytes = build_user_frame(&input.text, &input.attachments, Some(&id))?;
         let mut frame: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|e| HarnessError::Protocol {
                 harness: self.kind,
@@ -900,7 +919,7 @@ impl HarnessSession for ClaudeCodeSession {
             })?;
         frame["priority"] = json!("next");
         let bytes = encode_frame(&frame)?;
-        let rx = {
+        {
             let mut state = lock(&self.shared);
             if !state.prompt_open || self.interrupt_requested.load(Ordering::SeqCst) {
                 return Err(HarnessError::NotSent {
@@ -908,21 +927,27 @@ impl HarnessSession for ClaudeCodeSession {
                     message: "Claude already ended the turn".into(),
                 });
             }
-            state.admission.begin(id.to_owned())
-        };
-        let result = match self.write_frame(bytes).await {
-            Ok(()) => crate::admission::confirm(self.kind, rx).await,
-            Err(error) => Err(error),
-        };
-        if result.is_err() {
-            let held = lock(&self.shared).admission.abandon();
-            if let Some(event) = held
-                && let Some(tx) = self.completion.as_ref().and_then(|tx| tx.upgrade())
-            {
-                let _ = tx.send(event).await;
+            state.admission.begin(id.clone(), steer_id.to_owned());
+        }
+        match self.write_frame(bytes).await {
+            Ok(()) => Ok(crate::SteerWrite::Pending),
+            Err(error) => {
+                let held = {
+                    let mut state = lock(&self.shared);
+                    let held = state.admission.withdraw(&id);
+                    if held.is_some() {
+                        state.prompt_open = false;
+                    }
+                    held
+                };
+                if let Some(event) = held
+                    && let Some(tx) = self.completion.as_ref().and_then(|tx| tx.upgrade())
+                {
+                    let _ = tx.send(event).await;
+                }
+                Err(error)
             }
         }
-        result
     }
 
     fn process_id(&self) -> Option<u32> {
@@ -961,11 +986,33 @@ impl HarnessSession for ClaudeCodeSession {
         let kind = self.kind;
         let sender = self.stdin_tx.as_ref()?.downgrade();
         let interrupt_requested = self.interrupt_requested.clone();
+        let shared = self.shared.clone();
+        let completion = self.completion.clone();
         Some(crate::InterruptHandle::new(move || {
             let interrupt_requested = interrupt_requested.clone();
             let sender = sender.upgrade();
+            let shared = shared.clone();
+            let completion = completion.as_ref().and_then(|tx| tx.upgrade());
             async move {
                 interrupt_requested.store(true, Ordering::SeqCst);
+                // The turn already ended and only a steer kept its result.
+                // A Stop drops what Claude has not read yet (T3 marks it
+                // cancelled), so the held result settles the turn now
+                // instead of waiting for an answer the interrupt prevents.
+                let released = {
+                    let mut state = lock(&shared);
+                    if state.admission.holds() {
+                        state.prompt_open = false;
+                        state.admission.close()
+                    } else {
+                        Vec::new()
+                    }
+                };
+                if let Some(tx) = completion {
+                    for event in released {
+                        let _ = tx.send(event).await;
+                    }
+                }
                 let frame = json!({"type":"control_request","request_id":format!("rein-stop-{}",rand::random::<u64>()),"request":{"subtype":"interrupt"}});
                 let bytes = encode_frame(&frame)?;
                 let Some(sender) = sender else { return Ok(()) };
@@ -1268,6 +1315,11 @@ fn spawn_stdout_reader(
             for request_id in answered {
                 answered_events.extend(parser.permission_answered(&request_id));
             }
+            if let Some(uuid) = replayed_uuid(&line)
+                && let Some(live) = lock(&shared).admission.steer_live(&uuid)
+            {
+                parser.mark_steer_echo(live);
+            }
             let echoes_before = parser.prompt_turns_started();
             let mut events = answered_events;
             events.extend(parser.push_line(&line));
@@ -1362,8 +1414,17 @@ fn spawn_stdout_reader(
             carry.on_events(&mut events, &interrupt_requested, parser.queued_prompts());
             {
                 let mut state = lock(&shared);
-                let receipt = state.admission.id().and_then(|id| steer_receipt(&line, id));
-                state.admission.observe(receipt, &mut events);
+                let receipts: Vec<(String, bool)> = state
+                    .admission
+                    .pending_ids()
+                    .filter_map(|id| steer_receipt(&line, id).map(|read| (id.to_owned(), read)))
+                    .collect();
+                // A steer Claude starts after the held `result` continues
+                // rein's turn; its output is not a turn Claude began itself.
+                if receipts.iter().any(|(_, read)| *read) && !parser.turn_open() {
+                    parser.continue_for_steer();
+                }
+                state.admission.observe(receipts, &mut events);
                 if events
                     .iter()
                     .any(|event| matches!(event, HarnessEvent::TurnCompleted { .. }))
@@ -1384,11 +1445,16 @@ fn spawn_stdout_reader(
         // The CLI is gone (stdout ended or the read failed): every control
         // request still waiting can never be answered. Dropping their senders
         // fails them all at once instead of leaving each to its timeout.
-        {
+        let unread = {
             let mut state = lock(&shared);
             state.control_closed = true;
             state.pending_controls.clear();
-            state.admission.abandon();
+            state.admission.close()
+        };
+        // The CLI is gone, and the steers it never read with it: each goes
+        // back to the queue front, and a result one held settles the turn.
+        for event in unread {
+            let _ = events_tx.send(event).await;
         }
     })
 }
@@ -1441,6 +1507,18 @@ impl InterruptCarry {
     fn on_prompt_turn(&mut self, started: bool) -> bool {
         started && std::mem::take(&mut self.pending)
     }
+}
+
+/// The uuid of a replayed user frame, the echo Claude writes as it takes a
+/// prompt or a steer up.
+fn replayed_uuid(line: &str) -> Option<String> {
+    if !line.contains("\"isReplay\"") {
+        return None;
+    }
+    let frame: serde_json::Value = serde_json::from_str(line).ok()?;
+    (frame["type"] == "user" && frame["isReplay"] == true)
+        .then(|| frame["uuid"].as_str().map(str::to_owned))
+        .flatten()
 }
 
 // A command can complete without ever being started. Only its own
@@ -2683,35 +2761,24 @@ done
         session.shutdown().await.expect("shutdown");
     }
 
-    // Reduced Claude Code 2.1.352 --replay-user-messages capture with a local
-    // model. The old result arrived before the second command started.
+    /// A Claude 2.1.352 session over `script`, with its first prompt sent and
+    /// one steer written. The steer returns as soon as stdin took it.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn steer_holds_the_first_claude_result_until_the_named_command_starts() {
-        use futures::StreamExt;
-        let workspace = tempfile::tempdir().unwrap();
-        let path = workspace.path().join("claude");
-        crate::test_scripts::write_script(
-            &path,
-            r#"#!/bin/sh
-read -r first
-printf '%s\n' '{"type":"user","isReplay":true,"uuid":"889e6a93-d458-4205-8c57-69a5b374647d","message":{"role":"user","content":"first"}}'
-read -r second
-id=$(printf '%s' "$second" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
-printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"first","user_message_uuids":["889e6a93-d458-4205-8c57-69a5b374647d"]}'
-printf '{"type":"command_lifecycle","state":"started","command_uuid":"%s"}\n' "$id"
-printf '{"type":"user","isReplay":true,"uuid":"%s","message":{"role":"user","content":"second"}}\n' "$id"
-printf '%s\n' '{"type":"assistant","message":{"model":"claude","content":[{"type":"text","text":"second answer"}]}}'
-printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"second answer"}'
-read -r more
-"#,
-        );
+    async fn steered_claude(
+        workspace: &std::path::Path,
+        script: &str,
+    ) -> (
+        Box<dyn HarnessSession>,
+        futures::stream::BoxStream<'static, HarnessEvent>,
+    ) {
+        let path = workspace.join("claude");
+        crate::test_scripts::write_script(&path, script);
         let harness = ClaudeCodeHarness::with_install(HarnessInstall {
             path,
             version: "2.1.352".into(),
         });
-        let mut session = harness.start_session(spec(workspace.path())).await.unwrap();
-        let mut events = session.events();
+        let mut session = harness.start_session(spec(workspace)).await.unwrap();
+        let events = session.events();
         session
             .send(UserInput {
                 text: "first".into(),
@@ -2719,27 +2786,214 @@ read -r more
             })
             .await
             .unwrap();
-        session
-            .steer(UserInput {
-                text: "second".into(),
-                attachments: vec![],
-            })
-            .await
-            .unwrap();
-        let mut reply = String::new();
-        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        let written = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            session.steer_tagged(
+                UserInput {
+                    text: "second".into(),
+                    attachments: vec![],
+                },
+                "qm_steer",
+            ),
+        )
+        .await
+        .expect("the steer returns without waiting for its receipt")
+        .unwrap();
+        assert_eq!(written, crate::SteerWrite::Pending);
+        (session, events)
+    }
+
+    /// Every event up to and including the first completion.
+    #[cfg(unix)]
+    async fn until_completion(
+        events: &mut futures::stream::BoxStream<'static, HarnessEvent>,
+    ) -> Vec<HarnessEvent> {
+        use futures::StreamExt;
+        let mut seen = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while let Some(event) = events.next().await {
-                match event {
-                    HarnessEvent::TurnCompleted { .. } => return,
-                    HarnessEvent::TextDelta { text } => reply.push_str(&text),
-                    _ => {}
+                let done = matches!(event, HarnessEvent::TurnCompleted { .. });
+                seen.push(event);
+                if done {
+                    return;
                 }
             }
-            panic!("no result");
+            panic!("the stream ended before a completion: {seen:?}");
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no completion"));
+        seen
+    }
+
+    fn steer_receipt_event(accepted: bool) -> HarnessEvent {
+        HarnessEvent::SteerReceipt {
+            steer_id: "qm_steer".into(),
+            accepted,
+        }
+    }
+
+    // The fixture's frames are reduced from a Claude Code 2.1.352
+    // --replay-user-messages capture with a local model: the first prompt's
+    // result arrives before the steer's command starts. Here that start comes
+    // only once the test says so, long after any fixed wait would have given
+    // up, and the steer still continues the same turn.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_steer_started_long_after_the_result_continues_the_same_turn() {
+        let workspace = tempfile::tempdir().unwrap();
+        let gate = workspace.path().join("go");
+        let script = format!(
+            r#"#!/bin/sh
+read -r first
+printf '%s\n' '{{"type":"user","isReplay":true,"uuid":"889e6a93-d458-4205-8c57-69a5b374647d","message":{{"role":"user","content":"first"}}}}'
+read -r second
+id=$(printf '%s' "$second" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+printf '%s\n' '{{"type":"assistant","message":{{"model":"claude","content":[{{"type":"text","text":"first answer "}}]}}}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"first","usage":{{"input_tokens":3,"output_tokens":1}},"user_message_uuids":["889e6a93-d458-4205-8c57-69a5b374647d"]}}'
+while [ ! -f '{gate}' ]; do sleep 0.05; done
+printf '{{"type":"command_lifecycle","state":"started","command_uuid":"%s"}}\n' "$id"
+printf '{{"type":"user","isReplay":true,"uuid":"%s","message":{{"role":"user","content":"second"}}}}\n' "$id"
+printf '%s\n' '{{"type":"assistant","message":{{"model":"claude","content":[{{"type":"text","text":"second answer"}}]}}}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"second answer","usage":{{"input_tokens":4,"output_tokens":2}}}}'
+read -r more
+"#,
+            gate = gate.display()
+        );
+        let (mut session, mut events) = steered_claude(workspace.path(), &script).await;
+        // Past the old 8 s receipt budget: nothing gives up on the steer.
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(30)).await;
+        tokio::time::resume();
+        std::fs::write(&gate, b"").unwrap();
+        let seen = until_completion(&mut events).await;
+        let text: String = seen
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            text.contains("first answer") && text.contains("second answer"),
+            "{text}"
+        );
+        let receipt = seen
+            .iter()
+            .position(|event| *event == steer_receipt_event(true))
+            .expect("the steer is accepted");
+        assert!(
+            !seen
+                .iter()
+                .any(|event| matches!(event, HarnessEvent::ProviderTurnStarted)),
+            "the steer's output is rein's turn, not one Claude began itself: {seen:?}"
+        );
+        let Some(HarnessEvent::TurnCompleted { status, usage }) = seen.last() else {
+            unreachable!()
+        };
+        assert!(receipt < seen.len() - 1);
+        assert_eq!(*status, TurnStatus::Completed);
+        assert_eq!(usage.input_tokens, 7, "the held result's usage is kept");
+        session.shutdown().await.unwrap();
+    }
+
+    // An approval Claude raises while a steer waits is answered at once: the
+    // steer holds no lock, and the receipt comes only after the answer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_approval_raised_while_a_steer_waits_is_answered_at_once() {
+        let workspace = tempfile::tempdir().unwrap();
+        let script = r#"#!/bin/sh
+read -r first
+printf '%s\n' '{"type":"user","isReplay":true,"uuid":"889e6a93-d458-4205-8c57-69a5b374647d","message":{"role":"user","content":"first"}}'
+read -r second
+id=$(printf '%s' "$second" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+printf '%s\n' '{"type":"control_request","request_id":"req-2","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls","description":"List"},"tool_use_id":"toolu_B"}}'
+read -r answer
+printf '{"type":"command_lifecycle","state":"started","command_uuid":"%s"}\n' "$id"
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"done"}'
+read -r more
+"#;
+        let (mut session, mut events) = steered_claude(workspace.path(), script).await;
+        use futures::StreamExt;
+        let approval_id = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(event) = events.next().await {
+                if let HarnessEvent::ApprovalRequested { approval_id, .. } = event {
+                    return approval_id;
+                }
+            }
+            panic!("no approval");
         })
         .await
         .unwrap();
-        assert!(reply.contains("second answer"), "{reply}");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            session.respond_approval(&approval_id, ApprovalDecision::Approve, None),
+        )
+        .await
+        .expect("the answer does not wait behind the steer")
+        .unwrap();
+        let seen = until_completion(&mut events).await;
+        assert!(seen.contains(&steer_receipt_event(true)), "{seen:?}");
+        session.shutdown().await.unwrap();
+    }
+
+    // A Stop while the steer is unread declines it, ahead of the interrupted
+    // end, so the daemon puts it back at the queue front.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_declines_an_unread_steer_before_the_interrupted_end() {
+        let workspace = tempfile::tempdir().unwrap();
+        let script = r#"#!/bin/sh
+read -r first
+printf '%s\n' '{"type":"user","isReplay":true,"uuid":"889e6a93-d458-4205-8c57-69a5b374647d","message":{"role":"user","content":"first"}}'
+read -r second
+read -r stop
+printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"interrupted","num_turns":1}'
+read -r more
+"#;
+        let (mut session, mut events) = steered_claude(workspace.path(), script).await;
+        session.interrupt().await.unwrap();
+        let seen = until_completion(&mut events).await;
+        let declined = seen
+            .iter()
+            .position(|event| *event == steer_receipt_event(false))
+            .expect("the steer is declined");
+        assert_eq!(declined, seen.len() - 2, "{seen:?}");
+        assert!(matches!(
+            seen.last(),
+            Some(HarnessEvent::TurnCompleted {
+                status: TurnStatus::Interrupted,
+                ..
+            })
+        ));
+        session.shutdown().await.unwrap();
+    }
+
+    // Claude cancels a command it never started: the steer is declined and
+    // the result it held settles the turn.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_command_declines_the_steer_and_releases_the_result() {
+        let workspace = tempfile::tempdir().unwrap();
+        let script = r#"#!/bin/sh
+read -r first
+printf '%s\n' '{"type":"user","isReplay":true,"uuid":"889e6a93-d458-4205-8c57-69a5b374647d","message":{"role":"user","content":"first"}}'
+read -r second
+id=$(printf '%s' "$second" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"first"}'
+printf '{"type":"command_lifecycle","state":"cancelled","command_uuid":"%s"}\n' "$id"
+read -r more
+"#;
+        let (mut session, mut events) = steered_claude(workspace.path(), script).await;
+        let seen = until_completion(&mut events).await;
+        assert_eq!(seen[seen.len() - 2], steer_receipt_event(false), "{seen:?}");
+        assert!(matches!(
+            seen.last(),
+            Some(HarnessEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                ..
+            })
+        ));
         session.shutdown().await.unwrap();
     }
 

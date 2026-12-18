@@ -94,6 +94,7 @@ import {
   startConnection,
   startThread,
   steerOldestQueued,
+  steerQueuedMessage,
   store,
   syncQueueWithSummary,
   threadArrangeSupported,
@@ -1463,6 +1464,41 @@ describe("queued messages", () => {
     expect(fake.request).toHaveBeenCalled();
   });
 
+  it("reports a declined queue steer from the daemon's typed answer", async () => {
+    seedQueue({ active_turn_id: "turn_running" });
+    const before = shownToasts().length;
+    fake.response.current = {
+      type: "queue_updated",
+      thread_id: "queue_thread",
+      queued: [queued("qm_two", "second"), queued("qm_one", "first")],
+      total: 2,
+      revision: 5,
+      seq: 41,
+      steer_declined: true,
+    };
+
+    expect(await steerQueuedMessage("queue_thread", "qm_two")).toBe(true);
+
+    expect(shownToasts().slice(before)).toMatchObject([
+      { variant: "info", title: "Queued first because the agent declined the steer" },
+    ]);
+    expect(queueIds("queue_thread")).toEqual(["qm_two", "qm_one"]);
+  });
+
+  it("reads a conflict worded like the old decline as an ordinary failure", async () => {
+    seedQueue({ active_turn_id: "turn_running" });
+    fake.request.mockRejectedValueOnce(
+      new ReinRequestError(
+        protoError("conflict", "The harness declined the steer. The message is first in the queue."),
+        null,
+      ),
+    );
+
+    expect(await steerQueuedMessage("queue_thread", "qm_two")).toBe(false);
+
+    expect(lastToast()?.variant).toBe("error");
+  });
+
   it("does not steer a harness without mid-turn input", () => {
     seedQueue({ steer: false });
     expect(steerOldestQueued("queue_thread")).toBe(false);
@@ -2444,6 +2480,23 @@ describe("the send outbox (ADR-093)", () => {
     ]);
     await vi.advanceTimersByTimeAsync(120_000);
     expect(sends()).toHaveLength(1);
+  });
+
+  it("keeps a steer the agent has not read yet as its row, without a fallback note", async () => {
+    const before = shownToasts().length;
+    fake.request.mockResolvedValue({
+      ...accepted,
+      queued_message_id: "steering",
+      steer_pending: true,
+    });
+    const outcome = await sendMessage(threadId, "change direction", [], {
+      steer: true,
+      observedTurnId: "turn",
+    });
+
+    expect(outcome).toBe("sent");
+    expect(pending()[0]).toMatchObject({ queuedId: "steering", sending: false });
+    expect(shownToasts().slice(before)).toEqual([]);
   });
 
   it("keeps an acknowledged row until the matching queue page arrives", async () => {
