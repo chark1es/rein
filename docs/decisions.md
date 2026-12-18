@@ -14427,3 +14427,47 @@ into a WSL computer were not translated.
 - `reind --bind <addr> service install` writes the chosen `REIN_BIND` (and legacy `H4RN_BIND`) into
   the systemd unit and preserves an existing unit's bind when `--bind` is omitted, so `reind update`
   and ADR-095 remote updates probe and restart the right port automatically.
+
+## ADR-230: A pairing link opened from outside the app only offers a computer
+
+**Status:** Accepted. Amends ADR-083 (links landed on Add a computer but a direct link was taken
+on at once) and the release-build daemon-link rule in docs/mobile.md.
+
+A `rein://` link can come from any web page, chat, email or app. Before this, a direct
+`rein://pair?e=&d=&p=` link that cold-started the phone was stored straight away and replaced the
+rein-connect machine in use (warm, it was adopted with no question), a rein-connect
+`rein://pair?c=&m=` link started a claim on its own (and, signed out, switched the shown relay to
+the link's), and a release build stored a `rein://connect?daemon=&token=` link, which took over
+the moment no other computer was set up. Whoever made the link could then receive the person's
+prompts, pasted secrets and attachments: the "a broken link replaces nothing" check does not help,
+because an attacker mints a valid link for their own daemon. t3code closed the same class in
+#26318 (pairing deep links can no longer target a saved environment): a link only opens the
+pairing form.
+
+- **A link is an offer.** `lib/platform/mobile.ts` classifies and checks every pairing link,
+  cold or warm (a direct link through `readDirectLink`, so a broken one is refused with its reason
+  and never offered), then hands it to `lib/platform/linkOffer.ts`, an in-memory, one-slot store.
+  Nothing is stored, claimed or replaced. Add a computer shows the offer at the top
+  (`LinkOfferCard`): the address (and the name the link gives itself, labelled as coming from the
+  link), or the rein-connect server and machine; whether the computer is new, already paired, or
+  takes the place of the directly paired computer (named); that rein-connect computers stay
+  connected; for a relay link, that sign-in comes first or that the link names another server than
+  the one in use. **Connect to {host}** / **Pair with {name}** takes the offer once (a second tap
+  does nothing) and goes through `applyAddInput`, the same hand-off as a scanned QR; **Don't
+  connect** forgets it.
+- **Only while the person is looking.** An offer that arrives while `document.visibilityState` is
+  `hidden` waits and is shown (and Add a computer opened) on the next `visibilitychange` to
+  visible. The newest link replaces an older offer.
+- **Release builds refuse daemon links.** `rein://connect?daemon=&token=` is the emulator script's
+  launch of a debug APK; only debug builds (`DEV_CONNECT`) take it, as only they show the URL
+  form. A release build says why and stores nothing, so it cannot take over later either. A bearer
+  token in a link also leaks through link history and share sheets.
+- **In-app input is already a choice.** A QR scanned or a link pasted inside Add a computer is used
+  straight away, as before; the offer only guards links that arrive from outside.
+- The `rein-connect-pair` and `rein-direct-pair` window events and the pending connect-pair slot
+  (`pending.ts`) are gone: no path acts on a link without the card.
+
+Not covered: a browser page opened with `?pair=` (the daemon-served page stores it at boot; the
+hosted app stores it after decoding, ADR-098) has the same shape and is a follow-up. An offer is
+not kept across a restart, and a launch link already delivered is not offered again
+(`deliveredLinks.ts`), so a person whose app was killed before answering opens the link again.
