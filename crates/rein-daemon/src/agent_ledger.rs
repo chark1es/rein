@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use rein_harness::resources::launch;
 use serde::{Deserialize, Serialize};
 
 use crate::host_load::kill::{AgentKiller, KillOutcome, ProcessIdentity, SystemKiller};
@@ -276,7 +277,9 @@ fn sweep_on_boot(
             Status::Running if owner.pid == std::process::id() => {}
             Status::Running | Status::Unknown => continue,
         }
-        let (ended, kept) = end_survivors(&ledger.agents, killer, wait);
+        let (ended, kept) = end_survivors(&ledger.agents, killer, wait, |marker, since, leader| {
+            launch::end_marked(marker, since, launch::Listeners::End, Some(leader))
+        });
         report.ended += ended;
         report.kept += kept.len();
         let result = if kept.is_empty() {
@@ -314,7 +317,7 @@ fn end_leader(
         Status::Running => {}
     }
     if agent.pid == std::process::id() || agent.pgid != agent.pid
-        || !rein_harness::resources::launch::owned_by_me(agent.pid)
+        || !launch::owned_by_me(agent.pid)
         // SAFETY: status checked that pid is a positive pid_t.
         || unsafe { libc::getpgid(agent.pid as libc::pid_t) } != agent.pgid as libc::pid_t
     {
@@ -333,6 +336,7 @@ fn end_survivors(
     agents: &[Agent],
     killer: &dyn AgentKiller,
     wait: Duration,
+    end_jobs: impl Fn(&str, u64, u32) -> Vec<launch::Attempt>,
 ) -> (usize, Vec<Agent>) {
     let mut ended = 0;
     // Each agent and the processes signalled for it, to check they went.
@@ -340,6 +344,7 @@ fn end_survivors(
     let mut kept = Vec::new();
     for agent in agents {
         let mut processes = Vec::new();
+        let mut refused = false;
         match end_leader(agent, killer) {
             Ok(KillOutcome::Ended) => {
                 ended += 1;
@@ -351,21 +356,23 @@ fn end_survivors(
             Ok(KillOutcome::NotRunning) => {}
             Err(error) => {
                 tracing::warn!(pid = agent.pid, %error, "could not end an agent a previous daemon left running");
-                kept.push(agent.clone());
-                continue;
+                refused = true;
             }
         }
-        if let Some(marker) = agent.marker.as_deref() {
-            for (pid, start) in rein_harness::resources::launch::end_marked(
-                marker,
-                agent.start,
-                rein_harness::resources::launch::Listeners::End,
-            ) {
-                ended += 1;
-                processes.push(Process { pid, start });
+        if let Some(marker) = agent.marker.as_deref().filter(|_| agent.start > 0) {
+            for attempt in end_jobs(marker, agent.start, agent.pid) {
+                ended += usize::from(attempt.sent);
+                processes.push(Process {
+                    pid: attempt.pid,
+                    start: attempt.start,
+                });
             }
         }
-        signalled.push((agent, processes));
+        if refused {
+            kept.push(agent.clone());
+        } else {
+            signalled.push((agent, processes));
+        }
     }
     let deadline = Instant::now() + wait;
     for (agent, processes) in signalled {
@@ -779,20 +786,50 @@ mod tests {
         owner.wait().unwrap();
     }
 
+    #[test]
+    fn a_failed_marker_signal_keeps_the_launch_even_when_the_leader_is_gone() {
+        let gone = dead_owner();
+        let agent = Agent {
+            pid: gone.pid,
+            start: gone.start,
+            pgid: gone.pid,
+            marker: Some(marker()),
+        };
+        let mut job = self::agent(agent.marker.as_deref().unwrap());
+        let (ended, kept) = end_survivors(
+            std::slice::from_ref(&agent),
+            &SystemKiller,
+            Duration::ZERO,
+            |_, _, _| {
+                vec![launch::Attempt {
+                    pid: job.id(),
+                    start: identity(job.id()),
+                    sent: false,
+                }]
+            },
+        );
+        job.kill().unwrap();
+        job.wait().unwrap();
+        assert_eq!(ended, 0);
+        assert_eq!(kept, [agent]);
+    }
+
     /// An agent that cannot be ended keeps its record, so the next start
     /// tries again; the agents that ended drop out of it.
     #[test]
     fn a_survivor_that_cannot_be_ended_keeps_its_record() {
         let data = tempfile::tempdir().expect("tempdir");
         let path = data.path().join(DIRECTORY).join("2-2.json");
-        let mut leader = agent("");
+        let marker = marker();
+        let mut leader = agent(&marker);
+        let mut job = agent(&marker);
         let stuck = Agent {
             pid: leader.id(),
             start: identity(leader.id()),
             pgid: leader.id(),
-            marker: None,
+            marker: Some(marker),
         };
-        let gone = dead_owner();
+        let exited = dead_owner();
         write_ledger(
             &path,
             &Ledger {
@@ -801,9 +838,9 @@ mod tests {
                 agents: vec![
                     stuck.clone(),
                     Agent {
-                        pid: gone.pid,
-                        start: gone.start,
-                        pgid: gone.pid,
+                        pid: exited.pid,
+                        start: exited.start,
+                        pgid: exited.pid,
                         marker: None,
                     },
                 ],
@@ -815,6 +852,8 @@ mod tests {
             calls: Mutex::default(),
         };
         let report = sweep(data.path(), &killer, Duration::ZERO);
+        assert!(gone(&mut job), "independent jobs must still be ended");
+        assert_eq!(report.ended, 1);
         leader.kill().unwrap();
         leader.wait().unwrap();
         assert_eq!(*killer.calls.lock().unwrap(), [leader.id()]);

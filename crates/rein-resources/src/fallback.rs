@@ -233,7 +233,7 @@ impl Tracked {
         // tracked; it still carries the launch's marker. A dev server it
         // serves is left for the person (ADR-202).
         if let (Some(marker), Some(since)) = (self.1.marker.take(), self.1.since) {
-            super::launch::end_marked(&marker, since, super::launch::Listeners::Spare);
+            super::launch::end_marked(&marker, since, super::launch::Listeners::Spare, None);
         }
     }
 }

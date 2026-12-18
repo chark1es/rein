@@ -37,17 +37,47 @@ pub enum Listeners {
     End,
 }
 
-/// Sends `SIGKILL` to every process of this launch (see the module notes)
-/// that started at or after `since`. Never waits. Returns the pid and start
-/// time of each process it signalled, so a caller can check they went.
-pub fn end_marked(marker: &str, since: u64, listeners: Listeners) -> Vec<(u32, u64)> {
+/// A verified marker match. Even when signalling fails, a startup sweep
+/// needs the identity to confirm exit or keep the launch for another try.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Attempt {
+    pub pid: u32,
+    pub start: u64,
+    pub sent: bool,
+}
+
+/// End matching jobs. A sweep handles the group leader separately, under
+/// stricter checks, so the marker must never bypass a refused group kill.
+pub fn end_marked(
+    marker: &str,
+    since: u64,
+    listeners: Listeners,
+    leader: Option<u32>,
+) -> Vec<Attempt> {
+    end_marked_with(marker, since, listeners, leader, |pid| {
+        // SAFETY: a positive process id rechecked immediately before this call.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) == 0 }
+    })
+}
+
+fn end_marked_with(
+    marker: &str,
+    since: u64,
+    listeners: Listeners,
+    leader: Option<u32>,
+    signal: impl Fn(u32) -> bool,
+) -> Vec<Attempt> {
     if marker.is_empty() {
         return Vec::new();
     }
     let me = std::process::id();
-    let mut signalled = Vec::new();
+    let mut attempts = Vec::new();
     for process in fallback::table() {
-        if process.pid <= 1 || process.pid == me || process.start < since {
+        if process.pid <= 1
+            || process.pid == me
+            || Some(process.pid) == leader
+            || process.start < since
+        {
             continue;
         }
         if !owned_by_me(process.pid) || !carries(process.pid, marker) {
@@ -56,15 +86,14 @@ pub fn end_marked(marker: &str, since: u64, listeners: Listeners) -> Vec<(u32, u
         if listeners == Listeners::Spare && serves(process.pid) {
             continue;
         }
-        // The same process it was a moment ago, or nothing is sent.
-        if start_time(process.pid) == Some(process.start) {
-            // SAFETY: a positive process id rechecked immediately above.
-            if unsafe { libc::kill(process.pid as libc::pid_t, libc::SIGKILL) } == 0 {
-                signalled.push((process.pid, process.start));
-            }
-        }
+        let sent = start_time(process.pid) == Some(process.start) && signal(process.pid);
+        attempts.push(Attempt {
+            pid: process.pid,
+            start: process.start,
+            sent,
+        });
     }
-    signalled
+    attempts
 }
 
 /// Whether `pid` runs as this process's effective user.
@@ -306,6 +335,29 @@ mod tests {
         assert_eq!(listening_inodes(table).collect::<Vec<_>>(), [4242]);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_failed_signal_still_reports_the_marked_identity() {
+        let ours = marker();
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .env(ENV, &ours)
+            .spawn()
+            .unwrap();
+        let start = start_time(child.id()).unwrap();
+        let attempts = end_marked_with(&ours, start, Listeners::End, None, |_| false);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(
+            attempts,
+            [Attempt {
+                pid: child.id(),
+                start,
+                sent: false
+            }]
+        );
+    }
+
     /// A job that left the agent's tree at once is found by its marker and
     /// ended; one with another launch's marker, or none, is left alone.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -328,9 +380,12 @@ mod tests {
         let mut plain = spawn(None);
         // Let the environment become readable after exec.
         std::thread::sleep(std::time::Duration::from_millis(200));
-        let signalled = end_marked(&ours, since, Listeners::End);
+        let signalled = end_marked(&ours, since, Listeners::End, None);
         assert_eq!(
-            signalled.iter().map(|(pid, _)| *pid).collect::<Vec<_>>(),
+            signalled
+                .iter()
+                .map(|attempt| attempt.pid)
+                .collect::<Vec<_>>(),
             [marked.id()]
         );
         assert!(!marked.wait().expect("wait").success());
@@ -355,7 +410,7 @@ mod tests {
             .expect("sleep");
         std::thread::sleep(std::time::Duration::from_millis(200));
         let after = start_time(older.id()).expect("start") + 1;
-        assert!(end_marked(&ours, after, Listeners::End).is_empty());
+        assert!(end_marked(&ours, after, Listeners::End, None).is_empty());
         assert!(older.try_wait().expect("try_wait").is_none());
         let _ = older.kill();
         let _ = older.wait();
@@ -388,9 +443,9 @@ mod tests {
         )
         .expect("up");
         assert!(serves(server.id()));
-        assert!(end_marked(&ours, since, Listeners::Spare).is_empty());
+        assert!(end_marked(&ours, since, Listeners::Spare, None).is_empty());
         assert!(server.try_wait().expect("try_wait").is_none());
-        assert_eq!(end_marked(&ours, since, Listeners::End).len(), 1);
+        assert_eq!(end_marked(&ours, since, Listeners::End, None).len(), 1);
         assert!(!server.wait().expect("wait").success());
     }
 
