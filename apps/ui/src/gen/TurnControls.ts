@@ -3,7 +3,7 @@ import type { QueuedMessageId } from "./QueuedMessageId";
 import type { SteerMode } from "./SteerMode";
 
 /**
- * Live controls for the named active turn and its follow-ups (ADR-180).
+ * Live controls for the named active turn and its follow-ups (ADR-182).
  */
 export type TurnControls = { 
 /**

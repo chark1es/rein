@@ -1,4 +1,4 @@
-//! A steer can cross the native turn's final event (ADR-181). Keep the
+//! A steer can cross the native turn's final event (ADR-183). Keep the
 //! terminal event until the provider says which prompt it actually read.
 use crate::{HarnessError, HarnessEvent};
 use rein_protocol::{HarnessKind, TurnStatus, Usage};

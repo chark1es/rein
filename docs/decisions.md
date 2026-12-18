@@ -14428,7 +14428,7 @@ into a WSL computer were not translated.
   the systemd unit and preserves an existing unit's bind when `--bind` is omitted, so `reind update`
   and ADR-095 remote updates probe and restart the right port automatically.
 
-## ADR-180: Stop holds the queue and steering follows the observed turn
+## ADR-182: Stop holds the queue and steering follows the observed turn
 
 **Status:** Accepted (2026-12-17). Extends ADR-093 and ADR-157.
 
@@ -14461,9 +14461,9 @@ refusal as if the connection had dropped.
 A person can stop work without losing follow-ups. Older daemons lack readiness and
 stop progress, so clients fall back to the existing turn and capability fields.
 
-## ADR-181: Choose steering from the live harness
+## ADR-183: Choose steering from the live harness
 
-**Status:** Accepted (2026-12-17). Extends ADR-180.
+**Status:** Accepted (2026-12-17). Extends ADR-182.
 
 **Problem.** Only Codex had an attributed mid-turn write. A successful pipe write by
 itself cannot establish which Claude prompt produced a result. OpenCode can report

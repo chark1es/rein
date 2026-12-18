@@ -923,7 +923,7 @@ pub enum SteerMode {
     Restart,
 }
 
-/// Live controls for the named active turn and its follow-ups (ADR-180).
+/// Live controls for the named active turn and its follow-ups (ADR-182).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct TurnControls {
     /// Stop requested, awaiting a terminal event.
