@@ -15,6 +15,8 @@ import type { ConnectDevice, Event, MachineSummary, ThreadId, ThreadSummary, Tur
 import type { ConnectionStatus, EventEnvelope } from "@/lib/client/types";
 import {
   type AppState,
+  clientFor,
+  connectedMachines,
   getState,
   onAnyMachineEvent,
   refreshHosts,
@@ -24,6 +26,7 @@ import {
   everyThreadScoped,
   type MachineKey,
   scopedThreadId,
+  splitThreadId,
   stableThreadId,
 } from "@/lib/store/machines";
 
@@ -35,6 +38,7 @@ import {
 } from "./channel";
 import {
   alreadyVisible,
+  approvalBody,
   baselineOf,
   draftForEnvelope,
   dropResolvedApproval,
@@ -56,6 +60,7 @@ import {
   type PendingNotification,
   type SummaryBaseline,
   stillOffline,
+  threadKey,
 } from "./logic";
 import { NotificationMemory } from "./memory";
 import { onManualPlacement } from "./placement";
@@ -77,6 +82,13 @@ export type RuntimeState = Pick<
   AppState,
   "connection" | "threads" | "hosts" | "lastSyncAt" | "localHostId" | "daemonMachineId"
 >;
+
+type NotificationSource = {
+  key: MachineKey | null;
+  journalId: string | null;
+  status: ConnectionStatus;
+  lastSyncAt: number | null;
+};
 
 /** The bits of remote state the notifier reads. */
 export type RuntimeRemote = {
@@ -119,6 +131,7 @@ export type PresenceClient = {
 export type NotificationRuntimeDeps = {
   channel: NotificationChannel;
   state: () => RuntimeState;
+  sources: () => Iterable<NotificationSource>;
   remote: () => RuntimeRemote;
   onEvent: (listener: (envelope: EventEnvelope) => void) => () => void;
   onStateChange: (listener: () => void) => () => void;
@@ -184,7 +197,17 @@ export class NotificationRuntime {
   private readonly pendingFailures = new Map<ThreadId, { turnId: TurnId; lastTurn: LastTurn }>();
   /** What each thread's most recent turn did, until the next turn starts. */
   private readonly memory = new NotificationMemory();
-  private lastConnection: string | null = null;
+  private readonly sessions = new Map<
+    MachineKey | null,
+    {
+      journalId: string | null;
+      online: boolean;
+      resumed: boolean;
+      awaitingList: boolean;
+      lastSyncAt: number | null;
+    }
+  >();
+  private readonly approvals = new Map<ThreadId, string>();
   private started = false;
 
   constructor(deps: NotificationRuntimeDeps) {
@@ -198,7 +221,7 @@ export class NotificationRuntime {
     this.started = true;
 
     this.seedListed();
-    this.lastConnection = this.deps.state().connection.status;
+    this.updateSessions();
 
     this.deps.channel.onClick((threadId) => {
       if (threadId) this.deps.openThread?.(threadId);
@@ -436,9 +459,12 @@ export class NotificationRuntime {
   private handleEnvelope(envelope: EventEnvelope): void {
     const { event } = envelope;
 
-    // Memory is kept even for replayed history: the notifier still has to
-    // explain a Done transition that only finished arriving after a reconnect.
-    // Only a live completion may be the reason a notification fires, though.
+    // Only this watcher's own gap is news. The client has already removed
+    // sequences seen before the drop. A saved cursor on first load is history.
+    if (envelope.replayed && "thread_id" in event && event.thread_id) {
+      const session = this.sessions.get(splitThreadId(event.thread_id).machine);
+      if (session?.resumed) envelope = { seq: envelope.seq, event };
+    }
     if (event.type === "error") {
       this.memory.rememberError(event.thread_id, event.message, this.now());
     }
@@ -522,12 +548,16 @@ export class NotificationRuntime {
     }
 
     if (event.type === "approval_resolved") {
+      if (this.approvals.get(event.thread_id) === event.approval_id)
+        this.approvals.delete(event.thread_id);
       this.queue = dropResolvedApproval(this.queue, event.thread_id, event.approval_id);
       this.schedule();
       return;
     }
 
     if (event.type !== "approval_requested") return;
+    if (this.approvals.get(event.thread_id) === event.approval_id) return;
+    this.approvals.set(event.thread_id, event.approval_id);
     const isChild =
       this.childThreads.has(event.thread_id) ||
       this.deps.state().threads[event.thread_id]?.parent_thread_id != null;
@@ -636,22 +666,103 @@ export class NotificationRuntime {
     }
   }
 
-  /**
-   * Starts a fresh baseline after the connection becomes ready.
-   *
-   * A reconnect or a failed subscribe can leave the event stream with a gap
-   * that only the thread list fills. The list is authoritative at that moment:
-   * if it says Done, a later summary update is not the moment a turn finished.
-   * Remembered live completions belong to the previous stream, so they are
-   * cleared too.
-   */
-  private resetBaseline(): void {
-    this.streamed.clear();
-    this.listed.clear();
-    this.seededFrom = null;
-    this.pendingFailures.clear();
-    this.memory.clearCompletions();
-    this.seedListed();
+  /** A focus change never changes which journal owns a scoped thread. */
+  private resetBaseline(key: MachineKey | null): void {
+    const ids = new Set([
+      ...this.listed.keys(),
+      ...this.streamed.keys(),
+      ...this.pendingFailures.keys(),
+      ...this.approvals.keys(),
+    ]);
+    for (const id of ids) {
+      if (splitThreadId(id).machine !== key) continue;
+      this.streamed.delete(id);
+      this.listed.delete(id);
+      this.pendingFailures.delete(id);
+      this.approvals.delete(id);
+      this.childThreads.delete(id);
+      this.memory.startTurn(id);
+      delete this.queue[threadKey(id)];
+    }
+  }
+
+  /** The hello publishes online before this computer's replay is delivered. */
+  private updateSessions(): void {
+    const gone = new Set(this.sessions.keys());
+    for (const source of this.deps.sources()) {
+      const { key, journalId, status, lastSyncAt } = source;
+      gone.delete(key);
+      const session = this.sessions.get(key);
+      if (status !== "online") {
+        if (session) session.online = false;
+        continue;
+      }
+      if (!session || session.journalId !== journalId) {
+        if (session) this.resetBaseline(key);
+        this.sessions.set(key, {
+          journalId,
+          online: true,
+          resumed: false,
+          awaitingList: false,
+          lastSyncAt,
+        });
+        continue;
+      }
+      if (!session.online) {
+        session.online = true;
+        session.resumed = true;
+        session.awaitingList = true;
+      }
+      if (session.awaitingList && lastSyncAt !== null && session.lastSyncAt !== lastSyncAt) {
+        session.awaitingList = false;
+        // A warm resume advances lastSyncAt without replacing the map. Its
+        // on-screen rows can still be a frame behind the replay just heard.
+        if (this.seededFrom !== this.deps.state().threads) this.catchUpList(key);
+      }
+      session.lastSyncAt = lastSyncAt;
+    }
+    for (const key of gone) {
+      this.sessions.delete(key);
+      this.resetBaseline(key);
+    }
+  }
+
+  /** A large gap can be replaced by a list instead of events. Compare only
+   * the first sync after reconnect. Routine reads can outrun live events. */
+  private catchUpList(key: MachineKey | null): void {
+    for (const [id, summary] of Object.entries(this.deps.state().threads)) {
+      if (splitThreadId(id).machine !== key) continue;
+      const previous = this.streamed.get(id) ?? this.listed.get(id);
+      if (!previous) continue;
+      this.streamed.set(id, baselineOf(summary));
+      if (summary.parent_thread_id || summary.side_chat_of) continue;
+      if (summary.agent_state === "awaiting_approval") {
+        if (previous.agent_state !== "awaiting_approval" && !this.approvals.has(id)) {
+          const draft: NotificationDraft = {
+            key: threadKey(id),
+            kind: "approval",
+            title: summary.title,
+            threadId: id,
+            body: approvalBody("permission", ""),
+          };
+          if (!alreadyVisible(draft, this.deps.focus())) this.queueDraft(draft);
+        }
+        continue;
+      }
+      if (!finishedTransition(previous, summary)) continue;
+      const failed = summary.agent_state === "error";
+      const draft = finishedDraft(previous, summary, {
+        settings: this.deps.settings(),
+        focus: this.deps.focus(),
+        lastTurn: failed ? { status: "failed", error: null } : this.memory.lastTurn(id),
+        liveCompletion: true,
+        placedByUser: summary.placed_by_user,
+        announcedFailure: this.memory.failureAnnounced(id),
+      });
+      this.memory.announceFinished(id);
+      if (draft && failed) this.memory.announceFailure(id);
+      this.queueDraft(draft);
+    }
   }
 
   /**
@@ -677,19 +788,8 @@ export class NotificationRuntime {
   }
 
   private onStoreChange(): void {
-    const state = this.deps.state();
-    const becameOnline = state.connection.status === "online" && this.lastConnection !== "online";
-    this.lastConnection = state.connection.status;
-    if (becameOnline) {
-      // Every ready handshake starts a fresh baseline, before any list arrives.
-      this.resetBaseline();
-    } else {
-      // A routine refresh may introduce a thread the stream has not named yet,
-      // but it never replaces a baseline: the event stream owns every thread it
-      // has spoken about, and a list that answers Done first must not swallow
-      // the live completion and upsert that follow.
-      this.seedListed();
-    }
+    this.updateSessions();
+    this.seedListed();
     this.resolvePendingFailures();
     this.evaluateHosts();
   }
@@ -790,6 +890,19 @@ export function startNotifications(): void {
     state: () => {
       const state = getState();
       return { ...state, threads: everyThreadScoped(state) };
+    },
+    *sources() {
+      const state = getState();
+      for (const key of connectedMachines(state)) {
+        const slice = key === state.focus ? state : state.elsewhere[key];
+        if (!slice) continue;
+        yield {
+          key,
+          journalId: clientFor(key)?.cursor().journalId ?? slice.daemonMachineId,
+          status: slice.connection.status,
+          lastSyncAt: slice.lastSyncAt,
+        };
+      }
     },
     remote: () => getRemoteState(),
     onEvent: (listener) =>

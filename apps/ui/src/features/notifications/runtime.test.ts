@@ -9,6 +9,7 @@ import type {
   ThreadSummary,
 } from "@/gen";
 import type { EventEnvelope } from "@/lib/client/types";
+import { scopedThreadId } from "@/lib/store/machines";
 
 import type {
   NotificationChannel,
@@ -186,18 +187,21 @@ function threadUpserted(summary: ThreadSummary): Event {
   return { type: "thread_upserted", ...summary } as Event;
 }
 
+type TestState = RuntimeState & { journalId?: string };
+
 type Harness = {
   runtime: NotificationRuntime;
   shown: NotificationMessage[];
-  emit: (event: Event) => void;
+  emit: (event: Event, replayed?: boolean) => void;
   place: (threadId: ThreadId) => void;
-  updateState: (patch: Partial<RuntimeState>) => void;
+  updateState: (patch: Partial<TestState>) => void;
   updateRemote: (patch: Partial<RuntimeRemote>) => void;
 };
 
 function harness(options: {
   threads?: Record<ThreadId, ThreadSummary>;
-  state?: Partial<RuntimeState>;
+  state?: Partial<TestState>;
+  sources?: NotificationRuntimeDeps["sources"];
   settings?: Partial<NotificationSettings>;
   remote?: Partial<RuntimeRemote>;
   client?: PresenceClient | null;
@@ -213,7 +217,7 @@ function harness(options: {
     onClick: () => () => undefined,
   };
 
-  let state: RuntimeState = {
+  let state: TestState = {
     connection: connection(options.connected === false ? "degraded" : "online"),
     threads: options.threads ?? { [THREAD]: threadSummary() },
     hosts: {},
@@ -244,6 +248,16 @@ function harness(options: {
   const deps: NotificationRuntimeDeps = {
     channel,
     state: () => state,
+    sources:
+      options.sources ??
+      (() => [
+        {
+          key: null,
+          journalId: state.journalId ?? null,
+          status: state.connection.status,
+          lastSyncAt: state.lastSyncAt,
+        },
+      ]),
     remote: () => remote,
     onEvent: (listener) => {
       eventListeners.add(listener);
@@ -277,9 +291,9 @@ function harness(options: {
   return {
     runtime,
     shown,
-    emit: (event) => {
+    emit: (event, replayed = false) => {
       seq += 1;
-      for (const listener of eventListeners) listener({ seq, event });
+      for (const listener of eventListeners) listener({ seq, event, replayed });
     },
     place: (threadId) => {
       for (const listener of placementListeners) listener(threadId);
@@ -402,21 +416,129 @@ describe("notification runtime wiring", () => {
     expect(h.shown[0]?.body).toBe("Finished: the turn is done.");
   });
 
-  it("drops remembered completions when the stream recovers", async () => {
+  it("announces a missed finish once, including a completion just before the drop", async () => {
+    vi.useFakeTimers();
+    for (const before of [false, true]) {
+      const h = harness({});
+      h.runtime.start();
+      if (before) h.emit(turnCompleted(THREAD));
+      h.updateState({ connection: connection("degraded") });
+      h.updateState({ connection: connection("online") });
+      if (!before) h.emit(turnCompleted(THREAD), true);
+      const done = threadUpserted(threadSummary(THREAD, { tab: "done", agent_state: "done" }));
+      h.emit(done, true);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(h.shown.map((message) => message.body)).toEqual(["Finished: the turn is done."]);
+      h.updateState({ connection: connection("degraded") });
+      h.updateState({ connection: connection("online") });
+      h.emit(done, true);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(h.shown).toHaveLength(1);
+    }
+  });
+
+  it("alerts for a missed approval once, unless the replay also resolved it", async () => {
     vi.useFakeTimers();
     const h = harness({});
     h.runtime.start();
-
-    // A live completion belongs to the stream that is about to be replaced...
-    h.emit(turnCompleted(THREAD));
     h.updateState({ connection: connection("degraded") });
-    h.updateState({ connection: connection("online"), lastSyncAt: 2 });
+    h.updateState({ connection: connection("online") });
+    h.emit(approvalRequested(THREAD), true);
+    h.emit(approvalRequested("other"), true);
+    h.emit(approvalResolved("other"), true);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.shown.map((message) => message.body)).toEqual(["Wants to run: npm test"]);
+    h.updateState({ connection: connection("degraded") });
+    h.updateState({ connection: connection("online") });
+    h.emit(approvalRequested(THREAD), true);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.shown).toHaveLength(1);
+  });
 
-    // ...so a summary-only Done after the reconnect must not reuse it.
-    h.emit(threadUpserted(threadSummary(THREAD, { tab: "done", agent_state: "done" })));
+  it("catches a finish from the first refreshed list when the daemon skips the gap", async () => {
+    vi.useFakeTimers();
+    const h = harness({});
+    h.runtime.start();
+    h.updateState({ connection: connection("degraded") });
+    h.updateState({ connection: connection("online") });
+    const threads = { [THREAD]: threadSummary(THREAD, { tab: "done", agent_state: "done" }) };
+    h.updateState({ threads, lastSyncAt: 2 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.shown.map((message) => message.body)).toEqual(["Finished: the turn is done."]);
+  });
 
-    await vi.advanceTimersByTimeAsync(5_000);
-    expect(h.shown).toHaveLength(0);
+  it("stays quiet for saved history at startup or after the journal changes", async () => {
+    vi.useFakeTimers();
+    const h = harness({ connected: false });
+    h.runtime.start();
+    for (const journalId of ["one", "two"]) {
+      h.updateState({ connection: connection("online"), journalId });
+      h.emit(approvalRequested(THREAD), true);
+      h.emit(turnCompleted(THREAD), true);
+      h.emit(threadUpserted(threadSummary(THREAD, { tab: "done", agent_state: "done" })), true);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(h.shown).toEqual([]);
+      h.updateState({ connection: connection("degraded") });
+    }
+  });
+
+  it("keeps each computer's replay boundary separate when another reconnects", async () => {
+    vi.useFakeTimers();
+    const front = scopedThreadId("local", THREAD);
+    const back = scopedThreadId("machine:laptop", THREAD);
+    const sources = [
+      { key: "local", journalId: "one", status: connection().status, lastSyncAt: 1 },
+      { key: "machine:laptop", journalId: "two", status: connection().status, lastSyncAt: 1 },
+    ];
+    const h = harness({
+      threads: { [front]: threadSummary(front), [back]: threadSummary(back) },
+      sources: () => sources,
+    });
+    h.runtime.start();
+    const laptop = sources[1];
+    if (!laptop) throw new Error("missing test computer");
+    laptop.status = "degraded";
+    h.updateState({});
+    laptop.status = "online";
+    h.updateState({});
+    h.emit(approvalRequested(front), true);
+    h.emit(approvalRequested(back), true);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.shown.map((message) => message.key)).toEqual([`thread:${back}`]);
+  });
+
+  it("does not replace a replayed finish with a warm list still showing Working", async () => {
+    vi.useFakeTimers();
+    const h = harness({});
+    h.runtime.start();
+    h.updateState({ connection: connection("degraded") });
+    h.updateState({ connection: connection("online") });
+    h.emit(turnCompleted(THREAD), true);
+    const done = threadSummary(THREAD, { tab: "done", agent_state: "done" });
+    h.emit(threadUpserted(done), true);
+    h.updateState({ lastSyncAt: 2 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    h.updateState({ connection: connection("degraded") });
+    h.updateState({ connection: connection("online") });
+    h.updateState({ threads: { [THREAD]: done }, lastSyncAt: 3 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.shown).toHaveLength(1);
+  });
+
+  it("announces a list-only approval unless the answer arrives before delivery", async () => {
+    vi.useFakeTimers();
+    const h = harness({ threads: { [THREAD]: threadSummary(), other: threadSummary("other") } });
+    h.runtime.start();
+    h.updateState({ connection: connection("degraded") });
+    h.updateState({ connection: connection("online") });
+    const waiting = { agent_state: "awaiting_approval" as const };
+    h.updateState({
+      lastSyncAt: 2,
+      threads: { [THREAD]: threadSummary(THREAD, waiting), other: threadSummary("other", waiting) },
+    });
+    h.emit(approvalResolved(THREAD));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.shown).toMatchObject([{ key: "thread:other", body: "Needs an approval." }]);
   });
 
   it("keeps a seeded Done thread quiet on a summary-only tick", async () => {

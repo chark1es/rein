@@ -351,7 +351,7 @@ export function failedOutcomeDraft(
   return alreadyVisible(draft, options.focus) ? null : draft;
 }
 
-function threadKey(threadId: ThreadId): string {
+export function threadKey(threadId: ThreadId): string {
   return `thread:${threadId}`;
 }
 
@@ -615,7 +615,12 @@ export function dropResolvedApproval(
 ): NotificationQueue {
   const key = threadKey(threadId);
   const pending = queue[key];
-  if (!pending || pending.approvalId !== approvalId) return queue;
+  // A list-only catch-up can say an approval is pending without its id.
+  if (
+    pending?.kind !== "approval" ||
+    (pending.approvalId !== undefined && pending.approvalId !== approvalId)
+  )
+    return queue;
   const next = { ...queue };
   delete next[key];
   return next;
