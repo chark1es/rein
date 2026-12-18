@@ -851,6 +851,50 @@ pub fn same_binary(left: &Path, right: &Path) -> bool {
     canonical(left) == canonical(right)
 }
 
+// --- The login shell's environment (ADR-220) --------------------------------
+
+/// Set to `1` by the launch agent: `reind` then reads the login shell's
+/// `PATH`, locale, CA and agent-socket variables when it starts, because
+/// launchd starts it with none of them. A daemon from a terminal already has
+/// them, and the desktop app passes them to its sidecar itself.
+pub const LOGIN_SHELL_ENV_VAR: &str = "REIN_LOGIN_SHELL_ENV";
+
+/// Adds the login shell's variables to this process's environment when the
+/// service asked for it ([`LOGIN_SHELL_ENV_VAR`]), without replacing any
+/// value already set. Returns a line for the log, which starts later: the
+/// names it set, never their values.
+///
+/// # Safety
+///
+/// Changes the process environment: call it before any other thread exists
+/// (before the async runtime starts). The thread that reads the shell's
+/// output never reads the environment.
+pub unsafe fn apply_login_shell_env() -> Option<String> {
+    if std::env::var_os(LOGIN_SHELL_ENV_VAR).as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return None;
+    }
+    // SAFETY: the caller guarantees no other thread reads the environment.
+    unsafe { std::env::remove_var(LOGIN_SHELL_ENV_VAR) };
+    let vars = match rein_shell_env::login_environment(rein_shell_env::DEFAULT_TIMEOUT) {
+        Ok(vars) => vars,
+        Err(error) => {
+            return Some(format!(
+                "running without the login shell's environment: {error}"
+            ));
+        }
+    };
+    let names: Vec<String> = vars.iter().map(|(name, _)| name.clone()).collect();
+    for (name, value) in vars {
+        // SAFETY: as above.
+        unsafe { std::env::set_var(name, value) };
+    }
+    Some(if names.is_empty() {
+        "the login shell's environment added nothing".to_owned()
+    } else {
+        format!("added the login shell's {}", names.join(", "))
+    })
+}
+
 // --- Restart after a remote update (ADR-095) --------------------------------
 
 /// The exit code a daemon uses after replacing its own binary, so the service
@@ -3685,6 +3729,24 @@ mod tests {
             Some("/opt/price$bin/reind".to_owned())
         );
         assert_eq!(systemd_exec_program("   "), None);
+    }
+
+    #[test]
+    fn the_launch_agent_asks_reind_for_the_login_shells_environment() {
+        // launchd starts agents with a bare PATH and no CA or locale
+        // variables (ADR-220).
+        let rendered = render_launchd_plist(
+            Path::new("/bin/reind"),
+            Path::new("/Users/a/.local/share/rein"),
+            Path::new("/Users/a"),
+        );
+        let environment = launchd_environment(&rendered);
+        assert!(
+            environment
+                .iter()
+                .any(|(key, value)| key == LOGIN_SHELL_ENV_VAR && value == "1"),
+            "{environment:?}"
+        );
     }
 
     #[test]
