@@ -12,6 +12,7 @@ const EXIT_GRACE: Duration = Duration::from_millis(250);
 pub(super) struct Transport {
     pub health: TransportHealth,
     pub pending: Pending,
+    pub stderr: StderrRing,
     failure: watch::Sender<Option<String>>,
     reaped: watch::Sender<bool>,
     exit: watch::Sender<Option<String>>,
@@ -45,10 +46,15 @@ impl Transport {
     pub async fn detail(&self) -> String {
         let mut exit = self.exit.subscribe();
         let _ = timeout(EXIT_GRACE, exit.wait_for(Option::is_some)).await;
-        exit.borrow()
+        if let Some(report) = exit.borrow().clone() {
+            return report;
+        }
+        let message = self
+            .failure
+            .borrow()
             .clone()
-            .or_else(|| self.failure.borrow().clone())
-            .unwrap_or_else(|| "codex app-server closed".into())
+            .unwrap_or_else(|| "codex app-server closed".into());
+        with_stderr(message, &self.stderr.snapshot())
     }
 
     pub fn reaped(&self) -> bool {
@@ -67,7 +73,6 @@ impl Transport {
 pub(super) struct Supervisor {
     pub transport: Transport,
     pub shutting_down: Arc<AtomicBool>,
-    pub stderr: StderrRing,
     pub reader: JoinHandle<()>,
     pub diagnostics: JoinHandle<()>,
     pub writer: JoinHandle<()>,
@@ -105,15 +110,12 @@ impl Supervisor {
         let _ = tokio::join!(self.reader, drain_stderr(&mut self.diagnostics));
         lock(&self.transport.pending).clear();
 
-        let tail = self.stderr.snapshot();
-        let mut message = match status {
+        let tail = self.transport.stderr.snapshot();
+        let message = match status {
             Ok(status) => format!("codex exited with {status}"),
             Err(error) => format!("failed to wait for codex: {error}"),
         };
-        if let Some(summary) = crate::models::stderr_summary(&tail) {
-            message.push_str(": ");
-            message.push_str(&summary);
-        }
+        let message = with_stderr(message, &tail);
         self.transport.exit.send_replace(Some(message.clone()));
         if self.shutting_down.load(Ordering::SeqCst) {
             return;
@@ -131,6 +133,14 @@ impl Supervisor {
             })
             .await;
     }
+}
+
+fn with_stderr(mut message: String, tail: &str) -> String {
+    if let Some(summary) = crate::models::stderr_summary(tail) {
+        message.push_str(": ");
+        message.push_str(&summary);
+    }
+    message
 }
 
 // A broken pipe often precedes a real exit by a few ms. Give Codex

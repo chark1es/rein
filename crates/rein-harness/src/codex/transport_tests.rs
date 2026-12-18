@@ -368,3 +368,17 @@ async fn an_inherited_stdout_does_not_hold_the_stream_open() {
         })
     ));
 }
+
+#[tokio::test]
+async fn startup_includes_redacted_stderr_before_a_slow_exit() {
+    let credential = "sensitive".repeat(3);
+    let err = start(&format!(
+        "echo 'invalid setting token={credential}' >&2; exec 1>&-; exec sleep 30"
+    ))
+    .await
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(err.contains("invalid setting token=[redacted]"), "{err}");
+    assert!(!err.contains(&credential));
+}

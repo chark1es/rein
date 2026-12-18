@@ -266,7 +266,6 @@ impl Harness for CodexHarness {
         let shared = Arc::new(Mutex::new(SharedState::new()));
         let transport = Transport::default();
         let approvals = Arc::new(Mutex::new(HashMap::new()));
-        let stderr_ring = crate::claude_code::process::StderrRing::new();
         let shutting_down = Arc::new(AtomicBool::new(false));
         let interrupt_requested = Arc::new(AtomicBool::new(false));
         // `thread/sample` is Codex 0.165's (ADR-143); an older app-server
@@ -289,9 +288,8 @@ impl Harness for CodexHarness {
         let supervisor = transport::Supervisor {
             transport: transport.clone(),
             shutting_down: shutting_down.clone(),
-            stderr: stderr_ring.clone(),
             reader,
-            diagnostics: spawn_stderr_reader(stderr, stderr_ring.clone()),
+            diagnostics: spawn_stderr_reader(stderr, transport.stderr.clone()),
             writer: spawn_stdin_writer(stdin, stdin_rx, transport.clone()),
             events: events_tx,
         };
@@ -305,7 +303,6 @@ impl Harness for CodexHarness {
             pid,
             shutting_down,
             interrupt_requested,
-            stderr: stderr_ring,
             shared,
             transport,
             approvals,
@@ -346,7 +343,6 @@ pub struct CodexSession {
     pid: u32,
     shutting_down: Arc<AtomicBool>,
     interrupt_requested: Arc<AtomicBool>,
-    stderr: crate::claude_code::process::StderrRing,
     shared: Arc<Mutex<SharedState>>,
     transport: Transport,
     approvals: Approvals,
@@ -482,7 +478,7 @@ impl CodexSession {
 
     /// The tail of the child's stderr, for error surfaces.
     pub fn stderr_tail(&self) -> String {
-        crate::models::stderr_summary(&self.stderr.snapshot()).unwrap_or_default()
+        crate::models::stderr_summary(&self.transport.stderr.snapshot()).unwrap_or_default()
     }
 
     /// The child's process id (also its process-group id on Unix).
@@ -2221,7 +2217,6 @@ mod tests {
             pid: 0,
             shutting_down: Arc::new(AtomicBool::new(false)),
             interrupt_requested: Arc::new(AtomicBool::new(false)),
-            stderr: crate::claude_code::process::StderrRing::new(),
             shared: Arc::new(Mutex::new({
                 let mut shared = SharedState::new();
                 // A live session id and turn so the steer reaches the write.
