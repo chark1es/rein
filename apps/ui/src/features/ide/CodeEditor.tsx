@@ -1,4 +1,10 @@
-import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
+import {
+  defaultKeymap,
+  history,
+  historyField,
+  historyKeymap,
+  indentWithTab,
+} from "@codemirror/commands";
 import {
   bracketMatching,
   indentOnInput,
@@ -6,7 +12,14 @@ import {
   type LanguageSupport,
 } from "@codemirror/language";
 import { languages } from "@codemirror/language-data";
-import { Compartment, EditorState, Prec } from "@codemirror/state";
+import {
+  Compartment,
+  EditorSelection,
+  EditorState,
+  type Extension,
+  Prec,
+  type StateEffect,
+} from "@codemirror/state";
 import {
   drawSelection,
   dropCursor,
@@ -17,54 +30,80 @@ import {
   keymap,
   lineNumbers,
 } from "@codemirror/view";
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 
+import { normalizeLineEndings } from "./lineEndings";
 import { reinEditorTheme, reinHighlighting } from "./theme";
 
 export type CursorPosition = { line: number; column: number };
 
+/** One tab's document, selection, undo history and scroll position. */
+export type EditorSnapshot = { json: { doc: string }; scroll: StateEffect<unknown> };
+
+/** Each tab's kept editor state, by `documentKey`. */
+export type EditorSnapshots = Map<string, EditorSnapshot>;
+
 type CodeEditorProps = {
   path: string;
+  /**
+   * The buffer's identity when a path alone is not unique (the same path in
+   * another workspace). Defaults to `path`.
+   */
+  documentKey?: string;
+  /**
+   * Where each tab's state waits while another tab is shown. The pane owns it,
+   * so history survives the editor unmounting behind a loading skeleton.
+   */
+  snapshots?: EditorSnapshots;
   content: string;
   readOnly: boolean;
   revealLine: number | null;
   revealNonce: number;
+  /** The editor's text. Line breaks are always `\n`; the tab restores the file's own. */
   onChange: (content: string) => void;
   onSave: () => void;
   onCursor: (position: CursorPosition) => void;
 };
 
-/** Applies one LanguageDescription to the language compartment. */
-async function loadLanguage(
-  view: EditorView,
-  compartment: Compartment,
-  path: string,
-): Promise<() => void> {
+/** Reported texts kept while the tab catches up; it renders each keystroke at once. */
+const MAX_PENDING_ECHOES = 16;
+
+// A language package loads once per app session; a tab opened later with the
+// same language gets it at once rather than after a flash of plain text.
+const loadedLanguages = new Map<string, LanguageSupport>();
+
+function languageDescription(path: string): LanguageDescription | null {
   const name = path.split("/").at(-1) ?? path;
-  const description = LanguageDescription.matchFilename(languages, name);
-  if (!description) return () => undefined;
-  let support: LanguageSupport | null = null;
-  try {
-    support = await description.load();
-  } catch {
-    // A missing language package is not an editor failure: plain text works.
-    return () => undefined;
-  }
-  view.dispatch({ effects: compartment.reconfigure(support) });
-  return () => undefined;
+  return LanguageDescription.matchFilename(languages, name);
+}
+
+function cursorOf(state: EditorState): CursorPosition {
+  const head = state.selection.main.head;
+  const line = state.doc.lineAt(head);
+  return { line: line.number, column: head - line.from + 1 };
 }
 
 /**
  * The CodeMirror 6 surface.
  *
- * One editor instance, reconfigured per tab: the language loads lazily from
- * `@codemirror/language-data` on the path's extension, so the initial bundle
- * only carries the editor core. The buffer itself lives in the tab state, not
- * here, which keeps saves optimistic and survives remounts.
+ * One editor view, and one `EditorState` per tab, so each tab has its own undo
+ * history. Text that comes from outside the editor (opening a file, a reload
+ * after an agent's edit, "take theirs") starts a fresh state and is never an
+ * undo step. Undo can only take back what the person typed in that tab: never
+ * another file's text, an empty buffer, or text the file no longer holds,
+ * which Save would otherwise write over the file with no conflict.
+ *
+ * The editor holds and reports LF text; the tab maps it back onto the file's
+ * own line endings (`lineEndings.ts`). The buffer itself lives in the tab
+ * state, not here, which keeps saves optimistic and survives remounts. The
+ * language loads lazily from `@codemirror/language-data` on the path's
+ * extension, so the initial bundle only carries the editor core.
  */
 export function CodeEditor({
   path,
+  documentKey,
+  snapshots,
   content,
   readOnly,
   revealLine,
@@ -87,92 +126,196 @@ export function CodeEditor({
   callbacks.current = { onChange, onSave, onCursor };
   const contentRef = useRef(content);
   contentRef.current = content;
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
+  const pathRef = useRef(path);
+  pathRef.current = path;
+  const key = documentKey ?? path;
+  const keyRef = useRef(key);
+  keyRef.current = key;
+  const ownSnapshots = useRef<EditorSnapshots>(new Map());
+  const snapshotsRef = useRef(snapshots ?? ownSnapshots.current);
+  snapshotsRef.current = snapshots ?? ownSnapshots.current;
+  /**
+   * The buffer on screen, and the texts the editor reported for it that the
+   * tab has not yet rendered back. A `content` among them is the editor's own
+   * echo, perhaps a keystroke behind, and never a reload.
+   */
+  const shown = useRef<{ key: string; reported: string[] } | null>(null);
+
+  const extensions = useCallback((): Extension[] => {
+    const description = languageDescription(pathRef.current);
+    const support = description ? loadedLanguages.get(description.name) : undefined;
+    return [
+      lineNumbers(),
+      highlightActiveLineGutter(),
+      highlightSpecialChars(),
+      history(),
+      drawSelection(),
+      dropCursor(),
+      indentOnInput(),
+      bracketMatching(),
+      highlightActiveLine(),
+      reinEditorTheme,
+      reinHighlighting,
+      EditorView.lineWrapping,
+      language.current.of(support ?? []),
+      readOnlyCompartment.current.of(EditorState.readOnly.of(readOnlyRef.current)),
+      Prec.highest(
+        keymap.of([
+          {
+            key: "Mod-s",
+            preventDefault: true,
+            run: () => {
+              callbacks.current.onSave();
+              return true;
+            },
+          },
+        ]),
+      ),
+      keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
+      EditorView.updateListener.of((update) => {
+        if (update.docChanged) {
+          const text = update.state.doc.toString();
+          const reported = shown.current?.reported;
+          if (reported) {
+            reported.push(text);
+            if (reported.length > MAX_PENDING_ECHOES) reported.shift();
+          }
+          callbacks.current.onChange(text);
+        }
+        if (update.selectionSet || update.docChanged) {
+          callbacks.current.onCursor(cursorOf(update.state));
+        }
+      }),
+      labelCompartment.current.of(
+        EditorView.contentAttributes.of({ "aria-label": labelRef.current }),
+      ),
+      EditorView.contentAttributes.of({
+        "aria-multiline": "true",
+        spellcheck: "false",
+        autocapitalize: "off",
+      }),
+    ];
+  }, []);
+
+  /**
+   * The state to show for a buffer holding `doc`: the tab's kept state when it
+   * still holds exactly that text, else a fresh one with nothing to undo.
+   */
+  const stateFor = useCallback(
+    (
+      documentId: string,
+      doc: string,
+    ): { state: EditorState; scroll: StateEffect<unknown> | null } => {
+      const snapshot = snapshotsRef.current.get(documentId);
+      snapshotsRef.current.delete(documentId);
+      if (snapshot && snapshot.json.doc === doc) {
+        try {
+          const state = EditorState.fromJSON(
+            snapshot.json,
+            { extensions: extensions() },
+            { history: historyField },
+          );
+          return { state, scroll: snapshot.scroll };
+        } catch {
+          // A snapshot that no longer parses only costs its history.
+        }
+      }
+      return { state: EditorState.create({ doc, extensions: extensions() }), scroll: null };
+    },
+    [extensions],
+  );
+
+  /** Keeps the shown tab's state for when it comes back. */
+  const keep = useCallback((instance: EditorView) => {
+    const current = shown.current;
+    if (!current) return;
+    snapshotsRef.current.set(current.key, {
+      json: instance.state.toJSON({ history: historyField }),
+      scroll: instance.scrollSnapshot(),
+    });
+  }, []);
+
+  /** Applies the path's language once its package loads, if the tab is still shown. */
+  const applyLanguage = useCallback((instance: EditorView, forKey: string, forPath: string) => {
+    const description = languageDescription(forPath);
+    if (!description) return;
+    if (loadedLanguages.has(description.name)) return;
+    description.load().then(
+      (support) => {
+        loadedLanguages.set(description.name, support);
+        if (view.current !== instance || shown.current?.key !== forKey) return;
+        instance.dispatch({ effects: language.current.reconfigure(support) });
+      },
+      () => {
+        // A missing language package is not an editor failure: plain text works.
+      },
+    );
+  }, []);
 
   useEffect(() => {
     const parent = host.current;
     if (!parent) return;
-
-    const state = EditorState.create({
-      doc: "",
-      extensions: [
-        lineNumbers(),
-        highlightActiveLineGutter(),
-        highlightSpecialChars(),
-        history(),
-        drawSelection(),
-        dropCursor(),
-        indentOnInput(),
-        bracketMatching(),
-        highlightActiveLine(),
-        reinEditorTheme,
-        reinHighlighting,
-        EditorView.lineWrapping,
-        language.current.of([]),
-        readOnlyCompartment.current.of(EditorState.readOnly.of(true)),
-        Prec.highest(
-          keymap.of([
-            {
-              key: "Mod-s",
-              preventDefault: true,
-              run: () => {
-                callbacks.current.onSave();
-                return true;
-              },
-            },
-          ]),
-        ),
-        keymap.of([...defaultKeymap, ...historyKeymap, indentWithTab]),
-        EditorView.updateListener.of((update) => {
-          if (update.docChanged) callbacks.current.onChange(update.state.doc.toString());
-          if (update.selectionSet || update.docChanged) {
-            const head = update.state.selection.main.head;
-            const line = update.state.doc.lineAt(head);
-            callbacks.current.onCursor({
-              line: line.number,
-              column: head - line.from + 1,
-            });
-          }
-        }),
-        labelCompartment.current.of(
-          EditorView.contentAttributes.of({ "aria-label": labelRef.current }),
-        ),
-        EditorView.contentAttributes.of({
-          "aria-multiline": "true",
-          spellcheck: "false",
-          autocapitalize: "off",
-        }),
-      ],
-    });
-
+    const doc = normalizeLineEndings(contentRef.current);
+    const { state, scroll } = stateFor(keyRef.current, doc);
     const instance = new EditorView({ state, parent });
     view.current = instance;
+    shown.current = { key: keyRef.current, reported: [] };
+    if (scroll) instance.dispatch({ effects: scroll });
+    applyLanguage(instance, keyRef.current, pathRef.current);
     return () => {
+      keep(instance);
       instance.destroy();
       view.current = null;
+      shown.current = null;
     };
-  }, []);
+  }, [stateFor, keep, applyLanguage]);
 
-  // Swap the document when the active tab changes. `path` is the identity of
-  // the buffer; content sync below handles reloads within the same tab.
+  // Swap the buffer when the active tab changes: keep the old tab's state and
+  // show the new tab's own.
   useEffect(() => {
     const instance = view.current;
-    if (!instance) return;
-    const next = contentRef.current;
-    if (instance.state.doc.toString() !== next) {
-      instance.dispatch({
-        changes: { from: 0, to: instance.state.doc.length, insert: next },
-      });
+    if (!instance || shown.current?.key === key) return;
+    keep(instance);
+    const doc = normalizeLineEndings(contentRef.current);
+    const { state, scroll } = stateFor(key, doc);
+    instance.setState(state);
+    shown.current = { key, reported: [] };
+    if (scroll) instance.dispatch({ effects: scroll });
+    callbacks.current.onCursor(cursorOf(state));
+    applyLanguage(instance, key, pathRef.current);
+  }, [key, stateFor, keep, applyLanguage]);
+
+  // New text for the same tab from outside the editor: a reload from disk or
+  // "take theirs". It replaces the buffer with a fresh history, so Undo cannot
+  // walk back past it, and it is not reported as an edit.
+  useEffect(() => {
+    const instance = view.current;
+    const current = shown.current;
+    if (!instance || !current) return;
+    const doc = normalizeLineEndings(content);
+    const echo = current.reported.lastIndexOf(doc);
+    if (echo >= 0) {
+      current.reported.splice(0, echo + 1);
+      return;
     }
-    void loadLanguage(instance, language.current, path);
-  }, [path]);
-
-  useEffect(() => {
-    const instance = view.current;
-    if (!instance) return;
-    const current = instance.state.doc.toString();
-    if (current === content) return;
-    instance.dispatch({ changes: { from: 0, to: current.length, insert: content } });
-  }, [content]);
+    if (doc === instance.state.doc.toString()) {
+      current.reported.length = 0;
+      return;
+    }
+    const scroll = instance.scrollSnapshot();
+    const head = Math.min(instance.state.selection.main.head, doc.length);
+    const state = EditorState.create({
+      doc,
+      selection: EditorSelection.cursor(head),
+      extensions: extensions(),
+    });
+    instance.setState(state);
+    current.reported.length = 0;
+    instance.dispatch({ effects: scroll });
+    callbacks.current.onCursor(cursorOf(state));
+  }, [content, extensions]);
 
   useEffect(() => {
     view.current?.dispatch({

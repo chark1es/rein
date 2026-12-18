@@ -1,0 +1,208 @@
+// @vitest-environment jsdom
+// The real CodeMirror surface: what Undo can and cannot bring back, and what
+// the editor reports to the tab. A wrong answer here is a wrong file on disk.
+
+import { EditorView } from "@codemirror/view";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { ensureNamespaces } from "@/lib/i18n";
+
+import { CodeEditor, type EditorSnapshots } from "./CodeEditor";
+
+await ensureNamespaces(["ide"]);
+
+beforeAll(() => {
+  // jsdom has no layout; CodeMirror measures through these.
+  const rect = { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 };
+  Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
+  Range.prototype.getBoundingClientRect = () => ({ ...rect, toJSON: () => rect }) as DOMRect;
+  Element.prototype.getClientRects = () => [] as unknown as DOMRectList;
+});
+
+afterEach(() => cleanup());
+
+type Props = {
+  path: string;
+  content: string;
+  documentKey?: string;
+  snapshots?: EditorSnapshots;
+  onChange?: (content: string) => void;
+};
+
+function editor(props: Props) {
+  return (
+    <CodeEditor
+      path={props.path}
+      {...(props.documentKey === undefined ? {} : { documentKey: props.documentKey })}
+      {...(props.snapshots === undefined ? {} : { snapshots: props.snapshots })}
+      content={props.content}
+      readOnly={false}
+      revealLine={null}
+      revealNonce={0}
+      onChange={props.onChange ?? (() => undefined)}
+      onSave={() => undefined}
+      onCursor={() => undefined}
+    />
+  );
+}
+
+function view(container: HTMLElement): EditorView {
+  const element = container.querySelector(".cm-editor");
+  const found = element ? EditorView.findFromDOM(element as HTMLElement) : null;
+  if (!found) throw new Error("no editor");
+  return found;
+}
+
+function text(container: HTMLElement): string {
+  return view(container).state.doc.toString();
+}
+
+/** Ctrl+Z, as the person presses it. */
+function undoKey(container: HTMLElement): void {
+  act(() => {
+    fireEvent.keyDown(view(container).contentDOM, { key: "z", code: "KeyZ", ctrlKey: true });
+  });
+}
+
+/** Typing at the end of the buffer, recorded in history like a keystroke. */
+function type(container: HTMLElement, insert: string): void {
+  const instance = view(container);
+  act(() => {
+    instance.dispatch({
+      changes: { from: instance.state.doc.length, insert },
+      userEvent: "input.type",
+    });
+  });
+}
+
+describe("Undo never reaches past a load", () => {
+  it("keeps a just-opened file as it is", () => {
+    const onChange = vi.fn();
+    const { container } = render(editor({ path: "a.ts", content: "alpha\n", onChange }));
+    expect(text(container)).toBe("alpha\n");
+    undoKey(container);
+    expect(text(container)).toBe("alpha\n");
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("never brings another tab's text into the tab switched to", () => {
+    const onChange = vi.fn();
+    const { container, rerender } = render(editor({ path: "a.ts", content: "alpha\n", onChange }));
+    rerender(editor({ path: "b.ts", content: "beta\n", onChange }));
+    expect(text(container)).toBe("beta\n");
+    undoKey(container);
+    expect(text(container)).toBe("beta\n");
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("keeps each tab's own edits undoable after switching away and back", () => {
+    const onChange = vi.fn();
+    const { container, rerender } = render(editor({ path: "a.ts", content: "alpha\n", onChange }));
+    type(container, "A");
+    rerender(editor({ path: "a.ts", content: "alpha\nA", onChange }));
+    rerender(editor({ path: "b.ts", content: "beta\n", onChange }));
+    undoKey(container);
+    expect(text(container)).toBe("beta\n");
+    rerender(editor({ path: "a.ts", content: "alpha\nA", onChange }));
+    undoKey(container);
+    expect(text(container)).toBe("alpha\n");
+    expect(onChange).toHaveBeenLastCalledWith("alpha\n");
+  });
+
+  it("keeps a tab's history over a remount when the pane holds the snapshots", () => {
+    const snapshots: EditorSnapshots = new Map();
+    const onChange = vi.fn();
+    const first = render(editor({ path: "a.ts", content: "alpha\n", snapshots, onChange }));
+    type(first.container, "A");
+    first.rerender(editor({ path: "a.ts", content: "alpha\nA", snapshots, onChange }));
+    // The pane shows a skeleton while another file loads, which unmounts the editor.
+    first.unmount();
+    const second = render(editor({ path: "a.ts", content: "alpha\nA", snapshots, onChange }));
+    undoKey(second.container);
+    expect(text(second.container)).toBe("alpha\n");
+  });
+
+  it("does not restore one workspace's history into a same-named file in another", () => {
+    const snapshots: EditorSnapshots = new Map();
+    const onChange = vi.fn();
+    const { container, rerender } = render(
+      editor({ path: "a.ts", documentKey: "w1\u0000a.ts", content: "same\n", snapshots, onChange }),
+    );
+    type(container, "X");
+    rerender(
+      editor({
+        path: "a.ts",
+        documentKey: "w1\u0000a.ts",
+        content: "same\nX",
+        snapshots,
+        onChange,
+      }),
+    );
+    rerender(
+      editor({
+        path: "a.ts",
+        documentKey: "w2\u0000a.ts",
+        content: "same\nX",
+        snapshots,
+        onChange,
+      }),
+    );
+    onChange.mockClear();
+    undoKey(container);
+    expect(text(container)).toBe("same\nX");
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("starts a new history when the file is reloaded or the person takes theirs", () => {
+    const onChange = vi.fn();
+    const { container, rerender } = render(editor({ path: "a.ts", content: "mine\n", onChange }));
+    type(container, "edit");
+    rerender(editor({ path: "a.ts", content: "mine\nedit", onChange }));
+    onChange.mockClear();
+    // "Take theirs", or a reload after an agent's edit: the text comes from disk.
+    rerender(editor({ path: "a.ts", content: "theirs\n", onChange }));
+    expect(text(container)).toBe("theirs\n");
+    expect(onChange).not.toHaveBeenCalled();
+    undoKey(container);
+    undoKey(container);
+    expect(text(container)).toBe("theirs\n");
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("does not treat its own late echo as a reload", () => {
+    const onChange = vi.fn();
+    const { container, rerender } = render(editor({ path: "a.ts", content: "a", onChange }));
+    type(container, "b");
+    type(container, "c");
+    // The tab re-renders with the first keystroke's text after the second landed.
+    rerender(editor({ path: "a.ts", content: "ab", onChange }));
+    expect(text(container)).toBe("abc");
+    rerender(editor({ path: "a.ts", content: "abc", onChange }));
+    undoKey(container);
+    expect(text(container)).toBe("a");
+  });
+});
+
+describe("line endings", () => {
+  it("opens a CRLF file without reporting an edit", () => {
+    const onChange = vi.fn();
+    const { container, rerender } = render(
+      editor({ path: "a.bat", content: "a\r\nb\r\n", onChange }),
+    );
+    rerender(editor({ path: "a.bat", content: "a\r\nb\r\n", onChange }));
+    rerender(editor({ path: "b.bat", content: "c\r\n", onChange }));
+    rerender(editor({ path: "b.bat", content: "d\r\n", onChange }));
+    expect(text(container)).toBe("d\n");
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("does not reload a CRLF tab whose text the tab already holds", () => {
+    const onChange = vi.fn();
+    const { container, rerender } = render(editor({ path: "a.bat", content: "a\r\n", onChange }));
+    type(container, "b");
+    // The tab maps the edit back onto CRLF before it renders again.
+    rerender(editor({ path: "a.bat", content: "a\r\nb", onChange }));
+    undoKey(container);
+    expect(text(container)).toBe("a\n");
+  });
+});

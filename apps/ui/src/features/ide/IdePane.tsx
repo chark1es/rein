@@ -57,7 +57,7 @@ import {
 import { latestRealTurn } from "@/lib/store/projection";
 import { activeThread } from "@/lib/thread-selection";
 import { cn } from "@/lib/utils";
-import { CodeEditor, type CursorPosition } from "./CodeEditor";
+import { CodeEditor, type CursorPosition, type EditorSnapshots } from "./CodeEditor";
 import { DiffView } from "./DiffView";
 import { computeDiff } from "./diff";
 import { languageLabel } from "./language";
@@ -162,6 +162,19 @@ export function IdePane() {
   const pendingIdeLine = useApp((store) => store.ui.pendingIdeLine ?? null);
   const openFile = session.openFile;
   const ideActivePath = active?.path ?? null;
+
+  // Each open tab's editor state (its own undo history), kept here so it
+  // survives the editor unmounting while another file loads. A path is only
+  // unique inside one workspace.
+  const editorSnapshots = useRef<EditorSnapshots>(new Map());
+  const editorKeyPrefix = `${state.workspaceKey ?? ""}\u0000`;
+  const openEditorKeys = state.tabs.tabs.map((tab) => `${editorKeyPrefix}${tab.path}`).join("\n");
+  useEffect(() => {
+    const open = new Set(openEditorKeys.split("\n"));
+    for (const key of editorSnapshots.current.keys()) {
+      if (!open.has(key)) editorSnapshots.current.delete(key);
+    }
+  }, [openEditorKeys]);
 
   // A click in the panel's Files tab asks the IDE to open that file; the IDE
   // consumes the request here so the panel never needs the editor's state.
@@ -455,6 +468,8 @@ export function IdePane() {
     return (
       <CodeEditor
         path={active.path}
+        documentKey={`${editorKeyPrefix}${active.path}`}
+        snapshots={editorSnapshots.current}
         content={active.content}
         readOnly={readOnly}
         revealLine={active.revealLine}
