@@ -14,7 +14,8 @@ All notable changes to rein are recorded here. The format follows
 - **Agents get your login shell's environment.** When rein is opened from the Dock, Finder or a
   launcher, or runs as a launchd service, agents now see the `PATH`, language, certificate bundle
   and SSH agent variables from your shell's startup files, so nvm or Homebrew tools, corporate CAs
-  and 1Password or Secretive SSH agents work. Nothing you set explicitly is replaced; set
+  and an SSH agent your shell sets up (1Password, Secretive) work; on macOS the shell's agent takes
+  the place of the system's default one. Nothing you set explicitly is replaced; set
   `REIN_NO_SHELL_ENV=1` to turn it off (ADR-220).
 - **A window whose page crashed comes back by itself** on Windows, Linux and macOS, waiting longer
   and showing a short note if it keeps crashing (ADR-220).

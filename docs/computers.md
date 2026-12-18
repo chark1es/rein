@@ -29,8 +29,11 @@ a newer one.
 Agents the daemon runs get your login shell's `PATH`, language, certificate bundle
 (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, …) and `SSH_AUTH_SOCK`, read once from `$SHELL` when the
 app starts, even when rein was opened from the Dock, Finder or a launcher. The shell's `PATH`
-entries come first and nothing already set is replaced. A launchd service (`reind service
-install`) does the same at start. Set `REIN_NO_SHELL_ENV=1` to turn it off.
+entries come first (unless your `PATH` already has them all, as in a terminal with a virtualenv)
+and nothing already set is replaced. On macOS every app gets a default SSH agent socket from the
+system; an agent your shell sets up (1Password, Secretive) takes its place. The first start waits
+up to about five seconds for a slow shell. A launchd service (`reind service install`) does the
+same at start. Set `REIN_NO_SHELL_ENV=1` to turn it off.
 
 If the window's page crashes, it reloads after a second; if it keeps crashing, it waits up to a
 minute between reloads and shows a short note meanwhile.
