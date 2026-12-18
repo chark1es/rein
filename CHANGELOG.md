@@ -74,6 +74,13 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Windows CI no longer fails at random on the resource-limit tests.** The CPU cap test
+  measured the worker's whole life, including the burst Windows allows a new job before it
+  enforces the cap, so it sometimes read 0.34 cores for a 0.25-core cap. It now measures a
+  two-second window after that burst, inside a 1-core parent so a broken cap reads 0.5 or more.
+  The Playwright test starts Chrome once with no limits before the run inside a thread's jobs, so
+  a cold Chrome start on a fresh runner no longer hits a 15 s launch timeout; it now prints how
+  long each step took.
 - **The model picker stays open after you choose a model.** You can adjust reasoning or speed
   right away, or try another model. If you choose several in quick succession, rein keeps your
   last choice and waits for the computer to accept it before applying your reasoning or speed
