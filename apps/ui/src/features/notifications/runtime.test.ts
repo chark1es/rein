@@ -472,6 +472,24 @@ describe("notification runtime wiring", () => {
     expect(h.shown.map((message) => message.body)).toEqual(["Needs an approval."]);
   });
 
+  it("silently replaces cached Working with the first live Done list for each journal", async () => {
+    vi.useFakeTimers();
+    const h = harness({ connected: false });
+    h.runtime.start();
+    let lastSyncAt = 1;
+    for (const journalId of ["first", "second"]) {
+      h.updateState({ connection: connection("online"), journalId });
+      const done = threadSummary(THREAD, { tab: "done", agent_state: "done" });
+      h.updateState({ threads: { [THREAD]: done }, lastSyncAt: ++lastSyncAt });
+      h.updateState({ connection: connection("degraded") });
+      h.updateState({ connection: connection("online") });
+      h.updateState({ threads: { [THREAD]: done }, lastSyncAt: ++lastSyncAt });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(h.shown).toEqual([]);
+      h.updateState({ connection: connection("degraded"), threads: { [THREAD]: threadSummary() } });
+    }
+  });
+
   it("alerts for a missed approval once, unless the replay also resolved it", async () => {
     vi.useFakeTimers();
     const h = harness({});

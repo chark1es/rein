@@ -40,7 +40,8 @@ the same journal reconnects, a completion or approval in the gap can alert once.
 answered during the gap stays quiet. If the daemon skips a long replay, the first refreshed
 list can still show that a known thread finished or started waiting for approval. That list
 has no approval text, so the alert just says an approval is needed. The first connection to
-a computer and a replacement journal start fresh. Saved history stays quiet.
+a computer and a replacement journal start fresh. The first live list silently replaces
+saved rows while keeping any newer summaries the app already heard from the daemon.
 
 A turn counts as finished when the summary's `working` goes from true to false after the
 daemon's 2-second grace and no turn is left running. A pinned thread can finish too. During

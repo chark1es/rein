@@ -719,7 +719,7 @@ export class NotificationRuntime {
           journalId,
           online: true,
           resumed: false,
-          awaitingList: false,
+          awaitingList: true,
           lastSyncAt,
         });
         continue;
@@ -733,7 +733,16 @@ export class NotificationRuntime {
         session.awaitingList = false;
         // A warm resume advances lastSyncAt without replacing the map. Its
         // on-screen rows can still be a frame behind the replay just heard.
-        if (this.seededFrom !== this.deps.state().threads) this.catchUpList(key);
+        if (this.seededFrom !== this.deps.state().threads) {
+          if (session.resumed) this.catchUpList(key);
+          else {
+            // The first live list replaces any saved rows silently. seedListed
+            // runs next and leaves newer summaries in streamed in charge.
+            for (const id of this.listed.keys()) {
+              if (splitThreadId(id).machine === key) this.listed.delete(id);
+            }
+          }
+        }
       }
       session.lastSyncAt = lastSyncAt;
     }
