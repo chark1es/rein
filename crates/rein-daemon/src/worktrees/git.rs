@@ -812,15 +812,18 @@ pub(crate) fn lock_failure(stderr: &str) -> Option<HeldLock> {
     stderr.lines().find_map(lock_in_line)
 }
 
-/// [`lock_failure`] for git's first line only.
+/// [`lock_failure`] for git's first line only, after any `hint:` advice.
 ///
 /// A command that runs hooks (`commit`, `push`) prints their output before its
 /// own error, and a hook that itself tripped over a lock (often the very lock
-/// its parent git holds) is the hook's failure, not a lock to wait out.
+/// its parent git holds) is the hook's failure, not a lock to wait out. Git
+/// can print advice before refusing: git 2.56 warns that the grafts file
+/// [`sanitize`] points at is deprecated on every run.
 pub(crate) fn leading_lock_failure(stderr: &str) -> Option<HeldLock> {
     stderr
         .lines()
-        .find(|line| !line.trim().is_empty())
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("hint:"))
         .and_then(lock_in_line)
 }
 
@@ -3663,6 +3666,11 @@ mod lock_and_network_tests {
         let died = (exited(128), Vec::new(), index.clone());
         assert!(died_on_lock(&died).is_some());
         assert!(died_on_index_lock(&died).is_some());
+        // Git 2.56 gives advice about the grafts file first.
+        let mut advised =
+            b"hint: Support for <GIT_DIR>/info/grafts is deprecated\nhint:\n".to_vec();
+        advised.extend_from_slice(&index);
+        assert!(died_on_index_lock(&(exited(128), Vec::new(), advised)).is_some());
         // A failing hook makes commit and push exit 1, whatever it printed
         // first: neither retried nor reported as a lock.
         for stderr in [index, config.clone()] {
