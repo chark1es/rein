@@ -10,8 +10,12 @@
  * - `ABCD-EFGH` — the 8-character code shown under a rein-connect QR
  *   (`remoteStore.pairByCode`, which needs rein-connect sign-in);
  * - `rein://connect?daemon=&token=` — a daemon URL and access token, accepted
- *   from this screen in debug builds only. Release builds still take it as a
- *   deep link, which is how `scripts/mobile-android.sh run` launches.
+ *   in debug builds only, from this screen or as the deep link
+ *   `scripts/mobile-android.sh run` launches its debug APK with.
+ *
+ * A pairing link opened from outside the app (a deep link) is not acted on
+ * here directly: it is offered first (`lib/platform/linkOffer.ts`, ADR-230),
+ * and only the person's yes hands it to `applyAddInput`.
  *
  * `readAddInput` classifies, with the decoders the pairing itself uses for
  * the shapes it can check without the network; `applyAddInput` acts on the
@@ -23,12 +27,13 @@ import { isDemoMode } from "@/features/demo/demoMode";
 import { forgetDirectPairing, pinnedDaemonKey } from "@/lib/client/secure";
 import { i18n } from "@/lib/i18n";
 import { isAppProtocol } from "@/lib/legacy";
+import { dismissLinkOffer } from "@/lib/platform/linkOffer";
 import { commitPairing, normaliseDaemon, readDirectLink } from "@/lib/platform/mobile";
 import { parsePairingUrl as classifyPairingUrl } from "@/lib/platform/pairingUrl";
 import { DEV_CONNECT } from "@/lib/platform/phoneStart";
 import { setSecret } from "@/lib/platform/secrets";
 import { replaceRoute } from "@/lib/router";
-import { navigate, pushToast } from "@/lib/store/appStore";
+import { navigate } from "@/lib/store/appStore";
 import { forgetSavedTarget } from "@/lib/store/cache/instance";
 import { formatShortCode, isCompleteShortCode } from "./pairingScopes";
 import { pairByCode, pairMachine, parseConnectPairing, restartOnOwnWayIn } from "./remoteStore";
@@ -123,31 +128,13 @@ export async function adoptDirectPairing(raw: string): Promise<void> {
   const replaced = pinnedDaemonKey();
   if (replaced !== null) await forgetSavedTarget(`paired:${replaced}`);
   await setSecret(DIRECT_PAIRING_KEY, link.raw);
+  // A link offered earlier was measured against the computer this replaces:
+  // it goes, rather than later replacing this one under an old description.
+  dismissLinkOffer();
   // The pairing comes to the front on a client rebuilt to read it, which
   // selects Noise; the account's computers stay connected (ADR-115).
   restartOnOwnWayIn();
   handOffHome();
-}
-
-/**
- * A direct pairing link opened while the app runs (`rein-deep-link`) comes
- * through the same hand-off as one scanned on Add a computer, and says why
- * when it cannot be used. Returns the unsubscribe.
- */
-export function watchDirectPairLinks(): () => void {
-  const onLink = (event: Event) => {
-    const raw = (event as CustomEvent<unknown>).detail;
-    if (typeof raw !== "string") return;
-    void adoptDirectPairing(raw).catch((error: unknown) => {
-      pushToast({
-        variant: "error",
-        title: i18n.t("shell:pairingLinkErrors.linkFailed"),
-        description: error instanceof Error ? error.message : String(error),
-      });
-    });
-  };
-  window.addEventListener("rein-direct-pair", onLink);
-  return () => window.removeEventListener("rein-direct-pair", onLink);
 }
 
 /**

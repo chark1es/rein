@@ -3418,6 +3418,7 @@ dependencies = [
  "objc2-web-kit",
  "png",
  "rein-port-forward",
+ "rein-shell-env",
  "semver",
  "serde",
  "serde_json",
@@ -3435,6 +3436,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+ "webkit2gtk",
  "webview2-com",
  "windows",
  "windows-sys 0.61.2",
@@ -3443,6 +3445,13 @@ dependencies = [
 [[package]]
 name = "rein-port-forward"
 version = "2.7.0"
+
+[[package]]
+name = "rein-shell-env"
+version = "2.7.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "reqwest"

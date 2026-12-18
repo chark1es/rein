@@ -14557,3 +14557,144 @@ sent whole and could close the paired session with every thread on it.
   sequence. The viewer sends it after that output and waits for an outbound
   slot like any frame, so a full queue cannot drop it. The UI waits for all
   parts of the history before showing the exit line or enabling input.
+
+## ADR-220: The desktop supervises its local daemon, gives it the login shell's environment, and recovers a crashed page
+
+**Status:** Accepted (2026-12-17). Extends ADR-001/ADR-019 (the bundled sidecar), ADR-099
+(takeover of leftovers), ADR-127 (shell log) and ADR-178 (the `Ready` control line). Ports
+t3code #26247, #5526, #54691, #28556, #972, #19604, #4213, #35245, #37240 and #20300.
+
+**Problem.** Once the desktop's `reind` sidecar had started, nothing watched it: a crash, an
+out-of-memory kill or a stop from Activity Monitor left the app "reconnecting" until rein was quit
+and opened again. The three start attempts were for the shell's whole life, so after a frozen
+leftover made them fail, replacing that leftover started nothing. A daemon that could not open data
+a newer rein wrote was retried as if transient, and only `shell.log` said why. A daemon started from
+the Dock, Finder or launchd ran every agent with launchd's bare `PATH`, without the person's
+locale, CA bundle or SSH agent variables. A crashed WebView content process left a blank window on
+Windows and Linux (macOS reloaded at once, with no backoff), and a failed write to a closed stderr
+made the shell's logging panic.
+
+### Decision
+
+1. **The sidecar is supervised.** When the sidecar the shell still counts as its own exits while
+   the shell is neither quitting nor handing off to an installer, one supervisor task starts it
+   again through the usual `ensure_local` path (takeover, spawn gate, `launch_if_due`).
+   `SpawnAttempts` is now a restart policy: starts since the last `Ready` form a streak that backs
+   off from 500 ms, doubling to 10 s; at most 6 starts fit in any 5 minutes, and past that the next
+   waits until the oldest leaves the window. A caller waiting on a start (bootstrap, a failed
+   install's restart) still gives up after 3 starts in a streak and reports offline; the supervisor
+   goes on. `Ready` ends the streak. Replacing a frozen leftover resets the policy first, so the
+   starts that daemon made fail are not counted against this one. Every exit of the shell's own
+   sidecar is counted; a supervisor run ends once the daemon answers, and goes on only for an exit
+   counted after the check that answered, so a start that failed before another daemon (a launch
+   agent) answered never has it poll that daemon again.
+2. **Data from a newer rein is a typed, permanent failure.** `reind` exits with code 78 when a store
+   holds a migration it does not know: the journal through sqlx's `VersionMissing`, memory by reading
+   `_sqlx_migrations` read-only after its open failed. The shell does not start it again (the policy
+   is blocked until something resets it: a failed install's restart, or replacing a frozen leftover,
+   which starts once more and so reports the failure again if it remains) and reports
+   `{ failure: "newer_data" }` through `rein://daemon-state` and the `daemon_state` command. The
+   view shows a toast that stays until the daemon runs again. Exit code 75 (restart) and every
+   other exit are restarted.
+3. **The login shell's environment.** A new crate, `rein-shell-env`, runs `$SHELL -ilc` once with
+   no terminal, no input, its own session and a 5 s deadline (its process group is killed past it).
+   The answer is ready when the shell exits, not when its stdout closes: a background job an rc file
+   started may hold the pipe, so after the exit only what is already written is read, for 200 ms.
+   One thread polls the pipe and reaps the shell, so nothing is left blocked, and it reads at most
+   64 KiB between checks of the deadline and the exit, so a writer that never stops cannot hold it.
+   It reads an allow-list (`PATH`, `LANG`/`LC_*`, `SSH_AUTH_SOCK`, the CA variables
+   `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`,
+   `GIT_SSL_CAINFO`, and tool homes such as `HOMEBREW_PREFIX`, `NVM_DIR`, `PNPM_HOME`, `JAVA_HOME`,
+   `GH_CONFIG_DIR`) printed between marker lines, so rc output is ignored. The login shell runs one
+   helper, `/bin/sh -c '…'`, that inherits its exported variables and prints them all: the shell's
+   own `set -e`/`set -u`, `DEBUG` traps or title escapes cannot stop it or split a value, and it
+   starts on a fresh line. A value holding a NUL byte is dropped, unprinted. The shell's `PATH`
+   entries go first and every existing entry stays, unless the inherited `PATH` already holds them
+   all (a terminal's virtualenv or nix shell keeps its order); any other variable is set only where
+   none is. The one value treated as unset is the SSH agent socket launchd gives every macOS app
+   (`/private/tmp/com.apple.launchd.<id>/Listeners`): nobody chose it, so an agent the shell names
+   (1Password, Secretive) replaces it, and a shell that names nothing keeps it. Values are never
+   logged, only names. The desktop starts the read at bootstrap and gives the result to the
+   sidecar. A start waits for it up to the read's own deadline plus 0.5 s, before the spawn gate so
+   a stop never waits behind it; the read overlaps the takeover checks, so only a shell slower than
+   those delays the first start, and later starts have it at once. The
+   launch agent sets `REIN_LOGIN_SHELL_ENV=1` and `reind` applies the same read before its runtime
+   starts any thread. `REIN_NO_SHELL_ENV=1` turns it off; Windows has no login shell to ask.
+4. **A crashed page is reloaded.** One policy (`renderer.rs`) serves the three platforms: macOS's
+   `on_web_content_process_terminate` builder hook (browser tabs keep Tauri's immediate reload),
+   WebView2's `ProcessFailed` (renderer exited or unresponsive; a dead browser process relaunches
+   the app) and WebKitGTK's `web-process-terminated`. It reloads the URL bootstrap built after 1 s;
+   past 3 reloads in 60 s the next waits for the oldest to leave the window and shows a static,
+   translated `recovering.html` meanwhile (never given the endpoint's token). It always reloads in
+   the end.
+5. **Logging never panics.** The shell's diagnostics write to stderr with `writeln!` and ignore
+   the error; the log file stays the record.
+
+### Consequences
+
+- A crash, a kill or a stop of the local daemon no longer needs a relaunch; a daemon that crashes
+  on every start is tried about once every 50 s instead of spinning.
+- Agents started from a Dock-launched app find nvm/Homebrew tools, corporate CAs and the SSH agent
+  the person configured, without replacing anything set explicitly. A slow rc file delays the first
+  start by up to its own time (an interactive or hung one, at most 5.5 s) instead of leaving that
+  daemon without the environment for its life; it never blocks a later start. Caching the result
+  across launches is a follow-up.
+- An existing launch agent gets `REIN_LOGIN_SHELL_ENV` the next time `reind service install`
+  rewrites its plist. launchd's `KeepAlive` still restarts a service that exits 78; only the
+  desktop stops. The systemd unit does not read the login shell yet.
+
+## ADR-230: A pairing link opened from outside the app only offers a computer
+
+**Status:** Accepted. Amends ADR-083 (links landed on Add a computer but a direct link was taken
+on at once) and the release-build daemon-link rule in docs/mobile.md.
+
+A `rein://` link can come from any web page, chat, email or app. Before this, a direct
+`rein://pair?e=&d=&p=` link that cold-started the phone was stored straight away and replaced the
+rein-connect machine in use (warm, it was adopted with no question), a rein-connect
+`rein://pair?c=&m=` link started a claim on its own (and, signed out, switched the shown relay to
+the link's), and a release build stored a `rein://connect?daemon=&token=` link, which took over
+the moment no other computer was set up. Whoever made the link could then receive the person's
+prompts, pasted secrets and attachments: the "a broken link replaces nothing" check does not help,
+because an attacker mints a valid link for their own daemon. t3code closed the same class in
+#26318 (pairing deep links can no longer target a saved environment): a link only opens the
+pairing form.
+
+- **A link is an offer.** `lib/platform/mobile.ts` classifies and checks every pairing link,
+  cold or warm (a direct link through `readDirectLink`, so a broken one is refused with its reason
+  and never offered), then hands it to `lib/platform/linkOffer.ts`, an in-memory, one-slot store.
+  Nothing is stored, claimed or replaced. Add a computer shows the offer at the top
+  (`LinkOfferCard`): the address (and the name the link gives itself, labelled as coming from the
+  link), or the rein-connect server and machine; whether the computer is new, already paired, or
+  takes the place of the directly paired computer (named); that rein-connect computers stay
+  connected; for a relay link, that sign-in comes first or that the link names another server than
+  the one in use. A relay link's `m=` is shown as the account's own name only when the account has
+  that machine; otherwise the card is titled by the server and the id is a labelled row ("Machine
+  in the link"). **Connect** / **Pair** takes the offer once (a second tap does nothing) and goes
+  through `applyAddInput`, the same hand-off as a scanned QR; **Don't connect** forgets it.
+- **The same checks as the claim.** A relay link goes through `parseConnectPairing` (now in
+  `lib/platform/pairingUrl.ts`, so the phone's start does not load the remote store) and its expiry
+  before it is offered: a missing or truncated `k=` or a passed `e=` is refused with no card.
+- **No yes on old facts.** A direct offer records the key of the direct computer in use when it was
+  made (`directComputerInUse`: a pairing stored but not dialed, then one pending its first
+  handshake, then the pin). The yes measures it again; if it changed, the card is redrawn with the
+  new facts and a line saying so, and waits for a fresh yes. Storing another direct pairing from
+  Add a computer drops the offer outright.
+- **A first launch keeps its offer.** Boot restores a stored daemon address onto the URL in place
+  (`history.replaceState`) before React mounts, instead of reloading, so an offer made from a
+  launch link (already marked delivered) is not lost to the reload.
+- **Only while the person is looking.** An offer that arrives while `document.visibilityState` is
+  `hidden` waits and is shown (and Add a computer opened) on the next `visibilitychange` to
+  visible. The newest link replaces an older offer.
+- **Release builds refuse daemon links.** `rein://connect?daemon=&token=` is the emulator script's
+  launch of a debug APK; only debug builds (`DEV_CONNECT`) take it, as only they show the URL
+  form. A release build says why and stores nothing, so it cannot take over later either. A bearer
+  token in a link also leaks through link history and share sheets.
+- **In-app input is already a choice.** A QR scanned or a link pasted inside Add a computer is used
+  straight away, as before; the offer only guards links that arrive from outside.
+- The `rein-connect-pair` and `rein-direct-pair` window events and the pending connect-pair slot
+  (`pending.ts`) are gone: no path acts on a link without the card.
+
+Not covered: a browser page opened with `?pair=` (the daemon-served page stores it at boot; the
+hosted app stores it after decoding, ADR-098) has the same shape and is a follow-up. An offer is
+not kept across a restart, and a launch link already delivered is not offered again
+(`deliveredLinks.ts`), so a person whose app was killed before answering opens the link again.

@@ -153,6 +153,27 @@
       "heading": "通过 SSH",
       "action": "通过 SSH 添加",
       "hint": "一台你能用 ssh 连接的电脑。rein 会在那里安装自身，并通过隧道连接。"
+    },
+    "offer": {
+      "directTitle": "连接到 {{host}}？",
+      "connectTitle": "与 {{name}} 配对？",
+      "address": "地址",
+      "label": "链接中的名称",
+      "server": "rein-connect 服务器",
+      "newDirect": "这台电脑对本设备来说是新的。通过 rein-connect 连接的电脑保持连接。",
+      "knownDirect": "你已与这台电脑配对。连接会重新配对。",
+      "replacesDirect": "它将取代 {{host}}，即你通过链接配对的电脑。通过 rein-connect 连接的电脑保持连接。",
+      "signInFirst": "你需要先登录 {{server}}，然后在两个屏幕上核对代码。",
+      "otherServer": "这不是你使用的 rein-connect 服务器（{{current}}）。",
+      "knownMachine": "这台电脑已在你的账户中。你需要在两个屏幕上核对代码。",
+      "newMachine": "添加这台电脑之前，你需要在两个屏幕上核对代码。",
+      "caution": "只有在你从自己的电脑打开此链接时才继续。你连接的电脑能看到你发送给它的内容。",
+      "connect": "连接",
+      "pairAction": "配对",
+      "connectTitleServer": "与 {{server}} 上的电脑配对？",
+      "machine": "链接中的机器",
+      "changed": "打开此链接后，你使用的电脑已更改。连接前请再看一遍。",
+      "dismiss": "不连接"
     }
   },
   "approve": {
