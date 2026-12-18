@@ -59,11 +59,15 @@ a failed command. An interrupted program can leave partial output or lose unsave
   delegated unit with CPU, memory and `cgroup.kill`. The packaged systemd user unit
   requests `Delegate=cpu memory`. Existing installations need the updated unit and
   a service restart. It also sets `OOMPolicy=continue`: when the kernel kills an agent at its
-  memory budget, only that process goes. Without it, systemd stops the whole unit, which ends
-  every session and terminal on that computer. A unit written by an older release gets the
-  setting from a drop-in (`reind.service.d/50-rein-oom-policy.conf`) the first time the new
-  daemon starts under it, unless you set an `OOMPolicy` yourself; `reind service uninstall`
-  removes it. The daemon stays in a separate control group. Rein respects
+  memory budget, only that process goes. With `OOMPolicy=stop`, systemd stops the whole unit,
+  which ends every session and terminal on that computer. Recent systemd already defaults a
+  delegated unit like rein's to `continue`, so most older installs need nothing. When the new
+  daemon starts under a unit whose effective policy is something else (an older systemd, or a
+  `DefaultOOMPolicy=` set that way), it adds a drop-in
+  (`reind.service.d/50-rein-oom-policy.conf`), unless the unit's `[Service]` section sets an
+  `OOMPolicy` itself. A drop-in overrides the unit file, so if you later want another policy,
+  delete that drop-in when you set it (or set it in a drop-in that sorts after `50-`).
+  `reind service uninstall` removes the drop-in. The daemon stays in a separate control group. Rein respects
   inherited quotas, sets `cpu.max` and `memory.max`, starts reclaim at 90% of each
   memory budget and disables workload swap where supported. File cache can count.
   A session restart kills its old workload group. The service manager cleans up the

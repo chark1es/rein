@@ -600,6 +600,8 @@ fn retire_legacy_systemd() -> Result<Option<PathBuf>> {
         ));
     }
     std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+    // A daemon that ran under the h4rn unit healed it with a drop-in.
+    remove_oom_policy_drop_in(&path);
     if command_available("systemctl") {
         let _ =
             run_capture_allow_failure(&CommandSpec::new("systemctl", ["--user", "daemon-reload"]));
@@ -1922,11 +1924,7 @@ fn heal_systemd_oom_policy_at(
         let Ok(unit) = std::fs::read_to_string(file) else {
             continue;
         };
-        if let Some(line) = unit
-            .lines()
-            .map(str::trim)
-            .find(|line| line.starts_with("OOMPolicy="))
-        {
+        if let Some(line) = service_oom_policy(&unit) {
             return Ok(OomPolicyHeal::SetByThePerson(line.to_owned()));
         }
     }
@@ -1939,6 +1937,26 @@ fn heal_systemd_oom_policy_at(
         run,
     )?;
     Ok(OomPolicyHeal::Healed)
+}
+
+/// The line of a unit file's `[Service]` section that sets `OOMPolicy`, with
+/// or without spaces around `=` (systemd accepts both); comments and other
+/// sections do not count.
+fn service_oom_policy(unit: &str) -> Option<&str> {
+    let mut in_service = false;
+    for line in unit.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_service = line == "[Service]";
+        } else if in_service
+            && !line.starts_with(['#', ';'])
+            && line
+                .split_once('=')
+                .is_some_and(|(key, _)| key.trim() == "OOMPolicy")
+        {
+            return Some(line);
+        }
+    }
+    None
 }
 
 /// Removes the drop-in [`heal_systemd_oom_policy`] wrote beside `unit_path`,
@@ -4508,14 +4526,43 @@ mod tests {
         );
         assert!(!older.exists());
 
-        // A policy the person set in the unit is theirs to keep.
-        std::fs::write(&unit, format!("{old}OOMPolicy=kill\n")).unwrap();
-        let run = oom_runner(show(4242, "kill", ""), &calls);
+        // A policy the person set in the unit is theirs to keep, written
+        // with or without spaces around `=`: no file, no reload.
+        for (set, line) in [
+            ("OOMPolicy=kill\n", "OOMPolicy=kill"),
+            ("  OOMPolicy = kill\n", "OOMPolicy = kill"),
+            ("OOMPolicy\t=stop\n", "OOMPolicy\t=stop"),
+        ] {
+            std::fs::write(
+                &unit,
+                old.replacen("[Service]\n", &format!("[Service]\n{set}"), 1),
+            )
+            .unwrap();
+            calls.lock().unwrap().clear();
+            let run = oom_runner(show(4242, "kill", ""), &calls);
+            assert_eq!(
+                heal_systemd_oom_policy_at(&older, 4242, &run).unwrap(),
+                OomPolicyHeal::SetByThePerson(line.to_owned())
+            );
+            assert!(!older.exists());
+            assert_eq!(
+                calls.lock().unwrap().len(),
+                1,
+                "{:?}",
+                calls.lock().unwrap()
+            );
+        }
+        // A comment, or the key outside `[Service]`, sets nothing.
         assert_eq!(
-            heal_systemd_oom_policy_at(&older, 4242, &run).unwrap(),
-            OomPolicyHeal::SetByThePerson("OOMPolicy=kill".to_owned())
+            service_oom_policy(
+                "[Unit]\nOOMPolicy=kill\n[Service]\n# OOMPolicy=kill\n; OOMPolicy = stop\nOOMPolicyX=1\n"
+            ),
+            None
         );
-        assert!(!older.exists());
+        assert_eq!(
+            service_oom_policy("[Service]\nType=simple\n[Install]\nOOMPolicy=kill\n"),
+            None
+        );
 
         // Uninstalling removes the drop-in and its now-empty folder.
         remove_oom_policy_drop_in(&unit);

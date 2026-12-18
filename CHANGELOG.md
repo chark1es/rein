@@ -75,11 +75,12 @@ All notable changes to rein are recorded here. The format follows
 ### Fixed
 
 - **One agent killed for using too much memory no longer takes every session down with it.**
-  On Linux and WSL, the kernel kills an agent that hits rein's memory budget, and systemd used to
-  stop all of `reind` with it: every thread, terminal and the link to your other devices. The
+  On Linux and WSL, the kernel kills an agent that hits rein's memory budget. Where the service's
+  OOM policy was `stop` (an older systemd, or a `DefaultOOMPolicy=` set that way), systemd
+  stopped all of `reind` with it: every thread, terminal and the link to your other devices. The
   service now keeps running (`OOMPolicy=continue`), and the thread shows that a process was
-  killed under memory pressure. A service installed by an older release picks this up when the
-  updated daemon starts.
+  killed under memory pressure. A service installed by an older release whose policy is not
+  already `continue` picks this up when the updated daemon starts.
 - **Memory and CPU warnings are right inside containers and limited services.** The load notice
   now reads rein's own memory and CPU limits instead of the whole machine's, so it no longer says
   memory is fine while new work is refused for low memory, and it warns when the container's CPUs
