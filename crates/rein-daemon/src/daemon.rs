@@ -2030,11 +2030,17 @@ impl BoundDaemon {
         }
         // A token refresh runs on its own (rein-connect has already rotated
         // the token once it answers): let one in flight store the new token
-        // before the process ends.
-        state
-            .connect_sign_in
-            .settle_refresh(std::time::Duration::from_secs(5))
-            .await;
+        // before the process ends. Alongside the rest of the teardown and
+        // bounded, like the clones, so the stop still fits the desktop
+        // shell's quit budget.
+        let refresh_settled = {
+            let sign_in = Arc::clone(&state.connect_sign_in);
+            tokio::spawn(async move {
+                sign_in
+                    .settle_refresh(crate::remote::connect::SHUTDOWN_REFRESH_WAIT)
+                    .await;
+            })
+        };
         schedules.shutdown().await;
         // Before the thread manager: a driver aborted here records nothing,
         // so its run resumes on the next start.
@@ -2059,6 +2065,7 @@ impl BoundDaemon {
         terminals.shutdown().await;
         supervisor.shutdown().await;
         let _ = clones_stopped.await;
+        let _ = refresh_settled.await;
         // Release the data folder only after every service has stopped.
         drop(_data_lock);
         tracing::info!("rein daemon stopped");

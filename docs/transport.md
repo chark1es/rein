@@ -563,12 +563,14 @@ rein-connect replaces the refresh token on every refresh. The daemon runs each
 refresh (the request and saving the new pair) as a task of its own that holds
 the one-refresh-at-a-time lock, so a caller that stops waiting (a check with a
 shorter timeout, the daemon stopping) cannot drop the new token after
-rein-connect has already spent the old one. A stopping daemon waits up to 5 s
-for a refresh in flight; the HTTP client's 20 s timeout bounds it.
+rein-connect has already spent the old one. A stopping daemon waits up to 2 s
+(`SHUTDOWN_REFRESH_WAIT`) for a refresh in flight, alongside the rest of its
+teardown, so the stop still fits the desktop shell's 3.5 s quit budget; the HTTP
+client's 20 s timeout bounds the refresh itself.
 
 Every proof carries a timestamp rein-connect accepts only within 60 s of its own
-clock; a stale one is refused as `proof_stale`, with rein-connect's time in the
-hint. The daemon reads rein-connect's time from the `Date` header of every
+clock; a stale one is refused as `proof_stale`, with a hint that says how far
+off the device's clock is ("This device's clock is 600 s behind the relay's"). The daemon reads rein-connect's time from the `Date` header of every
 answer. When it differs by 10 s or more (a WSL clock after the Windows host
 slept, a dual-boot PC keeping local time), proofs, the relay socket's included,
 are signed with rein-connect's time, and a 401 that taught the daemon a new

@@ -36,6 +36,12 @@ use crate::hosts;
 /// How early a token is refreshed before it expires.
 const REFRESH_SKEW_SECS: i64 = 60;
 
+/// How long a stopping daemon waits for a token refresh in flight to store
+/// its tokens. It waits alongside the rest of the shutdown, and the desktop
+/// shell gives a quit 3.5 s, the last second of it for a forced stop, so this
+/// must stay under 2.5 s.
+pub const SHUTDOWN_REFRESH_WAIT: Duration = Duration::from_secs(2);
+
 /// How far rein-connect's clock may be from this computer's before proofs
 /// are signed with rein-connect's time. Well inside the relay's ±60 s proof
 /// window, and well above the error of a `Date` header (whole seconds, plus
@@ -2728,6 +2734,164 @@ mod tests {
         assert_eq!(stored.refresh_token, first.refresh_token);
         // A refresh keeps the sign-in, so skill sync keeps its session.
         assert_eq!(stored.sign_in_id, "sign-in-1");
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn settle_refresh_waits_for_a_refresh_in_flight_and_no_longer() {
+        let dir = tempfile::tempdir().expect("dir");
+        let client = signed_in_client(dir.path(), "http://127.0.0.1:9");
+        // Nothing in flight: it returns at once.
+        let started = std::time::Instant::now();
+        client.settle_refresh(Duration::from_secs(5)).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // A refresh in flight that does not finish: it gives up at the bound.
+        let flight = Arc::clone(&client.refreshing).lock_owned().await;
+        let started = std::time::Instant::now();
+        client.settle_refresh(Duration::from_millis(50)).await;
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(50), "{took:?}");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+
+        // Once the refresh ends, it returns at once.
+        drop(flight);
+        let started = std::time::Instant::now();
+        client.settle_refresh(Duration::from_secs(5)).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn a_daemon_stopping_during_a_refresh_stores_the_new_token_within_the_quit_budget() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        assert!(
+            SHUTDOWN_REFRESH_WAIT <= Duration::from_millis(2_500),
+            "the desktop shell kills the daemon after 2.5 s of a quit"
+        );
+        let rotated = ["refresh", "rotated"].join("-");
+        let tokens = ConnectSessionTokens {
+            access_token: ["access", "rotated"].join("-"),
+            refresh_token: rotated.clone(),
+            expires_in: 600,
+            token_type: "Bearer".into(),
+        };
+
+        // rein-connect answers within the wait: the stop waits for the new
+        // token to reach the disk.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/auth/refresh"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(&tokens)
+                    .set_delay(Duration::from_millis(400)),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().expect("dir");
+        let client = Arc::new(signed_in_client(dir.path(), &server.uri()));
+        let refreshing = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move { client.refresh().await })
+        };
+        while server
+            .received_requests()
+            .await
+            .expect("recorded")
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        refreshing.abort();
+        client.settle_refresh(SHUTDOWN_REFRESH_WAIT).await;
+        let stored = Credentials::load(dir.path())
+            .expect("read")
+            .expect("stored");
+        assert_eq!(stored.refresh_token, rotated);
+
+        // rein-connect hangs: the stop gives up at the bound instead of the
+        // HTTP client's 20 s timeout.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/auth/refresh"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(&tokens)
+                    .set_delay(Duration::from_secs(30)),
+            )
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().expect("dir");
+        let client = Arc::new(signed_in_client(dir.path(), &server.uri()));
+        let refreshing = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move { client.refresh().await })
+        };
+        while server
+            .received_requests()
+            .await
+            .expect("recorded")
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        refreshing.abort();
+        let started = std::time::Instant::now();
+        client.settle_refresh(SHUTDOWN_REFRESH_WAIT).await;
+        let took = started.elapsed();
+        assert!(took >= SHUTDOWN_REFRESH_WAIT, "{took:?}");
+        assert!(
+            took < SHUTDOWN_REFRESH_WAIT + Duration::from_secs(1),
+            "{took:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refresh_answer_teaches_the_relays_clock() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // A computer whose only traffic is the relay link: a stale proof on
+        // the WebSocket upgrade makes the link refresh, and that answer is
+        // the only `Date` it sees before it dials again.
+        const AHEAD: i64 = 600;
+        let date = (Utc::now() + chrono::Duration::seconds(AHEAD))
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/auth/refresh"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("date", date.as_str())
+                    .set_body_json(ConnectSessionTokens {
+                        access_token: ["access", "rotated"].join("-"),
+                        refresh_token: ["refresh", "rotated"].join("-"),
+                        expires_in: 600,
+                        token_type: "Bearer".into(),
+                    }),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().expect("dir");
+        let client = signed_in_client(dir.path(), &server.uri());
+
+        client.refresh().await.expect("refreshed");
+        let url = url::Url::parse(&client.relay_websocket_url().await.expect("url")).unwrap();
+        let stamp: i64 = url
+            .query_pairs()
+            .find(|(name, _)| name == "timestamp")
+            .expect("a timestamp")
+            .1
+            .parse()
+            .unwrap();
+        assert!(
+            (stamp - (Utc::now().timestamp() + AHEAD)).abs() <= 5,
+            "the next relay proof is dated with the time the refresh answer gave"
+        );
         server.verify().await;
     }
 

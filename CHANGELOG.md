@@ -78,17 +78,19 @@ All notable changes to rein are recorded here. The format follows
   within a minute of its own clock, so a WSL distribution after the Windows host slept, or a
   dual-boot PC keeping local time, could stay offline for good. The daemon now learns
   rein-connect's time from its answers and signs with it, retrying a refused request once at once
-  instead of again with the same wrong clock. rein-connect's refusal names its own time.
+  instead of again with the same wrong clock. rein-connect's refusal says how far off the clock is.
 - **A token refresh that its caller stopped waiting for still finishes.** rein-connect replaces
   the refresh token on every refresh; a check that gave up after 8 s, or a daemon stopping, could
   drop the new one and sign the computer out about 30 s later. The refresh now runs and saves on
-  its own, and a stopping daemon waits up to 5 s for it.
+  its own, and a stopping daemon waits up to 2 s for it while it shuts everything else down.
 - **Pairing links skip a proxy's TUN address.** With Clash, Surge or sing-box in TUN mode, the
   computer's `198.18.x.x` fake-IP address was offered first, so a phone tried a dead address
   before the real one. It is no longer advertised.
 - **Devices stay listed when a tool fails for a moment.** If `adb` or `xcrun simctl` fails or
   times out, the Device tab keeps that tool's last devices beside the error, and taps on a running
-  device keep working.
+  device keep working. An emulator kept this way is first asked which AVD it runs before rein stops
+  it or sends it input, since another emulator may have taken its serial, and an emulator or
+  Simulator you stopped is not shown running again.
 - **The model picker stays open after you choose a model.** You can adjust reasoning or speed
   right away, or try another model. If you choose several in quick succession, rein keeps your
   last choice and waits for the computer to accept it before applying your reasoning or speed
