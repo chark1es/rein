@@ -4194,6 +4194,31 @@ it("waits for a busy daemon while the active path still receives authenticated p
   }
 });
 
+it("replaces a wedged daemon despite fresh control packets without stacking probes", async () => {
+  vi.useFakeTimers();
+  const redialNow = vi.fn();
+  const { client, transports } = harness(() =>
+    Object.assign(new FakeTransport(), { redialNow, hasFreshPacket: () => true }),
+  );
+  try {
+    client.start();
+    await settle();
+    const first = transports[0] as FakeTransport;
+    first.answerAll = false;
+    first.sent.length = 0;
+    await vi.advanceTimersByTimeAsync(44_000);
+    expect(first.closed).toBe(false);
+    expect(first.sent.filter((frame) => frame.body.type === "list_hosts")).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(redialNow).toHaveBeenCalledOnce();
+    expect(first.closed).toBe(true);
+    expect(transports).toHaveLength(2);
+  } finally {
+    client.stop();
+    vi.useRealTimers();
+  }
+});
+
 describe("relay parking", () => {
   it("extends a pending retry on an offline push without delaying a manual wake", () => {
     vi.useFakeTimers();

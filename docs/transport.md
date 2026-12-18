@@ -800,8 +800,9 @@ local file is always the first write.
 
 A slow daemon request can delay the app's liveness check. Before replacing the session the
 client checks the last packet the encryption engine accepted on the active path. While it is
-within that path's timeout the client gives the daemon another idle interval to answer. Relay
-presence messages and rejected packets do not count.
+within that path's timeout the client waits up to a minute from the last application frame,
+without adding more probes to the daemon's queue. After that it retries the path and replaces
+an unresponsive session. Relay presence messages and rejected packets do not count.
 
 A failing client listener leaves the other listeners and the reconnect timer running. If the
 app cannot apply an event, it keeps the rest of the batch and requests a fresh thread, or a

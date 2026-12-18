@@ -748,6 +748,8 @@ const STABLE_CONNECTION_MS = 30_000;
 const IDLE_PROBE_MS = 10_000;
 /** No frame at all for this long and the socket is treated as dead. */
 const LIVENESS_DEAD_MS = 15_000;
+/** Allow slow daemon work, but control traffic alone cannot sustain a session. */
+const BUSY_LIMIT_MS = 60_000;
 /**
  * The same two checks for a connection kept in the background (ADR-115): a
  * computer whose threads are listed but not open. Its daemon still sends every
@@ -1028,6 +1030,8 @@ export class ReinClient {
   private livenessDueAt: number | null = null;
   /** Mockable wall-clock time of the last frame of any kind on this socket. */
   private lastInboundAt = 0;
+  /** Last application frame before an unanswered probe on a healthy path. */
+  private busySince: number | null = null;
   /** A liveness or wake probe is waiting for its answer. */
   private probing = false;
   /** When the last `sessionExpired` close came, to tell a one-off from a loop. */
@@ -2322,6 +2326,7 @@ export class ReinClient {
   private handleBinary(data: ArrayBuffer): void {
     // PTY chunks and blob chunks can arrive thousands of times a second; they
     // never change connection state, so only touch the activity timestamp.
+    this.busySince = null;
     this.lastInboundAt = Date.now();
     emit(this.binaryListeners, data);
   }
@@ -2370,6 +2375,7 @@ export class ReinClient {
   }
 
   private handleMessage(data: string): void {
+    this.busySince = null;
     this.lastInboundAt = Date.now();
     if (this.receiveChunk(data)) return;
 
@@ -3120,7 +3126,14 @@ export class ReinClient {
    * probe measures it otherwise), unless the transport reports its own.
    */
   private refreshLatency(): void {
-    if (this.transportRtt || this.probing || !this.socketOpen || !this.handshaken) return;
+    if (
+      this.busySince !== null ||
+      this.transportRtt ||
+      this.probing ||
+      !this.socketOpen ||
+      !this.handshaken
+    )
+      return;
     // Nobody sees the figure while the page is hidden; liveness has its own
     // checks, so the ping waits until the page is shown again.
     if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
@@ -3134,6 +3147,7 @@ export class ReinClient {
     if (this.latencyTimer) clearInterval(this.latencyTimer);
     this.latencyTimer = null;
     this.livenessDueAt = null;
+    this.busySince = null;
     this.probing = false;
   }
 
@@ -3152,6 +3166,7 @@ export class ReinClient {
    */
   private probeLink(deadlineMs: number, redialBefore = false, afterRedial = false): void {
     if (this.probing || !this.socketOpen || !this.handshaken) return;
+    if (this.busySince !== null && this.keepFreshPath()) return;
     const transport = this.transport;
     if (!transport) return;
     this.probing = true;
@@ -3195,10 +3210,12 @@ export class ReinClient {
   }
 
   /** Authenticated control packets can still arrive while a daemon request
-   * blocks list_hosts. Give that session a normal idle interval to catch up. */
+   * blocks list_hosts. Recheck path freshness without queuing more requests
+   * or moving the deadline forward until an application frame arrives. */
   private keepFreshPath(): boolean {
-    if (!this.transport?.hasFreshPacket?.()) return false;
-    this.lastInboundAt = Date.now();
+    const since = this.busySince ?? this.lastInboundAt;
+    if (Date.now() - since >= BUSY_LIMIT_MS || !this.transport?.hasFreshPacket?.()) return false;
+    this.busySince = since;
     this.scheduleLiveness();
     return true;
   }
