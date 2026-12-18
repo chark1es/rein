@@ -14451,9 +14451,17 @@ sent whole and could close the paired session with every thread on it.
   parts follow it, before any live output. Older clients keep the inline
   attach snapshot; an older daemon ignores the opt-in.
 - Snapshots copy the grid and its sequence under the screen lock and render
-  outside it, on a blocking thread, so the PTY reader is not stalled.
-- A session batches PTY reads until 2 ms after the first byte or 64 KiB, and
-  at once when a read carries a cursor-position query. Batching happens once,
+  outside it, on a blocking thread, so the PTY reader is not stalled. The
+  tradeoff is memory: each copy is the whole grid, about 5,000 lines × columns
+  × ~24 bytes a cell, so roughly 19 MB at 160 columns and over 100 MB at the
+  1,000-column maximum, for each attach or resync in flight. One copy under
+  the lock is still far cheaper than rendering there. If that peak matters,
+  a later change can copy only the rows the byte budget can use.
+- A session emits a read at once when nothing is held and nothing was emitted
+  for 2 ms, so a keystroke echo or a prompt never waits (on Windows a timed
+  wait rounds up to the ~16 ms timer tick). Output that keeps coming is
+  batched until 2 ms after the first held byte or 64 KiB, and emitted at once
+  when a read carries a cursor-position query. Batching happens once,
   at the source, so all viewers share one chunk sequence and the query
   positions of ADR-007 keep their meaning. The credit window stays eight
   chunks and 64 KiB, so no client change is needed; larger chunks already
