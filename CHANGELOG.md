@@ -75,8 +75,9 @@ All notable changes to rein are recorded here. The format follows
 ### Fixed
 
 - **Threads keep updating after a bad event or a failed listener.** The app repairs the affected
-  thread and keeps the other updates. A busy computer stays connected while its encrypted link
-  still answers. Relay-only connections wait for a sleeping computer to come back online.
+  thread and keeps the other updates. If the encrypted link still answers, the app gives a busy
+  computer up to a minute before retrying. Relay-only connections wait for a sleeping computer
+  to come back online.
 - **Desktop and browser alerts catch up after a disconnect.** A finished turn or pending approval
   you missed can notify once when the computer reconnects. Streaming text and terminal output
   also leave the sidebar alone.
