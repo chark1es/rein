@@ -153,6 +153,27 @@
       "heading": "SSH 経由",
       "action": "SSH で追加",
       "hint": "ssh で接続できるコンピューター。rein はそこに自身をインストールし、トンネル経由で接続します。"
+    },
+    "offer": {
+      "directTitle": "{{host}} に接続しますか？",
+      "connectTitle": "{{name}} とペアリングしますか？",
+      "address": "アドレス",
+      "label": "リンク内の名前",
+      "server": "rein-connect サーバー",
+      "newDirect": "このコンピューターはこのデバイスにとって新しいものです。rein-connect のコンピューターは接続されたままです。",
+      "knownDirect": "このコンピューターとはすでにペアリングしています。接続すると再度ペアリングします。",
+      "replacesDirect": "リンクでペアリングしたコンピューター {{host}} と置き換わります。rein-connect のコンピューターは接続されたままです。",
+      "signInFirst": "まず {{server}} にサインインし、両方の画面でコードを照合します。",
+      "otherServer": "これはお使いの rein-connect サーバー（{{current}}）ではありません。",
+      "knownMachine": "このコンピューターはすでにアカウントにあります。両方の画面でコードを照合します。",
+      "newMachine": "このコンピューターを追加する前に、両方の画面でコードを照合します。",
+      "caution": "自分のコンピューターからこのリンクを開いた場合にのみ続けてください。接続先のコンピューターには送信した内容が見えます。",
+      "connect": "接続",
+      "pairAction": "ペアリング",
+      "connectTitleServer": "{{server}} のコンピューターとペアリングしますか？",
+      "machine": "リンク内のマシン",
+      "changed": "このリンクを開いた後に、使用中のコンピューターが変わりました。接続する前にもう一度確認してください。",
+      "dismiss": "接続しない"
     }
   },
   "approve": {

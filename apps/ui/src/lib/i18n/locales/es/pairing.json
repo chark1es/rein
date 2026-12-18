@@ -155,6 +155,27 @@
       "heading": "Por SSH",
       "action": "Añadir por SSH",
       "hint": "Un ordenador al que llegas con ssh. rein se instala allí y se conecta por un túnel."
+    },
+    "offer": {
+      "directTitle": "¿Conectar con {{host}}?",
+      "connectTitle": "¿Vincular con {{name}}?",
+      "address": "Dirección",
+      "label": "Nombre en el enlace",
+      "server": "Servidor de rein-connect",
+      "newDirect": "Este ordenador es nuevo para este dispositivo. Tus ordenadores de rein-connect siguen conectados.",
+      "knownDirect": "Ya vinculaste este ordenador. Conectar lo vincula de nuevo.",
+      "replacesDirect": "Sustituye a {{host}}, el ordenador que vinculaste con un enlace. Tus ordenadores de rein-connect siguen conectados.",
+      "signInFirst": "Primero iniciarás sesión en {{server}} y luego compararás un código en ambas pantallas.",
+      "otherServer": "Este no es el servidor de rein-connect que usas ({{current}}).",
+      "knownMachine": "Este ordenador ya está en tu cuenta. Compararás un código en ambas pantallas.",
+      "newMachine": "Compararás un código en ambas pantallas antes de añadir este ordenador.",
+      "caution": "Continúa solo si abriste este enlace desde tu propio ordenador. Un ordenador al que te conectas ve lo que le envías.",
+      "connect": "Conectar",
+      "pairAction": "Vincular",
+      "connectTitleServer": "¿Vincular con un ordenador de {{server}}?",
+      "machine": "Equipo en el enlace",
+      "changed": "El ordenador que usas cambió después de abrir este enlace. Vuelve a leerlo antes de conectar.",
+      "dismiss": "No conectar"
     }
   },
   "approve": {
