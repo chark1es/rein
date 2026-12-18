@@ -259,3 +259,43 @@ async fn server_failure_names_the_session_home() {
         matches!(events.next().await,Some(HarnessEvent::Error {message, retryable:false}) if message.contains("codex login") && message.contains("CODEX_HOME") && message.contains("home-test"))
     );
 }
+
+#[tokio::test]
+async fn idle_exit_carries_the_reset_and_redacts_stderr() {
+    let credential = "sensitive".repeat(3);
+    let mut session = start(&format!(
+        r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  if [ -n "$id" ]; then
+    printf '{{"id":%s,"result":{{"thread":{{"id":"root"}}}}}}\n' "$id"
+  fi
+  case "$line" in
+    *'"method":"model/list"'*)
+      echo 'token={credential}' >&2
+      echo '429 Too Many Requests resets at 2035-11-13T15:00:00Z' >&2
+      exit 0 ;;
+  esac
+done"#
+    ))
+    .await
+    .unwrap();
+    let events = timeout(BOUND, session.events().collect::<Vec<_>>())
+        .await
+        .unwrap();
+    let Some(HarnessEvent::TransportClosed {
+        kind: TransportCloseKind::Exit,
+        reset_at: Some(_),
+        message,
+        ..
+    }) = events.last()
+    else {
+        panic!("missing reset on exit")
+    };
+    assert!(!message.contains(&credential));
+    assert!(!session.stderr_tail().contains(&credential));
+    assert!(matches!(
+        session.send(input()).await,
+        Err(HarnessError::NotSent { .. })
+    ));
+}

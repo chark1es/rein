@@ -13,6 +13,7 @@ pub(super) struct Transport {
     pub health: TransportHealth,
     pub pending: Pending,
     failure: watch::Sender<Option<String>>,
+    reaped: Arc<AtomicBool>,
     exit: watch::Sender<Option<String>>,
 }
 
@@ -36,6 +37,11 @@ impl Transport {
         pending.clear();
     }
 
+    async fn failure_detail(&self) -> Option<String> {
+        let mut failure = self.failure.subscribe();
+        failure.wait_for(Option::is_some).await.ok()?.clone()
+    }
+
     pub async fn detail(&self) -> String {
         let mut exit = self.exit.subscribe();
         let _ = timeout(EXIT_GRACE, exit.wait_for(Option::is_some)).await;
@@ -46,7 +52,7 @@ impl Transport {
     }
 
     pub fn reaped(&self) -> bool {
-        self.exit.borrow().is_some()
+        self.reaped.load(Ordering::SeqCst)
     }
 }
 
@@ -62,13 +68,10 @@ pub(super) struct Supervisor {
 
 impl Supervisor {
     pub async fn run(mut self, mut child: crate::agent_process::Child) {
-        let mut failure = self.transport.failure.subscribe();
         let status = tokio::select! {
             biased;
             result = child.wait() => result,
-            detail = async { failure.wait_for(Option::is_some).await.ok().and_then(|message| message.clone()) } => {
-                // A broken pipe often precedes a real exit by a few ms.
-                // Give Codex time to report its own status before terminating it.
+            detail = self.transport.failure_detail() => {
                 self.writer.abort();
                 // Never block reaping or waking requests on an event backlog.
                 // The definitive exit report below always goes through.
@@ -77,26 +80,16 @@ impl Supervisor {
                     && let Some(message) = detail
                 {
                     let _ = self.events.try_send(HarnessEvent::TransportClosed {
-                        message, retryable: kind == TransportCloseKind::Eof, kind, reset_at: None,
+                        message,
+                        retryable: kind == TransportCloseKind::Eof,
+                        kind,
+                        reset_at: None,
                     });
                 }
-                match timeout(EXIT_GRACE, child.wait()).await {
-                    Ok(status) => status,
-                    Err(_) => {
-                        if let Some(pid) = child.id() {
-                            signal_group(pid, GroupSignal::Terminate);
-                        }
-                        match timeout(SHUTDOWN_GRACE, child.wait()).await {
-                            Ok(status) => status,
-                            Err(_) => {
-                                let _ = child.start_kill();
-                                child.wait().await
-                            }
-                        }
-                    }
-                }
+                wait_after_close(&mut child).await
             }
         };
+        self.transport.reaped.store(true, Ordering::SeqCst);
         self.writer.abort();
         // Refuse new work immediately. Let already-buffered responses and
         // deltas through before dropping waiters and ending the stream.
@@ -130,6 +123,24 @@ impl Supervisor {
             })
             .await;
     }
+}
+
+// A broken pipe often precedes a real exit by a few ms. Give Codex
+// time to report its own status before terminating a stranded process.
+async fn wait_after_close(
+    child: &mut crate::agent_process::Child,
+) -> std::io::Result<std::process::ExitStatus> {
+    if let Ok(status) = timeout(EXIT_GRACE, child.wait()).await {
+        return status;
+    }
+    if let Some(pid) = child.id() {
+        signal_group(pid, GroupSignal::Terminate);
+    }
+    if let Ok(status) = timeout(SHUTDOWN_GRACE, child.wait()).await {
+        return status;
+    }
+    let _ = child.start_kill();
+    child.wait().await
 }
 
 // A descendant may still hold an inherited pipe after the leader exited.

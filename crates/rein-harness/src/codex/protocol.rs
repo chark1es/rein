@@ -1577,7 +1577,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod notice_tests {
+mod session_tests {
     use super::*;
     use std::sync::{Arc, Mutex};
     use tracing::span::{Attributes, Id, Record};
@@ -1627,11 +1627,7 @@ mod notice_tests {
         assert!(messages[0].contains("hub") && messages[1].contains("other"));
         assert!(!messages.join("").contains("private detail"));
     }
-}
 
-#[cfg(test)]
-mod retry_tests {
-    use super::*;
     #[test]
     fn retries_neither_pause_nor_suppress_a_final_failure() {
         let mut parser = CodexParser::new();
@@ -1679,11 +1675,7 @@ mod retry_tests {
             }
         }
     }
-}
 
-#[cfg(test)]
-mod tool_tests {
-    use super::*;
     #[test]
     fn a_turn_closes_only_its_unfinished_tools() {
         for status in ["completed", "interrupted", "failed"] {
@@ -1723,11 +1715,7 @@ mod tool_tests {
             assert!(parser.tool_calls.is_empty());
         }
     }
-}
 
-#[cfg(test)]
-mod auth_tests {
-    use super::*;
     #[test]
     fn expired_login_is_not_retryable() {
         for error in [
