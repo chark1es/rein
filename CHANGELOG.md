@@ -80,9 +80,9 @@ All notable changes to rein are recorded here. The format follows
   are usually removed instead of breaking every later git in that repository. A git that ignores
   that request is still killed after the second and can leave a lock; on Windows rein still ends
   the command at once. A commit that finds another git (often an agent's) holding the index lock
-  waits briefly and tries again, checking first that the branch and what is staged are still what
-  you asked to commit, then says "Another git process is using this repository" and names the
-  lock instead of showing raw git output. rein never deletes a lock itself. Fetching, asking a
+  waits briefly and tries again. It stops if the branch changes or another process stages even
+  one more line in the same file. If the lock stays held, rein says "Another git process is using
+  this repository" and names the lock. rein never deletes a lock itself. Fetching, asking a
   remote for its default branch, pushing and checking out submodules now give up on a stalled
   HTTPS transfer and never wait on a password or host-key prompt over ssh (your own
   `core.sshCommand` or `GIT_SSH_COMMAND` is kept). A fetch retries once when another fetch raced

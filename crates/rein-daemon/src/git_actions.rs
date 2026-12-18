@@ -1368,7 +1368,6 @@ pub(crate) fn commit_blocking(
     } else {
         String::new()
     };
-    refuse_staged_outside(workspace, &prefix)?;
 
     // The "nothing to commit" answer covers exactly the paths this request
     // names, so a staged change elsewhere neither enables nor blocks it.
@@ -1386,11 +1385,7 @@ pub(crate) fn commit_blocking(
             args.extend(paths.iter().map(String::as_str));
             git_bytes(workspace, &args, STATUS_TIMEOUT)?
         }
-        None => git_bytes(
-            workspace,
-            &["diff", "--cached", "--name-only", "-z", "--relative"],
-            STATUS_TIMEOUT,
-        )?,
+        None => staged_snapshot(workspace, &prefix)?,
     };
     if staged.iter().all(|byte| *byte == 0) {
         return Err(GitActionError::InvalidRequest(if paths.is_some() {
@@ -1412,11 +1407,16 @@ pub(crate) fn commit_blocking(
     if let Some(paths) = &paths {
         args.extend(paths.iter().map(String::as_str));
     }
-    // A rerun records the index as it is then: the lock's holder may have
-    // staged files elsewhere, so the scope check runs again before it.
+    // The lock holder may have staged more of a partially staged file,
+    // even when every path is unchanged. `--only` leaves the rest of the index alone.
     let recheck = || {
         ensure_commit_target(workspace, &target)?;
-        refuse_staged_outside(workspace, &prefix)
+        if paths.is_none() && staged_snapshot(workspace, &prefix)? != staged {
+            return Err(GitActionError::Conflict(
+                "another git process changed what is staged while rein waited for it; review the staged changes, then commit again".into(),
+            ));
+        }
+        Ok(())
     };
     // Only this worktree's own index lock is waited out: a branch named
     // `…index` has a ref lock ending in `index.lock` too, taken after hooks.
@@ -1453,26 +1453,38 @@ pub(crate) fn commit_blocking(
     })
 }
 
-/// Without paths, `git commit` records the whole index. Refuses when another
-/// folder in the repository has staged changes this workspace does not show.
-/// `prefix` is the workspace's folder in the repository, empty for the root
-/// or a path-limited commit (`--only` leaves other staged work alone).
-fn refuse_staged_outside(workspace: &Path, prefix: &str) -> Result<(), GitActionError> {
-    if prefix.is_empty() {
-        return Ok(());
-    }
-    for path in nul_paths(git_bytes(
+/// The whole index relative to HEAD, read fresh on every attempt. Compare
+/// modes, full object IDs and NUL-delimited paths without rename heuristics.
+fn staged_snapshot(workspace: &Path, prefix: &str) -> Result<Vec<u8>, GitActionError> {
+    let staged = git::run_bytes_with_timeout(
         workspace,
-        &["diff", "--cached", "--name-only", "-z"],
+        [
+            "diff",
+            "--cached",
+            "--raw",
+            "--no-abbrev",
+            "--no-renames",
+            "--no-relative",
+            "--ignore-submodules=none",
+            "-z",
+        ],
         STATUS_TIMEOUT,
-    )?) {
-        if !path.starts_with(prefix) {
-            return Err(GitActionError::InvalidRequest(format!(
-                "the index has staged changes outside this workspace ({path}); commit or unstage them there first"
-            )));
+    )
+    .map_err(GitActionError::Git)?;
+
+    // Without rename detection each raw record is metadata NUL path NUL.
+    // Check the very same snapshot for staged paths outside a subfolder.
+    if !prefix.is_empty() {
+        for path in staged.split(|byte| *byte == 0).skip(1).step_by(2) {
+            if !path.starts_with(prefix.as_bytes()) {
+                return Err(GitActionError::InvalidRequest(format!(
+                    "the index has staged changes outside this workspace ({}); commit or unstage them there first",
+                    String::from_utf8_lossy(path)
+                )));
+            }
         }
     }
-    Ok(())
+    Ok(staged)
 }
 
 /// Names an in-progress operation instead of a detached `HEAD` when both are

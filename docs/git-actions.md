@@ -314,9 +314,11 @@ answers "Another git process is using this repository" with the lock file git
 named (a `conflict` error). When another git changed a ref the command was
 updating, the answer says so instead ("changed <ref> at the same time"). rein
 never deletes a lock. Before each new try it checks that the branch and its
-commit are unchanged, that no rebase or merge started, and, for a commit in a
-subfolder, that nothing was staged outside it meanwhile; otherwise it stops
-and says why. Only git's own refusal before any hook ran is tried again; a hook
+commit are unchanged and that no rebase, merge or cherry-pick started. For a
+commit of the whole index, rein also checks that nothing is staged outside
+the workspace and that the staged changes are identical. If another process
+stages even one more line in the same file, rein stops so you can review it.
+Only git's own refusal before any hook ran is tried again. A hook
 that fails, even with a lock message, runs once and is reported with its
 output.
 

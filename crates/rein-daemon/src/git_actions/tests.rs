@@ -2495,6 +2495,46 @@ mod lock_retry_unix {
         assert!(lock.exists(), "rein never deletes a lock");
     }
 
+    #[test]
+    fn a_commit_rerun_refuses_a_draft_staged_in_the_same_file() {
+        for stage_draft in [true, false] {
+            let repo = Repo::new();
+            repo.write("a.txt", "staged\n");
+            repo.git(&["add", "a.txt"]);
+            repo.write("a.txt", "staged\ndraft\n");
+            let before = repo.head();
+            let index = repo.path().join(".git/index");
+            let lock = index.with_extension("lock");
+            std::fs::copy(&index, &lock).expect("hold the index lock");
+            let mut publish = format!("mv '{}' '{}'", lock.display(), index.display());
+            if stage_draft {
+                publish = format!(
+                    "GIT_INDEX_FILE='{}' git -C '{}' add a.txt && {publish}",
+                    lock.display(),
+                    repo.path().display(),
+                );
+            }
+            let fake = wrapper(repo.path(), "commit", &publish);
+            let result = with_git(fake, || {
+                commit_blocking(repo.path(), "Staged only", false, None)
+            });
+            assert!(
+                repo.path().join("released").exists(),
+                "the first try failed"
+            );
+            if stage_draft {
+                let error = result.expect_err("the staged content changed");
+                assert!(matches!(error, GitActionError::Conflict(_)), "{error:?}");
+                assert_eq!(repo.head(), before, "nothing was committed");
+                assert_eq!(repo.git(&["show", ":a.txt"]), "staged\ndraft");
+            } else {
+                result.expect("the staged content is unchanged");
+                assert_eq!(repo.git(&["show", "HEAD:a.txt"]), "staged");
+                assert_eq!(repo.read("a.txt"), "staged\ndraft\n");
+            }
+        }
+    }
+
     /// The lock's holder stages a file in another folder and publishes the
     /// index while the commit waits: the rerun checks the index's scope again
     /// and refuses, rather than committing that file too.

@@ -14545,8 +14545,9 @@ xcrun shim.
    128) with the index lock on its first line, which it takes before the hooks. A failing hook makes
    commit and push exit 1 whatever it printed, so it runs once and its output is kept. Before each
    rerun a commit checks again that the branch, `HEAD` and the absence of a rebase, merge or
-   cherry-pick are as they were, and repeats the scope check on the index, because the lock's
-   holder may have changed any of them. A lock that is still held, or a commit or push git
+   cherry-pick are as they were. Whole-index commits repeat the workspace scope check and compare
+   staged modes, full object IDs and paths against the first attempt. A change within the same
+   file also stops the retry. A lock that is still held, or a commit or push git
    abandoned over a lock (exit 128, lock first), becomes `GitActionError::Locked { path,
    ref_changed }` (protocol code `conflict`): "Another git process is using this repository: it
    holds <path>" or "Another git process changed <ref> at the same time". rein never deletes a lock
