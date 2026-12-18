@@ -245,47 +245,65 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
         roots
     }
 
-    /// Check names the base branch requires, or `None` when the token cannot
-    /// read the rules (branch protection needs push access; rulesets are
-    /// readable with plain read access, so both are tried).
-    async fn required_contexts(&self, repo: &ForgeRepoRef, base_ref: &str) -> Option<Vec<String>> {
+    /// A token can lack access to either rule source. Any other failure
+    /// must abort the read so a previously required check cannot disappear.
+    async fn branch_rules(&self, url: &str) -> Result<Option<Value>> {
+        match self.get_json(url).await {
+            Ok(value) => Ok(Some(value)),
+            Err(ForgeError::Forbidden { .. } | ForgeError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn required_contexts(
+        &self,
+        repo: &ForgeRepoRef,
+        base_ref: &str,
+    ) -> Result<Option<Vec<String>>> {
         let base = self.repo_url(repo);
         let branch = encode_segment(base_ref);
-        let mut known = false;
-        let mut names: Vec<String> = Vec::new();
-        if let Ok(value) = self
-            .get_json(&format!(
+        let classic = self
+            .branch_rules(&format!(
                 "{base}/branches/{branch}/protection/required_status_checks"
             ))
-            .await
-        {
-            known = true;
-            if let Some(contexts) = value["contexts"].as_array() {
-                names.extend(
-                    contexts
-                        .iter()
-                        .filter_map(|c| c.as_str().map(str::to_owned)),
-                );
-            }
-            if let Some(checks) = value["checks"].as_array() {
-                names.extend(checks.iter().filter_map(|c| optional_text(c, "context")));
-            }
+            .await?;
+        let rules = self
+            .branch_rules(&format!("{base}/rules/branches/{branch}"))
+            .await?;
+        if classic.is_none() && rules.is_none() {
+            return Ok(None);
         }
-        if let Ok(value) = self
-            .get_json(&format!("{base}/rules/branches/{branch}"))
-            .await
-            && let Some(rules) = value.as_array()
-        {
-            known = true;
-            for rule in rules {
-                if rule["type"] == "required_status_checks"
-                    && let Some(checks) = rule["parameters"]["required_status_checks"].as_array()
-                {
-                    names.extend(checks.iter().filter_map(|c| optional_text(c, "context")));
+
+        let malformed = || ForgeError::Parse("invalid GitHub required status checks".into());
+        let mut names = Vec::new();
+        if let Some(value) = classic {
+            if value.get("contexts").is_none() && value.get("checks").is_none() {
+                return Err(malformed());
+            }
+            if let Some(contexts) = value.get("contexts") {
+                for context in contexts.as_array().ok_or_else(malformed)? {
+                    names.push(context.as_str().ok_or_else(malformed)?.to_owned());
+                }
+            }
+            if let Some(checks) = value.get("checks") {
+                for check in checks.as_array().ok_or_else(malformed)? {
+                    names.push(optional_text(check, "context").ok_or_else(malformed)?);
                 }
             }
         }
-        known.then_some(names)
+        if let Some(value) = rules {
+            for rule in value.as_array().ok_or_else(malformed)? {
+                if rule["type"].as_str().ok_or_else(malformed)? == "required_status_checks" {
+                    let checks = rule["parameters"]["required_status_checks"]
+                        .as_array()
+                        .ok_or_else(malformed)?;
+                    for check in checks {
+                        names.push(optional_text(check, "context").ok_or_else(malformed)?);
+                    }
+                }
+            }
+        }
+        Ok(Some(names))
     }
 
     /// Every check run on a commit, following pages until `total_count`.
@@ -633,7 +651,7 @@ impl Forge for GitHubClient {
             }
         }
         if let Some(base_ref) = pr["base"]["ref"].as_str()
-            && let Some(required) = self.required_contexts(repo, base_ref).await
+            && let Some(required) = self.required_contexts(repo, base_ref).await?
         {
             mark_required(&mut checks, &required, RequiredSyntax::Exact);
         }
