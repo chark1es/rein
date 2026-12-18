@@ -253,6 +253,23 @@ function pushSnapshot(binary: BinarySink, seq: number, text = ""): void {
   pushFrame(binary, BinaryKind.PtySnapshot, seq, text);
 }
 
+function historyPart(binary: BinarySink, seq: number, start: number, end: number): void {
+  const data = new TextEncoder().encode("history");
+
+  const payload = new Uint8Array(8 + end - start);
+  const header = new DataView(payload.buffer);
+  header.setUint32(0, start, true);
+  header.setUint32(4, data.length, true);
+  payload.set(data.subarray(start, end), 8);
+  const bytes = encodeBinaryFrame({
+    kind: BinaryKind.PtySnapshotPart,
+    streamId: TERMINAL_INFO.stream_id,
+    seq,
+    payload,
+  });
+  binary.handler?.(bytes.buffer as ArrayBuffer);
+}
+
 function pushFrame(binary: BinarySink, kind: BinaryFrame["kind"], seq: number, text: string): void {
   const bytes = encodeBinaryFrame({
     kind,
@@ -358,23 +375,8 @@ describe("terminal controller query replies", () => {
     vi.spyOn(term, "reset").mockImplementation(() => log.push("reset"));
 
     // The attach reply came with an empty snapshot; the history follows in parts.
-    const data = new TextEncoder().encode("history");
-    const part = (seq: number, start: number, end: number) => {
-      const payload = new Uint8Array(8 + end - start);
-      const header = new DataView(payload.buffer);
-      header.setUint32(0, start, true);
-      header.setUint32(4, data.length, true);
-      payload.set(data.subarray(start, end), 8);
-      const bytes = encodeBinaryFrame({
-        kind: BinaryKind.PtySnapshotPart,
-        streamId: TERMINAL_INFO.stream_id,
-        seq,
-        payload,
-      });
-      binary.handler?.(bytes.buffer as ArrayBuffer);
-    };
-    part(4, 0, 3);
-    part(4, 3, data.length);
+    historyPart(binary, 4, 0, 3);
+    historyPart(binary, 4, 3, 7);
     expect(log).toEqual(["reset", "write:history", "exit"]);
 
     // A late resync snapshot keeps it too.
@@ -1123,6 +1125,44 @@ describe("terminal controller query replies", () => {
       });
       expect(controller.currentStatus.phase).toBe("attached");
       expect(term.options.disableStdin).toBe(false);
+      controller.dispose();
+    });
+
+    const multipart = {
+      type: "terminal_attached",
+      terminal: TERMINAL_INFO,
+      snapshot: "",
+      start_seq: 40,
+      snapshot_follows: true,
+    };
+
+    it("keeps the old screen until the promised snapshot replaces queued viewer output", async () => {
+      const { controller, term, link } = await startLinked([], {
+        attachTo: TERMINAL_INFO.terminal_id,
+      });
+      link.attach = () => multipart;
+      link.ready();
+      pushOutput(link.binary, 40, "stale");
+      await flush();
+      term.finishWrite();
+      term.finishWrite();
+      pushSnapshot(link.binary, 40, "covered");
+      historyPart(link.binary, 39, 0, 7);
+      historyPart(link.binary, 40, 0, 3);
+      expect(term.resets).toBe(0);
+      expect(term.written).toEqual([""]);
+      historyPart(link.binary, 40, 3, 7);
+      historyPart(link.binary, 40, 0, 7);
+      expect(term.resets).toBe(1);
+      expect(term.written).toEqual(["", "history"]);
+      expect(term.options.disableStdin).toBe(false);
+      term.finishWrite();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(link.requests).toContainEqual(
+        expect.objectContaining({ type: "terminal_ack", up_to_chunk: 40 }),
+      );
+      pushOutput(link.binary, 41, "next");
+      expect(term.written.at(-1)).toBe("next");
       controller.dispose();
     });
 

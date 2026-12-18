@@ -1889,6 +1889,7 @@ async fn large_terminal_snapshot_keeps_the_secure_socket_open() {
         let ResponseBody::TerminalAttached {
             snapshot,
             start_seq,
+            snapshot_follows,
             ..
         } = client
             .request(ClientRequest::TerminalAttach {
@@ -1903,15 +1904,15 @@ async fn large_terminal_snapshot_keeps_the_secure_socket_open() {
         else {
             panic!("expected attach")
         };
+        assert_eq!(snapshot_follows, snapshot_parts.unwrap_or(false));
+        assert!(start_seq > 0);
         if snapshot_parts.is_none() {
             // An older client still gets the whole history inline: the reply
             // is JSON text, which the daemon splits into frames that fit.
             assert!(snapshot.len() > rein_transport::DEFAULT_MAX_FRAME_BYTES);
             assert!(snapshot.contains("line 1100 ") && snapshot.contains("line 6000 "));
-            assert!(start_seq > 0);
         } else {
             assert!(snapshot.is_empty());
-            assert_eq!(start_seq, 0);
             let mut joined = Vec::new();
             loop {
                 let SecureFrame::Binary(bytes) = client.next_any().await else {
@@ -1920,6 +1921,7 @@ async fn large_terminal_snapshot_keeps_the_secure_socket_open() {
                 assert!(bytes.len() <= rein_transport::DEFAULT_MAX_FRAME_BYTES);
                 let frame = BinaryFrame::decode(&bytes).unwrap();
                 assert_eq!(frame.kind, BinaryKind::PtySnapshotPart);
+                assert_eq!(frame.seq, start_seq);
                 assert_eq!(frame.stream_id, terminal.stream_id);
                 assert_eq!(frame.payload[..4], (joined.len() as u32).to_le_bytes());
                 let total = u32::from_le_bytes(frame.payload[4..8].try_into().unwrap()) as usize;

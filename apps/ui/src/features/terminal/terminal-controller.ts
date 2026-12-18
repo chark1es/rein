@@ -193,6 +193,8 @@ export class TerminalController {
   private streamId = 0;
   private tracker: AckTracker | null = null;
   private readonly snapshotParts = new SnapshotAssembler();
+  /** Only the promised parts may replace the previous viewer's screen. */
+  private expectedSnapshotSeq: number | null = null;
   /** How the process ended, kept so a later snapshot can show it again. */
   private exit: TerminalExit | null = null;
   private pending: BinaryFrame[] = [];
@@ -847,6 +849,8 @@ export class TerminalController {
       if (this.status.phase !== "reconnecting") this.pauseInput();
       // Hold output until the new viewer's snapshot says where it starts.
       this.tracker = null;
+      this.expectedSnapshotSeq = null;
+      this.snapshotParts.clear();
       this.pending = [];
     }
     try {
@@ -870,7 +874,9 @@ export class TerminalController {
       this.streamId = attached.terminal.stream_id;
       this.tracker = new AckTracker(attached.start_seq);
       if (this.borrowed) this.onShell?.(attached.terminal.shell);
-      if (initial) {
+      if (attached.snapshot_follows) {
+        this.expectedSnapshotSeq = attached.start_seq;
+      } else if (initial) {
         term.write(attached.snapshot);
         term.focus();
       } else {
@@ -929,11 +935,20 @@ export class TerminalController {
     const term = this.term;
     if (!term || !this.tracker || received.streamId !== this.streamId) return;
 
+    const expected = this.expectedSnapshotSeq;
+    // The new viewer sends its parts before any live output. Other frames
+    // here were queued by the viewer it replaced on this connection.
+    if (
+      expected !== null &&
+      (received.kind !== BinaryKind.PtySnapshotPart || received.seq !== expected)
+    )
+      return;
+
     let frame = received;
     if (received.kind === BinaryKind.PtySnapshotPart) {
       // A large snapshot comes in parts (ADR-192); it applies exactly like a
       // one-frame snapshot once the last part is in.
-      if (received.seq <= this.tracker.position) return;
+      if (expected === null && received.seq <= this.tracker.position) return;
       const payload = this.snapshotParts.accept(received);
       if (!payload) return;
       frame = { ...received, kind: BinaryKind.PtySnapshot, payload };
@@ -958,7 +973,8 @@ export class TerminalController {
     }
 
     if (frame.kind === BinaryKind.PtySnapshot) {
-      if (frame.seq <= this.tracker.position) return;
+      if (expected === null && frame.seq <= this.tracker.position) return;
+      this.expectedSnapshotSeq = null;
       term.reset();
       this.tracker.reset(frame.seq);
       // xterm's reset keeps its parser state and its UTF-8 decoder, so the

@@ -14447,9 +14447,10 @@ sent whole and could close the paired session with every thread on it.
   parts (at most 8 MiB), resets the terminal once and acknowledges the
   sequence. The snapshot holds the whole credit window until that ack, so a
   viewer that keeps lagging cannot queue one large replay after another. On
-  attach the reply then carries an empty snapshot at sequence zero and the
-  parts follow it, before any live output. Older clients keep the inline
-  attach snapshot; an older daemon ignores the opt-in.
+  attach the reply sets `snapshot_follows` and keeps the captured `start_seq`.
+  The viewer ignores queued output from the previous attach and replaces the
+  screen once the parts at that sequence arrive, before any live output.
+  Older clients keep the inline snapshot. Older daemons ignore the opt-in.
 - Snapshots copy the grid and its sequence under the screen lock and render
   outside it, on a blocking thread, so the PTY reader is not stalled. The
   tradeoff is memory: each copy is the whole grid, about 5,000 lines × columns

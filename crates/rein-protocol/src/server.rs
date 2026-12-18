@@ -726,6 +726,10 @@ pub enum ResponseBody {
         /// Last output sequence already contained in `snapshot`.
         #[ts(type = "number")]
         start_seq: u64,
+        /// Binary snapshot parts at `start_seq` follow instead of inline ANSI.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        snapshot_follows: bool,
     },
     /// Shells installed on the host, default first.
     TerminalShells {
@@ -2450,6 +2454,7 @@ mod tests {
             },
             snapshot: "hello".into(),
             start_seq: 3,
+            snapshot_follows: true,
         };
         let value = serde_json::to_value(ServerFrame::Response {
             id: 1,
@@ -2458,6 +2463,16 @@ mod tests {
         .unwrap();
         assert_eq!(value["result"]["Ok"]["type"], "terminal_attached");
         assert_eq!(value["result"]["Ok"]["start_seq"], 3);
+        let mut body = value["result"]["Ok"].clone();
+        assert_eq!(body["snapshot_follows"], true);
+        body.as_object_mut().unwrap().remove("snapshot_follows");
+        assert!(matches!(
+            serde_json::from_value::<ResponseBody>(body).unwrap(),
+            ResponseBody::TerminalAttached {
+                snapshot_follows: false,
+                ..
+            }
+        ));
     }
 
     #[test]

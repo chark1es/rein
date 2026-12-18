@@ -87,21 +87,19 @@ pub struct Attached {
 impl Attached {
     /// The attach reply.
     ///
-    /// A snapshot that needs parts follows the reply as binary parts, so the
-    /// reply carries the stream id with an empty snapshot at sequence zero
-    /// and the viewer can route those parts as soon as they arrive. Every
-    /// other snapshot goes inline as JSON text, which the writer splits into
-    /// frames that fit a paired session (ADR-192).
+    /// Always report the captured sequence so the client can discard queued
+    /// output from an earlier viewer. Large snapshots follow in binary parts
+    /// for viewers that requested them (ADR-192).
     pub(crate) fn response(&mut self) -> ResponseBody {
-        let (snapshot, start_seq) = if self.parts {
-            (String::new(), 0)
-        } else {
-            (std::mem::take(&mut self.snapshot.ansi), self.snapshot.seq)
-        };
         ResponseBody::TerminalAttached {
             terminal: self.terminal.clone(),
-            snapshot,
-            start_seq,
+            snapshot: if self.parts {
+                String::new()
+            } else {
+                std::mem::take(&mut self.snapshot.ansi)
+            },
+            start_seq: self.snapshot.seq,
+            snapshot_follows: self.parts,
         }
     }
 

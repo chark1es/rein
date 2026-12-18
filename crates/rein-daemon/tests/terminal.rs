@@ -296,6 +296,7 @@ impl Client {
                 terminal,
                 snapshot,
                 start_seq,
+                snapshot_follows: false,
             } => {
                 self.attached = Some(terminal.terminal_id.clone());
                 AttachedView {

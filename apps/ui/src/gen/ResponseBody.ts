@@ -619,7 +619,11 @@ snapshot: string,
 /**
  * Last output sequence already contained in `snapshot`.
  */
-start_seq: number, } | { "type": "terminal_shells", 
+start_seq: number, 
+/**
+ * Binary snapshot parts at `start_seq` follow instead of inline ANSI.
+ */
+snapshot_follows?: boolean, } | { "type": "terminal_shells", 
 /**
  * Detected shells; the first one has `default` set.
  */
