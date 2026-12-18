@@ -125,7 +125,7 @@ async fn github_reads_rest_and_graphql_into_normalised_types() {
                     "line": 12,
                     "originalLine": 12,
                     "diffSide": "RIGHT",
-                    "comments": {"nodes": [{
+                    "comments": {"pageInfo": {"hasNextPage": false}, "nodes": [{
                         "id": "PRRC_1",
                         "databaseId": 1001,
                         "body": "This can panic.",

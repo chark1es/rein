@@ -170,6 +170,7 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
         let mut threads = Vec::new();
         let mut truncated = false;
         let mut cursor: Option<String> = None;
+        let mut cursors = std::collections::HashSet::new();
         loop {
             let body = json!({
                 "query": query,
@@ -192,30 +193,40 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
             if let Some(error) = graphql_rate_limit(&value) {
                 return Err(error);
             }
+            let invalid = || ForgeError::Parse("incomplete GitHub review threads".into());
+            if let Some(errors) = value.get("errors") {
+                let errors = errors.as_array().ok_or_else(invalid)?;
+                if !errors.is_empty() {
+                    if errors.iter().all(|error| {
+                        matches!(
+                            error["type"].as_str(),
+                            Some("FORBIDDEN" | "NOT_FOUND" | "INSUFFICIENT_SCOPES")
+                        )
+                    }) {
+                        return Ok(None);
+                    }
+                    return Err(invalid());
+                }
+            }
             let connection = &value["data"]["repository"]["pullRequest"]["reviewThreads"];
-            let Some(nodes) = connection["nodes"].as_array() else {
-                return Ok(None);
-            };
+            let nodes = connection["nodes"].as_array().ok_or_else(invalid)?;
             for node in nodes {
-                if node["comments"]["pageInfo"]["hasNextPage"].as_bool() == Some(true) {
-                    truncated = true;
-                }
-                if let Some(thread) = map_review_thread(node) {
-                    threads.push(thread);
-                }
+                truncated |= node["comments"]["pageInfo"]["hasNextPage"]
+                    .as_bool()
+                    .ok_or_else(invalid)?;
+                threads.push(map_review_thread(node).ok_or_else(invalid)?);
             }
-            let has_next = connection["pageInfo"]["hasNextPage"]
+            if !connection["pageInfo"]["hasNextPage"]
                 .as_bool()
-                .unwrap_or(false);
-            if !has_next {
+                .ok_or_else(invalid)?
+            {
                 break;
             }
-            cursor = connection["pageInfo"]["endCursor"]
-                .as_str()
-                .map(ToOwned::to_owned);
-            if cursor.is_none() {
-                break;
+            let next = optional_text(&connection["pageInfo"], "endCursor").ok_or_else(invalid)?;
+            if !cursors.insert(next.clone()) {
+                return Err(invalid());
             }
+            cursor = Some(next);
         }
         Ok(Some((threads, truncated)))
     }
@@ -1093,7 +1104,7 @@ fn map_review_thread(value: &Value) -> Option<ForgeReviewThread> {
     let comments = value["comments"]["nodes"]
         .as_array()?
         .iter()
-        .filter_map(|comment| {
+        .map(|comment| {
             let comment_id = comment["databaseId"]
                 .as_u64()
                 .map(|id| id.to_string())
@@ -1117,7 +1128,7 @@ fn map_review_thread(value: &Value) -> Option<ForgeReviewThread> {
                 in_reply_to: comment["replyTo"]["id"].as_str().map(ToOwned::to_owned),
             })
         })
-        .collect::<Vec<_>>();
+        .collect::<Option<Vec<_>>>()?;
     Some(ForgeReviewThread {
         thread_id: optional_text(value, "id")?,
         path: text(value, "path"),
@@ -1126,8 +1137,8 @@ fn map_review_thread(value: &Value) -> Option<ForgeReviewThread> {
             .or_else(|| value["originalLine"].as_u64())
             .map(|line| line as u32),
         side,
-        resolved: value["isResolved"].as_bool().unwrap_or(false),
-        outdated: value["isOutdated"].as_bool().unwrap_or(false),
+        resolved: value["isResolved"].as_bool()?,
+        outdated: value["isOutdated"].as_bool()?,
         comments,
     })
 }
