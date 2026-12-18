@@ -889,14 +889,20 @@ mod tests {
 
     #[test]
     fn an_unevaluable_rule_keeps_every_check_gating_and_an_invalid_one_gates_nothing() {
-        let mut checks = vec![
-            reported("ci/lint", ForgeCheckStatus::Success),
-            reported("ci/test", ForgeCheckStatus::InProgress),
-        ];
-        // Nested braces are valid on Gitea but mis-evaluated by its matcher.
-        mark_required(&mut checks, &["{a,{b,c}}".into()], RequiredSyntax::Glob);
+        let mut checks = vec![reported("docs", ForgeCheckStatus::Success)];
+        let rules = ["{Lint*,Build}".into(), "{a,{b,c}}".into()];
+        mark_required(&mut checks, &rules, RequiredSyntax::Glob);
         assert!(checks.iter().all(|check| check.required == Some(true)));
-        assert_eq!(checks.len(), 2, "no placeholder for a rule nobody can read");
+        for rule in rules {
+            assert!(
+                checks
+                    .iter()
+                    .any(|c| c.name == rule && c.expected == Some(true))
+            );
+        }
+        let finished = finish_checks(&github_repo(), 1, "abc".into(), checks);
+        assert_eq!(finished.state, ForgeChecksState::Pending);
+        assert_eq!(finished.pending, 2);
 
         let mut checks = vec![reported("ci/lint", ForgeCheckStatus::Success)];
         mark_required(&mut checks, &["ci/[".into()], RequiredSyntax::Glob);

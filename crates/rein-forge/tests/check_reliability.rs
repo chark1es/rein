@@ -511,15 +511,22 @@ async fn gitlab_blocking_failures_and_manual_jobs_still_count() {
 }
 
 #[tokio::test]
-async fn gitlab_canceling_job_is_not_left_unknown() {
-    let jobs = json!([
+async fn gitlab_canceling_job_only_fails_once_it_finishes() {
+    let mut jobs = json!([
         {"id": 1, "name": "build", "status": "canceling", "allow_failure": false,
          "web_url": null, "started_at": null, "finished_at": null, "duration": null,
          "failure_reason": null}
     ]);
+    let server = gitlab_server(ResponseTemplate::new(200).set_body_json(&jobs)).await;
+    let pending = gitlab_checks(&server).await.unwrap();
+    assert_eq!(pending.checks[0].status, ForgeCheckStatus::InProgress);
+    assert_eq!(pending.failed, 0);
+    jobs[0]["status"] = json!("canceled");
+    jobs[0]["finished_at"] = json!("2026-11-12T10:01:00Z");
     let server = gitlab_server(ResponseTemplate::new(200).set_body_json(jobs)).await;
     let checks = gitlab_checks(&server).await.unwrap();
     assert_eq!(checks.checks[0].status, ForgeCheckStatus::Cancelled);
+    assert_eq!(checks.failed, 1);
 }
 
 #[tokio::test]
@@ -557,4 +564,247 @@ async fn bitbucket_failed_status_read_fails_the_list_but_a_missing_one_does_not(
             .await;
         assert_eq!(result.is_ok(), expect_ok, "{result:?}");
     }
+}
+
+#[tokio::test]
+async fn github_losing_either_rule_source_cannot_turn_a_pending_poll_into_a_pass() {
+    for fail_classic in [false, true] {
+        let server = github_server(
+            ok(r#"{"total_count":0,"check_runs":[]}"#),
+            ok(GH_STATUS_VERCEL),
+        )
+        .await;
+        for (classic, route) in [
+            (true, "branches/main/protection/required_status_checks"),
+            (false, "rules/branches/main"),
+        ] {
+            let transient = classic == fail_classic;
+            let name = if transient { "test" } else { "Vercel" };
+            let rules = if classic {
+                json!({"contexts":[name]})
+            } else {
+                json!([{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":name}]}}])
+            };
+            let url = format!("{GH_BASE}/{route}");
+            Mock::given(path(url.clone()))
+                .respond_with(ResponseTemplate::new(200).set_body_json(rules))
+                .up_to_n_times(if transient { 1 } else { 2 })
+                .mount(&server)
+                .await;
+            if transient {
+                mount_get(&server, url, bad_gateway()).await;
+            }
+        }
+        let first = github_checks(&server).await.unwrap();
+        assert_eq!(first.state, ForgeChecksState::Pending);
+        assert!(
+            first
+                .checks
+                .iter()
+                .any(|c| c.name == "test" && c.expected == Some(true))
+        );
+        // The watch cannot see a RequiredChecksPassed transition from an error.
+        assert!(matches!(
+            github_checks(&server).await,
+            Err(ForgeError::Network(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn github_missing_check_runs_do_not_pass_on_a_green_status() {
+    let server = github_server(ResponseTemplate::new(404), ok(GH_STATUS_VERCEL)).await;
+    assert!(matches!(
+        github_checks(&server).await,
+        Err(ForgeError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn github_required_status_on_page_two_replaces_the_placeholder() {
+    let rows: Vec<_> = (0..100)
+        .map(|id| json!({"context":format!("ci-{id}"),"state":"success"}))
+        .collect();
+    let first = json!({"total_count":101, "statuses":rows});
+    let server = github_server(
+        ok(r#"{"total_count":0,"check_runs":[]}"#),
+        ResponseTemplate::new(200).set_body_json(first),
+    )
+    .await;
+    let mut last = fixture(GH_STATUS_VERCEL);
+    last["total_count"] = json!(101);
+    Mock::given(path(format!("{GH_BASE}/commits/{GH_SHA}/status")))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(last))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    mount_get(
+        &server,
+        format!("{GH_BASE}/branches/main/protection/required_status_checks"),
+        ok(r#"{"contexts":["Vercel"]}"#),
+    )
+    .await;
+    let checks = github_checks(&server).await.unwrap();
+    assert_eq!(checks.state, ForgeChecksState::Passing);
+    assert_eq!(checks.total, 101);
+    let deploy = checks.checks.iter().find(|c| c.name == "Vercel").unwrap();
+    assert_eq!(deploy.required, Some(true));
+    assert_eq!(deploy.expected, None);
+}
+
+#[tokio::test]
+async fn github_rejects_incomplete_check_and_status_pages() {
+    for length in [0, 1, 100] {
+        let runs = vec![fixture(GH_RUNS)["check_runs"][0].clone(); length];
+        let statuses = vec![fixture(GH_STATUS_VERCEL)["statuses"][0].clone(); length];
+        let runs =
+            ResponseTemplate::new(200).set_body_json(json!({"total_count":1001,"check_runs":runs}));
+        let statuses = ResponseTemplate::new(200)
+            .set_body_json(json!({"total_count":1001,"statuses":statuses}));
+        let server = github_server(runs, ok(GH_STATUS_VERCEL)).await;
+        assert!(github_checks(&server).await.is_err());
+        let server = github_server(ok(GH_RUNS), statuses).await;
+        assert!(github_checks(&server).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn gitea_incomplete_history_cannot_hide_an_older_context() {
+    for rows in [json!([]), fixture(GT_HISTORY)] {
+        let server = gitea_server(
+            ResponseTemplate::new(200)
+                .insert_header("x-total-count", "301")
+                .set_body_json(rows),
+        )
+        .await;
+        assert!(gitea_checks(&server).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn gitlab_jobs_with_a_sixth_page_fail_the_read() {
+    let server = gitlab_server(ok(GL_JOBS_WARNINGS)).await;
+    let next = format!(
+        "{}/api/v4/projects/acme%2Fwidget/pipelines/77/jobs?page=2",
+        server.uri()
+    );
+    Mock::given(path_regex(r"/pipelines/77/jobs$"))
+        .respond_with(ok(GL_JOBS_WARNINGS).insert_header("link", format!("<{next}>; rel=\"next\"")))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    assert!(gitlab_checks(&server).await.is_err());
+}
+
+#[tokio::test]
+async fn bitbucket_statuses_with_a_sixth_page_fail_the_read() {
+    let server = MockServer::start().await;
+    let base = "/2.0/repositories/acme/widget";
+    mount_get(&server, format!("{base}/pullrequests/42"), ok(BB_PR)).await;
+    let route = format!("{base}/commit/aaaa1111bbbb2222cccc3333dddd4444eeee5555/statuses");
+    let mut statuses = fixture(include_str!("fixtures/bitbucket_statuses.json"));
+    statuses["next"] = json!(format!("{}{route}?page=2", server.uri()));
+    mount_get(
+        &server,
+        route,
+        ResponseTemplate::new(200).set_body_json(statuses),
+    )
+    .await;
+    let client = BitbucketClient::new(&server.uri(), "ATBB-token", None, 120).unwrap();
+    assert!(
+        client
+            .list_checks(&repo(ForgeKind::Bitbucket, &server.uri()), 42)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn github_partial_or_malformed_threads_never_reopen_resolved_threads() {
+    let mut partial = fixture(GH_THREADS);
+    partial["errors"] = json!([{"type":"FORBIDDEN"},{"message":"timeout"}]);
+    let mut missing_resolution = fixture(GH_THREADS);
+    missing_resolution["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][0]["isResolved"] =
+        Value::Null;
+    for body in [
+        partial,
+        missing_resolution,
+        json!({"errors":[{"message":"timeout"}],"data":null}),
+        json!({"data":null}),
+        json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}),
+        json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[],"pageInfo":{"hasNextPage":true}}}}}}),
+    ] {
+        let server = github_comments_server(ResponseTemplate::new(200).set_body_json(body)).await;
+        assert!(github_comments(&server).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn github_only_access_errors_allow_graphql_fallback() {
+    for kind in ["FORBIDDEN", "NOT_FOUND", "INSUFFICIENT_SCOPES"] {
+        let server = github_comments_server(ResponseTemplate::new(200).set_body_json(json!({
+            "errors":[{"type":kind}], "data":null
+        })))
+        .await;
+        assert!(github_comments(&server).await.is_ok());
+    }
+}
+
+#[tokio::test]
+async fn github_another_workflows_same_named_cancellation_survives() {
+    let mut runs = fixture(GH_RUNS_SUPERSEDED);
+    runs["check_runs"][1]["name"] = json!("release-dry-run");
+    let server = github_server(
+        ResponseTemplate::new(200).set_body_json(runs),
+        ok(GH_STATUS_VERCEL),
+    )
+    .await;
+    mount_get(
+        &server,
+        format!("{GH_BASE}/actions/runs"),
+        ok(GH_WORKFLOW_RUNS),
+    )
+    .await;
+    let checks = github_checks(&server).await.unwrap();
+    assert_eq!(checks.failed, 1);
+    assert!(checks.checks.iter().any(
+        |c| c.name == "release-dry-run" && c.details_url.as_deref().unwrap().ends_with("/1992")
+    ));
+}
+
+#[tokio::test]
+async fn github_superseded_cancellation_cannot_mask_a_failed_status_or_drop_a_required_run() {
+    let mut runs = fixture(GH_RUNS_SUPERSEDED);
+    runs["check_runs"][1]["name"] = json!("Vercel");
+    let mut status = fixture(GH_STATUS_VERCEL);
+    status["statuses"][0]["state"] = json!("failure");
+    let server = github_server(
+        ResponseTemplate::new(200).set_body_json(runs),
+        ResponseTemplate::new(200).set_body_json(status),
+    )
+    .await;
+    mount_get(
+        &server,
+        format!("{GH_BASE}/actions/runs"),
+        ok(GH_WORKFLOW_RUNS),
+    )
+    .await;
+    let checks = github_checks(&server).await.unwrap();
+    assert!(
+        checks
+            .checks
+            .iter()
+            .any(|c| c.name == "Vercel" && c.status == ForgeCheckStatus::Failure)
+    );
+    mount_get(
+        &server,
+        format!("{GH_BASE}/branches/main/protection/required_status_checks"),
+        ok(r#"{"contexts":["Vercel"]}"#),
+    )
+    .await;
+    let checks = github_checks(&server).await.unwrap();
+    assert!(checks.checks.iter().any(|c| c.name == "Vercel"
+        && c.status == ForgeCheckStatus::Cancelled
+        && c.required == Some(true)));
 }
