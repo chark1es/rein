@@ -559,6 +559,21 @@ ChaCha20-Poly1305 and a sibling `<path>.key` file with mode `0600`. `logout`
 revokes the refresh token, forgets the local session, and leaves the transport
 identity in place.
 
+rein-connect replaces the refresh token on every refresh. The daemon runs each
+refresh (the request and saving the new pair) as a task of its own that holds
+the one-refresh-at-a-time lock, so a caller that stops waiting (a check with a
+shorter timeout, the daemon stopping) cannot drop the new token after
+rein-connect has already spent the old one. A stopping daemon waits up to 5 s
+for a refresh in flight; the HTTP client's 20 s timeout bounds it.
+
+Every proof carries a timestamp rein-connect accepts only within 60 s of its own
+clock; a stale one is refused as `proof_stale`, with rein-connect's time in the
+hint. The daemon reads rein-connect's time from the `Date` header of every
+answer. When it differs by 10 s or more (a WSL clock after the Windows host
+slept, a dual-boot PC keeping local time), proofs, the relay socket's included,
+are signed with rein-connect's time, and a 401 that taught the daemon a new
+offset is sent once more at once. The offset is logged when it changes.
+
 `login` also publishes the machine's hosts (including WSL distributions) and
 its address candidates immediately; `serve` republishes them on every start.
 
@@ -781,7 +796,10 @@ The daemon publishes, in order: an explicit `--extra-bind` address, the
 primary LAN IPv4 address, the Tailscale IPv4 address when `tailscale` is
 `auto` and the node is up, and finally `relay:<connect base URL>`. Tailscale is
 detected with `tailscale status --json` and falls back to `tailscale ip -4`;
-detection failures mean "off" and never block startup. When Tailscale is up,
+detection failures mean "off" and never block startup. A proxy's TUN fake-IP
+address (`198.18.0.0/15`, and `fdfe:dcba:9876::/48` for IPv6, used by Clash,
+Surge, sing-box and mihomo) is never advertised: nothing else can reach it,
+and the routing table would otherwise put it first. When Tailscale is up,
 the secure listener also binds the tailnet address, so a client can keep a
 direct tailnet path warm next to the relay.
 

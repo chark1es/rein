@@ -58,6 +58,11 @@ lists the devices again before it shows that emulator's screen or lets its keys,
 act. Until then they are greyed out; if that listing fails, they stay that way until one succeeds.
 A phone plugged in by cable keeps its keys through a reconnect.
 
+If `adb`, the emulator or `xcrun simctl` fails or times out for a moment (adb's server restarting,
+`simctl` while Xcode boots a Simulator), the list keeps what that tool found last, with its error,
+and taps and typing on a running device keep working. A listing that works and no longer names a
+device removes it.
+
 ## Agents
 
 Turn on **Agents can use devices** in the same Labs group, and the agents rein runs on that
