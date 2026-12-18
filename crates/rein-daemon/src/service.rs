@@ -1930,9 +1930,7 @@ fn heal_systemd_oom_policy_at(
             return Ok(OomPolicyHeal::SetByThePerson(line.to_owned()));
         }
     }
-    let folder = drop_in
-        .parent()
-        .context("the drop-in path has no folder")?;
+    let folder = drop_in.parent().context("the drop-in path has no folder")?;
     std::fs::create_dir_all(folder).with_context(|| format!("create {}", folder.display()))?;
     crate::text_generation::write_atomic(drop_in, OOM_POLICY_DROP_IN_TEXT.as_bytes())
         .with_context(|| format!("write {}", drop_in.display()))?;
@@ -4475,7 +4473,10 @@ mod tests {
             OomPolicyHeal::Healed
         );
         let written = std::fs::read_to_string(&drop_in).unwrap();
-        assert!(written.contains("[Service]\nOOMPolicy=continue\n"), "{written}");
+        assert!(
+            written.contains("[Service]\nOOMPolicy=continue\n"),
+            "{written}"
+        );
         assert_eq!(
             calls.lock().unwrap().last().unwrap(),
             "systemctl --user daemon-reload"

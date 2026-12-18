@@ -21,7 +21,8 @@ fn current() -> Option<PathBuf> {
 /// The cgroups from `path` up to and including `root`, the nearest first.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn ancestors<'a>(path: &'a Path, root: &'a Path) -> impl Iterator<Item = &'a Path> {
-    path.ancestors().take_while(move |dir| dir.starts_with(root))
+    path.ancestors()
+        .take_while(move |dir| dir.starts_with(root))
 }
 
 /// One `/proc/meminfo` field, in bytes.
@@ -200,7 +201,10 @@ fn write_limits(path: &Path, limits: Limits) -> io::Result<()> {
         path.join("cpu.max"),
         format!("{} 100000", (limits.cpu * 100).max(1000)),
     )?;
-    let high = (path.join("memory.high"), (limits.bytes * 9 / 10).to_string());
+    let high = (
+        path.join("memory.high"),
+        (limits.bytes * 9 / 10).to_string(),
+    );
     let max = (path.join("memory.max"), limits.bytes.to_string());
     let growing = number(path.join("memory.max")).is_some_and(|now| now < limits.bytes);
     let order = if growing { [max, high] } else { [high, max] };
