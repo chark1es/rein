@@ -344,6 +344,8 @@ impl Harness for OpenCodeHarness {
         ));
 
         Ok(Box::new(OpenCodeSession {
+            native_steer:parse_semver(&install.version).is_some_and(|version|version>=(2,3,1)),
+            completion:Some(events_tx.downgrade()),
             kind: self.kind(),
             http,
             base_url,
@@ -365,6 +367,8 @@ impl Harness for OpenCodeHarness {
 
 /// The session returned by [`OpenCodeHarness`].
 pub struct OpenCodeSession {
+    native_steer:bool,
+    completion:Option<mpsc::WeakSender<HarnessEvent>>,
     kind: HarnessKind,
     http: reqwest::Client,
     base_url: String,
@@ -417,6 +421,43 @@ impl OpenCodeSession {
 
 #[async_trait]
 impl HarnessSession for OpenCodeSession {
+    fn steer_mode(&self)->rein_protocol::SteerMode{
+        if self.native_steer {rein_protocol::SteerMode::Native} else {rein_protocol::SteerMode::Restart}
+    }
+
+    async fn steer(&mut self,input:UserInput)->Result<(),HarnessError>{
+        if !self.native_steer {return Err(HarnessError::Unsupported{harness:self.kind,feature:"steering a running turn".into()});}
+        let session_id=self.current_session_id().ok_or_else(||HarnessError::NotSent{harness:self.kind,message:"OpenCode session ended".into()})?;
+        let id=format!("msg_rein_{}",rein_protocol::QueuedMessageId::new_uuid_v7());
+        let (text,files)=build_prompt(&input.text,&input.attachments);
+        let mut body=json!({"text":text,"delivery":"steer","id":id});
+        if !files.is_empty(){body["files"]=Value::Array(files);}
+        let receipt=lock(&self.parser).admission.begin(id);
+        let send=self.http.post(format!("{}/api/session/{session_id}/prompt",self.base_url))
+            .basic_auth("opencode",Some(&self.password)).timeout(Duration::from_secs(8)).json(&body).send();
+        let kind=self.kind;
+        // The SSE receipt can precede the HTTP reply. A server error or
+        // lost response after sending cannot prove the prompt was refused.
+        let result=tokio::select! {
+            biased;
+            confirmed=crate::admission::confirm(kind,receipt)=>confirmed,
+            error=async {
+                match send.await {
+                    Ok(response) if response.status().is_client_error()=>HarnessError::NotSent{harness:kind,message:format!("OpenCode declined the steer ({})",response.status())},
+                    Ok(response) if response.status().is_success()=>std::future::pending().await,
+                    _=>HarnessError::Transport{harness:kind,message:"OpenCode did not confirm the steer".into()}
+                }
+            }=>Err(error)
+        };
+        if result.is_err() {
+            let held=lock(&self.parser).admission.abandon();
+            if let Some(event)=held && let Some(tx)=self.completion.as_ref().and_then(|tx|tx.upgrade()){
+                let _=tx.send(event).await;
+            }
+        }
+        result
+    }
+
     fn process_id(&self) -> Option<u32> {
         Some(self.pid)
     }
@@ -1727,6 +1768,8 @@ mod tests {
         let parser = Arc::new(Mutex::new(OpenCodeParser::new()));
         assert!(lock(&parser).adopt_session("ses_test"));
         OpenCodeSession {
+            native_steer:true,
+            completion:None,
             kind: HarnessKind::Opencode,
             http: reqwest::Client::new(),
             base_url,

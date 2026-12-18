@@ -33,6 +33,7 @@ const DIAGNOSTIC_CHARS: usize = 320;
 /// The normaliser for one OpenCode server event stream.
 #[derive(Debug)]
 pub struct OpenCodeParser {
+    pub(super) admission:crate::admission::Admission,
     session_id: Option<String>,
     model: Option<String>,
     started: bool,
@@ -82,6 +83,7 @@ impl OpenCodeParser {
             turn_started_ms: None,
             turn_finish: None,
             turn_done: false,
+            admission: Default::default(),
             limit_seen: false,
             windows: HashMap::new(),
         }
@@ -141,7 +143,17 @@ impl OpenCodeParser {
                 events.push(event);
             }
         }
+        let own_steer=self.admission.id().is_some_and(|id|data["inboxID"]==id);
+        // A steer is not a new execution. Its enqueue cannot reset the
+        // running execution's accumulated usage or tool state.
+        if own_steer && event_type=="session.inbox.enqueued" {return events;}
+        let receipt=match event_type {
+            "session.inbox.delivered" if own_steer=>{self.turn_done=false;Some(true)},
+            "session.inbox.cancelled" if own_steer=>Some(false),
+            _=>None,
+        };
         events.extend(self.on_event(event_type, data, created));
+        self.admission.observe(receipt,&mut events);
         events
     }
 
