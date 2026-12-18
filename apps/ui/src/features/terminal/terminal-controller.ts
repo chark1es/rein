@@ -18,12 +18,26 @@ import {
 import type { ReinClient } from "@/lib/client/client";
 import { ReinRequestError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
+import { pushToast } from "@/lib/toast";
 import { leavesTerminal } from "./focus-controls";
 import type { TerminalQueryReply } from "./terminal-reply";
 import { registerTerminalQueryHooks, TerminalQueryTracker } from "./terminal-reply";
 import { currentTerminalTheme } from "./theme";
 
-export type TerminalPhase = "opening" | "attached" | "exited" | "error" | "offline";
+/**
+ * `reconnecting`: the connection dropped after the terminal attached; xterm
+ * keeps its screen and the terminal attaches again when the daemon is back.
+ * `closed`: the terminal ended while this view was away, so there is nothing
+ * to attach to; a new shell is never opened in its place.
+ */
+export type TerminalPhase =
+  | "opening"
+  | "attached"
+  | "reconnecting"
+  | "closed"
+  | "exited"
+  | "error"
+  | "offline";
 
 export type TerminalStatus = {
   phase: TerminalPhase;
@@ -61,6 +75,65 @@ export type TerminalControllerOptions = {
 };
 
 const RESIZE_DEBOUNCE_MS = 120;
+
+/**
+ * Largest PTY input frame. A bigger paste goes out as several frames in
+ * order: the paired transport refuses a frame over 512 KiB, and smaller
+ * frames let the send window drain between them.
+ */
+export const INPUT_CHUNK_BYTES = 32 * 1024;
+
+/** How long input waits for a full send window before it is given up. */
+const INPUT_BUSY_LIMIT_MS = 10_000;
+const INPUT_RETRY_MS = 50;
+const PASTE_END_RETRY_MS = 250;
+
+const PASTE_START = "\u001b[200~";
+const PASTE_END = "\u001b[201~";
+const PASTE_END_BYTES = new TextEncoder().encode(PASTE_END);
+
+/**
+ * Splits UTF-8 bytes into pieces of at most `max` bytes, never inside a
+ * character, so a surrogate pair (one four-byte character) is never cut.
+ */
+export function splitUtf8(bytes: Uint8Array, max: number): Uint8Array[] {
+  if (bytes.length <= max) return [bytes];
+  const pieces: Uint8Array[] = [];
+  let start = 0;
+  while (start < bytes.length) {
+    let end = Math.min(start + max, bytes.length);
+    if (end < bytes.length) {
+      // Back up over continuation bytes (10xxxxxx) to the character's start.
+      let cut = end;
+      while (cut > start && ((bytes[cut] ?? 0) & 0xc0) === 0x80) cut -= 1;
+      if (cut > start) end = cut;
+    }
+    pieces.push(bytes.subarray(start, end));
+    start = end;
+  }
+  return pieces;
+}
+
+/** Input waiting to be sent, in the order it was typed or pasted. */
+type InputItem = {
+  chunks: Uint8Array[];
+  /** The flag word for the frame (a marked query answer, or 0). */
+  seq: number;
+  /** A bracketed paste: cut short, the program must be told it ended. */
+  bracketed: boolean;
+  /** Chunks already sent. */
+  sent: number;
+};
+
+/** The send window is full for now; the same frame can go a moment later. */
+function sendWindowFull(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /window is full|backpressure/i.test(message);
+}
+
+function isNotFound(error: unknown): boolean {
+  return error instanceof ReinRequestError && error.proto.code === "not_found";
+}
 
 /**
  * Output frames held while the terminal opens, before the attach says where
@@ -142,6 +215,19 @@ export class TerminalController {
   private status: TerminalStatus = { phase: "opening" };
   /** Answers xterm owes the program since the last data chunk. */
   private readonly queryTracker = new TerminalQueryTracker();
+  /** Input not yet sent, oldest first; keystrokes wait behind a paste. */
+  private input: InputItem[] = [];
+  private inputTimer: ReturnType<typeof setTimeout> | null = null;
+  private inputBusySince: number | null = null;
+  /** A bracketed paste was cut short: its end marker goes before any input. */
+  private pasteEndOwed = false;
+  /** Tells a stale re-attach answer from the current one. */
+  private attachGeneration = 0;
+  /** The attached status to return to when the same connection recovers. */
+  private liveStatus: TerminalStatus | null = null;
+  /** Tells a stale resize answer from the latest one. */
+  private resizeGeneration = 0;
+  private resizePending = false;
 
   async start(options: TerminalControllerOptions): Promise<void> {
     this.client = options.client;
@@ -248,40 +334,9 @@ export class TerminalController {
         this.onShell?.(opened.terminal.shell);
       }
 
-      const attached = await options.client.request({
-        type: "terminal_attach",
-        terminal_id: this.terminalId,
-        cols: Math.max(term.cols, 2),
-        rows: Math.max(term.rows, 1),
-        reply_positions_v2: true,
-        snapshot_parts: true,
-      });
-      if (this.disposed) {
-        // The view went away while it attached: its detach may have reached
-        // the daemon first, so stop viewing again now the attach landed.
-        if (this.borrowed && !borrowedViewCount(options.client, this.terminalId)) {
-          detach(options.client, this.terminalId);
-        }
-        return;
-      }
-      this.streamId = attached.terminal.stream_id;
-      this.tracker = new AckTracker(attached.start_seq);
-      term.write(attached.snapshot);
-      if (this.borrowed) {
-        this.pending = this.pending.filter((frame) => frame.streamId === this.streamId);
-        this.onShell?.(attached.terminal.shell);
-      }
-
-      const queued = this.pending.splice(0);
-      this.pending = [];
-      for (const frame of queued) {
-        if (frame) this.applyFrame(frame);
-      }
-
-      this.emit({ phase: "attached", message: attached.terminal.shell });
-      // A command that already ended shows how, as a live exit would.
-      if (attached.terminal.exit) this.noteExit(attached.terminal.exit);
-      term.focus();
+      // From here on even the first attach can recover without replacing the shell.
+      this.bindConnection(options.client);
+      await this.attach(true);
     } catch (error) {
       this.pending = [];
       if (this.disposed) return;
@@ -306,25 +361,149 @@ export class TerminalController {
    */
   send(data: string, reply: TerminalQueryReply | null = null): void {
     if (!this.client || this.streamId === 0) return;
-    const payload = new TextEncoder().encode(data);
     const seq =
       reply === null
         ? 0
         : reply.position > 0
           ? ptyInputReplySeq(reply.position, reply.ordinal)
           : PTY_INPUT_REPLY;
+    const bracketed = data.startsWith(PASTE_START) && data.endsWith(PASTE_END);
+    this.enqueueInput(new TextEncoder().encode(data), seq, bracketed);
+  }
+
+  /**
+   * Pastes text the way xterm does: wrapped in bracketed-paste markers when
+   * the program asked for them, with line endings the program expects.
+   */
+  paste(text: string): void {
+    // xterm silently ignores paste when stdin is disabled.
+    if (this.term?.options.disableStdin) this.notSent(false);
+    else if (this.term) this.term.paste(text);
+    else this.send(text);
+  }
+
+  /** Sends raw bytes, such as a legacy mouse report, exactly as given. */
+  private sendBytes(bytes: Uint8Array): void {
+    if (!this.client || this.streamId === 0) return;
+    this.enqueueInput(bytes, 0, false);
+  }
+
+  /** Queues input behind anything still going out, and sends what it can. */
+  private enqueueInput(bytes: Uint8Array, seq: number, bracketed: boolean): void {
+    if (bytes.length === 0) return;
+    if (
+      this.status.phase === "reconnecting" ||
+      this.status.phase === "closed" ||
+      this.status.phase === "exited" ||
+      this.status.phase === "error"
+    ) {
+      // Nobody is attached to write it: say so rather than lose it quietly.
+      this.notSent(false);
+      return;
+    }
+    // A new key can wake a waiting end marker immediately.
+    if (this.pasteEndOwed && !this.input.length && this.inputTimer) {
+      clearTimeout(this.inputTimer);
+      this.inputTimer = null;
+    }
+    const chunks = splitUtf8(bytes, INPUT_CHUNK_BYTES);
+    this.input.push({ chunks, seq, bracketed: bracketed && chunks.length > 1, sent: 0 });
+    this.pumpInput();
+  }
+
+  /** Sends queued input in order until it is all out or the window is full. */
+  private pumpInput(): void {
+    if (this.inputTimer || this.disposed || this.status.phase !== "attached") return;
+    const stuck = this.sendQueued();
+    if (stuck && this.pasteEndOwed && !this.input.length) {
+      this.retryInputAfter(PASTE_END_RETRY_MS);
+    } else if (stuck === "busy") this.waitForWindow();
+    else if (stuck === "failed") this.dropInput();
+  }
+
+  /** Sends what it can; says why it stopped short, or null when all is out. */
+  private sendQueued(): "busy" | "failed" | null {
+    if (this.pasteEndOwed) {
+      const result = this.sendFrame(PASTE_END_BYTES, 0);
+      if (result !== "sent") return result;
+      this.pasteEndOwed = false;
+      this.inputBusySince = null;
+    }
+    for (let item = this.input[0]; item; item = this.input[0]) {
+      const chunk = item.chunks[item.sent];
+      if (chunk) {
+        const result = this.sendFrame(chunk, item.seq);
+        if (result !== "sent") return result;
+        this.inputBusySince = null;
+        item.sent += 1;
+      }
+      if (item.sent >= item.chunks.length) this.input.shift();
+    }
+    return null;
+  }
+
+  private sendFrame(payload: Uint8Array, seq: number): "sent" | "busy" | "failed" {
+    if (!this.client || this.streamId === 0) return "failed";
     try {
       this.client.sendBinary(
-        encodeBinaryFrame({
-          kind: BinaryKind.PtyInput,
-          streamId: this.streamId,
-          seq,
-          payload,
-        }),
+        encodeBinaryFrame({ kind: BinaryKind.PtyInput, streamId: this.streamId, seq, payload }),
       );
-    } catch {
-      // The socket closed between keystrokes; the offline overlay takes over.
+      return "sent";
+    } catch (error) {
+      return sendWindowFull(error) ? "busy" : "failed";
     }
+  }
+
+  /** The send window is full: try the same frame again shortly. */
+  private waitForWindow(): void {
+    const now = Date.now();
+    this.inputBusySince ??= now;
+    if (now - this.inputBusySince >= INPUT_BUSY_LIMIT_MS) {
+      this.dropInput();
+      return;
+    }
+    this.retryInputAfter(INPUT_RETRY_MS);
+  }
+
+  private retryInputAfter(delay: number): void {
+    this.inputTimer = setTimeout(() => {
+      this.inputTimer = null;
+      this.pumpInput();
+    }, delay);
+  }
+
+  private cancelInputRetry(): void {
+    if (this.inputTimer) clearTimeout(this.inputTimer);
+    this.inputTimer = null;
+    this.inputBusySince = null;
+  }
+
+  /**
+   * Gives up on queued input after the connection refused it. A bracketed
+   * paste that was cut short owes the program its end marker, or the
+   * program stays in paste mode and takes everything after as pasted text;
+   * the marker goes first once input can be sent again.
+   */
+  private dropInput(): void {
+    this.cancelInputRetry();
+    const dropped = this.input.splice(0);
+    if (dropped.some((item) => item.bracketed && item.sent > 0)) this.pasteEndOwed = true;
+    this.notSent(dropped.some((item) => item.sent > 0));
+    // Give up on the payload, never on closing paste mode. A paused viewer
+    // restarts its pump on recovery, even if no other key is pressed.
+    if (this.pasteEndOwed && this.status.phase === "attached") {
+      this.retryInputAfter(PASTE_END_RETRY_MS);
+    }
+  }
+
+  private notSent(partly: boolean): void {
+    pushToast({
+      title: partly
+        ? i18n.t("thread:terminal.inputPartlySent")
+        : i18n.t("thread:terminal.inputNotSent"),
+      description: i18n.t("thread:terminal.inputNotSentHint"),
+      variant: "error",
+    });
   }
 
   focus(): void {
@@ -353,6 +532,9 @@ export class TerminalController {
     this.mediaQuery?.removeEventListener("change", this.mediaListener ?? (() => undefined));
     if (this.resizeTimer) clearTimeout(this.resizeTimer);
     if (this.ackTimer) clearTimeout(this.ackTimer);
+    if (this.inputTimer) clearTimeout(this.inputTimer);
+    this.inputTimer = null;
+    this.input = [];
     this.resizeObserver = null;
     this.themeObserver = null;
 
@@ -390,6 +572,14 @@ export class TerminalController {
         this.send(data, this.queryTracker.takeReply(data));
       }),
     );
+    // Legacy (X10/normal) mouse reports carry bytes past 0x7f that are not
+    // UTF-8: xterm hands them over one char per byte, and they must reach the
+    // PTY byte for byte.
+    this.track(
+      term.onBinary((data) => {
+        this.sendBytes(Uint8Array.from(data, (char) => char.charCodeAt(0) & 0xff));
+      }),
+    );
     this.track(
       term.onTitleChange((title) => {
         if (title.trim()) this.onTitle?.(title.trim());
@@ -412,7 +602,7 @@ export class TerminalController {
         void navigator.clipboard
           ?.readText()
           .then((text) => {
-            if (text) term.paste(text);
+            if (text) this.paste(text);
           })
           .catch(() => undefined);
         return false;
@@ -451,7 +641,8 @@ export class TerminalController {
       return;
     }
     // Before the open answers, the stream id is not known yet.
-    if (this.streamId !== 0 && frame.streamId !== this.streamId) return;
+    if (this.status.phase === "opening" && this.streamId !== 0 && frame.streamId !== this.streamId)
+      return;
     this.pending.push(frame);
     if (this.pending.length > PENDING_FRAMES_MAX) {
       this.pending.splice(0, this.pending.length - PENDING_FRAMES_MAX);
@@ -470,6 +661,11 @@ export class TerminalController {
 
   private noteExit(exit: TerminalExit): void {
     if (this.status.phase === "exited") return;
+    this.liveStatus = null;
+    this.setStdin(false);
+    this.cancelInputRetry();
+    this.input = [];
+    this.pasteEndOwed = false;
     this.exit = exit;
     this.writeExitLine(exit);
     this.emit({
@@ -538,20 +734,195 @@ export class TerminalController {
 
   private scheduleResize(): void {
     if (this.disposed || !this.client || !this.terminalId) return;
+    this.resizePending = true;
+    if (this.status.phase !== "attached") return;
     if (this.resizeTimer) clearTimeout(this.resizeTimer);
     this.resizeTimer = setTimeout(() => {
       this.resizeTimer = null;
-      const term = this.term;
-      if (this.disposed || !this.client || !this.terminalId || !term) return;
-      void this.client
-        .request({
-          type: "terminal_resize",
-          terminal_id: this.terminalId,
-          cols: Math.max(term.cols, 2),
-          rows: Math.max(term.rows, 1),
-        })
-        .catch(() => undefined);
+      this.sendResize(false);
     }, RESIZE_DEBOUNCE_MS);
+  }
+
+  /** Both attach and resize carry the latest grid. */
+  private consumeResize(): void {
+    this.resizePending = false;
+    if (this.resizeTimer) clearTimeout(this.resizeTimer);
+    this.resizeTimer = null;
+  }
+
+  /**
+   * Sends the current grid. A failed resize is sent once more with the grid
+   * as it is then, unless a newer resize replaced it. Changes while paused
+   * are folded into the next attach or flushed when the viewer resumes.
+   */
+  private sendResize(retry: boolean): void {
+    const term = this.term;
+    const client = this.client;
+    if (this.disposed || !client || !this.terminalId || !term) return;
+    if (this.status.phase !== "attached") {
+      this.resizePending = true;
+      return;
+    }
+    this.consumeResize();
+    const generation = ++this.resizeGeneration;
+    void client
+      .request({
+        type: "terminal_resize",
+        terminal_id: this.terminalId,
+        cols: Math.max(term.cols, 2),
+        rows: Math.max(term.rows, 1),
+      })
+      .catch(() => {
+        if (retry || generation !== this.resizeGeneration || this.resizeTimer) return;
+        this.sendResize(true);
+      });
+  }
+
+  /**
+   * Follows the connection once attached (#29696, #18444). The daemon drops a
+   * connection's viewers when it closes, so a new connection must attach
+   * again or the terminal freezes: no output, and input refused. A secure
+   * session that kept its daemon connection (degraded, then online) is still
+   * a viewer and only leaves the reconnecting state.
+   */
+  private bindConnection(client: ReinClient): void {
+    this.disposers.push(
+      client.onSessionEnd(() => {
+        // Both a socket close and an in-place secure resume report degraded
+        // then online. Only a session end invalidates the existing viewer.
+        this.attachGeneration++;
+        this.liveStatus = null;
+        if (this.status.phase === "attached" || this.status.phase === "opening") this.pauseInput();
+        // The old session may have lost the prefix. Never replay the tail
+        // or the keys behind it (such as Enter) on a new connection.
+        if (this.input[0]?.sent) this.dropInput();
+      }),
+      client.onStatus(({ status }) => {
+        if (this.disposed) return;
+        if (status !== "online" && this.status.phase === "attached") {
+          this.liveStatus = this.status;
+          this.pauseInput();
+        } else if (status === "online" && this.liveStatus) {
+          this.resumeViewer(this.liveStatus);
+        }
+      }),
+      client.onReady(() => {
+        // A hello (including replayReady) replaces the daemon's viewer.
+        if (this.status.phase === "attached" || this.status.phase === "reconnecting") {
+          void this.attach(false);
+        }
+      }),
+    );
+  }
+
+  private pauseInput(): void {
+    this.setStdin(false);
+    this.cancelInputRetry();
+    this.emit({ phase: "reconnecting", message: i18n.t("thread:terminal.reconnecting") });
+  }
+
+  private resumeViewer(status: TerminalStatus): void {
+    this.liveStatus = null;
+    this.setStdin(true);
+    this.emit(status);
+    if (this.resizePending) this.sendResize(false);
+    this.pumpInput();
+  }
+
+  /** A known shell must survive Try again. Only a failed open needs a fresh controller. */
+  retryAttach(): boolean {
+    if (!this.terminalId || this.disposed) return false;
+    if (this.status.phase === "error") void this.attach(false);
+    return true;
+  }
+
+  private async attach(initial: boolean): Promise<void> {
+    const client = this.client;
+    const term = this.term;
+    if (this.disposed || !client || !term || !this.terminalId) return;
+    const generation = ++this.attachGeneration;
+    this.liveStatus = null;
+    this.failed = false;
+    if (!initial) {
+      if (this.status.phase !== "reconnecting") this.pauseInput();
+      // Hold output until the new viewer's snapshot says where it starts.
+      this.tracker = null;
+      this.pending = [];
+    }
+    try {
+      this.consumeResize();
+      this.resizeGeneration++;
+      const attached = await client.request({
+        type: "terminal_attach",
+        terminal_id: this.terminalId,
+        cols: Math.max(term.cols, 2),
+        rows: Math.max(term.rows, 1),
+        reply_positions_v2: true,
+        snapshot_parts: true,
+      });
+      if (generation !== this.attachGeneration) return;
+      if (this.disposed) {
+        if (this.borrowed && !borrowedViewCount(client, this.terminalId)) {
+          detach(client, this.terminalId);
+        }
+        return;
+      }
+      this.streamId = attached.terminal.stream_id;
+      this.tracker = new AckTracker(attached.start_seq);
+      if (this.borrowed) this.onShell?.(attached.terminal.shell);
+      if (initial) {
+        term.write(attached.snapshot);
+        term.focus();
+      } else {
+        // Drawn like a resync: the snapshot replaces the screen kept meanwhile.
+        const snapshot = new TextEncoder().encode(attached.snapshot);
+        term.reset();
+        this.queryTracker.resetAt(attached.start_seq);
+        this.queryTracker.beginChunk(attached.start_seq, snapshot);
+        term.write(snapshot, () => {
+          this.queryTracker.endChunk();
+          this.scheduleAck();
+        });
+      }
+      const queued = this.pending.splice(0);
+      for (const frame of queued) this.applyFrame(frame);
+      const status = { phase: "attached", message: attached.terminal.shell } as const;
+      if (attached.terminal.exit) this.noteExit(attached.terminal.exit);
+      else if (client.getSnapshot().status === "online") this.resumeViewer(status);
+      else {
+        this.liveStatus = status;
+        if (initial) this.pauseInput();
+      }
+    } catch (error) {
+      if (generation !== this.attachGeneration || this.disposed) return;
+      this.pending = [];
+      if (isNotFound(error)) {
+        this.closedWhileAway();
+        return;
+      }
+      this.setStdin(false);
+      if (this.input.length) this.dropInput();
+      this.failed = true;
+      this.fail(error);
+    }
+  }
+
+  /** The terminal ended while this view was away (#18444). */
+  private closedWhileAway(): void {
+    this.liveStatus = null;
+    this.failed = true;
+    this.input = [];
+    this.pasteEndOwed = false;
+    this.setStdin(false);
+    this.emit({
+      phase: "closed",
+      message: i18n.t("thread:terminal.closedAway"),
+      hint: i18n.t("thread:terminal.closeHint"),
+    });
+  }
+
+  private setStdin(enabled: boolean): void {
+    if (this.term) this.term.options.disableStdin = !enabled;
   }
 
   private applyFrame(received: NonNullable<ReturnType<typeof decodeBinaryFrame>>): void {

@@ -99,6 +99,18 @@ All notable changes to rein are recorded here. The format follows
 - **Busy terminals keep their connection.** A large terminal history can no longer disconnect
   a paired phone or computer when it catches up. Small bursts of output travel together,
   and the exit message follows the last line.
+- **A terminal keeps working after the connection drops.** It used to freeze silently: no output,
+  and typing went nowhere. Now it stays on screen with a quiet "Reconnecting" line and picks up
+  where the shell is when the connection returns, sized to your window again. If the terminal
+  closed while you were away, it says so instead of opening a new shell. A resize the computer
+  missed is sent once more.
+- **Large pastes reach the terminal in one piece.** A paste is sent in pieces of up to 32 KiB, in
+  order and never inside a character, and keys you type meanwhile wait behind it. If the
+  connection stops a paste part way, rein tells you, and a program in paste mode is told the paste
+  ended so it does not treat later keys as pasted text. The phone's Paste key now pastes the way
+  the desktop does.
+- **Mouse clicks reach older terminal programs.** Programs such as htop and mc that use the classic
+  mouse encoding now get every click and wheel turn.
 
 ## 2.7.0 — 2026-12-15
 

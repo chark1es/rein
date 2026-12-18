@@ -4,6 +4,7 @@ import "./terminal.css";
 import {
   ChevronDownIcon,
   ChevronLeftIcon,
+  CircleAlertIcon,
   PlusIcon,
   SearchIcon,
   TerminalIcon,
@@ -39,8 +40,7 @@ type Tab = {
   spawned: string | null;
   /** The program's own title (OSC), shown only as the tab's tooltip. */
   osc: string | null;
-  /** Opening failed, so no executable will ever be reported. */
-  failed: boolean;
+  failure: "closed" | "error" | null;
   /** A terminal the daemon already opened (a project action), to attach to. */
   attach?: string;
 };
@@ -55,7 +55,7 @@ function tabLabel(tab: Tab, fallback: TerminalShell | undefined, generic: string
   if (tab.name) return tab.name;
   if (fallback) return fallback.name;
   if (tab.spawned) return shellName(tab.spawned);
-  return tab.failed ? generic : "";
+  return tab.failure ? generic : "";
 }
 
 export function TerminalPanel({
@@ -82,7 +82,7 @@ export function TerminalPanel({
   const [tabs, setTabs] = useState<Tab[]>(() =>
     hasQueuedTerminal(threadId)
       ? []
-      : [{ key: "tab-1", name: null, shell: null, spawned: null, osc: null, failed: false }],
+      : [{ key: "tab-1", name: null, shell: null, spawned: null, osc: null, failure: null }],
   );
   const [activeKey, setActiveKey] = useState<string>("tab-1");
   const [searchOpen, setSearchOpen] = useState(false);
@@ -97,6 +97,7 @@ export function TerminalPanel({
   const [outputFocused, setOutputFocused] = useState(false);
   const outputRef = useRef<HTMLDivElement>(null);
   const hasTabs = tabs.length > 0;
+  const activeFailure = tabs.find((tab) => tab.key === activeKey)?.failure;
   /** Each tab's row in the right-hand list, so the active one can be shown. */
   const rows = useRef(new Map<string, HTMLDivElement>());
   const searchRef = useRef<HTMLInputElement>(null);
@@ -119,7 +120,7 @@ export function TerminalPanel({
         shell: null,
         spawned: null,
         osc: null,
-        failed: false,
+        failure: null,
         attach: attach.terminalId,
       };
     });
@@ -206,9 +207,9 @@ export function TerminalPanel({
             shell: { path: shell.path, args: shell.args },
             spawned: null,
             osc: null,
-            failed: false,
+            failure: null,
           }
-        : { key, name: null, shell: null, spawned: null, osc: null, failed: false };
+        : { key, name: null, shell: null, spawned: null, osc: null, failure: null };
     setTabs((current) => [...current, tab]);
     setActiveKey(key);
   };
@@ -373,14 +374,16 @@ export function TerminalPanel({
                 {dimensions.cols || "—"} × {dimensions.rows || "—"}
               </span>
             </span>
-            <span
-              className={cn("q-health", online ? "q-ok" : "q-danger")}
-              title={online ? t("terminal.connected") : t("terminal.disconnected")}
-              style={{ flex: "none", fontSize: 12 }}
-            >
-              <span className={cn("q-dot", online ? "on" : "off")} aria-hidden />
-              {online ? t("terminal.live") : t("terminal.offline")}
-            </span>
+            {!activeFailure ? (
+              <span
+                className={cn("q-health", online ? "q-ok" : "q-danger")}
+                title={online ? t("terminal.connected") : t("terminal.disconnected")}
+                style={{ flex: "none", fontSize: 12 }}
+              >
+                <span className={cn("q-dot", online ? "on" : "off")} aria-hidden />
+                {online ? t("terminal.live") : t("terminal.offline")}
+              </span>
+            ) : null}
             <span className="grow" />
             {/* While xterm (which keeps Tab) has focus: how to get to the
                 list. The phone's note row under the output is hidden on
@@ -478,16 +481,31 @@ export function TerminalPanel({
                       <TabsTab
                         value={tab.key}
                         className="q-ttab-v"
+                        aria-description={
+                          tab.failure === "closed"
+                            ? t("terminal.closedAway")
+                            : tab.failure
+                              ? t("terminal.failed")
+                              : undefined
+                        }
                         title={t("terminal.tabTip", {
                           title: tab.osc ?? (label || t("terminal.title")),
                           host: hostName,
                         })}
                       >
-                        <TerminalIcon
-                          className="q-icon s14 q-faint"
-                          strokeWidth={1.5}
-                          aria-hidden
-                        />
+                        {tab.failure ? (
+                          <CircleAlertIcon
+                            className="q-icon s14 q-danger"
+                            strokeWidth={1.5}
+                            aria-hidden
+                          />
+                        ) : (
+                          <TerminalIcon
+                            className="q-icon s14 q-faint"
+                            strokeWidth={1.5}
+                            aria-hidden
+                          />
+                        )}
                         <span className="q-ttab-label">{label || "…"}</span>
                       </TabsTab>
                       <button
@@ -572,7 +590,11 @@ export function TerminalPanel({
                       if (active) setDimensions(next);
                     }}
                     onShell={(spawned) => updateTab(tab.key, { spawned })}
-                    onPhase={(phase) => updateTab(tab.key, { failed: phase === "error" })}
+                    onPhase={(phase) =>
+                      updateTab(tab.key, {
+                        failure: phase === "error" || phase === "closed" ? phase : null,
+                      })
+                    }
                     onTitle={(osc) => updateTab(tab.key, { osc })}
                     onController={(controller) => {
                       if (controller) controllers.current.set(tab.key, controller);

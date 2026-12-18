@@ -563,6 +563,16 @@ terminal gives jobs time to clean up on Unix, then ends the managed process tree
 sampling, a process that detaches before observation can survive. Disconnect the
 viewer to leave the terminal running.
 
+**Terminals across a reconnect.** When the connection drops, an open terminal keeps its screen
+and shows a quiet "Reconnecting" line under it; typing is paused. When a new connection is up, the
+view attaches to the same terminal again with its current size and redraws from the computer's
+screen, so nothing typed in the meantime goes to a dead viewer. A terminal that ended while the
+view was away is shown as closed and is never replaced by a new shell. A secure session that kept
+its connection (degraded, then back) only clears the line. Input goes out in order, a paste in
+pieces of at most 32 KiB on character boundaries; when the connection refuses input, a toast says
+what was not sent, and a bracketed paste cut short is closed with its end marker before anything
+else is sent.
+
 ### Why the connection is down (ADR-092)
 
 The client names every failure the way T3 Code's connection model does: a **reason**, whether rein
