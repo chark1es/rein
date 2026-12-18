@@ -331,6 +331,30 @@ export function notePinReplaced(next: string): void {
   if (previous !== null && previous !== next) void forgetSavedTarget(`paired:${previous}`);
 }
 
+/**
+ * The direct computer this device pinned, as stored: its endpoint, key and
+ * the name it gave. Null when none is pinned (ADR-230 names it before a link
+ * may replace it).
+ */
+export function pinnedDirectComputer(): Pick<
+  PairingPin,
+  "endpoint" | "daemonPublic" | "label"
+> | null {
+  const raw = peekSecret(PIN_KEY);
+  if (!raw) return null;
+  try {
+    const pin = JSON.parse(raw) as Partial<PairingPin>;
+    if (typeof pin.daemonPublic !== "string" || !pin.daemonPublic) return null;
+    return {
+      endpoint: typeof pin.endpoint === "string" ? pin.endpoint : "",
+      daemonPublic: pin.daemonPublic,
+      label: typeof pin.label === "string" ? pin.label : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /** The pinned daemon key as stored, pending pairing or not. */
 function storedPinKey(): string | null {
   const raw = peekSecret(PIN_KEY);

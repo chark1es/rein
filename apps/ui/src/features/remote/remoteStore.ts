@@ -57,7 +57,7 @@ import {
   otherRelayApp,
 } from "@/lib/platform/hosted";
 import { parsePairingUrl } from "@/lib/platform/pairingUrl";
-import { takeConnectPair, takeOidcCallback } from "@/lib/platform/pending";
+import { takeOidcCallback } from "@/lib/platform/pending";
 import { onSecretNotSaved, onSecretSaved } from "@/lib/platform/secrets";
 import {
   readSessionState,
@@ -811,10 +811,6 @@ export function initializeRemote(): void {
   }
 
   if (typeof window !== "undefined") {
-    window.addEventListener("rein-connect-pair", (event) => {
-      const detail = (event as CustomEvent<unknown>).detail;
-      if (typeof detail === "string") void pairMachine(detail);
-    });
     window.addEventListener("rein-oidc-callback", (event) => {
       const detail = (event as CustomEvent<unknown>).detail;
       if (detail && typeof detail === "object") {
@@ -926,12 +922,14 @@ function clearPendingLogin(state?: string): void {
   removeSessionState(PENDING_LOGIN_KEY);
 }
 
-/** Replays a cold-start deep link that arrived before React mounted. */
+/**
+ * Replays a cold-start sign-in link that arrived before React mounted. A
+ * pairing link is not replayed: it waits on Add a computer for the person's
+ * yes (ADR-230).
+ */
 async function consumePendingDeepLinks(): Promise<void> {
-  const pair = takeConnectPair();
   const oidc = takeOidcCallback();
   if (oidc) await finishCallback(new URLSearchParams(oidc), { deepLink: true });
-  if (pair) await pairMachine(pair);
 }
 
 /** Connect machines whose resume tickets were issued to the current key. */
