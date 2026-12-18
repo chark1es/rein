@@ -296,7 +296,7 @@ async fn gitea_server(protection: ResponseTemplate) -> MockServer {
         .await;
     Mock::given(method("GET"))
         .and(path(format!("{base}/commits/abc123/statuses")))
-        .respond_with(ok(GT_STATUSES))
+        .respond_with(ok(GT_STATUSES).insert_header("x-total-count", "2"))
         .mount(&server)
         .await;
     Mock::given(method("GET"))

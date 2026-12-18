@@ -31,7 +31,7 @@ use crate::common::{
     text, validate_repo,
 };
 use crate::error::{ForgeError, Result};
-use crate::http::ForgeHttp;
+use crate::http::{ForgeHttp, header_u64, next_link};
 use crate::remote::{api_base_url, validate_base_url};
 use crate::{Forge, ForgeViewer, PrPage};
 
@@ -126,6 +126,7 @@ impl GiteaClient {
     /// when any page fails.
     async fn status_history(&self, repo: &ForgeRepoRef, sha: &str) -> Result<Vec<Value>> {
         let mut values = Vec::new();
+        let mut total = None;
         for page in 1..=STATUS_PAGES {
             let url = format!(
                 "{}/commits/{sha}/statuses?limit=50&page={page}",
@@ -141,11 +142,23 @@ impl GiteaClient {
                 .as_array()
                 .ok_or_else(|| ForgeError::Parse("the status list is not an array".into()))?;
             values.extend(rows.iter().cloned());
-            if !crate::issues::gitea::page_has_more(&headers, page, rows.len()) {
+            if let Some(count) = header_u64(&headers, "x-total-count")
+                && *total.get_or_insert(count) != count
+            {
+                break;
+            }
+            // Gitea may clamp the requested limit. Count actual rows, and
+            // without a total keep going until the first empty page.
+            if next_link(&headers).is_none()
+                && total.map_or(rows.is_empty(), |count| values.len() as u64 == count)
+            {
+                return Ok(values);
+            }
+            if rows.is_empty() {
                 break;
             }
         }
-        Ok(values)
+        Err(ForgeError::Parse("incomplete Gitea status history".into()))
     }
 
     /// The status-check patterns the base branch requires, or `None` when no

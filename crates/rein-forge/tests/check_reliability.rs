@@ -360,7 +360,7 @@ async fn gitea_checks(server: &MockServer) -> rein_forge::Result<rein_protocol::
 async fn gitea_status_history_folds_to_the_newest_row_per_context() {
     // Actions posted pending then success for each job, after an earlier
     // failed run of `test`. Only the newest row of each context counts.
-    let server = gitea_server(ok(GT_HISTORY)).await;
+    let server = gitea_server(ok(GT_HISTORY).insert_header("x-total-count", "5")).await;
     let checks = gitea_checks(&server).await.unwrap();
     assert_eq!(checks.total, 2, "{:?}", checks.checks);
     assert_eq!(checks.state, ForgeChecksState::Passing);
@@ -376,7 +376,12 @@ async fn gitea_status_history_folds_to_the_newest_row_per_context() {
 async fn gitea_newest_row_wins_whatever_order_the_server_lists() {
     let mut rows = fixture(GT_HISTORY);
     rows.as_array_mut().unwrap().reverse();
-    let server = gitea_server(ResponseTemplate::new(200).set_body_json(rows)).await;
+    let server = gitea_server(
+        ResponseTemplate::new(200)
+            .insert_header("x-total-count", "5")
+            .set_body_json(rows),
+    )
+    .await;
     let checks = gitea_checks(&server).await.unwrap();
     assert_eq!(checks.state, ForgeChecksState::Passing);
 }
@@ -420,7 +425,7 @@ async fn gitea_failed_later_status_page_fails_the_list() {
 
 #[tokio::test]
 async fn gitea_reads_required_globs_from_the_branch_and_expects_the_missing_ones() {
-    let server = gitea_server(ok(GT_HISTORY)).await;
+    let server = gitea_server(ok(GT_HISTORY).insert_header("x-total-count", "5")).await;
     // The branch answer carries the rule's contexts with read access; the
     // admin-only protection endpoint is not asked.
     mount_get(

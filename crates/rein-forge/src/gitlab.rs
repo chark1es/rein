@@ -70,28 +70,41 @@ impl GitLabClient {
         format!("{}/merge_requests/{number}", self.project_url(repo))
     }
 
-    async fn get_all(&self, url: &str, max_pages: usize) -> Result<Vec<Value>> {
+    async fn get_pages(&self, url: &str, max_pages: usize) -> Result<(Vec<Value>, bool)> {
         let mut values = Vec::new();
         let mut next = Some(url.to_owned());
         let mut page = 0;
         while let Some(current) = next {
             page += 1;
             if page > max_pages {
-                break;
+                return Ok((values, true));
             }
             let response = self
                 .http
                 .request(Method::GET, &current, None, false)
                 .await?;
             let headers = response.headers.clone();
-            let value = self.http.json(response)?;
-            let Some(array) = value.as_array() else {
-                break;
+            let value = match self.http.json(response) {
+                Err(ForgeError::NotFound(_) | ForgeError::Forbidden { .. }) if page > 1 => {
+                    return Err(ForgeError::Parse("missing later GitLab page".into()));
+                }
+                result => result?,
             };
+            let array = value
+                .as_array()
+                .ok_or_else(|| ForgeError::Parse("invalid GitLab list".into()))?;
             values.extend(array.iter().cloned());
             next = next_link(&headers);
+            if next.is_none()
+                && (crate::http::header_u64(&headers, "x-total")
+                    .is_some_and(|total| total > values.len() as u64)
+                    || crate::http::header_u64(&headers, "x-next-page")
+                        .is_some_and(|page| page > 0))
+            {
+                return Ok((values, true));
+            }
         }
-        Ok(values)
+        Ok((values, false))
     }
 
     async fn fetch_mr(&self, repo: &ForgeRepoRef, number: u32) -> Result<Value> {
@@ -265,7 +278,7 @@ impl Forge for GitLabClient {
     async fn list_comments(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgeCommentPage> {
         validate_repo(repo)?;
         let url = format!("{}/discussions?per_page=100", self.mr_url(repo, number));
-        let discussions = self.get_all(&url, 5).await?;
+        let (discussions, _) = self.get_pages(&url, 5).await?;
         let mut comments = Vec::new();
         let mut threads = Vec::new();
         for discussion in &discussions {
@@ -316,8 +329,11 @@ impl Forge for GitLabClient {
             // 404) leave the pipeline's own status, which already sums every
             // job. Any other failure fails the read: a rate limit or a 5xx is
             // not an empty job list.
-            let jobs = match self.get_all(&jobs_url, 5).await {
-                Ok(jobs) => jobs,
+            let jobs = match self.get_pages(&jobs_url, 5).await {
+                Ok((jobs, false)) => jobs,
+                Ok((_, true)) => {
+                    return Err(ForgeError::Parse("incomplete GitLab job list".into()));
+                }
                 Err(ForgeError::NotFound(_) | ForgeError::Forbidden { .. }) => Vec::new(),
                 Err(error) => return Err(error),
             };
@@ -334,7 +350,7 @@ impl Forge for GitLabClient {
     async fn list_commits(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgeCommits> {
         validate_repo(repo)?;
         let url = format!("{}/commits?per_page=100", self.mr_url(repo, number));
-        let values = self.get_all(&url, 5).await?;
+        let (values, _) = self.get_pages(&url, 5).await?;
         // GitLab lists the newest commit first; the tab reads oldest first.
         let commits = values
             .iter()

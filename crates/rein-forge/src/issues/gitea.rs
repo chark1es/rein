@@ -32,11 +32,7 @@ const PAGE_LIMIT: usize = 50;
 /// it. The count alone cannot say which page size the server actually used, so
 /// it can ask for one page past the end but never stops before one; with
 /// neither header, only an empty page ends the listing.
-pub(crate) fn page_has_more(
-    headers: &reqwest::header::HeaderMap,
-    page: u32,
-    returned: usize,
-) -> bool {
+fn page_has_more(headers: &reqwest::header::HeaderMap, page: u32, returned: usize) -> bool {
     if next_link(headers).is_some() {
         return true;
     }

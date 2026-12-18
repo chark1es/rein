@@ -729,14 +729,17 @@ async fn gitea_reads_pulls_raw_diff_comments_and_statuses() {
 
     Mock::given(method("GET"))
         .and(path("/api/v1/repos/acme/widget/commits/abc123/statuses"))
-        .respond_with(json_body(json!([{
-            "context": "ci/test",
-            "status": "success",
-            "target_url": "https://ci.example.test/1",
-            "description": "all tests passed",
-            "created_at": "2024-05-01T10:00:00Z",
-            "updated_at": "2024-05-01T10:01:00Z"
-        }])))
+        .respond_with(
+            json_body(json!([{
+                "context": "ci/test",
+                "status": "success",
+                "target_url": "https://ci.example.test/1",
+                "description": "all tests passed",
+                "created_at": "2024-05-01T10:00:00Z",
+                "updated_at": "2024-05-01T10:01:00Z"
+            }]))
+            .insert_header("x-total-count", "1"),
+        )
         .mount(&server)
         .await;
 
