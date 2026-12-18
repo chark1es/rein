@@ -783,6 +783,8 @@ export const LONG_BACKGROUND_MS = 10_000;
 const WAKE_FRESH_MS = 1_000;
 /** Fallback when the online push is missed and no other relay socket is open. */
 const OFFLINE_HOST_POLL_MS = 180_000;
+/** A relay may accept opens before the daemon has registered after a restart. */
+const RELAY_REGISTRATION_GRACE_MS = 8_000;
 /**
  * A liveness check that runs this much later than it was due means the
  * device slept or the tab was frozen: probe before deciding, since the
@@ -1023,6 +1025,7 @@ export class ReinClient {
   /** Mockable wall-clock start of the in-flight connect attempt. */
   private attemptStartedAt = 0;
   private relayOffline = false;
+  private firstRelayRefusalAt: number | null = null;
   private relayOnly = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   /** The next idle-liveness check, and when it was due. */
@@ -1920,6 +1923,16 @@ export class ReinClient {
       },
       onError: (failure) => {
         if (!current()) return;
+        // During resume the engine owns the redials, so a refused open
+        // reports a path error without closing the session.
+        if (
+          failure.kind === "relayHostOffline" &&
+          this.transportDegraded &&
+          this.transport?.relayOnly
+        ) {
+          this.noteRelayRefusal();
+          if (this.relayOffline) return;
+        }
         this.errorSeq = seq;
         this.patchSnapshot({ error: clientProto("internal", failure.kind, failure) });
       },
@@ -2069,6 +2082,7 @@ export class ReinClient {
       let resumedFrom: number | null = null;
       let followedThreads: string[] | null = null;
       this.relayOffline = false;
+      this.firstRelayRefusalAt = null;
       this.attemptBeforeOnline = this.attempt;
       this.onlineAt = Date.now();
       this.attempt = 0;
@@ -2313,6 +2327,7 @@ export class ReinClient {
         transportDetail: detail,
       });
     } else if (status.state === "online") {
+      this.firstRelayRefusalAt = null;
       this.lastInboundAt = Date.now();
       this.setSnapshot({
         status: "online",
@@ -2710,7 +2725,12 @@ export class ReinClient {
     relayOnly = this.transport?.relayOnly === true,
   ): void {
     this.relayOnly = relayOnly;
-    if (source?.kind === "relayHostOffline") this.relayOffline = true;
+    if (source?.kind === "relayHostOffline" && !this.transportDegraded) {
+      // A fresh dial ends on refusal. Direct routes keep their usual
+      // retries, but can still wake early when the relay returns.
+      if (relayOnly) this.noteRelayRefusal();
+      else this.relayOffline = true;
+    }
     try {
       this.clearSession(code, reason, source);
     } finally {
@@ -2813,6 +2833,7 @@ export class ReinClient {
       code === RELAY_RESTART_CLOSE ||
       reason.includes("relay_restarting") ||
       source?.kind === "relayRestarting";
+    if (relayRestart) this.firstRelayRefusalAt = null;
     // The computer dropped a session the app had already opened (P3's
     // `sessionExpired`, ADR-091): a fresh one is all it takes, so dial again
     // at once, without backoff and without counting a failure. Only the
@@ -2857,9 +2878,18 @@ export class ReinClient {
   /** Only a retry waiting on a computer known to be offline can skip its
    * delay, on any route. Preserve relay restart jitter. */
   wakeForPresence(): void {
+    this.firstRelayRefusalAt = null;
     const offline = this.relayOffline;
     this.relayOffline = false;
     if (offline && this.reconnectTimer) this.retryImmediately();
+  }
+
+  /** Without an offline presence report, keep retrying through the
+   * registration race. A later refusal can confirm a missed offline push. */
+  private noteRelayRefusal(): void {
+    const now = Date.now();
+    this.firstRelayRefusalAt ??= now;
+    if (now - this.firstRelayRefusalAt >= RELAY_REGISTRATION_GRACE_MS) this.noteRelayOffline();
   }
 
   /** The engine retries degraded paths inside its resume grace. Once the

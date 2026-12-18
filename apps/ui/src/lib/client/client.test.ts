@@ -4276,6 +4276,43 @@ describe("relay parking", () => {
     }
   });
 
+  it("keeps normal backoff when a fresh dial beats daemon registration after restart", () => {
+    vi.useFakeTimers();
+    const { client, transports } = harness(
+      () => Object.assign(new PendingTransport(), { relayOnly: true }),
+      { reconnect: { baseMs: 4_000, jitter: 0 } },
+    );
+    try {
+      client.start();
+      transports[0]?.handlers?.onClose({ code: 1012, wasClean: false, reason: "relay_restarting" });
+      vi.advanceTimersByTime(2_200);
+      const refused = {
+        code: 1011,
+        reason: "",
+        wasClean: false,
+        error: { kind: "relayHostOffline" },
+      } as const;
+      transports[1]?.handlers?.onClose(refused);
+      client.wakeForPresence();
+      expect(transports).toHaveLength(2);
+      expect(client.getSnapshot().nextRetryAt).toBe(Date.now() + 25);
+      vi.advanceTimersByTime(25);
+      expect(transports).toHaveLength(3);
+      transports[2]?.handlers?.onClose(refused);
+      vi.advanceTimersByTime(4_000);
+      transports[3]?.handlers?.onClose(refused);
+      vi.advanceTimersByTime(8_000);
+      transports[4]?.handlers?.onClose(refused);
+      expect(client.getSnapshot().nextRetryAt).toBe(Date.now() + 180_000);
+      client.wakeForPresence();
+      client.wakeForPresence();
+      expect(transports).toHaveLength(6);
+    } finally {
+      client.stop();
+      vi.useRealTimers();
+    }
+  });
+
   it("extends a pending retry on an offline push without delaying a manual wake", () => {
     vi.useFakeTimers();
     const { client, transports } = harness(() =>
@@ -4326,6 +4363,7 @@ describe("relay parking", () => {
       );
       try {
         client.start();
+        client.noteRelayOffline();
         transports[0]?.handlers?.onClose({
           code: 1011,
           reason: "",
@@ -4339,6 +4377,7 @@ describe("relay parking", () => {
         client.wakeForPresence();
         expect(transports).toHaveLength(2);
         if (relayOnly) {
+          client.noteRelayOffline();
           transports[1]?.handlers?.onClose({
             code: 1011,
             reason: "",

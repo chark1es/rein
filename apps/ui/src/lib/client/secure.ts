@@ -1372,12 +1372,6 @@ export class SecureTransport implements Transport {
           kind: "relayHostOffline",
           params: { reason: "host_offline" },
         };
-        // Even after a handshake, a relay-only retry belongs to the client's
-        // presence wake and safety poll. Keep the ticket for a quick resume.
-        if (this.established && this.relayOnly) {
-          this.finishClose(1011, "host offline", false, failure);
-          return;
-        }
         this.pathFailures[index] = failure;
         this.reportPathError(index, failure);
         this.pathLost(index, id, "host offline");

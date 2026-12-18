@@ -1757,7 +1757,7 @@ describe("secure transport when the relay restarts", () => {
       reason: "relay_restarting",
     });
 
-  it("hands an established relay-only offline refusal back to the client for parking", async () => {
+  it("lets the engine retry a single offline refusal on an established relay-only session", async () => {
     await withSockets(async () => {
       const { frames } = start({
         remote: remote([{ kind: "relay", endpoint: "relay" }], "test.offline-established"),
@@ -1773,8 +1773,9 @@ describe("secure transport when the relay restarts", () => {
       });
       (core.callbacks.redial as (index: number) => void)(0);
       await flush();
-      expect(frames).toMatchObject([{ error: { kind: "relayHostOffline" } }]);
-      expect(FakeSocket.instances).toHaveLength(1);
+      expect(frames).toEqual([]);
+      expect(core.calls.some(([name]) => name === "path_closed")).toBe(true);
+      expect(FakeSocket.instances).toHaveLength(2);
     });
   });
 
