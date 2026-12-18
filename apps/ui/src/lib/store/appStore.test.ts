@@ -2428,6 +2428,24 @@ describe("the send outbox (ADR-093)", () => {
     expect(pending()[0]).toMatchObject({ unsent: false, sending: false });
   });
 
+  it("reports a declined steer queued first once and never resends it", async () => {
+    vi.useFakeTimers();
+    const before = shownToasts().length;
+    fake.request.mockResolvedValue({ ...accepted, queued_message_id: "declined" });
+    const outcome = await sendMessage(threadId, "change direction", [], {
+      steer: true,
+      observedTurnId: "turn",
+    });
+
+    expect(outcome).toBe("sent");
+    expect(pending()[0]).toMatchObject({ queuedId: "declined", sending: false });
+    expect(shownToasts().slice(before)).toMatchObject([
+      { variant: "info", title: "Queued first because the agent declined the steer" },
+    ]);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(sends()).toHaveLength(1);
+  });
+
   it("keeps an acknowledged row until the matching queue page arrives", async () => {
     fake.request.mockResolvedValueOnce({ ...accepted, queued_message_id: "row" });
     await sendMessage(threadId, "follow up");
