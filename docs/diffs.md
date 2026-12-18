@@ -190,3 +190,24 @@ until you press Send. The comments then leave the pane.
   for line counts as `no counts`.
 - Every failure is the daemon's own message: no repository, no base, no common history, a commit
   that does not exist, or a shallow clone whose parent is missing.
+
+## Editing a file
+
+The IDE's editor saves only when you save, and only what you typed in that file.
+
+- Each tab has its own undo history, like VS Code. Switching tabs keeps it; Undo in one tab never
+  brings back another file's text. Switching to another workspace keeps your unsaved edits but not
+  the undo history: when you come back, Undo starts from the text the tab holds.
+- Text that comes from disk is not an edit. Opening a file, a reload after an agent changed it,
+  and **Take theirs** in a save conflict all start that tab's undo history again, so Undo cannot
+  bring back an empty buffer or text the file no longer holds. This holds even when the file on
+  disk has the same text as your buffer (the agent made the same edit you did): a save based on
+  older text would otherwise overwrite the newer file without a conflict.
+- Opening a search hit or a file reference in a tab with unsaved edits keeps the edits and only
+  moves the cursor to that line.
+- A file keeps its line endings. The editor shows every line break the same way, and rein puts the
+  file's own endings back when it saves: a CRLF file stays CRLF, even after you save it down to one line
+and undo that. A file is not marked unsaved just
+  because it uses CRLF, so an agent's edits to it still reload into the open tab. A file with
+  mixed endings stays byte for byte as it was until you change it; once you do, every line takes
+  the ending the file uses most.
