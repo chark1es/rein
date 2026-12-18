@@ -46,6 +46,7 @@ import {
   relayHost,
   useConnectProviders,
 } from "./ConnectSignIn";
+import { LinkOfferCard } from "./LinkOfferCard";
 import { remoteErrorText } from "./remoteError";
 import {
   type CodeCheckRecord,
@@ -1191,6 +1192,7 @@ export function AddComputerPage() {
       </div>
       <div className="q-ph-body">
         <div className="q-ac-body">
+          <LinkOfferCard />
           <ConnectSection scan={scan} pasteRef={pasteRef} />
           {sshAvailable() ? <SshSection /> : null}
           {scannerAvailable() ? <ScanSection scan={scan} /> : null}
