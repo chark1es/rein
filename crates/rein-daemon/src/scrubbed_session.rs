@@ -93,7 +93,9 @@ fn scrub_error(error: HarnessError, guard: &LiveGuard) -> HarnessError {
 
 #[async_trait]
 impl HarnessSession for ScrubbedSession {
-    fn steer_mode(&self)->rein_protocol::SteerMode {self.inner.steer_mode()}
+    fn steer_mode(&self) -> rein_protocol::SteerMode {
+        self.inner.steer_mode()
+    }
     fn kind(&self) -> HarnessKind {
         self.inner.kind()
     }
@@ -122,14 +124,19 @@ impl HarnessSession for ScrubbedSession {
     }
 
     fn interrupt_handle(&self) -> Option<rein_harness::InterruptHandle> {
-let handle=self.inner.interrupt_handle()?;
-let guard=self.guard.clone();
-Some(rein_harness::InterruptHandle::new(move || {
-let handle=handle.clone();
-let guard=guard.clone();
-async move {handle.interrupt().await.map_err(|error|scrub_error(error,&guard))}
-}))
-}
+        let handle = self.inner.interrupt_handle()?;
+        let guard = self.guard.clone();
+        Some(rein_harness::InterruptHandle::new(move || {
+            let handle = handle.clone();
+            let guard = guard.clone();
+            async move {
+                handle
+                    .interrupt()
+                    .await
+                    .map_err(|error| scrub_error(error, &guard))
+            }
+        }))
+    }
 
     async fn interrupt(&mut self) -> Result<(), HarnessError> {
         let result = self.inner.interrupt().await;

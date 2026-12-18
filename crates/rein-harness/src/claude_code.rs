@@ -416,13 +416,14 @@ impl Harness for ClaudeCodeHarness {
             stdin_tx.downgrade(),
         );
         spawn_stderr_reader(stderr, stderr_ring.clone());
-        let completion=Some(events_tx.downgrade());
+        let completion = Some(events_tx.downgrade());
         let writer = spawn_stdin_writer(stdin, stdin_rx, events_tx.clone());
         let supervisor =
             spawn_supervisor(child, stderr_ring.clone(), shutting_down.clone(), events_tx);
 
         Ok(Box::new(ClaudeCodeSession {
-            native_steer:crate::opencode::parse_semver(&install.version).is_some_and(|v|v>=(2,1,352)),
+            native_steer: crate::opencode::parse_semver(&install.version)
+                .is_some_and(|v| v >= (2, 1, 352)),
             completion,
             kind: self.kind(),
             stdin_tx: Some(stdin_tx),
@@ -450,8 +451,8 @@ impl Harness for ClaudeCodeHarness {
 
 /// The session returned by [`ClaudeCodeHarness`].
 pub struct ClaudeCodeSession {
-    native_steer:bool,
-    completion:Option<mpsc::WeakSender<HarnessEvent>>,
+    native_steer: bool,
+    completion: Option<mpsc::WeakSender<HarnessEvent>>,
     kind: HarnessKind,
     stdin_tx: Option<mpsc::Sender<Vec<u8>>>,
     events_rx: Option<mpsc::Receiver<HarnessEvent>>,
@@ -496,8 +497,8 @@ pub struct ClaudeCodeSession {
 /// State the session exposes from the parser running on the stdout task.
 #[derive(Debug)]
 struct SharedState {
-    admission:crate::admission::Admission,
-    prompt_open:bool,
+    admission: crate::admission::Admission,
+    prompt_open: bool,
     session_id: Option<String>,
     model: Option<String>,
     tools: Vec<String>,
@@ -547,7 +548,8 @@ struct SharedState {
 impl SharedState {
     fn new() -> Self {
         Self {
-            admission:Default::default(),prompt_open:false,
+            admission: Default::default(),
+            prompt_open: false,
             session_id: None,
             model: None,
             tools: Vec::new(),
@@ -769,10 +771,13 @@ impl ClaudeCodeSession {
                 message: "session is shut down".into(),
             });
         }
-        self.interrupt_requested.store(false,Ordering::SeqCst);
+        self.interrupt_requested.store(false, Ordering::SeqCst);
         self.restore_thread_mode().await;
         if self.interrupt_requested.load(Ordering::SeqCst) {
-            return Err(HarnessError::NotSent {harness:self.kind,message:"stopped before sending the prompt".into()});
+            return Err(HarnessError::NotSent {
+                harness: self.kind,
+                message: "stopped before sending the prompt".into(),
+            });
         }
 
         let mut attachments = input.attachments;
@@ -795,7 +800,7 @@ impl ClaudeCodeSession {
             // Counted before the write: the reply can be on stdout before
             // the write returns, and it must not read as a turn Claude
             // started by itself.
-            state.prompt_open=true;
+            state.prompt_open = true;
             state.prompts_sent = state.prompts_sent.wrapping_add(1);
         }
         self.write_frame(frame).await?;
@@ -806,35 +811,51 @@ impl ClaudeCodeSession {
 
 #[async_trait]
 impl HarnessSession for ClaudeCodeSession {
-    fn steer_mode(&self)->rein_protocol::SteerMode {
-        if self.native_steer {rein_protocol::SteerMode::Native} else {rein_protocol::SteerMode::Restart}
+    fn steer_mode(&self) -> rein_protocol::SteerMode {
+        if self.native_steer {
+            rein_protocol::SteerMode::Native
+        } else {
+            rein_protocol::SteerMode::Restart
+        }
     }
 
-    async fn steer(&mut self,input:UserInput)->Result<(),HarnessError>{
+    async fn steer(&mut self, input: UserInput) -> Result<(), HarnessError> {
         if !self.native_steer || input.text.trim_start().starts_with('/') {
-            return Err(HarnessError::Unsupported{harness:self.kind,feature:"steering a running turn".into()});
+            return Err(HarnessError::Unsupported {
+                harness: self.kind,
+                feature: "steering a running turn".into(),
+            });
         }
-        let uuid=rein_protocol::TurnId::new_uuid_v7();
-        let id=uuid.as_str().rsplit('_').next().unwrap_or_default();
-        let bytes=build_user_frame(&input.text,&input.attachments,Some(id))?;
-        let mut frame:serde_json::Value=serde_json::from_slice(&bytes).map_err(|e|HarnessError::Protocol{harness:self.kind,message:e.to_string()})?;
-        frame["priority"]=json!("next");
-        let bytes=encode_frame(&frame)?;
-        let rx={
-            let mut state=lock(&self.shared);
-            if !state.prompt_open || self.interrupt_requested.load(Ordering::SeqCst){
-                return Err(HarnessError::NotSent{harness:self.kind,message:"Claude already ended the turn".into()});
+        let uuid = rein_protocol::TurnId::new_uuid_v7();
+        let id = uuid.as_str().rsplit('_').next().unwrap_or_default();
+        let bytes = build_user_frame(&input.text, &input.attachments, Some(id))?;
+        let mut frame: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|e| HarnessError::Protocol {
+                harness: self.kind,
+                message: e.to_string(),
+            })?;
+        frame["priority"] = json!("next");
+        let bytes = encode_frame(&frame)?;
+        let rx = {
+            let mut state = lock(&self.shared);
+            if !state.prompt_open || self.interrupt_requested.load(Ordering::SeqCst) {
+                return Err(HarnessError::NotSent {
+                    harness: self.kind,
+                    message: "Claude already ended the turn".into(),
+                });
             }
             state.admission.begin(id.to_owned())
         };
-        let result=match self.write_frame(bytes).await {
-            Ok(())=>crate::admission::confirm(self.kind,rx).await,
-            Err(error)=>Err(error),
+        let result = match self.write_frame(bytes).await {
+            Ok(()) => crate::admission::confirm(self.kind, rx).await,
+            Err(error) => Err(error),
         };
-        if result.is_err(){
-            let held=lock(&self.shared).admission.abandon();
-            if let Some(event)=held && let Some(tx)=self.completion.as_ref().and_then(|tx|tx.upgrade()){
-                let _=tx.send(event).await;
+        if result.is_err() {
+            let held = lock(&self.shared).admission.abandon();
+            if let Some(event) = held
+                && let Some(tx) = self.completion.as_ref().and_then(|tx| tx.upgrade())
+            {
+                let _ = tx.send(event).await;
             }
         }
         result
@@ -873,14 +894,24 @@ impl HarnessSession for ClaudeCodeSession {
     }
 
     fn interrupt_handle(&self) -> Option<crate::InterruptHandle> {
-let kind=self.kind;let sender = self.stdin_tx.as_ref()?.downgrade();        let interrupt_requested = self.interrupt_requested.clone();
+        let kind = self.kind;
+        let sender = self.stdin_tx.as_ref()?.downgrade();
+        let interrupt_requested = self.interrupt_requested.clone();
         Some(crate::InterruptHandle::new(move || {
             let interrupt_requested = interrupt_requested.clone();
-let sender=sender.upgrade();            async move {
-interrupt_requested.store(true, Ordering::SeqCst);
-let frame = json!({"type":"control_request","request_id":format!("rein-stop-{}",rand::random::<u64>()),"request":{"subtype":"interrupt"}});
-let bytes=encode_frame(&frame)?;
-let Some(sender)=sender else {return Ok(())}; sender.send(bytes).await.map_err(|_| HarnessError::Transport {harness:kind,message:"Claude interrupt writer closed".into()})
+            let sender = sender.upgrade();
+            async move {
+                interrupt_requested.store(true, Ordering::SeqCst);
+                let frame = json!({"type":"control_request","request_id":format!("rein-stop-{}",rand::random::<u64>()),"request":{"subtype":"interrupt"}});
+                let bytes = encode_frame(&frame)?;
+                let Some(sender) = sender else { return Ok(()) };
+                sender
+                    .send(bytes)
+                    .await
+                    .map_err(|_| HarnessError::Transport {
+                        harness: kind,
+                        message: "Claude interrupt writer closed".into(),
+                    })
             }
         }))
     }
@@ -1184,11 +1215,14 @@ fn spawn_stdout_reader(
 
             carry.on_events(&mut events, &interrupt_requested, parser.queued_prompts());
             {
-                let mut state=lock(&shared);
-                let receipt=state.admission.id().and_then(|id|steer_receipt(&line,id));
-                state.admission.observe(receipt,&mut events);
-                if events.iter().any(|event|matches!(event,HarnessEvent::TurnCompleted{..})){
-                    state.prompt_open=false;
+                let mut state = lock(&shared);
+                let receipt = state.admission.id().and_then(|id| steer_receipt(&line, id));
+                state.admission.observe(receipt, &mut events);
+                if events
+                    .iter()
+                    .any(|event| matches!(event, HarnessEvent::TurnCompleted { .. }))
+                {
+                    state.prompt_open = false;
                 }
             }
 
@@ -1265,18 +1299,27 @@ impl InterruptCarry {
 
 // A command can complete without ever being started. Only its own
 // lifecycle or echo identifies the prompt. An unrelated init does not.
-fn steer_receipt(line:&str,id:&str)->Option<bool>{
-    if !line.contains(id){return None;}
-    let frame:serde_json::Value=serde_json::from_str(line).ok()?;
+fn steer_receipt(line: &str, id: &str) -> Option<bool> {
+    if !line.contains(id) {
+        return None;
+    }
+    let frame: serde_json::Value = serde_json::from_str(line).ok()?;
     match frame["type"].as_str()? {
-        "command_lifecycle" if frame["command_uuid"]==id=>match frame["state"].as_str()? {
-            "started"=>Some(true),
-            "cancelled"|"discarded"|"refused"=>Some(false),
-            _=>None,
+        "command_lifecycle" if frame["command_uuid"] == id => match frame["state"].as_str()? {
+            "started" => Some(true),
+            "cancelled" | "discarded" | "refused" => Some(false),
+            _ => None,
         },
-        "user" if frame["uuid"]==id && frame["isReplay"]==true=>Some(true),
-        "result" if frame["user_message_uuid"]==id || frame["user_message_uuids"].as_array().is_some_and(|ids|ids.iter().any(|value|value==id))=>Some(true),
-        _=>None
+        "user" if frame["uuid"] == id && frame["isReplay"] == true => Some(true),
+        "result"
+            if frame["user_message_uuid"] == id
+                || frame["user_message_uuids"]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|value| value == id)) =>
+        {
+            Some(true)
+        }
+        _ => None,
     }
 }
 
@@ -2449,8 +2492,8 @@ done
     /// definite pre-write failure, not an uncertain transport loss.
     fn closed_session() -> ClaudeCodeSession {
         ClaudeCodeSession {
-            native_steer:false,
-            completion:None,
+            native_steer: false,
+            completion: None,
             kind: HarnessKind::ClaudeCode,
             stdin_tx: None,
             events_rx: None,
@@ -2497,9 +2540,11 @@ done
     #[tokio::test]
     async fn steer_holds_the_first_claude_result_until_the_named_command_starts() {
         use futures::StreamExt;
-        let workspace=tempfile::tempdir().unwrap();
-        let path=workspace.path().join("claude");
-        crate::test_scripts::write_script(&path,r#"#!/bin/sh
+        let workspace = tempfile::tempdir().unwrap();
+        let path = workspace.path().join("claude");
+        crate::test_scripts::write_script(
+            &path,
+            r#"#!/bin/sh
 read -r first
 printf '%s\n' '{"type":"user","isReplay":true,"uuid":"889e6a93-d458-4205-8c57-69a5b374647d","message":{"role":"user","content":"first"}}'
 read -r second
@@ -2510,24 +2555,42 @@ printf '{"type":"user","isReplay":true,"uuid":"%s","message":{"role":"user","con
 printf '%s\n' '{"type":"assistant","message":{"model":"claude","content":[{"type":"text","text":"second answer"}]}}'
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"second answer"}'
 read -r more
-"#);
-        let harness=ClaudeCodeHarness::with_install(HarnessInstall{path,version:"2.1.352".into()});
-        let mut session=harness.start_session(spec(workspace.path())).await.unwrap();
-        let mut events=session.events();
-        session.send(UserInput{text:"first".into(),attachments:vec![]}).await.unwrap();
-        session.steer(UserInput{text:"second".into(),attachments:vec![]}).await.unwrap();
-        let mut reply=String::new();
-        tokio::time::timeout(std::time::Duration::from_secs(4),async {
-        while let Some(event)=events.next().await {
-            match event {
-                HarnessEvent::TurnCompleted{..}=>return,
-                HarnessEvent::TextDelta{text}=>reply.push_str(&text),
-                _=>{}
+"#,
+        );
+        let harness = ClaudeCodeHarness::with_install(HarnessInstall {
+            path,
+            version: "2.1.352".into(),
+        });
+        let mut session = harness.start_session(spec(workspace.path())).await.unwrap();
+        let mut events = session.events();
+        session
+            .send(UserInput {
+                text: "first".into(),
+                attachments: vec![],
+            })
+            .await
+            .unwrap();
+        session
+            .steer(UserInput {
+                text: "second".into(),
+                attachments: vec![],
+            })
+            .await
+            .unwrap();
+        let mut reply = String::new();
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            while let Some(event) = events.next().await {
+                match event {
+                    HarnessEvent::TurnCompleted { .. } => return,
+                    HarnessEvent::TextDelta { text } => reply.push_str(&text),
+                    _ => {}
+                }
             }
-        }
-        panic!("no result");
-        }).await.unwrap();
-        assert!(reply.contains("second answer"),"{reply}");
+            panic!("no result");
+        })
+        .await
+        .unwrap();
+        assert!(reply.contains("second answer"), "{reply}");
         session.shutdown().await.unwrap();
     }
 

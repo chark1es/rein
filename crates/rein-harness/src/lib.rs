@@ -771,7 +771,9 @@ impl TransportHealth {
 /// The control writer, independent of the session's request and settings lock.
 /// The daemon fences it against subsequent prompts on the same session.
 #[derive(Clone)]
-pub struct InterruptHandle(Arc<dyn Fn() -> futures::future::BoxFuture<'static, Result<(), HarnessError>> + Send + Sync>);
+pub struct InterruptHandle(
+    Arc<dyn Fn() -> futures::future::BoxFuture<'static, Result<(), HarnessError>> + Send + Sync>,
+);
 
 impl InterruptHandle {
     /// Wraps a cancel operation that owns only its transport and turn state.
@@ -799,7 +801,9 @@ pub trait HarnessSession: Send {
     fn kind(&self) -> HarnessKind;
 
     /// Session-specific steering, including any version or transport gate.
-    fn steer_mode(&self)->rein_protocol::SteerMode { capabilities(self.kind()).steer }
+    fn steer_mode(&self) -> rein_protocol::SteerMode {
+        capabilities(self.kind()).steer
+    }
 
     /// Seeds a fresh session with attributed historical messages. Only a definite
     /// lack of support may return false and allow the caller to inline the text.
@@ -828,11 +832,18 @@ pub trait HarnessSession: Send {
     }
 
     /// A separate cancel path for sessions with a control channel.
-    fn interrupt_handle(&self) -> Option<InterruptHandle> { None }
+    fn interrupt_handle(&self) -> Option<InterruptHandle> {
+        None
+    }
 
     /// Interrupts the running turn without killing the session.
     async fn interrupt(&mut self) -> Result<(), HarnessError> {
-        let handle = self.interrupt_handle().ok_or_else(|| HarnessError::Unsupported { harness:self.kind(),feature:"interrupt".into() })?;
+        let handle = self
+            .interrupt_handle()
+            .ok_or_else(|| HarnessError::Unsupported {
+                harness: self.kind(),
+                feature: "interrupt".into(),
+            })?;
         handle.interrupt().await
     }
 
@@ -1078,7 +1089,9 @@ pub fn capabilities(kind: HarnessKind) -> HarnessCapabilities {
     use rein_protocol::SteerMode;
     HarnessCapabilities {
         steer: match kind {
-            HarnessKind::Codex | HarnessKind::ClaudeCode | HarnessKind::Opencode => SteerMode::Native,
+            HarnessKind::Codex | HarnessKind::ClaudeCode | HarnessKind::Opencode => {
+                SteerMode::Native
+            }
             HarnessKind::Acp | HarnessKind::Antigravity => SteerMode::Restart,
         },
         // Claude Code appends a file to its system prompt
@@ -1294,11 +1307,15 @@ mod capability_tests {
     #[test]
     fn steering_distinguishes_native_input_from_restarting() {
         use rein_protocol::SteerMode;
-        for kind in [HarnessKind::ClaudeCode,HarnessKind::Opencode,HarnessKind::Codex] {
-            assert_eq!(capabilities(kind).steer,SteerMode::Native);
+        for kind in [
+            HarnessKind::ClaudeCode,
+            HarnessKind::Opencode,
+            HarnessKind::Codex,
+        ] {
+            assert_eq!(capabilities(kind).steer, SteerMode::Native);
         }
-        for kind in [HarnessKind::Antigravity,HarnessKind::Acp]{
-            assert_eq!(capabilities(kind).steer,SteerMode::Restart);
+        for kind in [HarnessKind::Antigravity, HarnessKind::Acp] {
+            assert_eq!(capabilities(kind).steer, SteerMode::Restart);
         }
     }
 }

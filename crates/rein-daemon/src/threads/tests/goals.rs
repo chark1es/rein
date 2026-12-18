@@ -1288,7 +1288,7 @@ async fn clearing_claudes_goal_mid_turn_reaches_claude_once_before_the_queue() {
         .expect("set");
     wait_for_prompts(&prompts, 2).await;
     assert_eq!(prompts.get()[1], "/goal ship it");
-    setup
+    let queued = setup
         .manager
         .send_message(&setup.thread_id, "B follow-up".into(), Vec::new())
         .await
@@ -1313,13 +1313,26 @@ async fn clearing_claudes_goal_mid_turn_reaches_claude_once_before_the_queue() {
         prompts.get()
     );
     // The fake's gate never completes a turn after a Stop, so the clear's
-    // turn is stopped to let B run.
+    // turn is stopped and the person resumes B explicitly.
     wait_for_turn(&setup.manager, &setup.thread_id).await;
     setup
         .manager
         .interrupt(&setup.thread_id)
         .await
         .expect("stop the clear's turn");
+    assert_eq!(
+        next_turn_status(&mut setup.events).await,
+        TurnStatus::Interrupted
+    );
+    setup
+        .manager
+        .queue_message(
+            &setup.thread_id,
+            &queued.queued_message_id.unwrap(),
+            QueueAction::SendNow { turn_id: None },
+        )
+        .await
+        .unwrap();
     wait_for_prompts(&prompts, before + 2).await;
     assert_eq!(prompts.get()[before + 1], "B follow-up");
     gate.release();

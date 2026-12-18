@@ -911,8 +911,8 @@ pub enum ThreadWait {
 }
 
 /// How the live adapter takes a follow-up.
-#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Serialize,Deserialize,TS)]
-#[serde(rename_all="snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
 pub enum SteerMode {
     /// Queue only.
     #[default]
@@ -1197,14 +1197,12 @@ pub struct ThreadSummary {
     #[serde(default)]
     #[ts(optional)]
     pub active_turn_id: Option<crate::ids::TurnId>,
-    /// Whether the running harness can accept a message mid-turn.
-    ///
-    /// Capabilities are advertised per harness; a client offers Steer only when
-    /// this is true and a turn is running.
+    /// Legacy steering capability. New clients also check the active turn
+    /// and its readiness in turn_controls before offering Steer.
     #[serde(default)]
     pub steer: bool,
     /// Absent on older daemons.
-    #[serde(default, skip_serializing_if="Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub turn_controls: Option<TurnControls>,
     /// What the thread waits on now that its turn ended (ADR-078).

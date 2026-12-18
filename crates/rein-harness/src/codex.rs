@@ -684,7 +684,11 @@ impl CodexSession {
             return Err(error);
         }
 
-        let deadline = if method=="turn/steer" {std::time::Duration::from_secs(8)}else{REQUEST_TIMEOUT};
+        let deadline = if method == "turn/steer" {
+            std::time::Duration::from_secs(8)
+        } else {
+            REQUEST_TIMEOUT
+        };
         match tokio::time::timeout(deadline, receiver).await {
             Ok(Ok(Ok(value))) => Ok(value),
             Ok(Ok(Err((Some(-32601), _)))) if method == "thread/inject_items" => {
@@ -724,8 +728,6 @@ impl CodexSession {
             message: "codex writer task has exited".into(),
         })
     }
-
-
 }
 
 /// The exact response item used for native delivery and byte accounting.
@@ -948,29 +950,35 @@ impl HarnessSession for CodexSession {
         let params = turn_params(&self.settings, restore.as_deref(), thread_id, turn_input);
         let names_effort = params.get("effort").is_some();
         {
-let mut state=lock(&self.shared);
-self.interrupt_requested.store(false, Ordering::SeqCst);
-state.starting = true;
-}
-let result = self.request("turn/start", params).await;
-if result.is_err(){lock(&self.shared).starting=false;}
-let result=result?;
+            let mut state = lock(&self.shared);
+            self.interrupt_requested.store(false, Ordering::SeqCst);
+            state.starting = true;
+        }
+        let result = self.request("turn/start", params).await;
+        if result.is_err() {
+            lock(&self.shared).starting = false;
+        }
+        let result = result?;
         if names_effort {
             self.effort_overridden = true;
         }
 
         if let Some(turn_id) = result["turn"]["id"].as_str() {
             let owed = {
-let mut shared=lock(&self.shared);
-shared.turns.push(turn_id.to_string());
-if shared.starting {
-shared.starting=false;
-shared.turn_id=Some(turn_id.to_string());
-shared.state=AgentState::Thinking;
-self.interrupt_requested.load(Ordering::SeqCst)
-} else {false}
-};
-if owed {self.interrupt().await?;}
+                let mut shared = lock(&self.shared);
+                shared.turns.push(turn_id.to_string());
+                if shared.starting {
+                    shared.starting = false;
+                    shared.turn_id = Some(turn_id.to_string());
+                    shared.state = AgentState::Thinking;
+                    self.interrupt_requested.load(Ordering::SeqCst)
+                } else {
+                    false
+                }
+            };
+            if owed {
+                self.interrupt().await?;
+            }
         }
         Ok(())
     }
@@ -1008,25 +1016,29 @@ if owed {self.interrupt().await?;}
     }
 
     fn interrupt_handle(&self) -> Option<crate::InterruptHandle> {
-let sender = self.stdin_tx.as_ref()?.downgrade();        let shared = self.shared.clone();
+        let sender = self.stdin_tx.as_ref()?.downgrade();
+        let shared = self.shared.clone();
         let interrupt_requested = self.interrupt_requested.clone();
         Some(crate::InterruptHandle::new(move || {
             let shared = shared.clone();
             let interrupt_requested = interrupt_requested.clone();
-let sender=sender.upgrade();            async move {
-let Some(sender)=sender else {return Ok(())};
-let (thread,turn) = {
-let state=lock(&shared);
-let (Some(thread),Some(turn))=(&state.session_id,&state.turn_id) else {
-    // A turn/start may still be in flight. Its response or started
-    // notification will supply the target.
-    if state.starting {interrupt_requested.store(true,Ordering::SeqCst);}
-    return Ok(());
-};
-interrupt_requested.store(true, Ordering::SeqCst);
-(thread.clone(),turn.clone())
-};
-send_interrupt(&sender,&thread,&turn).await
+            let sender = sender.upgrade();
+            async move {
+                let Some(sender) = sender else { return Ok(()) };
+                let (thread, turn) = {
+                    let state = lock(&shared);
+                    let (Some(thread), Some(turn)) = (&state.session_id, &state.turn_id) else {
+                        // A turn/start may still be in flight. Its response or started
+                        // notification will supply the target.
+                        if state.starting {
+                            interrupt_requested.store(true, Ordering::SeqCst);
+                        }
+                        return Ok(());
+                    };
+                    interrupt_requested.store(true, Ordering::SeqCst);
+                    (thread.clone(), turn.clone())
+                };
+                send_interrupt(&sender, &thread, &turn).await
             }
         }))
     }
@@ -1405,23 +1417,31 @@ fn spawn_stdout_reader(
                     if let Some(model) = parser.model() {
                         state.model = Some(model.to_string());
                     }
-                    let mut owed=None;
-if events.iter().any(|event| matches!(event,HarnessEvent::TurnCompleted {..})){
-state.turn_id=None;
-state.starting=false;
-} else if let Some(turn_id)=parser.turn_id(){
-if state.starting && interrupt_requested.load(Ordering::SeqCst) {
-owed=state.session_id.clone().map(|thread|(thread,turn_id.to_owned()));
-}
-state.starting=false;
-state.turn_id=Some(turn_id.to_owned());
-}
+                    let mut owed = None;
+                    if events
+                        .iter()
+                        .any(|event| matches!(event, HarnessEvent::TurnCompleted { .. }))
+                    {
+                        state.turn_id = None;
+                        state.starting = false;
+                    } else if let Some(turn_id) = parser.turn_id() {
+                        if state.starting && interrupt_requested.load(Ordering::SeqCst) {
+                            owed = state
+                                .session_id
+                                .clone()
+                                .map(|thread| (thread, turn_id.to_owned()));
+                        }
+                        state.starting = false;
+                        state.turn_id = Some(turn_id.to_owned());
+                    }
                     state.state = parser.agent_state();
                     state.touched_paths = parser.touched_paths().to_vec();
                     state.last_turn = parser.last_turn().cloned();
-owed
-};
-if let Some((thread,turn))=owed {let _=send_interrupt(&stdin_tx,&thread,&turn).await;}
+                    owed
+                };
+                if let Some((thread, turn)) = owed {
+                    let _ = send_interrupt(&stdin_tx, &thread, &turn).await;
+                }
                 forget_finished_turn_approvals(&approvals, &events);
                 forget_withdrawn_approvals(&approvals, &events);
                 if publish(&events_tx, &interrupt_requested, &mut events).await {
@@ -1610,9 +1630,21 @@ fn spawn_supervisor(
 
 // Stop does not wait on the request map. The turn/completed notification
 // confirms it. A stale turn id can never signal the entire app-server.
-async fn send_interrupt(sender:&mpsc::Sender<Vec<u8>>, thread:&str,turn:&str)->Result<(),HarnessError>{
-let bytes=encode_frame(json!({"id":format!("rein-stop-{}",rand::random::<u64>()),"method":"turn/interrupt","params":{"threadId":thread,"turnId":turn}}))?;
-sender.send(bytes).await.map_err(|_|HarnessError::Transport{harness:HarnessKind::Codex,message:"Codex interrupt writer closed".into()})
+async fn send_interrupt(
+    sender: &mpsc::Sender<Vec<u8>>,
+    thread: &str,
+    turn: &str,
+) -> Result<(), HarnessError> {
+    let bytes = encode_frame(
+        json!({"id":format!("rein-stop-{}",rand::random::<u64>()),"method":"turn/interrupt","params":{"threadId":thread,"turnId":turn}}),
+    )?;
+    sender
+        .send(bytes)
+        .await
+        .map_err(|_| HarnessError::Transport {
+            harness: HarnessKind::Codex,
+            message: "Codex interrupt writer closed".into(),
+        })
 }
 
 fn encode_frame(frame: Value) -> Result<Vec<u8>, HarnessError> {
@@ -2529,7 +2561,10 @@ done
             }
         }
         assert!(completed, "the fake turn completed");
-        tokio::time::timeout(std::time::Duration::from_millis(250), session.interrupt()).await.expect("a late Stop has no target").unwrap();
+        tokio::time::timeout(std::time::Duration::from_millis(250), session.interrupt())
+            .await
+            .expect("a late Stop has no target")
+            .unwrap();
         let frames = std::fs::read_to_string(&log)
             .unwrap_or_default()
             .lines()

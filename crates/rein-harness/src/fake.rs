@@ -2651,9 +2651,12 @@ enum InterruptMode {
 
 #[async_trait]
 impl HarnessSession for FakeSession {
-    fn steer_mode(&self)->rein_protocol::SteerMode {
-        if self.kind==HarnessKind::ClaudeCode && self.steer_count.is_none() {rein_protocol::SteerMode::None}
-        else {crate::capabilities(self.kind).steer}
+    fn steer_mode(&self) -> rein_protocol::SteerMode {
+        if self.kind == HarnessKind::ClaudeCode && self.steer_count.is_none() {
+            rein_protocol::SteerMode::None
+        } else {
+            crate::capabilities(self.kind).steer
+        }
     }
     fn kind(&self) -> HarnessKind {
         self.kind
@@ -3193,46 +3196,50 @@ impl HarnessSession for FakeSession {
     }
 
     fn interrupt_handle(&self) -> Option<crate::InterruptHandle> {
-let kind = self.kind; let interrupt_mode = self.interrupt_mode;
+        let kind = self.kind;
+        let interrupt_mode = self.interrupt_mode;
         let sender = self.sender.as_ref().map(Arc::downgrade);
         let interrupt_count = self.interrupt_count.clone();
         let interrupt_failures = self.interrupt_failures.clone();
         let interrupted = self.interrupted.clone();
         Some(crate::InterruptHandle::new(move || {
-            let sender = sender.as_ref().and_then(|sender|sender.upgrade());
+            let sender = sender.as_ref().and_then(|sender| sender.upgrade());
             let interrupt_count = interrupt_count.clone();
             let interrupt_failures = interrupt_failures.clone();
             let interrupted = interrupted.clone();
             async move {
-        if let Some(count) = &interrupt_count {
-            count.0.fetch_add(1, Ordering::SeqCst);
-        }
-        if let Some(remaining) = &interrupt_failures {
-            // A `&mut self` session sends one cancel at a time, so the
-            // read-then-store cannot race another attempt.
-            let left = remaining.load(Ordering::SeqCst);
-            if left > 0 {
-                remaining.store(left - 1, Ordering::SeqCst);
-                // A transient cancel failure: the session (and with it the
-                // transport) stays open, so the caller may try the cancel
-                // again.
-                return Err(HarnessError::Transport {
-                    harness: kind,
-                    message: "the cancel request timed out".into(),
-                });
-            }
-        }
-        match interrupt_mode {
-            InterruptMode::Completes => {}
-            InterruptMode::Ignored => return Ok(()),
-            InterruptMode::Hangs => std::future::pending::<()>().await,
-        }
-        interrupted.store(true, Ordering::SeqCst);
-        send_opt(&sender, HarnessEvent::TurnCompleted {
-            status: TurnStatus::Interrupted,
-            usage: Usage::default(),
-        });
-        Ok(())
+                if let Some(count) = &interrupt_count {
+                    count.0.fetch_add(1, Ordering::SeqCst);
+                }
+                if let Some(remaining) = &interrupt_failures {
+                    // A `&mut self` session sends one cancel at a time, so the
+                    // read-then-store cannot race another attempt.
+                    let left = remaining.load(Ordering::SeqCst);
+                    if left > 0 {
+                        remaining.store(left - 1, Ordering::SeqCst);
+                        // A transient cancel failure: the session (and with it the
+                        // transport) stays open, so the caller may try the cancel
+                        // again.
+                        return Err(HarnessError::Transport {
+                            harness: kind,
+                            message: "the cancel request timed out".into(),
+                        });
+                    }
+                }
+                match interrupt_mode {
+                    InterruptMode::Completes => {}
+                    InterruptMode::Ignored => return Ok(()),
+                    InterruptMode::Hangs => std::future::pending::<()>().await,
+                }
+                interrupted.store(true, Ordering::SeqCst);
+                send_opt(
+                    &sender,
+                    HarnessEvent::TurnCompleted {
+                        status: TurnStatus::Interrupted,
+                        usage: Usage::default(),
+                    },
+                );
+                Ok(())
             }
         }))
     }

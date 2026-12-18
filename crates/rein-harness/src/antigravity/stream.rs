@@ -549,11 +549,13 @@ impl HarnessSession for StreamJsonSession {
     }
 
     fn interrupt_handle(&self) -> Option<crate::InterruptHandle> {
-if self.closed {return None;} let pid = self.pid;        Some(crate::InterruptHandle::new(move || {
-            async move {
-signal_group(pid, GroupSignal::Interrupt);
-Ok(())
-            }
+        if self.closed {
+            return None;
+        }
+        let pid = self.pid;
+        Some(crate::InterruptHandle::new(move || async move {
+            signal_group(pid, GroupSignal::Interrupt);
+            Ok(())
         }))
     }
 

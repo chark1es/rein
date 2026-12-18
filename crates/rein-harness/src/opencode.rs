@@ -344,8 +344,9 @@ impl Harness for OpenCodeHarness {
         ));
 
         Ok(Box::new(OpenCodeSession {
-            native_steer:parse_semver(&install.version).is_some_and(|version|version>=(2,3,1)),
-            completion:Some(events_tx.downgrade()),
+            native_steer: parse_semver(&install.version)
+                .is_some_and(|version| version >= (2, 3, 1)),
+            completion: Some(events_tx.downgrade()),
             kind: self.kind(),
             http,
             base_url,
@@ -367,8 +368,8 @@ impl Harness for OpenCodeHarness {
 
 /// The session returned by [`OpenCodeHarness`].
 pub struct OpenCodeSession {
-    native_steer:bool,
-    completion:Option<mpsc::WeakSender<HarnessEvent>>,
+    native_steer: bool,
+    completion: Option<mpsc::WeakSender<HarnessEvent>>,
     kind: HarnessKind,
     http: reqwest::Client,
     base_url: String,
@@ -421,24 +422,45 @@ impl OpenCodeSession {
 
 #[async_trait]
 impl HarnessSession for OpenCodeSession {
-    fn steer_mode(&self)->rein_protocol::SteerMode{
-        if self.native_steer {rein_protocol::SteerMode::Native} else {rein_protocol::SteerMode::Restart}
+    fn steer_mode(&self) -> rein_protocol::SteerMode {
+        if self.native_steer {
+            rein_protocol::SteerMode::Native
+        } else {
+            rein_protocol::SteerMode::Restart
+        }
     }
 
-    async fn steer(&mut self,input:UserInput)->Result<(),HarnessError>{
-        if !self.native_steer {return Err(HarnessError::Unsupported{harness:self.kind,feature:"steering a running turn".into()});}
-        let session_id=self.current_session_id().ok_or_else(||HarnessError::NotSent{harness:self.kind,message:"OpenCode session ended".into()})?;
-        let id=format!("msg_rein_{}",rein_protocol::QueuedMessageId::new_uuid_v7());
-        let (text,files)=build_prompt(&input.text,&input.attachments);
-        let mut body=json!({"text":text,"delivery":"steer","id":id});
-        if !files.is_empty(){body["files"]=Value::Array(files);}
-        let receipt=lock(&self.parser).admission.begin(id);
-        let send=self.http.post(format!("{}/api/session/{session_id}/prompt",self.base_url))
-            .basic_auth("opencode",Some(&self.password)).timeout(Duration::from_secs(8)).json(&body).send();
-        let kind=self.kind;
+    async fn steer(&mut self, input: UserInput) -> Result<(), HarnessError> {
+        if !self.native_steer {
+            return Err(HarnessError::Unsupported {
+                harness: self.kind,
+                feature: "steering a running turn".into(),
+            });
+        }
+        let session_id = self
+            .current_session_id()
+            .ok_or_else(|| HarnessError::NotSent {
+                harness: self.kind,
+                message: "OpenCode session ended".into(),
+            })?;
+        let id = format!("msg_rein_{}", rein_protocol::QueuedMessageId::new_uuid_v7());
+        let (text, files) = build_prompt(&input.text, &input.attachments);
+        let mut body = json!({"text":text,"delivery":"steer","id":id});
+        if !files.is_empty() {
+            body["files"] = Value::Array(files);
+        }
+        let receipt = lock(&self.parser).admission.begin(id);
+        let send = self
+            .http
+            .post(format!("{}/api/session/{session_id}/prompt", self.base_url))
+            .basic_auth("opencode", Some(&self.password))
+            .timeout(Duration::from_secs(8))
+            .json(&body)
+            .send();
+        let kind = self.kind;
         // The SSE receipt can precede the HTTP reply. A server error or
         // lost response after sending cannot prove the prompt was refused.
-        let result=tokio::select! {
+        let result = tokio::select! {
             biased;
             confirmed=crate::admission::confirm(kind,receipt)=>confirmed,
             error=async {
@@ -450,9 +472,11 @@ impl HarnessSession for OpenCodeSession {
             }=>Err(error)
         };
         if result.is_err() {
-            let held=lock(&self.parser).admission.abandon();
-            if let Some(event)=held && let Some(tx)=self.completion.as_ref().and_then(|tx|tx.upgrade()){
-                let _=tx.send(event).await;
+            let held = lock(&self.parser).admission.abandon();
+            if let Some(event) = held
+                && let Some(tx) = self.completion.as_ref().and_then(|tx| tx.upgrade())
+            {
+                let _ = tx.send(event).await;
             }
         }
         result
@@ -558,7 +582,8 @@ impl HarnessSession for OpenCodeSession {
     }
 
     fn interrupt_handle(&self) -> Option<crate::InterruptHandle> {
-let kind=self.kind;        let http = self.http.clone();
+        let kind = self.kind;
+        let http = self.http.clone();
         let password = self.password.clone();
         let base_url = self.base_url.clone();
         let parser = self.parser.clone();
@@ -568,12 +593,21 @@ let kind=self.kind;        let http = self.http.clone();
             let base_url = base_url.clone();
             let parser = parser.clone();
             async move {
-let Some(id) = lock(&parser).session_id().map(str::to_owned) else {return Ok(())};
-let response = http.post(format!("{base_url}/api/session/{id}/interrupt"))
-.basic_auth("opencode",Some(password)).timeout(Duration::from_secs(10)).send().await
-.map_err(|error| HarnessError::Transport {harness:kind,message: format!("opencode interrupt failed: {error}")})?;
-ensure_success(response,"interrupt",kind).await?;
-Ok(())
+                let Some(id) = lock(&parser).session_id().map(str::to_owned) else {
+                    return Ok(());
+                };
+                let response = http
+                    .post(format!("{base_url}/api/session/{id}/interrupt"))
+                    .basic_auth("opencode", Some(password))
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+                    .map_err(|error| HarnessError::Transport {
+                        harness: kind,
+                        message: format!("opencode interrupt failed: {error}"),
+                    })?;
+                ensure_success(response, "interrupt", kind).await?;
+                Ok(())
             }
         }))
     }
@@ -1768,8 +1802,8 @@ mod tests {
         let parser = Arc::new(Mutex::new(OpenCodeParser::new()));
         assert!(lock(&parser).adopt_session("ses_test"));
         OpenCodeSession {
-            native_steer:true,
-            completion:None,
+            native_steer: true,
+            completion: None,
             kind: HarnessKind::Opencode,
             http: reqwest::Client::new(),
             base_url,
@@ -1790,21 +1824,36 @@ mod tests {
 
     #[tokio::test]
     async fn steer_names_an_opencode_inbox_message_and_waits_for_delivery() {
-        let (url,server)=one_request_server().await;
-        let mut session=test_session(url);
-        let parser=session.parser.clone();
-        let steer=session.steer(UserInput{text:"left".into(),attachments:vec![]});
-        let confirm=async {
-            let request=server.await.unwrap();
-            assert_eq!(request.path,"/api/session/ses_test/prompt");
-            assert_eq!(request.body["delivery"],"steer");
+        let (url, server) = one_request_server().await;
+        let mut session = test_session(url);
+        let parser = session.parser.clone();
+        let steer = session.steer(UserInput {
+            text: "left".into(),
+            attachments: vec![],
+        });
+        let confirm = async {
+            let request = server.await.unwrap();
+            assert_eq!(request.path, "/api/session/ses_test/prompt");
+            assert_eq!(request.body["delivery"], "steer");
             assert!(request.body["id"].as_str().unwrap().starts_with("msg_"));
-            let mut parser=lock(&parser);
-            let held=parser.push_value(&json!({"type":"session.execution.succeeded","data":{"sessionID":"ses_test"}}));
-            assert!(!held.iter().any(|event|matches!(event,HarnessEvent::TurnCompleted{..})));
+            let mut parser = lock(&parser);
+            let held = parser.push_value(
+                &json!({"type":"session.execution.succeeded","data":{"sessionID":"ses_test"}}),
+            );
+            assert!(
+                !held
+                    .iter()
+                    .any(|event| matches!(event, HarnessEvent::TurnCompleted { .. }))
+            );
             parser.push_value(&json!({"type":"session.inbox.delivered","data":{"sessionID":"ses_test","inboxID":request.body["id"]}}));
-            let final_events=parser.push_value(&json!({"type":"session.execution.succeeded","data":{"sessionID":"ses_test"}}));
-            assert!(final_events.iter().any(|event|matches!(event,HarnessEvent::TurnCompleted{..})));
+            let final_events = parser.push_value(
+                &json!({"type":"session.execution.succeeded","data":{"sessionID":"ses_test"}}),
+            );
+            assert!(
+                final_events
+                    .iter()
+                    .any(|event| matches!(event, HarnessEvent::TurnCompleted { .. }))
+            );
         };
         tokio::select! {
             result=async {tokio::join!(steer,confirm)}=>result.0.unwrap(),
