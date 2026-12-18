@@ -207,7 +207,10 @@ export class SnapshotAssembler {
     const total = view.getUint32(4, true);
     const data = payload.subarray(SNAPSHOT_PART_HEADER_LEN);
     const continues =
-      this.buffer !== null && frame.seq === this.seq && total === this.total && offset === this.filled;
+      this.buffer !== null &&
+      frame.seq === this.seq &&
+      total === this.total &&
+      offset === this.filled;
     if (!continues) {
       this.clear();
       if (offset !== 0 || total > SNAPSHOT_PARTS_MAX_BYTES) return null;
