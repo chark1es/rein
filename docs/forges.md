@@ -267,20 +267,26 @@ are never written to `forge-accounts.json`, logs, events or audit entries.
 
 ### Least-privilege scopes
 
-Use a fine-grained token where the forge offers one. The documented minimum for
-the full PR view (list, detail, diff, threads, checks, comment, reply) is:
+Use a fine-grained token where the forge offers one. The table lists the
+permissions for the PR view, including comments and replies unless marked
+read-only.
 
 | Forge | Scopes |
 | --- | --- |
-| GitHub (private repos) | `repo`, `read:user` |
-| GitHub (public repos only) | `public_repo`, `read:user` |
+| GitHub (fine-grained token, read-only PR checks) | Checks: read, Commit statuses: read, Pull requests: read |
+| GitHub (classic token, private repos) | `repo`, `read:user` |
+| GitHub (classic token, public repos only) | `public_repo`, `read:user` |
 | GitLab | `api` (or `read_api` + `read_user` for a read-only account) |
 | Gitea / Forgejo | `read:user`, `read:repository`, `write:repository`, `read:issue`, `write:issue` |
 | Bitbucket Cloud (API token) | Account: read, Repositories: read, Pull requests: read/write |
 | Bitbucket Cloud (access token) | `read:repository:bitbucket`, `read:pullrequest:bitbucket`, `write:pullrequest:bitbucket` |
 | Azure DevOps | Code: read & write (PAT) |
 
-`repo` covers check runs and commit statuses. A read-only account cannot use
+Grant the fine-grained token access to the repository. If one of the three
+read permissions is missing, the Checks tab and badge show an error. On a
+classic token, `repo` covers check runs and commit statuses.
+
+A read-only account cannot use
 `ForgeReply`, `ForgeComment` or `ForgeOpenPr`; the forge will return 403 and the
 daemon reports it as an auth error instead of retrying.
 
