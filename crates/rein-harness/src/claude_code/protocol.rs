@@ -1453,32 +1453,25 @@ impl ClaudeStreamParser {
 
         let mut events = Vec::new();
         if is_error && !aborted && !reports_cancellation(&frame) {
-            // The result text, or for an error subtype (which has none) the
-            // first entry of `errors[]` that is not a CLI diagnostic.
-            let result_text = frame
-                .result
-                .as_deref()
-                .map(str::trim)
-                .filter(|text| !text.is_empty());
+            // Display only the actionable line. Either original field can
+            // carry the cooldown, including a later line of a gateway error.
+            let result = frame.result.as_deref().unwrap_or_default().trim();
             let listed = first_listed_error(&frame.errors);
-            let errored_subtype = frame
-                .subtype
-                .as_deref()
-                .is_some_and(|subtype| subtype.starts_with("error"));
-            let text = if errored_subtype {
-                listed.or(result_text)
-            } else {
-                result_text.or(listed)
-            }
-            .unwrap_or_default();
-            // A blocking limit can also be a quota refusal. A rate event
-            // or a reset reported in the result takes precedence; a 429 is
-            // a limit even when its text never says "limit".
-            let limit = if status == Some(429) {
-                Some(limit::parse_reset_time(text, Utc::now()))
-            } else {
-                limit::detect_limit(text, Utc::now()).map(|signal| signal.reset_at)
-            };
+            let text = listed
+                .and_then(|entry| entry.lines().next())
+                .unwrap_or(result);
+            let now = Utc::now();
+            let limit = [Some(result), listed]
+                .into_iter()
+                .flatten()
+                .filter_map(|raw| {
+                    if status == Some(429) {
+                        Some(limit::parse_reset_time(raw, now))
+                    } else {
+                        limit::detect_limit(raw, now).map(|signal| signal.reset_at)
+                    }
+                })
+                .max();
             if let Some(reset_at) = limit {
                 events.extend(self.note_limit(reset_at));
             } else if !self.error_seen && !self.limit_seen {

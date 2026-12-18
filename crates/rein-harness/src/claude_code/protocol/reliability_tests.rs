@@ -587,3 +587,10 @@ fn a_status_only_assistant_error_preserves_the_reply_boundary() {
         }
     }
 }
+
+#[test]
+fn a_mixed_api_failure_shows_the_first_actionable_line() {
+    let events = turn_parser().push_line(r#"{"type":"result","subtype":"success","is_error":false,"terminal_reason":"api_error","api_error_status":400,"result":"API Error: 400 Bad Request","errors":["[ede_diagnostic] result_type=user","Tool execution failed: EACCES\n    at vn8 (/private/cli.js:5550:1432)","later"]}"#);
+    assert_eq!(errors(&events), [("Tool execution failed: EACCES", true)]);
+    assert_eq!(statuses(&events), [TurnStatus::Failed]);
+}
