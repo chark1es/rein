@@ -3398,6 +3398,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_gitlab_cancellation_wakes_once_after_cleanup_finishes() {
+        use rein_forge::{Forge, GitLabClient};
+        use serde_json::json;
+        use wiremock::matchers::path_regex;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let client = GitLabClient::new(&server.uri(), "", 120).unwrap();
+        let gitlab = ForgeRepoRef {
+            forge: rein_protocol::ForgeKind::GitLab,
+            base_url: server.uri(),
+            ..repo()
+        };
+        Mock::given(path_regex(r"/merge_requests/7$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sha": "sha-1", "head_pipeline": {"id": 77}
+            })))
+            .mount(&server)
+            .await;
+        let (service, source, sink) = service().await;
+        watched(&service, &sink, &thread("th_cancel")).await;
+        for (status, finished, wakes) in [
+            ("canceling", None, 0),
+            ("canceled", Some("2026-01-01T00:00:03Z"), 1),
+            ("canceled", Some("2026-01-01T00:00:03Z"), 1),
+        ] {
+            let _jobs = Mock::given(path_regex(r"/pipelines/77/jobs$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+                    "name": "build", "status": status, "allow_failure": false,
+                    "finished_at": finished
+                }])))
+                .mount_as_scoped(&server)
+                .await;
+            let checks = client.list_checks(&gitlab, 7).await.unwrap();
+            source.set(|state| state.checks = checks);
+            service.poll_once().await;
+            assert_eq!(sink.wakes().len(), wakes);
+        }
+        assert!(sink.wakes()[0].1.contains("Checks failed"));
+    }
+
+    #[tokio::test]
     async fn passing_required_checks_wake_once() {
         let (service, source, sink) = service().await;
         let thread_id = thread("th_required");
@@ -4080,6 +4122,31 @@ mod tests {
         let wakes = sink.wakes();
         assert_eq!(wakes.len(), 1, "{wakes:?}");
         assert!(wakes[0].1.contains("other checks"), "{wakes:?}");
+    }
+
+    #[tokio::test]
+    async fn losing_a_rule_source_cannot_announce_that_required_checks_passed() {
+        let (service, source, sink) = service().await;
+        let build = check("build", ForgeCheckStatus::Success, Some(true), Some(3));
+        let mut expected = check("test", ForgeCheckStatus::Queued, Some(true), None);
+        expected.expected = Some(true);
+        source.set(|state| state.checks = checks("sha-1", vec![build.clone(), expected]));
+        watched(&service, &sink, &thread("th_rule_outage")).await;
+
+        source.set(|state| {
+            state.checks = checks("sha-1", vec![build]);
+            state.checks_error = Some(PrSourceError::Other("rules returned HTTP 502".into()));
+        });
+        service.poll_once().await;
+        assert!(sink.wakes().is_empty());
+        source.set(|state| {
+            state.checks_error = None;
+            let test = check("test", ForgeCheckStatus::Success, Some(true), Some(4));
+            state.checks = checks("sha-1", vec![state.checks.checks[0].clone(), test]);
+        });
+        service.poll_once().await;
+        assert_eq!(sink.wakes().len(), 1);
+        assert!(sink.wakes()[0].1.contains("required checks passed"));
     }
 
     #[tokio::test]
