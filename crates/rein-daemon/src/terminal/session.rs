@@ -46,9 +46,14 @@ pub const OUTPUT_BATCH_DELAY: Duration = Duration::from_millis(2);
 
 /// Collects PTY reads into output chunks of up to [`OUTPUT_CHUNK_BYTES`].
 ///
-/// A batch is emitted [`OUTPUT_BATCH_DELAY`] after its first byte, as soon as
-/// it holds a full chunk, or at once when a read carries a cursor-position
-/// query (a program waits for that answer, so holding it only adds delay).
+/// A read that arrives after a quiet spell (nothing held, and nothing emitted
+/// for [`OUTPUT_BATCH_DELAY`]) is emitted at once, so a keystroke echo or a
+/// prompt redraw never waits; only output that keeps coming is batched. This
+/// matters on Windows, where a condvar timeout rounds up to the ~16 ms timer
+/// tick. A held batch is emitted [`OUTPUT_BATCH_DELAY`] after its first byte,
+/// as soon as it holds a full chunk, or at once when a read carries a
+/// cursor-position query (a program waits for that answer, so holding it only
+/// adds delay).
 /// Batching happens once, at the source, so every viewer sees the same chunk
 /// sequence and query positions stay shared (ADR-007).
 ///
@@ -65,6 +70,8 @@ struct BatchState {
     data: Vec<u8>,
     /// When the first byte of `data` arrived.
     since: Option<Instant>,
+    /// When output was last emitted.
+    last_emit: Option<Instant>,
     /// Emit every read at once: the stream ended, or no deadline thread runs.
     immediate: bool,
 }
@@ -72,12 +79,21 @@ struct BatchState {
 impl OutputBatch {
     /// Adds one read, emitting what is due.
     fn push(&self, read: &[u8], emit: &mut dyn FnMut(&[u8])) {
+        self.push_at(read, Instant::now(), emit);
+    }
+
+    fn push_at(&self, read: &[u8], now: Instant, emit: &mut dyn FnMut(&[u8])) {
         if read.is_empty() {
             return;
         }
         let mut state = lock(&self.state);
-        if state.data.is_empty() {
-            state.since = Some(Instant::now());
+        // After a quiet spell the read goes out at once (the leading edge).
+        let quiet = state.data.is_empty()
+            && state
+                .last_emit
+                .is_none_or(|last| now.saturating_duration_since(last) >= OUTPUT_BATCH_DELAY);
+        if state.data.is_empty() && !quiet {
+            state.since = Some(now);
             self.wake.notify_one();
         }
         state.data.extend_from_slice(read);
@@ -85,31 +101,49 @@ impl OutputBatch {
             let rest = state.data.split_off(OUTPUT_CHUNK_BYTES);
             let full = std::mem::replace(&mut state.data, rest);
             emit(&full);
-            state.since = Some(Instant::now());
+            state.last_emit = Some(now);
+            state.since = Some(now);
         }
-        if state.immediate || contains_cursor_query(read) {
-            Self::emit_all(&mut state, emit);
+        if quiet || state.immediate || contains_cursor_query(read) {
+            Self::emit_all(&mut state, now, emit);
         }
     }
 
     /// Emits whatever is held.
     fn flush(&self, emit: &mut dyn FnMut(&[u8])) {
-        Self::emit_all(&mut lock(&self.state), emit);
+        Self::emit_all(&mut lock(&self.state), Instant::now(), emit);
     }
 
     /// Emits whatever is held, and every later read at once.
     fn finish(&self, emit: &mut dyn FnMut(&[u8])) {
         let mut state = lock(&self.state);
         state.immediate = true;
-        Self::emit_all(&mut state, emit);
+        Self::emit_all(&mut state, Instant::now(), emit);
         self.wake.notify_one();
     }
 
-    fn emit_all(state: &mut BatchState, emit: &mut dyn FnMut(&[u8])) {
+    fn emit_all(state: &mut BatchState, now: Instant, emit: &mut dyn FnMut(&[u8])) {
         state.since = None;
         if !state.data.is_empty() {
             let data = std::mem::take(&mut state.data);
             emit(&data);
+            state.last_emit = Some(now);
+        }
+    }
+
+    /// Emits the held batch if its deadline has passed at `now`; otherwise
+    /// returns how long is left. `None` means nothing is held.
+    fn emit_due(
+        state: &mut BatchState,
+        now: Instant,
+        emit: &mut dyn FnMut(&[u8]),
+    ) -> Option<Duration> {
+        let due = state.since? + OUTPUT_BATCH_DELAY;
+        if now >= due {
+            Self::emit_all(state, now, emit);
+            Some(Duration::ZERO)
+        } else {
+            Some(due - now)
         }
     }
 
@@ -120,23 +154,21 @@ impl OutputBatch {
             if state.immediate {
                 return;
             }
-            let Some(since) = state.since else {
-                state = self
-                    .wake
-                    .wait(state)
-                    .unwrap_or_else(PoisonError::into_inner);
-                continue;
-            };
-            let due = since + OUTPUT_BATCH_DELAY;
-            let now = Instant::now();
-            if now >= due {
-                Self::emit_all(&mut state, emit);
-            } else {
-                state = self
-                    .wake
-                    .wait_timeout(state, due - now)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
+            match Self::emit_due(&mut state, Instant::now(), emit) {
+                None => {
+                    state = self
+                        .wake
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                Some(Duration::ZERO) => {}
+                Some(left) => {
+                    state = self
+                        .wake
+                        .wait_timeout(state, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
             }
         }
     }
@@ -2637,15 +2669,59 @@ mod tests {
     }
 
     #[test]
+    fn output_after_a_quiet_spell_is_emitted_at_once_and_a_stream_is_batched() {
+        let batch = OutputBatch::default();
+        let base = Instant::now();
+        let at = |ms: u64| base + Duration::from_millis(ms);
+        let mut emitted: Vec<Vec<u8>> = Vec::new();
+        let take = |emitted: &mut Vec<Vec<u8>>| std::mem::take(emitted);
+        // A lone echo waits for no deadline (Windows rounds it to ~16 ms).
+        batch.push_at(b"a", at(0), &mut |data| emitted.push(data.to_vec()));
+        assert_eq!(take(&mut emitted), vec![b"a".to_vec()]);
+        // Output that keeps coming is held for the batch deadline.
+        batch.push_at(b"b", at(1), &mut |data| emitted.push(data.to_vec()));
+        batch.push_at(b"c", at(2), &mut |data| emitted.push(data.to_vec()));
+        assert!(emitted.is_empty());
+        let mut state = lock(&batch.state);
+        let left =
+            OutputBatch::emit_due(&mut state, at(2), &mut |data| emitted.push(data.to_vec()));
+        assert_eq!(left, Some(Duration::from_millis(1)));
+        assert!(emitted.is_empty());
+        OutputBatch::emit_due(&mut state, at(3), &mut |data| emitted.push(data.to_vec()));
+        assert_eq!(take(&mut emitted), vec![b"bc".to_vec()]);
+        assert_eq!(
+            OutputBatch::emit_due(&mut state, at(3), &mut |_| unreachable!()),
+            None
+        );
+        drop(state);
+        // Still streaming: the next read is batched again.
+        batch.push_at(b"d", at(4), &mut |data| emitted.push(data.to_vec()));
+        assert!(emitted.is_empty());
+        OutputBatch::emit_due(&mut lock(&batch.state), at(6), &mut |data| {
+            emitted.push(data.to_vec())
+        });
+        assert_eq!(take(&mut emitted), vec![b"d".to_vec()]);
+        // Quiet again: the next prompt goes out at once.
+        batch.push_at(b"$ ", at(20), &mut |data| emitted.push(data.to_vec()));
+        assert_eq!(take(&mut emitted), vec![b"$ ".to_vec()]);
+    }
+
+    #[test]
     fn a_cursor_query_or_a_full_chunk_is_emitted_at_once() {
         let batch = OutputBatch::default();
+        let base = Instant::now();
         let mut emitted = Vec::new();
-        batch.push(b"held", &mut |data| emitted.push(data.to_vec()));
+        batch.push_at(b"lead", base, &mut |data| emitted.push(data.to_vec()));
+        assert_eq!(emitted, vec![b"lead".to_vec()]);
+        emitted.clear();
+        batch.push_at(b"held", base, &mut |data| emitted.push(data.to_vec()));
         assert!(emitted.is_empty());
-        batch.push(b" ask\x1b[6n", &mut |data| emitted.push(data.to_vec()));
+        batch.push_at(b" ask\x1b[6n", base, &mut |data| {
+            emitted.push(data.to_vec())
+        });
         assert_eq!(emitted, vec![b"held ask\x1b[6n".to_vec()]);
         emitted.clear();
-        batch.push(&vec![b'x'; OUTPUT_CHUNK_BYTES + 5], &mut |data| {
+        batch.push_at(&vec![b'x'; OUTPUT_CHUNK_BYTES + 5], base, &mut |data| {
             emitted.push(data.to_vec())
         });
         assert_eq!(emitted.len(), 1);

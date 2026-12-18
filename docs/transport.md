@@ -97,7 +97,8 @@ screen and recent scrollback. A paired client that asks for `snapshot_parts`
 gets a large snapshot in binary pieces and applies them together. An older
 client gets the whole history when it attaches, and only the newest lines that
 fit one frame when it catches up. Local WebSocket viewers keep the full
-snapshot. The daemon groups small reads for up to 2 ms or 64 KiB before
+snapshot. Output after a quiet moment goes out at once; while output keeps
+coming, the daemon groups small reads for up to 2 ms or 64 KiB before
 assigning an output sequence. Each viewer receives the exit message after its
 final output, even when it had to wait for credit (ADR-192).
 
