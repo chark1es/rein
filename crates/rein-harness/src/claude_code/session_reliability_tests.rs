@@ -238,3 +238,24 @@ async fn failed_exit_reports_one_transport_death() {
     );
     session.shutdown().await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_full_queue_waits_for_the_writer_or_fails_the_session() {
+    let (sender, mut receiver) = mpsc::channel(1);
+    let stdin = sender.downgrade();
+    let reply = json!({"type":"control_response","response":{"request_id":"req-1","response":{"action":"cancel"}}});
+    sender.try_send(Vec::new()).unwrap();
+    let send = send_auto_answer(&stdin, &reply);
+    tokio::pin!(send);
+    assert!(futures::poll!(&mut send).is_pending());
+    assert_eq!(receiver.recv().await, Some(Vec::new()));
+    assert!(send.await);
+    assert_eq!(receiver.recv().await, Some(encode_frame(&reply).unwrap()));
+
+    sender.try_send(Vec::new()).unwrap();
+    let start = tokio::time::Instant::now();
+    assert!(!send_auto_answer(&stdin, &reply).await);
+    assert!(start.elapsed() >= CONTROL_TIMEOUT);
+    drop(receiver);
+    assert!(!send_auto_answer(&stdin, &reply).await);
+}

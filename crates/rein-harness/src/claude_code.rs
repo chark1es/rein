@@ -1124,6 +1124,15 @@ impl SessionClose {
     }
 }
 
+/// Wait for room without holding the session lock. If the CLI fills both
+/// pipes without reading, the bounded wait breaks the deadlock.
+async fn send_auto_answer(stdin: &mpsc::WeakSender<Vec<u8>>, answer: &serde_json::Value) -> bool {
+    let (Some(sender), Ok(bytes)) = (stdin.upgrade(), encode_frame(answer)) else {
+        return false;
+    };
+    sender.send_timeout(bytes, CONTROL_TIMEOUT).await.is_ok()
+}
+
 fn spawn_stdout_reader(
     mut lines: crate::worker_lines::Lines<tokio::process::ChildStdout>,
     shared: Arc<Mutex<SharedState>>,
@@ -1190,11 +1199,11 @@ fn spawn_stdout_reader(
                 )).await;
                 break 'read;
             }
-            // Answers the parser decided by itself (a file change in plan
-            // mode) go straight back to the CLI.
             for answer in parser.take_auto_answers() {
-                if let (Some(sender), Ok(bytes)) = (stdin.upgrade(), encode_frame(&answer)) {
-                    let _ = sender.try_send(bytes);
+                if !send_auto_answer(&stdin, &answer).await {
+                    close.fail(&events_tx, TransportCloseKind::Write,
+                        "Could not send a control reply to Claude before the connection closed or timed out.".into()).await;
+                    break 'read;
                 }
             }
             let prompt_turn_started = parser.prompt_turns_started() > echoes_before;
