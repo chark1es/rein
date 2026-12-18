@@ -3683,10 +3683,12 @@ mod network_unix_tests {
         let dir = tempfile::tempdir().expect("dir");
         let (script, marker) = marker_script(dir.path());
         let ask = |mut command: Command| {
-            command
-                .env("SSH_ASKPASS", &script)
-                .env_remove("GIT_ASKPASS")
-                .args(["-c", "credential.helper=", "credential", "fill"]);
+            command.env("SSH_ASKPASS", &script).args([
+                "-c",
+                "credential.helper=",
+                "credential",
+                "fill",
+            ]);
             run_raw_command_with_input(
                 &mut command,
                 Some(b"protocol=https\nhost=example.invalid\n\n"),
@@ -3695,7 +3697,9 @@ mod network_unix_tests {
             .expect("ran")
         };
         // The plain command, as ls-remote and fetch ran before, asks.
-        let (status, _, _) = ask(command(dir.path()));
+        let mut plain = command(dir.path());
+        plain.env_remove("GIT_ASKPASS");
+        let (status, _, _) = ask(plain);
         assert!(status.success());
         assert!(marker.exists(), "the stand-in askpass ran");
         std::fs::remove_file(&marker).expect("reset");
