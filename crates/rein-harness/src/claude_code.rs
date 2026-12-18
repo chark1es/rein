@@ -86,6 +86,9 @@ use crate::{
 };
 
 mod background;
+mod cost;
+#[cfg(test)]
+mod cost_session_tests;
 mod goal;
 mod limit;
 mod private_files;
@@ -207,6 +210,9 @@ const PERMISSION_MODES: &[&str] = &[
 #[derive(Clone, Debug, Default)]
 pub struct ClaudeCodeHarness {
     install: Option<HarnessInstall>,
+    /// Each session's cost total at its last result, for the process that
+    /// resumes it (t3code #44311).
+    cost_anchors: cost::CostAnchors,
 }
 
 impl ClaudeCodeHarness {
@@ -222,7 +228,29 @@ impl ClaudeCodeHarness {
     pub fn with_install(install: HarnessInstall) -> Self {
         Self {
             install: Some(install),
+            cost_anchors: cost::CostAnchors::default(),
         }
+    }
+
+    /// The parser for a process `spec` starts, primed with what rein knows of
+    /// the session's cost total.
+    ///
+    /// A new session's total starts at zero. A plain resume continues the
+    /// session's total (Claude Code 2.1.280 and later), so it starts from the
+    /// anchor the session's previous process left. A fork or a truncating
+    /// resume copies a session whose restored total rein cannot know, so its
+    /// first turn is priced from its tokens.
+    fn cost_parser(&self, spec: &SessionSpec) -> ClaudeStreamParser {
+        let mut parser = ClaudeStreamParser::new();
+        if let Some(resume_id) = spec.resume_id.as_deref().filter(|id| !id.is_empty()) {
+            let continues_in_place = !spec.native_fork && spec.rewind.is_none();
+            parser.resume_cost_from(
+                continues_in_place
+                    .then(|| self.cost_anchors.get(resume_id))
+                    .flatten(),
+            );
+        }
+        parser
     }
 }
 
@@ -454,6 +482,8 @@ impl Harness for ClaudeCodeHarness {
         };
         spawn_stdout_reader(
             crate::worker_lines::Lines::protocol(stdout, child.workload()),
+            self.cost_parser(&spec),
+            self.cost_anchors.clone(),
             shared.clone(),
             interrupt_requested.clone(),
             events_tx.clone(),
@@ -1164,6 +1194,8 @@ async fn send_auto_answer(stdin: &mpsc::WeakSender<Vec<u8>>, answer: &serde_json
 
 fn spawn_stdout_reader(
     mut lines: crate::worker_lines::Lines<tokio::process::ChildStdout>,
+    mut parser: ClaudeStreamParser,
+    cost_anchors: cost::CostAnchors,
     shared: Arc<Mutex<SharedState>>,
     interrupt_requested: Arc<AtomicBool>,
     events_tx: mpsc::Sender<HarnessEvent>,
@@ -1171,7 +1203,7 @@ fn spawn_stdout_reader(
     close: SessionClose,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut parser = ClaudeStreamParser::new();
+        let mut cost_anchor = parser.cost_anchor();
         let mut prompts_seen = 0u64;
         let mut carry = InterruptCarry::default();
         let mut reinterrupts = 0u64;
@@ -1279,6 +1311,14 @@ fn spawn_stdout_reader(
                 }
                 state.cli_mode = parser.permission_mode().map(str::to_string);
                 state.session_id = parser.session_id().map(str::to_string);
+                // A result moved the session's cost total: the next process
+                // that resumes this session counts from here.
+                if parser.cost_anchor() != cost_anchor {
+                    cost_anchor = parser.cost_anchor();
+                    if let (Some(session_id), Some(anchor)) = (parser.session_id(), cost_anchor) {
+                        cost_anchors.set(session_id, anchor);
+                    }
+                }
                 state.model = parser.model().map(str::to_string);
                 state.tools = parser.tools().to_vec();
                 state.state = parser.agent_state();
