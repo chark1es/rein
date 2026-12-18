@@ -9,7 +9,7 @@ use rein_protocol::RuntimeMode;
 
 use super::*;
 
-fn spec(workspace: &Path, resume_id: Option<&str>) -> SessionSpec {
+pub(super) fn spec(workspace: &Path, resume_id: Option<&str>) -> SessionSpec {
     SessionSpec {
         session_instructions: None,
         prompt_suggestions: None,

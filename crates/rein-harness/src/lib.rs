@@ -71,11 +71,12 @@ pub use antigravity::{
 };
 pub use attachments::{AttachmentClass, AttachmentDelivery, media_type, path_line, strategy};
 pub use claude_code::{
-    ClaudeCodeHarness, ClaudeCodeSession, ClaudeStreamParser, ENV_ANTHROPIC_AUTH_TOKEN,
-    ENV_ANTHROPIC_BASE_URL, ENV_ANTHROPIC_MODEL, ENV_ANTHROPIC_SMALL_FAST_MODEL,
-    ENV_GATEWAY_MODEL_DISCOVERY, ENV_MCP_AUTH_TOKEN, ENV_MCP_BEARER_TOKEN, ENV_PERMISSION_MODE,
-    ENV_PERMISSION_PROMPT_TOOL, LimitSignal, TurnReport, build_user_frame, detect_claude,
-    detect_limit, parse_reset_time, state_for_tool, tool_paths, tool_summary,
+    CLAUDE_PARENT_ENV, ClaudeCodeHarness, ClaudeCodeSession, ClaudeStreamParser,
+    ENV_ANTHROPIC_AUTH_TOKEN, ENV_ANTHROPIC_BASE_URL, ENV_ANTHROPIC_MODEL,
+    ENV_ANTHROPIC_SMALL_FAST_MODEL, ENV_GATEWAY_MODEL_DISCOVERY, ENV_MCP_AUTH_TOKEN,
+    ENV_MCP_BEARER_TOKEN, ENV_PERMISSION_MODE, ENV_PERMISSION_PROMPT_TOOL, LimitSignal, TurnReport,
+    build_user_frame, detect_claude, detect_limit, parse_reset_time, state_for_tool, tool_paths,
+    tool_summary,
 };
 pub use codex::{
     ApprovalRequest, CodexHarness, CodexParser, CodexSession, ENV_API_KEY_ENV, ENV_BASE_URL,

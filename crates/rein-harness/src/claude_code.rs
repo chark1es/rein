@@ -89,6 +89,8 @@ mod background;
 mod cost;
 #[cfg(test)]
 mod cost_session_tests;
+#[cfg(test)]
+mod env_tests;
 mod goal;
 mod limit;
 mod private_files;
@@ -177,17 +179,38 @@ const KILL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 /// would report a setting the session never took.
 const CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Environment variables a nested Claude Code must not inherit.
+/// Environment variables a Claude Code session exports to what it launches,
+/// which no agent rein starts may inherit (t3code #29169).
 ///
-/// A daemon started from a Claude Code session would otherwise make the child
-/// believe it is part of that terminal session (T3 Code's `ClaudeHome`).
-const SCRUBBED_ENV: &[&str] = &[
+/// People start `reind`, or the desktop app, from inside Claude Code. A
+/// `claude` spawned with these acts as part of that terminal session: it
+/// takes its session id, its messaging socket and token, its task list and
+/// its effort. rein sets the values it wants itself; a variable the person
+/// names in a session's own environment still applies.
+pub const CLAUDE_PARENT_ENV: &[&str] = &[
     "CLAUDECODE",
     "CLAUDE_CODE_SESSION_ID",
-    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_HOST_SESSION_ID",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_SESSION_ATTENDED",
     "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_DESKTOP_APP_VERSION",
+    "CLAUDE_CODE_ENTRYPOINT",
+    // Claude Code 2.1.352 also exports these to its tools' processes.
+    "CLAUDE_CODE_TASK_LIST_ID",
+    "CLAUDE_CODE_CHILD_NOTES_DIR",
+    "CLAUDE_EFFORT",
+    "CLAUDE_PID",
+    "CLAUDE_AGENT_SDK_VERSION",
+    // An Electron host (an editor's terminal) would make a Node CLI run as
+    // plain Node.
     "ELECTRON_RUN_AS_NODE",
 ];
+
+/// Environment variables a nested Claude Code must not inherit.
+const SCRUBBED_ENV: &[&str] = CLAUDE_PARENT_ENV;
 
 const REIN_ONLY_ENV: &[&str] = &[
     ENV_MCP_AUTH_TOKEN,
