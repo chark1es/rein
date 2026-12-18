@@ -303,10 +303,12 @@ describe("every computer at once (ADR-115)", () => {
     const app = clientNamed("laptop");
     const parked = { ...online(), status: "degraded", nextRetryAt: Date.now() + 180_000 };
     for (const listener of app.handlers.status) listener(parked);
-    vi.spyOn(app, "setBackground").mockImplementation((background) => {
+    // A real client publishes the woken retry from inside setBackground.
+    app.setBackground = (background: boolean) => {
+      app.background = background;
       if (!background)
         for (const listener of app.handlers.status) listener({ ...parked, nextRetryAt: null });
-    });
+    };
     store.focusMachine(LAPTOP);
     expect(store.getState().connection.nextRetryAt).toBeNull();
   });
