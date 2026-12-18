@@ -1460,3 +1460,78 @@ fn revert_writes_refuse_linked_files_folders_and_junctions() {
     assert_eq!(fs::read(root.join("real/file")).unwrap(), b"untouched");
     assert!(!root.join("real/new").exists());
 }
+
+#[test]
+fn losing_checkpoint_proof_invalidates_a_previously_listed_delete() {
+    let fixture = Fixture::new();
+    let (thread, first, _) = two_turn_fixture(&fixture);
+    let store = fixture.service.snapshots();
+    let changes = store.turn_changes(&fixture.workspace, &thread, &first);
+    let file = &changes.files[0];
+    assert_eq!(file.baseline, Some(DiffBaseline::Absent));
+    let manifest = fixture
+        .data
+        .join("snapshots")
+        .join(thread.as_str())
+        .join(first.as_str())
+        .join("manifest.json");
+    let original: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    let against = DiffAgainst::AgentTurn {
+        thread_id: thread.clone(),
+        turn_id: first.clone(),
+    };
+    for key in [
+        "checkpoint_prefix",
+        "ignored",
+        "checkpoint",
+        "checkpoint_complete",
+        "authoritative",
+    ] {
+        let mut legacy = original.clone();
+        let fields = if key == "authoritative" {
+            &mut legacy["files"]["foo.ts"]
+        } else {
+            &mut legacy
+        };
+        assert!(fields.as_object_mut().unwrap().remove(key).is_some());
+        fs::write(&manifest, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(
+            store
+                .turn_changes(&fixture.workspace, &thread, &first)
+                .files[0]
+                .baseline,
+            Some(DiffBaseline::Unavailable)
+        );
+        fixture
+            .service
+            .delete_checked(
+                fixture.workspace(),
+                "foo.ts",
+                file.after_etag.as_deref(),
+                None,
+                Some(&against),
+            )
+            .expect_err("stale absence proof");
+        assert!(fixture.workspace.join("foo.ts").is_file());
+    }
+}
+
+#[test]
+fn a_single_case_alias_of_a_checkpoint_file_cannot_prove_absence() {
+    let fixture = Fixture::new();
+    fixture.write("a.txt", "original");
+    git_repo(&fixture);
+    let thread = ThreadId::new("th_case");
+    let turn = TurnId::new("turn_case");
+    checkpoint(&fixture, &thread, &turn, &[]);
+    let store = fixture.service.snapshots();
+    store
+        .capture(&fixture.workspace, &thread, &turn, &["A.txt".into()])
+        .unwrap();
+    fixture.write("A.txt", "edited");
+    assert_eq!(
+        store.turn_changes(&fixture.workspace, &thread, &turn).files[0].baseline,
+        Some(DiffBaseline::Unavailable)
+    );
+}
