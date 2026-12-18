@@ -90,6 +90,16 @@ All notable changes to rein are recorded here. The format follows
   not have arrived. Several new worktrees that start from origin at once share one fetch. On Windows rein runs Git for Windows' real `git.exe` instead of its launcher, and on
   macOS it skips the `/usr/bin/git` xcrun shim, so each git call starts one process instead of
   two (ADR-194).
+- **The IDE never saves the wrong text after Undo.** Each editor tab has its own undo history,
+  and opening a file, a reload after an agent's edit, or **Take theirs** is no longer an undo step.
+  Before, Undo could put another tab's file, an empty buffer or your older text into the tab, and
+  Save then wrote it to disk with no conflict prompt. This also holds when the agent's file has the
+  same text as yours. Opening a search hit in a tab with unsaved edits now keeps the edits instead
+  of reading the file again.
+- **Files keep their line endings in the IDE.** A CRLF file no longer shows as unsaved as soon as
+  it opens, saving it keeps CRLF instead of rewriting every line as LF (even after you save it down
+  to one line and undo that), and an agent's edits to it reload into the open tab again. A file
+  with mixed endings is saved byte for byte until you change it.
 - **Windows CI no longer fails at random on the resource-limit tests.** The CPU cap test
   measured the worker's whole life, including the burst Windows allows a new job before it
   enforces the cap, so it sometimes read 0.34 cores for a 0.25-core cap. It now measures a
@@ -123,6 +133,20 @@ All notable changes to rein are recorded here. The format follows
 - **Computer names stick after a refresh or reconnect.** The hosts menu and Settings keep the
   name you saved while rein-connect catches up. You can also clear a computer's name in
   Settings → Devices to use its host name again.
+- **Claude turns no longer stay Working on a frame rein could not read, and Claude's API errors say
+  what happened.** A gateway's `null` or fractional token counts, or a reply cut in the middle of
+  an emoji, no longer lose the line; a turn whose result still cannot be read ends as failed
+  instead of running forever. Text a shell wrapper prints to Claude's output is ignored rather
+  than shown as an error (100 such lines in a row end the session with one message). An MCP
+  server's question rein cannot show is cancelled, so the tool that asked does not wait forever.
+  An expired Claude login says to sign in to Claude on that computer, a failed turn shows the
+  reason Claude gave, and a CLIProxyAPI cooldown ("All credentials … are cooling down (reset
+  after 1h2m3s)") or other terminal 429 pauses the thread until the reset. A successful Claude
+  retry clears the earlier limit, so the thread can continue. A plan
+  window used up while extra usage pays for the turn no longer pauses it. Resumed sessions wait for
+  rein's tools to connect before the first request. rein prefers a private folder for the MCP
+  config and removes day-old copies you own. On Windows, an administrator-owned folder no
+  longer blocks startup, and cleanup skips files owned by a group.
 - **A terminal keeps working after the connection drops.** It used to freeze silently: no output,
   and typing went nowhere. Now it stays on screen with a quiet "Reconnecting" line and picks up
   where the shell is when the connection returns, sized to your window again. If the terminal

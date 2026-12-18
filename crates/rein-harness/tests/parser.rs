@@ -226,14 +226,11 @@ fn interrupt_frames_are_ignored_and_the_error_result_is_reported() {
 #[test]
 fn malformed_lines_do_not_stop_the_stream() {
     let mut parser = ClaudeStreamParser::new();
+    // A line that is not the protocol (a shim's warning on stdout) is logged
+    // and counted, never a failure row (t3code #52479).
     let mut events = parser.push_line("Warning: something odd");
-    assert!(matches!(
-        events.first(),
-        Some(HarnessEvent::Error {
-            retryable: false,
-            ..
-        })
-    ));
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(parser.stray_lines_in_a_row(), 1);
 
     events = parser.push_line(
         r#"{"type":"system","subtype":"init","session_id":"sess-1","model":"m","tools":["Read"]}"#,
@@ -242,16 +239,12 @@ fn malformed_lines_do_not_stop_the_stream() {
         events.first(),
         Some(HarnessEvent::SessionStarted { session_id }) if session_id == "sess-1"
     ));
+    assert_eq!(parser.stray_lines_in_a_row(), 0);
     assert!(parser.push_line("").is_empty());
-    // A JSON object without a `type` tag is malformed too, and is reported
-    // rather than silently dropped.
-    assert!(matches!(
-        parser.push_line("{}").first(),
-        Some(HarnessEvent::Error {
-            retryable: false,
-            ..
-        })
-    ));
+    // A JSON object without a `type` tag is not a frame rein knows: it is
+    // logged and dropped, and is not counted as stray.
+    assert!(parser.push_line("{}").is_empty());
+    assert_eq!(parser.stray_lines_in_a_row(), 0);
 }
 
 #[test]

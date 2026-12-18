@@ -1,4 +1,5 @@
 import type { ProtoError } from "@/gen";
+import type { LineEnding } from "./lineEndings";
 
 /**
  * One open editor tab.
@@ -24,7 +25,23 @@ export type IdeTab = {
   revealLine: number | null;
   /** Increments when `revealLine` should be re-applied to an unchanged line. */
   revealNonce: number;
+  /**
+   * Which read from disk the buffer is based on. Every read, reload and "take
+   * theirs" gets a new one, even when the text is the same: undo history from
+   * before it belongs to an older file and must not come back.
+   */
+  diskRevision: number;
+  /** The file's most common line ending when it was last read from disk. */
+  lineEnding: LineEnding;
 };
+
+let lastDiskRevision = 0;
+
+/** A disk revision no tab has used before, so no kept editor state matches it. */
+export function nextDiskRevision(): number {
+  lastDiskRevision += 1;
+  return lastDiskRevision;
+}
 
 export type TabState = {
   tabs: IdeTab[];
@@ -51,6 +68,8 @@ export function createTab(path: string): IdeTab {
     error: null,
     revealLine: null,
     revealNonce: 0,
+    diskRevision: 0,
+    lineEnding: "\n",
   };
 }
 
@@ -111,7 +130,9 @@ function sameTab(left: IdeTab, right: IdeTab): boolean {
     left.hint === right.hint &&
     left.error === right.error &&
     left.revealLine === right.revealLine &&
-    left.revealNonce === right.revealNonce
+    left.revealNonce === right.revealNonce &&
+    left.diskRevision === right.diskRevision &&
+    left.lineEnding === right.lineEnding
   );
 }
 
