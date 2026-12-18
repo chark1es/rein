@@ -81,8 +81,9 @@ All notable changes to rein are recorded here. The format follows
   reported yet" and keep the PR pending. Gitea and Forgejo checks count only each status's newest
   result and match required-check patterns the way Gitea does, a cancelled GitHub run that a newer
   run replaced no longer fails the PR, GitLab jobs that are allowed to fail (and manual deploy
-  jobs) no longer fail it or keep it pending forever, and a rate-limited GitHub review-thread read
-  is reported instead of showing every resolved thread as open. See [docs/forges.md](docs/forges.md).
+  jobs) no longer fail it or keep it pending forever. A GitLab cancellation wakes the agent once
+  cleanup finishes. Incomplete GitHub review-thread reads show an error so resolved threads stay
+  resolved. See [docs/forges.md](docs/forges.md).
 - **The IDE never saves the wrong text after Undo.** Each editor tab has its own undo history,
   and opening a file, a reload after an agent's edit, or **Take theirs** is no longer an undo step.
   Before, Undo could put another tab's file, an empty buffer or your older text into the tab, and

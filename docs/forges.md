@@ -566,8 +566,9 @@ Each `ForgeCheck` carries `details_url` (the page that shows the log; the UI's
   any alternative, and `\` escapes. A rule Gitea would not compile gates
   nothing; one this matcher cannot evaluate faithfully (nested braces, an
   empty or `*` alternative) makes every reported check required and keeps
-  its own pending row even when all reported checks pass. The status list is a history (Actions posts `pending`
-  and then `success`), so only the newest row of each context counts.
+  its own pending row even when all reported checks pass. The status list
+  is a history (Actions posts `pending` and then `success`), so only the
+  newest row of each context counts.
 - **Bitbucket Cloud:** commit statuses have no required marker, so `required`
   is always `null` (unknown) rather than a guess.
 - **Azure DevOps:** PR statuses are merged with policy evaluations; a blocking
