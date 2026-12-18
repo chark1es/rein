@@ -10624,13 +10624,23 @@ impl ThreadManager {
             .await
             .map_err(|error| ManagerError::Internal(error.to_string()))?;
         if let Some(kept) = kept {
+            // A direct steer still waiting for the agent's receipt answers a
+            // resend as pending, as its first reply did, so the client does
+            // not report it as fallen back to the queue.
+            let steer_pending = match kept.queued_message_id.as_ref() {
+                Some(queued) => {
+                    let handle = self.inner.handle(thread_id).await?;
+                    handle.lock().await.awaiting_steers.contains(queued)
+                }
+                None => false,
+            };
             return Ok(Some(AcceptedMessage {
                 thread_id: thread_id.clone(),
                 turn_id: kept.turn_id,
                 seq: kept.seq,
                 queued_message_id: kept.queued_message_id,
                 unrecorded: kept.unrecorded,
-                steer_pending: false,
+                steer_pending,
             }));
         }
         let item_id = client_item_id(client_message_id);
@@ -10651,7 +10661,7 @@ impl ThreadManager {
                     seq: self.inner.journal.head().await.unwrap_or(0),
                     queued_message_id: Some(queued.message.message_id.clone()),
                     unrecorded: false,
-                    steer_pending: false,
+                    steer_pending: record.awaiting_steers.contains(&queued.message.message_id),
                 }));
             }
             if let Some(claim) = record
@@ -48996,6 +49006,69 @@ mod tests {
         assert_eq!(turn, created.turn_id, "it joined the turn that was running");
         let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
         assert!(page.queued.is_empty(), "{page:?}");
+        manager.shutdown().await;
+    }
+
+    /// A resend of a steer the agent has not read yet gets the answer the
+    /// first reply carried: pending, not "went to the queue".
+    #[tokio::test]
+    async fn a_resent_pending_steer_is_still_answered_as_pending() {
+        let (manager, _events, created, steers, injector, _workspace) =
+            pending_steer_thread().await;
+        let first = tokio::time::timeout(
+            Duration::from_secs(2),
+            manager.send_client_message(
+                &created.thread_id,
+                "go left".into(),
+                Vec::new(),
+                SendMode::Steer,
+                Some(created.turn_id.clone()),
+                "cm-pending",
+            ),
+        )
+        .await
+        .expect("a steer never waits for the provider's receipt")
+        .expect("the transport took the steer");
+        assert!(first.steer_pending);
+        let resent = manager
+            .client_message_receipt(&created.thread_id, "cm-pending")
+            .await
+            .expect("lookup")
+            .expect("the steer is found by its client id");
+        assert!(resent.steer_pending, "{resent:?}");
+        assert_eq!(resent.queued_message_id, first.queued_message_id);
+
+        injector
+            .send(HarnessEvent::SteerReceipt {
+                steer_id: steers.ids()[0].clone(),
+                accepted: true,
+            })
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let read = manager
+                    .inner
+                    .handle(&created.thread_id)
+                    .await
+                    .unwrap()
+                    .lock()
+                    .await
+                    .awaiting_steers
+                    .is_empty();
+                if read {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the agent read the steer");
+        let after = manager
+            .client_message_receipt(&created.thread_id, "cm-pending")
+            .await
+            .expect("lookup")
+            .expect("the steer is still found by its client id");
+        assert!(!after.steer_pending, "a read steer is no longer pending");
         manager.shutdown().await;
     }
 

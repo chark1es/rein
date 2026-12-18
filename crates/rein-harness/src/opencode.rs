@@ -484,14 +484,15 @@ impl HarnessSession for OpenCodeSession {
                 message: format!("OpenCode declined the steer ({})", response.status()),
             },
             // A server error or a lost reply cannot prove the prompt was
-            // refused. The id stays pending so a late delivery still keeps
-            // the turn's end from settling the wrong prompt.
-            _ => {
-                return Err(HarnessError::Transport {
-                    harness: kind,
-                    message: "OpenCode did not confirm the steer".into(),
-                });
-            }
+            // refused, so the daemon shows it as maybe delivered. It is
+            // withdrawn from the pending steers all the same: holding the
+            // turn's end for a receipt that may never come would leave the
+            // thread working after the agent finished. The id stays known,
+            // so a late echo of it is still never taken for rein's prompt.
+            _ => HarnessError::Transport {
+                harness: kind,
+                message: "OpenCode did not confirm the steer".into(),
+            },
         };
         let held = lock(&self.parser).admission.withdraw(&id);
         if let Some(event) = held
@@ -1950,6 +1951,34 @@ mod tests {
             "a Stop declines the unread steer"
         );
         assert!(completes(&stopped));
+    }
+
+    #[tokio::test]
+    async fn a_steer_the_server_never_confirms_does_not_hold_the_turns_end() {
+        // Nothing listens on port 9: the POST's answer is lost, which cannot
+        // prove OpenCode refused the steer, so it is reported as unclear.
+        let mut session = test_session("http://127.0.0.1:9".into());
+        let written = tokio::time::timeout(
+            Duration::from_secs(10),
+            session.steer_tagged(
+                UserInput {
+                    text: "left".into(),
+                    attachments: vec![],
+                },
+                "qm_steer",
+            ),
+        )
+        .await
+        .expect("the steer returns");
+        assert!(
+            matches!(written, Err(HarnessError::Transport { .. })),
+            "{written:?}"
+        );
+        // No receipt may ever come, so the agent's end is not held for one.
+        let end = lock(&session.parser).push_value(
+            &json!({"type":"session.execution.succeeded","data":{"sessionID":"ses_test"}}),
+        );
+        assert!(completes(&end), "the turn settles when the agent finishes");
     }
 
     #[tokio::test]
