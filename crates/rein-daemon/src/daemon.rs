@@ -2028,6 +2028,13 @@ impl BoundDaemon {
         for task in remote_tasks {
             task.abort();
         }
+        // A token refresh runs on its own (rein-connect has already rotated
+        // the token once it answers): let one in flight store the new token
+        // before the process ends.
+        state
+            .connect_sign_in
+            .settle_refresh(std::time::Duration::from_secs(5))
+            .await;
         schedules.shutdown().await;
         // Before the thread manager: a driver aborted here records nothing,
         // so its run resumes on the next start.

@@ -72,9 +72,19 @@ pub fn verify_proof(proof: &Proof<'_>, now: DateTime<Utc>, max_skew_secs: i64) -
         ));
     }
     if (now.timestamp() - timestamp).abs() > max_skew_secs.max(1) {
-        return Err(AppError::unauthorized(
+        // The relay's own time, so a device whose clock drifted can see by
+        // how much. A daemon re-signs with the `Date` header of this answer;
+        // the hint is for people reading a log.
+        return Err(AppError::new(
+            axum::http::StatusCode::UNAUTHORIZED,
             "proof_stale",
             "proof timestamp is outside the allowed window",
+            Some(format!(
+                "The relay's clock reads {} (unix time); this proof was signed {} s away from it. \
+                 Check this device's clock.",
+                now.timestamp(),
+                timestamp - now.timestamp()
+            )),
         ));
     }
     let key_bytes = b64_decode(public_key).ok_or_else(|| {
@@ -267,6 +277,38 @@ mod tests {
                 .body()
                 .code,
             "proof_stale"
+        );
+    }
+
+    #[test]
+    fn a_stale_proof_names_the_relays_clock() {
+        // A computer whose clock drifted (a WSL clock after the Windows host
+        // slept) learns the relay's time from the answer, not only that it
+        // was refused.
+        let now = Utc::now();
+        let ts = now.timestamp() - 600;
+        let (key, proof) = proof_for([4u8; 32], "GET", "/v1/me", ts);
+        let error = verify_proof(
+            &Proof {
+                public_key: &key,
+                method: "GET",
+                path: "/v1/me",
+                timestamp: ts,
+                nonce: "nonce-1",
+                signature: &proof,
+            },
+            now,
+            60,
+        )
+        .unwrap_err();
+        let hint = error.body().hint.expect("a hint");
+        assert!(
+            hint.contains(&now.timestamp().to_string()),
+            "the hint names the relay's time: {hint}"
+        );
+        assert!(
+            hint.contains("600"),
+            "and how far off the proof was: {hint}"
         );
     }
 
