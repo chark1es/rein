@@ -224,8 +224,8 @@ next message.
 ## Agents stop when the daemon dies
 
 If the daemon crashes, is killed or is force-quit with the desktop app, the agents it started
-stop too, so an agent never keeps editing files or spending tokens after rein lost track of it,
-and a restarted rein never runs a second agent on the same conversation next to the old one.
+normally stop within seconds. When rein restarts, it also checks for leftover agents before
+resuming their conversations.
 
 - **Watcher (macOS and Linux).** Each agent's process group gets a tiny watcher that waits on a
   pipe only the daemon holds. When the daemon dies, the pipe closes, and the watcher sends `TERM`
@@ -238,8 +238,8 @@ and a restarted rein never runs a second agent on the same conversation next to 
   before it restores any thread or continues a turn a crash cut short, it ends the agents an
   earlier run left running, and any process of yours that started after one of them and carries
   its marker. It goes by the recorded start time, so a process that only reuses an old pid is
-  never touched, and it leaves a still-running daemon's agents alone. A record whose processes
-  could not be ended stays, and the next start tries again.
+  never touched, and it leaves a still-running daemon's agents alone. If rein cannot read the
+  record, confirm ownership or end a process, it keeps the record for the next start.
 - **Windows** needs neither: an agent's Job Object is closed with the daemon, which ends every
   process in it.
 - When a session ends normally, the marker search leaves a process that serves on a port alone
