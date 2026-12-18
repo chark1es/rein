@@ -75,6 +75,45 @@ pub(super) fn capacity() -> io::Result<Limits> {
     Ok(limits)
 }
 
+/// Whether a previous run's workload group may be cleared, given the
+/// `cgroup.procs` of the unit's control group before this daemon joined it:
+/// only when no earlier daemon still sits there.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn may_reclaim(earlier_daemon: &str) -> bool {
+    earlier_daemon.trim().is_empty()
+}
+
+/// Ends every process in a previous run's workload group and its children
+/// (`cgroup.kill` reaches the whole subtree), then removes the groups.
+#[cfg(target_os = "linux")]
+fn reclaim(workloads: &std::path::Path) -> io::Result<()> {
+    if workloads.join("cgroup.kill").exists() {
+        fs::write(workloads.join("cgroup.kill"), "1")?;
+    }
+    // A killed task takes a moment to leave its group.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match remove_groups(workloads) {
+            Ok(()) => return Ok(()),
+            Err(error) if std::time::Instant::now() >= deadline => return Err(error),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    }
+}
+
+/// Removes a cgroup and its child groups, deepest first. A cgroup's control
+/// files go with its directory; only directories are removed.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn remove_groups(group: &std::path::Path) -> io::Result<()> {
+    for entry in fs::read_dir(group)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            remove_groups(&entry.path())?;
+        }
+    }
+    fs::remove_dir(group)
+}
+
 fn number(path: PathBuf) -> Option<u64> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
@@ -144,18 +183,34 @@ impl Group {
             return Err(io::Error::other("shared cgroup"));
         }
         let control = parent.join("rein-control");
+        // Read before this daemon joins it: a daemon from an earlier run that
+        // still lives sits there, and what it started is its own.
+        let earlier_daemon = fs::read_to_string(control.join("cgroup.procs")).unwrap_or_default();
         fs::create_dir_all(&control)?;
         fs::write(control.join("cgroup.procs"), "0")?;
         fs::write(parent.join("cgroup.subtree_control"), "+cpu +memory")?;
         let workloads = parent.join("rein-workloads");
-        // A previous daemon may have exited before dropping the device
-        // group. rmdir can only remove an empty cgroup. Never kill or
-        // migrate unknown occupants to reclaim the path.
-        if workloads.exists() {
-            fs::remove_dir(&workloads).inspect_err(|error| {
+        // A previous daemon may have died before dropping the device group,
+        // leaving its family and leaf groups and maybe agents that outlived
+        // it. This unit is private to rein (checked above), so when no
+        // earlier daemon is still in it, that group is rein's own: end what
+        // runs there and remove it, rather than running unbounded on
+        // sampling next to agents that should be gone (ADR-202). With an
+        // earlier daemon still there, never touch it.
+        if workloads.exists() && fs::remove_dir(&workloads).is_err() {
+            let reclaimed = if may_reclaim(&earlier_daemon) {
+                reclaim(&workloads)
+            } else {
+                Err(io::Error::other(
+                    "an earlier daemon still runs in this unit",
+                ))
+            };
+            reclaimed.inspect_err(|error| {
                 tracing::error!(target: "rein_daemon::resources", %error,
                     "cannot reclaim the previous workload cgroup, falling back to sampling");
             })?;
+            tracing::warn!(target: "rein_daemon::resources",
+                "ended and removed the workload cgroup a previous daemon left behind");
         }
         Self::create(workloads, Some(budget.device))
     }
@@ -378,6 +433,27 @@ mod tests {
             .read_line(&mut line)
             .unwrap();
         (tree, child, line.trim().parse().unwrap())
+    }
+
+    /// A previous run's group is cleared only when no earlier daemon still
+    /// sits in the unit's control group.
+    #[test]
+    fn only_an_ownerless_previous_workload_group_is_reclaimed() {
+        assert!(may_reclaim(""));
+        assert!(may_reclaim("\n"));
+        assert!(!may_reclaim("4242\n"));
+    }
+
+    /// The family and leaf groups a dead daemon left are removed deepest
+    /// first, so the device group can be made again.
+    #[test]
+    fn a_left_behind_group_tree_is_removed_deepest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let workloads = dir.path().join("rein-workloads");
+        fs::create_dir_all(workloads.join("1").join("2")).unwrap();
+        fs::create_dir_all(workloads.join("3")).unwrap();
+        remove_groups(&workloads).unwrap();
+        assert!(!workloads.exists());
     }
 
     #[test]

@@ -62,9 +62,9 @@ impl Affinity {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Process {
-    pid: u32,
+    pub(super) pid: u32,
     parent: u32,
-    start: u64,
+    pub(super) start: u64,
     pub bytes: u64,
     cpu_ms: u64,
 }
@@ -128,7 +128,7 @@ pub(super) fn process(_: u32) -> Option<Process> {
     None
 }
 
-fn table() -> Vec<Process> {
+pub(super) fn table() -> Vec<Process> {
     #[cfg(target_os = "linux")]
     if let Ok(dir) = std::fs::read_dir("/proc") {
         return dir
@@ -156,13 +156,25 @@ fn table() -> Vec<Process> {
 }
 
 #[derive(Default)]
-pub(super) struct Tracked(HashMap<u32, Process>);
+pub(super) struct Tracked(HashMap<u32, Process>, Launch);
+
+/// The launch's environment marker and its leader's start time.
+#[derive(Default)]
+struct Launch {
+    marker: Option<String>,
+    since: Option<u64>,
+}
 
 impl Tracked {
     pub(super) fn start(&mut self, pid: u32) {
         if let Some(root) = process(pid) {
+            self.1.since = Some(root.start);
             self.0.insert(pid, root);
         }
+    }
+
+    pub(super) fn mark(&mut self, marker: &str) {
+        self.1.marker = Some(marker.to_owned());
     }
 
     fn update(&mut self, table: &[Process]) -> (u64, u64) {
@@ -217,6 +229,12 @@ impl Tracked {
             }
         }
         self.0.clear();
+        // A job that left the tree before the first sample was never
+        // tracked; it still carries the launch's marker. A dev server it
+        // serves is left for the person (ADR-202).
+        if let (Some(marker), Some(since)) = (self.1.marker.take(), self.1.since) {
+            super::launch::end_marked(&marker, since, super::launch::Listeners::Spare);
+        }
     }
 }
 
@@ -296,7 +314,7 @@ mod tests {
             cpu_ms: 1,
         };
         let root = p(2, 1, 7);
-        let mut tracked = Tracked(HashMap::from([(2, root)]));
+        let mut tracked = Tracked(HashMap::from([(2, root)]), Launch::default());
         assert_eq!(
             tracked
                 .update(&[p(4, 3, 10), root, p(3, 2, 8), p(1, 0, 1)])
@@ -305,5 +323,38 @@ mod tests {
         );
         assert_eq!(tracked.update(&[p(4, 1, 10), p(3, 1, 20)]).0, 10);
         assert_eq!(tracked.update(&[p(4, 1, 22)]).0, 0);
+    }
+
+    /// A job that left the leader's tree before the first sample was never
+    /// tracked, but it carries the launch's marker: ending the launch ends
+    /// it too.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn ending_a_launch_ends_a_job_that_left_before_the_first_sample() {
+        use std::process::Command;
+        let marker = format!(
+            "fallback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        );
+        let sleep = || {
+            Command::new("sleep")
+                .arg("30")
+                .env(super::super::launch::ENV, &marker)
+                .spawn()
+                .expect("sleep")
+        };
+        let mut leader = sleep();
+        let mut tracked = Tracked::default();
+        tracked.mark(&marker);
+        tracked.start(leader.id());
+        // Started after the leader and outside its tree.
+        let mut escaped = sleep();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        tracked.end();
+        assert!(!leader.wait().expect("wait").success());
+        assert!(!escaped.wait().expect("wait").success());
     }
 }

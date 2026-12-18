@@ -1,0 +1,406 @@
+//! Finding one agent launch's processes by a marker in their environment
+//! (ADR-202, Unix).
+//!
+//! Every agent launch gets `REIN_AGENT_LAUNCH=<random>` in its environment,
+//! and every process it starts inherits it. A job that leaves the agent's
+//! process tree at once (`setsid`, a double fork that reparents it to init)
+//! is never seen by the once-a-second sampler, but it still carries the
+//! marker, so ending the launch can still find it.
+//!
+//! A process counts only when all of these hold: it is not this process or
+//! init, it belongs to this user, it started no earlier than the launch's
+//! leader, and its environment carries exactly this launch's marker. It is
+//! signalled only while the OS still reports the start time it was found
+//! with, so a pid the kernel gave to someone else is never touched.
+//!
+//! - **Linux:** `/proc/<pid>/environ`.
+//! - **macOS:** `sysctl(KERN_PROCARGS2)`.
+
+use super::fallback;
+
+/// The environment variable that names an agent launch.
+pub const ENV: &str = "REIN_AGENT_LAUNCH";
+
+/// `pid`'s start time as the OS records it (Linux: clock ticks since boot,
+/// macOS: microseconds since the epoch). With the pid it names one process.
+pub fn start_time(pid: u32) -> Option<u64> {
+    fallback::process(pid).map(|process| process.start)
+}
+
+/// Whether ending a launch leaves its processes that serve on a port alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listeners {
+    /// Leave a process that holds a listening socket running: a dev server
+    /// the person may still be previewing when a session ends on its own.
+    Spare,
+    /// End them too: the daemon that owned the launch is gone.
+    End,
+}
+
+/// Sends `SIGKILL` to every process of this launch (see the module notes)
+/// that started at or after `since`. Never waits. Returns the pid and start
+/// time of each process it signalled, so a caller can check they went.
+pub fn end_marked(marker: &str, since: u64, listeners: Listeners) -> Vec<(u32, u64)> {
+    if marker.is_empty() {
+        return Vec::new();
+    }
+    let me = std::process::id();
+    let mut signalled = Vec::new();
+    for process in fallback::table() {
+        if process.pid <= 1 || process.pid == me || process.start < since {
+            continue;
+        }
+        if !owned_by_me(process.pid) || !carries(process.pid, marker) {
+            continue;
+        }
+        if listeners == Listeners::Spare && serves(process.pid) {
+            continue;
+        }
+        // The same process it was a moment ago, or nothing is sent.
+        if start_time(process.pid) == Some(process.start) {
+            // SAFETY: a positive process id rechecked immediately above.
+            if unsafe { libc::kill(process.pid as libc::pid_t, libc::SIGKILL) } == 0 {
+                signalled.push((process.pid, process.start));
+            }
+        }
+    }
+    signalled
+}
+
+/// Whether `pid` runs as this process's effective user.
+fn owned_by_me(pid: u32) -> bool {
+    // SAFETY: a plain call with no arguments.
+    let me = unsafe { libc::geteuid() };
+    uid(pid) == Some(me)
+}
+
+#[cfg(target_os = "linux")]
+fn uid(pid: u32) -> Option<libc::uid_t> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(format!("/proc/{pid}"))
+        .ok()
+        .map(|metadata| metadata.uid())
+}
+
+#[cfg(target_os = "macos")]
+fn uid(pid: u32) -> Option<libc::uid_t> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    // SAFETY: a zeroed plain struct the call fills.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+    // SAFETY: an out buffer of exactly the size given.
+    let read =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    (read == size).then_some(info.pbi_uid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn uid(_pid: u32) -> Option<libc::uid_t> {
+    None
+}
+
+/// Whether `pid`'s environment holds exactly `REIN_AGENT_LAUNCH=<marker>`.
+fn carries(pid: u32, marker: &str) -> bool {
+    let Some(environment) = environment(pid) else {
+        return false;
+    };
+    let wanted = format!("{ENV}={marker}");
+    environment
+        .split(|byte| *byte == 0)
+        .any(|entry| entry == wanted.as_bytes())
+}
+
+/// `pid`'s environment as NUL-separated `KEY=value` entries.
+#[cfg(target_os = "linux")]
+fn environment(pid: u32) -> Option<Vec<u8>> {
+    std::fs::read(format!("/proc/{pid}/environ")).ok()
+}
+
+/// `pid`'s environment as NUL-separated `KEY=value` entries.
+#[cfg(target_os = "macos")]
+fn environment(pid: u32) -> Option<Vec<u8>> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    let mut size: libc::size_t = 0;
+    let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    // SAFETY: a size query: a null buffer and a valid length pointer.
+    if unsafe {
+        libc::sysctl(
+            name.as_mut_ptr(),
+            3,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+        || size == 0
+    {
+        return None;
+    }
+    let mut buffer = vec![0u8; size];
+    // SAFETY: a buffer of `size` bytes and its length.
+    if unsafe {
+        libc::sysctl(
+            name.as_mut_ptr(),
+            3,
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
+        return None;
+    }
+    buffer.truncate(size);
+    procargs_environment(&buffer).map(<[u8]>::to_vec)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn environment(_pid: u32) -> Option<Vec<u8>> {
+    None
+}
+
+/// The environment part of a `KERN_PROCARGS2` buffer: `argc` (a native
+/// `int`), the executable path, NUL padding, `argc` arguments, then the
+/// environment entries up to an empty one.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn procargs_environment(buffer: &[u8]) -> Option<&[u8]> {
+    const INT: usize = std::mem::size_of::<libc::c_int>();
+    let argc = libc::c_int::from_ne_bytes(buffer.get(..INT)?.try_into().ok()?);
+    let argc = usize::try_from(argc).ok()?;
+    let mut at = INT;
+    // The executable path, then its padding.
+    at += buffer.get(at..)?.iter().position(|byte| *byte == 0)?;
+    at += buffer.get(at..)?.iter().position(|byte| *byte != 0)?;
+    for _ in 0..argc {
+        at += buffer.get(at..)?.iter().position(|byte| *byte == 0)? + 1;
+    }
+    let rest = buffer.get(at..)?;
+    // Entries end at the first empty one (two NULs in a row).
+    let end = rest
+        .windows(2)
+        .position(|pair| pair == [0, 0])
+        .map_or(rest.len(), |end| end + 1);
+    Some(&rest[..end])
+}
+
+/// Whether `pid` serves on a port: a listening TCP socket on Linux. macOS
+/// offers no cheap way to tell a listening socket from any other, so there
+/// any open socket counts, which spares more rather than less.
+#[cfg(target_os = "linux")]
+fn serves(pid: u32) -> bool {
+    let mut listening = std::collections::HashSet::new();
+    for table in ["tcp", "tcp6"] {
+        // The process's own network namespace, not the daemon's.
+        if let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/net/{table}")) {
+            listening.extend(listening_inodes(&text));
+        }
+    }
+    if listening.is_empty() {
+        return false;
+    }
+    let Ok(descriptors) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    descriptors.flatten().any(|entry| {
+        std::fs::read_link(entry.path()).is_ok_and(|target| {
+            target
+                .to_str()
+                .and_then(|target| target.strip_prefix("socket:["))
+                .and_then(|target| target.strip_suffix(']'))
+                .and_then(|inode| inode.parse::<u64>().ok())
+                .is_some_and(|inode| listening.contains(&inode))
+        })
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn serves(pid: u32) -> bool {
+    let Ok(pid) = libc::c_int::try_from(pid) else {
+        return false;
+    };
+    const ENTRY: usize = std::mem::size_of::<libc::proc_fdinfo>();
+    let mut entries = vec![
+        libc::proc_fdinfo {
+            proc_fd: 0,
+            proc_fdtype: 0,
+        };
+        512
+    ];
+    let Ok(size) = libc::c_int::try_from(entries.len() * ENTRY) else {
+        return false;
+    };
+    // SAFETY: an out buffer of exactly the size given.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDLISTFDS,
+            0,
+            entries.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    let Ok(read) = usize::try_from(read) else {
+        // Unreadable: count it as serving, so it is spared.
+        return true;
+    };
+    entries
+        .iter()
+        .take(read / ENTRY)
+        .any(|entry| entry.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn serves(_pid: u32) -> bool {
+    true
+}
+
+/// Inodes of the listening sockets in a `/proc/net/tcp{,6}` table.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn listening_inodes(table: &str) -> impl Iterator<Item = u64> + '_ {
+    table.lines().skip(1).filter_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // `st` 0A is TCP_LISTEN; the inode is the tenth column.
+        (fields.len() >= 10 && fields[3] == "0A")
+            .then(|| fields[9].parse().ok())
+            .flatten()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    fn marker() -> String {
+        // Built at run time, unique per test run.
+        format!(
+            "test-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+        )
+        .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "")
+    }
+
+    #[test]
+    fn procargs_environment_skips_the_path_padding_and_arguments() {
+        let mut buffer = 2i32.to_ne_bytes().to_vec();
+        buffer.extend_from_slice(
+            b"/bin/agent\0\0\0\0agent\0--flag\0A=1\0REIN_AGENT_LAUNCH=x\0\0junk",
+        );
+        let environment = procargs_environment(&buffer).expect("parsed");
+        let entries: Vec<&[u8]> = environment
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        assert_eq!(entries, [&b"A=1"[..], &b"REIN_AGENT_LAUNCH=x"[..]]);
+        assert_eq!(procargs_environment(&[1, 0]), None);
+    }
+
+    #[test]
+    fn only_listening_rows_count() {
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4242 1\n\
+   1: 0100007F:A000 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 4343 1\n";
+        assert_eq!(listening_inodes(table).collect::<Vec<_>>(), [4242]);
+    }
+
+    /// A job that left the agent's tree at once is found by its marker and
+    /// ended; one with another launch's marker, or none, is left alone.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_detached_job_with_the_launch_marker_is_ended_and_others_are_not() {
+        let ours = marker();
+        let since = start_time(std::process::id()).expect("own start");
+        let spawn = |value: Option<&str>| {
+            let mut command = Command::new("sleep");
+            command.arg("30").stdin(Stdio::null());
+            command.env_remove(ENV);
+            if let Some(value) = value {
+                command.env(ENV, value);
+            }
+            command.spawn().expect("sleep")
+        };
+        let mut marked = spawn(Some(&ours));
+        let other = format!("{ours}-other");
+        let mut foreign = spawn(Some(&other));
+        let mut plain = spawn(None);
+        // Let the environment become readable after exec.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let signalled = end_marked(&ours, since, Listeners::End);
+        assert_eq!(
+            signalled.iter().map(|(pid, _)| *pid).collect::<Vec<_>>(),
+            [marked.id()]
+        );
+        assert!(!marked.wait().expect("wait").success());
+        assert!(foreign.try_wait().expect("try_wait").is_none());
+        assert!(plain.try_wait().expect("try_wait").is_none());
+        let _ = foreign.kill();
+        let _ = plain.kill();
+        let _ = foreign.wait();
+        let _ = plain.wait();
+    }
+
+    /// A process that started before the launch's leader is never the
+    /// launch's, whatever its environment says.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_process_older_than_the_leader_is_left_alone() {
+        let ours = marker();
+        let mut older = Command::new("sleep")
+            .arg("30")
+            .env(ENV, &ours)
+            .spawn()
+            .expect("sleep");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let after = start_time(older.id()).expect("start") + 1;
+        assert!(end_marked(&ours, after, Listeners::End).is_empty());
+        assert!(older.try_wait().expect("try_wait").is_none());
+        let _ = older.kill();
+        let _ = older.wait();
+    }
+
+    /// When a session ends on its own, a marked process serving on a port is
+    /// spared; when the daemon that owned it is gone, it is ended.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_marked_listener_is_spared_unless_the_owner_died() {
+        let ours = marker();
+        let since = start_time(std::process::id()).expect("own start");
+        let Ok(python) = which("python3") else {
+            eprintln!("python3 not found; skipped");
+            return;
+        };
+        let mut server = Command::new(python)
+            .args([
+                "-c",
+                "import socket,time\ns=socket.socket()\ns.bind(('127.0.0.1',0))\ns.listen()\nprint('up',flush=True)\ntime.sleep(30)",
+            ])
+            .env(ENV, &ours)
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("python3");
+        let mut line = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(server.stdout.take().expect("stdout")),
+            &mut line,
+        )
+        .expect("up");
+        assert!(serves(server.id()));
+        assert!(end_marked(&ours, since, Listeners::Spare).is_empty());
+        assert!(server.try_wait().expect("try_wait").is_none());
+        assert_eq!(end_marked(&ours, since, Listeners::End).len(), 1);
+        assert!(!server.wait().expect("wait").success());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn which(name: &str) -> Result<std::path::PathBuf, ()> {
+        std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+            .ok_or(())
+    }
+}

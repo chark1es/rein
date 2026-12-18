@@ -8,6 +8,8 @@ use std::time::Duration;
 
 #[cfg(unix)]
 mod fallback;
+#[cfg(unix)]
+pub mod launch;
 pub mod process_job;
 #[cfg(unix)]
 mod unix;
@@ -276,6 +278,14 @@ impl Tree {
             return Err(io::Error::other("Rein is shutting down"));
         }
         Ok(())
+    }
+
+    /// Name this launch's environment marker (`launch::ENV`), before it is
+    /// attached. Without a kernel group, ending the tree then also ends the
+    /// launch's processes that left it before the sampler saw them.
+    #[cfg(unix)]
+    pub fn mark_launch(&self, marker: &str) {
+        lock(&self.tracked).mark(marker);
     }
 
     /// End the leaf promptly, even while a sampler has a reference.
