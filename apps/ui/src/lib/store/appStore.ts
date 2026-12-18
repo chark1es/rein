@@ -3101,7 +3101,6 @@ export function focusMachine(
   visitsInFlight.clear();
   client = entry.client;
   frontReady = entry.ready;
-  entry.client.setBackground(false);
   // Thread ids are per daemon: a queued edit, a preview and an unpin
   // question held for the open thread go with it. The selection stays on
   // the same row, which the merged list now names the other way (ADR-134).
@@ -3132,6 +3131,9 @@ export function focusMachine(
       ...with_.ui,
     },
   });
+  // Waking a parked client publishes the in-flight retry synchronously.
+  // Apply that status to the new front after installing its saved slice.
+  entry.client.setBackground(false);
   frontSettled ||= incoming.connection.status === "online";
   adoptKeptSession(key, entry);
   writeFrontRecord(key);

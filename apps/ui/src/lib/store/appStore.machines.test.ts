@@ -299,6 +299,18 @@ describe("every computer at once (ADR-115)", () => {
     await settle();
   });
 
+  it("keeps the immediate retry snapshot when focusing a parked computer", () => {
+    const app = clientNamed("laptop");
+    const parked = { ...online(), status: "degraded", nextRetryAt: Date.now() + 180_000 };
+    for (const listener of app.handlers.status) listener(parked);
+    vi.spyOn(app, "setBackground").mockImplementation((background) => {
+      if (!background)
+        for (const listener of app.handlers.status) listener({ ...parked, nextRetryAt: null });
+    });
+    store.focusMachine(LAPTOP);
+    expect(store.getState().connection.nextRetryAt).toBeNull();
+  });
+
   it("folds past a bad event and repairs each computer's own log only once", async () => {
     await store.loadThread("t_1");
     store.focusMachine(LAPTOP);
