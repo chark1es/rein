@@ -118,8 +118,8 @@ impl Supervisor {
             return;
         }
 
-        let reset_at =
-            limit::detect_limit(&tail, chrono::Utc::now()).and_then(|signal| signal.reset_at);
+        let reset_at = limit::detect_limit(&tail, &Value::Null, chrono::Utc::now())
+            .and_then(|signal| signal.reset_at);
         let _ = self
             .events
             .send(HarnessEvent::TransportClosed {

@@ -330,13 +330,15 @@ impl CodexParser {
     }
 
     fn on_error(&mut self, params: &Value) -> Vec<HarnessEvent> {
-        let message = crate::context::provider_error(&params["error"], "codex reported an error");
-        let retryable = params["willRetry"].as_bool().unwrap_or(false);
-        if retryable && crate::is_context_overflow(&message) {
-            // Codex owns this retry. A terminal refusal follows if it fails.
+        if params["willRetry"] == true {
+            // Codex owns the retry. Only a terminal refusal can pause or
+            // fail this turn, and its message must still be shown.
+            tracing::info!("Codex is retrying the provider request");
             return Vec::new();
         }
-        if let Some(signal) = limit::detect_limit(&message, Utc::now()) {
+        let error = &params["error"];
+        let message = crate::context::provider_error(error, "codex reported an error");
+        if let Some(signal) = limit::detect_limit(&message, &error["codexErrorInfo"], Utc::now()) {
             if self.limit_seen {
                 return Vec::new();
             }
@@ -351,14 +353,10 @@ impl CodexParser {
             return Vec::new();
         }
         self.error_seen = true;
-        self.state = if retryable {
-            AgentState::Thinking
-        } else {
-            AgentState::Error
-        };
+        self.state = AgentState::Error;
         vec![HarnessEvent::Error {
             message: truncate_chars(&message, OUTPUT_PREVIEW_CHARS),
-            retryable,
+            retryable: false,
         }]
     }
 
@@ -616,7 +614,8 @@ impl CodexParser {
         match status_text {
             "failed" => {
                 if let Some(message) = &error_message
-                    && let Some(signal) = limit::detect_limit(message, Utc::now())
+                    && let Some(signal) =
+                        limit::detect_limit(message, &turn["error"]["codexErrorInfo"], Utc::now())
                 {
                     if !self.limit_seen {
                         self.limit_seen = true;
@@ -1558,5 +1557,57 @@ mod notice_tests {
         assert_eq!(messages.len(), 2);
         assert!(messages[0].contains("hub") && messages[1].contains("other"));
         assert!(!messages.join("").contains("private detail"));
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    #[test]
+    fn retries_neither_pause_nor_suppress_a_final_failure() {
+        let mut parser = CodexParser::new();
+        for message in ["429 Too Many Requests", "reconnecting"] {
+            let events = parser.push_value(&json!({"method":"error","params":{"willRetry":true,"error":{"message":message,"codexErrorInfo":"usageLimitExceeded"}}}));
+            assert!(events.is_empty(), "{events:?}");
+        }
+        let events = parser.push_value(&json!({"method":"turn/completed","params":{"turn":{"status":"failed","error":{"message":"terminal"}}}}));
+        assert!(
+            matches!(&events[..], [HarnessEvent::Error {message,..},HarnessEvent::TurnCompleted{status:TurnStatus::Failed,..}] if message == "terminal")
+        );
+    }
+
+    #[test]
+    fn terminal_limits_require_quota_evidence() {
+        for (info, message, expected) in [
+            (json!("usageLimitExceeded"), "try later", true),
+            (
+                json!({"responseTooManyFailedAttempts":{"httpStatusCode":429}}),
+                "gave up",
+                true,
+            ),
+            (
+                json!({"responseTooManyFailedAttempts":{"httpStatusCode":500}}),
+                "gave up",
+                false,
+            ),
+            (Value::Null, "Too many requests at offset 4290", false),
+            (Value::Null, "429", false),
+            (Value::Null, "Too many requests", false),
+            (Value::Null, "429 Too Many Requests", true),
+            (Value::Null, "Usage limit reached", true),
+        ] {
+            let error = json!({"codexErrorInfo":info,"message":message});
+            for frame in [
+                json!({"method":"error","params":{"error":error}}),
+                json!({"method":"turn/completed","params":{"turn":{"status":"failed","error":error}}}),
+            ] {
+                let events = CodexParser::new().push_value(&frame);
+                assert_eq!(
+                    matches!(events.first(), Some(HarnessEvent::LimitHit { .. })),
+                    expected,
+                    "{frame}"
+                );
+            }
+        }
     }
 }
