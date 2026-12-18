@@ -48365,6 +48365,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stop_holds_a_steer_declined_after_settlement() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (harness, _completion) = FakeHarness::new()
+            .with_kind(HarnessKind::Codex)
+            .with_steer_rejection("turn ended")
+            .with_completion_gate();
+        let host = HostId::new("host_test");
+        let manager = Arc::new(open_test_manager(harness, host.clone()).await);
+        let mut events = manager.subscribe();
+        let mut request = new_thread(host, workspace.path(), "A");
+        request.harness = HarnessKind::Codex;
+        let created = manager.create_thread(request).await.expect("create");
+        wait_for_running_turn(&mut events).await;
+
+        // Hold the steer after its `sending` claim is durable and before the
+        // adapter sees the text.
+        let pause = Arc::new(DeliveryPause::default());
+        *manager
+            .inner
+            .deliver_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pause.clone());
+        let steering = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            let thread_id = created.thread_id.clone();
+            let turn_id = created.turn_id.clone();
+            async move {
+                manager
+                    .send_message_with(
+                        &thread_id,
+                        "go left".into(),
+                        Vec::new(),
+                        SendMode::Steer,
+                        Some(turn_id),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), pause.checked.notified())
+            .await
+            .expect("the steer reached its write");
+
+        manager.interrupt(&created.thread_id).await.unwrap();
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Interrupted);
+        pause.resume.notify_one();
+        let reply = steering.await.unwrap().unwrap();
+        let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
+        assert_eq!(page.queued.len(), 1);
+        assert_eq!(reply.queued_message_id, Some(page.queued[0].message_id.clone()));
+        let summary = manager.thread_summary(&created.thread_id).await.unwrap();
+        assert!(summary.active_turn_id.is_none());
+        assert!(summary.turn_controls.unwrap().queue_held);
+    }
+
+    #[tokio::test]
     async fn a_refused_direct_steer_is_accepted_at_the_queue_front_once() {
         let workspace = tempfile::tempdir().expect("tempdir");
         let (harness, steers) = FakeHarness::with_events(running_script())
