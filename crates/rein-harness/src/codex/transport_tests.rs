@@ -173,3 +173,41 @@ async fn unanswered_turn_retires_the_session() {
         matches!(timeout(BOUND, events.next()).await.unwrap(),Some(HarnessEvent::TransportClosed {kind: TransportCloseKind::Read,message,..}) if message.contains("turn/start"))
     );
 }
+
+#[tokio::test]
+async fn noise_does_not_fail_a_turn_and_the_counter_resets() {
+    let mut session = peer(
+        r#"
+      i=0; while [ "$i" -lt 98 ]; do echo '{}'; i=$((i+1)); done
+      printf '\377\n'
+      printf '{"id":%s,"result":{}}\n' "$id"
+      echo 'wrapper output'
+      echo '{"method":"item/agentMessage/delta","params":{"delta":"hi"}}'"#,
+    )
+    .await;
+    let mut events = session.events();
+    timeout(BOUND, session.send(input()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(timeout(BOUND,events.next()).await.unwrap(),Some(HarnessEvent::TextDelta { text }) if text=="hi")
+    );
+}
+
+#[tokio::test]
+async fn persistent_noise_closes_the_transport() {
+    let mut session = peer("i=0; while [ \"$i\" -lt 100 ]; do echo noise; i=$((i+1)); done").await;
+    let mut events = session.events();
+    assert!(matches!(
+        timeout(BOUND, session.send(input())).await,
+        Ok(Err(HarnessError::Transport { .. }))
+    ));
+    assert!(matches!(
+        timeout(BOUND, events.next()).await.unwrap(),
+        Some(HarnessEvent::TransportClosed {
+            kind: TransportCloseKind::Read,
+            ..
+        })
+    ));
+}

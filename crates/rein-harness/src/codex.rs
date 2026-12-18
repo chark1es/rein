@@ -1298,6 +1298,7 @@ fn spawn_stdout_reader(
         let mut parser = CodexParser::new();
         let mut subagents = subagents::CodexSubagentTracker::default();
         let mut samples: u64 = 0;
+        let mut stray = 0;
         loop {
             let line = match lines.next_line().await {
                 Ok(Some(line)) => line,
@@ -1314,14 +1315,25 @@ fn spawn_stdout_reader(
                 }
             };
 
-            let Ok(value) = serde_json::from_str::<Value>(&line) else {
-                // Let the parser turn this into a diagnostic event.
-                let mut events = parser.push_line(&line);
-                if publish(&events_tx, &interrupt_requested, &mut events).await {
-                    return;
+            // Wrappers can print banners or diagnostics on stdout. Do not
+            // forward them to the thread or put their contents in the log.
+            let Some(value) = serde_json::from_str::<Value>(&line).ok().filter(|frame| {
+                frame["method"].is_string()
+                    || ((frame["id"].is_number() || frame["id"].is_string())
+                        && (frame.get("result").is_some() || frame.get("error").is_some()))
+            }) else {
+                stray += 1;
+                tracing::warn!(consecutive = stray, "Ignoring non-RPC output from Codex");
+                if stray >= 100 {
+                    transport.close(
+                        TransportCloseKind::Read,
+                        "Codex sent 100 consecutive lines without a JSON-RPC frame".into(),
+                    );
+                    break;
                 }
                 continue;
             };
+            stray = 0;
 
             // A subagent rein answered for is working again.
             let answered = std::mem::take(&mut lock(&shared).answered_approvals);
