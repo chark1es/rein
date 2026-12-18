@@ -46,14 +46,16 @@ pub struct Attempt {
     pub sent: bool,
 }
 
+/// Verified marker matches and whether every possible match was checked.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Scan {
+    pub attempts: Vec<Attempt>,
+    pub complete: bool,
+}
+
 /// End matching jobs. A sweep handles the group leader separately, under
 /// stricter checks, so the marker must never bypass a refused group kill.
-pub fn end_marked(
-    marker: &str,
-    since: u64,
-    listeners: Listeners,
-    leader: Option<u32>,
-) -> Vec<Attempt> {
+pub fn end_marked(marker: &str, since: u64, listeners: Listeners, leader: Option<u32>) -> Scan {
     end_marked_with(marker, since, listeners, leader, |pid| {
         // SAFETY: a positive process id rechecked immediately before this call.
         unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) == 0 }
@@ -66,34 +68,63 @@ fn end_marked_with(
     listeners: Listeners,
     leader: Option<u32>,
     signal: impl Fn(u32) -> bool,
-) -> Vec<Attempt> {
+) -> Scan {
+    let mut scan = Scan {
+        attempts: Vec::new(),
+        complete: true,
+    };
     if marker.is_empty() {
-        return Vec::new();
+        return scan;
     }
     let me = std::process::id();
-    let mut attempts = Vec::new();
-    for process in fallback::table() {
-        if process.pid <= 1
-            || process.pid == me
-            || Some(process.pid) == leader
-            || process.start < since
-        {
-            continue;
+    // SAFETY: a plain call with no arguments.
+    let user = unsafe { libc::geteuid() };
+    // An empty or unmounted /proc is not a complete snapshot.
+    let mut saw_self = false;
+    let enumerated = fallback::visit_pids(|pid| {
+        saw_self |= pid == me;
+        if pid <= 1 || pid == me || Some(pid) == leader {
+            return;
         }
-        if !owned_by_me(process.pid) || !carries(process.pid, marker) {
-            continue;
+        let start = start_time(pid);
+        if start.is_some_and(|start| start < since) {
+            return;
         }
-        if listeners == Listeners::Spare && serves(process.pid) {
-            continue;
+        let owner = uid(pid);
+        if owner.is_some_and(|owner| owner != user) {
+            return;
         }
-        let sent = start_time(process.pid) == Some(process.start) && signal(process.pid);
-        attempts.push(Attempt {
-            pid: process.pid,
-            start: process.start,
-            sent,
-        });
-    }
-    attempts
+        let (Some(start), Some(_)) = (start, owner) else {
+            scan.complete &= confirmed_exit(pid);
+            return;
+        };
+        match carries(pid, marker) {
+            Some(false) => return,
+            None => {
+                scan.complete &= confirmed_exit(pid);
+                return;
+            }
+            Some(true) => {}
+        }
+        if listeners == Listeners::Spare && serves(pid) {
+            return;
+        }
+        let sent = start_time(pid) == Some(start) && signal(pid);
+        scan.attempts.push(Attempt { pid, start, sent });
+    });
+    scan.complete &= enumerated && saw_self;
+    scan
+}
+
+/// A process can disappear between enumeration and inspection. Only
+/// ESRCH rules out a live candidate when its details are unreadable.
+fn confirmed_exit(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: a signal-zero probe of a positive pid from the process table.
+    (unsafe { libc::kill(pid, 0) == -1 })
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 /// Whether `pid` runs as this process's effective user.
@@ -129,14 +160,14 @@ fn uid(_pid: u32) -> Option<libc::uid_t> {
 }
 
 /// Whether `pid`'s environment holds exactly `REIN_AGENT_LAUNCH=<marker>`.
-fn carries(pid: u32, marker: &str) -> bool {
-    let Some(environment) = environment(pid) else {
-        return false;
-    };
+fn carries(pid: u32, marker: &str) -> Option<bool> {
+    let environment = environment(pid)?;
     let wanted = format!("{ENV}={marker}");
-    environment
-        .split(|byte| *byte == 0)
-        .any(|entry| entry == wanted.as_bytes())
+    Some(
+        environment
+            .split(|byte| *byte == 0)
+            .any(|entry| entry == wanted.as_bytes()),
+    )
 }
 
 /// `pid`'s environment as NUL-separated `KEY=value` entries.
@@ -424,6 +455,16 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
+    fn an_unreadable_environment_is_not_a_mismatch_and_only_esrch_confirms_exit() {
+        assert_eq!(carries(i32::MAX as u32, "absent"), None);
+        assert!(!confirmed_exit(std::process::id()));
+        let mut child = Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        assert!(confirmed_exit(child.id()));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
     fn a_failed_signal_still_reports_the_marked_identity() {
         let ours = marker();
         let mut child = Command::new("sleep")
@@ -432,11 +473,11 @@ mod tests {
             .spawn()
             .unwrap();
         let start = start_time(child.id()).unwrap();
-        let attempts = end_marked_with(&ours, start, Listeners::End, None, |_| false);
+        let scan = end_marked_with(&ours, start, Listeners::End, None, |_| false);
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(
-            attempts,
+            scan.attempts,
             [Attempt {
                 pid: child.id(),
                 start,
@@ -470,6 +511,7 @@ mod tests {
         let signalled = end_marked(&ours, since, Listeners::End, None);
         assert_eq!(
             signalled
+                .attempts
                 .iter()
                 .map(|attempt| attempt.pid)
                 .collect::<Vec<_>>(),
@@ -497,7 +539,11 @@ mod tests {
             .expect("sleep");
         std::thread::sleep(std::time::Duration::from_millis(200));
         let after = start_time(older.id()).expect("start") + 1;
-        assert!(end_marked(&ours, after, Listeners::End, None).is_empty());
+        assert!(
+            end_marked(&ours, after, Listeners::End, None)
+                .attempts
+                .is_empty()
+        );
         assert!(older.try_wait().expect("try_wait").is_none());
         let _ = older.kill();
         let _ = older.wait();
@@ -530,9 +576,18 @@ mod tests {
         )
         .expect("up");
         assert!(serves(server.id()));
-        assert!(end_marked(&ours, since, Listeners::Spare, None).is_empty());
+        assert!(
+            end_marked(&ours, since, Listeners::Spare, None)
+                .attempts
+                .is_empty()
+        );
         assert!(server.try_wait().expect("try_wait").is_none());
-        assert_eq!(end_marked(&ours, since, Listeners::End, None).len(), 1);
+        assert_eq!(
+            end_marked(&ours, since, Listeners::End, None)
+                .attempts
+                .len(),
+            1
+        );
         assert!(!server.wait().expect("wait").success());
     }
 

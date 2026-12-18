@@ -336,7 +336,7 @@ fn end_survivors(
     agents: &[Agent],
     killer: &dyn AgentKiller,
     wait: Duration,
-    end_jobs: impl Fn(&str, u64, u32) -> Vec<launch::Attempt>,
+    end_jobs: impl Fn(&str, u64, u32) -> launch::Scan,
 ) -> (usize, Vec<Agent>) {
     let mut ended = 0;
     // Each agent and the processes signalled for it, to check they went.
@@ -344,7 +344,7 @@ fn end_survivors(
     let mut kept = Vec::new();
     for agent in agents {
         let mut processes = Vec::new();
-        let mut refused = false;
+        let mut retry = false;
         match end_leader(agent, killer) {
             Ok(KillOutcome::Ended) => {
                 ended += 1;
@@ -356,11 +356,13 @@ fn end_survivors(
             Ok(KillOutcome::NotRunning) => {}
             Err(error) => {
                 tracing::warn!(pid = agent.pid, %error, "could not end an agent a previous daemon left running");
-                refused = true;
+                retry = true;
             }
         }
         if let Some(marker) = agent.marker.as_deref().filter(|_| agent.start > 0) {
-            for attempt in end_jobs(marker, agent.start, agent.pid) {
+            let scan = end_jobs(marker, agent.start, agent.pid);
+            retry |= !scan.complete;
+            for attempt in scan.attempts {
                 ended += usize::from(attempt.sent);
                 processes.push(Process {
                     pid: attempt.pid,
@@ -368,7 +370,7 @@ fn end_survivors(
                 });
             }
         }
-        if refused {
+        if retry {
             kept.push(agent.clone());
         } else {
             signalled.push((agent, processes));
@@ -800,6 +802,68 @@ pub(crate) mod tests {
         owner.wait().unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_incomplete_scan_keeps_the_launch_for_a_successful_retry() {
+        use std::os::fd::AsRawFd as _;
+
+        // Isolate the process-wide descriptor limit from other tests.
+        const CHILD: &str = "REIN_LEDGER_EMFILE_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "agent_ledger::tests::an_incomplete_scan_keeps_the_launch_for_a_successful_retry",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let data = tempfile::tempdir().unwrap();
+        let ledger = AgentLedger::new(data.path(), dead_owner());
+        let marker = marker();
+        let mut leader = agent(&marker);
+        ledger.record(leader.id(), &marker).unwrap();
+        let mut job = agent(&marker);
+        leader.kill().unwrap();
+        leader.wait().unwrap();
+
+        // Two slots: one for the ledger directory and one for reading its
+        // file or opening /proc. A stat opened during enumeration hits EMFILE.
+        let first = std::fs::File::open("/dev/null").unwrap();
+        let second = std::fs::File::open("/dev/null").unwrap();
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: valid rlimit storage, lowering only the soft limit in this child.
+        unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+            let reduced = libc::rlimit {
+                rlim_cur: second.as_raw_fd() as libc::rlim_t + 1,
+                ..limit
+            };
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &reduced), 0);
+        }
+        drop((first, second));
+        let failed = sweep(data.path(), &SystemKiller, Duration::ZERO);
+        // SAFETY: restore descriptor availability before checking the result.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        let retained = ledger.path.exists() && job.try_wait().unwrap().is_none();
+        let retry = sweep(data.path(), &SystemKiller, SWEEP_WAIT);
+        if retry.ended == 0 {
+            let _ = job.kill();
+        }
+        job.wait().unwrap();
+        assert!(retained);
+        assert_eq!(failed, SweepReport { ended: 0, kept: 1 });
+        assert_eq!(retry, SweepReport { ended: 1, kept: 0 });
+        assert!(!ledger.path.exists());
+    }
+
     #[test]
     fn a_failed_marker_signal_keeps_the_launch_even_when_the_leader_is_gone() {
         let gone = dead_owner();
@@ -814,12 +878,13 @@ pub(crate) mod tests {
             std::slice::from_ref(&agent),
             &SystemKiller,
             Duration::ZERO,
-            |_, _, _| {
-                vec![launch::Attempt {
+            |_, _, _| launch::Scan {
+                complete: true,
+                attempts: vec![launch::Attempt {
                     pid: job.id(),
                     start: identity(job.id()),
                     sent: false,
-                }]
+                }],
             },
         );
         job.kill().unwrap();

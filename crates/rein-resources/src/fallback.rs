@@ -128,31 +128,62 @@ pub(super) fn process(_: u32) -> Option<Process> {
     None
 }
 
-pub(super) fn table() -> Vec<Process> {
-    #[cfg(target_os = "linux")]
-    if let Ok(dir) = std::fs::read_dir("/proc") {
-        return dir
-            .flatten()
-            .filter_map(|entry| process(entry.file_name().to_str()?.parse().ok()?))
-            .collect();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // SAFETY: first query the count, then pass the actual buffer size.
-        let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-        if count > 0 {
-            let mut pids = vec![0u32; count as usize + 128];
-            let used = unsafe {
-                libc::proc_listallpids(pids.as_mut_ptr().cast(), (pids.len() * 4) as i32)
-            };
-            return pids
-                .into_iter()
-                .take(used.max(0) as usize)
-                .filter_map(process)
-                .collect();
+/// The sampler can use a partial snapshot. Launch cleanup also needs to
+/// know whether every pid was enumerated so it can retry an incomplete scan.
+fn table() -> Vec<Process> {
+    let mut processes = Vec::new();
+    visit_pids(|pid| processes.extend(process(pid)));
+    processes
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn visit_pids(mut visit: impl FnMut(u32)) -> bool {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    let mut complete = true;
+    for entry in dir {
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
+        if let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        {
+            visit(pid);
         }
     }
-    Vec::new()
+    complete
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn visit_pids(mut visit: impl FnMut(u32)) -> bool {
+    // SAFETY: null buffer requests the count.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if count <= 0 {
+        return false;
+    }
+    let mut pids = vec![0u32; count as usize + 128];
+    let Ok(bytes) = i32::try_from(size_of_val(pids.as_slice())) else {
+        return false;
+    };
+    // SAFETY: writable pid array and its exact byte length.
+    let used = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    if used <= 0 {
+        return false;
+    }
+    let complete = (used as usize) < pids.len();
+    for pid in pids.into_iter().take(used as usize) {
+        visit(pid);
+    }
+    complete
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(super) fn visit_pids(_: impl FnMut(u32)) -> bool {
+    false
 }
 
 #[derive(Default)]
