@@ -20,10 +20,11 @@ never speaks a forge API directly.
 GitHub uses REST for lists, detail, diffs, comments and checks, and GraphQL only
 for `reviewThreads` because the REST review-comment endpoint does not expose
 resolution state. The client falls back to grouping REST review comments
-by reply chain only for HTTP 401, 403 or 404, or when all GraphQL errors are
-`FORBIDDEN`, `NOT_FOUND` or `INSUFFICIENT_SCOPES`. REST marks all threads
-unresolved. Other errors, including `RATE_LIMITED` in HTTP 200 responses,
-and incomplete thread data fail the read so resolved threads stay resolved.
+by reply chain only for HTTP 401, 403 or 404, or when GitHub supplies no thread
+data and all GraphQL errors are `FORBIDDEN`, `NOT_FOUND` or `INSUFFICIENT_SCOPES`.
+REST marks all threads unresolved. Other errors, including `RATE_LIMITED` in
+HTTP 200 responses, and incomplete thread data fail the read so resolved
+threads stay resolved.
 A thread with more than 100 comments sets the page's `has_more`.
 
 GitLab uses REST v4 throughout. Pipelines and their jobs are mapped onto the

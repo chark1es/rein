@@ -685,6 +685,14 @@ async fn github_later_status_404_is_not_an_empty_list() {
 }
 
 #[tokio::test]
+async fn github_a_next_link_contradicting_the_total_is_an_error() {
+    let status =
+        ok(GH_STATUS_VERCEL).insert_header("link", "<https://api.github.com/next>; rel=\"next\"");
+    let server = github_server(ok(GH_RUNS), status).await;
+    assert!(github_checks(&server).await.is_err());
+}
+
+#[tokio::test]
 async fn github_rejects_incomplete_check_and_status_pages() {
     for length in [0, 1, 100] {
         let runs = vec![fixture(GH_RUNS)["check_runs"][0].clone(); length];
@@ -768,14 +776,40 @@ async fn bitbucket_statuses_with_a_sixth_page_fail_the_read() {
 }
 
 #[tokio::test]
+async fn bitbucket_later_status_404_is_not_an_empty_list() {
+    let server = MockServer::start().await;
+    let base = "/2.0/repositories/acme/widget";
+    mount_get(&server, format!("{base}/pullrequests/42"), ok(BB_PR)).await;
+    let route = format!("{base}/commit/aaaa1111bbbb2222cccc3333dddd4444eeee5555/statuses");
+    let mut statuses = fixture(include_str!("fixtures/bitbucket_statuses.json"));
+    statuses["next"] = json!(format!("{}{route}?page=2", server.uri()));
+    statuses["size"] = json!(3);
+    Mock::given(path(route))
+        .respond_with(ResponseTemplate::new(200).set_body_json(statuses))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    let client = BitbucketClient::new(&server.uri(), "ATBB-token", None, 120).unwrap();
+    assert!(
+        client
+            .list_checks(&repo(ForgeKind::Bitbucket, &server.uri()), 42)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn github_partial_or_malformed_threads_never_reopen_resolved_threads() {
     let mut partial = fixture(GH_THREADS);
     partial["errors"] = json!([{"type":"FORBIDDEN"},{"message":"timeout"}]);
+    let mut partial_access = fixture(GH_THREADS);
+    partial_access["errors"] = json!([{"type":"FORBIDDEN"}]);
     let mut missing_resolution = fixture(GH_THREADS);
     missing_resolution["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][0]["isResolved"] =
         Value::Null;
     for body in [
         partial,
+        partial_access,
         missing_resolution,
         json!({"errors":[{"message":"timeout"}],"data":null}),
         json!({"data":null}),

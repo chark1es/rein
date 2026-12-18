@@ -547,9 +547,6 @@ impl Forge for BitbucketClient {
         Ok(ForgeCommentPage {
             repo: repo.clone(),
             number,
-            // Only true when the tenth page still linked a next page this
-            // client did not read; a short page is the end even if it had
-            // exactly as many rows as some earlier fetch.
             has_more,
             comments,
             threads,

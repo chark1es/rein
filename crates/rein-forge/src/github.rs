@@ -193,22 +193,27 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
             if let Some(error) = graphql_rate_limit(&value) {
                 return Err(error);
             }
+            let connection = &value["data"]["repository"]["pullRequest"]["reviewThreads"];
             let invalid = || ForgeError::Parse("incomplete GitHub review threads".into());
             if let Some(errors) = value.get("errors") {
                 let errors = errors.as_array().ok_or_else(invalid)?;
                 if !errors.is_empty() {
-                    if errors.iter().all(|error| {
-                        matches!(
-                            error["type"].as_str(),
-                            Some("FORBIDDEN" | "NOT_FOUND" | "INSUFFICIENT_SCOPES")
-                        )
-                    }) {
+                    // Once GraphQL has supplied thread data, falling back to
+                    // REST would discard its resolution flags.
+                    if cursor.is_none()
+                        && connection.is_null()
+                        && errors.iter().all(|error| {
+                            matches!(
+                                error["type"].as_str(),
+                                Some("FORBIDDEN" | "NOT_FOUND" | "INSUFFICIENT_SCOPES")
+                            )
+                        })
+                    {
                         return Ok(None);
                     }
                     return Err(invalid());
                 }
             }
-            let connection = &value["data"]["repository"]["pullRequest"]["reviewThreads"];
             let nodes = connection["nodes"].as_array().ok_or_else(invalid)?;
             for node in nodes {
                 truncated |= node["comments"]["pageInfo"]["hasNextPage"]
@@ -223,7 +228,7 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
                 break;
             }
             let next = optional_text(&connection["pageInfo"], "endCursor").ok_or_else(invalid)?;
-            if !cursors.insert(next.clone()) {
+            if next.is_empty() || !cursors.insert(next.clone()) {
                 return Err(invalid());
             }
             cursor = Some(next);
@@ -333,7 +338,9 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
         let mut expected = None;
         for page in 1..=CHECK_PAGES {
             let url = format!("{commit}/{endpoint}?per_page=100&page={page}");
-            let value = match self.get_json(&url).await {
+            let response = self.http.request(Method::GET, &url, None, true).await?;
+            let more = next_link(&response.headers).is_some();
+            let value = match self.http.json(response) {
                 Ok(value) => value,
                 // A commit can have no combined status. A missing check-runs
                 // endpoint or later page leaves the state unknown.
@@ -354,10 +361,10 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
                 break;
             }
             rows.extend(batch.iter().cloned());
-            if rows.len() as u64 == total {
+            if rows.len() as u64 == total && !more {
                 return Ok(rows);
             }
-            if batch.len() != 100 || rows.len() as u64 > total {
+            if batch.len() != 100 || rows.len() as u64 >= total {
                 break;
             }
         }
