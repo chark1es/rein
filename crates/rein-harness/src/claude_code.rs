@@ -2825,6 +2825,7 @@ done
         seen
     }
 
+    #[cfg(unix)]
     fn steer_receipt_event(accepted: bool) -> HarnessEvent {
         HarnessEvent::SteerReceipt {
             steer_id: "qm_steer".into(),
