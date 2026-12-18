@@ -2780,7 +2780,7 @@ mod tests {
         }
         // A second caller waits for the one in flight rather than spending
         // the old token again.
-        let _ = client.refreshing.lock().await;
+        drop(client.refreshing.lock().await);
         assert_eq!(
             client.credentials().expect("signed in").refresh_token,
             rotated
