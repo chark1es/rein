@@ -82,6 +82,11 @@ of the day (a laptop that sleeps) says so, and while another of your computers i
 the computer you used last and another one answers first, the app opens on the one that answers.
 It takes two days of running for a computer to know which kind it is.
 
+When the relay is the only route and says the computer is offline, rein waits for its online
+signal and retries immediately when it arrives. It also tries every three minutes in case the
+signal was missed. Opening the computer or returning to the app can retry sooner. A computer
+with a direct LAN or Tailscale route keeps trying that route even while the relay says offline.
+
 ## Settings for each computer
 
 Settings pages that belong to your computers start with **Settings for [All computers ▾]**, as in
