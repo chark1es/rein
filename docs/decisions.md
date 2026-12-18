@@ -14427,3 +14427,55 @@ into a WSL computer were not translated.
 - `reind --bind <addr> service install` writes the chosen `REIN_BIND` (and legacy `H4RN_BIND`) into
   the systemd unit and preserves an existing unit's bind when `--bind` is omitted, so `reind update`
   and ADR-095 remote updates probe and restart the right port automatically.
+
+## ADR-222: Revert targets the turn and checks what was shown; render errors stay in their region
+
+**Status:** Accepted (2026-12-17).
+
+### Context
+
+The Changes panel's Revert computed its target from whatever comparison was on screen. With
+"vs HEAD", a file an earlier turn created read as new and was deleted, and a modified file got
+HEAD's bytes, discarding every uncommitted change rather than one turn's. `fs_delete` carried no
+etag, so a delete also took edits made after the list loaded. Separately, a render error anywhere
+outside the thread pane unmounted the whole app (a blank window), the phone confirmed a
+downloaded interface right after its first frame, and the thread view's lazily loaded parts
+(math, a question's answer fields, a plan) had no fallback when their chunk did not arrive.
+t3code fixed the same classes of problem (#19775, #49179, #20522, #25345, #46084, #52925).
+
+### Decision
+
+1. **Revert always undoes the listed turn.** The target is the turn's own snapshot
+   (`agent_turn`), whatever comparison is shown; "vs HEAD" changes only the view. A diff the
+   panel holds is reused only when it is that turn's. Whether a revert deletes is the turn's own
+   fact (`before_etag === null`), never a diff's; a file that existed before the turn but whose
+   bytes were not kept is skipped, never deleted. The confirm dialog names deletes and says that
+   changed files are left alone.
+2. **Every revert checks the bytes the person saw.** Writes already sent `base_etag`.
+   `fs_delete` gains an optional `base_etag` (`#[serde(default)]`, omitted when unset): the
+   daemon refuses with `conflict` unless the path is still a file with exactly those bytes, and
+   audits `delete-conflict`. An older daemon ignores the field, so the client also reads the
+   file's etag first; no capability is needed for the client half.
+3. **Diffs load only for a view that draws them**, at most four at a time: all files for the
+   desktop stream, one for the phone sheet, none for other tabs or the IDE.
+4. **Render errors are contained per region.** `AppErrorBoundary` wraps the shell (plain markup
+   through the module `i18n`, no store hooks: Try again, Reload, Copy details).
+   `RegionBoundary` wraps the sidebar, right panel, main view (reset by route), each dialog,
+   the banners and the phone panel sheet; overlays fall back to nothing plus a toast. Message
+   blocks get a `BlockBoundary` that shows the block's text; lazily loaded thread parts use
+   `lazyChunk` + `ChunkBoundary` with plain fallbacks (Markdown for math, one field per
+   question, the plan's text) and Retry without a page reload. Every app or region catch is
+   logged and counted in `renderHealth`.
+5. **The phone confirms an OTA bundle after a quiet period.** `ota_mark_healthy` waits for the
+   thread chunk and then five seconds with no app or region catch (amends ADR-120).
+6. Lookup tables keyed by file extensions, URL segments or daemon ids use own-property checks.
+
+### Consequences
+
+- A turn-2 revert of a file turn 1 created restores turn 1's bytes; deleting needs the turn that
+  created it. A stale panel gets a clear "changed after the list loaded" refusal instead of
+  silently losing edits.
+- A region failure can hide a bug in a test, so each catch is logged with `console.error`.
+- A dialog that keeps failing comes back on the next route change and fails again with a toast;
+  the in-app "use the built-in interface" action on the phone needs a shell command and is left
+  as a follow-up (a restart already rolls back a bundle on probation).
