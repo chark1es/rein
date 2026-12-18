@@ -62,7 +62,8 @@ export function RightPanel({
   const { t } = useTranslation("thread");
   const tab = useApp((state) => state.ui.layout.panelTab);
   const ideActivePath = useApp((state) => state.ui.ideActivePath);
-  const changes = usePanelChanges(thread);
+  // Diffs only for the Changes tab's own diff stream; the IDE reads files itself.
+  const changes = usePanelChanges(thread, tab === "changes" && !ide ? "all" : "none");
   const changeCount = changes.changes?.files.length ?? 0;
   const subagents = useSubagentCount(thread.thread_id);
   const subagentTotal = subagents.total;

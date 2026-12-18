@@ -673,10 +673,16 @@ impl FsService {
     }
 
     /// Moves a path into the daemon's trash directory.
+    ///
+    /// With `base_etag`, the path must still be a file holding exactly the
+    /// bytes the caller saw; anything else is a `Conflict` and nothing moves.
+    /// A revert uses this so it never trashes edits made after the review
+    /// was shown (an earlier turn's, a later turn's or the person's own).
     pub fn delete(
         &self,
         workspace: &str,
         rel: &str,
+        base_etag: Option<&str>,
         device: Option<&str>,
     ) -> Result<FsDeleteResult, FsError> {
         let root = self.workspace(workspace)?;
@@ -685,6 +691,22 @@ impl FsService {
             return Err(FsError::Forbidden(
                 "cannot delete the workspace root".into(),
             ));
+        }
+        if let Some(expected) = base_etag {
+            let rel_path = relative_of(&root, &target);
+            // Only a regular file has an etag; a directory (or a file swapped
+            // for one) is not the thing the caller saw.
+            let current = if target.is_file() {
+                fs::read(&target).ok().map(|bytes| text::etag(&bytes))
+            } else {
+                None
+            };
+            if current.as_deref() != Some(expected) {
+                let _ = self.audit(device, "delete-conflict", &root, &rel_path, "conflict");
+                return Err(FsError::Conflict(format!(
+                    "{rel_path:?} changed after it was shown, so it was not deleted"
+                )));
+            }
         }
         let result = self.trash.move_to_trash(&root, &target)?;
         let _ = self.audit(device, "delete", &root, &result.path, "trashed");

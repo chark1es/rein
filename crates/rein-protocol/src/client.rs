@@ -931,6 +931,13 @@ pub enum ClientRequest {
         workspace: String,
         /// Workspace-relative path.
         path: String,
+        /// Etag of the file the person saw. When set, the daemon refuses with
+        /// `conflict` unless the path is still a file with exactly these
+        /// bytes, so a revert never trashes edits made after the review was
+        /// shown. An older daemon ignores it and deletes unconditionally.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        base_etag: Option<String>,
     },
     /// Restore a previously deleted path from the trash directory.
     FsRestore {
@@ -3663,6 +3670,7 @@ mod tests {
                     host: HostId::new("h"),
                     workspace: "/w".into(),
                     path: "a".into(),
+                    base_etag: None,
                 },
                 Files,
             ),
@@ -4519,5 +4527,35 @@ mod tests {
         }))
         .unwrap();
         assert!(!row.capabilities.conditional_poll);
+    }
+
+    #[test]
+    fn an_fs_delete_without_a_base_etag_still_parses_and_one_with_it_round_trips() {
+        let older: crate::ClientRequest = serde_json::from_value(serde_json::json!({
+            "type": "fs_delete",
+            "host": "h",
+            "workspace": "/w",
+            "path": "a.ts"
+        }))
+        .expect("an older delete still parses");
+        match &older {
+            crate::ClientRequest::FsDelete { base_etag, .. } => assert_eq!(base_etag, &None),
+            other => panic!("expected fs_delete, got {other:?}"),
+        }
+        // Unset, the field stays off the wire, so an older daemon sees the
+        // frame it always did.
+        let value = serde_json::to_value(&older).unwrap();
+        assert!(value.get("base_etag").is_none(), "{value}");
+
+        let guarded = crate::ClientRequest::FsDelete {
+            host: crate::HostId::new("h"),
+            workspace: "/w".into(),
+            path: "a.ts".into(),
+            base_etag: Some("etag-1".into()),
+        };
+        let value = serde_json::to_value(&guarded).unwrap();
+        assert_eq!(value["base_etag"], "etag-1");
+        let back: crate::ClientRequest = serde_json::from_value(value).unwrap();
+        assert_eq!(back, guarded);
     }
 }

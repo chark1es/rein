@@ -9,6 +9,7 @@ import type {
   ThreadSummary,
   TurnId,
 } from "@/gen";
+import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 
 /**
@@ -102,57 +103,163 @@ export async function loadFileDiff(
   return response.type === "fs_diff" ? response.diff : null;
 }
 
+/** How many diffs the Changes panel asks for at once. */
+export const DIFF_CONCURRENCY = 4;
+
 /**
- * Reverts one file to its pre-turn bytes.
+ * Loads diffs for `paths` in list order, at most `limit` at a time, handing
+ * each to `onDiff` as it lands. A 300-file turn used to send 300 requests at
+ * once down the one connection, ahead of everything else the app asked for.
+ * A failed diff reads as `null`; `cancelled` stops further requests.
+ */
+export async function loadDiffsBounded(
+  paths: readonly string[],
+  load: (path: string) => Promise<FsDiff | null>,
+  onDiff: (path: string, diff: FsDiff | null) => void,
+  cancelled: () => boolean,
+  limit = DIFF_CONCURRENCY,
+): Promise<void> {
+  let next = 0;
+  const worker = async () => {
+    while (next < paths.length && !cancelled()) {
+      const path = paths[next++] as string;
+      let diff: FsDiff | null;
+      try {
+        diff = await load(path);
+      } catch {
+        diff = null;
+      }
+      if (cancelled()) return;
+      onDiff(path, diff);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, paths.length) }, worker));
+}
+
+/** The comparison a revert always uses: the state just before the turn. */
+export function turnAgainst(thread: ThreadSummary, turnId: TurnId): DiffAgainst {
+  return againstFor("agent", thread, turnId);
+}
+
+/** A file the turn created: reverting it means deleting it. */
+export function revertDeletes(file: FsTurnFile): boolean {
+  return file.before_etag === null && file.after_etag !== null;
+}
+
+function failed(path: string, error: unknown): FileRevert {
+  const proto = toProtoError(error);
+  return {
+    path,
+    outcome: "failed",
+    message: proto.code === "conflict" ? i18n.t("thread:changes.errors.conflict") : proto.message,
+  };
+}
+
+/**
+ * Deletes a file the turn created, but only while it still holds the bytes
+ * the panel listed. The daemon checks `base_etag` itself; an older daemon
+ * ignores it, so the current etag is read first as well.
+ */
+async function deleteCreated(
+  request: ChangesRequest,
+  thread: ThreadSummary,
+  file: FsTurnFile,
+): Promise<FileRevert> {
+  const shown = file.after_etag;
+  if (shown === null) {
+    return {
+      path: file.path,
+      outcome: "skipped",
+      message: i18n.t("thread:changes.errors.alreadyGone"),
+    };
+  }
+  let read: ResponseBody;
+  try {
+    read = await request({
+      type: "fs_read",
+      host: thread.host,
+      workspace: thread.workspace_path,
+      path: file.path,
+      bytes_base64: false,
+    });
+  } catch (error) {
+    if (toProtoError(error).code !== "not_found") throw error;
+    return {
+      path: file.path,
+      outcome: "skipped",
+      message: i18n.t("thread:changes.errors.alreadyGone"),
+    };
+  }
+  // A file too large to read has no etag here; the daemon's own check decides.
+  if (read.type === "fs_file" && read.file.etag != null && read.file.etag !== shown) {
+    return {
+      path: file.path,
+      outcome: "failed",
+      message: i18n.t("thread:changes.errors.conflict"),
+    };
+  }
+  const response = await request({
+    type: "fs_delete",
+    host: thread.host,
+    workspace: thread.workspace_path,
+    path: file.path,
+    base_etag: shown,
+  });
+  return response.type === "fs_deleted"
+    ? { path: file.path, outcome: "deleted" }
+    : { path: file.path, outcome: "failed", message: i18n.t("thread:changes.errors.notDeleted") };
+}
+
+/**
+ * Reverts one file to the state it had just before `turnId`.
  *
- * A file the turn created has no `before`; reverting it means deleting it.
- * A file with no diff yet is fetched first so the caller never has to load
- * diffs eagerly.
+ * The target is always the turn's own snapshot, whatever comparison the
+ * panel is showing: with "vs HEAD", HEAD's bytes would also discard earlier
+ * turns' and the person's uncommitted work, and a file an earlier turn
+ * created would read as new and be deleted. Whether the revert deletes is
+ * the turn's own fact (`before_etag === null`), never a diff's. Every write
+ * and delete carries the etag the panel listed, so a file changed since is
+ * left alone and reported.
+ *
+ * `shown` is a diff the panel already holds; it is reused only when it is
+ * this turn's diff, and otherwise the turn's diff is fetched.
  */
 export async function revertFile(
   request: ChangesRequest,
   thread: ThreadSummary,
+  turnId: TurnId,
   file: FsTurnFile,
-  diff: FsDiff | null,
-  against: DiffAgainst,
+  shown: FsDiff | null,
 ): Promise<FileRevert> {
-  let resolved = diff;
-  if (!resolved) {
-    try {
-      resolved = await loadFileDiff(request, thread, file.path, against);
-    } catch (error) {
+  try {
+    if (file.before_etag === null) return await deleteCreated(request, thread, file);
+    const against = turnAgainst(thread, turnId);
+    const resolved =
+      shown && sameAgainst(shown.against, against)
+        ? shown
+        : await loadFileDiff(request, thread, file.path, against);
+    if (!resolved) {
       return {
         path: file.path,
-        outcome: "failed",
-        message: error instanceof Error ? error.message : String(error),
+        outcome: "skipped",
+        message: i18n.t("thread:changes.errors.noDiff"),
       };
     }
-  }
-  if (!resolved) {
-    return { path: file.path, outcome: "skipped", message: i18n.t("thread:changes.errors.noDiff") };
-  }
-  if (resolved.binary) {
-    return {
-      path: file.path,
-      outcome: "skipped",
-      message: i18n.t("thread:changes.errors.binary"),
-    };
-  }
-  try {
-    if (resolved.before === null) {
-      const response = await request({
-        type: "fs_delete",
-        host: thread.host,
-        workspace: thread.workspace_path,
+    if (resolved.binary) {
+      return {
         path: file.path,
-      });
-      return response.type === "fs_deleted"
-        ? { path: file.path, outcome: "deleted" }
-        : {
-            path: file.path,
-            outcome: "failed",
-            message: i18n.t("thread:changes.errors.notDeleted"),
-          };
+        outcome: "skipped",
+        message: i18n.t("thread:changes.errors.binary"),
+      };
+    }
+    if (resolved.before === null) {
+      // The file existed before the turn but its bytes were not kept (or are
+      // too large to send): there is nothing safe to put back.
+      return {
+        path: file.path,
+        outcome: "skipped",
+        message: i18n.t("thread:changes.errors.noSnapshot"),
+      };
     }
     const response = await request({
       type: "fs_write",
@@ -160,6 +267,7 @@ export async function revertFile(
       workspace: thread.workspace_path,
       path: file.path,
       content: resolved.before,
+      // `null` when the turn deleted the file: write only while it is still gone.
       base_etag: file.after_etag,
     });
     if (response.type !== "fs_written") {
@@ -177,25 +285,30 @@ export async function revertFile(
         }
       : { path: file.path, outcome: "reverted" };
   } catch (error) {
-    return {
-      path: file.path,
-      outcome: "failed",
-      message: error instanceof Error ? error.message : String(error),
-    };
+    return failed(file.path, error);
   }
+}
+
+function sameAgainst(a: DiffAgainst, b: DiffAgainst): boolean {
+  return (
+    a.kind === "agent_turn" &&
+    b.kind === "agent_turn" &&
+    a.thread_id === b.thread_id &&
+    a.turn_id === b.turn_id
+  );
 }
 
 /** Reverts every file, continuing after failures, and reports each outcome. */
 export async function revertFiles(
   request: ChangesRequest,
   thread: ThreadSummary,
+  turnId: TurnId,
   files: FsTurnFile[],
-  diffs: Record<string, FsDiff | null>,
-  against: DiffAgainst,
+  shown: Record<string, FsDiff | null>,
 ): Promise<FileRevert[]> {
   const results: FileRevert[] = [];
   for (const file of files) {
-    results.push(await revertFile(request, thread, file, diffs[file.path] ?? null, against));
+    results.push(await revertFile(request, thread, turnId, file, shown[file.path] ?? null));
   }
   return results;
 }

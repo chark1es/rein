@@ -1,3 +1,4 @@
+import type { TFunction } from "i18next";
 import { ChevronDownIcon, Code2Icon, FileIcon, RotateCcwIcon } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -15,9 +16,11 @@ import {
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
-import type { ThreadSummary } from "@/gen";
+import { revertDeletes } from "@/features/changes/store";
+import type { FsTurnFile, ThreadSummary } from "@/gen";
 import { harnessLabel, harnessSeed } from "@/lib/entities";
 import { absoluteTime } from "@/lib/format";
+import { joinSentences } from "@/lib/i18n/sentences";
 import { openInIde, setView, useApp } from "@/lib/store/appStore";
 import { FileDiff } from "./FileDiff";
 import type { PanelChanges } from "./usePanelChanges";
@@ -233,11 +236,7 @@ export function ChangesSection({
             ? t("changes.confirm.fileTitle", { name: confirm.name })
             : t("changes.confirm.allTitle", { count: files.length })
         }
-        description={
-          confirm?.kind === "file"
-            ? t("changes.confirm.fileBody")
-            : t("changes.confirm.allBody", { count: files.length })
-        }
+        description={confirmBody(confirm, files, mode, t)}
         confirmLabel={t("changes.confirm.confirm")}
         onOpenChange={(open) => {
           if (!open) setConfirm(null);
@@ -249,6 +248,33 @@ export function ChangesSection({
       />
     </>
   );
+}
+
+/**
+ * What a revert will do, in the words the person confirms: a file the turn
+ * created is deleted, and "vs HEAD" changes only the view, never the revert.
+ */
+function confirmBody(
+  confirm: { kind: "all" } | { kind: "file"; path: string } | null,
+  files: FsTurnFile[],
+  mode: "agent" | "head",
+  t: TFunction<["thread", "common"]>,
+): string {
+  const picked =
+    confirm?.kind === "file" ? files.filter((file) => file.path === confirm.path) : files;
+  const deletes = picked.filter(revertDeletes).length;
+  return joinSentences([
+    confirm?.kind === "file"
+      ? deletes > 0
+        ? t("changes.confirm.fileDeletes")
+        : t("changes.confirm.fileBody")
+      : t("changes.confirm.allBody", { count: files.length }),
+    confirm?.kind !== "file" && deletes > 0
+      ? t("changes.confirm.allDeletes", { count: deletes })
+      : null,
+    t("changes.confirm.keepsLater"),
+    mode === "head" ? t("changes.confirm.headNote") : null,
+  ]);
 }
 
 function pickedLabel(

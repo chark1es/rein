@@ -201,7 +201,8 @@
       "folder": "文件夹",
       "asked": "请求时间",
       "alwaysAllow": "在此对话中始终允许"
-    }
+    },
+    "plainForm": "完整表单未能加载。你仍可以在这里回答。"
   },
   "guest": {
     "requests": "访客请求",
@@ -315,7 +316,11 @@
       "allTitle_other": "还原 {{count, number}} 个文件？",
       "fileBody": "该文件会恢复到此回合之前的状态。此操作无法在这里撤消。",
       "allBody_other": "此范围内的全部 {{count, number}} 个文件都会恢复到回合之前的状态。此操作无法在这里撤消。",
-      "confirm": "还原"
+      "confirm": "还原",
+      "fileDeletes": "此文件是本回合创建的，还原会删除它。",
+      "allDeletes_other": "其中 {{count, number}} 个是本回合创建的，会被删除。",
+      "headNote": "即使正在与 HEAD 比较，还原也只撤消本回合。",
+      "keepsLater": "列表加载后又发生变化的文件不会被改动。"
     },
     "reverted_other": "已还原 {{count, number}} 个文件。",
     "revertedSome": "已还原 {{done, number}}/{{total, number}} 个文件。",
@@ -326,7 +331,9 @@
       "binary": "无法在这里还原二进制文件。",
       "notDeleted": "守护进程没有删除该文件。",
       "notWritten": "守护进程没有写入该文件。",
-      "conflict": "差异加载后文件发生了变化。请重新加载后再试。"
+      "conflict": "差异加载后文件发生了变化。请重新加载后再试。",
+      "alreadyGone": "该文件已经不存在。",
+      "noSnapshot": "rein 没有保存此文件在本回合之前的状态，因此未作改动。"
     },
     "card": {
       "changed_other": "更改了 {{count, number}} 个文件",

@@ -846,7 +846,14 @@ workspace: string,
 /**
  * Workspace-relative path.
  */
-path: string, } | { "type": "fs_restore", 
+path: string, 
+/**
+ * Etag of the file the person saw. When set, the daemon refuses with
+ * `conflict` unless the path is still a file with exactly these
+ * bytes, so a revert never trashes edits made after the review was
+ * shown. An older daemon ignores it and deletes unconditionally.
+ */
+base_etag?: string, } | { "type": "fs_restore", 
 /**
  * Host that owns the filesystem.
  */

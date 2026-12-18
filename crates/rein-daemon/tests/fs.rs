@@ -553,7 +553,7 @@ fn creates_deletes_and_restores_round_trip() {
     assert_eq!(entry.path, "src/new.rs");
     let deleted = fixture
         .service
-        .delete(fixture.workspace(), "src/new.rs", None)
+        .delete(fixture.workspace(), "src/new.rs", None, None)
         .expect("delete");
     assert!(!fixture.workspace.join("src/new.rs").exists());
     fixture
@@ -565,6 +565,179 @@ fn creates_deletes_and_restores_round_trip() {
     let audit = fs::read_to_string(fixture.data.join("audit.jsonl")).expect("audit log");
     assert!(audit.contains("\"action\":\"delete\""), "{audit}");
     assert!(audit.contains("\"action\":\"restore\""), "{audit}");
+}
+
+/// Reads a file's etag the way the review panel learns it: from the daemon.
+fn etag_of(fixture: &Fixture, rel: &str) -> String {
+    fixture
+        .service
+        .read(fixture.workspace(), rel)
+        .expect("read")
+        .etag
+        .expect("etag")
+}
+
+#[test]
+fn a_delete_with_a_stale_etag_is_refused_and_keeps_the_file() {
+    let fixture = Fixture::new();
+    fixture.write("src/new.rs", "written by turn 1\n");
+    let shown = etag_of(&fixture, "src/new.rs");
+    // A later turn (or the person) edits the file after the review was shown.
+    fixture.write("src/new.rs", "written by turn 1\nand edited later\n");
+
+    let refused = fixture
+        .service
+        .delete(fixture.workspace(), "src/new.rs", Some(&shown), None)
+        .expect_err("a stale etag must not delete");
+    assert!(matches!(refused, FsError::Conflict(_)), "{refused:?}");
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join("src/new.rs")).expect("file"),
+        "written by turn 1\nand edited later\n",
+    );
+    let audit = fs::read_to_string(fixture.data.join("audit.jsonl")).expect("audit log");
+    assert!(audit.contains("\"action\":\"delete-conflict\""), "{audit}");
+}
+
+#[test]
+fn a_delete_with_the_shown_etag_moves_the_file_to_the_trash() {
+    let fixture = Fixture::new();
+    fixture.write("src/new.rs", "written by the turn\n");
+    let shown = etag_of(&fixture, "src/new.rs");
+    let deleted = fixture
+        .service
+        .delete(fixture.workspace(), "src/new.rs", Some(&shown), None)
+        .expect("the shown bytes may be deleted");
+    assert!(!fixture.workspace.join("src/new.rs").exists());
+    // Still reversible.
+    fixture
+        .service
+        .restore(fixture.workspace(), &deleted.trash_id, None)
+        .expect("restore");
+    assert!(fixture.workspace.join("src/new.rs").exists());
+}
+
+#[test]
+fn a_delete_with_an_etag_refuses_a_directory() {
+    let fixture = Fixture::new();
+    fixture.write("src/inner/a.rs", "a\n");
+    let refused = fixture
+        .service
+        .delete(fixture.workspace(), "src/inner", Some("any"), None)
+        .expect_err("a directory has no etag to match");
+    assert!(matches!(refused, FsError::Conflict(_)), "{refused:?}");
+    assert!(fixture.workspace.join("src/inner/a.rs").exists());
+}
+
+/// Two turns of one thread: turn 1 creates `foo.ts` (never committed), turn 2
+/// edits it. Returns the thread and both turn ids.
+fn two_turn_fixture(fixture: &Fixture) -> (ThreadId, TurnId, TurnId) {
+    fixture.write("README.md", "committed\n");
+    git_repo(fixture);
+    let thread = ThreadId::new("th_two_turns");
+    let first = TurnId::new("turn_1");
+    let second = TurnId::new("turn_2");
+    let snapshots = fixture.service.snapshots();
+    snapshots
+        .capture(&fixture.workspace, &thread, &first, &["foo.ts".to_owned()])
+        .expect("capture turn 1");
+    fixture.write("foo.ts", "turn 1\n");
+    snapshots
+        .capture(&fixture.workspace, &thread, &second, &["foo.ts".to_owned()])
+        .expect("capture turn 2");
+    fixture.write("foo.ts", "turn 1\nturn 2\n");
+    (thread, first, second)
+}
+
+#[test]
+fn reverting_turn_two_restores_turn_ones_file_not_nothing() {
+    // The revert source is the turn: the state before turn 2 has turn 1's
+    // file in it. HEAD has no such file, which is why a revert must never
+    // compute its target from the "vs HEAD" view (it would delete the file).
+    let fixture = Fixture::new();
+    let (thread, _first, second) = two_turn_fixture(&fixture);
+
+    let changes = fixture
+        .service
+        .turn_changes(fixture.workspace(), &thread, &second)
+        .expect("turn 2 changes");
+    let file = changes
+        .files
+        .iter()
+        .find(|file| file.path == "foo.ts")
+        .expect("foo.ts in turn 2");
+    assert!(file.before_etag.is_some(), "turn 2 did not create foo.ts");
+    let turn = fixture
+        .service
+        .diff(
+            fixture.workspace(),
+            "foo.ts",
+            &DiffAgainst::AgentTurn {
+                thread_id: thread.clone(),
+                turn_id: second.clone(),
+            },
+        )
+        .expect("turn diff");
+    assert_eq!(turn.before.as_deref(), Some("turn 1\n"));
+    let head = fixture
+        .service
+        .diff(fixture.workspace(), "foo.ts", &DiffAgainst::Head)
+        .expect("head diff");
+    assert_eq!(head.before, None, "HEAD has never seen foo.ts");
+
+    // The revert the panel sends: the pre-turn bytes over the shown etag.
+    let written = fixture
+        .service
+        .write(
+            fixture.workspace(),
+            "foo.ts",
+            turn.before.as_deref().expect("pre-turn text"),
+            file.after_etag.as_deref(),
+            None,
+        )
+        .expect("revert turn 2");
+    assert!(written.conflict.is_none(), "{written:?}");
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join("foo.ts")).expect("file"),
+        "turn 1\n",
+    );
+}
+
+#[test]
+fn reverting_turn_one_deletes_only_the_bytes_it_was_shown() {
+    let fixture = Fixture::new();
+    let (thread, first, _second) = two_turn_fixture(&fixture);
+    let changes = fixture
+        .service
+        .turn_changes(fixture.workspace(), &thread, &first)
+        .expect("turn 1 changes");
+    let file = changes
+        .files
+        .iter()
+        .find(|file| file.path == "foo.ts")
+        .expect("foo.ts in turn 1");
+    assert!(file.before_etag.is_none(), "turn 1 created foo.ts");
+    let shown = file.after_etag.clone().expect("foo.ts exists");
+
+    // Someone edits it after the review loaded: the delete is refused.
+    fixture.write("foo.ts", "turn 1\nturn 2\nmine\n");
+    let refused = fixture
+        .service
+        .delete(fixture.workspace(), "foo.ts", Some(&shown), None)
+        .expect_err("changed since it was shown");
+    assert!(matches!(refused, FsError::Conflict(_)), "{refused:?}");
+    assert!(fixture.workspace.join("foo.ts").exists());
+
+    // Reloaded, the review shows the new bytes, and deleting those works.
+    let reloaded = fixture
+        .service
+        .turn_changes(fixture.workspace(), &thread, &first)
+        .expect("reload");
+    let current = reloaded.files[0].after_etag.clone().expect("etag");
+    fixture
+        .service
+        .delete(fixture.workspace(), "foo.ts", Some(&current), None)
+        .expect("delete what was shown");
+    assert!(!fixture.workspace.join("foo.ts").exists());
 }
 
 #[test]

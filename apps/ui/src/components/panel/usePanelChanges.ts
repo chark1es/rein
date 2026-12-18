@@ -4,6 +4,7 @@ import {
   againstFor,
   CHANGES_SELECT_EVENT,
   type FileRevert,
+  loadDiffsBounded,
   loadFileDiff,
   loadTurnChanges,
   revertFiles,
@@ -16,6 +17,14 @@ import { getClient, pushToast, useApp } from "@/lib/store/appStore";
 import { isRealTurn, latestRealTurn } from "@/lib/store/projection";
 
 export type ChangeMode = "agent" | "head";
+
+/**
+ * Which files' diffs the view on screen draws: every file (the desktop
+ * panel's diff stream), one file (the phone sheet; `null` is the first), or
+ * none (another tab, or the IDE, which reads files itself). Diffs nobody
+ * draws are never requested.
+ */
+export type DiffsWanted = "all" | "none" | { path: string | null };
 
 export type PanelChanges = {
   turns: Array<{ id: TurnId; label: string }>;
@@ -40,7 +49,10 @@ export type PanelChanges = {
  * the files for one logged turn, plus a per-file diff against either the
  * agent's snapshot or HEAD. Both scopes are one click apart, as in the design.
  */
-export function usePanelChanges(thread: ThreadSummary | null): PanelChanges {
+export function usePanelChanges(
+  thread: ThreadSummary | null,
+  wanted: DiffsWanted = "all",
+): PanelChanges {
   const threadId = thread?.thread_id ?? null;
   const log = useApp((state) => (threadId ? state.logs[threadId] : undefined));
   // The labels are worded when the list is built, so a language switch rebuilds it.
@@ -113,40 +125,37 @@ export function usePanelChanges(thread: ThreadSummary | null): PanelChanges {
     };
   }, [thread, turnId, nonce]);
 
+  // A string, so a fresh `{ path }` object each render does not reload.
+  const wantedKey = typeof wanted === "string" ? wanted : `path:${wanted.path ?? ""}`;
   useEffect(() => {
-    if (!thread || !changes || changes.files.length === 0) {
+    if (!thread || !changes || changes.files.length === 0 || wantedKey === "none") {
       setDiffs({});
       setDiffsLoading(false);
       return;
     }
+    const paths =
+      wantedKey === "all"
+        ? changes.files.map((file) => file.path)
+        : [
+            changes.files.find((file) => `path:${file.path}` === wantedKey)?.path ??
+              (changes.files[0]?.path as string),
+          ];
     let cancelled = false;
     const against = againstFor(mode, thread, turnId ?? changes.turn_id);
+    setDiffs({});
     setDiffsLoading(true);
-    void Promise.all(
-      changes.files.map(async (file) => {
-        try {
-          return [
-            file.path,
-            await loadFileDiff(
-              (request) => getClient().request(request),
-              thread,
-              file.path,
-              against,
-            ),
-          ] as const;
-        } catch {
-          return [file.path, null] as const;
-        }
-      }),
-    ).then((entries) => {
-      if (cancelled) return;
-      setDiffs(Object.fromEntries(entries));
-      setDiffsLoading(false);
+    void loadDiffsBounded(
+      paths,
+      (path) => loadFileDiff((request) => getClient().request(request), thread, path, against),
+      (path, diff) => setDiffs((current) => ({ ...current, [path]: diff })),
+      () => cancelled,
+    ).then(() => {
+      if (!cancelled) setDiffsLoading(false);
     });
     return () => {
       cancelled = true;
     };
-  }, [thread, changes, mode, turnId]);
+  }, [thread, changes, mode, turnId, wantedKey]);
 
   const reload = useCallback(() => setNonce((value) => value + 1), []);
 
@@ -179,35 +188,35 @@ export function usePanelChanges(thread: ThreadSummary | null): PanelChanges {
     [reload],
   );
 
+  // A revert always undoes the listed turn, whichever comparison is shown:
+  // the store reuses a shown diff only when it is that turn's.
   const revertAll = useCallback(async () => {
     if (!thread || !changes) return;
-    const against = againstFor(mode, thread, turnId ?? changes.turn_id);
     const results = await revertFiles(
       (request) => getClient().request(request),
       thread,
+      changes.turn_id,
       changes.files,
       diffs,
-      against,
     );
     report(results, changes.files.length);
-  }, [thread, changes, diffs, mode, turnId, report]);
+  }, [thread, changes, diffs, report]);
 
   const revertFile = useCallback(
     async (path: string) => {
       if (!thread || !changes) return;
       const file = changes.files.find((candidate) => candidate.path === path);
       if (!file) return;
-      const against = againstFor(mode, thread, turnId ?? changes.turn_id);
       const result = await revertOne(
         (request) => getClient().request(request),
         thread,
+        changes.turn_id,
         file,
         diffs[path] ?? null,
-        against,
       );
       report([result], 1);
     },
-    [thread, changes, diffs, mode, turnId, report],
+    [thread, changes, diffs, report],
   );
 
   const added = changes?.files.reduce((sum, file) => sum + file.added, 0) ?? 0;

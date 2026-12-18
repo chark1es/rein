@@ -3112,6 +3112,7 @@ impl Connection {
                     host,
                     workspace,
                     path,
+                    base_etag,
                 } => {
                     if let Some(error) = self.local_host_error(&host) {
                         return Some(error_frame(id, error));
@@ -3119,7 +3120,7 @@ impl Connection {
                     let fs = Arc::clone(&self.state.fs);
                     let device = self.device_id().map(|id| id.as_str().to_owned());
                     fs_block(fs, move |fs| {
-                        fs.delete(&workspace, &path, device.as_deref())
+                        fs.delete(&workspace, &path, base_etag.as_deref(), device.as_deref())
                     })
                     .await
                     .map(|result| ResponseBody::FsDeleted { result })

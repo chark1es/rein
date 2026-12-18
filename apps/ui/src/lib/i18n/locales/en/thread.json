@@ -205,7 +205,8 @@
       "folder": "Folder",
       "asked": "Asked",
       "alwaysAllow": "Always allow in this thread"
-    }
+    },
+    "plainForm": "The full form didn’t load. You can still answer here."
   },
   "guest": {
     "requests": "Guest requests",
@@ -322,7 +323,12 @@
       "fileBody": "The file goes back to the state it had before this turn. This cannot be undone from here.",
       "allBody_one": "The file in this scope goes back to its pre-turn state. This cannot be undone from here.",
       "allBody_other": "All {{count, number}} files in this scope go back to their pre-turn state. This cannot be undone from here.",
-      "confirm": "Revert"
+      "confirm": "Revert",
+      "fileDeletes": "This turn created the file, so reverting deletes it.",
+      "allDeletes_one": "{{count, number}} of them was created in this turn and is deleted.",
+      "allDeletes_other": "{{count, number}} of them were created in this turn and are deleted.",
+      "headNote": "Revert undoes this turn only, even while you compare with HEAD.",
+      "keepsLater": "A file that changed after this list loaded is left alone."
     },
     "reverted_one": "Reverted {{count, number}} file.",
     "reverted_other": "Reverted {{count, number}} files.",
@@ -334,7 +340,9 @@
       "binary": "Binary files cannot be reverted from here.",
       "notDeleted": "The daemon did not delete the file.",
       "notWritten": "The daemon did not write the file.",
-      "conflict": "The file changed after the diff loaded. Reload and try again."
+      "conflict": "The file changed after the diff loaded. Reload and try again.",
+      "alreadyGone": "The file is already gone.",
+      "noSnapshot": "rein did not keep this file's state from before the turn, so it was left alone."
     },
     "card": {
       "changed_one": "{{count, number}} file changed",
