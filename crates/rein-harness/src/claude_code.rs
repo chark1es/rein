@@ -1849,21 +1849,13 @@ fn write_mcp_config(
     }
     let body = json!({ "mcpServers": { "rein": server } });
 
-    // In rein's private folder, where a stale copy is swept: a crashed
-    // daemon never removes the file, and it holds a live bearer token.
-    let mut file = tempfile::Builder::new()
-        .prefix(private_files::MCP_PREFIX)
-        .suffix(".json")
-        .tempfile_in(
-            private_files::private_dir().map_err(|error| HarnessError::Spawn {
-                harness: HarnessKind::ClaudeCode,
-                message: error.to_string(),
-            })?,
-        )
-        .map_err(|error| HarnessError::Spawn {
+    // The sweep covers both the private directory and the fallback.
+    let mut file = private_files::create_config_in(&std::env::temp_dir()).map_err(|error| {
+        HarnessError::Spawn {
             harness: HarnessKind::ClaudeCode,
             message: format!("failed to create the MCP config temp file: {error}"),
-        })?;
+        }
+    })?;
 
     #[cfg(unix)]
     {

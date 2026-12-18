@@ -1,10 +1,8 @@
 //! TEMP can be shared. Check against the process user's SID and protect the
 //! directory with an inheritable, owner-only DACL before writing a token.
 //!
-//! An elevated administrator's new files are owned by its token's default
-//! owner (BUILTIN\Administrators), not by the user, so that SID is accepted
-//! as an owner too. Otherwise an elevated daemon could never use the folder
-//! it just made.
+//! Elevated accounts can share the default owner BUILTIN\Administrators.
+//! Only TokenUser identifies the account that may claim a directory or file.
 
 use std::fs::{File, OpenOptions};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -12,8 +10,9 @@ use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::ptr::null_mut;
 
-use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_ALL};
+use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::Security::*;
+use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 #[derive(Default)]
@@ -24,57 +23,56 @@ impl Sid {
         self.0.as_mut_ptr().cast()
     }
 
-    /// The process user's SID, and the default owner its new objects get.
-    fn current() -> Option<[Self; 2]> {
+    fn query(class: TOKEN_INFORMATION_CLASS) -> Option<Self> {
+        if class != TokenUser && class != TokenOwner {
+            return None;
+        }
         let mut user = Self::default();
-        let mut owner = Self::default();
-        // SAFETY: the aligned buffer holds TOKEN_USER or TOKEN_OWNER and a
-        // maximum-sized SID. Both structures start with the SID pointer.
-        // Copy each SID while the buffer is live and close the token once.
+        // SAFETY: the aligned buffer fits TOKEN_USER or TOKEN_OWNER plus
+        // a maximum-sized SID. Both start with the SID pointer. Copy the
+        // SID before the buffer goes out of scope.
         unsafe {
             let mut token = null_mut();
             if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
                 return None;
             }
-            let copy = |class: TOKEN_INFORMATION_CLASS, sid: &mut Self| {
-                let mut buf = [0u64; 16];
-                let mut len = 0;
-                GetTokenInformation(
-                    token,
-                    class,
-                    buf.as_mut_ptr().cast(),
-                    size_of_val(&buf) as u32,
-                    &mut len,
-                ) != 0
-                    && CopySid(
-                        SECURITY_MAX_SID_SIZE,
-                        sid.ptr(),
-                        *buf.as_ptr().cast::<PSID>(),
-                    ) != 0
-            };
-            let ok = copy(TokenUser, &mut user) && copy(TokenOwner, &mut owner);
+            let mut buf = [0u64; 16];
+            let mut len = 0;
+            let ok = GetTokenInformation(
+                token,
+                class,
+                buf.as_mut_ptr().cast(),
+                size_of_val(&buf) as u32,
+                &mut len,
+            ) != 0;
             CloseHandle(token);
-            ok.then_some([user, owner])
+            (ok && CopySid(
+                SECURITY_MAX_SID_SIZE,
+                user.ptr(),
+                *buf.as_ptr().cast::<PSID>(),
+            ) != 0)
+                .then_some(user)
         }
     }
 }
 
-/// Opens `path` without following a reparse point and only if one of
-/// `owners` owns it.
-fn open_owned(owners: &mut [Sid], path: &Path, directory: bool) -> Option<File> {
-    const FILE_READ_ATTRIBUTES: u32 = 0x80;
-    const READ_CONTROL: u32 = 0x20000;
-    const WRITE_DAC: u32 = 0x40000;
-    const OPEN_REPARSE_POINT: u32 = 0x00200000;
-    const BACKUP_SEMANTICS: u32 = 0x02000000;
-    const REPARSE_POINT: u32 = 0x400;
+/// Keep the verified handle for both ACL changes and deletion. The path
+/// could name a different file by the time the operation completes.
+fn open_owned(
+    path: &Path,
+    directory: bool,
+    query: impl Fn(TOKEN_INFORMATION_CLASS) -> Option<Sid>,
+) -> Option<(File, Sid)> {
+    let mut user = query(TokenUser)?;
     let file = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL | if directory { WRITE_DAC } else { 0 })
-        .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS)
+        .access_mode(
+            FILE_READ_ATTRIBUTES | READ_CONTROL | if directory { WRITE_DAC } else { DELETE },
+        )
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
         .ok()?;
     let meta = file.metadata().ok()?;
-    if meta.file_attributes() & REPARSE_POINT != 0 || meta.is_dir() != directory {
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || meta.is_dir() != directory {
         return None;
     }
     // SAFETY: request only the owner. The descriptor and SID stay in the
@@ -94,24 +92,39 @@ fn open_owned(owners: &mut [Sid], path: &Path, directory: bool) -> Option<File> 
         ) == 0
             || GetSecurityDescriptorOwner(descriptor, &mut owner, &mut defaulted) == 0
             || owner.is_null()
-            || !owners.iter_mut().any(|sid| EqualSid(sid.ptr(), owner) != 0)
+            || EqualSid(user.ptr(), owner) == 0
         {
             return None;
         }
     }
-    Some(file)
+    Some((file, user))
 }
 
-pub(super) fn owned_file(path: &Path) -> bool {
-    Sid::current()
-        .and_then(|mut owners| open_owned(&mut owners, path, false))
-        .is_some()
+pub(super) fn remove_stale_owned(path: &Path, now: std::time::SystemTime) -> bool {
+    let Some((file, _)) = open_owned(path, false, Sid::query) else {
+        return false;
+    };
+    if !file
+        .metadata()
+        .is_ok_and(|meta| meta.is_file() && super::stale(&meta, now))
+    {
+        return false;
+    }
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the handle stays open and the info class, pointer and size
+    // describe the same live FILE_DISPOSITION_INFO.
+    unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const disposition).cast(),
+            size_of_val(&disposition) as u32,
+        ) != 0
+    }
 }
 
 pub(super) fn restrict_directory(path: &Path) -> Option<()> {
-    let mut owners = Sid::current()?;
-    let file = open_owned(&mut owners, path, true)?;
-    let [sid, _] = &mut owners;
+    let (file, mut sid) = open_owned(path, true, Sid::query)?;
     // SAFETY: use the same verified handle. The aligned ACL buffer fits one
     // access-allowed ACE with a maximum-sized SID. Both it and the absolute
     // security descriptor live through SetKernelObjectSecurity.
@@ -125,7 +138,7 @@ pub(super) fn restrict_directory(path: &Path) -> Option<()> {
                 acl,
                 ACL_REVISION,
                 OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
-                GENERIC_ALL,
+                FILE_ALL_ACCESS,
                 sid.ptr(),
             ) != 0
             && InitializeSecurityDescriptor(descriptor, 1) != 0
@@ -140,33 +153,74 @@ pub(super) fn restrict_directory(path: &Path) -> Option<()> {
     }
 }
 
+/// CI can run elevated. Give positive fixtures an individual owner even
+/// if the runner creates files owned by Administrators by default.
+#[cfg(test)]
+pub(super) fn set_test_owner(path: &Path) {
+    if open_owned(path, path.is_dir(), Sid::query).is_some() {
+        return;
+    }
+    let file = OpenOptions::new()
+        .access_mode(WRITE_OWNER)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .unwrap();
+    let mut user = Sid::query(TokenUser).unwrap();
+    // SAFETY: the descriptor and its owner SID stay live for the call.
+    unsafe {
+        let mut sd = SECURITY_DESCRIPTOR::default();
+        let descriptor = (&raw mut sd).cast();
+        assert_ne!(InitializeSecurityDescriptor(descriptor, 1), 0);
+        assert_ne!(SetSecurityDescriptorOwner(descriptor, user.ptr(), 0), 0);
+        assert_ne!(
+            SetKernelObjectSecurity(file.as_raw_handle(), OWNER_SECURITY_INFORMATION, descriptor),
+            0
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn a_foreign_file_cannot_pass_the_owner_check() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        assert!(owned_file(file.path()));
-        // Check the same file as a different SID without needing a second login.
-        let mut other = Sid::default();
-        let mut size = SECURITY_MAX_SID_SIZE;
-        // SAFETY: the output holds a maximum-sized SID. WinNullSid needs no domain.
-        unsafe {
-            assert_ne!(
-                CreateWellKnownSid(WinNullSid, null_mut(), other.ptr(), &mut size),
-                0
-            );
-        }
-        assert!(open_owned(&mut [other], file.path(), false).is_none());
+    fn a_private_directory_and_its_files_are_usable_by_the_owner() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join(super::super::dir_name());
+        std::fs::create_dir(&dir).unwrap();
+        set_test_owner(&dir);
+        assert_eq!(super::super::private_dir_in(base.path()), Some(dir.clone()));
+        let file = super::super::create_config_in(base.path()).unwrap();
+        assert_eq!(file.path().parent(), Some(dir.as_path()));
+        set_test_owner(file.path());
+        assert!(open_owned(file.path(), false, Sid::query).is_some());
     }
 
     #[test]
-    fn a_private_directory_and_its_files_are_usable_by_the_owner() {
-        let base = tempfile::tempdir().unwrap();
-        let dir = super::super::private_dir_in(base.path()).unwrap();
-        assert_eq!(super::super::private_dir_in(base.path()), Some(dir.clone()));
-        let file = tempfile::NamedTempFile::new_in(dir).unwrap();
-        assert!(owned_file(file.path()));
+    fn two_users_with_the_same_default_owner_cannot_claim_its_file() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        // This file has the process's actual default owner. Model two
+        // distinct tokens with that owner and different individual SIDs.
+        assert!(open_owned(file.path(), false, |_| Sid::query(TokenOwner)).is_some());
+        for account in [WinLocalServiceSid, WinNetworkServiceSid] {
+            let token = |class| {
+                if class == TokenOwner {
+                    return Sid::query(TokenOwner);
+                }
+                assert_eq!(class, TokenUser);
+                let mut sid = Sid::default();
+                let mut size = SECURITY_MAX_SID_SIZE;
+                // SAFETY: both service SIDs fit and need no domain.
+                unsafe {
+                    assert_ne!(
+                        CreateWellKnownSid(account, null_mut(), sid.ptr(), &mut size),
+                        0
+                    );
+                }
+                Some(sid)
+            };
+            assert!(open_owned(file.path(), false, token).is_none());
+        }
+        assert!(file.path().exists());
     }
 }

@@ -1,15 +1,10 @@
 //! Where the Claude adapter keeps the MCP config, which holds the hub's bearer
 //! token.
 //!
-//! Each session writes its config to a `0600` temp file that is removed when
-//! the session ends. A daemon that crashes or is killed never removes it, so
-//! the token used to stay in the shared temp folder for good. The config now
-//! lives in a folder only this user can list (`rein-claude-<uid>`, `0700`,
-//! checked to be a real folder this user owns), and every session start (at
-//! most once an hour) removes configs there that are more than a day old. The
-//! CLI reads its `--mcp-config` once, at start, so a config a day old belongs
-//! to no session that still needs it. Configs an older rein left in the
-//! shared temp folder are swept the same way, but only files this user owns.
+//! Prefer a private temp directory and fall back to the system temp folder.
+//! The file goes away with its session. After a crash, subsequent sessions
+//! sweep both locations for stale files owned by this account. Claude reads
+//! `--mcp-config` once at startup, so a day-old copy is safe to remove.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -19,23 +14,27 @@ use std::time::{Duration, Instant, SystemTime};
 mod windows;
 
 /// The file name every MCP config starts with.
-pub(super) const MCP_PREFIX: &str = "rein-claude-mcp-";
+const MCP_PREFIX: &str = "rein-claude-mcp-";
 /// How old a config is before nothing can still need it.
 const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 /// How often a session start sweeps.
 const SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
 
-/// Unix temp files are created with mode 0600 even if the private folder
-/// is unavailable. On Windows the file inherits its ACL, so fail closed.
-pub(super) fn private_dir() -> std::io::Result<PathBuf> {
-    let base = std::env::temp_dir();
-    if let Some(dir) = private_dir_in(&base) {
-        return Ok(dir);
+/// Use the system temp folder directly if the private folder cannot be
+/// verified or written, including after an elevated Windows session.
+pub(super) fn create_config_in(base: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(MCP_PREFIX).suffix(".json");
+    if let Some(dir) = private_dir_in(base)
+        && let Ok(file) = builder.tempfile_in(dir)
+    {
+        return Ok(file);
     }
-    #[cfg(unix)]
-    return Ok(base);
-    #[cfg(not(unix))]
-    Err(std::io::Error::other("no private Claude config folder"))
+    tracing::warn!(
+        target: "rein_harness::claude",
+        "private Claude config folder unavailable, using the system temp folder"
+    );
+    builder.tempfile_in(base)
 }
 
 /// Makes (or checks) the private folder under `base`.
@@ -138,33 +137,34 @@ pub(super) fn sweep_stale(dir: &Path, now: SystemTime) -> usize {
             continue;
         }
         let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.file_type().is_file() {
-            continue;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if meta.uid() != effective_uid() {
-                continue;
-            }
-        }
         #[cfg(windows)]
-        if !windows::owned_file(&path) {
-            continue;
-        }
-        let stale = meta
-            .modified()
-            .ok()
-            .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age >= STALE_AFTER);
-        if stale && std::fs::remove_file(&path).is_ok() {
+        let removed_file = windows::remove_stale_owned(&path, now);
+        #[cfg(not(windows))]
+        let removed_file = {
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.uid() != effective_uid() {
+                    continue;
+                }
+            }
+            meta.is_file() && stale(&meta, now) && std::fs::remove_file(&path).is_ok()
+        };
+        if removed_file {
             removed += 1;
         }
     }
     removed
+}
+
+fn stale(meta: &std::fs::Metadata, now: SystemTime) -> bool {
+    meta.modified()
+        .ok()
+        .and_then(|modified| now.duration_since(modified).ok())
+        .is_some_and(|age| age >= STALE_AFTER)
 }
 
 #[cfg(test)]
@@ -181,6 +181,16 @@ mod tests {
     }
 
     #[test]
+    fn an_unusable_private_folder_still_allows_a_config_in_temp() {
+        let base = tempfile::tempdir().unwrap();
+        let occupied = base.path().join(dir_name());
+        std::fs::write(&occupied, b"occupied").unwrap();
+        let config = create_config_in(base.path()).expect("fallback config");
+        assert_eq!(config.path().parent(), Some(base.path()));
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"occupied");
+    }
+
+    #[test]
     fn only_stale_mcp_configs_are_swept() {
         let dir = tempfile::tempdir().expect("tempdir");
         let day = Duration::from_secs(24 * 60 * 60);
@@ -189,6 +199,8 @@ mod tests {
         let other = dir.path().join("rein-claude-instructions-old.md");
         let unrelated = dir.path().join("someone-else.json");
         aged(&old, day + Duration::from_secs(60));
+        #[cfg(windows)]
+        windows::set_test_owner(&old);
         aged(&fresh, Duration::from_secs(60));
         aged(&other, day * 3);
         aged(&unrelated, day * 3);
