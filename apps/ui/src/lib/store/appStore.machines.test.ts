@@ -299,6 +299,62 @@ describe("every computer at once (ADR-115)", () => {
     await settle();
   });
 
+  it("folds past a bad event and repairs each computer's own log only once", async () => {
+    await store.loadThread("t_1");
+    store.focusMachine(LAPTOP);
+    await store.loadThread("t_1");
+    store.focusMachine(LOCAL_MACHINE);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      for (const name of ["local", "laptop"]) {
+        const app = clientNamed(name);
+        app.requests.length = 0;
+        for (const send of app.handlers.event) {
+          send({ seq: 1, event: { type: "thread_upserted", ...thread("before", name) } });
+          for (const seq of [2, 3]) {
+            send({
+              seq,
+              event: { type: "item_completed", thread_id: "t_1", item: null },
+            } as unknown as EventEnvelope);
+          }
+          send({ seq: 4, event: { type: "thread_upserted", ...thread("after", name) } });
+        }
+      }
+      store.flushEvents();
+      const state = store.getState();
+      for (const slice of [state, state.elsewhere[LAPTOP]]) {
+        expect(slice?.threads.before).toBeDefined();
+        expect(slice?.threads.after).toBeDefined();
+      }
+      expect(log.mock.calls).toEqual(Array(2).fill(["Failed to fold event", "item_completed", 2]));
+      expect(clientNamed("laptop").requests).toHaveLength(0);
+      await settle();
+      store.focusMachine(LAPTOP);
+      for (const name of ["local", "laptop"]) {
+        expect(
+          clientNamed(name).requests.filter((body) => body.type === "get_thread"),
+        ).toMatchObject([{ thread_id: "t_1", since_seq: 0 }]);
+      }
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("refreshes only the affected list after an unscoped fold failure", () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const app = clientNamed("laptop");
+    app.requests.length = 0;
+    try {
+      for (const send of app.handlers.event) {
+        send({ seq: 5, event: { type: "hosts_changed", hosts: null } } as unknown as EventEnvelope);
+      }
+      store.flushEvents();
+      expect(app.requests).toMatchObject([{ type: "list_threads" }]);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it("keeps another computer connected in the background with its own list", () => {
     const laptop = clientNamed("laptop");
     expect(laptop.started).toBe(1);
@@ -2312,7 +2368,7 @@ describe("each computer streams only its own open threads (ADR-114, ADR-115)", (
         throw new Error("storage refused");
       });
       upsert();
-      expect(() => store.flushEvents()).toThrow("storage refused");
+      expect(() => store.flushEvents()).not.toThrow();
       stop();
       // The next flush, of an event from the computer in front, must not
       // read the start there: the laptop's `t_new` is another thread.

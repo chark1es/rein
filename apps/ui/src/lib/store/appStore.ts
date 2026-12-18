@@ -1796,17 +1796,68 @@ export function queuedEventCountForTests(): number {
   return eventQueue.length;
 }
 
+// A bad journal entry can recur on replay. Limit both reads and diagnostics
+// per client and thread, without retaining a history of failed threads.
+const foldRepairs = new WeakMap<ReinClient, Map<ThreadId | null, number>>();
+
+function repairFold(app: ReinClient, { event, seq }: EventEnvelope): void {
+  const id =
+    typeof event === "object" &&
+    event &&
+    "thread_id" in event &&
+    typeof event.thread_id === "string"
+      ? event.thread_id
+      : null;
+  const recent = foldRepairs.get(app) ?? new Map<ThreadId | null, number>();
+  const now = Date.now();
+  for (const [key, at] of recent) {
+    if (now - at >= 60_000) recent.delete(key);
+  }
+  if (recent.has(id) || recent.size >= 64) return;
+  recent.set(id, now);
+  foldRepairs.set(app, recent);
+  console.error(
+    "Failed to fold event",
+    typeof event?.type === "string" ? event.type : "unknown",
+    typeof seq === "number" ? seq : null,
+  );
+  if (app === client) {
+    if (id) void loadThread(id, 0, { fresh: true });
+    else void loadThreads();
+    return;
+  }
+  const key = clientKeys.get(app);
+  if (key === undefined) return;
+  const entry = background.get(key);
+  if (entry?.client !== app) return;
+  // Only the front can load a transcript. Read it whole on the next focus,
+  // even for older daemons that do not support watch_threads.
+  if (!id) void listBackground(key, app);
+  else if (!entry.reread.includes(id)) entry.reread.push(id);
+}
+
 /** Exposed for tests and for the pause/resume path. */
 export function flushEvents(): void {
   if (eventQueue.length === 0) return;
   const batch = eventQueue.splice(0, eventQueue.length);
   const before = getState();
   let next = before;
+  const failed = new Map<EventEnvelope, ReinClient>();
+  function fold(state: AppState, envelope: EventEnvelope, source: ReinClient | null): AppState {
+    const mark = adoptedStarts.length;
+    try {
+      return applyEvent(state, envelope);
+    } catch {
+      adoptedStarts.length = mark;
+      if (source) failed.set(envelope, source);
+      return state;
+    }
+  }
   for (const { envelope, app } of batch) {
     // An event belongs to the computer whose connection sent it, whichever
     // one is in front by the time it is applied (ADR-115).
     if (app === null || app === client) {
-      next = applyEvent(next, envelope);
+      next = fold(next, envelope, app ?? client);
       continue;
     }
     const key = clientKeys.get(app);
@@ -1817,25 +1868,26 @@ export function flushEvents(): void {
     let applied: AppState;
     foldingFor = key;
     try {
-      applied = applyEvent(composed, envelope);
+      applied = fold(composed, envelope, app);
     } finally {
       foldingFor = null;
       // A start adopted on a computer in the back is read on that computer,
-      // once it is in front, never on the front's by the same id: even when
-      // the fold threw after adopting it, so the next flush can't read it
-      // from the front.
+      // once it is in front, never on the front's by the same id.
       for (const threadId of adoptedStarts.splice(mark)) rereadInFront(key, threadId);
     }
     if (applied === composed) continue;
     next = { ...next, elsewhere: { ...next.elsewhere, [key]: sliceOf(applied) } };
   }
+  if (next !== before) setState(next);
+  // Reads write to the store, so start them only after committing the batch.
+  for (const [envelope, source] of failed) repairFold(source, envelope);
   if (next === before) return;
-  setState(next);
   for (const threadId of adoptedStarts.splice(0)) void loadThread(threadId, 0, { fresh: true });
   if (routePath(before.ui.route) !== routePath(next.ui.route)) replaceRoute(next.ui.route);
   // The summary only counts the queue; it never carries the rows, because a
   // full queue can be larger than a paired transport's frame.
   for (const { envelope, app } of batch) {
+    if (failed.has(envelope)) continue;
     if ((app === null || app === client) && envelope.event.type === "thread_upserted") {
       syncQueueWithSummary(envelope.event);
     }
