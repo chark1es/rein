@@ -12615,7 +12615,9 @@ impl ThreadManager {
                 // also have claimed a turn on it since the inspection, and that
                 // turn now owns the session: the restart waits for its next
                 // session start instead.
-                record.detach_restart_session(generation)
+                let detached = record.detach_restart_session(generation);
+                self.inner.flush_dropped_approvals(&mut record).await;
+                detached
             };
             let Some(session) = detached else {
                 continue;
@@ -15849,10 +15851,10 @@ impl ThreadManager {
                 // background task the turn left running too): their stopped
                 // records are written now, or the journal would leave them
                 // working for the next start and every reader.
-                if !record.native_orphans.is_empty()
+                if (!record.native_orphans.is_empty() || !record.dropped_approvals.is_empty())
                     && let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await
                 {
-                    tracing::warn!(%thread_id, %error, "could not record subagents a stop ended");
+                    tracing::warn!(%thread_id, %error, "could not record session cleanup during shutdown");
                 }
                 (thread_id, sessions)
             };
@@ -17181,6 +17183,17 @@ impl Inner {
     ) -> Result<(ThreadSummary, u64), ManagerError> {
         self.commit_emit(record, domain, wire, None, None, || async { Ok(()) })
             .await
+    }
+
+    /// A detach without a settlement or another append must still take
+    /// down the cards on every client. A failed append keeps the ids for
+    /// the next tick or event to retry.
+    async fn flush_dropped_approvals(&self, record: &mut ThreadRecord) {
+        if !record.dropped_approvals.is_empty()
+            && let Err(error) = self.emit(record, Vec::new(), Vec::new()).await
+        {
+            tracing::warn!(%error, "could not record dropped approvals");
+        }
     }
 
     /// [`Self::emit`] for a message a provider has not accepted yet.
@@ -23782,6 +23795,9 @@ impl Inner {
                 tracing::error!(%error, "failed to record a transport failure");
             }
         }
+        if !has_turn {
+            self.flush_dropped_approvals(record).await;
+        }
         (settled, record.active.is_some())
     }
 
@@ -25887,6 +25903,8 @@ impl Inner {
             }
             let mut record = handle.lock().await;
             let now = self.now();
+            // A summary-only tick cannot carry approval resolutions.
+            self.flush_dropped_approvals(&mut record).await;
             if std::mem::take(&mut record.goal_restart_check)
                 && self.settle_goal_after_restart(&mut record, now)
                 && let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await

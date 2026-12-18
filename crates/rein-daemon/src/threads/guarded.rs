@@ -169,7 +169,10 @@ impl Inner {
                     )
                     .await
                 }
-                None => false,
+                None => {
+                    self.flush_dropped_approvals(&mut record).await;
+                    false
+                }
             };
             (settled, detached.or(dying), owned, thread_id)
         };

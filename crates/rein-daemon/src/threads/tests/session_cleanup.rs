@@ -291,6 +291,112 @@ async fn a_detached_session_drops_its_approvals_on_the_next_append() {
     manager.shutdown().await;
 }
 
+enum IdleExit {
+    Restart,
+    StreamEnd,
+    Panic,
+}
+
+#[tokio::test]
+async fn restarting_an_idle_session_resolves_its_background_approval_immediately() {
+    check_idle_exit(IdleExit::Restart).await;
+}
+
+#[tokio::test]
+async fn an_idle_stream_end_resolves_its_background_approval() {
+    check_idle_exit(IdleExit::StreamEnd).await;
+}
+
+#[tokio::test]
+async fn an_idle_pump_panic_resolves_its_background_approval() {
+    check_idle_exit(IdleExit::Panic).await;
+}
+
+async fn check_idle_exit(exit: IdleExit) {
+    let (harness, injector) = FakeHarness::with_events(Vec::new()).with_event_injector();
+    let (harness, stream_end) = harness.with_stream_end_gate();
+    let (manager, mut events, thread_id, turn_id, handle, _workspace) =
+        running_thread(harness).await;
+    injector.emit(HarnessEvent::ApprovalRequested {
+        approval_id: "background".into(),
+        kind: ApprovalKind::Command,
+        prompt: "run the tests?".into(),
+        options: Vec::new(),
+        native_subagent: Some("task-1".into()),
+        questions: Vec::new(),
+    });
+    let cue = approval_cue(&handle, "background").await;
+    injector.emit(HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        usage: Usage::default(),
+    });
+    until_completed(&mut events, &turn_id).await;
+    assert!(handle.lock().await.pending_approvals.contains_key(&cue));
+    match exit {
+        IdleExit::Restart => {
+            let restarted = manager.restart_sessions(&[HarnessKind::ClaudeCode]).await;
+            assert_eq!(
+                restarted.restarted.as_slice(),
+                std::slice::from_ref(&thread_id)
+            );
+        }
+        IdleExit::StreamEnd => stream_end.release(),
+        IdleExit::Panic => injector.emit(HarnessEvent::TextDelta {
+            text: guarded::TEST_PANIC_MARKER.into(),
+        }),
+    }
+    // No subsequent switch or rename to publish a stranded resolution.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(next_event(&mut events).await.event,
+                Event::ApprovalResolved { approval_id, .. } if approval_id == cue)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the idle session resolved its approval");
+    assert!(handle.lock().await.pending_approvals.is_empty());
+    let replay = manager
+        .inner
+        .journal
+        .read_wire_since(&thread_id, 0)
+        .await
+        .expect("replay");
+    assert!(replay.iter().any(|row| matches!(
+        &row.event, Event::ApprovalResolved { approval_id, .. } if approval_id == &cue
+    )));
+    manager.shutdown().await;
+}
+
+/// Even if the detach's own append fails, a quiet thread needs no
+/// further user action to clear the card.
+#[tokio::test]
+async fn a_tick_retries_a_detached_sessions_failed_resolution() {
+    let (harness, injector) = FakeHarness::with_events(Vec::new()).with_event_injector();
+    let (manager, mut events, _thread_id, turn_id, handle, _workspace) =
+        running_thread(harness).await;
+    injector.emit(HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        usage: Usage::default(),
+    });
+    until_completed(&mut events, &turn_id).await;
+    injector.emit(approval("retry", ApprovalKind::Question));
+    let cue = approval_cue(&handle, "retry").await;
+    manager.fail_next_append("temporary failure");
+    manager.restart_sessions(&[HarnessKind::ClaudeCode]).await;
+    assert_eq!(handle.lock().await.dropped_approvals.len(), 1);
+    manager.inner.tick().await;
+    assert!(handle.lock().await.dropped_approvals.is_empty());
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).any(|row| matches!(
+            row.event, Event::ApprovalResolved { approval_id, .. } if approval_id == cue
+        ))
+    );
+    manager.shutdown().await;
+}
+
 /// A turn that settles while its own approval is still up (the provider
 /// failed the turn without withdrawing it) takes the approval with it, even
 /// though the session lives on.
