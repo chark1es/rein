@@ -383,9 +383,14 @@ export function ThreadHeader({
             <button
               type="button"
               className="q-btn secondary q-th-stop"
-              disabled={stopping}
+              // aria-disabled, not disabled: the tooltip still reaches a
+              // keyboard user while the stop is in flight.
+              aria-disabled={stopping || undefined}
               aria-label={stopLabel}
-              onClick={() => void interruptThread(summary.thread_id)}
+              onClick={() => {
+                if (stopping) return;
+                void interruptThread(summary.thread_id);
+              }}
             >
               <SquareIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
               <span className="q-clabel">{stopLabel}</span>
