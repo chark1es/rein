@@ -2272,7 +2272,7 @@ export class ReinClient {
     if (this.transportRtt) this.latencyAt = Date.now();
     this.patchSnapshot({
       transport: active?.kind ?? "encrypted",
-      latencyMs: active?.rtt_ms ?? null,
+      latencyMs: active?.rtt_ms == null ? null : Math.round(active.rtt_ms),
     });
     // A transport that keeps its session while every path is down reports
     // `degraded` (ADR-091): the link is down even though the socket is not
@@ -2315,7 +2315,6 @@ export class ReinClient {
     // PTY chunks and blob chunks can arrive thousands of times a second; they
     // never change connection state, so only touch the activity timestamp.
     this.lastInboundAt = Date.now();
-    this.patchSnapshot({ lastEventAt: this.lastInboundAt });
     emit(this.binaryListeners, data);
   }
 
@@ -2365,7 +2364,6 @@ export class ReinClient {
   private handleMessage(data: string): void {
     this.lastInboundAt = Date.now();
     if (this.receiveChunk(data)) return;
-    this.patchSnapshot({ lastEventAt: this.lastInboundAt });
 
     let frame: ServerFrame;
     try {

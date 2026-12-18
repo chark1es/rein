@@ -5,6 +5,8 @@ import { Profiler } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Sidebar } from "@/components/shell/Sidebar";
 import type { Event, ThreadSummary } from "@/gen";
+import { ReinClient } from "@/lib/client/client";
+import type { TransportHandlers } from "@/lib/client/types";
 import { ensureNamespaces } from "@/lib/i18n";
 import { applyEvent, getState, store, useApp } from "@/lib/store/appStore";
 import { createThreadLog, foldEvents } from "@/lib/store/projection";
@@ -114,6 +116,22 @@ describe("streaming render budget", () => {
       ui: { ...getState().ui, route: { kind: "thread", threadId: "a" } },
     });
 
+    // Use the transport callbacks too. A status publication bypasses the
+    // store's batched fold and used to redraw the sidebar on every frame.
+    let socket: TransportHandlers;
+    const client = new ReinClient({
+      transportFactory: () => ({
+        kind: "mock",
+        connect(handlers) {
+          socket = handlers;
+        },
+        send() {},
+        close() {},
+      }),
+    });
+    client.start();
+    client.onStatus((connection) => store.setState({ ...getState(), connection }));
+    client.onEvent(({ event }) => deliver(event));
     let sidebarCommits = 0;
     render(
       <>
@@ -137,11 +155,22 @@ describe("streaming render budget", () => {
     drawn.length = 0;
     for (let index = 0; index < 20; index += 1) {
       act(() => {
-        deliver(delta("a", "turn_live", ` ${index}`));
+        socket.onMessage(
+          JSON.stringify({
+            kind: "event",
+            seq: index + 1,
+            event: delta("a", "turn_live", ` ${index}`),
+          }),
+        );
         deliver(delta("b", "turn_b", ` ${index}`));
       });
     }
 
+    for (let index = 0; index < 100; index++) {
+      act(() => socket.onBinary?.(new ArrayBuffer(8)));
+    }
+    cleanup();
+    client.stop();
     expect(sidebarCommits).toBe(0);
     // One redraw per token, of the live reply only (its paced reveal may show
     // a prefix): no earlier reply's body ("word0 word1 …") was drawn again.

@@ -4114,3 +4114,56 @@ describe("listener isolation", () => {
     }
   });
 });
+
+describe("connection publication budget", () => {
+  it.each([false, true])(
+    "publishes no status for 20 tokens and 100 PTY frames (background %s)",
+    async (background) => {
+      const { client, transports } = harness();
+      client.setBackground(background);
+      client.start();
+      await settle();
+      const socket = transports[0];
+      const status = vi.fn();
+      const binary = vi.fn();
+      const text = vi.fn();
+      client.onStatus(status);
+      client.onBinary(binary);
+      client.onEvent(text);
+      for (let i = 1; i <= 20; i++) {
+        socket?.emit(i, {
+          type: "message_delta",
+          thread_id: "t",
+          item_id: "i",
+          turn_id: "turn",
+          text: "a",
+        });
+      }
+      for (let i = 0; i < 100; i++) socket?.handlers?.onBinary?.(new ArrayBuffer(8));
+      expect(text).toHaveBeenCalledTimes(20);
+      expect(binary).toHaveBeenCalledTimes(100);
+      expect(status).not.toHaveBeenCalled();
+      const report = (rtt_ms: number) =>
+        socket?.handlers?.onTransportStatus?.({
+          session_id: "00",
+          state: "online",
+          active: {
+            kind: "direct",
+            endpoint: "ws://atlas",
+            state: "active",
+            rtt_ms,
+            encrypted: true,
+          },
+          candidates: [],
+          switched: false,
+          detail: null,
+          updated_at: "",
+        });
+      report(12.1);
+      report(12.4);
+      report(12.6);
+      expect(status.mock.calls.map(([snapshot]) => snapshot.latencyMs)).toEqual([12, 13]);
+      client.stop();
+    },
+  );
+});

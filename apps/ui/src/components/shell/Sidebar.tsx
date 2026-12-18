@@ -220,9 +220,16 @@ function latencyText(ms: number): string {
   return `${formatNumber(Math.round(ms))} ms`;
 }
 
+function useSidebarConnection() {
+  const status = useApp((state) => state.connection.status);
+  const transport = useApp((state) => state.connection.transport);
+  const latencyMs = useApp((state) => state.connection.latencyMs);
+  return useMemo(() => ({ status, transport, latencyMs }), [status, transport, latencyMs]);
+}
+
 function useHostRows(): HostRow[] {
   const hosts = useApp((state) => state.hosts);
-  const connection = useApp((state) => state.connection);
+  const connection = useSidebarConnection();
   const machines = useRemote((state) => state.machines);
   const signedIn = useRemote((state) => state.user !== null);
   // Every connected computer's own state (ADR-115), by signature so a thread
@@ -744,7 +751,8 @@ function ThreadsSidebar() {
   const error = useApp((state) => state.threadsError);
   const selectedId = useApp((state) => state.ui.selectedThreadId);
   const layout = useApp((state) => state.ui.layout);
-  const connection = useApp((state) => state.connection);
+  const connection = useSidebarConnection();
+  const lastConnectedAt = useApp((state) => state.connection.lastConnectedAt);
   // Said once: a blocked reason belongs to the banner (ADR-092).
   const { problem: connectionProblem } = useConnectionProblem({ effects: false });
   // A phone with no computer is not offline (ADR-083).
@@ -858,7 +866,7 @@ function ThreadsSidebar() {
       !frontAsleep &&
       sidebarSpeaksFor(connectionProblem, connection.status) ? (
         <OfflineNotice
-          connection={connection}
+          connection={{ lastConnectedAt }}
           remoteName={stored?.machineName ?? null}
           onReconnect={() => void loadThreads()}
         />
@@ -989,7 +997,7 @@ function SettingsSidebar() {
   const { t } = useTranslation(["sidebar", "common"]);
   const route = useApp((state) => state.ui.route);
   const layout = useApp((state) => state.ui.layout);
-  const connection = useApp((state) => state.connection);
+  const connection = useSidebarConnection();
   const loading = useApp((state) => state.loadingThreads);
   const rows = useHostRows();
   const mcpServers = useMcp((state) => state.servers);
