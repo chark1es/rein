@@ -1084,6 +1084,27 @@ describe("secure transport on resume (ADR-113)", () => {
 
   const answer = (socket: FakeSocket) => socket.onmessage?.({ data: new ArrayBuffer(8) });
   const added = (core: FakeCore) => core.calls.filter(([name]) => name === "add_path");
+  it("counts only packets the engine accepts on the active path, until its timeout", async () => {
+    await withSockets(async () => {
+      const { transport, core, old } = await established("test.path.fresh");
+      try {
+        expect(transport.relayOnly).toBe(false);
+        expect(transport.hasFreshPacket()).toBe(false);
+        answer(old);
+        expect(transport.hasFreshPacket()).toBe(true);
+        await vi.advanceTimersByTimeAsync(1_501);
+        expect(transport.hasFreshPacket()).toBe(false);
+        core.onReceive = () => {
+          throw new Error("bad packet");
+        };
+        answer(old);
+        expect(transport.hasFreshPacket()).toBe(false);
+      } finally {
+        transport.close();
+        vi.useRealTimers();
+      }
+    });
+  });
 
   it("ticks the core fast only while frames move, slower when quiet or hidden", async () => {
     await withSockets(async () => {
@@ -1511,7 +1532,7 @@ describe("secure transport and the relay", () => {
   for (const withConnId of [true, false]) {
     it(`fails the relay path at once when the host is offline (${withConnId ? "with" : "without"} conn_id)`, async () => {
       await withSockets(async () => {
-        const { frames, errors } = start({
+        const { frames, errors, transport } = start({
           remote: remote([{ kind: "relay", endpoint: "relay" }], `test.offline.${withConnId}`),
           mintRelayUrl: async () => "wss://relay.invalid/relay",
         });
@@ -1543,6 +1564,7 @@ describe("secure transport and the relay", () => {
         // and says why, instead of waiting out a 10 s handshake.
         expect(frames).toHaveLength(1);
         expect(frames[0]?.error?.kind).toBe("relayHostOffline");
+        expect(transport.relayOnly).toBe(true);
       });
     });
   }
@@ -1686,23 +1708,41 @@ describe("secure transport failures that name a reason", () => {
     await withSockets(async () => {
       let mints = 0;
       const { frames } = start({
-        remote: remote([{ kind: "relay", endpoint: "relay" }], "test.clear"),
+        remote: remote(
+          [
+            { kind: "direct", endpoint: "ws://192.168.1.20:47810/secure" },
+            { kind: "relay", endpoint: "relay" },
+          ],
+          "test.clear",
+        ),
         mintRelayUrl: async () => {
           mints += 1;
           return `wss://relay.invalid/relay?${mints}`;
         },
       });
-      await waitFor(() => FakeSocket.instances.length === 1);
+      await waitFor(() => FakeSocket.instances.length === 2);
       const core = cores[0] as FakeCore;
-      const first = FakeSocket.instances[0] as FakeSocket;
+      const first = FakeSocket.instances.find((socket) =>
+        socket.url.startsWith("wss:"),
+      ) as FakeSocket;
       first.accept();
       (core.callbacks.ticket as (token: string) => void)("22".repeat(32));
+      // Keep a direct candidate so the engine still owns the retry. Name
+      // the relay as last active so a stale failure would reach the client.
+      (core.callbacks.status as (json: string) => void)(
+        JSON.stringify({
+          state: "online",
+          active: { kind: "relay", endpoint: "relay" },
+          candidates: [],
+        }),
+      );
       first.onmessage?.({
         data: JSON.stringify({ type: "error", error: { code: "daemon_offline", message: "x" } }),
       });
-      (core.callbacks.redial as (index: number) => void)(0);
-      await waitFor(() => FakeSocket.instances.length === 2);
-      (FakeSocket.instances[1] as FakeSocket).accept();
+      expect(frames).toEqual([]);
+      (core.callbacks.redial as (index: number) => void)(1);
+      await waitFor(() => FakeSocket.instances.length === 3);
+      (FakeSocket.instances[2] as FakeSocket).accept();
       (core.callbacks.status as (json: string) => void)(status("offline", "grace"));
       await flush();
       expect(frames[0]?.error?.kind).toBe("noSecurePath");
@@ -1716,6 +1756,28 @@ describe("secure transport when the relay restarts", () => {
       code: 1012,
       reason: "relay_restarting",
     });
+
+  it("lets the engine retry a single offline refusal on an established relay-only session", async () => {
+    await withSockets(async () => {
+      const { frames } = start({
+        remote: remote([{ kind: "relay", endpoint: "relay" }], "test.offline-established"),
+        mintRelayUrl: async () => "wss://relay.invalid/relay",
+      });
+      await waitFor(() => FakeSocket.instances.length === 1);
+      const socket = FakeSocket.instances[0] as FakeSocket;
+      socket.accept();
+      const core = cores[0] as FakeCore;
+      (core.callbacks.ticket as (token: string) => void)("22".repeat(32));
+      socket.onmessage?.({
+        data: JSON.stringify({ type: "error", error: { code: "daemon_offline" } }),
+      });
+      (core.callbacks.redial as (index: number) => void)(0);
+      await flush();
+      expect(frames).toEqual([]);
+      expect(core.calls.some(([name]) => name === "path_closed")).toBe(true);
+      expect(FakeSocket.instances).toHaveLength(2);
+    });
+  });
 
   it("keeps an established relay-only session open, degraded, for the engine to resume", async () => {
     await withSockets(async () => {

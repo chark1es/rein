@@ -260,6 +260,44 @@ describe("the secure transport's contract, end to end (ADR-091/092)", () => {
     client.stop();
   });
 
+  it("retries daemon_offline during a restart and parks only after persistent refusals", async () => {
+    const client = relayClient("contract.restart-refused");
+    const { socket, core } = await establish(client);
+    vi.useFakeTimers();
+    try {
+      (core.callbacks.status as (json: string) => void)(status("degraded"));
+      restart(socket);
+      await flush();
+      const refuseRedial = async (delay: number) => {
+        await vi.advanceTimersByTimeAsync(delay);
+        const before = FakeSocket.instances.length;
+        (core.callbacks.redial as (index: number) => void)(0);
+        await flush();
+        expect(FakeSocket.instances).toHaveLength(before + 1);
+        const retry = FakeSocket.instances[before] as FakeSocket;
+        retry.accept();
+        retry.onmessage?.({
+          data: JSON.stringify({ type: "error", error: { code: "daemon_offline" } }),
+        });
+        await flush();
+      };
+
+      await refuseRedial(1_500);
+      expect(client.getSnapshot()).toMatchObject({ status: "degraded", nextRetryAt: null });
+      expect(core.calls).toContain("path_closed");
+      await refuseRedial(3_000);
+      expect(client.getSnapshot().nextRetryAt).toBeNull();
+      await refuseRedial(5_000);
+      expect(client.getSnapshot().nextRetryAt).toBe(Date.now() + 180_000);
+      client.wakeForPresence();
+      client.wakeForPresence();
+      await flush();
+      expect(cores).toHaveLength(2);
+    } finally {
+      client.stop();
+    }
+  });
+
   it("an expired session (1011 / sessionExpired) reconnects at once with a fresh engine", async () => {
     const client = relayClient("contract.expired");
     const { core } = await establish(client);
