@@ -3629,6 +3629,24 @@ struct PendingApproval {
     subagent_id: Option<SubagentId>,
 }
 
+impl PendingApproval {
+    /// Mirrored and remote requests follow their own session's lifecycle.
+    fn session_expired(&self, current: Option<u64>) -> bool {
+        self.forward.is_none() && self.remote.is_none() && current != Some(self.generation)
+    }
+
+    /// Only a main agent's own hand expires with the turn that raised it.
+    fn owning_turn(&self) -> Option<&TurnId> {
+        if self.forward.is_some() || self.remote.is_some() || self.native_subagent.is_some() {
+            return None;
+        }
+        match &self.owner {
+            WaitOwner::Turn(turn) => turn.as_ref(),
+            WaitOwner::Subagent(_) | WaitOwner::RemoteSubagent(_) => None,
+        }
+    }
+}
+
 /// What a hand shows another computer (ADR-157): its prompt, answers,
 /// questions and the harness subagent that asked. Made once, scrubbed, when
 /// the hand is raised (see [`Inner::shown_hand`]), so a later export never
@@ -4640,11 +4658,7 @@ impl ThreadRecord {
         let dropped: Vec<(String, ApprovalKind)> = self
             .pending_approvals
             .iter()
-            .filter(|(_, pending)| {
-                pending.forward.is_none()
-                    && pending.remote.is_none()
-                    && !current.is_some_and(|generation| pending.generation == generation)
-            })
+            .filter(|(_, pending)| pending.session_expired(current))
             .map(|(approval_id, pending)| (approval_id.clone(), pending.kind))
             .collect();
         for (approval_id, _) in &dropped {
@@ -4674,18 +4688,12 @@ impl ThreadRecord {
     /// raised, so the caller can refuse them there: an agent still blocked on
     /// one would otherwise wait for an answer nothing can send any more.
     fn drop_turn_approvals(&mut self, turn_id: &TurnId) -> Vec<String> {
-        let owner = WaitOwner::Turn(Some(turn_id.clone()));
         let live = self.session.generation();
         let mut refuse = Vec::new();
         let dropped: Vec<(String, ApprovalKind)> = self
             .pending_approvals
             .iter()
-            .filter(|(_, pending)| {
-                pending.forward.is_none()
-                    && pending.remote.is_none()
-                    && pending.native_subagent.is_none()
-                    && pending.owner == owner
-            })
+            .filter(|(_, pending)| pending.owning_turn() == Some(turn_id))
             .map(|(approval_id, pending)| {
                 if live == Some(pending.generation) {
                     refuse.push(pending.provider_id.clone());
@@ -13279,24 +13287,34 @@ impl ThreadManager {
         };
 
         match response {
-            None => {
+            None | Some(Err(_)) => {
+                // While we held the cue outside the map, its session or
+                // turn could have ended. Recheck under the same lock as
+                // both cleanup paths before offering another attempt.
                 let mut record = handle.lock().await;
-                record
-                    .pending_approvals
-                    .insert(approval_id.to_owned(), pending);
+                let expired = pending.session_expired(record.session.generation())
+                    || pending
+                        .owning_turn()
+                        .is_some_and(|turn_id| record.dispatch_for(turn_id).is_none());
+                if expired {
+                    record
+                        .dropped_approvals
+                        .push((approval_id.to_owned(), pending.kind));
+                    self.inner.flush_dropped_approvals(&mut record).await;
+                } else {
+                    record
+                        .pending_approvals
+                        .insert(approval_id.to_owned(), pending);
+                }
+                if let Some(Err(error)) = response {
+                    return Err(ManagerError::Internal(error.to_string()));
+                }
                 Err(ManagerError::Refused {
                     message: format!(
                         "the harness session on {target_thread} that asked {approval_id} is gone"
                     ),
                     hint: Some("Ask the agent again when it is running.".into()),
                 })
-            }
-            Some(Err(error)) => {
-                let mut record = handle.lock().await;
-                record
-                    .pending_approvals
-                    .insert(approval_id.to_owned(), pending);
-                Err(ManagerError::Internal(error.to_string()))
             }
             Some(Ok(())) => {
                 let mut target_record = target.lock().await;

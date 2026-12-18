@@ -397,6 +397,41 @@ async fn a_tick_retries_a_detached_sessions_failed_resolution() {
     manager.shutdown().await;
 }
 
+#[tokio::test]
+async fn an_answer_in_flight_cannot_restore_a_dead_sessions_approval() {
+    let (harness, injector) = FakeHarness::with_events(Vec::new()).with_event_injector();
+    let (manager, mut events, thread_id, turn_id, handle, _workspace) =
+        running_thread(harness).await;
+    injector.emit(approval("in-flight", ApprovalKind::Question));
+    let cue = approval_cue(&handle, "in-flight").await;
+    let pause = Arc::new(ApprovalPause::default());
+    *manager.inner.approval_pause.lock().expect("pause") = Some(Arc::clone(&pause));
+    let answer = manager.respond_approval(&thread_id, &cue, ApprovalDecision::Approve, None, None);
+    let die = async {
+        pause.removed.notified().await;
+        injector.close_transport();
+        injector.emit(HarnessEvent::TurnCompleted {
+            status: TurnStatus::Failed,
+            usage: Usage::default(),
+        });
+        until_completed(&mut events, &turn_id).await;
+        assert!(matches!(handle.lock().await.session, SessionSlot::None));
+        pause.resume.notify_one();
+    };
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(15), async { tokio::join!(answer, die) })
+            .await
+            .expect("the answer finished after session death");
+    assert!(matches!(result, Err(ManagerError::Refused { .. })));
+    assert!(handle.lock().await.pending_approvals.is_empty());
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).any(|row| matches!(
+            row.event, Event::ApprovalResolved { approval_id, .. } if approval_id == cue
+        ))
+    );
+    manager.shutdown().await;
+}
+
 /// A turn that settles while its own approval is still up (the provider
 /// failed the turn without withdrawing it) takes the approval with it, even
 /// though the session lives on.
