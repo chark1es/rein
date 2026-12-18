@@ -96,6 +96,13 @@ All notable changes to rein are recorded here. The format follows
 - **Computer names stick after a refresh or reconnect.** The hosts menu and Settings keep the
   name you saved while rein-connect catches up. You can also clear a computer's name in
   Settings → Devices to use its host name again.
+- **Agents stop when the daemon dies.** If rein crashes, is killed or is force-quit with the
+  desktop app on macOS or Linux, the agents it started stop within seconds instead of running on,
+  and a restarted rein ends any that are left before it continues their conversations, so two
+  agents never work on the same conversation and checkout. A job an agent detached is found by a
+  marker in its environment; a dev server is left alone when a session ends normally. See
+  [docs/load-warnings.md](docs/load-warnings.md#agents-stop-when-the-daemon-dies) (ADR-021,
+  ADR-202).
 
 ## 2.7.0 — 2026-12-15
 

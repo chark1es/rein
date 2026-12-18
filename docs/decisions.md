@@ -547,7 +547,17 @@ everything else stays inside the adapter.
 
 ## ADR-021: Process supervision is a first-class daemon responsibility
 
-**Status:** Proposed
+**Status:** Accepted
+
+**Amended 2026-12-18 (ADR-202).** Built as follows, which differs from the text below in three
+ways. The watcher is not a wrapper around the agent: it is a `/bin/sh` started as the agent's
+sibling inside the agent's process group, reading a pipe on its stdin, so the agent's own pid,
+argv and "binary not found" spawn error are unchanged; it is told to exit quietly when the agent
+ends normally and only signals the group on end of file (the daemon died). The 1 s `ps` sweep is
+replaced by a random `REIN_AGENT_LAUNCH` marker in each launch's environment, used when a sampled
+launch ends and by the startup sweep of ADR-202. Each agent gets `oom_score_adj` 300 (ADR-140),
+not 800, and a kernel group per launch where delegation allows (the workload budgets). The
+in-memory `ProcessSupervisor`, which nothing registered with, was removed.
 
 Every agent process is spawned into its own process group with a watchdog: a `/bin/sh` wrapper
 that traps `TERM`, holds an inherited fd-3 liveness pipe owned only by the daemon, and on daemon
@@ -14427,3 +14437,53 @@ into a WSL computer were not translated.
 - `reind --bind <addr> service install` writes the chosen `REIN_BIND` (and legacy `H4RN_BIND`) into
   the systemd unit and preserves an existing unit's bind when `--bind` is omitted, so `reind update`
   and ADR-095 remote updates probe and restart the right port automatically.
+
+## ADR-202: An agent ledger ends what a crashed daemon left running
+
+**Status:** accepted · 2026-12-18
+
+### Context
+
+On macOS, on Linux without a delegated cgroup (WSL without systemd, `reind serve` in a shell, the
+desktop sidecar) and under launchd, nothing ended an agent when the daemon died: each agent leads
+its own process group, so the parent's death does not reach it. The restarted daemon then
+continued the cut-short turn in the same native session (ADR-117), so two CLIs edited one checkout.
+T3 Code fixed the same class with a liveness-pipe watcher (#23389, #54589), an ownership ledger
+swept before recovery (#22834) and a launch marker for jobs that detach (#49350).
+
+### Decision
+
+- **Liveness watcher (Unix).** See the ADR-021 amendment: a sibling `/bin/sh` in the agent's
+  group with `PATH=/usr/bin:/bin`, `TERM` then `KILL` after 5 s on end of file, a quiet exit when
+  the daemon writes a line as the agent's handle drops.
+- **Ledger (Unix).** `<data_dir>/agent-processes/<daemon pid>-<daemon start>.json` holds the boot
+  id (Linux `boot_id`, macOS `kern.boottime`), the daemon's pid and start time, and each agent's
+  pid, start time, process group and marker. It is replaced whole through a rename, owner-only,
+  not fsynced (a daemon crash keeps the page cache; an OS crash changes the boot id). The agent
+  launcher (`rein_harness::agent_process`) records through a hook only the production `serve`
+  installs; an entry goes when the agent's handle drops; an empty list removes the file.
+- **Startup sweep.** In `DaemonBuilder::build`, holding the data folder lock and before any thread
+  is restored or continued: drop files from another boot; skip files whose owner still runs (same
+  pid and start time); otherwise `end_tree` each recorded agent whose pid still has the recorded
+  start time, and `SIGKILL` every same-user process that started after it and carries its marker;
+  wait up to 3 s; keep only the records with a process that did not go. Ownership is never
+  inferred from names or command lines.
+- **Marker.** Every Unix agent launch gets `REIN_AGENT_LAUNCH=<128 random bits>`. When a sampled
+  (non-cgroup) launch ends, same-user processes started after its leader that carry the marker are
+  ended too (`/proc/<pid>/environ`, macOS `KERN_PROCARGS2`), except one serving on a port (a
+  listening TCP socket on Linux; any socket on macOS, which has no cheap way to tell them apart),
+  so a normal session end never adds a kill of a dev server. A dead daemon's sweep spares nothing.
+- **Delegated cgroups.** A non-empty `rein-workloads` group left by an earlier run is rein's own
+  when the unit is private (`cgroup.procs` is only this daemon) and the unit's `rein-control`
+  group was empty before this daemon joined it: it is ended with `cgroup.kill` and removed deepest
+  first, instead of falling back to sampling.
+- **Windows** is unchanged: the job object's `KILL_ON_JOB_CLOSE` already covers a daemon crash.
+
+### Consequences
+
+A crashed daemon's agents stop within about 5 s on Unix (the watcher), and the next start ends any
+that escaped (the ledger), before it resumes their sessions. The extra environment variable is
+visible to tools. Each agent launch costs one small `/bin/sh` and one small file write; each
+sampled launch end costs one process-table walk. A pid can be reused between reading its start
+time and signalling it; the window is a few microseconds and the start time is read again just
+before the signal.
