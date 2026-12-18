@@ -1,9 +1,23 @@
 // @vitest-environment jsdom
-import { cleanup, render, waitFor } from "@testing-library/react";
+import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { ThreadSummary } from "@/gen";
 import { installPopupStubs } from "@/test/popups";
+
+const palette = vi.hoisted(() => ({ broken: true }));
+vi.mock("@/components/shell/lazyDialogs", async (original) => {
+  const actual = await original<typeof import("@/components/shell/lazyDialogs")>();
+  const { useApp } = await import("@/lib/store/appStore");
+  return {
+    ...actual,
+    CommandPalette: () => {
+      const open = useApp((state) => state.ui.paletteOpen);
+      if (open && palette.broken) throw new Error("palette failed");
+      return open ? <div data-testid="palette" /> : null;
+    },
+  };
+});
 
 // The sidebar is broken: one undefined read while drawing it.
 vi.mock("@/components/shell/Sidebar", async (importOriginal) => {
@@ -56,7 +70,7 @@ vi.mock("@/lib/store/appStore", async (importOriginal) => {
 });
 
 import { renderCrashCount, resetRenderHealthForTests } from "@/lib/renderHealth";
-import { getState, store } from "@/lib/store/appStore";
+import { getState, setUi, store } from "@/lib/store/appStore";
 import { createThreadLog } from "@/lib/store/projection";
 import { AppShell } from "./AppShell";
 
@@ -141,4 +155,14 @@ describe("AppShell with a region that fails to draw", () => {
     // The catch is reported, so the phone's OTA check and the logs see it.
     expect(renderCrashCount()).toBeGreaterThan(0);
   });
+});
+
+it("closes and resets a failed palette on the same route", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  const view = render(<AppShell />);
+  await act(async () => setUi({ paletteOpen: true }));
+  expect(getState().ui.paletteOpen).toBe(false);
+  palette.broken = false;
+  await act(async () => setUi({ paletteOpen: true }));
+  expect(view.getByTestId("palette")).toBeTruthy();
 });

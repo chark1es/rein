@@ -49,12 +49,16 @@ import { ThreadErrorBoundary } from "@/components/thread/ThreadErrorBoundary";
 import { Toaster } from "@/components/ui/sonner";
 import { useWindowCapture } from "@/features/capture/listener";
 import { DemoBanner } from "@/features/demo/DemoBanner";
+import { closeGuestShare, useGuest } from "@/features/guest/guestStore";
 import { ensureMcpEvents } from "@/features/mcp/store";
 import { ensureMemoryEvents } from "@/features/memory/store";
 import { InboxStart } from "@/features/newThread/InboxStart";
 import { useUnreadTabTitle } from "@/features/notifications/tabTitle";
 import { ensureProjectSync } from "@/features/projects/store";
 import { NewDeviceNotice, useOwnWait, WaitingForApproval } from "@/features/remote/DeviceApprovals";
+import { closeArrange, useArrangeOpen } from "@/features/threads/arrange";
+import { closeCustomSnooze, useCustomSnooze } from "@/features/threads/customSnooze";
+import { setRestartConfirming, useAppUpdate } from "@/features/updates/appUpdateStore";
 import { useFirstRunWelcome } from "@/features/welcome/useFirstRunWelcome";
 import { ensureWorkflowEvents } from "@/features/workflows/store";
 import { WslFallbackNotice } from "@/features/wsl/WslFallbackNotice";
@@ -64,11 +68,15 @@ import { useDesktopQuitShortcut } from "@/lib/platform/desktopShell";
 import {
   closeAddProject,
   closeLinkPullRequest,
+  closeNewThreadChooser,
+  closePalette,
+  closeShortcuts,
   getState,
   navigate,
   panelPlacement,
   setPanelWidth,
   setSidebarWidth,
+  setUi,
   useApp,
 } from "@/lib/store/appStore";
 import { activeThread } from "@/lib/thread-selection";
@@ -132,9 +140,22 @@ function PhoneIdeNotice() {
  * draw, it closes (with a toast) and the rest of the window keeps working.
  * Moving to another screen gives it another try.
  */
-function guard(region: string, resetKey: string, node: ReactNode): ReactNode {
+function guard(
+  region: string,
+  resetKey: string | boolean,
+  node: ReactNode,
+  close?: () => void,
+): ReactNode {
   return (
-    <RegionBoundary key={region} region={region} resetKey={resetKey} fallback="hidden">
+    <RegionBoundary
+      key={region}
+      region={region}
+      resetKey={resetKey}
+      fallback="hidden"
+      onFail={() => {
+        if (resetKey === true) close?.();
+      }}
+    >
       {node}
     </RegionBoundary>
   );
@@ -193,6 +214,14 @@ function ShellLayout() {
   const layout = useApp((state) => state.ui.layout);
   const threads = useApp((state) => state.threads);
   const selectedThreadId = useApp((state) => state.ui.selectedThreadId);
+  const paletteOpen = useApp((state) => state.ui.paletteOpen);
+  const chooserOpen = useApp((state) => state.ui.newThreadChooserOpen);
+  const shortcutsOpen = useApp((state) => state.ui.shortcutsOpen);
+  const unpinOpen = useApp((state) => state.ui.unpinConfirm !== null);
+  const sharing = useGuest().dialogThreadId !== null;
+  const snoozing = useCustomSnooze() !== null;
+  const arranging = useArrangeOpen();
+  const updating = useAppUpdate((view) => view.confirming);
   const linkPrOpen = useApp((state) => state.ui.linkPrOpen);
   /** The new-thread draft takes the main view, like T3 Code's draft chat. */
   const drafting = useApp((state) => state.ui.newThreadOpen);
@@ -269,23 +298,26 @@ function ShellLayout() {
   // Each dialog and sheet in its own boundary, shared by both layouts.
   const dialogs = (
     <>
-      {guard("new-thread-dialog", routeKey, <NewThreadDialog />)}
-      {guard("guest-share", routeKey, <GuestShareDialog />)}
-      {guard("command-palette", routeKey, <CommandPalette />)}
+      {guard("new-thread-dialog", chooserOpen, <NewThreadDialog />, closeNewThreadChooser)}
+      {guard("guest-share", sharing, <GuestShareDialog />, closeGuestShare)}
+      {guard("command-palette", paletteOpen, <CommandPalette />, closePalette)}
       {guard("harness-switch", routeKey, <HarnessSwitchCommand />)}
       {guard(
         "link-pull-request",
-        routeKey,
+        linkPrOpen,
         <LinkPullRequestDialog
           open={linkPrOpen}
           thread={thread ?? null}
           onClose={closeLinkPullRequest}
         />,
+        closeLinkPullRequest,
       )}
-      {guard("shortcuts", routeKey, <ShortcutsDialog />)}
-      {guard("unpin-confirm", routeKey, <UnpinConfirmDialog />)}
-      {guard("custom-snooze", routeKey, <CustomSnoozeDialog />)}
-      {guard("thread-arrangement", routeKey, <ThreadArrangementSheet />)}
+      {guard("shortcuts", shortcutsOpen, <ShortcutsDialog />, closeShortcuts)}
+      {guard("unpin-confirm", unpinOpen, <UnpinConfirmDialog />, () =>
+        setUi({ unpinConfirm: null }),
+      )}
+      {guard("custom-snooze", snoozing, <CustomSnoozeDialog />, closeCustomSnooze)}
+      {guard("thread-arrangement", arranging, <ThreadArrangementSheet />, closeArrange)}
       {guard("thread-extras", routeKey, <ThreadExtrasDialogs />)}
       {guard("project-config-review", routeKey, <ProjectConfigReviewDialog />)}
     </>
@@ -305,7 +337,9 @@ function ShellLayout() {
             {noComputer ? null : <PhoneReconnectToast />}
           </>,
         )}
-        {guard("app-update", routeKey, <AppUpdateRestartDialog />)}
+        {guard("app-update", updating, <AppUpdateRestartDialog />, () =>
+          setRestartConfirming(false),
+        )}
         {guard("mcp-approval", routeKey, <McpApprovalCard />)}
         <div className="q-ph-content flex min-h-0 flex-1 flex-col">
           <RegionBoundary region="main" resetKey={routeKey} className="q-main">
@@ -403,7 +437,9 @@ function ShellLayout() {
             <OfflineBanner beside={surface ? "surface" : "threads"} />
           </>,
         )}
-        {guard("app-update", routeKey, <AppUpdateRestartDialog />)}
+        {guard("app-update", updating, <AppUpdateRestartDialog />, () =>
+          setRestartConfirming(false),
+        )}
         {guard("mcp-approval", routeKey, <McpApprovalCard />)}
         <ShellSplit
           side="end"

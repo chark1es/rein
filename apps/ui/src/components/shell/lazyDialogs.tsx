@@ -39,6 +39,7 @@ import {
   useApp,
 } from "@/lib/store/appStore";
 import { activeThread } from "@/lib/thread-selection";
+import { RegionBoundary } from "./ErrorBoundaries";
 
 /*
  * Dialogs, sheets and overlays that are never open on first paint. Each
@@ -461,11 +462,13 @@ export function HarnessSwitchCommand() {
 
   if (!open || !thread) return null;
   return (
-    <LazyTransientOverlay
-      pane={harnessSwitchSheet}
-      props={{ summary: thread, onClose: () => setOpen(false) }}
-      onClose={() => setOpen(false)}
-    />
+    <RegionBoundary region="harness-switch-sheet" fallback="hidden" onFail={() => setOpen(false)}>
+      <LazyTransientOverlay
+        pane={harnessSwitchSheet}
+        props={{ summary: thread, onClose: () => setOpen(false) }}
+        onClose={() => setOpen(false)}
+      />
+    </RegionBoundary>
   );
 }
 
