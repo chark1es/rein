@@ -14454,22 +14454,31 @@ made the shell's logging panic.
    waits until the oldest leaves the window. A caller waiting on a start (bootstrap, a failed
    install's restart) still gives up after 3 starts in a streak and reports offline; the supervisor
    goes on. `Ready` ends the streak. Replacing a frozen leftover resets the policy first, so the
-   starts that daemon made fail are not counted against this one.
+   starts that daemon made fail are not counted against this one. Every exit of the shell's own
+   sidecar is counted; a supervisor run ends once the daemon answers, and goes on only for an exit
+   counted after the check that answered, so a start that failed before another daemon (a launch
+   agent) answered never has it poll that daemon again.
 2. **Data from a newer rein is a typed, permanent failure.** `reind` exits with code 78 when a store
    holds a migration it does not know: the journal through sqlx's `VersionMissing`, memory by reading
    `_sqlx_migrations` read-only after its open failed. The shell does not start it again (the policy
    is blocked until something resets it: a failed install's restart, or replacing a frozen leftover,
-   which starts once more and so reports the failure again if it remains) and reports `{ failure: "newer_data" }`
-   through `rein://daemon-state` and the `daemon_state` command. The view shows a toast that stays
-   until the daemon runs again. Exit code 75 (restart) and every other exit are restarted.
+   which starts once more and so reports the failure again if it remains) and reports
+   `{ failure: "newer_data" }` through `rein://daemon-state` and the `daemon_state` command. The
+   view shows a toast that stays until the daemon runs again. Exit code 75 (restart) and every
+   other exit are restarted.
 3. **The login shell's environment.** A new crate, `rein-shell-env`, runs `$SHELL -ilc` once with
    no terminal, no input, its own session and a 5 s deadline (its process group is killed past it).
    The answer is ready when the shell exits, not when its stdout closes: a background job an rc file
    started may hold the pipe, so after the exit only what is already written is read, for 200 ms.
-   One thread polls the pipe and reaps the shell, so nothing is left blocked. It reads an allow-list (`PATH`, `LANG`/`LC_*`, `SSH_AUTH_SOCK`, the CA variables
+   One thread polls the pipe and reaps the shell, so nothing is left blocked, and it reads at most
+   64 KiB between checks of the deadline and the exit, so a writer that never stops cannot hold it.
+   It reads an allow-list (`PATH`, `LANG`/`LC_*`, `SSH_AUTH_SOCK`, the CA variables
    `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`,
    `GIT_SSL_CAINFO`, and tool homes such as `HOMEBREW_PREFIX`, `NVM_DIR`, `PNPM_HOME`, `JAVA_HOME`,
-   `GH_CONFIG_DIR`) printed between marker lines, so rc output is ignored. The shell's `PATH`
+   `GH_CONFIG_DIR`) printed between marker lines, so rc output is ignored. The login shell runs one
+   helper, `/bin/sh -c '…'`, that inherits its exported variables and prints them all: the shell's
+   own `set -e`/`set -u`, `DEBUG` traps or title escapes cannot stop it or split a value, and it
+   starts on a fresh line. A value holding a NUL byte is dropped, unprinted. The shell's `PATH`
    entries go first and every existing entry stays, unless the inherited `PATH` already holds them
    all (a terminal's virtualenv or nix shell keeps its order); any other variable is set only where
    none is. The one value treated as unset is the SSH agent socket launchd gives every macOS app
