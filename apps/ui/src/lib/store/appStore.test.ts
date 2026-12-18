@@ -2415,26 +2415,39 @@ describe("the send outbox (ADR-093)", () => {
   });
 
   it("keeps an acknowledged row until the matching queue page arrives", async () => {
-    fake.request.mockResolvedValueOnce({...accepted,queued_message_id:"row"});
-    await sendMessage(threadId,"follow up");
-    expect(pending().map(row=>row.text)).toEqual(["follow up"]);
-    fake.request.mockResolvedValue({type:"thread_queue",revision:2,total:1,next_offset:1,queued:[{message_id:"row",text:"follow up"}]});
+    fake.request.mockResolvedValueOnce({ ...accepted, queued_message_id: "row" });
+    await sendMessage(threadId, "follow up");
+    expect(pending().map((row) => row.text)).toEqual(["follow up"]);
+    fake.request.mockResolvedValue({
+      type: "thread_queue",
+      revision: 2,
+      total: 1,
+      next_offset: 1,
+      queued: [{ message_id: "row", text: "follow up" }],
+    });
     await loadThreadQueue(threadId);
     expect(pending()).toEqual([]);
     expect(getState().queues[threadId]?.queued[0]?.message_id).toBe("row");
   });
 
   it("allows steers past a pending queue send while preserving steer order", async () => {
-    let done!:()=>void;
-    fake.request.mockImplementationOnce(()=>new Promise(resolve=>{done=()=>resolve(accepted)})).mockResolvedValue(accepted);
-    const first=sendMessage(threadId,"queue");
-    const one=sendMessage(threadId,"left",[],{steer:true,observedTurnId:"turn"});
-    const two=sendMessage(threadId,"right",[],{steer:true,observedTurnId:"turn"});
+    let done!: () => void;
+    fake.request
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            done = () => resolve(accepted);
+          }),
+      )
+      .mockResolvedValue(accepted);
+    const first = sendMessage(threadId, "queue");
+    const one = sendMessage(threadId, "left", [], { steer: true, observedTurnId: "turn" });
+    const two = sendMessage(threadId, "right", [], { steer: true, observedTurnId: "turn" });
     await settle();
-    const seen=sends().map(body=>body.text);
+    const seen = sends().map((body) => body.text);
     done();
-    await Promise.all([first,one,two]);
-    expect(seen).toEqual(["queue","left","right"]);
+    await Promise.all([first, one, two]);
+    expect(seen).toEqual(["queue", "left", "right"]);
   });
 
   it("sends the outbox in order", async () => {

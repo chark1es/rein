@@ -722,12 +722,18 @@ describe("every computer at once (ADR-115)", () => {
   });
 
   it("targets the background computer's observed turn on Send now", async () => {
-    const laptop=clientNamed("laptop");
-    const thread=store.getState().elsewhere[LAPTOP]?.threads.t_1;
-    if(!thread) throw new Error("missing laptop thread");
-    store.upsertThreadOn(LAPTOP,{...thread,active_turn_id:"laptop_turn"});
-    await store.sendQueuedNow(scopedThreadId(LAPTOP,"t_1"),"row");
-    expect(laptop.requests).toContainEqual(expect.objectContaining({type:"queue_message",thread_id:"t_1",action:{type:"send_now",turn_id:"laptop_turn"}}));
+    const laptop = clientNamed("laptop");
+    const thread = store.getState().elsewhere[LAPTOP]?.threads.t_1;
+    if (!thread) throw new Error("missing laptop thread");
+    store.upsertThreadOn(LAPTOP, { ...thread, active_turn_id: "laptop_turn" });
+    await store.sendQueuedNow(scopedThreadId(LAPTOP, "t_1"), "row");
+    expect(laptop.requests).toContainEqual(
+      expect.objectContaining({
+        type: "queue_message",
+        thread_id: "t_1",
+        action: { type: "send_now", turn_id: "laptop_turn" },
+      }),
+    );
   });
 
   it("sends a reply queued on a computer through it after another comes to the front", async () => {

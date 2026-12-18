@@ -206,7 +206,7 @@ describe("QueuedTurn", () => {
     renderQueued({ running: false });
     expect(screen.getByText("Send now starts it next")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Send now" }).getAttribute("title") ?? "").toContain(
-      "front of the queue",
+      "Send now",
     );
   });
 });

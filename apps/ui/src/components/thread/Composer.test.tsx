@@ -2310,7 +2310,9 @@ describe("follow-up behaviour and queued messages", () => {
 
   it("queues until the daemon says the prompt was accepted", () => {
     setFollowUpBehavior("steer");
-    render(showQueued({turn_controls:{steer_ready:false,stopping:false,queue_held:false}}));
+    render(
+      showQueued({ turn_controls: { steer_ready: false, stopping: false, queue_held: false } }),
+    );
     expect(screen.getByRole("button", { name: "Send reply" }).dataset.action).toBe("queue");
   });
 
@@ -4067,15 +4069,26 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
   });
 
   it("disables the phone Stop slot while waiting for confirmation", () => {
-    const view=renderComposer({...runningTurn,turn_controls:{stopping:true,queue_held:true,steer_ready:false}});
+    const view = renderComposer({
+      ...runningTurn,
+      turn_controls: { stopping: true, queue_held: true, steer_ready: false },
+    });
     expect(sendSlot(view).disabled).toBe(true);
     expect(screen.getByText("Stopping…")).toBeTruthy();
   });
 
   it("offers Force stop only for the unresponsive turn", () => {
-    renderComposer({...runningTurn,turn_controls:{stopping:true,queue_held:true,steer_ready:false,force_stop:"stop:turn"}});
+    renderComposer({
+      ...runningTurn,
+      turn_controls: {
+        stopping: true,
+        queue_held: true,
+        steer_ready: false,
+        force_stop: "stop:turn",
+      },
+    });
     expect(screen.getByText("Agent not responding to Stop")).toBeTruthy();
-    expect(screen.getByRole("button",{name:"Force stop"})).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Force stop" })).toBeTruthy();
   });
 
   it("turns the slot back into Queue or Steer once there is text", () => {
