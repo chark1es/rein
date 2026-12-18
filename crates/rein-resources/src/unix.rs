@@ -75,21 +75,36 @@ pub(super) fn capacity() -> io::Result<Limits> {
     Ok(limits)
 }
 
-/// Whether a previous run's workload group may be cleared, given the
-/// `cgroup.procs` of the unit's control group before this daemon joined it:
-/// only when no earlier daemon still sits there.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn may_reclaim(earlier_daemon: &str) -> bool {
-    earlier_daemon.trim().is_empty()
-}
-
-/// Ends every process in a previous run's workload group and its children
-/// (`cgroup.kill` reaches the whole subtree), then removes the groups.
+/// Empty cgroups can be removed even while the old watcher is sleeping.
+/// Only a populated subtree needs a signal. Check the *existing* control
+/// group before creating it or moving this daemon into it.
 #[cfg(target_os = "linux")]
-fn reclaim(workloads: &std::path::Path) -> io::Result<()> {
-    if workloads.join("cgroup.kill").exists() {
-        fs::write(workloads.join("cgroup.kill"), "1")?;
+fn clear_previous(
+    workloads: &std::path::Path,
+    control: &std::path::Path,
+    wait: std::time::Duration,
+) -> io::Result<()> {
+    match remove_groups(workloads) {
+        Ok(()) => return Ok(()),
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EBUSY | libc::ENOTEMPTY)) => {}
+        Err(error) => return Err(error),
     }
+
+    // A dead daemon's sibling watcher and its sleep inherit rein-control.
+    // Give them time to finish TERM/KILL before falling back to sampling.
+    let deadline = std::time::Instant::now() + wait;
+    while !fs::read_to_string(control.join("cgroup.procs"))?
+        .trim()
+        .is_empty()
+    {
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::other(
+                "processes from an earlier run still sit in rein-control",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    fs::write(workloads.join("cgroup.kill"), "1")?;
     // A killed task takes a moment to leave its group.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
@@ -183,35 +198,18 @@ impl Group {
             return Err(io::Error::other("shared cgroup"));
         }
         let control = parent.join("rein-control");
-        // Read before this daemon joins it: a daemon from an earlier run that
-        // still lives sits there, and what it started is its own.
-        let earlier_daemon = fs::read_to_string(control.join("cgroup.procs")).unwrap_or_default();
+        let workloads = parent.join("rein-workloads");
+        if workloads.try_exists()? {
+            clear_previous(&workloads, &control, std::time::Duration::from_secs(7)).inspect_err(
+                |error| {
+                    tracing::error!(target: "rein_daemon::resources", %error,
+                        "cannot reclaim the previous workload cgroup, falling back to sampling");
+                },
+            )?;
+        }
         fs::create_dir_all(&control)?;
         fs::write(control.join("cgroup.procs"), "0")?;
         fs::write(parent.join("cgroup.subtree_control"), "+cpu +memory")?;
-        let workloads = parent.join("rein-workloads");
-        // A previous daemon may have died before dropping the device group,
-        // leaving its family and leaf groups and maybe agents that outlived
-        // it. This unit is private to rein (checked above), so when no
-        // earlier daemon is still in it, that group is rein's own: end what
-        // runs there and remove it, rather than running unbounded on
-        // sampling next to agents that should be gone (ADR-202). With an
-        // earlier daemon still there, never touch it.
-        if workloads.exists() && fs::remove_dir(&workloads).is_err() {
-            let reclaimed = if may_reclaim(&earlier_daemon) {
-                reclaim(&workloads)
-            } else {
-                Err(io::Error::other(
-                    "an earlier daemon still runs in this unit",
-                ))
-            };
-            reclaimed.inspect_err(|error| {
-                tracing::error!(target: "rein_daemon::resources", %error,
-                    "cannot reclaim the previous workload cgroup, falling back to sampling");
-            })?;
-            tracing::warn!(target: "rein_daemon::resources",
-                "ended and removed the workload cgroup a previous daemon left behind");
-        }
         Self::create(workloads, Some(budget.device))
     }
 
@@ -435,13 +433,60 @@ mod tests {
         (tree, child, line.trim().parse().unwrap())
     }
 
-    /// A previous run's group is cleared only when no earlier daemon still
-    /// sits in the unit's control group.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn only_an_ownerless_previous_workload_group_is_reclaimed() {
-        assert!(may_reclaim(""));
-        assert!(may_reclaim("\n"));
-        assert!(!may_reclaim("4242\n"));
+    fn reclaim_needs_an_existing_readable_empty_control_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = dir.path().join("rein-control");
+        let members = control.join("cgroup.procs");
+        let workloads = dir.path().join("rein-workloads");
+        fs::create_dir(&workloads).unwrap();
+        let kill = workloads.join("cgroup.kill");
+        fs::write(&kill, "").unwrap();
+        let attempt = || clear_previous(&workloads, &control, std::time::Duration::ZERO);
+        assert!(attempt().is_err());
+        assert!(!control.exists());
+        fs::create_dir_all(&members).unwrap(); // EISDIR even when running as root
+        assert!(attempt().is_err());
+        fs::remove_dir(&members).unwrap();
+        fs::write(&members, "1234\n").unwrap();
+        assert!(attempt().is_err());
+        assert_eq!(fs::read_to_string(&kill).unwrap(), "");
+        fs::write(&members, "").unwrap();
+        // Unlike cgroupfs the fixture's control file survives rmdir.
+        assert!(attempt().is_err());
+        assert_eq!(fs::read_to_string(&kill).unwrap(), "1");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_restart_can_reclaim_while_the_previous_watcher_is_exiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = dir.path().join("rein-control");
+        fs::create_dir(&control).unwrap();
+        let members = control.join("cgroup.procs");
+        fs::write(&members, "1234\n").unwrap();
+        let workloads = dir.path().join("rein-workloads");
+        fs::create_dir_all(workloads.join("1/2")).unwrap();
+        // Empty directories need no signal or wait.
+        clear_previous(&workloads, &control, std::time::Duration::ZERO).unwrap();
+        fs::create_dir(&workloads).unwrap();
+        let kill = workloads.join("cgroup.kill");
+        fs::write(&kill, "").unwrap();
+        let watcher = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(fs::read_to_string(&kill).unwrap(), "");
+            fs::write(members, "").unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while fs::read_to_string(&kill).unwrap() != "1" {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            fs::remove_file(kill).unwrap();
+        });
+        clear_previous(&workloads, &control, std::time::Duration::from_secs(5)).unwrap();
+        watcher.join().unwrap();
+        assert!(!workloads.exists());
     }
 
     /// The family and leaf groups a dead daemon left are removed deepest
