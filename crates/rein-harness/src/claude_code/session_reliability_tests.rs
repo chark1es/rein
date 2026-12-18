@@ -135,6 +135,16 @@ sleep 30"#,
     assert!(errors[0].0.contains("100 lines"), "{errors:?}");
     assert!(!errors[0].0.contains("hello"), "no payload in the row");
     assert!(!errors[0].1);
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            HarnessEvent::TransportClosed {
+                kind: TransportCloseKind::Exit,
+                ..
+            }
+        )),
+        "the supervisor still reports the failed exit after a read failure: {events:?}"
+    );
     session.shutdown().await.expect("shutdown");
 }
 
@@ -258,4 +268,42 @@ async fn a_full_queue_waits_for_the_writer_or_fails_the_session() {
     assert!(start.elapsed() >= CONTROL_TIMEOUT);
     drop(receiver);
     assert!(!send_auto_answer(&stdin, &reply).await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_undeliverable_control_reply_preserves_parsed_events_before_close() {
+    let (tx, mut rx) = mpsc::channel(2);
+    let (stdin, reader) = mpsc::channel(1);
+    drop(reader);
+    let close = SessionClose {
+        pid: 0,
+        shutting_down: Arc::new(AtomicBool::new(false)),
+    };
+    let mut parser = ClaudeStreamParser::new();
+    let mut events = parser.push_line(r#"{"type":"system","subtype":"init","session_id":"s"}"#);
+    parser.push_line(
+        r#"{"type":"control_request","request_id":"q","request":{"subtype":"elicitation"}}"#,
+    );
+    assert!(
+        !close
+            .answer_controls(
+                &stdin.downgrade(),
+                parser.take_auto_answers(),
+                &tx,
+                &mut events
+            )
+            .await
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(HarnessEvent::SessionStarted { .. })
+    ));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(HarnessEvent::TransportClosed {
+            kind: TransportCloseKind::Write,
+            ..
+        })
+    ));
 }

@@ -445,6 +445,7 @@ impl Harness for ClaudeCodeHarness {
         let shared = Arc::new(Mutex::new(SharedState::new()));
         let stderr_ring = StderrRing::new();
         let shutting_down = Arc::new(AtomicBool::new(false));
+        let deliberate_shutdown = Arc::new(AtomicBool::new(false));
         let interrupt_requested = Arc::new(AtomicBool::new(false));
 
         let close = SessionClose {
@@ -464,8 +465,12 @@ impl Harness for ClaudeCodeHarness {
         // open. The stream then ends once stdout closes and the process is
         // reaped, so the daemon settles a turn whose CLI is gone.
         let writer = spawn_stdin_writer(stdin, stdin_rx, events_tx.downgrade(), close);
-        let supervisor =
-            spawn_supervisor(child, stderr_ring.clone(), shutting_down.clone(), events_tx);
+        let supervisor = spawn_supervisor(
+            child,
+            stderr_ring.clone(),
+            deliberate_shutdown.clone(),
+            events_tx,
+        );
 
         Ok(Box::new(ClaudeCodeSession {
             kind: self.kind(),
@@ -475,6 +480,7 @@ impl Harness for ClaudeCodeHarness {
             writer: Some(writer),
             pid,
             shutting_down,
+            deliberate_shutdown,
             interrupt_requested,
             stderr: stderr_ring,
             shared,
@@ -503,6 +509,7 @@ pub struct ClaudeCodeSession {
     writer: Option<tokio::task::JoinHandle<()>>,
     pid: u32,
     shutting_down: Arc<AtomicBool>,
+    deliberate_shutdown: Arc<AtomicBool>,
     interrupt_requested: Arc<AtomicBool>,
     stderr: StderrRing,
     shared: Arc<Mutex<SharedState>>,
@@ -1045,6 +1052,7 @@ impl HarnessSession for ClaudeCodeSession {
             return Ok(());
         }
         self.closed = true;
+        self.deliberate_shutdown.store(true, Ordering::SeqCst);
         self.shutting_down.store(true, Ordering::SeqCst);
 
         // Closing the stdin channel ends the writer task, which drops the
@@ -1086,6 +1094,7 @@ impl Drop for ClaudeCodeSession {
         }
         // Best effort: never leave an orphaned claude (ADR-021). The detached
         // supervisor reaps the child, so no zombie remains.
+        self.deliberate_shutdown.store(true, Ordering::SeqCst);
         self.shutting_down.store(true, Ordering::SeqCst);
         signal_group(self.pid, GroupSignal::Kill);
     }
@@ -1097,12 +1106,32 @@ impl Drop for ClaudeCodeSession {
 struct SessionClose {
     /// The CLI's process (group) id.
     pid: u32,
-    /// Set before the CLI is ended, so its exit is not reported a second
-    /// time as a crash.
+    /// The first pipe failure stops further writes. The supervisor can
+    /// still report the exit status and stderr behind that failure.
     shutting_down: Arc<AtomicBool>,
 }
 
 impl SessionClose {
+    async fn answer_controls(
+        &self,
+        stdin: &mpsc::WeakSender<Vec<u8>>,
+        answers: Vec<serde_json::Value>,
+        events_tx: &mpsc::Sender<HarnessEvent>,
+        events: &mut Vec<HarnessEvent>,
+    ) -> bool {
+        for answer in answers {
+            if !send_auto_answer(stdin, &answer).await {
+                for event in events.drain(..) {
+                    let _ = events_tx.send(event).await;
+                }
+                self.fail(events_tx, TransportCloseKind::Write,
+                    "Could not send a control reply to Claude before the connection closed or timed out.".into()).await;
+                return false;
+            }
+        }
+        true
+    }
+
     async fn fail(
         &self,
         events: &mpsc::Sender<HarnessEvent>,
@@ -1199,12 +1228,11 @@ fn spawn_stdout_reader(
                 )).await;
                 break 'read;
             }
-            for answer in parser.take_auto_answers() {
-                if !send_auto_answer(&stdin, &answer).await {
-                    close.fail(&events_tx, TransportCloseKind::Write,
-                        "Could not send a control reply to Claude before the connection closed or timed out.".into()).await;
-                    break 'read;
-                }
+            if !close
+                .answer_controls(&stdin, parser.take_auto_answers(), &events_tx, &mut events)
+                .await
+            {
+                break 'read;
             }
             let prompt_turn_started = parser.prompt_turns_started() > echoes_before;
             // A Stop that landed on a turn Claude started by itself, while a
@@ -1397,12 +1425,12 @@ fn spawn_stdin_writer(
 fn spawn_supervisor(
     mut child: crate::agent_process::Child,
     stderr: StderrRing,
-    shutting_down: Arc<AtomicBool>,
+    deliberate_shutdown: Arc<AtomicBool>,
     events_tx: mpsc::Sender<HarnessEvent>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let status = child.wait().await;
-        if !shutting_down.load(Ordering::SeqCst) {
+        if !deliberate_shutdown.load(Ordering::SeqCst) {
             let event = match &status {
                 Ok(status) if !status.success() => {
                     let tail = stderr.snapshot();
@@ -2532,6 +2560,7 @@ done
             writer: None,
             pid: 0,
             shutting_down: Arc::new(AtomicBool::new(false)),
+            deliberate_shutdown: Arc::new(AtomicBool::new(false)),
             interrupt_requested: Arc::new(AtomicBool::new(false)),
             stderr: StderrRing::new(),
             shared: Arc::new(Mutex::new(SharedState::new())),
