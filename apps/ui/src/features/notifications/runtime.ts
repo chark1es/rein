@@ -599,7 +599,7 @@ export class NotificationRuntime {
   }
 
   /** A skipped replay may omit the resolutions from the previous turn. */
-  private retainTurnApprovals(id: ThreadId, turnId: TurnId): void {
+  private retainTurnApprovals(id: ThreadId, turnId: TurnId | undefined): void {
     // A list-only draft has no request id. Its turn is the summary that queued it.
     const pending = this.queue[threadKey(id)];
     if (
@@ -820,7 +820,12 @@ export class NotificationRuntime {
       if (splitThreadId(id).machine !== key) continue;
       const summary = threads[id];
       if (summary?.agent_state === "awaiting_approval" && !summary.parent_thread_id) {
-        if (summary.active_turn_id) this.retainTurnApprovals(id, summary.active_turn_id);
+        // A subagent can keep the parent waiting after its own turn ends.
+        // An absent id only proves a turn ended if we previously knew its id.
+        const previous = this.streamed.get(id) ?? this.listed.get(id);
+        if (summary.active_turn_id || previous?.active_turn_id) {
+          this.retainTurnApprovals(id, summary.active_turn_id);
+        }
         continue;
       }
       this.approvals.delete(id);
@@ -830,16 +835,22 @@ export class NotificationRuntime {
       if (splitThreadId(id).machine !== key) continue;
       const previous = this.streamed.get(id) ?? this.listed.get(id);
       if (!previous) continue;
-      // A skipped replay can hide turn_started. Its replacement list is
-      // then the first evidence that the old turn's alert no longer applies.
-      const newTurn = summary.active_turn_id && summary.active_turn_id !== previous.active_turn_id;
-      if (newTurn && !this.memory.lastTurn(id, summary.active_turn_id)) {
+      // A skipped replay can hide the start or end of a turn.
+      const turnChanged = summary.active_turn_id !== previous.active_turn_id;
+      if (
+        turnChanged &&
+        summary.active_turn_id &&
+        !this.memory.lastTurn(id, summary.active_turn_id)
+      ) {
         this.memory.startTurn(id);
       }
       this.streamed.set(id, baselineOf(summary));
       if (summary.parent_thread_id || summary.side_chat_of) continue;
       if (summary.agent_state === "awaiting_approval") {
-        if ((newTurn || previous.agent_state !== "awaiting_approval") && !this.approvals.has(id)) {
+        if (
+          (turnChanged || previous.agent_state !== "awaiting_approval") &&
+          !this.approvals.has(id)
+        ) {
           const draft: NotificationDraft = {
             key: threadKey(id),
             kind: "approval",

@@ -561,7 +561,13 @@ describe("notification runtime wiring", () => {
     expect(h.shown.map((message) => message.body)).toEqual(["Finished: the turn is done."]);
   });
 
-  it("alerts once for a new turn waiting for approval even when the previous turn was waiting", async () => {
+  it.each([
+    ["the next turn", waitingForApproval("turn_2")],
+    [
+      "a subagent after the parent turn ends",
+      threadSummary(THREAD, { agent_state: "awaiting_approval" }),
+    ],
+  ] as const)("alerts once when %s needs approval after a gap", async (_, waiting) => {
     vi.useFakeTimers();
     const h = harness({ threads: { [THREAD]: waitingForApproval("turn_1") } });
     h.runtime.start();
@@ -571,13 +577,27 @@ describe("notification runtime wiring", () => {
 
     // Another device answered the first request. Only the list reveals the next one.
     for (const lastSyncAt of [2, 3]) {
-      refreshAfterGap(h, lastSyncAt, waitingForApproval("turn_2"));
+      refreshAfterGap(h, lastSyncAt, waiting);
       await vi.advanceTimersByTimeAsync(1_000);
       expect(h.shown.map((message) => message.body)).toEqual([
         "Wants to run: npm test",
         "Needs an approval.",
       ]);
     }
+  });
+
+  it("keeps the mirror without restoring the ended parent turn's displaced draft", async () => {
+    vi.useFakeTimers();
+    const h = harness({ threads: { [THREAD]: waitingForApproval("turn_1") } });
+    h.runtime.start();
+    h.emit(approvalRequested(THREAD));
+    h.emit({ ...approvalRequested(THREAD, "mirror"), subagent_id: "sa_1", prompt: "build" });
+    refreshAfterGap(h, 2, threadSummary(THREAD, { agent_state: "awaiting_approval" }));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.shown.map((message) => message.body)).toEqual(["Wants to run: build"]);
+    h.emit(approvalResolved(THREAD, "mirror"));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.shown).toHaveLength(1);
   });
 
   it("withdraws an ordinary approval when the next turn starts live", async () => {

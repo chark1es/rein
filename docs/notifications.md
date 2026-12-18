@@ -44,7 +44,9 @@ an error, the app uses the matching turn’s outcome when it has one. Otherwise 
 says “The turn ended.” because a stop or a limit looks the same as a failure in the list.
 A new active turn clears the previous turn’s alert history. If two consecutive turns
 both need approval, the new turn can still alert after a gap. A subagent’s request can
-stay open across turns on its parent thread and is announced only once.
+stay open across turns on its parent thread and is announced only once. If the parent
+turn ended during the gap and only a new subagent request remains, the app alerts once
+for that request even if no new parent turn has started.
 
 The first connection to a computer and a replacement journal start fresh. The first live
 list silently replaces saved rows while keeping any newer summaries the app already heard
