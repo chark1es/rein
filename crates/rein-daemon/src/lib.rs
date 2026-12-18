@@ -220,8 +220,11 @@ fn panic_summary(text: &str) -> String {
     let mut cut_short = lines.next().is_some();
     // `byte index 9 is not a char boundary; it is inside 'é' (bytes 8..10) of
     // `…``, `byte index 9 is out of bounds of `…``, `begin <= end (4 <= 2)
-    // when slicing `…``: everything from the quote on is the sliced string.
-    let line = if line.starts_with("byte index ") || line.starts_with("begin <= end") {
+    // when slicing `…``: everything from the quote on is the sliced string,
+    // and the character named after "it is" is part of it too. Newer
+    // toolchains say `end byte index 1 is not a char boundary; it is inside
+    // 'é' (bytes 0..2 of string)` and no longer quote the string.
+    let line = if line.contains("byte index ") || line.starts_with("begin <= end") {
         let end = ["; it is ", " of `", " when slicing `", "`"]
             .iter()
             .find_map(|marker| line.find(marker))
@@ -1192,7 +1195,20 @@ mod tests {
     fn a_slicing_panic_keeps_none_of_the_sliced_string() {
         let secret = ["hunter", "2-payload"].concat();
         let text = format!("é{secret}");
-        // Not a char boundary, out of bounds, and begin after end.
+        // std's own wording for each, as older toolchains wrote it.
+        let quoted = format!("`{text}`");
+        for prefix in [
+            "byte index 1 is not a char boundary; it is inside 'é' (bytes 0..2) of ",
+            "byte index 99 is out of bounds of ",
+            "begin <= end (4 <= 2) when slicing ",
+        ] {
+            let summary = super::panic_summary(&format!("{prefix}{quoted}"));
+            assert!(!summary.contains("hunter"), "{summary}");
+            assert!(!summary.contains('é'), "{summary}");
+            assert!(summary.ends_with('…'), "{summary}");
+        }
+        // And whatever this toolchain says: not a char boundary, out of
+        // bounds, and begin after end.
         for (begin, end) in [(0, 1), (0, 99), (4, 2)] {
             let caught = std::panic::catch_unwind(|| {
                 std::hint::black_box(&text[begin..end]);
@@ -1207,14 +1223,12 @@ mod tests {
                         .map(|text| (*text).to_owned())
                 })
                 .expect("a message");
-            assert!(message.contains(&secret), "std quotes it: {message}");
+            // Older toolchains quote the whole string; newer ones only name
+            // the character the index fell inside. Neither reaches the log.
             let summary = super::panic_summary(&message);
-            assert!(!summary.contains("hunter"), "{summary}");
-            assert!(!summary.contains('é'), "{summary}");
-            assert!(
-                summary.starts_with("byte index") || summary.starts_with("begin <= end"),
-                "{summary}"
-            );
+            assert!(!summary.contains("hunter"), "{message} -> {summary}");
+            assert!(!summary.contains('é'), "{message} -> {summary}");
+            assert!(!summary.is_empty(), "{message}");
         }
     }
 }
