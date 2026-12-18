@@ -1669,7 +1669,7 @@ fn epoch_value_to_utc(value: &Value) -> Option<DateTime<Utc>> {
         Value::String(text) => text.trim().parse().ok(),
         _ => None,
     }?;
-    if epoch.abs() > 100_000_000_000 {
+    if epoch.unsigned_abs() > 100_000_000_000 {
         Utc.timestamp_millis_opt(epoch).single()
     } else {
         Utc.timestamp_opt(epoch, 0).single()

@@ -525,3 +525,22 @@ fn a_truncated_result_needs_a_top_level_tag() {
         assert_eq!(parser.stray_lines_in_a_row(), 1);
     }
 }
+
+#[test]
+fn oversized_cooldowns_fail_without_a_reset() {
+    for text in [
+        "Retry-After: 9223372036854775807",
+        "Retry-After: 10000000000000",
+        "reset after 9223372036854775807s",
+        "resets in 10000000000000s",
+        "resets 4294967295pm",
+    ] {
+        let events = turn_parser().push_line(
+            &serde_json::json!({"type":"result","api_error_status":429,"result":text}).to_string(),
+        );
+        assert_eq!(limits(&events), [None], "{text}");
+        assert_eq!(statuses(&events), [TurnStatus::Failed]);
+    }
+    let events = turn_parser().push_line(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":-9223372036854775808}}"#);
+    assert_eq!(limits(&events), [None]);
+}

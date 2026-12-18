@@ -131,7 +131,7 @@ pub fn parse_reset_time(text: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>>
                 c.is_whitespace() || c == ':' || c == '=' || c == '"'
             });
             if let Some(delta) = parse_retry_after(rest) {
-                return Some(now + delta);
+                return now.checked_add_signed(delta);
             }
         }
     }
@@ -150,14 +150,14 @@ fn parse_retry_after(text: &str) -> Option<Duration> {
         return None;
     }
     if let Ok(seconds) = value.parse::<i64>() {
-        return (seconds > 0).then(|| Duration::seconds(seconds));
+        return (seconds > 0).then_some(seconds).and_then(Duration::try_seconds);
     }
     // A number followed by words that are not units ("30 to be safe") is
     // still that many seconds.
     parse_human_duration(value).or_else(|| {
         let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
         let seconds: i64 = digits.parse().ok()?;
-        (seconds > 0).then(|| Duration::seconds(seconds))
+        (seconds > 0).then_some(seconds).and_then(Duration::try_seconds)
     })
 }
 
@@ -186,13 +186,13 @@ fn parse_reset_phrase(phrase: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>>
     if let Some(rest) = lower.strip_prefix("in ")
         && let Some(delta) = parse_human_duration(rest)
     {
-        return Some(now + delta);
+        return now.checked_add_signed(delta);
     }
     // A gateway's cooldown: "(reset after 4m 6s) (last error: …)". The
     // duration ends at the closing parenthesis.
     if let Some(rest) = lower.strip_prefix("after ") {
         let duration = rest.split(')').next().unwrap_or(rest);
-        return parse_human_duration(duration).map(|delta| now + delta);
+        return parse_human_duration(duration).and_then(|delta| now.checked_add_signed(delta));
     }
 
     if let Some(absolute) = parse_iso(phrase) {
@@ -424,7 +424,7 @@ fn parse_clock(text: &str) -> Option<NaiveTime> {
             if hour == 12 {
                 12
             } else {
-                hour + 12
+                hour.checked_add(12)?
             }
         }
         _ => return None,
@@ -481,7 +481,7 @@ fn parse_human_duration(text: &str) -> Option<Duration> {
     if total_seconds == 0 {
         None
     } else {
-        Some(Duration::seconds(total_seconds))
+        Duration::try_seconds(total_seconds)
     }
 }
 
