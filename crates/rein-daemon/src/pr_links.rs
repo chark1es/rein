@@ -2716,6 +2716,7 @@ mod tests {
         checks: ForgeChecks,
         comments: ForgeCommentPage,
         error: Option<PrSourceError>,
+        checks_error: Option<PrSourceError>,
         get_pr_calls: usize,
         /// The account and number of every `get_pr` call, in order.
         get_pr_reads: Vec<(String, u32)>,
@@ -2752,6 +2753,7 @@ mod tests {
                     ),
                     comments: comments(Vec::new(), Vec::new()),
                     error: None,
+                    checks_error: None,
                     get_pr_calls: 0,
                     get_pr_reads: Vec::new(),
                     check_calls: 0,
@@ -2888,7 +2890,7 @@ mod tests {
             }
             let mut state = self.state();
             state.check_calls += 1;
-            if let Some(error) = &state.error {
+            if let Some(error) = state.checks_error.as_ref().or(state.error.as_ref()) {
                 return Err(error.clone());
             }
             Ok(state.checks.clone())
@@ -4069,14 +4071,15 @@ mod tests {
         });
         watched(&service, &sink, &thread_id).await;
 
-        // A forge read that failed (rein-forge now fails a partial check
-        // list) changes nothing and wakes nobody.
+        source.reset_calls();
         source.set(|state| {
-            state.error = Some(PrSourceError::Other("the forge returned HTTP 502".into()));
+            state.checks_error = Some(PrSourceError::Other("the forge returned HTTP 502".into()));
         });
         service.poll_once().await;
-        source.set(|state| state.error = None);
+        assert_eq!(source.check_calls(), 1);
+        source.set(|state| state.checks_error = None);
         service.poll_once().await;
+        assert_eq!(source.check_calls(), 2);
         assert!(sink.wakes().is_empty(), "{:?}", sink.wakes());
     }
 
