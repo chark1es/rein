@@ -536,7 +536,9 @@ function checksFor(repo: ForgeRepoRef, summary: ForgePrSummary): ForgeChecks {
     checks: checks.map((check) => ({
       name: check.name,
       status: check.status,
-      details_url: `https://github.com/${repo.owner}/${repo.repo}/actions/runs/${summary.number}`,
+      details_url: check.expected
+        ? null
+        : `https://github.com/${repo.owner}/${repo.repo}/actions/runs/${summary.number}`,
       description: check.status === "failure" ? "Connection leaked in afterAll" : null,
       started_at: check.expected ? null : now(-10 * 60_000),
       completed_at: check.duration === null ? null : now(-8 * 60_000),
