@@ -46,6 +46,7 @@ pub struct CodexParser {
     turn_id: Option<String>,
     tool_calls: HashMap<String, ToolMeta>,
     agent_deltas: HashSet<String>,
+    failed_servers: HashSet<String>,
     touched: Vec<String>,
     last_turn: Option<TurnReport>,
     usage: Usage,
@@ -82,6 +83,7 @@ impl CodexParser {
             turn_id: None,
             tool_calls: HashMap::new(),
             agent_deltas: HashSet::new(),
+            failed_servers: HashSet::new(),
             touched: Vec::new(),
             last_turn: None,
             usage: Usage::default(),
@@ -219,10 +221,24 @@ impl CodexParser {
             "account/rateLimits/updated" => self.on_rate_limits(params),
             "error" => self.on_error(params),
             "turn/completed" => self.on_turn_completed(params),
+            "mcpServer/startupStatus/updated" | "mcpServer/startupStatus" => {
+                // A failed optional server does not fail the turn. Keep its
+                // private error (which may include headers) out of diagnostics.
+                if params["status"] == "failed"
+                    && let Some(name) = params["name"].as_str()
+                    && self.failed_servers.insert(name.to_owned())
+                {
+                    if name == "rein" {
+                        tracing::warn!("Codex could not start the rein MCP hub");
+                    } else if let Some(server) = crate::models::stderr_summary(name) {
+                        tracing::warn!(%server, "Codex could not start an MCP server");
+                    }
+                }
+                Vec::new()
+            }
             "warning"
             | "configWarning"
             | "account/updated"
-            | "mcpServer/startupStatus/updated"
             | "remoteControl/status/changed"
             | "thread/closed" => Vec::new(),
             _ => Vec::new(),
@@ -1489,5 +1505,58 @@ mod tests {
             }]
         ));
         assert!(parser.push_line("").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tracing::span::{Attributes, Id, Record};
+
+    #[derive(Clone, Default)]
+    struct Notices(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Notices {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut text = String::new();
+            event.record(
+                &mut |_: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    text.push_str(&format!("{value:?}"));
+                },
+            );
+            self.0.lock().unwrap().push(text);
+        }
+    }
+
+    #[test]
+    fn startup_failure_is_a_notice_once_per_server() {
+        let notices = Notices::default();
+        tracing::subscriber::with_default(notices.clone(), || {
+            let mut parser = CodexParser::new();
+            for (name, status) in [
+                ("rein", "ready"),
+                ("rein", "failed"),
+                ("rein", "failed"),
+                ("other", "failed"),
+            ] {
+                let events = parser.push_value(&json!({"method":"mcpServer/startupStatus/updated","params":{"name":name,"status":status,"error":"private detail"}}));
+                assert!(events.is_empty());
+            }
+        });
+        let messages = notices.0.lock().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert!(messages[0].contains("hub") && messages[1].contains("other"));
+        assert!(!messages.join("").contains("private detail"));
     }
 }

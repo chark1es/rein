@@ -494,7 +494,8 @@ impl CodexSession {
             .await?;
         self.write_frame(json!({ "method": "initialized" })).await?;
 
-        let config = mcp_config(spec);
+        let mut config = mcp_config(spec).unwrap_or_else(|| json!({}));
+        config["mcp_optional_startup_grace_ms"] = json!(10_000);
         let mut params = json!({
             "cwd": spec.workspace,
             "approvalPolicy": approval_policy(spec.runtime_mode),
@@ -507,9 +508,7 @@ impl CodexSession {
         if spec.fast {
             params["serviceTier"] = Value::String(FAST_SERVICE_TIER.to_string());
         }
-        if let Some(config) = config {
-            params["config"] = config;
-        }
+        params["config"] = config;
         if let Some(effort) = spec
             .reasoning_effort
             .as_deref()
@@ -518,21 +517,7 @@ impl CodexSession {
         {
             // Thread creation has no top-level effort field; the config key is
             // Codex's own `model_reasoning_effort`.
-            let config = params
-                .as_object_mut()
-                .and_then(|params| params.get_mut("config"))
-                .and_then(Value::as_object_mut);
-            match config {
-                Some(config) => {
-                    config.insert(
-                        "model_reasoning_effort".into(),
-                        Value::String(effort.to_string()),
-                    );
-                }
-                None => {
-                    params["config"] = json!({ "model_reasoning_effort": effort });
-                }
-            }
+            params["config"]["model_reasoning_effort"] = json!(effort);
         }
         let (method, carries_thread_id) = thread_open_method(spec);
         if carries_thread_id
@@ -2454,6 +2439,10 @@ done
             .iter()
             .find(|frame| frame["method"] == "thread/fork")
             .expect("the fork request reached the app-server");
+        assert_eq!(
+            fork["params"]["config"]["mcp_optional_startup_grace_ms"],
+            10_000
+        );
         assert_eq!(fork["params"]["threadId"], "thread-source");
         assert_eq!(
             fork["params"]["lastTurnId"], "turn-provider-2",
