@@ -2505,6 +2505,7 @@ done
             }
         }
         assert!(completed, "the fake turn completed");
+        tokio::time::timeout(std::time::Duration::from_millis(250), session.interrupt()).await.expect("a late Stop has no target").unwrap();
         let frames = std::fs::read_to_string(&log)
             .unwrap_or_default()
             .lines()

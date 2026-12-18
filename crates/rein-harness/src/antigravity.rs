@@ -684,6 +684,35 @@ mod tests {
         let _ = session.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn steer_with_a_second_antigravity_prompt_ends_only_on_its_reply() {
+        let workspace=tempfile::tempdir().unwrap();
+        let (client,mut reader,mut writer)=acp_pair(workspace.path());
+        let agent=tokio::spawn(async move {
+            let init=next_frame(&mut reader).await;
+            send_frame(&mut writer,json!({"jsonrpc":"2.0","id":init["id"],"result":{"protocolVersion":1,"agentInfo":{"name":"Antigravity","version":"1.6.0"}}})).await;
+            let new=next_frame(&mut reader).await;
+            send_frame(&mut writer,json!({"jsonrpc":"2.0","id":new["id"],"result":{"sessionId":"s-1"}})).await;
+            let first=next_frame(&mut reader).await;
+            let next=next_frame(&mut reader).await;
+            assert_eq!(next["method"],"session/prompt");
+            for (frame,reason) in [(first,"end_turn"),(next,"max_tokens")] {
+                send_frame(&mut writer,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"stopReason":reason}})).await;
+            }
+        });
+        let mut session=crate::acp::session_start(&client,&acp_spec(workspace.path()),antigravity_policy(),workspace.path()).await.unwrap().into_session();
+        let mut events=session.events();
+        session.send(UserInput{text:"first".into(),attachments:vec![]}).await.unwrap();
+        session.steer(UserInput{text:"second".into(),attachments:vec![]}).await.unwrap();
+        agent.await.unwrap();
+        let status=tokio::time::timeout(Duration::from_secs(5),async {
+            while let Some(event)=events.next().await {if let HarnessEvent::TurnCompleted{status,..}=event{return status}}
+            panic!("no completion")
+        }).await.unwrap();
+        assert_eq!(status,TurnStatus::TokenLimit);
+        session.shutdown().await.unwrap();
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn interrupt_cancels_only_after_the_prompt_is_on_the_wire() {
         let workspace = tempfile::tempdir().expect("tempdir");

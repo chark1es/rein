@@ -1748,6 +1748,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn steer_names_an_opencode_inbox_message_and_waits_for_delivery() {
+        let (url,server)=one_request_server().await;
+        let mut session=test_session(url);
+        let parser=session.parser.clone();
+        let steer=session.steer(UserInput{text:"left".into(),attachments:vec![]});
+        let confirm=async {
+            let request=server.await.unwrap();
+            assert_eq!(request.path,"/api/session/ses_test/prompt");
+            assert_eq!(request.body["delivery"],"steer");
+            assert!(request.body["id"].as_str().unwrap().starts_with("msg_"));
+            let mut parser=lock(&parser);
+            let held=parser.push_value(&json!({"type":"session.execution.succeeded","data":{"sessionID":"ses_test"}}));
+            assert!(!held.iter().any(|event|matches!(event,HarnessEvent::TurnCompleted{..})));
+            parser.push_value(&json!({"type":"session.inbox.delivered","data":{"sessionID":"ses_test","inboxID":request.body["id"]}}));
+            let final_events=parser.push_value(&json!({"type":"session.execution.succeeded","data":{"sessionID":"ses_test"}}));
+            assert!(final_events.iter().any(|event|matches!(event,HarnessEvent::TurnCompleted{..})));
+        };
+        tokio::select! {
+            result=async {tokio::join!(steer,confirm)}=>result.0.unwrap(),
+            _=tokio::time::sleep(std::time::Duration::from_secs(3))=>panic!("no steer delivery")
+        }
+    }
+
+    #[tokio::test]
     async fn the_permission_switch_patches_the_sessions_ruleset() {
         let (base_url, server) = one_request_server().await;
         let mut session = test_session(base_url);

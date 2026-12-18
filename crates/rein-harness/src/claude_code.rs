@@ -2437,6 +2437,46 @@ done
         session.shutdown().await.expect("shutdown");
     }
 
+    // Reduced Claude Code 2.1.352 --replay-user-messages capture with a local
+    // model. The old result arrived before the second command started.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn steer_holds_the_first_claude_result_until_the_named_command_starts() {
+        use futures::StreamExt;
+        let workspace=tempfile::tempdir().unwrap();
+        let path=workspace.path().join("claude");
+        crate::test_scripts::write_script(&path,r#"#!/bin/sh
+read -r first
+printf '%s\n' '{"type":"user","isReplay":true,"uuid":"889e6a93-d458-4205-8c57-69a5b374647d","message":{"role":"user","content":"first"}}'
+read -r second
+id=$(printf '%s' "$second" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"first","user_message_uuids":["889e6a93-d458-4205-8c57-69a5b374647d"]}'
+printf '{"type":"command_lifecycle","state":"started","command_uuid":"%s"}\n' "$id"
+printf '{"type":"user","isReplay":true,"uuid":"%s","message":{"role":"user","content":"second"}}\n' "$id"
+printf '%s\n' '{"type":"assistant","message":{"model":"claude","content":[{"type":"text","text":"second answer"}]}}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"second answer"}'
+read -r more
+"#);
+        let harness=ClaudeCodeHarness::with_install(HarnessInstall{path,version:"2.1.352".into()});
+        let mut session=harness.start_session(spec(workspace.path())).await.unwrap();
+        let mut events=session.events();
+        session.send(UserInput{text:"first".into(),attachments:vec![]}).await.unwrap();
+        session.steer(UserInput{text:"second".into(),attachments:vec![]}).await.unwrap();
+        let mut reply=String::new();
+        tokio::time::timeout(std::time::Duration::from_secs(4),async {
+        while let Some(event)=events.next().await {
+            match event {
+                HarnessEvent::TurnCompleted{..}=>return,
+                HarnessEvent::TextDelta{text}=>reply.push_str(&text),
+                _=>{}
+            }
+        }
+        panic!("no result");
+        }).await.unwrap();
+        assert!(reply.contains("second answer"),"{reply}");
+        session.shutdown().await.unwrap();
+    }
+
     /// Claude's stdin is a queue of turns, so a steer written mid-turn cannot be
     /// attributed to the running turn or to the next one. The adapter refuses it
     /// instead of letting the daemon settle the wrong turn, and writes nothing.

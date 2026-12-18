@@ -28635,7 +28635,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stop_during_startup_drops_the_prompt_and_runs_the_follow_up() {
+    async fn a_stop_during_startup_holds_the_follow_up_until_send_now() {
         let workspace = tempfile::tempdir().expect("tempdir");
         let (harness, gate) = FakeHarness::new().with_start_gate();
         let (harness, sessions) = harness.with_session_count();
@@ -28675,6 +28675,8 @@ mod tests {
         assert_eq!(stopped, created.turn_id);
         assert_eq!(status, TurnStatus::Interrupted);
 
+        assert_eq!(manager.thread_queue_len(&created.thread_id).await, Some(1));
+        manager.queue_message(&created.thread_id, &queued.queued_message_id.unwrap(), QueueAction::SendNow {turn_id: None}).await.unwrap();
         // Let the session finish starting. The stopped prompt is dropped; the
         // follow-up is delivered on that one session, under its own turn id.
         gate.release();
@@ -28787,10 +28789,12 @@ mod tests {
         );
         assert_eq!(sessions.get(), 1);
 
-        manager
-            .interrupt(&created.thread_id)
-            .await
-            .expect("a stop after the prompt is on the wire is accepted");
+        let handle = manager.inner.handle(&created.thread_id).await.unwrap();
+        let session = handle.lock().await.live_session().unwrap().clone();
+        let _busy = session.lock().await;
+        tokio::time::timeout(Duration::from_secs(1),manager.interrupt(&created.thread_id)).await.expect("Stop bypasses the busy session").unwrap();
+        assert!(wait_until(|| cancels.get() == 1).await);
+        drop(_busy);
         let (turn, status) = next_turn_completion(&mut events).await;
         assert_eq!(turn, created.turn_id);
         assert_eq!(status, TurnStatus::Interrupted);
@@ -28810,6 +28814,24 @@ mod tests {
             .is_err(),
             "the turn ended exactly once"
         );
+    }
+
+    #[tokio::test]
+    async fn a_stop_deadline_leaves_the_turn_live_for_force_stop() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (harness, _gate) = FakeHarness::new().with_completion_gate();
+        let (harness, sends) = harness.with_send_count();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness.with_ignored_interrupt(), host.clone()).await;
+        let created = manager.create_thread(new_thread(host, workspace.path(), "first")).await.unwrap();
+        sends.wait_for(1).await;
+        manager.interrupt(&created.thread_id).await.unwrap();
+        let summary = || async { serde_json::to_value(manager.thread_summary(&created.thread_id).await.unwrap()).unwrap() };
+        assert_eq!(summary().await["stopping"],true);
+        tokio::time::sleep(Duration::from_millis(10100)).await;
+        let state = summary().await;
+        assert_eq!(state["stop_unresponsive"],true);
+        assert!(state["active_turn_id"].is_string());
     }
 
     /// A cancel the harness rejected without closing the session is not a
@@ -47950,6 +47972,51 @@ mod tests {
         let attempts = steers.get();
         assert!(attempts <= 1, "the harness saw the steer {attempts} times");
         manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_direct_steer_is_accepted_at_the_queue_front_once() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (harness, steers) = FakeHarness::with_events(running_script())
+            .with_kind(HarnessKind::Codex)
+            .with_steer_count();
+        let harness = harness.with_steer_rejection("turn_nope does not exist");
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mut events = manager.subscribe();
+        let mut request = new_thread(host, workspace.path(), "first");
+        request.harness = HarnessKind::Codex;
+        let created = manager.create_thread(request).await.expect("create");
+        wait_for_running_turn(&mut events).await;
+        let _queued = manager
+            .send_message(&created.thread_id, "still queued".into(), Vec::new())
+            .await
+            .expect("queue");
+        let reply=manager.send_message_with(&created.thread_id,"urgent".into(),vec![], SendMode::Steer,Some(created.turn_id.clone())).await.expect("accepted into the queue");
+        let page=manager.thread_queue(&created.thread_id,0).await.unwrap();
+        assert_eq!(page.queued[0].text,"urgent");
+        assert_eq!(reply.queued_message_id,Some(page.queued[0].message_id.clone()));
+        assert_eq!(steers.get(),1);
+    }
+
+    #[tokio::test]
+    async fn steer_readiness_refreshes_rows_waiting_at_startup() {
+        let workspace=tempfile::tempdir().unwrap();
+        let (harness,gate)=FakeHarness::with_events(running_script()).with_kind(HarnessKind::Codex).with_start_gate();
+        let host=HostId::new("host_test");
+        let manager=open_test_manager(harness,host.clone()).await;
+        let mut events=manager.subscribe();
+        let mut request=new_thread(host,workspace.path(),"first");
+        request.harness=HarnessKind::Codex;
+        let created=manager.create_thread(request).await.unwrap();
+        manager.send_message(&created.thread_id,"next".into(),vec![]).await.unwrap();
+        let before=manager.thread_queue(&created.thread_id,0).await.unwrap();
+        assert!(!before.queued[0].steerable);
+        gate.release();
+        wait_for_running_turn(&mut events).await;
+        let after=manager.thread_queue(&created.thread_id,0).await.unwrap();
+        assert!(after.revision>before.revision);
+        assert!(after.queued[0].steerable);
     }
 
     #[tokio::test]
