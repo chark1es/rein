@@ -2678,25 +2678,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_lone_keystroke_echo_is_not_held_for_more_output() {
+    async fn the_deadline_emits_a_held_echo_while_the_reader_is_blocked() {
         let session = output_session();
         let mut output = session.subscribe();
         let (reads, queue) = std::sync::mpsc::channel();
         session.start_reader(Box::new(QueuedReads(queue)));
-        reads.send(b"a".to_vec()).unwrap();
-        // The reader is now blocked waiting for more; the deadline still
-        // emits the echo.
-        let started = Instant::now();
-        let chunk = next_chunk(&mut output).await;
-        assert_eq!(chunk.data, b"a");
-        assert!(started.elapsed() < Duration::from_secs(2));
+        // Give both reads the same timestamp so scheduling cannot turn
+        // the second one into another leading edge. Leave the reader
+        // blocked on its empty queue until the deadline thread emits it.
+        let now = Instant::now();
+        session
+            .batch
+            .push_at(b"lead", now, &mut |data| session.push_output(data));
+        session
+            .batch
+            .push_at(b"a", now, &mut |_| panic!("echo was not held"));
+        assert_eq!(next_chunk(&mut output).await.data, b"lead");
+        assert_eq!(next_chunk(&mut output).await.data, b"a");
         reads.send(b"\x1b[6n".to_vec()).unwrap();
         assert_eq!(next_chunk(&mut output).await.data, b"\x1b[6n");
         reads.send(b"b".to_vec()).unwrap();
         drop(reads);
         // The end of the stream emits what is left before the exit.
         assert_eq!(next_chunk(&mut output).await.data, b"b");
-        assert_eq!(session.last_seq(), 3);
+        assert_eq!(session.last_seq(), 4);
     }
 
     #[test]
