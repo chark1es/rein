@@ -9,6 +9,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
+import { RegionBoundary } from "@/components/shell/ErrorBoundaries";
 import { PhoneApprovalSheet, PhonePanelSheet, RewindDialog } from "@/components/shell/lazyDialogs";
 import { TerminalPanel } from "@/components/shell/lazyPanes";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -190,12 +191,20 @@ export function ThreadPane({ threadId }: { threadId: string }) {
   // header stays where it is while the stream fills in.
   const sheet =
     isPhone && phonePanel && summary ? (
-      <PhonePanelSheet
-        thread={summary}
-        initialTab={phonePanel}
-        onClose={() => setPhonePanel(null)}
-        onReview={() => setApprovalSheetOpen(true)}
-      />
+      // A sheet that fails to draw closes; the conversation stays.
+      <RegionBoundary
+        region="phone-sheet"
+        resetKey={phonePanel}
+        fallback="hidden"
+        onFail={() => setPhonePanel(null)}
+      >
+        <PhonePanelSheet
+          thread={summary}
+          initialTab={phonePanel}
+          onClose={() => setPhonePanel(null)}
+          onReview={() => setApprovalSheetOpen(true)}
+        />
+      </RegionBoundary>
     ) : null;
 
   const loaded = log?.loaded ?? false;

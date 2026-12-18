@@ -76,5 +76,16 @@
   "paneLoadFailed": {
     "title": "This screen didn't load",
     "body": "Its code couldn't be fetched. You may be offline, or rein was updated after this window opened. Retry loads it again, and reloads rein if that's what it takes."
+  },
+  "crash": {
+    "appTitle": "rein hit a problem",
+    "appBody": "Something on this screen failed to draw. Your threads and drafts are safe: try again, or reload rein.",
+    "regionTitle": "This part didn’t draw",
+    "regionBody": "The rest of rein still works.",
+    "tryAgain": "Try again",
+    "reload": "Reload",
+    "copyDetails": "Copy details",
+    "copied": "Details copied",
+    "hidden": "Part of rein failed to draw and was closed."
   }
 }
