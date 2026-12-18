@@ -117,10 +117,20 @@ sleep 30"#,
     let errors: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
-            HarnessEvent::Error { message, retryable } => Some((message.clone(), *retryable)),
+            HarnessEvent::TransportClosed {
+                message,
+                retryable,
+                kind: crate::TransportCloseKind::Read,
+                ..
+            } => Some((message.clone(), *retryable)),
             _ => None,
         })
         .collect();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, HarnessEvent::Error { .. }))
+    );
     assert_eq!(errors.len(), 1, "{events:?}");
     assert!(errors[0].0.contains("100 lines"), "{errors:?}");
     assert!(!errors[0].0.contains("hello"), "no payload in the row");
@@ -207,6 +217,23 @@ exit 0"#,
     let events = drain(&mut session).await;
     assert!(
         matches!(events.as_slice(), [HarnessEvent::SessionStarted { .. }]),
+        "{events:?}"
+    );
+    session.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_exit_reports_one_transport_death() {
+    let workspace = tempfile::tempdir().unwrap();
+    let install = stray_cli(workspace.path(), "exit 7");
+    let mut session = ClaudeCodeHarness::with_install(install)
+        .start_session(spec(workspace.path(), None))
+        .await
+        .unwrap();
+    let events = drain(&mut session).await;
+    assert!(
+        matches!(events.as_slice(), [HarnessEvent::TransportClosed { kind: crate::TransportCloseKind::Exit, message, retryable:false, .. }] if message.contains("exit status: 7")),
         "{events:?}"
     );
     session.shutdown().await.unwrap();

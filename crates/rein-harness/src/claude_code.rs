@@ -82,7 +82,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{
     AttachmentRef, Harness, HarnessError, HarnessEvent, HarnessInstall, HarnessSession,
-    SessionSpec, UserInput,
+    SessionSpec, TransportCloseKind, UserInput,
 };
 
 mod background;
@@ -447,22 +447,23 @@ impl Harness for ClaudeCodeHarness {
         let shutting_down = Arc::new(AtomicBool::new(false));
         let interrupt_requested = Arc::new(AtomicBool::new(false));
 
+        let close = SessionClose {
+            pid,
+            shutting_down: shutting_down.clone(),
+        };
         spawn_stdout_reader(
             crate::worker_lines::Lines::protocol(stdout, child.workload()),
             shared.clone(),
             interrupt_requested.clone(),
             events_tx.clone(),
             stdin_tx.downgrade(),
-            StrayClose {
-                pid,
-                shutting_down: shutting_down.clone(),
-            },
+            close.clone(),
         );
         spawn_stderr_reader(stderr, stderr_ring.clone());
         // The writer only reports through the stream; it does not keep it
         // open. The stream then ends once stdout closes and the process is
         // reaped, so the daemon settles a turn whose CLI is gone.
-        let writer = spawn_stdin_writer(stdin, stdin_rx, events_tx.downgrade());
+        let writer = spawn_stdin_writer(stdin, stdin_rx, events_tx.downgrade(), close);
         let supervisor =
             spawn_supervisor(child, stderr_ring.clone(), shutting_down.clone(), events_tx);
 
@@ -1090,13 +1091,37 @@ impl Drop for ClaudeCodeSession {
     }
 }
 
-/// What the reader needs to end a CLI that stopped speaking the protocol.
-struct StrayClose {
+/// A broken pipe or unreadable stream ends the session. Tag the report so
+/// the daemon merges it with EOF and any concurrent prompt failure.
+#[derive(Clone)]
+struct SessionClose {
     /// The CLI's process (group) id.
     pid: u32,
     /// Set before the CLI is ended, so its exit is not reported a second
     /// time as a crash.
     shutting_down: Arc<AtomicBool>,
+}
+
+impl SessionClose {
+    async fn fail(
+        &self,
+        events: &mpsc::Sender<HarnessEvent>,
+        kind: TransportCloseKind,
+        message: String,
+    ) {
+        if self.shutting_down.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        signal_group(self.pid, GroupSignal::Kill);
+        let _ = events
+            .send(HarnessEvent::TransportClosed {
+                kind,
+                message,
+                retryable: false,
+                reset_at: None,
+            })
+            .await;
+    }
 }
 
 fn spawn_stdout_reader(
@@ -1105,7 +1130,7 @@ fn spawn_stdout_reader(
     interrupt_requested: Arc<AtomicBool>,
     events_tx: mpsc::Sender<HarnessEvent>,
     stdin: mpsc::WeakSender<Vec<u8>>,
-    stray: StrayClose,
+    close: SessionClose,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut parser = ClaudeStreamParser::new();
@@ -1117,11 +1142,12 @@ fn spawn_stdout_reader(
                 Ok(Some(line)) => line,
                 Ok(None) => break 'read,
                 Err(error) => {
-                    let _ = events_tx
-                        .send(HarnessEvent::Error {
-                            message: format!("failed reading claude stdout: {error}"),
-                            retryable: false,
-                        })
+                    close
+                        .fail(
+                            &events_tx,
+                            TransportCloseKind::Read,
+                            format!("failed reading claude stdout: {error}"),
+                        )
                         .await;
                     break 'read;
                 }
@@ -1159,16 +1185,9 @@ fn spawn_stdout_reader(
                 for event in events {
                     let _ = events_tx.send(event).await;
                 }
-                let _ = events_tx
-                    .send(HarnessEvent::Error {
-                        message: format!(
-                            "Claude wrote {STRAY_LINE_LIMIT} lines in a row that are not its protocol, so rein ended the session. Something on this computer may print to Claude's output (a shell wrapper or shim)."
-                        ),
-                        retryable: false,
-                    })
-                    .await;
-                stray.shutting_down.store(true, Ordering::SeqCst);
-                signal_group(stray.pid, GroupSignal::Kill);
+                close.fail(&events_tx, TransportCloseKind::Read, format!(
+                    "Claude wrote {STRAY_LINE_LIMIT} lines in a row that are not its protocol, so rein ended the session. Something on this computer may print to Claude's output (a shell wrapper or shim)."
+                )).await;
                 break 'read;
             }
             // Answers the parser decided by itself (a file change in plan
@@ -1341,30 +1360,24 @@ fn spawn_stdin_writer(
     mut stdin: tokio::process::ChildStdin,
     mut frames: mpsc::Receiver<Vec<u8>>,
     events_tx: mpsc::WeakSender<HarnessEvent>,
+    close: SessionClose,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        // A failure is reported only while the stream is still open: once
-        // it ended, the CLI is gone and the daemon already settled for it.
-        let report = |message: String| {
-            let events_tx = events_tx.upgrade();
-            async move {
-                if let Some(events_tx) = events_tx {
-                    let _ = events_tx
-                        .send(HarnessEvent::Error {
-                            message,
-                            retryable: false,
-                        })
+        while let Some(frame) = frames.recv().await {
+            let write = async {
+                stdin.write_all(&frame).await?;
+                stdin.flush().await
+            };
+            if let Err(error) = write.await {
+                if let Some(events) = events_tx.upgrade() {
+                    close
+                        .fail(
+                            &events,
+                            TransportCloseKind::Write,
+                            format!("failed writing to claude stdin: {error}"),
+                        )
                         .await;
                 }
-            }
-        };
-        while let Some(frame) = frames.recv().await {
-            if let Err(error) = stdin.write_all(&frame).await {
-                report(format!("failed writing to claude stdin: {error}")).await;
-                break;
-            }
-            if let Err(error) = stdin.flush().await {
-                report(format!("failed flushing claude stdin: {error}")).await;
                 break;
             }
         }
@@ -1389,12 +1402,16 @@ fn spawn_supervisor(
                     } else {
                         format!("claude exited with {status}: {tail}")
                     };
-                    Some(HarnessEvent::Error {
+                    Some(HarnessEvent::TransportClosed {
+                        kind: TransportCloseKind::Exit,
+                        reset_at: None,
                         message,
                         retryable: false,
                     })
                 }
-                Err(error) => Some(HarnessEvent::Error {
+                Err(error) => Some(HarnessEvent::TransportClosed {
+                    kind: TransportCloseKind::Exit,
+                    reset_at: None,
                     message: format!("failed to wait for claude: {error}"),
                     retryable: false,
                 }),
