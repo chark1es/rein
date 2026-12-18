@@ -2854,11 +2854,12 @@ export class ReinClient {
     this.retryImmediately();
   }
 
-  /** Only a parked retry can skip its delay. Preserve relay restart jitter. */
+  /** Only a retry waiting on a computer known to be offline can skip its
+   * delay, on any route. Preserve relay restart jitter. */
   wakeForPresence(): void {
-    const parked = this.relayOnly && this.relayOffline;
+    const offline = this.relayOffline;
     this.relayOffline = false;
-    if (parked && this.reconnectTimer) this.retryImmediately();
+    if (offline && this.reconnectTimer) this.retryImmediately();
   }
 
   /** The engine retries degraded paths inside its resume grace. Once the

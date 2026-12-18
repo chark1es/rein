@@ -4295,6 +4295,28 @@ describe("relay parking", () => {
     }
   });
 
+  it("wakes a computer with direct routes at once once presence says it is back", () => {
+    vi.useFakeTimers();
+    const { client, transports } = harness(() =>
+      Object.assign(new PendingTransport(), { relayOnly: false }),
+    );
+    try {
+      client.start();
+      transports[0]?.handlers?.onClose({
+        code: 1011,
+        reason: "",
+        wasClean: false,
+        error: { kind: "relayHostOffline" },
+      });
+      expect(transports).toHaveLength(1);
+      client.wakeForPresence();
+      expect(transports).toHaveLength(2);
+    } finally {
+      client.stop();
+      vi.useRealTimers();
+    }
+  });
+
   it.each([true, false])(
     "parks only a relay-only computer (%s) until presence wakes it",
     async (relayOnly) => {
