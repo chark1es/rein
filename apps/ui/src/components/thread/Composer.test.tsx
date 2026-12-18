@@ -95,6 +95,7 @@ const mock = vi.hoisted(() => {
       >(),
     editQueuedMessage: vi.fn(async () => true),
     interruptThread: vi.fn(),
+    forceStopTurn: vi.fn(),
     toggleTerminal: vi.fn(),
     toggleView: vi.fn(),
     setPanelTab: vi.fn(),
@@ -177,6 +178,7 @@ vi.mock("@/lib/store/appStore", () => ({
   editQueuedMessage: mock.editQueuedMessage,
   setUi: () => undefined,
   interruptThread: mock.interruptThread,
+  forceStopTurn: mock.forceStopTurn,
   toggleTerminal: mock.toggleTerminal,
   toggleView: mock.toggleView,
   setPanelTab: mock.setPanelTab,
@@ -484,6 +486,7 @@ beforeEach(() => {
   setFollowUpBehavior("queue");
   setMultilineEnter(false);
   mock.interruptThread.mockReset();
+  mock.forceStopTurn.mockReset();
   mock.toggleTerminal.mockReset();
   mock.toggleView.mockReset();
   mock.setPanelTab.mockReset();
@@ -4088,7 +4091,8 @@ describe("Phone thread composer like T3 Code mobile (ADR-165)", () => {
       },
     });
     expect(screen.getByText("Agent not responding to Stop")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Force stop" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Force stop" }));
+    expect(mock.forceStopTurn).toHaveBeenCalledWith(THREAD, "stop:turn");
   });
 
   it("turns the slot back into Queue or Steer once there is text", () => {
