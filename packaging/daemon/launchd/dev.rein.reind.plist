@@ -32,6 +32,11 @@
     <string>__HOME__/.local/share/rein</string>
     <key>REIN_BIND</key>
     <string>127.0.0.1:47800</string>
+    <!-- launchd starts agents without the login shell's PATH, locale, CA
+         or SSH agent variables; reind reads them from $SHELL at start and
+         keeps any value set here (ADR-220). -->
+    <key>REIN_LOGIN_SHELL_ENV</key>
+    <string>1</string>
     <!-- The same values under h4rn 1.x's names, so a daemon that reind
          update rolls back to 1.3 runs on the same folder and port. rein
          reads them only while the REIN_* ones are unset (ADR-066). -->

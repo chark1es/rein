@@ -6,7 +6,7 @@
  * clears both, so a later failure can never show an older error.
  */
 
-import type { ThreadId, TurnStatus } from "@/gen";
+import type { ThreadId, TurnId, TurnStatus } from "@/gen";
 
 import type { LastTurn } from "./logic";
 
@@ -15,7 +15,7 @@ export const ERROR_MEMORY_MS = 2 * 60_000;
 
 export class NotificationMemory {
   private readonly errors = new Map<ThreadId, { message: string; at: number }>();
-  private readonly turns = new Map<ThreadId, LastTurn>();
+  private readonly turns = new Map<ThreadId, { turnId: TurnId; outcome: LastTurn }>();
   private readonly failures = new Set<ThreadId>();
   /** Threads whose current turn reported completion on the live stream. */
   private readonly live = new Set<ThreadId>();
@@ -41,13 +41,21 @@ export class NotificationMemory {
    * wording may still describe a Done that follows, but replayed history must
    * never be the reason a notification fires.
    */
-  completeTurn(threadId: ThreadId, status: TurnStatus, at: number, live = true): void {
-    this.turns.set(threadId, { status, error: this.lastError(threadId, at) });
+  completeTurn(
+    threadId: ThreadId,
+    turnId: TurnId,
+    status: TurnStatus,
+    at: number,
+    live = true,
+  ): void {
+    this.turns.set(threadId, { turnId, outcome: { status, error: this.lastError(threadId, at) } });
     if (live) this.live.add(threadId);
   }
 
-  lastTurn(threadId: ThreadId): LastTurn | null {
-    return this.turns.get(threadId) ?? null;
+  lastTurn(threadId: ThreadId, turnId?: TurnId): LastTurn | null {
+    const turn = this.turns.get(threadId);
+    if (!turn || (turnId !== undefined && turn.turnId !== turnId)) return null;
+    return turn.outcome;
   }
 
   /** Whether a live completion for this thread's current turn is unannounced. */

@@ -1,0 +1,75 @@
+<!doctype html>
+<!--
+  Shown by the desktop shell while a window whose page keeps crashing waits
+  for its next reload (ADR-220, apps/desktop/src-tauri/src/renderer.rs). The
+  shell loads the app again on its own; this page only says so. Static, with
+  no access to the daemon, and never given the endpoint's token.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>rein</title>
+    <script src="theme-boot.js"></script>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: oklch(0.995 0.0015 260);
+        --fg: oklch(0.21 0.006 260);
+        --fg-2: oklch(0.44 0.007 260);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not(.light) {
+          --bg: oklch(0.19 0.004 260);
+          --fg: oklch(0.945 0.003 260);
+          --fg-2: oklch(0.76 0.005 260);
+        }
+      }
+      :root.dark {
+        --bg: oklch(0.19 0.004 260);
+        --fg: oklch(0.945 0.003 260);
+        --fg-2: oklch(0.76 0.005 260);
+      }
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+      }
+      body {
+        display: grid;
+        place-items: center;
+        padding: 0 16px;
+        background: var(--bg);
+        color: var(--fg);
+        font:
+          13px/1.5 ui-sans-serif,
+          system-ui,
+          -apple-system,
+          "Segoe UI",
+          sans-serif;
+        -webkit-user-select: none;
+        user-select: none;
+      }
+      main {
+        max-width: 22rem;
+        text-align: center;
+      }
+      h1 {
+        margin: 0 0 4px;
+        font-size: 13px;
+        font-weight: 600;
+      }
+      p {
+        margin: 0;
+        color: var(--fg-2);
+      }
+    </style>
+  </head>
+  <body>
+    <main role="status">
+      <h1 id="title">rein’s window stopped working</h1>
+      <p id="body">It closed unexpectedly a few times. rein reloads it on its own in a moment.</p>
+    </main>
+    <script src="recovering.js"></script>
+  </body>
+</html>

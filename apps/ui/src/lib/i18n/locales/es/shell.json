@@ -449,6 +449,7 @@
     "wantsToChange": "Quiere cambiar: {{files}}",
     "wantsToChangeFiles": "Quiere cambiar archivos.",
     "needsApproval": "Necesita una aprobación.",
+    "ended": "El turno terminó.",
     "finished": "Terminado: el turno ha acabado.",
     "failed": "Falló: {{error}}",
     "failedUnknown": "Falló: el turno terminó con un error.",
@@ -789,5 +790,9 @@
     "open": "Abrir Ajustes → Harnesses",
     "stillOutdated": "{{harness}} todavía necesita una actualización",
     "lost": "Se perdió el seguimiento de {{harness}}"
+  },
+  "localDaemon": {
+    "newerDataTitle": "rein no puede iniciarse en este equipo",
+    "newerDataBody": "Sus datos los guardó una versión más reciente de rein. Vuelve a instalar esa versión u otra más reciente y abre rein de nuevo."
   }
 }
