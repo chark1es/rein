@@ -1914,6 +1914,12 @@ fn mcp_config(spec: &SessionSpec) -> Option<Value> {
     Some(json!({ "mcp_servers.rein": server }))
 }
 
+fn model_provider(env: &BTreeMap<String, String>) -> Option<&str> {
+    env.get(ENV_MODEL_PROVIDER)
+        .map(|provider| provider.trim())
+        .filter(|provider| !provider.is_empty())
+}
+
 /// Provider overrides translated into `codex -c key=value` arguments.
 ///
 /// The provider name comes from [`ENV_MODEL_PROVIDER`]; its base URL from
@@ -1921,11 +1927,7 @@ fn mcp_config(spec: &SessionSpec) -> Option<Value> {
 /// built-in OpenAI provider is redirected with `openai_base_url`, which is the
 /// shape Codex documents.
 fn provider_arguments(env: &BTreeMap<String, String>) -> Vec<String> {
-    let provider = env
-        .get(ENV_MODEL_PROVIDER)
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|provider| !provider.is_empty());
+    let provider = model_provider(env);
     let base_url = env
         .get(ENV_BASE_URL)
         .or_else(|| env.get("OPENAI_BASE_URL"))

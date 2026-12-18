@@ -99,7 +99,9 @@ summary of any diagnostics. If Codex takes more than two minutes to initialize, 
 thread or accept a turn, rein retires that process. Your next message starts a fresh process.
 Check what ran before resending a message that Codex might have accepted.
 
-When Codex reports an expired login, run `codex login` on the computer running the thread.
+If a proxy or gateway rejects a Codex request with a 401, check the credentials for that route.
+When Codex reports an expired login on a direct connection, run `codex login` on the
+computer running the thread.
 Set `CODEX_HOME` to the directory in the error so you sign back in to the same account setup.
 
 ## Cache and refresh

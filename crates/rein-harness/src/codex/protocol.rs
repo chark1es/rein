@@ -40,6 +40,7 @@ const DIAGNOSTIC_CHARS: usize = 320;
 #[derive(Debug)]
 pub struct CodexParser {
     home: std::path::PathBuf,
+    provider_override: bool,
     session_id: Option<String>,
     model: Option<String>,
     started: bool,
@@ -67,7 +68,7 @@ struct ToolMeta {
     started_at: DateTime<Utc>,
 }
 
-fn needs_login(info: &Value, message: &str) -> bool {
+fn is_unauthorized(info: &Value, message: &str) -> bool {
     if info == "unauthorized"
         || info.as_object().is_some_and(|fields| {
             fields
@@ -96,6 +97,7 @@ impl CodexParser {
     pub fn new() -> Self {
         Self {
             home: "~/.codex".into(),
+            provider_override: false,
             session_id: None,
             model: None,
             started: false,
@@ -133,6 +135,7 @@ impl CodexParser {
         .unwrap_or_else(|_| "~/.codex".into());
         Self {
             home,
+            provider_override: super::model_provider(&spec.env_overrides).is_some(),
             ..Self::new()
         }
     }
@@ -391,8 +394,8 @@ impl CodexParser {
         retryable: bool,
     ) -> Vec<HarnessEvent> {
         let info = &error["codexErrorInfo"];
-        let login = needs_login(info, message);
-        if !login && let Some(signal) = limit::detect_limit(message, info, Utc::now()) {
+        let unauthorized = is_unauthorized(info, message);
+        if !unauthorized && let Some(signal) = limit::detect_limit(message, info, Utc::now()) {
             if self.limit_seen {
                 return Vec::new();
             }
@@ -408,17 +411,23 @@ impl CodexParser {
         }
         self.error_seen = true;
         self.state = AgentState::Error;
-        let message = if login {
-            format!(
-                "Codex sign-in failed. Run `codex login` with CODEX_HOME set to {}.",
-                self.home.display()
-            )
+        let message = if unauthorized {
+            let detail = crate::models::stderr_summary(message)
+                .unwrap_or_else(|| "Codex authentication failed.".into());
+            if self.provider_override {
+                format!("{detail} Check the provider credentials for this route.")
+            } else {
+                format!(
+                    "{detail} Run `codex login` with CODEX_HOME set to {}.",
+                    self.home.display()
+                )
+            }
         } else {
             truncate_chars(message, OUTPUT_PREVIEW_CHARS)
         };
         vec![HarnessEvent::Error {
             message,
-            retryable: retryable && !login,
+            retryable: retryable && !unauthorized,
         }]
     }
 
@@ -1713,6 +1722,39 @@ mod session_tests {
                 Some(HarnessEvent::TurnCompleted { .. })
             ));
             assert!(parser.tool_calls.is_empty());
+        }
+    }
+
+    #[test]
+    fn unauthorized_preserves_provider_detail_and_names_the_right_credentials() {
+        let detail = "401 Unauthorized: invalid API key";
+        let credential = "sensitive".repeat(3);
+        let error = json!({"message":format!("{detail} token={credential}")});
+        for provider in ["cliproxyapi", "rein-proxy_0", ""] {
+            let mut spec = crate::test_spec();
+            spec.env_overrides
+                .insert(crate::ENV_MODEL_PROVIDER.into(), provider.into());
+            for frame in [
+                json!({"method":"error","params":{"error":error}}),
+                json!({"method":"turn/completed","params":{"turn":{"status":"failed","error":error}}}),
+            ] {
+                let events = CodexParser::for_session(&spec).push_value(&frame);
+                let Some(HarnessEvent::Error {
+                    message,
+                    retryable: false,
+                }) = events.first()
+                else {
+                    panic!("unexpected events {events:?}");
+                };
+                assert!(message.contains(detail), "{message}");
+                assert!(!message.contains(&credential));
+                assert_eq!(message.contains("codex login"), provider.is_empty());
+                assert_eq!(message.contains("CODEX_HOME"), provider.is_empty());
+                assert_eq!(
+                    message.contains("provider credentials"),
+                    !provider.is_empty()
+                );
+            }
         }
     }
 
