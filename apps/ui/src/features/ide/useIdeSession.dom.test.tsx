@@ -20,6 +20,7 @@ import { ensureNamespaces } from "@/lib/i18n";
 import {
   type IdeSession,
   ideCacheForTests,
+  isDirtyTab,
   useIdeSession,
   type WorkspaceOption,
 } from "./useIdeSession";
@@ -27,7 +28,13 @@ import { IDE_WORKSPACES_FULL } from "./workspaceCache";
 
 await ensureNamespaces(["ide"]);
 
-type Request = { type: string; path?: string; against?: FsDiff["against"] };
+type Request = {
+  type: string;
+  path?: string;
+  against?: FsDiff["against"];
+  content?: string;
+  base_etag?: string | null;
+};
 
 const state = vi.hoisted(() => ({
   requests: [] as Request[],
@@ -35,6 +42,10 @@ const state = vi.hoisted(() => ({
   holds: [] as Array<{ type: string; promise: Promise<void> }>,
   /** The next request of this type fails after being recorded. */
   fail: null as { type: string; error: Error } | null,
+  /** A file's text on disk, when a test needs more than `<path>\n`. */
+  files: {} as Record<string, string>,
+  /** Daemon events the hook listens to. */
+  listeners: [] as Array<(envelope: { event: unknown }) => void>,
   branches: {
     branches: ["main", "feature"],
     default_base: "main",
@@ -85,11 +96,28 @@ vi.mock("@/lib/store/appStore", () => ({
           return { type: "fs_branches", branches: state.branches };
         case "fs_turn_changes":
           return { type: "fs_turn_changes", changes: changes() };
+        case "fs_write":
+          state.files[request.path ?? ""] = request.content ?? "";
+          return {
+            type: "fs_written",
+            result: {
+              path: request.path ?? "",
+              etag: `etag-written-${state.requests.length}`,
+              size_bytes: request.content?.length ?? 0,
+              modified_at: null,
+              conflict: null,
+            },
+          };
         default:
           throw new Error(`unexpected request ${request.type}`);
       }
     },
-    onEvent: () => () => undefined,
+    onEvent: (listener: (envelope: { event: unknown }) => void) => {
+      state.listeners.push(listener);
+      return () => {
+        state.listeners = state.listeners.filter((entry) => entry !== listener);
+      };
+    },
   }),
 }));
 
@@ -124,7 +152,7 @@ function listing(path: string): FsListing {
 }
 
 function file(path: string): FsFileContent {
-  const content = `${path}\n`;
+  const content = state.files[path] ?? `${path}\n`;
   return {
     path,
     content,
@@ -279,6 +307,8 @@ beforeEach(() => {
   state.requests = [];
   state.holds = [];
   state.fail = null;
+  state.files = {};
+  state.listeners = [];
   state.branches = { branches: ["main", "feature"], default_base: "main" };
   state.commits = {
     base: "main",
@@ -1407,5 +1437,77 @@ describe("a review left long ago comes back on return", () => {
     await waitFor(() => latest?.state.diffCommits !== null && latest?.state.diff !== null);
     expect(state.requests.map((request) => request.type)).toContain("fs_diff_commits");
     expect(latest?.state.diffSource).toBe("commit");
+  });
+});
+
+describe("a file keeps its own line endings", () => {
+  /** What the editor reports for a buffer: CodeMirror joins lines with LF. */
+  function editorText(text: string): string {
+    return text.replace(/\r\n?/g, "\n");
+  }
+
+  function tab(path: string) {
+    return latest?.state.tabs.tabs.find((entry) => entry.path === path);
+  }
+
+  async function openCrlf(content: string): Promise<void> {
+    state.files["a.ts"] = content;
+    await mount();
+    await waitFor(() => tab("a.ts")?.loading === false);
+    // The editor echoes what it loaded, as it does on every open.
+    await act(async () => latest?.setTabContent("a.ts", editorText(content)));
+  }
+
+  it("opens a CRLF file as unchanged", async () => {
+    await openCrlf("one\r\ntwo\r\n");
+    expect(tab("a.ts")?.content).toBe("one\r\ntwo\r\n");
+    expect(isDirtyTab(tab("a.ts") ?? null)).toBe(false);
+  });
+
+  it("opens a file with mixed endings as unchanged", async () => {
+    await openCrlf("one\r\ntwo\nthree\r\n");
+    expect(isDirtyTab(tab("a.ts") ?? null)).toBe(false);
+  });
+
+  it("saves an edited CRLF file with CRLF", async () => {
+    await openCrlf("one\r\ntwo\r\n");
+    await act(async () => latest?.setTabContent("a.ts", "one\ntwo!\n"));
+    expect(isDirtyTab(tab("a.ts") ?? null)).toBe(true);
+    await act(async () => {
+      await latest?.saveTab("a.ts");
+    });
+    const write = state.requests.find((request) => request.type === "fs_write");
+    expect(write?.content).toBe("one\r\ntwo!\r\n");
+    expect(isDirtyTab(tab("a.ts") ?? null)).toBe(false);
+  });
+
+  it("is unchanged again once an edit to a mixed file is undone", async () => {
+    await openCrlf("one\r\ntwo\nthree\r\n");
+    await act(async () => latest?.setTabContent("a.ts", "one\ntwo\nthree!\n"));
+    expect(isDirtyTab(tab("a.ts") ?? null)).toBe(true);
+    await act(async () => latest?.setTabContent("a.ts", "one\ntwo\nthree\n"));
+    expect(tab("a.ts")?.content).toBe("one\r\ntwo\nthree\r\n");
+    expect(isDirtyTab(tab("a.ts") ?? null)).toBe(false);
+  });
+
+  it("shows an agent's edit to an open CRLF file", async () => {
+    await openCrlf("one\r\n");
+    state.files["a.ts"] = "one\r\nagent\r\n";
+    await act(async () => {
+      for (const listener of state.listeners) {
+        listener({
+          event: {
+            type: "fs_changed",
+            workspace: workspace.path,
+            path: "a.ts",
+            change: "modified",
+            at: "2026-12-17T00:00:00Z",
+          },
+        });
+      }
+    });
+    await waitFor(() => tab("a.ts")?.content === "one\r\nagent\r\n");
+    expect(latest?.state.external["a.ts"]).toBeUndefined();
+    expect(isDirtyTab(tab("a.ts") ?? null)).toBe(false);
   });
 });

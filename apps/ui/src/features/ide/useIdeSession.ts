@@ -20,6 +20,7 @@ import { clientProto, toProtoError } from "@/lib/client/errors";
 import { retainWorkspaceWatch } from "@/lib/client/fsWatch";
 import { getClient } from "@/lib/store/appStore";
 import { conflictFromWrite, keepMineBaseEtag } from "./conflict";
+import { restoreLineEndings } from "./lineEndings";
 import { againstForScope, chooseCommit, type DiffSource, firstDiffPath } from "./sources";
 import {
   activeTab,
@@ -372,13 +373,22 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
     [setState],
   );
 
+  /**
+   * Takes the editor's text for a tab. The editor only knows `\n`; the text
+   * goes back onto the file's own line endings, so opening a CRLF file is not
+   * an edit and saving one keeps CRLF.
+   */
   const setTabContent = useCallback(
     (path: string, content: string) => {
-      setState((current) => ({
-        ...current,
-        saveState: "idle",
-        tabs: updateTab(current.tabs, path, { content }),
-      }));
+      setState((current) => {
+        const tab = current.tabs.tabs.find((entry) => entry.path === path);
+        const restored = tab ? restoreLineEndings(content, tab.savedContent) : content;
+        return {
+          ...current,
+          saveState: "idle",
+          tabs: updateTab(current.tabs, path, { content: restored }),
+        };
+      });
     },
     [setState],
   );
