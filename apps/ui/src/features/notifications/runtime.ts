@@ -15,6 +15,8 @@ import type { ConnectDevice, Event, MachineSummary, ThreadId, ThreadSummary, Tur
 import type { ConnectionStatus, EventEnvelope } from "@/lib/client/types";
 import {
   type AppState,
+  clientFor,
+  connectedMachines,
   getState,
   onAnyMachineEvent,
   refreshHosts,
@@ -24,6 +26,7 @@ import {
   everyThreadScoped,
   type MachineKey,
   scopedThreadId,
+  splitThreadId,
   stableThreadId,
 } from "@/lib/store/machines";
 
@@ -35,6 +38,7 @@ import {
 } from "./channel";
 import {
   alreadyVisible,
+  approvalBody,
   baselineOf,
   draftForEnvelope,
   dropResolvedApproval,
@@ -56,6 +60,7 @@ import {
   type PendingNotification,
   type SummaryBaseline,
   stillOffline,
+  threadKey,
 } from "./logic";
 import { NotificationMemory } from "./memory";
 import { onManualPlacement } from "./placement";
@@ -77,6 +82,21 @@ export type RuntimeState = Pick<
   AppState,
   "connection" | "threads" | "hosts" | "lastSyncAt" | "localHostId" | "daemonMachineId"
 >;
+
+type OutstandingApproval = {
+  /** Mirrored subagent requests can outlive the parent's turn. */
+  turnId: TurnId | null;
+  /** Null after delivery or when the request was silent from the outset. */
+  draft: NotificationDraft | null;
+};
+
+type NotificationSource = {
+  key: MachineKey | null;
+  journalId: string | null;
+  status: ConnectionStatus;
+  lastSyncAt: number | null;
+  cached?: boolean;
+};
 
 /** The bits of remote state the notifier reads. */
 export type RuntimeRemote = {
@@ -119,6 +139,7 @@ export type PresenceClient = {
 export type NotificationRuntimeDeps = {
   channel: NotificationChannel;
   state: () => RuntimeState;
+  sources: () => Iterable<NotificationSource>;
   remote: () => RuntimeRemote;
   onEvent: (listener: (envelope: EventEnvelope) => void) => () => void;
   onStateChange: (listener: () => void) => () => void;
@@ -184,7 +205,18 @@ export class NotificationRuntime {
   private readonly pendingFailures = new Map<ThreadId, { turnId: TurnId; lastTurn: LastTurn }>();
   /** What each thread's most recent turn did, until the next turn starts. */
   private readonly memory = new NotificationMemory();
-  private lastConnection: string | null = null;
+  private readonly sessions = new Map<
+    MachineKey | null,
+    {
+      journalId: string | null;
+      online: boolean;
+      resumed: boolean;
+      awaitingList: "seed" | "resume" | null;
+      lastSyncAt: number | null;
+    }
+  >();
+  /** Coalescing a newer request must not lose an older one. */
+  private readonly approvals = new Map<ThreadId, Map<string, OutstandingApproval>>();
   private started = false;
 
   constructor(deps: NotificationRuntimeDeps) {
@@ -198,7 +230,7 @@ export class NotificationRuntime {
     this.started = true;
 
     this.seedListed();
-    this.lastConnection = this.deps.state().connection.status;
+    this.updateSessions(true);
 
     this.deps.channel.onClick((threadId) => {
       if (threadId) this.deps.openThread?.(threadId);
@@ -382,6 +414,10 @@ export class NotificationRuntime {
     const next = { ...this.queue };
     delete next[draft.key];
     this.queue = next;
+    if (draft.threadId && draft.approvalId) {
+      const request = this.approvals.get(draft.threadId)?.get(draft.approvalId);
+      if (request) request.draft = null;
+    }
     return pending;
   }
 
@@ -436,14 +472,18 @@ export class NotificationRuntime {
   private handleEnvelope(envelope: EventEnvelope): void {
     const { event } = envelope;
 
-    // Memory is kept even for replayed history: the notifier still has to
-    // explain a Done transition that only finished arriving after a reconnect.
-    // Only a live completion may be the reason a notification fires, though.
+    // Only this watcher's own gap is news. The client has already removed
+    // sequences seen before the drop. A saved cursor on first load is history.
+    if (envelope.replayed && "thread_id" in event && event.thread_id) {
+      const session = this.sessions.get(splitThreadId(event.thread_id).machine);
+      if (session?.resumed) envelope = { seq: envelope.seq, event };
+    }
     if (event.type === "error") {
       this.memory.rememberError(event.thread_id, event.message, this.now());
     }
     if (event.type === "turn_started") {
       this.memory.startTurn(event.thread_id);
+      this.retainTurnApprovals(event.thread_id, event.turn_id);
       // Only this same turn starting is news that erases its own pending
       // failure. A queued turn starts with a new id; waiting for the summary
       // must not be cancelled by the turn behind it.
@@ -452,7 +492,13 @@ export class NotificationRuntime {
       }
     }
     if (event.type === "turn_completed") {
-      this.memory.completeTurn(event.thread_id, event.status, this.now(), !envelope.replayed);
+      this.memory.completeTurn(
+        event.thread_id,
+        event.turn_id,
+        event.status,
+        this.now(),
+        !envelope.replayed,
+      );
       // The completion is the turn's own outcome, wherever the tab sits. A
       // person who already moved a running thread to Done still needs to hear
       // that its turn failed; the summary may never raise `needs_attention`
@@ -481,12 +527,16 @@ export class NotificationRuntime {
         // An approval can arrive before the summary that names the child. The
         // parent mirrors it, so withdraw the queued child draft now.
         this.childThreads.add(event.thread_id);
+        this.approvals.delete(event.thread_id);
         this.queue = dropThreadApproval(this.queue, event.thread_id);
         this.schedule();
       } else {
         this.childThreads.delete(event.thread_id);
       }
       const previous = this.streamed.get(event.thread_id) ?? this.listed.get(event.thread_id);
+      if (event.active_turn_id && event.active_turn_id !== previous?.active_turn_id) {
+        this.retainTurnApprovals(event.thread_id, event.active_turn_id);
+      }
       const transition = finishedTransition(previous, event);
       this.streamed.set(event.thread_id, baselineOf(event));
       if (deferredFailure !== null && !event.parent_thread_id) {
@@ -522,23 +572,67 @@ export class NotificationRuntime {
     }
 
     if (event.type === "approval_resolved") {
-      this.queue = dropResolvedApproval(this.queue, event.thread_id, event.approval_id);
-      this.schedule();
+      const { thread_id: id, approval_id: approvalId } = event;
+      this.approvals.get(id)?.delete(approvalId);
+      this.queue = dropResolvedApproval(this.queue, id, approvalId);
+      this.restoreApproval(id);
       return;
     }
 
     if (event.type !== "approval_requested") return;
-    const isChild =
-      this.childThreads.has(event.thread_id) ||
-      this.deps.state().threads[event.thread_id]?.parent_thread_id != null;
-    this.queueDraft(
-      draftForEnvelope(envelope, {
-        threads: this.deps.state().threads,
-        settings: this.deps.settings(),
-        focus: this.deps.focus(),
-        childThread: isChild,
-      }),
-    );
+    const { thread_id: id, approval_id: approvalId } = event;
+    const outstanding = this.approvals.get(id) ?? new Map<string, OutstandingApproval>();
+    if (outstanding.has(approvalId)) return;
+    const threads = this.deps.state().threads;
+    const draft = draftForEnvelope(envelope, {
+      threads,
+      settings: this.deps.settings(),
+      focus: this.deps.focus(),
+      childThread: this.childThreads.has(id) || threads[id]?.parent_thread_id != null,
+    });
+    outstanding.set(approvalId, {
+      turnId: event.subagent_id == null ? event.turn_id : null,
+      draft,
+    });
+    this.approvals.set(id, outstanding);
+    this.queueDraft(draft);
+  }
+
+  /** A skipped replay may omit the resolutions from the previous turn. */
+  private retainTurnApprovals(id: ThreadId, turnId: TurnId | undefined): void {
+    // A list-only draft has no request id. Its turn is the summary that queued it.
+    const pending = this.queue[threadKey(id)];
+    if (
+      pending?.kind === "approval" &&
+      pending.approvalId === undefined &&
+      this.streamed.get(id)?.active_turn_id !== turnId
+    ) {
+      this.queue = dropThreadApproval(this.queue, id);
+      this.schedule();
+    }
+    const outstanding = this.approvals.get(id);
+    if (!outstanding) return;
+    const before = outstanding.size;
+    for (const [approvalId, request] of outstanding) {
+      if (request.turnId === null || request.turnId === turnId) continue;
+      outstanding.delete(approvalId);
+      this.queue = dropResolvedApproval(this.queue, id, approvalId);
+    }
+    if (outstanding.size !== before) this.restoreApproval(id);
+  }
+
+  /** A withdrawn draft may have displaced another request before either was shown. */
+  private restoreApproval(id: ThreadId): void {
+    this.schedule();
+    const outstanding = this.approvals.get(id);
+    if (!outstanding) return;
+    if (outstanding.size === 0) this.approvals.delete(id);
+    if (this.queue[threadKey(id)]) return;
+    for (const { draft } of outstanding.values()) {
+      if (!draft) continue;
+      this.queueDraft(draft);
+      break;
+    }
   }
 
   /** Whether a summary (live or listed) already names this thread. */
@@ -636,22 +730,157 @@ export class NotificationRuntime {
     }
   }
 
-  /**
-   * Starts a fresh baseline after the connection becomes ready.
-   *
-   * A reconnect or a failed subscribe can leave the event stream with a gap
-   * that only the thread list fills. The list is authoritative at that moment:
-   * if it says Done, a later summary update is not the moment a turn finished.
-   * Remembered live completions belong to the previous stream, so they are
-   * cleared too.
-   */
-  private resetBaseline(): void {
-    this.streamed.clear();
-    this.listed.clear();
-    this.seededFrom = null;
-    this.pendingFailures.clear();
-    this.memory.clearCompletions();
-    this.seedListed();
+  /** A focus change never changes which journal owns a scoped thread. */
+  private resetBaseline(key: MachineKey | null): void {
+    const ids = new Set([
+      ...this.listed.keys(),
+      ...this.streamed.keys(),
+      ...this.pendingFailures.keys(),
+      ...this.approvals.keys(),
+    ]);
+    for (const id of ids) {
+      if (splitThreadId(id).machine !== key) continue;
+      this.streamed.delete(id);
+      this.listed.delete(id);
+      this.pendingFailures.delete(id);
+      this.approvals.delete(id);
+      this.childThreads.delete(id);
+      this.memory.startTurn(id);
+      delete this.queue[threadKey(id)];
+    }
+  }
+
+  /** The hello publishes online before this computer's replay is delivered. */
+  private updateSessions(starting = false): void {
+    const gone = new Set(this.sessions.keys());
+    for (const source of this.deps.sources()) {
+      const { key, journalId, status, lastSyncAt } = source;
+      gone.delete(key);
+      const session = this.sessions.get(key);
+      if (status !== "online") {
+        if (session) session.online = false;
+        continue;
+      }
+      if (!session || session.journalId !== journalId) {
+        if (session) this.resetBaseline(key);
+        this.sessions.set(key, {
+          journalId,
+          online: true,
+          resumed: false,
+          // A watcher mounted on an already live list has its baseline.
+          awaitingList: starting && lastSyncAt !== null && !source.cached ? null : "seed",
+          lastSyncAt,
+        });
+        continue;
+      }
+      if (!session.online) {
+        session.online = true;
+        session.resumed = true;
+        session.awaitingList ??= "resume";
+      }
+      if (
+        session.awaitingList &&
+        !source.cached &&
+        lastSyncAt !== null &&
+        session.lastSyncAt !== lastSyncAt
+      ) {
+        // A warm resume advances lastSyncAt without replacing the map. Its
+        // on-screen rows can still be a frame behind the replay just heard.
+        if (this.seededFrom !== this.deps.state().threads) {
+          if (session.awaitingList === "resume") this.catchUpList(key);
+          else {
+            // The first live list replaces any saved rows silently. seedListed
+            // runs next and leaves newer summaries in streamed in charge.
+            for (const id of this.listed.keys()) {
+              if (splitThreadId(id).machine === key) this.listed.delete(id);
+            }
+          }
+        }
+        session.awaitingList = null;
+      }
+      session.lastSyncAt = lastSyncAt;
+    }
+    for (const key of gone) {
+      this.sessions.delete(key);
+      this.resetBaseline(key);
+    }
+  }
+
+  /** A large gap can be replaced by a list instead of events. Compare only
+   * the first sync after reconnect. Routine reads can outrun live events. */
+  private catchUpList(key: MachineKey | null): void {
+    const threads = this.deps.state().threads;
+    // A skipped gap can include resolutions. The list carries no ids, but
+    // once work resumes none of the remembered requests can still be due.
+    const pending = new Set(this.approvals.keys());
+    for (const draft of Object.values(this.queue)) {
+      if (draft.kind === "approval" && draft.threadId) pending.add(draft.threadId);
+    }
+    for (const id of pending) {
+      if (splitThreadId(id).machine !== key) continue;
+      const summary = threads[id];
+      if (summary?.agent_state === "awaiting_approval" && !summary.parent_thread_id) {
+        // A subagent can keep the parent waiting after its own turn ends.
+        // An absent id only proves a turn ended if we previously knew its id.
+        const previous = this.streamed.get(id) ?? this.listed.get(id);
+        if (summary.active_turn_id || previous?.active_turn_id) {
+          this.retainTurnApprovals(id, summary.active_turn_id);
+        }
+        continue;
+      }
+      this.approvals.delete(id);
+      this.queue = dropThreadApproval(this.queue, id);
+    }
+    for (const [id, summary] of Object.entries(threads)) {
+      if (splitThreadId(id).machine !== key) continue;
+      const previous = this.streamed.get(id) ?? this.listed.get(id);
+      if (!previous) continue;
+      // A skipped replay can hide the start or end of a turn.
+      const turnChanged = summary.active_turn_id !== previous.active_turn_id;
+      if (
+        turnChanged &&
+        summary.active_turn_id &&
+        !this.memory.lastTurn(id, summary.active_turn_id)
+      ) {
+        this.memory.startTurn(id);
+      }
+      this.streamed.set(id, baselineOf(summary));
+      if (summary.parent_thread_id || summary.side_chat_of) continue;
+      if (summary.agent_state === "awaiting_approval") {
+        if (
+          (turnChanged || previous.agent_state !== "awaiting_approval") &&
+          !this.approvals.has(id)
+        ) {
+          const draft: NotificationDraft = {
+            key: threadKey(id),
+            kind: "approval",
+            title: summary.title,
+            threadId: id,
+            body: approvalBody("permission", ""),
+          };
+          if (!alreadyVisible(draft, this.deps.focus())) this.queueDraft(draft);
+        }
+        continue;
+      }
+      if (!finishedTransition(previous, summary)) continue;
+      // During the Working grace the active id can already be gone. Only
+      // an unconsumed completion can explain that transition without an id.
+      const lastTurn =
+        previous.active_turn_id || this.memory.hasLiveCompletion(id)
+          ? this.memory.lastTurn(id, previous.active_turn_id)
+          : null;
+      const draft = finishedDraft(previous, summary, {
+        settings: this.deps.settings(),
+        focus: this.deps.focus(),
+        lastTurn,
+        catchUp: true,
+        placedByUser: summary.placed_by_user,
+        announcedFailure: this.memory.failureAnnounced(id),
+      });
+      this.memory.announceFinished(id);
+      if (draft && summary.agent_state === "error") this.memory.announceFailure(id);
+      this.queueDraft(draft);
+    }
   }
 
   /**
@@ -677,19 +906,8 @@ export class NotificationRuntime {
   }
 
   private onStoreChange(): void {
-    const state = this.deps.state();
-    const becameOnline = state.connection.status === "online" && this.lastConnection !== "online";
-    this.lastConnection = state.connection.status;
-    if (becameOnline) {
-      // Every ready handshake starts a fresh baseline, before any list arrives.
-      this.resetBaseline();
-    } else {
-      // A routine refresh may introduce a thread the stream has not named yet,
-      // but it never replaces a baseline: the event stream owns every thread it
-      // has spoken about, and a list that answers Done first must not swallow
-      // the live completion and upsert that follow.
-      this.seedListed();
-    }
+    this.updateSessions();
+    this.seedListed();
     this.resolvePendingFailures();
     this.evaluateHosts();
   }
@@ -790,6 +1008,20 @@ export function startNotifications(): void {
     state: () => {
       const state = getState();
       return { ...state, threads: everyThreadScoped(state) };
+    },
+    *sources() {
+      const state = getState();
+      for (const key of connectedMachines(state)) {
+        const slice = key === state.focus ? state : state.elsewhere[key];
+        if (!slice) continue;
+        yield {
+          key,
+          journalId: clientFor(key)?.cursor().journalId ?? slice.daemonMachineId,
+          status: slice.connection.status,
+          lastSyncAt: slice.lastSyncAt,
+          cached: slice.savedData != null,
+        };
+      }
     },
     remote: () => getRemoteState(),
     onEvent: (listener) =>

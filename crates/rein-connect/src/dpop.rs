@@ -72,9 +72,19 @@ pub fn verify_proof(proof: &Proof<'_>, now: DateTime<Utc>, max_skew_secs: i64) -
         ));
     }
     if (now.timestamp() - timestamp).abs() > max_skew_secs.max(1) {
-        return Err(AppError::unauthorized(
+        // How far off the device's clock is, so a person reading a log or
+        // an error can fix it. A daemon re-signs with the `Date` header of
+        // this answer; the hint is for people.
+        let off = timestamp - now.timestamp();
+        let direction = if off < 0 { "behind" } else { "ahead of" };
+        return Err(AppError::new(
+            axum::http::StatusCode::UNAUTHORIZED,
             "proof_stale",
             "proof timestamp is outside the allowed window",
+            Some(format!(
+                "This device's clock is {} s {direction} the relay's. Set it to the correct time.",
+                off.unsigned_abs()
+            )),
         ));
     }
     let key_bytes = b64_decode(public_key).ok_or_else(|| {
@@ -267,6 +277,34 @@ mod tests {
                 .body()
                 .code,
             "proof_stale"
+        );
+    }
+
+    #[test]
+    fn a_stale_proof_says_how_far_off_the_clock_is() {
+        // A computer whose clock drifted (a WSL clock after the Windows host
+        // slept) learns how far off its clock is, in words a person can act
+        // on, not only that it was refused.
+        let now = Utc::now();
+        let ts = now.timestamp() - 600;
+        let (key, proof) = proof_for([4u8; 32], "GET", "/v1/me", ts);
+        let error = verify_proof(
+            &Proof {
+                public_key: &key,
+                method: "GET",
+                path: "/v1/me",
+                timestamp: ts,
+                nonce: "nonce-1",
+                signature: &proof,
+            },
+            now,
+            60,
+        )
+        .unwrap_err();
+        let hint = error.body().hint.expect("a hint");
+        assert_eq!(
+            hint,
+            "This device's clock is 600 s behind the relay's. Set it to the correct time."
         );
     }
 

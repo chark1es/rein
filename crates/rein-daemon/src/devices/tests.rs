@@ -27,6 +27,14 @@ use super::tools::DeviceToolsProvider;
 use super::*;
 use crate::mcp_server::AgentToolSettingsStore;
 
+const SIMULATOR: &str = "A1B2C3D4-0000-1111-2222-333344445555";
+
+const SIMCTL_DEVICES: &str = r#"{"devices": {
+    "com.apple.CoreSimulator.SimRuntime.iOS-18-2": [
+        {"udid": "A1B2C3D4-0000-1111-2222-333344445555", "name": "iPhone 16", "state": "Booted", "isAvailable": true}
+    ]
+}}"#;
+
 const ADB_DEVICES: &str = "List of devices attached
 emulator-5554          device product:sdk_gphone64 model:sdk_gphone64 transport_id:1
 R58M123ABC             unauthorized usb:1-1 transport_id:2
@@ -50,6 +58,7 @@ impl Fake {
                 r#"#!/bin/sh
 printf '%s\n' --- "$@" >> '{log}'
 {hold}
+if [ "$*" = "devices -l" ] && [ -f '{dir}/fail-devices' ]; then echo 'error: protocol fault (no status)' >&2; exit 1; fi
 case "$*" in
   "devices -l") hold devices ;;
   *" exec-out screencap") hold screencap ;;
@@ -59,7 +68,7 @@ if [ "$4" = input ] && [ -f '{dir}/input-delay' ]; then sleep "$(cat '{dir}/inpu
 case "$*" in
   "devices -l") cat '{devices}' ;;
   *" shell getprop") printf '[ro.build.version.release]: [15]\n[sys.boot_completed]: [1]\n[ro.product.model]: [sdk_gphone64]\n' ;;
-  *" emu avd name") printf 'Pixel_8_API_35\r\nOK\r\n' ;;
+  *" emu avd name") printf '%s\r\nOK\r\n' "$(cat '{dir}/avd-name' 2>/dev/null || echo Pixel_8_API_35)" ;;
   *" exec-out screencap") cat '{screen}' ;;
   *" exec-out screencap -p") cat '{dir}/screen.png' ;;
   *" settings get system user_rotation") printf '0\n' ;;
@@ -79,14 +88,32 @@ printf '%s\n' "$*" >> '{dir}/done.log'
                 r#"#!/bin/sh
 printf '%s\n' --- emulator "$@" >> '{log}'
 {hold}
+if [ "$*" = "-list-avds" ] && [ -f '{dir}/fail-avds' ]; then echo 'emulator: timed out' >&2; exit 1; fi
 case "$*" in
   "-list-avds") hold list-avds; printf 'INFO    | Storing crashdata in: /tmp/x\nPixel_8_API_35\nTablet_34\n' ;;
 esac
 "#,
                 log = log.display(),
+                dir = fake.dir.path().display(),
                 hold = fake.hold_fn(),
             ),
         );
+        // Found only where the environment says macOS (`Fake::mac_env`).
+        fake.script(
+            "bin/xcrun",
+            &format!(
+                r#"#!/bin/sh
+printf '%s\n' --- xcrun "$@" >> '{log}'
+if [ "$*" = "simctl list -j devices" ]; then
+  if [ -f '{dir}/fail-simctl' ]; then echo 'simctl: timed out' >&2; exit 1; fi
+  cat '{dir}/simctl.json'
+fi
+"#,
+                log = log.display(),
+                dir = fake.dir.path().display(),
+            ),
+        );
+        std::fs::write(fake.dir.path().join("simctl.json"), SIMCTL_DEVICES).unwrap();
         fake.screen([10, 20, 30, 255]);
         fake
     }
@@ -186,6 +213,35 @@ esac
             os: "linux",
             has_display: false,
             ..ToolEnv::default()
+        }
+    }
+
+    /// A Mac's environment: `xcrun simctl` is found too.
+    fn mac_env(&self) -> ToolEnv {
+        ToolEnv {
+            os: "macos",
+            ..self.env()
+        }
+    }
+
+    /// Creates `name` in the fake's folder: a switch its scripts read.
+    fn set(&self, name: &str, contents: &str) {
+        std::fs::write(self.dir.path().join(name), contents).unwrap();
+    }
+
+    /// Removes the switch `name`.
+    fn unset(&self, name: &str) {
+        std::fs::remove_file(self.dir.path().join(name)).unwrap();
+    }
+
+    /// Moves the fake tool at `rel` away, as if uninstalled, or back.
+    fn uninstall(&self, rel: &str, gone: bool) {
+        let path = self.dir.path().join(rel);
+        let away = path.with_extension("gone");
+        if gone {
+            std::fs::rename(&path, &away).unwrap();
+        } else {
+            std::fs::rename(&away, &path).unwrap();
         }
     }
 
@@ -560,6 +616,220 @@ async fn a_device_that_goes_away_ends_its_stream() {
             ..
         }
     ));
+}
+
+#[tokio::test]
+async fn a_failed_listing_keeps_the_last_devices_and_input_still_reaches_them() {
+    let fake = Fake::new();
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service(data.path(), true);
+    let listing = service.list().await;
+    assert!(listing.devices.iter().any(|d| d.id == EMULATOR));
+
+    // adb's server restarts, or `simctl` times out while Xcode boots a
+    // Simulator: the tool fails for a moment.
+    std::fs::write(fake.dir.path().join("fail-devices"), "").unwrap();
+    let listing = service.list().await;
+    assert_eq!(listing.problems.len(), 1, "{:?}", listing.problems);
+    let running = listing
+        .devices
+        .iter()
+        .find(|d| d.id == EMULATOR)
+        .expect("the emulator stays listed");
+    assert_eq!(running.state, DeviceState::Running);
+    assert!(
+        !listing.devices.iter().any(|d| d.id == "avd:Pixel_8_API_35"),
+        "the AVD it runs is not offered to start a second time"
+    );
+    service
+        .input(
+            EMULATOR,
+            DeviceInput::Tap { x: 0.5, y: 0.5 },
+            InputOrigin::Person,
+        )
+        .await
+        .expect("input still reaches the running emulator");
+
+    // A listing that works and no longer names it is believed.
+    std::fs::remove_file(fake.dir.path().join("fail-devices")).unwrap();
+    std::fs::write(
+        fake.dir.path().join("devices.txt"),
+        "List of devices attached\n",
+    )
+    .unwrap();
+    let listing = service.list().await;
+    assert!(listing.problems.is_empty(), "{:?}", listing.problems);
+    assert!(!listing.devices.iter().any(|d| d.id == EMULATOR));
+}
+
+#[tokio::test]
+async fn an_emulator_serial_taken_by_another_avd_while_adb_failed_is_not_stopped_or_tapped() {
+    let fake = Fake::new();
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service(data.path(), true);
+    let listing = service.list().await;
+    let first = listing.devices.iter().find(|d| d.id == EMULATOR).unwrap();
+    assert_eq!(first.avd.as_deref(), Some("Pixel_8_API_35"));
+
+    // adb fails to list, and meanwhile Pixel_8_API_35 stopped and Tablet_34
+    // started on the same console port, so it took emulator-5554.
+    fake.set("fail-devices", "");
+    fake.set("avd-name", "Tablet_34");
+    let listing = service.list().await;
+    assert!(
+        listing.devices.iter().any(|d| d.id == EMULATOR),
+        "the last good row stays on screen"
+    );
+
+    let stop = service
+        .stop(EMULATOR, InputOrigin::Person)
+        .await
+        .expect_err("Stop would end Tablet_34 under Pixel_8_API_35's name");
+    assert_eq!(stop.code, ProtoErrorCode::Conflict, "{stop:?}");
+    let tap = service
+        .input(
+            EMULATOR,
+            DeviceInput::Tap { x: 0.5, y: 0.5 },
+            InputOrigin::Person,
+        )
+        .await
+        .expect_err("input would reach another emulator");
+    assert_eq!(tap.code, ProtoErrorCode::Conflict, "{tap:?}");
+    assert!(
+        !fake
+            .calls()
+            .iter()
+            .any(|call| call.iter().any(|arg| arg == "kill" || arg == "input")),
+        "{:?}",
+        fake.calls()
+    );
+
+    // A listing that works names the serial's AVD again and is believed.
+    fake.unset("fail-devices");
+    let listing = service.list().await;
+    let now = listing.devices.iter().find(|d| d.id == EMULATOR).unwrap();
+    assert_eq!(now.avd.as_deref(), Some("Tablet_34"));
+    service
+        .input(
+            EMULATOR,
+            DeviceInput::Tap { x: 0.5, y: 0.5 },
+            InputOrigin::Person,
+        )
+        .await
+        .expect("a confirmed emulator takes input");
+}
+
+#[tokio::test]
+async fn a_stopped_emulator_stays_stopped_when_the_next_listing_fails() {
+    let fake = Fake::new();
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service(data.path(), true);
+    service.list().await;
+    service
+        .stop(EMULATOR, InputOrigin::Person)
+        .await
+        .expect("stopped");
+
+    fake.set("fail-devices", "");
+    let listing = service.list().await;
+    assert!(
+        !listing.devices.iter().any(|d| d.id == EMULATOR),
+        "the stopped emulator came back from the remembered listing: {:?}",
+        listing.devices
+    );
+    assert!(
+        listing.devices.iter().any(|d| d.id == "avd:Pixel_8_API_35"),
+        "its AVD can be started again"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_simulator_listing_keeps_its_last_list_and_a_stopped_simulator_shows_off() {
+    let fake = Fake::new();
+    let data = tempfile::tempdir().unwrap();
+    let service = DeviceService::new(
+        data.path(),
+        fake.mac_env(),
+        Timing {
+            interval: Duration::from_millis(20),
+        },
+    );
+    service.set_settings(Some(true), None).unwrap();
+    let state = |listing: &Listing| {
+        listing
+            .devices
+            .iter()
+            .find(|d| d.id == SIMULATOR)
+            .map(|d| d.state)
+    };
+    assert_eq!(state(&service.list().await), Some(DeviceState::Running));
+
+    // `simctl` times out while Xcode boots another Simulator.
+    fake.set("fail-simctl", "");
+    let listing = service.list().await;
+    assert_eq!(listing.problems.len(), 1, "{:?}", listing.problems);
+    assert_eq!(state(&listing), Some(DeviceState::Running));
+
+    service
+        .stop(SIMULATOR, InputOrigin::Person)
+        .await
+        .expect("shut down");
+    assert!(
+        fake.calls()
+            .iter()
+            .any(|call| call.iter().any(|arg| arg == "shutdown")),
+        "{:?}",
+        fake.calls()
+    );
+    assert_eq!(
+        state(&service.list().await),
+        Some(DeviceState::Off),
+        "a failed listing does not show a stopped Simulator running"
+    );
+}
+
+#[tokio::test]
+async fn a_tool_that_goes_away_takes_its_remembered_devices_with_it() {
+    let fake = Fake::new();
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service(data.path(), true);
+    let android = |listing: &Listing| -> Vec<String> {
+        listing.devices.iter().map(|d| d.id.clone()).collect()
+    };
+    assert!(android(&service.list().await).contains(&EMULATOR.to_owned()));
+
+    // adb is uninstalled: nothing it listed stays, and when it comes back
+    // failing, nothing it listed before returns.
+    fake.uninstall("bin/adb", true);
+    assert_eq!(android(&service.list().await), Vec::<String>::new());
+    fake.uninstall("bin/adb", false);
+    fake.set("fail-devices", "");
+    let ids = android(&service.list().await);
+    assert!(!ids.contains(&EMULATOR.to_owned()), "{ids:?}");
+    assert!(ids.contains(&"avd:Tablet_34".to_owned()), "{ids:?}");
+    fake.unset("fail-devices");
+
+    // The same for the emulator binary and the AVDs it listed.
+    service.list().await;
+    fake.uninstall("sdk/emulator/emulator", true);
+    let ids = android(&service.list().await);
+    assert!(!ids.iter().any(|id| id.starts_with("avd:")), "{ids:?}");
+    fake.uninstall("sdk/emulator/emulator", false);
+    fake.set("fail-avds", "");
+    let ids = android(&service.list().await);
+    assert!(!ids.iter().any(|id| id.starts_with("avd:")), "{ids:?}");
+    fake.unset("fail-avds");
+
+    // And for Devices turned off and on again.
+    service.list().await;
+    service.set_settings(Some(false), None).unwrap();
+    assert!(service.list().await.devices.is_empty());
+    service.set_settings(Some(true), None).unwrap();
+    fake.set("fail-devices", "");
+    fake.set("fail-avds", "");
+    let listing = service.list().await;
+    assert!(listing.devices.is_empty(), "{:?}", listing.devices);
+    assert_eq!(listing.problems.len(), 2, "{:?}", listing.problems);
 }
 
 fn provider(fake: &Fake, data: &Path, agent_tools: bool) -> (DeviceToolsProvider, HostId) {
