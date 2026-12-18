@@ -64,6 +64,7 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const OPT_OUT: &str = "REIN_NO_SHELL_ENV";
 
 /// The most output read from the shell; rc files can print a lot.
+#[cfg(unix)]
 const MAX_OUTPUT: u64 = 1024 * 1024;
 
 /// Why the login shell gave nothing.
