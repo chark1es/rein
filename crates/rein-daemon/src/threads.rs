@@ -5024,11 +5024,6 @@ impl ThreadRecord {
         before != self.meta.queued.len()
     }
 
-    /// Records that the queue's contents or order changed.
-    ///
-    /// The revision is what a client compares with the one its cached rows came
-    /// from, so bump it for every mutation (edit, removal, reorder, enqueue,
-    /// promotion) and before the emit that publishes the change.
     fn steer_mode(&self) -> rein_protocol::SteerMode {
         self.live_session().map_or_else(
             || rein_harness::capabilities(self.meta.harness).steer,
@@ -5067,10 +5062,16 @@ impl ThreadRecord {
                     .any(|entry| entry.message.message_id == claim.message.message.message_id)
         })
     }
+
     fn visible_queue_len(&self) -> u32 {
         (self.meta.queued.len() + self.steering_rows().count()) as u32
     }
 
+    /// Records that the queue's contents or order changed.
+    ///
+    /// The revision is what a client compares with the one its cached rows came
+    /// from, so bump it for every mutation (edit, removal, reorder, enqueue,
+    /// promotion) and before the emit that publishes the change.
     fn note_queue_change(&mut self) {
         self.queue_revision = self.queue_revision.saturating_add(1);
     }
@@ -11897,9 +11898,7 @@ impl ThreadManager {
                 .await;
         }
 
-        let steer_ready = live.as_ref().is_some_and(|s|s.steer_mode!=rein_protocol::SteerMode::None)
-            && active.as_ref().is_some_and(|(_, accepted)| *accepted)
-            && live.is_some()
+        let steer_ready = active.as_ref().is_some_and(|(_, ready)| *ready)
             // A steer lands in a turn that already started with its own
             // permissions, so it cannot narrow them. A message that carries a
             // ceiling waits for a turn of its own instead.
@@ -13005,7 +13004,7 @@ impl ThreadManager {
             .await;
         });
         if let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await {
-            tracing::warn!(%error,"could not publish Stop request");
+            tracing::warn!(%error, "could not publish Stop request");
         }
         Ok(())
     }
@@ -21249,7 +21248,7 @@ impl Inner {
                     dispatch.accept_write(attempt);
                     if record.dispatch_for(&turn_id).is_some() && record.steer_ready() {
                         if let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await {
-                            tracing::warn!(%error,"could not publish steer readiness");
+                            tracing::warn!(%error, "could not publish steer readiness");
                         }
                     }
                 }
