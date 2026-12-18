@@ -130,35 +130,13 @@ pub fn parse_reset_time(text: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>>
             let rest = lower[index + key.len()..].trim_start_matches(|c: char| {
                 c.is_whitespace() || c == ':' || c == '=' || c == '"'
             });
-            if let Some(delta) = parse_retry_after(rest) {
+            if let Some(delta) = parse_human_duration(rest, 1) {
                 return now.checked_add_signed(delta);
             }
         }
     }
 
     None
-}
-
-/// Parses a Retry-After value: a number of seconds, or a duration with
-/// units (`2m`, `1h 5m`).
-fn parse_retry_after(text: &str) -> Option<Duration> {
-    let end = text
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == ' '))
-        .unwrap_or(text.len());
-    let value = text[..end].trim();
-    if !value.starts_with(|c: char| c.is_ascii_digit()) {
-        return None;
-    }
-    if let Ok(seconds) = value.parse::<i64>() {
-        return (seconds > 0).then_some(seconds).and_then(Duration::try_seconds);
-    }
-    // A number followed by words that are not units ("30 to be safe") is
-    // still that many seconds.
-    parse_human_duration(value).or_else(|| {
-        let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
-        let seconds: i64 = digits.parse().ok()?;
-        (seconds > 0).then_some(seconds).and_then(Duration::try_seconds)
-    })
 }
 
 /// Parses a leading epoch token: 10 digits is seconds, 13 is milliseconds.
@@ -184,7 +162,7 @@ fn parse_reset_phrase(phrase: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>>
     let lower = phrase.to_ascii_lowercase();
 
     if let Some(rest) = lower.strip_prefix("in ")
-        && let Some(delta) = parse_human_duration(rest)
+        && let Some(delta) = parse_human_duration(rest, 60)
     {
         return now.checked_add_signed(delta);
     }
@@ -192,7 +170,7 @@ fn parse_reset_phrase(phrase: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>>
     // duration ends at the closing parenthesis.
     if let Some(rest) = lower.strip_prefix("after ") {
         let duration = rest.split(')').next().unwrap_or(rest);
-        return parse_human_duration(duration).and_then(|delta| now.checked_add_signed(delta));
+        return parse_human_duration(duration, 60).and_then(|delta| now.checked_add_signed(delta));
     }
 
     if let Some(absolute) = parse_iso(phrase) {
@@ -437,52 +415,33 @@ fn parse_clock(text: &str) -> Option<NaiveTime> {
 }
 
 /// Parses durations such as `2h 10m`, `45m`, `2 hours`, `90 minutes`.
-fn parse_human_duration(text: &str) -> Option<Duration> {
-    let mut total_seconds: i64 = 0;
-    let mut digits = String::new();
-    let mut unit = String::new();
-
-    let flush = |digits: &mut String, unit: &mut String, total: &mut i64| -> Option<()> {
-        if digits.is_empty() {
-            unit.clear();
-            return Some(());
+/// Bare amounts are seconds for Retry-After and minutes for "resets in".
+fn parse_human_duration(mut text: &str, default_unit: i64) -> Option<Duration> {
+    let mut seconds = 0i64;
+    loop {
+        text = text.trim_start();
+        let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            break;
         }
-        let value: i64 = digits.parse().ok()?;
-        let seconds = match unit.as_str() {
-            "h" | "hr" | "hrs" | "hour" | "hours" => value.checked_mul(3600)?,
-            "m" | "min" | "mins" | "minute" | "minutes" => value.checked_mul(60)?,
-            "s" | "sec" | "secs" | "second" | "seconds" => value,
-            "d" | "day" | "days" => value.checked_mul(86_400)?,
-            // A bare number after "in" is ambiguous; assume minutes, which is
-            // how the CLI's "resets in 30" reads.
-            "" => value.checked_mul(60)?,
-            _ => return None,
-        };
-        *total = total.checked_add(seconds)?;
-        digits.clear();
-        unit.clear();
-        Some(())
-    };
-
-    for character in text.chars() {
-        if character.is_ascii_digit() {
-            if !unit.is_empty() {
-                flush(&mut digits, &mut unit, &mut total_seconds)?;
+        let value: i64 = text[..digits].parse().ok()?;
+        text = text[digits..].trim_start();
+        let letters = text.bytes().take_while(u8::is_ascii_alphabetic).count();
+        let multiplier = match &text[..letters] {
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1,
+            "d" | "day" | "days" => 86_400,
+            _ => {
+                // A bare number can be followed by prose ("30 to be safe").
+                seconds = seconds.checked_add(value.checked_mul(default_unit)?)?;
+                break;
             }
-            digits.push(character);
-        } else if character.is_ascii_alphabetic() {
-            unit.push(character.to_ascii_lowercase());
-        } else {
-            flush(&mut digits, &mut unit, &mut total_seconds)?;
-        }
+        };
+        seconds = seconds.checked_add(value.checked_mul(multiplier)?)?;
+        text = &text[letters..];
     }
-    flush(&mut digits, &mut unit, &mut total_seconds)?;
-
-    if total_seconds == 0 {
-        None
-    } else {
-        Duration::try_seconds(total_seconds)
-    }
+    Duration::try_seconds(seconds).filter(|duration| !duration.is_zero())
 }
 
 fn parse_iso(text: &str) -> Option<DateTime<Utc>> {
@@ -640,6 +599,10 @@ mod tests {
             ),
             ("rate limited, retry after 2m", 120),
             ("retry-after=15", 15),
+            ("Retry-After: 30 seconds", 30),
+            ("Retry-After: 30 to be safe", 30),
+            ("Retry-After: 1 hour 2 min 3 seconds until ready", 3723),
+            ("resets in 2 hours", 7200),
         ] {
             assert_eq!(
                 parse_reset_time(text, now()),
