@@ -504,15 +504,20 @@ and subagents until they are stopped, so a thread waiting only on those offers n
 
 ## Claude Code's MCP config file
 
-Claude Code reads its MCP servers from a file, and rein's entry carries the hub's bearer token. The
-file is `0600` and is removed when the session ends. It lives in a folder only you can list:
-`rein-claude-<uid>` (`0700`) in the system temp folder on Linux and macOS, `rein-claude` in your
-own temp folder on Windows. rein checks that the folder is a real folder you own and narrows it to
-`0700` if it is wider; if another user owns that name, the file goes to the temp folder itself. A
-daemon that crashes cannot remove its files, so when a session starts (at most once an hour) rein
-removes `rein-claude-mcp-*.json` files more than a day old from that folder, and from the shared
-temp folder where older versions wrote them, but only regular files you own. The CLI reads the file
-once, when it starts, so no running session needs a day-old copy.
+Claude Code reads its MCP servers from a temporary file that contains the hub's bearer token.
+rein removes the file when the session ends. On Linux and macOS, rein uses a `0600` file in
+`rein-claude-<uid>`, a `0700` folder in the system temp folder. On Windows, rein checks that
+your account owns `%TEMP%\rein-claude` and restricts access to your account.
+
+If rein cannot verify or write the folder, it logs a warning and creates the file directly in
+the system temp folder. On Windows, the file then inherits the permissions of `%TEMP%`. Use a
+private temp folder, especially if you sometimes run rein as administrator.
+
+After a crash, the next session can clean up old copies. At most once an hour, rein checks both
+locations for regular `rein-claude-mcp-*.json` files at least a day old that you own. Windows
+checks the individual account SID and skips files and folders owned by a group such as
+Administrators. Claude reads this file once at startup, so a running session no longer needs
+a day-old copy.
 
 When rein resumes a Claude conversation it sets `MCP_CONNECTION_NONBLOCKING=0` (unless you set it
 yourself), so the first request waits for rein's tools instead of telling the model they

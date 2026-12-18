@@ -14452,18 +14452,26 @@ config with the hub's bearer token stayed in the shared temp folder when a daemo
    is retried once with each lone surrogate escape replaced by `\ufffd`. A `result` line that
    still fails becomes a failed result with a fixed message, so the turn settles. Logs carry the
    serde error's category and column, never its text, which can quote the payload.
-2. **Stray lines.** A line that is not JSON is logged and counted, never an event. 100 in a row
-   end the session: one non-retryable error, then the process group is killed (the Codex rule).
-   A JSON line that is not a frame rein knows is logged and dropped, and is not counted.
-3. **Every control request is answered.** `elicitation` gets `{"action":"cancel"}` (the MCP
-   spec's "dismissed"); any other subtype rein does not handle gets an error `control_response`.
-4. **Typed API errors.** An assistant frame with `error` or `api_error_status` is the CLI's
-   report, not model output. `authentication_failed` raises one non-retryable error that says to
-   sign in to Claude on this computer. A result fails on `is_error`, an `error_*` subtype,
-   `terminal_reason: api_error` or status 429/529, and names its reason from `result`, else the
-   first `errors[]` entry that is not `[ede_diagnostic]`, else a fixed message. A 429 (or
-   `error: rate_limit`) is a limit even when the text never says "limit"; its reset is read from
-   `(reset after 1h2m3s)` or a Retry-After value in seconds.
+2. **Stray lines.** Log and count each non-JSON line without showing it in the thread. After
+   100 consecutive lines, kill the process group and send a non-retryable `TransportClosed`
+   with kind `Read`. Unknown JSON frames do not count toward this threshold.
+3. **Every control request is answered.** An `elicitation` gets `{"action":"cancel"}`. Other
+   unsupported requests get an error `control_response`. If the writer closes or the reply
+   times out, deliver the events already parsed, then close the session with
+   `TransportClosed` of kind `Write`.
+4. **Typed API errors.** Assistant errors and HTTP 4xx/5xx failures are CLI reports.
+   `authentication_failed` raises one non-retryable error that says to sign in to Claude on
+   this computer. A result fails on `is_error`, an error subtype, `terminal_reason: api_error`,
+   status 429/529, a full context or an explicit abort. For a failed result, prefer the first
+   line of the first nonempty, non-diagnostic string in `errors[]`, then `result`, then a
+   specific fallback when available. Explicit aborts settle without an extra error. Suppress
+   cancellation text only when neither an API failure nor an HTTP 4xx/5xx status is present.
+
+   A root assistant's 429 or `rate_limit` may be retried. Keep its `rate_limit_info.resetsAt`
+   and textual cooldown until a normal root reply clears them or the turn ends. On failure,
+   combine that evidence with the result and use the latest reset, including a gateway's
+   `(reset after 1h2m3s)` or Retry-After in seconds. A later reset may extend a wait that a
+   rate-limit event already announced. A successful result discards pending evidence.
 5. **Overage.** A rejected window with `overageStatus` allowed/allowed_warning, `isUsingOverage`
    or `overageInUse` is not a limit; only the result can fail that turn.
 6. **`system/api_retry` is data.** The adapter records the last retry of the running turn
@@ -14472,12 +14480,20 @@ config with the hub's bearer token stayed in the shared temp folder when a daemo
    reads it later; the turn's result clears it.
 7. **The stream ends when the CLI does.** The stdin writer holds only a weak handle on the event
    channel, so the stream ends once stdout closes and the process is reaped, and the daemon's
-   existing stream-end branch settles the turn.
-8. **Private MCP config folder.** The config is written to `rein-claude-<uid>` (`0700`, checked to
-   be a real folder this user owns) in the temp folder; another owner falls back to the temp folder
-   itself. At most once an hour a session start removes `rein-claude-mcp-*.json` files older than a
-   day from that folder and from the shared temp folder, regular files this user owns only. The CLI
-   reads `--mcp-config` once at start, so no live session needs a day-old copy.
+   existing stream-end branch settles the turn. Unless shutdown was deliberate, the supervisor
+   reports a nonzero exit and the stderr tail even after a pipe failure. The daemon merges the
+   reports for the same session.
+8. **Private MCP config folder.** Prefer an owned directory in the system temp folder. Unix
+   uses `rein-claude-<uid>` with mode `0700` and files with mode `0600`. Windows protects
+   `rein-claude` with an inheritable access list for the user. If rein cannot verify or write
+   the directory, it warns and creates a temporary file directly in the system temp folder.
+   On Windows this file inherits the temp folder's permissions.
+
+   At most once an hour, a session start sweeps both locations for regular
+   `rein-claude-mcp-*.json` files at least a day old that this user owns. Windows compares the
+   owner with `TokenUser` and deletes through the verified handle. Several accounts can share a
+   default owner, so group-owned files and directories are left alone. The CLI reads
+   `--mcp-config` once at start, so no live session needs a day-old copy.
 9. **Resumed starts wait for MCP.** A start with a resume id sets `MCP_CONNECTION_NONBLOCKING=0`
    unless the spec or the daemon's environment already names it.
 

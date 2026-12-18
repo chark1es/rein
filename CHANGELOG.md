@@ -104,10 +104,12 @@ All notable changes to rein are recorded here. The format follows
   server's question rein cannot show is cancelled, so the tool that asked does not wait forever.
   An expired Claude login says to sign in to Claude on that computer, a failed turn shows the
   reason Claude gave, and a CLIProxyAPI cooldown ("All credentials … are cooling down (reset
-  after 1h2m3s)") or any other 429 pauses the thread until the reset like a usage limit. A plan
+  after 1h2m3s)") or other terminal 429 pauses the thread until the reset. A successful Claude
+  retry clears the earlier limit, so the thread can continue. A plan
   window used up while extra usage pays for the turn no longer pauses it. Resumed sessions wait for
-  rein's tools to connect before the first request. The MCP config that holds rein's token now
-  lives in a private folder, and copies a crashed daemon left behind are removed after a day.
+  rein's tools to connect before the first request. rein prefers a private folder for the MCP
+  config and removes day-old copies you own. On Windows, an administrator-owned folder no
+  longer blocks startup, and cleanup skips files owned by a group.
 
 ## 2.7.0 — 2026-12-15
 
