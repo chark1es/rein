@@ -114,13 +114,15 @@ jobs:
               - 'deploy/site.*'
               - 'PRIVACY.md'
             # The desktop and mobile shells are their own Cargo workspaces; their
-            # one path dependency on crates/* is the preview forward (ADR-158).
+            # path dependencies on crates/* are the preview forward (ADR-158)
+            # and, for the desktop, the login shell's environment (ADR-220).
             # tauri-desktop tests both.
             desktop:
               - *ci
               - 'apps/desktop/**'
               - 'apps/mobile/**'
               - 'crates/rein-port-forward/**'
+              - 'crates/rein-shell-env/**'
               # Interface updates: the publish script is checked with the
               # phone crate's verifier (ADR-120).
               - 'scripts/ota-fingerprint.mjs'
