@@ -6,7 +6,7 @@ describe("notifier memory", () => {
   it("explains a failed turn with the error that preceded it", () => {
     const memory = new NotificationMemory();
     memory.rememberError("thr_1", "the provider rejected the model", 1_000);
-    memory.completeTurn("thr_1", "failed", 1_100);
+    memory.completeTurn("thr_1", "turn_1", "failed", 1_100);
     expect(memory.lastTurn("thr_1")).toEqual({
       status: "failed",
       error: "the provider rejected the model",
@@ -16,10 +16,10 @@ describe("notifier memory", () => {
   it("forgets an older error when the thread starts a new turn", () => {
     const memory = new NotificationMemory();
     memory.rememberError("thr_1", "the provider rejected the model", 1_000);
-    memory.completeTurn("thr_1", "failed", 1_100);
+    memory.completeTurn("thr_1", "turn_1", "failed", 1_100);
     memory.startTurn("thr_1");
 
-    memory.completeTurn("thr_1", "failed", 2_000);
+    memory.completeTurn("thr_1", "turn_2", "failed", 2_000);
     expect(memory.lastTurn("thr_1")).toEqual({ status: "failed", error: null });
   });
 
@@ -40,7 +40,7 @@ describe("notifier memory", () => {
 
   it("remembers a live completion until it is announced", () => {
     const memory = new NotificationMemory();
-    memory.completeTurn("thr_1", "completed", 1_000);
+    memory.completeTurn("thr_1", "turn_1", "completed", 1_000);
     expect(memory.hasLiveCompletion("thr_1")).toBe(true);
     memory.announceFinished("thr_1");
     expect(memory.hasLiveCompletion("thr_1")).toBe(false);
@@ -48,22 +48,22 @@ describe("notifier memory", () => {
 
   it("does not treat a replayed completion as a live announcement", () => {
     const memory = new NotificationMemory();
-    memory.completeTurn("thr_1", "completed", 1_000, false);
+    memory.completeTurn("thr_1", "turn_1", "completed", 1_000, false);
     expect(memory.lastTurn("thr_1")).toEqual({ status: "completed", error: null });
     expect(memory.hasLiveCompletion("thr_1")).toBe(false);
   });
 
   it("forgets a live completion when a new turn starts", () => {
     const memory = new NotificationMemory();
-    memory.completeTurn("thr_1", "completed", 1_000);
+    memory.completeTurn("thr_1", "turn_1", "completed", 1_000);
     memory.startTurn("thr_1");
     expect(memory.hasLiveCompletion("thr_1")).toBe(false);
   });
 
   it("forgets every live completion when the baseline is re-seeded", () => {
     const memory = new NotificationMemory();
-    memory.completeTurn("thr_1", "completed", 1_000);
-    memory.completeTurn("thr_2", "completed", 1_000);
+    memory.completeTurn("thr_1", "turn_1", "completed", 1_000);
+    memory.completeTurn("thr_2", "turn_2", "completed", 1_000);
     memory.clearCompletions();
     expect(memory.hasLiveCompletion("thr_1")).toBe(false);
     expect(memory.hasLiveCompletion("thr_2")).toBe(false);
