@@ -84,6 +84,10 @@ struct Live {
 struct Device {
     /// Follows the machine: see [`Device::follow`].
     budget: Mutex<Budget>,
+    /// A rewrite failed part way: some limits may already be the new ones,
+    /// so the next look rewrites them all even if the machine is back to
+    /// the size `budget` was built from.
+    stale: std::sync::atomic::AtomicBool,
     group: platform::Group,
     live: Mutex<Live>,
 }
@@ -111,12 +115,16 @@ impl Device {
     /// with memory free, or sit above what exists, so the kernel's own OOM
     /// killer acts before rein's limit can.
     ///
+    /// `host` is an error when any figure behind it could not be read: a
+    /// guess must never shrink a workload's limits, so the budget stays.
+    ///
     /// Callers hold `live`, so one rewrite runs at a time. Only a complete
-    /// rewrite is recorded; a failed one is tried again next time.
+    /// rewrite is recorded; a failed one marks the limits stale, and the next
+    /// look rewrites them whatever size the machine is then.
     fn follow(&self, live: &Live, host: io::Result<Limits>) {
         let Ok(host) = host else { return };
         let old = self.budget();
-        if !moved(old.host, host) {
+        if !moved(old.host, host) && !self.stale.load(Ordering::Acquire) {
             return;
         }
         let new = Budget::new(host);
@@ -129,11 +137,15 @@ impl Device {
         match result {
             Ok(()) => {
                 *lock(&self.budget) = new;
+                self.stale.store(false, Ordering::Release);
                 tracing::info!(target: "rein_daemon::resources",
                     old = ?old.host, new = ?host, "workload budgets follow a change in memory or CPUs");
             }
-            Err(error) => tracing::warn!(target: "rein_daemon::resources",
-                %error, "could not apply new workload budgets; retrying later"),
+            Err(error) => {
+                self.stale.store(true, Ordering::Release);
+                tracing::warn!(target: "rein_daemon::resources",
+                    %error, "could not apply new workload budgets; retrying later");
+            }
         }
     }
 }
@@ -156,7 +168,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 fn device() -> io::Result<&'static Device> {
     DEVICE
         .get_or_init(|| {
-            let budget = Budget::new(platform::capacity()?);
+            let budget = Budget::new(platform::initial_capacity()?);
             let group = platform::Group::device(budget)?;
             tracing::info!(target: "rein_daemon::resources",
                 ?budget,
@@ -168,6 +180,7 @@ fn device() -> io::Result<&'static Device> {
                 .spawn(monitor)?;
             Ok(Device {
                 budget: Mutex::new(budget),
+                stale: std::sync::atomic::AtomicBool::new(false),
                 group,
                 live: Mutex::default(),
             })

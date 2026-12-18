@@ -10,12 +10,69 @@ const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
 #[cfg(target_os = "linux")]
 fn current() -> Option<PathBuf> {
-    let text = fs::read_to_string("/proc/self/cgroup").ok()?;
+    cgroup_in(&fs::read_to_string("/proc/self/cgroup").ok()?)
+}
+
+/// The cgroup v2 path `/proc/self/cgroup` names, or `None` without one.
+#[cfg(target_os = "linux")]
+fn cgroup_in(text: &str) -> Option<PathBuf> {
     let relative = text.lines().find_map(|line| line.strip_prefix("0::/"))?;
     if relative.split('/').any(|part| part == "..") {
         return None;
     }
     Some(PathBuf::from(CGROUP_ROOT).join(relative))
+}
+
+/// A cgroup's `memory.max`: `Ok(None)` when it sets no limit (`max`, or no
+/// memory controller there), an error when the file cannot be read or says
+/// something else. Unreadable is not unlimited.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn memory_max(dir: &Path) -> io::Result<Option<u64>> {
+    let Some(text) = limit_file(&dir.join("memory.max"))? else {
+        return Ok(None);
+    };
+    match text.trim() {
+        "max" => Ok(None),
+        value => value.parse().map(Some).map_err(|_| garbled("memory.max")),
+    }
+}
+
+/// A cgroup's `cpu.max` quota in thousandths of a CPU, read like
+/// [`memory_max`].
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn cpu_max(dir: &Path) -> io::Result<Option<u64>> {
+    let Some(text) = limit_file(&dir.join("cpu.max"))? else {
+        return Ok(None);
+    };
+    let mut fields = text.split_whitespace();
+    let quota = fields.next().ok_or_else(|| garbled("cpu.max"))?;
+    let period = fields
+        .next()
+        .and_then(|period| period.parse::<u64>().ok())
+        .filter(|period| *period > 0)
+        .ok_or_else(|| garbled("cpu.max"))?;
+    match quota {
+        "max" => Ok(None),
+        quota => {
+            let quota = quota.parse::<u64>().map_err(|_| garbled("cpu.max"))?;
+            Ok(Some(quota.saturating_mul(1000) / period))
+        }
+    }
+}
+
+/// A limit file's text, or `None` where the cgroup has no such file.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn limit_file(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn garbled(file: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("unexpected {file}"))
 }
 
 /// The cgroups from `path` up to and including `root`, the nearest first.
@@ -46,7 +103,7 @@ fn memory_in(meminfo: &str, cgroup: Option<&Path>, root: &Path) -> (Option<u64>,
     let mut available = meminfo_field(meminfo, "MemAvailable:");
     let mut total = meminfo_field(meminfo, "MemTotal:");
     for dir in cgroup.into_iter().flat_map(|path| ancestors(path, root)) {
-        if let Some(max) = number(dir.join("memory.max")) {
+        if let Ok(Some(max)) = memory_max(dir) {
             total = Some(total.map_or(max, |total| total.min(max)));
             if let Some(used) = working_set(dir) {
                 available = available.map(|available| available.min(max.saturating_sub(used)));
@@ -61,13 +118,7 @@ fn memory_in(meminfo: &str, cgroup: Option<&Path>, root: &Path) -> (Option<u64>,
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn cpu_quota_in(cgroup: &Path, root: &Path) -> Option<(PathBuf, u64)> {
     ancestors(cgroup, root)
-        .filter_map(|dir| {
-            let line = fs::read_to_string(dir.join("cpu.max")).ok()?;
-            let mut fields = line.split_whitespace();
-            let quota = fields.next()?.parse::<u64>().ok()?;
-            let period = fields.next()?.parse::<u64>().ok().filter(|p| *p > 0)?;
-            Some((dir.to_path_buf(), quota.saturating_mul(1000) / period))
-        })
+        .filter_map(|dir| Some((dir.to_path_buf(), cpu_max(dir).ok()??)))
         .min_by_key(|(_, millicores)| *millicores)
 }
 
@@ -131,38 +182,126 @@ impl CpuQuota {
     }
 }
 
-pub(super) fn capacity() -> io::Result<Limits> {
-    let mut limits = Limits {
-        cpu: std::thread::available_parallelism().map_or(1, usize::from) as u64 * 1000,
-        bytes: 4 * 1024 * super::MIB,
-    };
-    #[cfg(target_os = "linux")]
-    {
-        let root = Path::new(CGROUP_ROOT);
-        let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
-        let cgroup = current();
-        if let (_, Some(total)) = memory_in(&meminfo, cgroup.as_deref(), root) {
-            limits.bytes = total;
-        }
-        if let Some((_, quota)) = cgroup.as_deref().and_then(|path| cpu_quota_in(path, root)) {
-            limits.cpu = limits.cpu.min(quota);
+/// Memory assumed when the machine's cannot be read.
+const FALLBACK_BYTES: u64 = 4 * 1024 * super::MIB;
+
+/// The machine as rein's budget sees it, and whether every figure behind it
+/// was read. An incomplete reading is a guess (4 GiB of memory, one CPU).
+struct Probe {
+    limits: Limits,
+    complete: bool,
+}
+
+impl Probe {
+    /// Only a complete reading may replace a budget: an unreadable
+    /// `/proc/meminfo` on a 16 GiB machine must not become a 4 GiB budget
+    /// that stops agents using what they are allowed.
+    fn checked(self) -> io::Result<Limits> {
+        if self.complete {
+            Ok(self.limits)
+        } else {
+            Err(io::Error::other("memory or CPU limits could not be read"))
         }
     }
+}
+
+/// [`Probe`] from `/proc/meminfo`'s total and `cpus` (thousandths), narrowed
+/// by every enclosing cgroup's `memory.max` and `cpu.max`. `meminfo` is
+/// `None` when it could not be read.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn capacity_in(meminfo: Option<&str>, cgroup: Option<&Path>, root: &Path, cpus: u64) -> Probe {
+    let mut bytes = meminfo.and_then(|meminfo| meminfo_field(meminfo, "MemTotal:"));
+    let mut complete = bytes.is_some();
+    let mut cpu = cpus;
+    for dir in cgroup.into_iter().flat_map(|path| ancestors(path, root)) {
+        match memory_max(dir) {
+            Ok(Some(max)) => bytes = Some(bytes.map_or(max, |bytes| bytes.min(max))),
+            Ok(None) => {}
+            Err(_) => complete = false,
+        }
+        match cpu_max(dir) {
+            Ok(Some(quota)) => cpu = cpu.min(quota),
+            Ok(None) => {}
+            Err(_) => complete = false,
+        }
+    }
+    Probe {
+        limits: Limits {
+            cpu,
+            bytes: bytes.unwrap_or(FALLBACK_BYTES),
+        },
+        complete,
+    }
+}
+
+fn probe() -> Probe {
+    let parallelism = std::thread::available_parallelism();
+    let cpus = parallelism.as_ref().map_or(1, |cpus| usize::from(*cpus)) as u64 * 1000;
+    #[cfg(target_os = "linux")]
+    let probe = {
+        let meminfo = fs::read_to_string("/proc/meminfo").ok();
+        let (cgroup, read) = match fs::read_to_string("/proc/self/cgroup") {
+            Ok(text) => (cgroup_in(&text), true),
+            Err(_) => (None, false),
+        };
+        let probe = capacity_in(
+            meminfo.as_deref(),
+            cgroup.as_deref(),
+            Path::new(CGROUP_ROOT),
+            cpus,
+        );
+        Probe {
+            complete: probe.complete && read,
+            ..probe
+        }
+    };
     #[cfg(target_os = "macos")]
-    {
+    let probe = {
+        let mut bytes = 0u64;
         let mut size = size_of::<u64>();
         // SAFETY: hw.memsize writes a uint64_t to the sized buffer.
-        unsafe {
+        let status = unsafe {
             libc::sysctlbyname(
                 c"hw.memsize".as_ptr(),
-                (&raw mut limits.bytes).cast(),
+                (&raw mut bytes).cast(),
                 &mut size,
                 std::ptr::null_mut(),
                 0,
-            );
+            )
+        };
+        let read = status == 0 && bytes > 0;
+        Probe {
+            limits: Limits {
+                cpu: cpus,
+                bytes: if read { bytes } else { FALLBACK_BYTES },
+            },
+            complete: read,
         }
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let probe = Probe {
+        limits: Limits {
+            cpu: cpus,
+            bytes: FALLBACK_BYTES,
+        },
+        complete: true,
+    };
+    Probe {
+        complete: probe.complete && parallelism.is_ok(),
+        ..probe
     }
-    Ok(limits)
+}
+
+/// The machine's memory and CPUs, or an error when any of it could not be
+/// read; a live budget then keeps what it has.
+pub(super) fn capacity() -> io::Result<Limits> {
+    probe().checked()
+}
+
+/// The machine at startup, when there is no budget yet: a figure that could
+/// not be read is guessed.
+pub(super) fn initial_capacity() -> io::Result<Limits> {
+    Ok(probe().limits)
 }
 
 fn number(path: PathBuf) -> Option<u64> {
@@ -566,68 +705,107 @@ mod tests {
         assert_eq!(quota.usage_usec(), None);
     }
 
-    #[test]
-    fn limits_follow_a_change_in_memory_or_cpus() {
-        let dir = tempfile::tempdir().unwrap();
-        let workloads = dir.path().join("rein-workloads");
-        let family_path = workloads.join("1");
-        fs::create_dir_all(&family_path).unwrap();
-        let host = Limits {
-            cpu: 4000,
-            bytes: 8 * GIB,
-        };
-        let budget = Budget::new(host);
-        write_limits(&workloads, budget.device).unwrap();
-        write_limits(&family_path, budget.family).unwrap();
-        let family = Arc::new(super::super::Family {
-            id: "f".into(),
-            group: Group {
-                path: Some(family_path.clone()),
-            },
-        });
-        let device = super::super::Device {
-            budget: std::sync::Mutex::new(budget),
-            group: Group {
-                path: Some(workloads.clone()),
-            },
-            live: std::sync::Mutex::default(),
-        };
-        super::super::lock(&device.live)
-            .families
-            .insert("f".into(), Arc::downgrade(&family));
-        let limits = |path: &PathBuf| {
+    /// A device and one live family, as cgroup folders under a temporary
+    /// directory, with limits written for `host`.
+    struct Following {
+        dir: tempfile::TempDir,
+        workloads: PathBuf,
+        family_path: PathBuf,
+        _family: Arc<super::super::Family>,
+        device: super::super::Device,
+    }
+
+    impl Following {
+        fn new(host: Limits) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let workloads = dir.path().join("rein-workloads");
+            let family_path = workloads.join("1");
+            fs::create_dir_all(&family_path).unwrap();
+            let budget = Budget::new(host);
+            write_limits(&workloads, budget.device).unwrap();
+            write_limits(&family_path, budget.family).unwrap();
+            let family = Arc::new(super::super::Family {
+                id: "f".into(),
+                group: Group {
+                    path: Some(family_path.clone()),
+                },
+            });
+            let device = super::super::Device {
+                budget: std::sync::Mutex::new(budget),
+                stale: std::sync::atomic::AtomicBool::new(false),
+                group: Group {
+                    path: Some(workloads.clone()),
+                },
+                live: std::sync::Mutex::default(),
+            };
+            super::super::lock(&device.live)
+                .families
+                .insert("f".into(), Arc::downgrade(&family));
+            Self {
+                dir,
+                workloads,
+                family_path,
+                _family: family,
+                device,
+            }
+        }
+
+        fn follow(&self, host: io::Result<Limits>) {
+            let live = super::super::lock(&self.device.live);
+            self.device.follow(&live, host);
+        }
+
+        /// A group's `memory.max` and `cpu.max`; `memory.high` is never above
+        /// `memory.max`.
+        fn limits(path: &Path) -> (u64, String) {
             let high = number(path.join("memory.high")).unwrap();
             let max = number(path.join("memory.max")).unwrap();
             assert!(high <= max);
             let cpu = fs::read_to_string(path.join("cpu.max")).unwrap();
             (max, cpu.trim().to_owned())
+        }
+
+        /// Both groups hold `host`'s budget.
+        fn assert_written(&self, host: Limits) {
+            let budget = Budget::new(host);
+            assert_eq!(
+                Self::limits(&self.workloads),
+                (
+                    budget.device.bytes,
+                    format!("{} 100000", budget.device.cpu * 100)
+                )
+            );
+            assert_eq!(
+                Self::limits(&self.family_path),
+                (
+                    budget.family.bytes,
+                    format!("{} 100000", budget.family.cpu * 100)
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn limits_follow_a_change_in_memory_or_cpus() {
+        let host = Limits {
+            cpu: 4000,
+            bytes: 8 * GIB,
         };
-        let follow = |host: io::Result<Limits>| {
-            let live = super::super::lock(&device.live);
-            device.follow(&live, host);
-        };
+        let f = Following::new(host);
 
         // Nothing changed, or the machine could not be read: no rewrite.
-        follow(Ok(host));
-        follow(Err(io::Error::other("unreadable")));
-        assert_eq!(device.budget().host, host);
+        f.follow(Ok(host));
+        f.follow(Err(io::Error::other("unreadable")));
+        assert_eq!(f.device.budget().host, host);
 
         // The VM grew to 16 GiB and 8 CPUs.
         let grown = Limits {
             cpu: 8000,
             bytes: 16 * GIB,
         };
-        follow(Ok(grown));
-        let new = Budget::new(grown);
-        assert_eq!(device.budget().host, grown);
-        assert_eq!(
-            limits(&workloads),
-            (new.device.bytes, format!("{} 100000", new.device.cpu * 100))
-        );
-        assert_eq!(
-            limits(&family_path),
-            (new.family.bytes, format!("{} 100000", new.family.cpu * 100))
-        );
+        f.follow(Ok(grown));
+        assert_eq!(f.device.budget().host, grown);
+        f.assert_written(grown);
 
         // It shrank to 2 GiB, but one family's limits cannot be written: the
         // change is not recorded, so the next look tries again.
@@ -635,16 +813,98 @@ mod tests {
             cpu: 8000,
             bytes: 2 * GIB,
         };
-        fs::rename(&family_path, dir.path().join("moved")).unwrap();
-        follow(Ok(shrunk));
-        assert_eq!(device.budget().host, grown);
-        fs::rename(dir.path().join("moved"), &family_path).unwrap();
-        follow(Ok(shrunk));
-        let new = Budget::new(shrunk);
-        assert_eq!(device.budget().host, shrunk);
-        assert_eq!(limits(&workloads).0, new.device.bytes);
-        assert_eq!(limits(&family_path).0, new.family.bytes);
-        drop(family);
+        let moved = f.dir.path().join("moved");
+        fs::rename(&f.family_path, &moved).unwrap();
+        f.follow(Ok(shrunk));
+        assert_eq!(f.device.budget().host, grown);
+        fs::rename(&moved, &f.family_path).unwrap();
+        f.follow(Ok(shrunk));
+        assert_eq!(f.device.budget().host, shrunk);
+        f.assert_written(shrunk);
+    }
+
+    #[test]
+    fn a_half_written_change_is_undone_when_the_machine_returns_to_its_size() {
+        let host = Limits {
+            cpu: 8000,
+            bytes: 16 * GIB,
+        };
+        let f = Following::new(host);
+        // A shrink reaches the device group, then fails on the family.
+        let moved = f.dir.path().join("moved");
+        fs::rename(&f.family_path, &moved).unwrap();
+        f.follow(Ok(Limits {
+            bytes: 2 * GIB,
+            ..host
+        }));
+        assert_eq!(f.device.budget().host, host);
+        assert_eq!(
+            Following::limits(&f.workloads).0,
+            Budget::new(Limits {
+                bytes: 2 * GIB,
+                ..host
+            })
+            .device
+            .bytes
+        );
+        // The VM is back to 16 GiB before the retry: the budget matches the
+        // machine, but the device still holds the 2 GiB limit, so it is
+        // written again.
+        fs::rename(&moved, &f.family_path).unwrap();
+        f.follow(Ok(host));
+        assert_eq!(f.device.budget().host, host);
+        f.assert_written(host);
+        // Once whole, an unchanged machine writes nothing.
+        fs::write(f.workloads.join("cpu.max"), "1000 100000").unwrap();
+        f.follow(Ok(host));
+        assert_eq!(Following::limits(&f.workloads).1, "1000 100000");
+    }
+
+    #[test]
+    fn a_failed_probe_never_shrinks_the_limits() {
+        let (dir, unit, control) = fake_tree();
+        let root = dir.path();
+        let probe = |meminfo: Option<&str>| capacity_in(meminfo, Some(&control), root, 8000);
+        // Read in full: the host's memory, and no cgroup limit ("max").
+        let host = probe(Some(MEMINFO)).checked().unwrap();
+        assert_eq!(
+            host,
+            Limits {
+                cpu: 8000,
+                bytes: 16 * GIB
+            }
+        );
+        let f = Following::new(host);
+
+        // /proc/meminfo could not be read: the 4 GiB guess is not a reading.
+        let unreadable = probe(None);
+        assert_eq!(unreadable.limits.bytes, FALLBACK_BYTES);
+        f.follow(unreadable.checked());
+        assert_eq!(f.device.budget().host, host);
+        f.assert_written(host);
+
+        // A limit file that says something unexpected is not "no limit".
+        fs::write(unit.join("memory.max"), "garbled\n").unwrap();
+        assert!(probe(Some(MEMINFO)).checked().is_err());
+        fs::write(unit.join("memory.max"), "max\n").unwrap();
+        fs::write(unit.join("cpu.max"), "\n").unwrap();
+        assert!(probe(Some(MEMINFO)).checked().is_err());
+
+        // A real limit, and a cgroup without the files, read in full.
+        fs::write(unit.join("memory.max"), (4 * GIB).to_string()).unwrap();
+        fs::write(unit.join("cpu.max"), "150000 100000\n").unwrap();
+        fs::remove_file(control.join("memory.max")).unwrap();
+        fs::remove_file(control.join("cpu.max")).unwrap();
+        let limited = probe(Some(MEMINFO)).checked().unwrap();
+        assert_eq!(
+            limited,
+            Limits {
+                cpu: 1500,
+                bytes: 4 * GIB
+            }
+        );
+        f.follow(Ok(limited));
+        f.assert_written(limited);
     }
 
     #[test]

@@ -36,11 +36,22 @@ fn memory() -> io::Result<MEMORYSTATUSEX> {
     Ok(status)
 }
 
-pub(super) fn capacity() -> io::Result<Limits> {
+/// The machine at startup: a CPU count that cannot be read is one.
+pub(super) fn initial_capacity() -> io::Result<Limits> {
     let status = memory()?;
     Ok(Limits {
         cpu: std::thread::available_parallelism().map_or(1, usize::from) as u64 * 1000,
         bytes: status.ullTotalPhys.min(status.ullTotalPageFile),
+    })
+}
+
+/// The machine's memory and CPUs, or an error when any of it could not be
+/// read; a live budget then keeps what it has instead of shrinking to a guess.
+pub(super) fn capacity() -> io::Result<Limits> {
+    let cpus = std::thread::available_parallelism()?;
+    Ok(Limits {
+        cpu: usize::from(cpus) as u64 * 1000,
+        ..initial_capacity()?
     })
 }
 
