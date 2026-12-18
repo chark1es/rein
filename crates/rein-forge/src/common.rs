@@ -656,12 +656,12 @@ pub fn github_check_status(status: &str, conclusion: Option<&str>) -> ForgeCheck
 pub fn gitlab_check_status(status: &str) -> ForgeCheckStatus {
     match status {
         "created" | "pending" | "preparing" | "scheduled" => ForgeCheckStatus::Queued,
-        "running" => ForgeCheckStatus::InProgress,
+        // A canceling job still runs after_script. Its completion time and
+        // failure are only final once GitLab reports it canceled.
+        "running" | "canceling" => ForgeCheckStatus::InProgress,
         "success" => ForgeCheckStatus::Success,
         "failed" => ForgeCheckStatus::Failure,
-        // `canceling` is on its way to cancelled; reading it as unknown kept
-        // the checks from ever finishing.
-        "canceled" | "cancelled" | "canceling" => ForgeCheckStatus::Cancelled,
+        "canceled" | "cancelled" => ForgeCheckStatus::Cancelled,
         "skipped" => ForgeCheckStatus::Skipped,
         "manual" => ForgeCheckStatus::ActionRequired,
         "waiting_for_resource" | "blocked" => ForgeCheckStatus::Queued,
