@@ -92,6 +92,23 @@ All notable changes to rein are recorded here. The format follows
   folder. On Windows rein runs Git for Windows' real `git.exe` instead of its launcher, and on
   macOS it skips the `/usr/bin/git` xcrun shim, so each git call starts one process instead of
   two (ADR-194).
+- **A computer whose clock drifted still connects.** rein-connect only accepts a request signed
+  within a minute of its own clock, so a WSL distribution after the Windows host slept, or a
+  dual-boot PC keeping local time, could stay offline for good. The daemon now learns
+  rein-connect's time from its answers and signs with it, retrying a refused request once at once
+  instead of again with the same wrong clock. rein-connect's refusal says how far off the clock is.
+- **A token refresh that its caller stopped waiting for still finishes.** rein-connect replaces
+  the refresh token on every refresh; a check that gave up after 8 s, or a daemon stopping, could
+  drop the new one and sign the computer out about 30 s later. The refresh now runs and saves on
+  its own, and a stopping daemon waits up to 2 s for it while it shuts everything else down.
+- **Pairing links skip a proxy's TUN address.** With Clash, Surge or sing-box in TUN mode, the
+  computer's `198.18.x.x` fake-IP address was offered first, so a phone tried a dead address
+  before the real one. It is no longer advertised.
+- **Devices stay listed when a tool fails for a moment.** If `adb` or `xcrun simctl` fails or
+  times out, the Device tab keeps that tool's last devices beside the error, and taps on a running
+  device keep working. An emulator kept this way is first asked which AVD it runs before rein stops
+  it or sends it input, since another emulator may have taken its serial, and an emulator or
+  Simulator you stopped is not shown running again.
 - **Threads keep updating after a bad event or a failed listener.** The app repairs the affected
   thread and keeps the other updates. If the encrypted link still answers, the app gives a busy
   computer up to a minute before retrying. Relay-only connections wait for a sleeping computer
