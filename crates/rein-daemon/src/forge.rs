@@ -2070,7 +2070,7 @@ fn checks_signature(checks: &ForgeChecks) -> String {
         signature.push('|');
         signature.push_str(&check.name);
         signature.push(':');
-        signature.push_str(&format!("{:?}", check.status));
+        signature.push_str(&format!("{:?}:{:?}", check.status, check.expected));
     }
     signature
 }
@@ -2305,6 +2305,30 @@ mod tests {
             service.watched_prs(),
             vec![("other".to_owned(), repo, number)]
         );
+    }
+
+    #[test]
+    fn checks_signature_changes_when_an_expected_check_reports_queued() {
+        let (_, repo, number) = watch_key(7);
+        let mut checks = rein_forge::finish_checks(
+            &repo,
+            number,
+            "sha".into(),
+            vec![rein_protocol::ForgeCheck {
+                name: "ci".into(),
+                status: rein_protocol::ForgeCheckStatus::Queued,
+                details_url: None,
+                description: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
+                required: Some(true),
+                expected: Some(true),
+            }],
+        );
+        let expected = checks_signature(&checks);
+        checks.checks[0].expected = None;
+        assert_ne!(expected, checks_signature(&checks));
     }
 
     #[test]
