@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ClientFrame, ResponseBody } from "@/gen";
 import {
   type BinaryFrame,
   BinaryKind,
@@ -6,8 +7,9 @@ import {
   encodeBinaryFrame,
   ptyInputReplySeq,
 } from "@/lib/client/binary";
-import type { ReinClient } from "@/lib/client/client";
+import { ReinClient } from "@/lib/client/client";
 import { ReinRequestError } from "@/lib/client/errors";
+import type { TransportHandlers } from "@/lib/client/types";
 import type { TerminalShellChoice } from "./terminal-controller";
 
 /**
@@ -186,6 +188,7 @@ function fakeClient(
     onTerminalEvent: () => () => undefined,
     onStatus: () => () => undefined,
     onReady: () => () => undefined,
+    onSessionEnd: () => () => undefined,
     sendBinary: (bytes: Uint8Array) => {
       const frame = decodeBinaryFrame(bytes);
       if (frame) sent.push(frame);
@@ -250,23 +253,23 @@ function pushFrame(binary: BinarySink, kind: BinaryFrame["kind"], seq: number, t
 describe("terminal controller query replies", () => {
   beforeEach(() => {
     Object.defineProperty(globalThis, "window", {
-      value: {
+      value: Object.assign(new EventTarget(), {
         matchMedia: () => ({
           matches: false,
           addEventListener: () => undefined,
           removeEventListener: () => undefined,
         }),
-      },
+      }),
       configurable: true,
     });
     const classList = { contains: () => false };
     Object.defineProperty(globalThis, "document", {
-      value: {
+      value: Object.assign(new EventTarget(), {
         documentElement: {
           getAttribute: () => null,
           classList,
         },
-      },
+      }),
       configurable: true,
     });
     Object.defineProperty(globalThis, "MutationObserver", {
@@ -726,6 +729,8 @@ describe("terminal controller query replies", () => {
     const binary: BinarySink = { handler: null };
     const requests: Array<Record<string, unknown>> = [];
     const statusListeners = new Set<(snapshot: { status: string }) => void>();
+    let snapshot = { status: "online", lastConnectedAt: 1 };
+    const sessionEndListeners = new Set<() => void>();
     const readyListeners = new Set<() => void>();
     const link = {
       binary,
@@ -737,7 +742,17 @@ describe("terminal controller query replies", () => {
       /** Throws instead of sending when set (the transport refusing a frame). */
       refuse: null as null | ((bytes: Uint8Array) => Error | null),
       status(status: string) {
-        for (const listener of [...statusListeners]) listener({ status });
+        snapshot = { ...snapshot, status };
+        for (const listener of [...statusListeners]) listener(snapshot);
+      },
+      drop() {
+        for (const listener of [...sessionEndListeners]) listener();
+        this.status("degraded");
+      },
+      hello() {
+        snapshot = { ...snapshot, lastConnectedAt: snapshot.lastConnectedAt + 1 };
+        this.status("online");
+        this.ready();
       },
       ready() {
         for (const listener of [...readyListeners]) listener();
@@ -747,6 +762,11 @@ describe("terminal controller query replies", () => {
     const base = fakeClient(sent, binary, 0, requests);
     const client = {
       ...base,
+      getSnapshot: () => snapshot,
+      onSessionEnd: (listener: () => void) => {
+        sessionEndListeners.add(listener);
+        return () => sessionEndListeners.delete(listener);
+      },
       onStatus: (listener: (snapshot: { status: string }) => void) => {
         statusListeners.add(listener);
         return () => statusListeners.delete(listener);
@@ -802,9 +822,141 @@ describe("terminal controller query replies", () => {
   };
 
   describe("after a reconnect", () => {
+    it("resumes a secure path in place but waits for a fresh viewer after a real client reconnect", async () => {
+      vi.useFakeTimers();
+      let socket!: TransportHandlers;
+      const requests: string[] = [];
+      const sent: BinaryFrame[] = [];
+      let finishAttach: (() => void) | undefined;
+      const client = new ReinClient({
+        reconnect: { baseMs: 1, jitter: 0 },
+        transportLabel: "mock",
+        transportFactory: ({ attempt }) => ({
+          kind: "mock",
+          connect(handlers) {
+            socket = handlers;
+            handlers.onOpen();
+          },
+          close() {},
+          redialNow() {},
+          send(data) {
+            if (typeof data !== "string") {
+              const frame = decodeBinaryFrame(data);
+              if (frame) sent.push(frame);
+              return;
+            }
+            const { id, body } = JSON.parse(data) as ClientFrame;
+            const reply = (value: ResponseBody) =>
+              socket.onMessage(JSON.stringify({ kind: "response", id, result: { Ok: value } }));
+            if (body.type.startsWith("terminal_")) requests.push(body.type);
+            if (body.type === "hello") {
+              reply({
+                type: "hello",
+                protocol_version: 1,
+                server_version: "test",
+                device_id: "dev_test",
+                daemon_machine_id: null,
+                local_host: "host_test",
+                hosts: [],
+                daemon_timezone: "UTC",
+              });
+            } else if (body.type === "subscribe") {
+              reply({ type: "subscribed", replay_through: 0 });
+            } else if (body.type === "terminal_open") {
+              reply({ type: "terminal_opened", terminal: TERMINAL_INFO });
+            } else if (body.type === "terminal_attach") {
+              const attach = () =>
+                reply({
+                  type: "terminal_attached",
+                  terminal: { ...TERMINAL_INFO, stream_id: 7 + attempt },
+                  snapshot: "screen",
+                  start_seq: 0,
+                });
+              if (attempt === 0) attach();
+              else finishAttach = attach;
+            } else reply({ type: "ack" });
+          },
+        }),
+      });
+      try {
+        client.start();
+        await vi.advanceTimersByTimeAsync(1);
+        const { controller, term } = await startController([], 0, { client });
+        const path = (state: "online" | "degraded") =>
+          socket.onTransportStatus?.({
+            session_id: "00",
+            state,
+            active: null,
+            candidates: [],
+            switched: false,
+            detail: null,
+            updated_at: "",
+          });
+        path("degraded");
+        expect(controller.currentStatus.phase).toBe("reconnecting");
+        path("online");
+        expect(controller.currentStatus.phase).toBe("attached");
+        expect(requests).toEqual(["terminal_open", "terminal_attach"]);
+
+        socket.onClose({ code: 1006, reason: "", wasClean: false });
+        expect(client.getSnapshot().status).toBe("degraded");
+        await vi.advanceTimersByTimeAsync(100);
+        expect(client.getSnapshot().status).toBe("online");
+        expect(requests).toEqual(["terminal_open", "terminal_attach", "terminal_attach"]);
+        expect(controller.currentStatus.phase).toBe("reconnecting");
+        expect(term.options.disableStdin).toBe(true);
+        controller.send("x");
+        expect(sent).toEqual([]);
+        finishAttach?.();
+        await flush();
+        expect(controller.currentStatus.phase).toBe("attached");
+        controller.send("y");
+        expect(sent.map((frame) => frame.streamId)).toEqual([8]);
+        controller.dispose();
+      } finally {
+        client.stop();
+        vi.useRealTimers();
+      }
+    });
+
+    it("keeps queued input paused through online and a pending attach, even on replayed ready", async () => {
+      vi.useFakeTimers();
+      try {
+        const sent: BinaryFrame[] = [];
+        const { controller, term, link, statuses } = await startLinked(sent);
+        link.refuse = () => new Error("window is full");
+        term.input("queued");
+        link.drop();
+        link.refuse = null;
+        link.status("online");
+        expect(statuses).toEqual(["attached", "reconnecting"]);
+        let answer!: () => void;
+        link.attach = () =>
+          new Promise((resolve) => {
+            answer = () => resolve({ terminal: TERMINAL_INFO, snapshot: "", start_seq: 0 });
+          });
+        link.ready();
+        link.status("online");
+        await vi.advanceTimersByTimeAsync(200);
+        expect(sent).toEqual([]);
+        answer();
+        await flush();
+        expect(sent.map(payload)).toEqual(["queued"]);
+        link.ready();
+        expect(term.options.disableStdin).toBe(true);
+        expect(link.types().filter((type) => type === "terminal_attach")).toHaveLength(3);
+        answer();
+        await flush();
+        expect(controller.currentStatus.phase).toBe("attached");
+        controller.dispose();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("keeps xterm and says it is reconnecting while the connection is down", async () => {
       const { controller, term, link } = await startLinked([]);
-      link.status("connecting");
+      link.drop();
       expect(controller.currentStatus.phase).toBe("reconnecting");
       // Nothing typed reaches a dead viewer while it is down.
       expect(term.options.disableStdin).toBe(true);
@@ -813,12 +965,10 @@ describe("terminal controller query replies", () => {
 
     it("attaches again with the current grid, never opening or closing a shell", async () => {
       const { controller, term, link } = await startLinked([]);
-      link.status("offline");
-      link.status("connecting");
+      link.drop();
       term.cols = 132;
       term.rows = 40;
-      link.status("online");
-      link.ready();
+      link.hello();
       await flush();
       expect(link.types()).toEqual(["terminal_open", "terminal_attach", "terminal_attach"]);
       expect(link.requests[2]).toMatchObject({
@@ -841,9 +991,8 @@ describe("terminal controller query replies", () => {
         snapshot: "SNAPSHOT",
         start_seq: 40,
       });
-      link.status("connecting");
-      link.status("online");
-      link.ready();
+      link.drop();
+      link.hello();
       await flush();
       expect(term.resets).toBe(1);
       expect(term.written.at(-1)).toBe("SNAPSHOT");
@@ -864,9 +1013,8 @@ describe("terminal controller query replies", () => {
         snapshot: "",
         start_seq: 0,
       });
-      link.status("offline");
-      link.status("online");
-      link.ready();
+      link.drop();
+      link.hello();
       await flush();
       term.input("a");
       expect(sent.map((frame) => frame.streamId)).toEqual([9]);
@@ -894,9 +1042,8 @@ describe("terminal controller query replies", () => {
           hint: "List terminals and attach to one that is still open",
         } as never);
       };
-      link.status("offline");
-      link.status("online");
-      link.ready();
+      link.drop();
+      link.hello();
       await flush();
       expect(controller.currentStatus.phase).toBe("closed");
       expect(link.types().filter((type) => type === "terminal_open")).toHaveLength(1);
@@ -906,9 +1053,8 @@ describe("terminal controller query replies", () => {
 
     it("attaches a borrowed terminal again", async () => {
       const { controller, link } = await startLinked([], { attachTo: TERMINAL_INFO.terminal_id });
-      link.status("connecting");
-      link.status("online");
-      link.ready();
+      link.drop();
+      link.hello();
       await flush();
       expect(link.types()).toEqual(["terminal_attach", "terminal_attach"]);
       expect(controller.currentStatus.phase).toBe("attached");
@@ -919,7 +1065,7 @@ describe("terminal controller query replies", () => {
       toasts.pushed.length = 0;
       const sent: BinaryFrame[] = [];
       const { controller, link } = await startLinked(sent);
-      link.status("connecting");
+      link.drop();
       controller.send("ls\r");
       expect(sent).toEqual([]);
       expect(toasts.pushed).toHaveLength(1);
