@@ -1,0 +1,155 @@
+use super::*;
+use crate::TransportCloseKind;
+use std::time::Duration;
+use tokio::time::timeout;
+
+const BOUND: Duration = Duration::from_secs(2);
+
+async fn start(script: &str) -> Result<Box<dyn HarnessSession>, HarnessError> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("codex");
+    crate::test_scripts::write_script(&path, &format!("#!/bin/sh\n{script}\n"));
+    let mut spec = crate::test_spec();
+    spec.workspace = dir.path().to_owned();
+    spec.mcp_endpoint = None;
+    let harness = CodexHarness::with_install(HarnessInstall {
+        path,
+        version: "0.0.0-fake".into(),
+    });
+    timeout(BOUND, harness.start_session(spec))
+        .await
+        .expect("startup hung")
+}
+
+async fn peer(on_turn: &str) -> Box<dyn HarnessSession> {
+    start(&format!(r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"turn/start"'*) {on_turn} ;;
+    *'"method":"thread/start"'*) printf '{{"id":%s,"result":{{"thread":{{"id":"root"}}}}}}\n' "$id" ;;
+    *) if [ -n "$id" ]; then printf '{{"id":%s,"result":{{}}}}\n' "$id"; fi ;;
+  esac
+done"#)).await.unwrap()
+}
+
+fn input() -> UserInput {
+    UserInput {
+        text: "hi".into(),
+        attachments: vec![],
+    }
+}
+
+#[tokio::test]
+async fn early_exit_explains_startup_failure() {
+    let err = start("echo 'invalid setting' >&2; exit 2")
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        err.contains("invalid setting") && err.contains("2"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn exit_during_a_request_wakes_it_and_refuses_new_work() {
+    let mut session = peer("echo 'unexpected end' >&2; exit 0").await;
+    let mut events = session.events();
+    let err = timeout(BOUND, session.send(input()))
+        .await
+        .expect("send hung")
+        .unwrap_err();
+    assert!(
+        matches!(err, HarnessError::Transport { .. }) && err.to_string().contains("unexpected end"),
+        "{err}"
+    );
+    assert!(session.is_closed() && session.transport_health().unwrap().is_closed());
+    assert!(matches!(
+        session.send(input()).await,
+        Err(HarnessError::NotSent { .. })
+    ));
+    timeout(BOUND, async {
+        while let Some(event) = events.next().await {
+            if let HarnessEvent::TransportClosed {
+                kind: TransportCloseKind::Exit,
+                message,
+                ..
+            } = event
+            {
+                assert!(message.contains("unexpected end"));
+                return;
+            }
+        }
+        panic!("missing exit report");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn crash_drains_output_then_ends_the_stream_with_session_alive() {
+    let mut session = peer(
+        r#"
+      printf '{"id":%s,"result":{"turn":{"id":"turn"}}}\n' "$id"
+      echo '{"method":"item/agentMessage/delta","params":{"delta":"partial"}}'
+      echo 'bad configuration' >&2
+      exit 1"#,
+    )
+    .await;
+    let events = session.events();
+    session.send(input()).await.unwrap();
+    let events = timeout(BOUND, events.collect::<Vec<_>>())
+        .await
+        .expect("stream stayed open");
+    assert!(matches!(events.first(), Some(HarnessEvent::TextDelta {text}) if text == "partial"));
+    assert!(
+        matches!(events.last(), Some(HarnessEvent::TransportClosed {kind: TransportCloseKind::Exit,message,..}) if message.contains("bad configuration"))
+    );
+}
+
+#[tokio::test]
+async fn intentional_shutdown_is_quiet() {
+    let mut session = peer(":").await;
+    let events = session.events();
+    session.shutdown().await.unwrap();
+    assert!(session.is_closed());
+    assert!(
+        timeout(BOUND, events.collect::<Vec<_>>())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn stdout_closed_by_a_live_process_wakes_the_request() {
+    let mut session = peer("exec 1>&-; sleep 30").await;
+    let mut events = session.events();
+    assert!(matches!(
+        timeout(BOUND, session.send(input())).await,
+        Ok(Err(HarnessError::Transport { .. }))
+    ));
+    assert!(matches!(
+        timeout(BOUND, events.next()).await.unwrap(),
+        Some(HarnessEvent::TransportClosed {
+            kind: TransportCloseKind::Eof,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn a_closed_stdin_wakes_the_next_request() {
+    let mut session = peer(r#"exec 0<&-; printf '{"id":%s,"result":{}}\n' "$id"; sleep 30"#).await;
+    session.send(input()).await.unwrap();
+    assert!(matches!(
+        timeout(BOUND, session.send(input())).await,
+        Ok(Err(HarnessError::Transport { .. }))
+    ));
+    assert_eq!(
+        session.transport_health().unwrap().close_kind(),
+        Some(TransportCloseKind::Write)
+    );
+}

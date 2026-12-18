@@ -1,0 +1,140 @@
+//! All request producers share the same close boundary. Only the supervisor
+//! owns the child and publishes the final report, after stdout and stderr.
+use super::*;
+use crate::claude_code::process::StderrRing;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio::time::{Duration, timeout};
+
+const EXIT_GRACE: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Default)]
+pub(super) struct Transport {
+    pub health: TransportHealth,
+    pub pending: Pending,
+    failure: watch::Sender<Option<String>>,
+    exit: watch::Sender<Option<String>>,
+}
+
+impl Transport {
+    pub fn register(&self, key: String, sender: oneshot::Sender<RpcReply>) -> bool {
+        let mut pending = lock(&self.pending);
+        if self.health.is_closed() {
+            return false;
+        }
+        pending.insert(key, sender);
+        true
+    }
+
+    pub fn close(&self, kind: TransportCloseKind, message: String) {
+        // Serialize registration with closing so no waiter can miss the drain.
+        let mut pending = lock(&self.pending);
+        if !self.health.is_closed() {
+            self.health.close_with(kind);
+            self.failure.send_replace(Some(message));
+        }
+        pending.clear();
+    }
+
+    pub async fn detail(&self) -> String {
+        let mut exit = self.exit.subscribe();
+        let _ = timeout(EXIT_GRACE, exit.wait_for(Option::is_some)).await;
+        exit.borrow()
+            .clone()
+            .or_else(|| self.failure.borrow().clone())
+            .unwrap_or_else(|| "codex app-server closed".into())
+    }
+
+    pub fn reaped(&self) -> bool {
+        self.exit.borrow().is_some()
+    }
+}
+
+pub(super) struct Supervisor {
+    pub transport: Transport,
+    pub shutting_down: Arc<AtomicBool>,
+    pub stderr: StderrRing,
+    pub reader: JoinHandle<()>,
+    pub diagnostics: JoinHandle<()>,
+    pub writer: JoinHandle<()>,
+    pub events: mpsc::Sender<HarnessEvent>,
+}
+
+impl Supervisor {
+    pub async fn run(mut self, mut child: crate::agent_process::Child) {
+        let mut failure = self.transport.failure.subscribe();
+        let status = tokio::select! {
+            biased;
+            result = child.wait() => result,
+            _ = failure.wait_for(Option::is_some) => {
+                // A broken pipe often precedes a real exit by a few ms.
+                // Give Codex time to report its own status before terminating it.
+                self.writer.abort();
+                // Never block reaping or waking requests on an event backlog.
+                // The definitive exit report below always goes through.
+                if !self.shutting_down.load(Ordering::SeqCst)
+                    && let Some(kind) = self.transport.health.close_kind()
+                    && let Some(message) = failure.borrow().clone()
+                {
+                    let _ = self.events.try_send(HarnessEvent::TransportClosed {
+                        message, retryable: kind == TransportCloseKind::Eof, kind, reset_at: None,
+                    });
+                }
+                match timeout(EXIT_GRACE, child.wait()).await {
+                    Ok(status) => status,
+                    Err(_) => {
+                        if let Some(pid) = child.id() {
+                            signal_group(pid, GroupSignal::Terminate);
+                        }
+                        match timeout(SHUTDOWN_GRACE, child.wait()).await {
+                            Ok(status) => status,
+                            Err(_) => {
+                                let _ = child.start_kill();
+                                child.wait().await
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        self.writer.abort();
+        // Refuse new work immediately. Let already-buffered responses and
+        // deltas through before dropping waiters and ending the stream.
+        self.transport.health.close_with(TransportCloseKind::Exit);
+        tokio::join!(drain(&mut self.reader), drain(&mut self.diagnostics));
+        lock(&self.transport.pending).clear();
+
+        let tail = self.stderr.snapshot();
+        let mut message = match status {
+            Ok(status) => format!("codex exited with {status}"),
+            Err(error) => format!("failed to wait for codex: {error}"),
+        };
+        if let Some(summary) = crate::models::stderr_summary(&tail) {
+            message.push_str(": ");
+            message.push_str(&summary);
+        }
+        self.transport.exit.send_replace(Some(message.clone()));
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+
+        let reset_at =
+            limit::detect_limit(&tail, chrono::Utc::now()).and_then(|signal| signal.reset_at);
+        let _ = self
+            .events
+            .send(HarnessEvent::TransportClosed {
+                message,
+                retryable: false,
+                kind: TransportCloseKind::Exit,
+                reset_at,
+            })
+            .await;
+    }
+}
+
+// A descendant may still hold an inherited pipe after the leader exited.
+async fn drain(task: &mut JoinHandle<()>) {
+    if timeout(EXIT_GRACE, &mut *task).await.is_err() {
+        task.abort();
+    }
+}

@@ -57,12 +57,15 @@ use crate::attachments::{self, AttachmentClass, AttachmentDelivery};
 use crate::claude_code::process::{GroupSignal, signal_group};
 use crate::{
     AttachmentRef, Harness, HarnessError, HarnessEvent, HarnessInstall, HarnessSession,
-    SessionSpec, TurnReport, UserInput,
+    SessionSpec, TransportCloseKind, TransportHealth, TurnReport, UserInput,
 };
 
 mod limit;
 mod protocol;
 mod subagents;
+mod transport;
+
+use transport::Transport;
 
 pub(crate) use limit::parse_reset_time as parse_codex_reset;
 
@@ -261,7 +264,7 @@ impl Harness for CodexHarness {
         let (events_tx, events_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let (stdin_tx, stdin_rx) = mpsc::channel(STDIN_CHANNEL_CAPACITY);
         let shared = Arc::new(Mutex::new(SharedState::new()));
-        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let transport = Transport::default();
         let approvals = Arc::new(Mutex::new(HashMap::new()));
         let stderr_ring = crate::claude_code::process::StderrRing::new();
         let shutting_down = Arc::new(AtomicBool::new(false));
@@ -272,34 +275,38 @@ impl Harness for CodexHarness {
             crate::prompt_suggestions::version_supported(self.kind(), &install.version)
         });
 
-        spawn_stdout_reader(
+        let reader = spawn_stdout_reader(
             crate::worker_lines::Lines::protocol(stdout, child.workload()),
             shared.clone(),
-            pending.clone(),
+            transport.clone(),
             approvals.clone(),
             interrupt_requested.clone(),
             stdin_tx.clone(),
             events_tx.clone(),
             suggestions.clone(),
         );
-        spawn_stderr_reader(stderr, stderr_ring.clone());
-        let writer = spawn_stdin_writer(stdin, stdin_rx, events_tx.clone());
-        let supervisor =
-            spawn_supervisor(child, stderr_ring.clone(), shutting_down.clone(), events_tx);
+        let supervisor = transport::Supervisor {
+            transport: transport.clone(),
+            shutting_down: shutting_down.clone(),
+            stderr: stderr_ring.clone(),
+            reader,
+            diagnostics: spawn_stderr_reader(stderr, stderr_ring.clone()),
+            writer: spawn_stdin_writer(stdin, stdin_rx, transport.clone()),
+            events: events_tx,
+        };
+        let supervisor = tokio::spawn(supervisor.run(child));
 
         let mut session = CodexSession {
             kind: self.kind(),
             stdin_tx: Some(stdin_tx),
             events_rx: Some(events_rx),
             supervisor: Some(supervisor),
-            writer: Some(writer),
-            reader: None,
             pid,
             shutting_down,
             interrupt_requested,
             stderr: stderr_ring,
             shared,
-            pending,
+            transport,
             approvals,
             next_id: AtomicU64::new(1),
             first_attachments: spec.attachments.clone(),
@@ -335,14 +342,12 @@ pub struct CodexSession {
     stdin_tx: Option<mpsc::Sender<Vec<u8>>>,
     events_rx: Option<mpsc::Receiver<HarnessEvent>>,
     supervisor: Option<tokio::task::JoinHandle<()>>,
-    writer: Option<tokio::task::JoinHandle<()>>,
-    reader: Option<tokio::task::JoinHandle<()>>,
     pid: u32,
     shutting_down: Arc<AtomicBool>,
     interrupt_requested: Arc<AtomicBool>,
     stderr: crate::claude_code::process::StderrRing,
     shared: Arc<Mutex<SharedState>>,
-    pending: Pending,
+    transport: Transport,
     approvals: Approvals,
     next_id: AtomicU64,
     first_attachments: Vec<AttachmentRef>,
@@ -476,7 +481,7 @@ impl CodexSession {
 
     /// The tail of the child's stderr, for error surfaces.
     pub fn stderr_tail(&self) -> String {
-        self.stderr.snapshot()
+        crate::models::stderr_summary(&self.stderr.snapshot()).unwrap_or_default()
     }
 
     /// The child's process id (also its process-group id on Unix).
@@ -675,11 +680,22 @@ impl CodexSession {
         let id = Value::from(self.next_id.fetch_add(1, Ordering::SeqCst));
         let key = id_key(&id);
         let (sender, receiver) = oneshot::channel();
-        lock(&self.pending).insert(key.clone(), sender);
+        if !self.transport.register(key.clone(), sender) {
+            return Err(HarnessError::NotSent {
+                harness: self.kind,
+                message: self.transport.detail().await,
+            });
+        }
 
         let frame = json!({ "id": id, "method": method, "params": params });
         if let Err(error) = self.write_frame(frame).await {
-            lock(&self.pending).remove(&key);
+            lock(&self.transport.pending).remove(&key);
+            if self.transport.health.is_closed() {
+                return Err(HarnessError::NotSent {
+                    harness: self.kind,
+                    message: self.transport.detail().await,
+                });
+            }
             return Err(error);
         }
 
@@ -697,10 +713,10 @@ impl CodexSession {
             }),
             Ok(Err(_)) => Err(HarnessError::Transport {
                 harness: self.kind,
-                message: format!("codex {method} response channel closed"),
+                message: format!("codex {method}: {}", self.transport.detail().await),
             }),
             Err(_) => {
-                lock(&self.pending).remove(&key);
+                lock(&self.transport.pending).remove(&key);
                 Err(HarnessError::Transport {
                     harness: self.kind,
                     message: format!("codex {method} timed out"),
@@ -740,6 +756,14 @@ pub fn codex_history_item(role: rein_protocol::MessageRole, text: &str) -> Value
 
 #[async_trait]
 impl HarnessSession for CodexSession {
+    fn is_closed(&self) -> bool {
+        self.closed || self.transport.health.is_closed()
+    }
+
+    fn transport_health(&self) -> Option<TransportHealth> {
+        Some(self.transport.health.clone())
+    }
+
     fn process_id(&self) -> Option<u32> {
         Some(self.pid)
     }
@@ -1105,8 +1129,11 @@ impl HarnessSession for CodexSession {
         self.closed = true;
         self.shutting_down.store(true, Ordering::SeqCst);
 
+        self.transport.health.close();
         self.stdin_tx.take();
-        signal_group(self.pid, GroupSignal::Terminate);
+        if !self.transport.reaped() {
+            signal_group(self.pid, GroupSignal::Terminate);
+        }
 
         if let Some(mut supervisor) = self.supervisor.take() {
             match tokio::time::timeout(SHUTDOWN_GRACE, &mut supervisor).await {
@@ -1115,7 +1142,9 @@ impl HarnessSession for CodexSession {
                     tracing::warn!(target: "rein_harness::codex", %error, "codex supervisor task failed");
                 }
                 Err(_) => {
-                    signal_group(self.pid, GroupSignal::Kill);
+                    if !self.transport.reaped() {
+                        signal_group(self.pid, GroupSignal::Kill);
+                    }
                     match tokio::time::timeout(KILL_GRACE, &mut supervisor).await {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => {
@@ -1125,12 +1154,6 @@ impl HarnessSession for CodexSession {
                     }
                 }
             }
-        }
-        if let Some(reader) = self.reader.take() {
-            reader.abort();
-        }
-        if let Some(writer) = self.writer.take() {
-            writer.abort();
         }
         Ok(())
     }
@@ -1142,7 +1165,9 @@ impl Drop for CodexSession {
             return;
         }
         self.shutting_down.store(true, Ordering::SeqCst);
-        signal_group(self.pid, GroupSignal::Kill);
+        if !self.transport.reaped() {
+            signal_group(self.pid, GroupSignal::Kill);
+        }
     }
 }
 
@@ -1208,7 +1233,7 @@ fn spawn_prompt_sample(
     request_id: String,
     thread_id: String,
     turn_id: String,
-    pending: Pending,
+    transport: Transport,
     stdin_tx: mpsc::Sender<Vec<u8>>,
     events_tx: mpsc::Sender<HarnessEvent>,
 ) {
@@ -1216,7 +1241,9 @@ fn spawn_prompt_sample(
         let id = Value::String(request_id);
         let key = id_key(&id);
         let (sender, receiver) = oneshot::channel();
-        lock(&pending).insert(key.clone(), sender);
+        if !transport.register(key.clone(), sender) {
+            return;
+        }
         let frame = json!({
             "id": id,
             "method": "thread/sample",
@@ -1227,18 +1254,18 @@ fn spawn_prompt_sample(
             Err(_) => false,
         };
         if !sent {
-            lock(&pending).remove(&key);
+            lock(&transport.pending).remove(&key);
             return;
         }
         let reply = match tokio::time::timeout(SAMPLE_TIMEOUT, receiver).await {
             Ok(Ok(Ok(reply))) => reply,
-            Ok(Ok(Err((_, message)))) => {
-                tracing::debug!(target: "rein_harness::codex", %message, "codex did not sample a suggested prompt");
+            Ok(Ok(Err(_))) => {
+                tracing::debug!(target: "rein_harness::codex", "codex did not sample a suggested prompt");
                 return;
             }
             Ok(Err(_)) => return,
             Err(_) => {
-                lock(&pending).remove(&key);
+                lock(&transport.pending).remove(&key);
                 return;
             }
         };
@@ -1264,7 +1291,7 @@ fn spawn_prompt_sample(
 fn spawn_stdout_reader(
     mut lines: crate::worker_lines::Lines<tokio::process::ChildStdout>,
     shared: Arc<Mutex<SharedState>>,
-    pending: Pending,
+    transport: Transport,
     approvals: Approvals,
     interrupt_requested: Arc<AtomicBool>,
     stdin_tx: mpsc::Sender<Vec<u8>>,
@@ -1278,14 +1305,15 @@ fn spawn_stdout_reader(
         loop {
             let line = match lines.next_line().await {
                 Ok(Some(line)) => line,
-                Ok(None) => break,
+                Ok(None) => {
+                    transport.close(TransportCloseKind::Eof, "codex stdout closed".into());
+                    break;
+                }
                 Err(error) => {
-                    let _ = events_tx
-                        .send(HarnessEvent::Error {
-                            message: format!("failed reading codex stdout: {error}"),
-                            retryable: false,
-                        })
-                        .await;
+                    transport.close(
+                        TransportCloseKind::Read,
+                        format!("failed reading codex stdout: {error}"),
+                    );
                     break;
                 }
             };
@@ -1432,7 +1460,7 @@ fn spawn_stdout_reader(
                         format!("rein-sample-{samples}"),
                         thread_id,
                         turn_id,
-                        pending.clone(),
+                        transport.clone(),
                         stdin_tx.clone(),
                         events_tx.clone(),
                     );
@@ -1441,7 +1469,7 @@ fn spawn_stdout_reader(
             }
 
             if value.get("id").is_some() {
-                resolve_response(&pending, &value);
+                resolve_response(&transport.pending, &value);
             }
         }
     })
@@ -1530,62 +1558,21 @@ fn spawn_stderr_reader(
 fn spawn_stdin_writer(
     mut stdin: tokio::process::ChildStdin,
     mut frames: mpsc::Receiver<Vec<u8>>,
-    events_tx: mpsc::Sender<HarnessEvent>,
+    transport: Transport,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(frame) = frames.recv().await {
-            if let Err(error) = stdin.write_all(&frame).await {
-                let _ = events_tx
-                    .send(HarnessEvent::Error {
-                        message: format!("failed writing to codex stdin: {error}"),
-                        retryable: false,
-                    })
-                    .await;
-                break;
+            if let Err(error) = async {
+                stdin.write_all(&frame).await?;
+                stdin.flush().await
             }
-            if let Err(error) = stdin.flush().await {
-                let _ = events_tx
-                    .send(HarnessEvent::Error {
-                        message: format!("failed flushing codex stdin: {error}"),
-                        retryable: false,
-                    })
-                    .await;
+            .await
+            {
+                transport.close(
+                    TransportCloseKind::Write,
+                    format!("failed writing to codex stdin: {error}"),
+                );
                 break;
-            }
-        }
-    })
-}
-
-fn spawn_supervisor(
-    mut child: crate::agent_process::Child,
-    stderr: crate::claude_code::process::StderrRing,
-    shutting_down: Arc<AtomicBool>,
-    events_tx: mpsc::Sender<HarnessEvent>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let status = child.wait().await;
-        if !shutting_down.load(Ordering::SeqCst) {
-            let event = match &status {
-                Ok(status) if !status.success() => {
-                    let tail = stderr.snapshot();
-                    let message = if tail.is_empty() {
-                        format!("codex exited with {status}")
-                    } else {
-                        format!("codex exited with {status}: {tail}")
-                    };
-                    Some(HarnessEvent::Error {
-                        message,
-                        retryable: false,
-                    })
-                }
-                Err(error) => Some(HarnessEvent::Error {
-                    message: format!("failed to wait for codex: {error}"),
-                    retryable: false,
-                }),
-                _ => None,
-            };
-            if let Some(event) = event {
-                let _ = events_tx.send(event).await;
             }
         }
     })
@@ -2156,8 +2143,6 @@ mod tests {
             stdin_tx: None,
             events_rx: None,
             supervisor: None,
-            writer: None,
-            reader: None,
             pid: 0,
             shutting_down: Arc::new(AtomicBool::new(false)),
             interrupt_requested: Arc::new(AtomicBool::new(false)),
@@ -2169,7 +2154,7 @@ mod tests {
                 shared.turn_id = Some("turn_test".into());
                 shared
             })),
-            pending: Arc::new(Mutex::new(HashMap::new())),
+            transport: Transport::default(),
             approvals: Arc::new(Mutex::new(HashMap::new())),
             next_id: AtomicU64::new(1),
             first_attachments: Vec::new(),
@@ -2714,7 +2699,7 @@ done
             shared.session_id = Some("thread_test".into());
             shared
         }));
-        let pending = session.pending.clone();
+        let pending = session.transport.pending.clone();
         tokio::spawn(async move {
             while let Some(bytes) = stdin_rx.recv().await {
                 let frame: Value = serde_json::from_slice(&bytes).expect("a JSON frame");
@@ -2737,7 +2722,7 @@ done
             let (tx, mut rx) = mpsc::channel(1);
             session.stdin_tx = Some(tx);
             lock(&session.shared).session_id = Some("thread_history".into());
-            let pending = session.pending.clone();
+            let pending = session.transport.pending.clone();
             let reply = async move {
                 let frame: Value = serde_json::from_slice(&rx.recv().await.unwrap()).unwrap();
                 assert_eq!(frame["method"], "thread/inject_items");
@@ -2934,3 +2919,6 @@ done
         assert!(unknown_codex_model(None, "anything").is_none());
     }
 }
+
+#[cfg(all(test, unix))]
+mod transport_tests;
