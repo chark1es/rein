@@ -684,7 +684,8 @@ impl CodexSession {
             return Err(error);
         }
 
-        match tokio::time::timeout(REQUEST_TIMEOUT, receiver).await {
+        let deadline = if method=="turn/steer" {std::time::Duration::from_secs(8)}else{REQUEST_TIMEOUT};
+        match tokio::time::timeout(deadline, receiver).await {
             Ok(Ok(Ok(value))) => Ok(value),
             Ok(Ok(Err((Some(-32601), _)))) if method == "thread/inject_items" => {
                 Err(HarnessError::Unsupported {

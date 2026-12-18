@@ -1401,6 +1401,20 @@ describe("queued messages", () => {
     });
   });
 
+  it("hides a promoted message before the next queue page arrives", () => {
+    const current = getState().threads.queue_thread;
+    if (!current) throw new Error("missing queue");
+    fake.request.mockImplementationOnce(() => new Promise(() => {}));
+    syncQueueWithSummary({
+      ...current,
+      queued_count: 1,
+      queue_revision: 5,
+      active_turn_id: "turn_next",
+      turn_controls: { promoted: "qm_one", stopping: false, queue_held: false, steer_ready: false },
+    });
+    expect(queueIds("queue_thread")).toEqual(["qm_two"]);
+  });
+
   it("steers the oldest queued message and leaves the rest", () => {
     fake.response.current = {
       type: "queue_updated",

@@ -1906,6 +1906,8 @@ struct ThreadRecord {
     /// one) publishes no `ThreadUpserted`: a client already has it. `None`
     /// until the first publish after a start, so that one always goes out.
     last_published: Option<[u8; 16]>,
+    /// The queue page also depends on live permission waits and dispatch state.
+    last_steer_ready: bool,
     /// The quiet epoch the tick last found this thread unchanged under, while
     /// it was quiet (see [`ThreadRecord::is_quiet`]).
     quiet_since_epoch: Option<u64>,
@@ -8704,6 +8706,7 @@ impl ThreadManager {
             pending_secrets: BTreeMap::new(),
             last_signature: None,
             last_published: None,
+            last_steer_ready: false,
             quiet_since_epoch: None,
             transport_error_reported: None,
             queue_revision: 0,
@@ -9052,6 +9055,7 @@ impl ThreadManager {
             pending_secrets: BTreeMap::new(),
             last_signature: None,
             last_published: None,
+            last_steer_ready: false,
             quiet_since_epoch: None,
             transport_error_reported: None,
             queue_revision: 0,
@@ -9624,6 +9628,7 @@ impl ThreadManager {
             pending_secrets: BTreeMap::new(),
             last_signature: None,
             last_published: None,
+            last_steer_ready: false,
             quiet_since_epoch: None,
             transport_error_reported: None,
             queue_revision: 0,
@@ -10708,7 +10713,7 @@ impl ThreadManager {
         let harness_attachments = harness_refs(&resolved_attachments);
 
         let mut restart=None;
-        if mode == SendMode::Steer {
+        if mode == SendMode::Steer && !(text.trim_start().starts_with('/') && handle.lock().await.meta.harness==HarnessKind::ClaudeCode) {
             let active = {
                 let mut record = handle.lock().await;
                 self.before_move_send(&mut record).await?;
@@ -10771,7 +10776,9 @@ impl ThreadManager {
                     // confirmed before the session lock, as a dispatch is.
                     let grants = SteerGrants::new(grant.clone(), bound);
                     let confirmation = self.inner.confirm_steer_ahead(&grants).await;
-                    let mut guard = session.lock().await;
+                    // Settings may hold this lock for an entire provider RPC.
+                    // No input was written if the lock budget expires.
+                    let guard = tokio::time::timeout(Duration::from_secs(1),session.lock()).await;
                     let direct_claim: Option<(QueuedMessageId, StoredQueuedMessage, u32)>;
                     // The turn may have ended, or this session may have been
                     // replaced, while the steer waited for the session lock. Lock
@@ -10846,8 +10853,9 @@ impl ThreadManager {
                     self.inner.pause_direct_steer().await;
                     // The last check under the session lock, with the write
                     // registered so a revoke cannot return while it lands.
-                    let steered = match self.inner.steer_admit_confirmed(&grants, confirmation) {
-                        Ok(write_tickets) => {
+                    let steered = match (self.inner.steer_admit_confirmed(&grants, confirmation),guard) {
+                        (Ok(_),Err(_))=>Err(SteerFailure::Declined),
+                        (Ok(write_tickets),Ok(mut guard)) => {
                             let steered = guard
                                 .steer(UserInput {
                                     text: text.clone(),
@@ -10858,16 +10866,22 @@ impl ThreadManager {
                             drop(write_tickets);
                             steered
                         }
-                        Err(refused) => Err(SteerFailure::Rejected(ManagerError::Conflict(
+                        (Err(refused),_) => Err(SteerFailure::Rejected(ManagerError::Conflict(
                             refused.into(),
                         ))),
                     };
-                    drop(guard);
                     match steered {
                         Ok(()) => {}
                         Err(SteerFailure::Declined) => {
                             let (id, row, _) = direct_claim.expect("a steer was claimed");
                             let mut record = handle.lock().await;
+                            if let Some(position)=record.claim_position(&id) {
+                                let claim=&mut record.meta.claimed[position];
+                                claim.from_queue=true;
+                                claim.index=0;
+                                claim.state=QueuedClaimState::Refused;
+                                self.inner.save_claim_change(&mut record,"a refused direct steer").await;
+                            }
                             record.meta.claimed.retain(|claim|claim.message.message.message_id!=id);
                             record.drop_queued_row(&id);
                             record.meta.queued.insert(0,row);
@@ -11774,7 +11788,7 @@ impl ThreadManager {
                 record
                     .active
                     .as_ref()
-                    .map(|active| (active.turn_id.clone(), record.steer_ready())),
+                    .map(|active| (active.turn_id.clone(), record.steer_ready() && !(record.meta.harness==HarnessKind::ClaudeCode && stored.message.text.trim_start().starts_with('/')))),
                 record.meta.harness,
                 record.live_session().cloned(),
                 stored.ceiling,
@@ -11886,7 +11900,9 @@ impl ThreadManager {
             // Confirmed before the session lock, as a dispatch is.
             let confirmation = self.inner.confirm_steer_ahead(&grants).await;
             let steered = {
-                let mut guard = session.lock().await;
+                // Settings may hold this lock for an entire provider RPC.
+                    // No input was written if the lock budget expires.
+                    let guard = tokio::time::timeout(Duration::from_secs(1),session.lock()).await;
                 // The grant is checked again here, under the session lock and
                 // immediately before the adapter write. The first check runs
                 // before the `sending` append, so a family revoked in between
@@ -11904,10 +11920,11 @@ impl ThreadManager {
                         "that turn ended before the message could be steered; try again".into(),
                     )))
                 } else {
-                    match self.inner.steer_admit_confirmed(&grants, confirmation) {
+                    match (self.inner.steer_admit_confirmed(&grants, confirmation),guard) {
                         // The write is registered across the adapter call so a
                         // revoke returning cannot race this steer.
-                        Ok(write_tickets) => {
+                        (Ok(_),Err(_))=>Err(SteerFailure::Declined),
+                        (Ok(write_tickets),Ok(mut guard)) => {
                             let steered = guard
                                 .steer(queued_input(&message.message))
                                 .await
@@ -11915,7 +11932,7 @@ impl ThreadManager {
                             drop(write_tickets);
                             steered
                         }
-                        Err(refused) => Err(SteerFailure::Rejected(ManagerError::Conflict(
+                        (Err(refused),_) => Err(SteerFailure::Rejected(ManagerError::Conflict(
                             refused.into(),
                         ))),
                     }
@@ -12832,7 +12849,6 @@ impl ThreadManager {
         let turn_id=active.turn_id.clone();
         let outcome=dispatch.stop();
         if restart.is_none(){record.meta.restart.queue_held=true;}
-        if !record.meta.queued.is_empty(){record.note_queue_change();}
         let live=record.live_session().is_some();
         if outcome==StopOutcome::StoppedBeforeSend || !live {
             drop(record);
@@ -12957,6 +12973,7 @@ impl ThreadManager {
             // cancel.
             return Ok(());
         };
+        let fallback=if shared.interrupt.is_none(){Some(shared.lock().await)}else{None};
         let _cancel = shared.cancel.lock().await;
         #[cfg(test)]
         self.inner.pause_stop().await;
@@ -12971,7 +12988,7 @@ impl ThreadManager {
             control.interrupt().await.map_err(|error|ManagerError::Internal(error.to_string()))
         } else {
             // Compatibility for third-party implementations without a control writer.
-            shared.lock().await.interrupt().await.map_err(|error|ManagerError::Internal(error.to_string()))
+            fallback.expect("a session without a control writer").interrupt().await.map_err(|error|ManagerError::Internal(error.to_string()))
         }
     }
 
@@ -17059,6 +17076,11 @@ impl Inner {
         record
             .queue_waiting
             .store(!record.meta.queued.is_empty(), Ordering::SeqCst);
+        let ready=record.steer_ready();
+        if record.last_steer_ready!=ready {
+            record.last_steer_ready=ready;
+            if !record.meta.queued.is_empty(){record.note_queue_change();}
+        }
         let summary = record.summary(&self.options.settings, self.now());
         // A client already holds an identical summary: a streamed delta, a
         // tool update or a plan that moved nothing in the thread row sends
@@ -17859,6 +17881,7 @@ impl Inner {
                 pending_secrets: BTreeMap::new(),
                 last_signature: None,
                 last_published: None,
+            last_steer_ready: false,
                 quiet_since_epoch: None,
                 transport_error_reported: None,
                 queue_revision: 0,
@@ -18391,7 +18414,6 @@ impl Inner {
                 .is_some_and(|item_id| crate::goals::is_control_item(&item_id))
         });
         let snapshot = record.start_snapshot();
-        if !record.meta.queued.is_empty() {record.note_queue_change();}
         // The pause, if any, was holding that turn's prompt. A settled turn has
         // nothing left for a schedule to deliver, and the row must not restore
         // a prompt that already ended.
@@ -21062,7 +21084,6 @@ impl Inner {
                     let mut record=handle.lock().await;
                     dispatch.accept_write(attempt);
                     if record.dispatch_for(&turn_id).is_some() && record.steer_ready() {
-                        if !record.meta.queued.is_empty(){record.note_queue_change();}
                         if let Err(error)=self.emit(&mut record,Vec::new(),Vec::new()).await {
                             tracing::warn!(%error,"could not publish steer readiness");
                         }
@@ -26141,7 +26162,7 @@ fn stored_queue_page(record: &ThreadRecord, offset: usize) -> Vec<rein_protocol:
         .iter()
         .map(|entry| {
             let mut message = entry.message.clone();
-            message.steerable = steer_ready && entry.ceiling.is_none() && !message.delivery_unknown;
+            message.steerable = steer_ready && entry.ceiling.is_none() && !message.delivery_unknown && !(record.meta.harness==HarnessKind::ClaudeCode && message.text.trim_start().starts_with('/'));
             message
         })
         .collect();
@@ -47345,7 +47366,7 @@ mod tests {
             snapshot.summary.queued_count, 0,
             "a refused steer is not queued"
         );
-        assert!(!snapshot.summary.steer, "Claude does not advertise steer");
+        assert!(!snapshot.summary.steer, "a queue-only session does not advertise steer");
         assert!(
             !snapshot.events.iter().any(|seq| matches!(
                 &seq.event,

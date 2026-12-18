@@ -2430,7 +2430,7 @@ impl Harness for FakeHarness {
             sender: if dies_on_start.is_some() {
                 None
             } else {
-                Some(sender)
+                Some(Arc::new(sender))
             },
             receiver: Some(receiver),
             script: self.script.clone(),
@@ -2520,7 +2520,7 @@ pub struct FakeSession {
     names_session: bool,
     /// The stream's producer. `None` (or dropped) ends the stream after the
     /// events already queued.
-    sender: Option<EventSink>,
+    sender: Option<Arc<EventSink>>,
     receiver: Option<BoxStream<'static, HarnessEvent>>,
     script: Option<Vec<HarnessEvent>>,
     session_scripts: Option<Arc<SessionScripts>>,
@@ -3194,12 +3194,12 @@ impl HarnessSession for FakeSession {
 
     fn interrupt_handle(&self) -> Option<crate::InterruptHandle> {
 let kind = self.kind; let interrupt_mode = self.interrupt_mode;
-        let sender = self.sender.clone();
+        let sender = self.sender.as_ref().map(Arc::downgrade);
         let interrupt_count = self.interrupt_count.clone();
         let interrupt_failures = self.interrupt_failures.clone();
         let interrupted = self.interrupted.clone();
         Some(crate::InterruptHandle::new(move || {
-            let sender = sender.clone();
+            let sender = sender.as_ref().and_then(|sender|sender.upgrade());
             let interrupt_count = interrupt_count.clone();
             let interrupt_failures = interrupt_failures.clone();
             let interrupted = interrupted.clone();
@@ -3416,7 +3416,7 @@ impl FakeSession {
     }
 }
 
-fn send_opt(sender: &Option<EventSink>, event: HarnessEvent) {
+fn send_opt(sender: &Option<Arc<EventSink>>, event: HarnessEvent) {
     // A closed receiver means the consumer went away; that is not an error for
     // the fake session, and the daemon handles the same case by shutting down.
     if let Some(sender) = sender {

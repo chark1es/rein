@@ -194,6 +194,22 @@ describe("QueuedTurn", () => {
     expect(container.querySelector(".q-queued")?.getAttribute("data-editing")).toBe("true");
   });
 
+  it("explains when a steer starts a new turn", () => {
+    expect(
+      sendNowHint(
+        summary({
+          turn_controls: {
+            steer_ready: true,
+            stopping: false,
+            queue_held: false,
+            steer_mode: "restart",
+          },
+        }),
+        message,
+      ),
+    ).toBe("Send now stops this turn and starts a new one");
+  });
+
   it("only promises steering while a turn is really running", () => {
     const running = renderQueued();
     expect(screen.getByText("Send now steers it into this turn")).toBeTruthy();
