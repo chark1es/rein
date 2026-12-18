@@ -4545,12 +4545,8 @@ mod tests {
                 OomPolicyHeal::SetByThePerson(line.to_owned())
             );
             assert!(!older.exists());
-            assert_eq!(
-                calls.lock().unwrap().len(),
-                1,
-                "{:?}",
-                calls.lock().unwrap()
-            );
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 1, "{calls:?}");
         }
         // A comment, or the key outside `[Service]`, sets nothing.
         assert_eq!(
