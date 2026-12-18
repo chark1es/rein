@@ -66,7 +66,7 @@ describe("relay presence pushes (ADR-092)", () => {
     ]);
   });
 
-  it("wakes the kept computer as soon as the relay reports it online", () => {
+  it("forwards online pushes even when the machine already looks online", () => {
     remoteStore.setState({ ...initial, machines: [machine("m1", false)] });
     const wakeForPresence = vi.fn();
     const lookup = vi
@@ -75,6 +75,25 @@ describe("relay presence pushes (ADR-092)", () => {
     try {
       applyRelayPresence({ machineId: "m1", online: true, lastSeenAt: null, onlineSince: null });
       applyRelayPresence({ machineId: "m1", online: true, lastSeenAt: null, onlineSince: 123 });
+      expect(lookup).toHaveBeenCalledWith("machine:m1");
+      expect(wakeForPresence).toHaveBeenCalledTimes(2);
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
+  it("forwards an accepted online poll even after a missed offline push", async () => {
+    remoteStore.setState({ ...initial, phase: "signed_in", machines: [machine("m1", true)] });
+    setConnectClient({
+      machines: async () => [machine("m1", true)],
+      linkedMachines: async () => null,
+    } as unknown as ConnectClient);
+    const wakeForPresence = vi.fn();
+    const lookup = vi
+      .spyOn(appStore, "clientFor")
+      .mockReturnValue({ wakeForPresence } as unknown as ReinClient);
+    try {
+      expect(await refreshMachines()).toBe(true);
       expect(lookup).toHaveBeenCalledWith("machine:m1");
       expect(wakeForPresence).toHaveBeenCalledOnce();
     } finally {

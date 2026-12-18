@@ -507,10 +507,14 @@ function patch(next: Partial<RemoteState>): void {
   const previous = remoteStore.getState();
   remoteStore.setState({ ...previous, ...next });
   // A poll can recover a missed push too. Use only the rows accepted after
-  // applying newer pushes, so a late read cannot undo a wake.
+  // applying newer pushes, so a late read cannot undo a wake. A client
+  // can have seen repeated refusals while its row still says online.
   if (next.machines && next.lastSyncAt !== undefined) {
     for (const machine of next.machines) {
-      if (previous.machines.find((row) => row.id === machine.id)?.online !== machine.online) {
+      if (
+        machine.online ||
+        previous.machines.find((row) => row.id === machine.id)?.online !== false
+      ) {
         notePresence(machine.id, machine.online);
       }
     }
@@ -1597,7 +1601,7 @@ export function applyRelayPresence(presence: RelayPresence): void {
     // A push came over the relay socket, so rein-connect is reachable.
     relayReachable: true,
   });
-  if (known.online !== presence.online) notePresence(presence.machineId, presence.online);
+  if (presence.online || known.online) notePresence(presence.machineId, presence.online);
 }
 
 /**
