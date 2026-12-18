@@ -676,6 +676,35 @@ struct Screen {
     seq: u64,
 }
 
+pub(super) struct CapturedSnapshot {
+    grid: rein_vt::SnapshotGrid,
+    seq: u64,
+    cols: u16,
+    rows: u16,
+}
+
+impl Screen {
+    fn capture(&self) -> CapturedSnapshot {
+        CapturedSnapshot {
+            grid: self.vt.capture(),
+            seq: self.seq,
+            cols: self.vt.cols(),
+            rows: self.vt.rows(),
+        }
+    }
+}
+
+impl CapturedSnapshot {
+    pub(super) fn render(self, max_bytes: usize) -> Snapshot {
+        Snapshot {
+            ansi: self.grid.render_capped(max_bytes),
+            seq: self.seq,
+            cols: self.cols,
+            rows: self.rows,
+        }
+    }
+}
+
 impl Session {
     /// Builds a session around a spawned PTY.
     #[allow(clippy::too_many_arguments)]
@@ -764,20 +793,17 @@ impl Session {
     /// Capture the sequence with the grid, then release the reader's lock
     /// before rendering or searching for the largest suffix that fits.
     pub fn snapshot_capped(&self, max_bytes: usize) -> Snapshot {
+        let captured = lock(&self.screen).capture();
+        captured.render(max_bytes)
+    }
+
+    /// The viewer is registered before capture, so later exits will arrive
+    /// through its ordered notice. Only include an exit whose output has
+    /// already been flushed, even if a close has reaped the process earlier.
+    pub(super) fn capture_for_attach(&self) -> (TerminalInfo, CapturedSnapshot) {
+        let exit = self.exited.borrow().clone();
         let screen = lock(&self.screen);
-        let (grid, seq, cols, rows) = (
-            screen.vt.capture(),
-            screen.seq,
-            screen.vt.cols(),
-            screen.vt.rows(),
-        );
-        drop(screen);
-        Snapshot {
-            ansi: grid.render_capped(max_bytes),
-            seq,
-            cols,
-            rows,
-        }
+        (self.info_at(&screen, exit), screen.capture())
     }
 
     /// The shell's pid while it has not exited (ADR-158).
@@ -791,6 +817,11 @@ impl Session {
     /// Current metadata.
     pub fn info(&self) -> TerminalInfo {
         let screen = lock(&self.screen);
+        let exit = lock(&self.exit).clone();
+        self.info_at(&screen, exit)
+    }
+
+    fn info_at(&self, screen: &Screen, exit: Option<TerminalExit>) -> TerminalInfo {
         let viewers = lock(&self.viewers).len() as u32;
         TerminalInfo {
             terminal_id: self.id.clone(),
@@ -803,7 +834,7 @@ impl Session {
             rows: screen.vt.rows(),
             alive: self.alive.load(Ordering::SeqCst),
             viewers,
-            exit: lock(&self.exit).clone(),
+            exit,
         }
     }
 
@@ -1104,6 +1135,9 @@ impl Session {
             return;
         }
         lock(&self.workload).take();
+        // A close can publish the exit while the reader still holds a batch;
+        // emit it first so the notice follows every byte the shell wrote.
+        self.batch.flush(&mut |data| self.push_output(data));
         self.exited.send_replace(Some(exit.clone()));
         let notice = TerminalExitNotice {
             terminal_id: self.id.clone(),
@@ -1113,9 +1147,6 @@ impl Session {
         let frame =
             serde_json::to_string(&rein_protocol::ServerFrame::TerminalEvent { event: notice })
                 .unwrap_or_default();
-        // A close can publish the exit while the reader still holds a batch;
-        // emit it first so the notice follows every byte the shell wrote.
-        self.batch.flush(&mut |data| self.push_output(data));
         let last = lock(&self.screen).seq;
         // Each viewer task sends the notice after the last output it is sent,
         // waiting for credit and a free outbound slot like any chunk: a full
@@ -2764,6 +2795,42 @@ mod tests {
 
     fn is_exit_notice(frame: &Outbound) -> bool {
         matches!(frame, Outbound::Text(text) if text.contains("terminal_event"))
+    }
+
+    #[tokio::test]
+    async fn an_exit_during_attach_render_follows_the_last_output() {
+        let session = output_session();
+        session.push_output(b"history");
+        let output = session.subscribe();
+        let (viewer, mut rx) = viewer();
+        session.add_viewer(1, 160, 24, true, viewer.clone());
+        let (terminal, captured) = session.capture_for_attach();
+
+        // The PTY reader can finish while the captured grid is rendered.
+        let exit = terminal_exit(None);
+        *lock(&session.exit) = Some(exit.clone());
+        // A close can reap the process before the last batch is published.
+        assert!(session.capture_for_attach().0.exit.is_none());
+        session.push_output(b"last");
+        session.notify_exit_once(exit);
+        let snapshot = captured.render(rein_vt::MAX_SNAPSHOT_BYTES);
+        assert!(terminal.exit.is_none());
+        assert!(session.capture_for_attach().0.exit.is_some());
+        assert_eq!(snapshot.seq, 1);
+        assert!(snapshot.ansi.contains("history"));
+        assert!(!snapshot.ansi.contains("last"));
+
+        viewer.reset_credit(snapshot.seq);
+        let task = tokio::spawn(run_viewer(session, 1, viewer.clone(), output, snapshot.seq));
+        let Outbound::Binary(bytes) = next_outbound(&mut rx).await else {
+            panic!("expected final output before exit");
+        };
+        let frame = BinaryFrame::decode(&bytes).unwrap();
+        assert_eq!(frame.seq, 2);
+        assert_eq!(frame.payload, b"last");
+        assert!(is_exit_notice(&next_outbound(&mut rx).await));
+        viewer.close();
+        task.await.unwrap();
     }
 
     #[tokio::test]

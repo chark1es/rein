@@ -390,7 +390,8 @@ impl TerminalManager {
         // The attach snapshot is never capped to one frame: inline it goes as
         // JSON text, which the writer splits, and a viewer that takes parts
         // gets it in binary parts.
-        let snapshot = session.snapshot();
+        let (terminal, captured) = session.capture_for_attach();
+        let snapshot = captured.render(rein_vt::MAX_SNAPSHOT_BYTES);
         let parts = viewer.needs_parts(&snapshot);
         if !parts {
             // The snapshot replaces everything older, so the window starts empty.
@@ -398,7 +399,7 @@ impl TerminalManager {
         }
 
         Ok(Attached {
-            terminal: session.info(),
+            terminal,
             snapshot,
             output,
             viewer,
