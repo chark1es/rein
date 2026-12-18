@@ -1286,6 +1286,23 @@ describe("terminal controller query replies", () => {
       controller.dispose();
     });
 
+    it("retries only the end marker when the window drains without another key", async () => {
+      vi.useFakeTimers();
+      toasts.pushed.length = 0;
+      const sent: BinaryFrame[] = [];
+      const { controller, term, link } = await startLinked(sent);
+      link.refuse = () => (sent.length ? new Error("window is full") : null);
+      term.input(`\x1b[200~${"y".repeat(INPUT_CHUNK_BYTES * 3)}\x1b[201~`);
+      await vi.advanceTimersByTimeAsync(21_000);
+      expect(sent).toHaveLength(1);
+      expect(toasts.pushed).toHaveLength(1);
+      link.refuse = null;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(sent.slice(1).map(payload)).toEqual(["\x1b[201~"]);
+      expect(toasts.pushed).toHaveLength(1);
+      controller.dispose();
+    });
+
     it("closes a bracketed paste that was cut short and says so", async () => {
       toasts.pushed.length = 0;
       const sent: BinaryFrame[] = [];

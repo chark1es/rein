@@ -85,6 +85,7 @@ export const INPUT_CHUNK_BYTES = 32 * 1024;
 /** How long input waits for a full send window before it is given up. */
 const INPUT_BUSY_LIMIT_MS = 10_000;
 const INPUT_RETRY_MS = 50;
+const PASTE_END_RETRY_MS = 250;
 
 const PASTE_START = "\u001b[200~";
 const PASTE_END = "\u001b[201~";
@@ -393,6 +394,11 @@ export class TerminalController {
       this.notSent(false);
       return;
     }
+    // A new key can wake a waiting end marker immediately.
+    if (this.pasteEndOwed && !this.input.length && this.inputTimer) {
+      clearTimeout(this.inputTimer);
+      this.inputTimer = null;
+    }
     const chunks = splitUtf8(bytes, INPUT_CHUNK_BYTES);
     this.input.push({ chunks, seq, bracketed: bracketed && chunks.length > 1, sent: 0 });
     this.pumpInput();
@@ -402,7 +408,9 @@ export class TerminalController {
   private pumpInput(): void {
     if (this.inputTimer || this.disposed || this.status.phase !== "attached") return;
     const stuck = this.sendQueued();
-    if (stuck === "busy") this.waitForWindow();
+    if (stuck && this.pasteEndOwed && !this.input.length) {
+      this.retryInputAfter(PASTE_END_RETRY_MS);
+    } else if (stuck === "busy") this.waitForWindow();
     else if (stuck === "failed") this.dropInput();
   }
 
@@ -412,6 +420,7 @@ export class TerminalController {
       const result = this.sendFrame(PASTE_END_BYTES, 0);
       if (result !== "sent") return result;
       this.pasteEndOwed = false;
+      this.inputBusySince = null;
     }
     for (let item = this.input[0]; item; item = this.input[0]) {
       const chunk = item.chunks[item.sent];
@@ -446,10 +455,14 @@ export class TerminalController {
       this.dropInput();
       return;
     }
+    this.retryInputAfter(INPUT_RETRY_MS);
+  }
+
+  private retryInputAfter(delay: number): void {
     this.inputTimer = setTimeout(() => {
       this.inputTimer = null;
       this.pumpInput();
-    }, INPUT_RETRY_MS);
+    }, delay);
   }
 
   /**
@@ -465,6 +478,11 @@ export class TerminalController {
     const dropped = this.input.splice(0);
     if (dropped.some((item) => item.bracketed && item.sent > 0)) this.pasteEndOwed = true;
     this.notSent(dropped.some((item) => item.sent > 0));
+    // Give up on the payload, never on closing paste mode. A paused viewer
+    // restarts its pump on recovery, even if no other key is pressed.
+    if (this.pasteEndOwed && this.status.phase === "attached") {
+      this.retryInputAfter(PASTE_END_RETRY_MS);
+    }
   }
 
   private notSent(partly: boolean): void {
