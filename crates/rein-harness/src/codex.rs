@@ -276,6 +276,7 @@ impl Harness for CodexHarness {
         });
 
         let reader = spawn_stdout_reader(
+            CodexParser::for_session(&spec),
             crate::worker_lines::Lines::protocol(stdout, child.workload()),
             shared.clone(),
             transport.clone(),
@@ -1285,6 +1286,7 @@ fn spawn_prompt_sample(
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_stdout_reader(
+    mut parser: CodexParser,
     mut lines: crate::worker_lines::Lines<tokio::process::ChildStdout>,
     shared: Arc<Mutex<SharedState>>,
     transport: Transport,
@@ -1295,7 +1297,6 @@ fn spawn_stdout_reader(
     suggestions: Option<crate::PromptSuggestions>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut parser = CodexParser::new();
         let mut subagents = subagents::CodexSubagentTracker::default();
         let mut samples: u64 = 0;
         let mut stray = 0;

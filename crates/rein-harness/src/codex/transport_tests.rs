@@ -12,6 +12,8 @@ async fn start(script: &str) -> Result<Box<dyn HarnessSession>, HarnessError> {
     let mut spec = crate::test_spec();
     spec.workspace = dir.path().to_owned();
     spec.mcp_endpoint = None;
+    spec.env_overrides
+        .insert("CODEX_HOME".into(), "home-test".into());
     let harness = CodexHarness::with_install(HarnessInstall {
         path,
         version: "0.0.0-fake".into(),
@@ -241,4 +243,19 @@ async fn server_resolution_withdraws_only_the_matching_approval() {
             Err(HarnessError::Unsupported { .. })
         ));
     }
+}
+
+#[tokio::test]
+async fn server_failure_names_the_session_home() {
+    let mut session = peer(
+        r#"
+      printf '{"id":%s,"result":{}}\n' "$id"
+      echo '{"method":"error","params":{"error":{"codexErrorInfo":"unauthorized"}}}'"#,
+    )
+    .await;
+    let mut events = session.events();
+    session.send(input()).await.unwrap();
+    assert!(
+        matches!(events.next().await,Some(HarnessEvent::Error {message, retryable:false}) if message.contains("codex login") && message.contains("CODEX_HOME") && message.contains("home-test"))
+    );
 }

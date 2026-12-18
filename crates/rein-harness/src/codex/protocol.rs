@@ -39,6 +39,7 @@ const DIAGNOSTIC_CHARS: usize = 320;
 /// those separately.
 #[derive(Debug)]
 pub struct CodexParser {
+    home: std::path::PathBuf,
     session_id: Option<String>,
     model: Option<String>,
     started: bool,
@@ -66,6 +67,24 @@ struct ToolMeta {
     started_at: DateTime<Utc>,
 }
 
+fn needs_login(info: &Value, message: &str) -> bool {
+    if info == "unauthorized"
+        || info.as_object().is_some_and(|fields| {
+            fields
+                .values()
+                .any(|detail| detail["httpStatusCode"] == 401)
+        })
+    {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    limit::has_word(&lower, "unauthorized")
+        || (limit::has_word(&lower, "401")
+            && ["http", "status", "token", "refresh", "login", "sign in"]
+                .iter()
+                .any(|cue| lower.contains(cue)))
+}
+
 impl Default for CodexParser {
     fn default() -> Self {
         Self::new()
@@ -76,6 +95,7 @@ impl CodexParser {
     /// Creates a parser with no session state.
     pub fn new() -> Self {
         Self {
+            home: "~/.codex".into(),
             session_id: None,
             model: None,
             started: false,
@@ -91,6 +111,29 @@ impl CodexParser {
             last_total: None,
             limit_seen: false,
             error_seen: false,
+        }
+    }
+
+    pub(super) fn for_session(spec: &crate::SessionSpec) -> Self {
+        // Resolve relative overrides from the app-server's working directory.
+        let env = |name: &str| {
+            spec.env_overrides
+                .get(name)
+                .map(std::ffi::OsString::from)
+                .or_else(|| std::env::var_os(name))
+        };
+        let user =
+            env(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_else(|| "~".into());
+        let home = crate::resolve_home(
+            rein_protocol::HarnessKind::Codex,
+            std::path::Path::new(&user),
+            env("CODEX_HOME").as_deref(),
+            Some(&spec.workspace),
+        )
+        .unwrap_or_else(|_| "~/.codex".into());
+        Self {
+            home,
+            ..Self::new()
         }
     }
 
@@ -338,7 +381,18 @@ impl CodexParser {
         }
         let error = &params["error"];
         let message = crate::context::provider_error(error, "codex reported an error");
-        if let Some(signal) = limit::detect_limit(&message, &error["codexErrorInfo"], Utc::now()) {
+        self.terminal_error(error, &message, false)
+    }
+
+    fn terminal_error(
+        &mut self,
+        error: &Value,
+        message: &str,
+        retryable: bool,
+    ) -> Vec<HarnessEvent> {
+        let info = &error["codexErrorInfo"];
+        let login = needs_login(info, message);
+        if !login && let Some(signal) = limit::detect_limit(message, info, Utc::now()) {
             if self.limit_seen {
                 return Vec::new();
             }
@@ -354,9 +408,17 @@ impl CodexParser {
         }
         self.error_seen = true;
         self.state = AgentState::Error;
+        let message = if login {
+            format!(
+                "Codex sign-in failed. Run `codex login` with CODEX_HOME set to {}.",
+                self.home.display()
+            )
+        } else {
+            truncate_chars(message, OUTPUT_PREVIEW_CHARS)
+        };
         vec![HarnessEvent::Error {
-            message: truncate_chars(&message, OUTPUT_PREVIEW_CHARS),
-            retryable: false,
+            message,
+            retryable: retryable && !login,
         }]
     }
 
@@ -610,33 +672,16 @@ impl CodexParser {
             .unwrap_or(self.usage.duration_ms);
         self.usage.duration_ms = duration_ms;
 
-        let mut events = Vec::new();
-        match status_text {
-            "failed" => {
-                if let Some(message) = &error_message
-                    && let Some(signal) =
-                        limit::detect_limit(message, &turn["error"]["codexErrorInfo"], Utc::now())
-                {
-                    if !self.limit_seen {
-                        self.limit_seen = true;
-                        self.state = AgentState::RateLimited;
-                        events.push(HarnessEvent::LimitHit {
-                            reset_at: signal.reset_at,
-                            auto_resume: signal.reset_at.is_some(),
-                        });
-                    }
-                } else if !self.error_seen {
-                    self.error_seen = true;
-                    self.state = AgentState::Error;
-                    events.push(HarnessEvent::Error {
-                        message: error_message.clone().unwrap_or_default(),
-                        retryable: true,
-                    });
-                }
-            }
-            "interrupted" => self.state = AgentState::Done,
-            _ => self.state = AgentState::Done,
-        }
+        let mut events = if status_text == "failed" {
+            self.terminal_error(
+                &turn["error"],
+                error_message.as_deref().unwrap_or_default(),
+                true,
+            )
+        } else {
+            self.state = AgentState::Done;
+            Vec::new()
+        };
 
         let status = match status_text {
             "completed" => TurnStatus::Completed,
@@ -1676,6 +1721,31 @@ mod tool_tests {
                 Some(HarnessEvent::TurnCompleted { .. })
             ));
             assert!(parser.tool_calls.is_empty());
+        }
+    }
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+    #[test]
+    fn expired_login_is_not_retryable() {
+        for error in [
+            json!({"codexErrorInfo":"unauthorized","message":"expired"}),
+            json!({"message":"401 Unauthorized"}),
+            json!({"message":"401 token refresh failed"}),
+            json!({"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":401}}}),
+        ] {
+            for frame in [
+                json!({"method":"error","params":{"error":error}}),
+                json!({"method":"turn/completed","params":{"turn":{"status":"failed","error":error}}}),
+            ] {
+                let events = CodexParser::new().push_value(&frame);
+                assert!(
+                    matches!(events.first(), Some(HarnessEvent::Error{message,retryable:false}) if message.contains("codex login") && message.contains("CODEX_HOME")),
+                    "{events:?}"
+                );
+            }
         }
     }
 }
