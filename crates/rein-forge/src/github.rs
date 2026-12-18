@@ -9,12 +9,12 @@
 use async_trait::async_trait;
 use chrono::Utc;
 use rein_protocol::{
-    ForgeCapabilities, ForgeCheck, ForgeCheckStatus, ForgeChecks, ForgeChecksState, ForgeComment,
-    ForgeCommentPage, ForgeCommits, ForgeDiffPage, ForgeDiffSide, ForgeFileDiff, ForgeFileStatus,
-    ForgeIssue, ForgeIssueComment, ForgeIssueCommentPage, ForgeIssueFilter, ForgeIssuePage,
-    ForgeIssueUpdate, ForgeKind, ForgeLabel, ForgeMergeable, ForgeNewPr, ForgePrFilter,
-    ForgePrState, ForgePrSummary, ForgePullRequest, ForgeRepoRef, ForgeReview, ForgeReviewComment,
-    ForgeReviewState, ForgeReviewThread,
+    ForgeCapabilities, ForgeCheck, ForgeChecks, ForgeChecksState, ForgeComment, ForgeCommentPage,
+    ForgeCommits, ForgeDiffPage, ForgeDiffSide, ForgeFileDiff, ForgeFileStatus, ForgeIssue,
+    ForgeIssueComment, ForgeIssueCommentPage, ForgeIssueFilter, ForgeIssuePage, ForgeIssueUpdate,
+    ForgeKind, ForgeLabel, ForgeMergeable, ForgeNewPr, ForgePrFilter, ForgePrState, ForgePrSummary,
+    ForgePullRequest, ForgeRepoRef, ForgeReview, ForgeReviewComment, ForgeReviewState,
+    ForgeReviewThread,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -382,15 +382,13 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
         &self,
         base: &str,
         sha: &str,
-        runs: &[Value],
-        checks: &mut Vec<ForgeCheck>,
+        runs: &mut Vec<Value>,
+        required: &[String],
     ) {
-        let cancelled_suites: Vec<u64> = runs
+        if !runs
             .iter()
-            .filter(|run| run["conclusion"] == "cancelled")
-            .filter_map(|run| run["check_suite"]["id"].as_u64())
-            .collect();
-        if cancelled_suites.is_empty() {
+            .any(|run| run["conclusion"] == "cancelled" && run["check_suite"]["id"].is_u64())
+        {
             return;
         }
         let Ok(value) = self
@@ -435,22 +433,11 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
                     .flatten()
             })
             .collect();
-        if superseded.is_empty() {
-            return;
-        }
-        let superseded_names: std::collections::HashSet<String> = runs
-            .iter()
-            .filter(|run| {
-                run["id"]
-                    .as_u64()
-                    .is_some_and(|id| superseded.contains(&id))
-            })
-            .map(|run| text(run, "name"))
-            .collect();
-        checks.retain(|check| {
-            check.status != ForgeCheckStatus::Cancelled
-                || check.required == Some(true)
-                || !superseded_names.contains(&check.name)
+        runs.retain(|run| {
+            !run["id"]
+                .as_u64()
+                .is_some_and(|id| superseded.contains(&id))
+                || required.iter().any(|name| run["name"] == *name)
         });
     }
 
@@ -663,23 +650,29 @@ impl Forge for GitHubClient {
         // check-runs read next to a green commit status would otherwise look
         // like a complete, passing list while CI is still running.
         let commit = format!("{base}/commits/{sha}");
-        let runs = self.check_pages(&commit, CheckSource::Runs).await?;
+        let mut runs = self.check_pages(&commit, CheckSource::Runs).await?;
         let statuses = self.check_pages(&commit, CheckSource::Statuses).await?;
-        let mut checks: Vec<ForgeCheck> = runs.iter().map(map_check_run).collect();
-        for context in &statuses {
-            let name = text(context, "context");
-            if checks.iter().any(|check| check.name == name) {
-                continue;
-            }
-            checks.push(map_status_context(context));
-        }
-        if let Some(base_ref) = pr["base"]["ref"].as_str()
-            && let Some(required) = self.required_contexts(repo, base_ref).await?
-        {
+        let required = match pr["base"]["ref"].as_str() {
+            Some(branch) => self.required_contexts(repo, branch).await?,
+            None => None,
+        };
+        self.drop_superseded_cancelled(
+            &base,
+            &sha,
+            &mut runs,
+            required.as_deref().unwrap_or_default(),
+        )
+        .await;
+        // Check runs and commit statuses are independent even if their
+        // names coincide. Either can be a failing branch gate.
+        let mut checks: Vec<_> = runs
+            .iter()
+            .map(map_check_run)
+            .chain(statuses.iter().map(map_status_context))
+            .collect();
+        if let Some(required) = required {
             mark_required(&mut checks, &required, RequiredSyntax::Exact);
         }
-        self.drop_superseded_cancelled(&base, &sha, &runs, &mut checks)
-            .await;
         Ok(finish_checks(repo, number, sha, checks))
     }
 
