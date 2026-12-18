@@ -292,6 +292,7 @@ impl Harness for CodexHarness {
             diagnostics: spawn_stderr_reader(stderr, transport.stderr.clone()),
             writer: spawn_stdin_writer(stdin, stdin_rx, transport.clone()),
             events: events_tx,
+            shared: shared.clone(),
         };
         let supervisor = tokio::spawn(supervisor.run(child));
 
@@ -964,7 +965,19 @@ impl HarnessSession for CodexSession {
         );
         let params = turn_params(&self.settings, restore.as_deref(), thread_id, turn_input);
         let names_effort = params.get("effort").is_some();
-        let result = self.request("turn/start", params).await?;
+        // Mark the turn open before asking: Codex can die right after it
+        // acknowledges, and the exit report must then see a turn in flight.
+        let before = std::mem::replace(&mut lock(&self.shared).state, AgentState::Thinking);
+        let result = match self.request("turn/start", params).await {
+            Ok(result) => result,
+            Err(error) => {
+                let mut shared = lock(&self.shared);
+                if shared.state == AgentState::Thinking {
+                    shared.state = before;
+                }
+                return Err(error);
+            }
+        };
         if names_effort {
             self.effort_overridden = true;
         }
@@ -1297,11 +1310,12 @@ fn spawn_stdout_reader(
         let mut samples: u64 = 0;
         let mut stray = 0;
         let mut total_stray = 0_u64;
+        let mut last_frame = tokio::time::Instant::now();
         loop {
             let read = tokio::select! {
                 biased;
                 result = lines.next_line() => result,
-                _ = transport.stdout_idle_after_exit() => break,
+                _ = transport.stdout_idle_after_exit(last_frame) => break,
             };
             let line = match read {
                 Ok(Some(line)) => line,
@@ -1352,6 +1366,7 @@ fn spawn_stdout_reader(
                 continue;
             };
             stray = 0;
+            last_frame = tokio::time::Instant::now();
 
             // A subagent rein answered for is working again.
             let answered = std::mem::take(&mut lock(&shared).answered_approvals);

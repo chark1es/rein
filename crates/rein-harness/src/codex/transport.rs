@@ -4,7 +4,7 @@ use super::*;
 use crate::claude_code::process::StderrRing;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio::time::{Duration, timeout};
+use tokio::time::{Duration, Instant, timeout};
 
 const EXIT_GRACE: Duration = Duration::from_millis(250);
 
@@ -14,7 +14,8 @@ pub(super) struct Transport {
     pub pending: Pending,
     pub stderr: StderrRing,
     failure: watch::Sender<Option<String>>,
-    reaped: watch::Sender<bool>,
+    /// When the supervisor reaped the process.
+    reaped: watch::Sender<Option<Instant>>,
     exit: watch::Sender<Option<String>>,
 }
 
@@ -58,15 +59,20 @@ impl Transport {
     }
 
     pub fn reaped(&self) -> bool {
-        *self.reaped.borrow()
+        self.reaped.borrow().is_some()
     }
 
     // Race only a pending read against this deadline. A descendant may
     // inherit stdout, but a full event queue must never cost a turn's tail.
-    pub async fn stdout_idle_after_exit(&self) {
+    // The deadline is one window from the reap or from the last JSON-RPC
+    // frame, whichever is later: a descendant's banners never extend it.
+    pub async fn stdout_idle_after_exit(&self, last_frame: Instant) {
         let mut reaped = self.reaped.subscribe();
-        let _ = reaped.wait_for(|done| *done).await;
-        tokio::time::sleep(EXIT_GRACE).await
+        let Ok(at) = reaped.wait_for(Option::is_some).await.map(|at| *at) else {
+            return std::future::pending().await;
+        };
+        let at = at.unwrap_or_else(Instant::now);
+        tokio::time::sleep_until(at.max(last_frame) + EXIT_GRACE).await
     }
 }
 
@@ -77,6 +83,7 @@ pub(super) struct Supervisor {
     pub diagnostics: JoinHandle<()>,
     pub writer: JoinHandle<()>,
     pub events: mpsc::Sender<HarnessEvent>,
+    pub shared: Arc<Mutex<SharedState>>,
 }
 
 impl Supervisor {
@@ -102,7 +109,7 @@ impl Supervisor {
                 wait_after_close(&mut child).await
             }
         };
-        self.transport.reaped.send_replace(true);
+        self.transport.reaped.send_replace(Some(Instant::now()));
         self.writer.abort();
         // Refuse new work immediately. Let already-buffered responses and
         // deltas through before dropping waiters and ending the stream.
@@ -121,8 +128,32 @@ impl Supervisor {
             return;
         }
 
-        let reset_at = limit::detect_limit(&tail, &Value::Null, chrono::Utc::now())
-            .and_then(|signal| signal.reset_at);
+        let limit = limit::detect_limit(&tail, &Value::Null, chrono::Utc::now());
+        let reset_at = limit.as_ref().and_then(|signal| signal.reset_at);
+        // A turn that dies on a quota with no limit frame reaches the daemon
+        // only through this report, which mid-turn keeps just the message.
+        // Raise the typed limit first, as the ACP bridge does, so the turn
+        // pauses instead of the next queued prompt starting at once. An idle
+        // death and a turn that already reported its limit keep the single
+        // path through the report's reset.
+        let mid_turn = matches!(
+            lock(&self.shared).state,
+            AgentState::Thinking
+                | AgentState::Searching
+                | AgentState::Reading
+                | AgentState::Editing
+                | AgentState::RunningTool
+                | AgentState::AwaitingApproval
+        );
+        if mid_turn && let Some(signal) = limit {
+            let _ = self
+                .events
+                .send(HarnessEvent::LimitHit {
+                    reset_at: signal.reset_at,
+                    auto_resume: signal.reset_at.is_some(),
+                })
+                .await;
+        }
         let _ = self
             .events
             .send(HarnessEvent::TransportClosed {

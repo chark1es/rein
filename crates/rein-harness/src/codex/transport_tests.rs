@@ -292,16 +292,59 @@ done"#
     else {
         panic!("missing reset on exit")
     };
-    assert!(matches!(
-        events.iter().rev().nth(1),
-        Some(HarnessEvent::LimitHit { reset_at: Some(at), auto_resume: true }) if at == reset
-    ));
+    // An idle death keeps its one path: the report's reset.
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, HarnessEvent::LimitHit { .. }))
+    );
+    assert_eq!(reset.to_rfc3339(), "2035-11-13T15:00:00+00:00");
     assert!(!message.contains(&credential));
     assert!(!session.stderr_tail().contains(&credential));
     assert!(matches!(
         session.send(input()).await,
         Err(HarnessError::NotSent { .. })
     ));
+}
+
+#[tokio::test]
+async fn a_mid_turn_quota_exit_raises_one_limit_before_the_report() {
+    let mut session = peer(
+        r#"
+      printf '{"id":%s,"result":{"turn":{"id":"turn"}}}\n' "$id"
+      echo '429 Too Many Requests resets at 2035-11-13T15:00:00Z' >&2
+      exit 1"#,
+    )
+    .await;
+    let events = session.events();
+    session.send(input()).await.unwrap();
+    let events = timeout(BOUND, events.collect::<Vec<_>>()).await.unwrap();
+    let limits: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            HarnessEvent::LimitHit {
+                reset_at,
+                auto_resume,
+            } => Some((*reset_at, *auto_resume)),
+            _ => None,
+        })
+        .collect();
+    let [(Some(limit_reset), true)] = limits[..] else {
+        panic!("expected one resumable limit, got {limits:?}")
+    };
+    let [
+        ..,
+        HarnessEvent::LimitHit { .. },
+        HarnessEvent::TransportClosed {
+            kind: TransportCloseKind::Exit,
+            reset_at: Some(report_reset),
+            ..
+        },
+    ] = &events[..]
+    else {
+        panic!("the limit must come right before the exit report")
+    };
+    assert_eq!(*report_reset, limit_reset);
 }
 
 #[tokio::test]

@@ -34575,7 +34575,10 @@ mod tests {
         }
         assert_eq!(limits, 1);
         assert_eq!(meter.schedules().await.expect("schedules").len(), 1);
-        let summary = manager.thread_summary(&created.thread_id).await.expect("summary");
+        let summary = manager
+            .thread_summary(&created.thread_id)
+            .await
+            .expect("summary");
         assert!(summary.resume_at.is_some());
         assert_eq!(summary.queued_count, 1);
         manager.shutdown().await;
