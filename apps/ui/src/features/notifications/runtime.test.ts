@@ -82,6 +82,10 @@ function threadSummary(
   } as ThreadSummary;
 }
 
+function waitingForApproval(turnId: string): ThreadSummary {
+  return threadSummary(THREAD, { active_turn_id: turnId, agent_state: "awaiting_approval" });
+}
+
 function machine(
   id: string,
   name: string,
@@ -130,7 +134,10 @@ function host(hostId: string, name: string): HostSummary {
   };
 }
 
-function approvalRequested(threadId: ThreadId, approvalId = "ap_1"): Event {
+function approvalRequested(
+  threadId: ThreadId,
+  approvalId = "ap_1",
+): Extract<Event, { type: "approval_requested" }> {
   return {
     type: "approval_requested",
     thread_id: threadId,
@@ -308,6 +315,12 @@ function harness(options: {
       for (const listener of remoteListeners) listener();
     },
   };
+}
+
+function refreshAfterGap(h: Harness, lastSyncAt: number, summary: ThreadSummary): void {
+  h.updateState({ connection: connection("degraded") });
+  h.updateState({ connection: connection("online") });
+  h.updateState({ lastSyncAt, threads: { [THREAD]: summary } });
 }
 
 afterEach(() => {
@@ -548,26 +561,92 @@ describe("notification runtime wiring", () => {
     expect(h.shown.map((message) => message.body)).toEqual(["Finished: the turn is done."]);
   });
 
+  it("alerts once for a new turn waiting for approval even when the previous turn was waiting", async () => {
+    vi.useFakeTimers();
+    const h = harness({ threads: { [THREAD]: waitingForApproval("turn_1") } });
+    h.runtime.start();
+    h.emit(approvalRequested(THREAD));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.shown.map((message) => message.body)).toEqual(["Wants to run: npm test"]);
+
+    // Another device answered the first request. Only the list reveals the next one.
+    for (const lastSyncAt of [2, 3]) {
+      refreshAfterGap(h, lastSyncAt, waitingForApproval("turn_2"));
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(h.shown.map((message) => message.body)).toEqual([
+        "Wants to run: npm test",
+        "Needs an approval.",
+      ]);
+    }
+  });
+
+  it("withdraws an ordinary approval when the next turn starts live", async () => {
+    vi.useFakeTimers();
+    const h = harness({});
+    h.runtime.start();
+    h.emit(approvalRequested(THREAD));
+    h.emit(turnStarted(THREAD, "turn_2"));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.shown).toEqual([]);
+  });
+
+  it("withdraws a list-only draft when the stream reveals the next turn", async () => {
+    vi.useFakeTimers();
+    const h = harness({});
+    h.runtime.start();
+    refreshAfterGap(h, 2, waitingForApproval("turn_1"));
+    h.emit(threadUpserted(threadSummary(THREAD, { active_turn_id: "turn_2" })));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.shown).toEqual([]);
+  });
+
+  it("restores a mirrored request when a new parent turn retires the queued approval", async () => {
+    vi.useFakeTimers();
+    const h = harness({ threads: { [THREAD]: waitingForApproval("turn_1") } });
+    h.runtime.start();
+    h.emit({ ...approvalRequested(THREAD, "mirror"), subagent_id: "sa_1", prompt: "build" });
+    h.emit(approvalRequested(THREAD));
+    refreshAfterGap(h, 2, waitingForApproval("turn_2"));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.shown.map((message) => message.body)).toEqual(["Wants to run: build"]);
+    h.emit(approvalResolved(THREAD, "mirror"));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.shown).toHaveLength(1);
+  });
+
+  it("keeps a replayed request for the new turn and discards the older draft", async () => {
+    vi.useFakeTimers();
+    const h = harness({
+      threads: { [THREAD]: threadSummary(THREAD, { active_turn_id: "turn_1" }) },
+    });
+    h.runtime.start();
+    h.emit(approvalRequested(THREAD));
+    h.updateState({ connection: connection("degraded") });
+    h.updateState({ connection: connection("online") });
+    h.emit({ ...approvalRequested(THREAD, "ap_2"), turn_id: "turn_2", prompt: "build" }, true);
+    h.updateState({ lastSyncAt: 2, threads: { [THREAD]: waitingForApproval("turn_2") } });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.shown.map((message) => message.body)).toEqual(["Wants to run: build"]);
+    h.emit(approvalResolved(THREAD, "ap_2"));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.shown).toHaveLength(1);
+  });
+
   it("forgets a list-only failure when the next refreshed list reveals a new turn", async () => {
     vi.useFakeTimers();
     const h = harness({
       threads: { [THREAD]: threadSummary(THREAD, { active_turn_id: "turn_1" }) },
     });
     h.runtime.start();
-    const refreshAfterGap = (lastSyncAt: number, summary: ThreadSummary) => {
-      h.updateState({ connection: connection("degraded") });
-      h.updateState({ connection: connection("online") });
-      h.updateState({ lastSyncAt, threads: { [THREAD]: summary } });
-    };
-
     refreshAfterGap(
+      h,
       2,
       threadSummary(THREAD, { tab: "done", agent_state: "error", needs_attention: true }),
     );
     await vi.advanceTimersByTimeAsync(1_000);
     expect(h.shown).toHaveLength(1);
 
-    refreshAfterGap(3, threadSummary(THREAD, { active_turn_id: "turn_2" }));
+    refreshAfterGap(h, 3, threadSummary(THREAD, { active_turn_id: "turn_2" }));
     h.emit(turnCompleted(THREAD, "completed", "turn_2"));
     h.emit(threadUpserted(threadSummary(THREAD, { tab: "done", agent_state: "done" })));
     await vi.advanceTimersByTimeAsync(1_000);

@@ -83,6 +83,13 @@ export type RuntimeState = Pick<
   "connection" | "threads" | "hosts" | "lastSyncAt" | "localHostId" | "daemonMachineId"
 >;
 
+type OutstandingApproval = {
+  /** Mirrored subagent requests can outlive the parent's turn. */
+  turnId: TurnId | null;
+  /** Null after delivery or when the request was silent from the outset. */
+  draft: NotificationDraft | null;
+};
+
 type NotificationSource = {
   key: MachineKey | null;
   journalId: string | null;
@@ -208,9 +215,8 @@ export class NotificationRuntime {
       lastSyncAt: number | null;
     }
   >();
-  /** All outstanding requests. A null draft was already announced or silent
-   * from the outset. Coalescing a newer request must not lose an older one. */
-  private readonly approvals = new Map<ThreadId, Map<string, NotificationDraft | null>>();
+  /** Coalescing a newer request must not lose an older one. */
+  private readonly approvals = new Map<ThreadId, Map<string, OutstandingApproval>>();
   private started = false;
 
   constructor(deps: NotificationRuntimeDeps) {
@@ -409,7 +415,8 @@ export class NotificationRuntime {
     delete next[draft.key];
     this.queue = next;
     if (draft.threadId && draft.approvalId) {
-      this.approvals.get(draft.threadId)?.set(draft.approvalId, null);
+      const request = this.approvals.get(draft.threadId)?.get(draft.approvalId);
+      if (request) request.draft = null;
     }
     return pending;
   }
@@ -476,6 +483,7 @@ export class NotificationRuntime {
     }
     if (event.type === "turn_started") {
       this.memory.startTurn(event.thread_id);
+      this.retainTurnApprovals(event.thread_id, event.turn_id);
       // Only this same turn starting is news that erases its own pending
       // failure. A queued turn starts with a new id; waiting for the summary
       // must not be cancelled by the turn behind it.
@@ -526,6 +534,9 @@ export class NotificationRuntime {
         this.childThreads.delete(event.thread_id);
       }
       const previous = this.streamed.get(event.thread_id) ?? this.listed.get(event.thread_id);
+      if (event.active_turn_id && event.active_turn_id !== previous?.active_turn_id) {
+        this.retainTurnApprovals(event.thread_id, event.active_turn_id);
+      }
       const transition = finishedTransition(previous, event);
       this.streamed.set(event.thread_id, baselineOf(event));
       if (deferredFailure !== null && !event.parent_thread_id) {
@@ -562,25 +573,15 @@ export class NotificationRuntime {
 
     if (event.type === "approval_resolved") {
       const { thread_id: id, approval_id: approvalId } = event;
-      const outstanding = this.approvals.get(id);
-      outstanding?.delete(approvalId);
-      if (outstanding?.size === 0) this.approvals.delete(id);
+      this.approvals.get(id)?.delete(approvalId);
       this.queue = dropResolvedApproval(this.queue, id, approvalId);
-      this.schedule();
-      if (outstanding && !this.queue[threadKey(id)]) {
-        // A newer draft may have displaced this one before either was shown.
-        for (const draft of outstanding.values()) {
-          if (!draft) continue;
-          this.queueDraft(draft);
-          break;
-        }
-      }
+      this.restoreApproval(id);
       return;
     }
 
     if (event.type !== "approval_requested") return;
     const { thread_id: id, approval_id: approvalId } = event;
-    const outstanding = this.approvals.get(id) ?? new Map<string, NotificationDraft | null>();
+    const outstanding = this.approvals.get(id) ?? new Map<string, OutstandingApproval>();
     if (outstanding.has(approvalId)) return;
     const threads = this.deps.state().threads;
     const draft = draftForEnvelope(envelope, {
@@ -589,9 +590,49 @@ export class NotificationRuntime {
       focus: this.deps.focus(),
       childThread: this.childThreads.has(id) || threads[id]?.parent_thread_id != null,
     });
-    outstanding.set(approvalId, draft);
+    outstanding.set(approvalId, {
+      turnId: event.subagent_id == null ? event.turn_id : null,
+      draft,
+    });
     this.approvals.set(id, outstanding);
     this.queueDraft(draft);
+  }
+
+  /** A skipped replay may omit the resolutions from the previous turn. */
+  private retainTurnApprovals(id: ThreadId, turnId: TurnId): void {
+    // A list-only draft has no request id. Its turn is the summary that queued it.
+    const pending = this.queue[threadKey(id)];
+    if (
+      pending?.kind === "approval" &&
+      pending.approvalId === undefined &&
+      this.streamed.get(id)?.active_turn_id !== turnId
+    ) {
+      this.queue = dropThreadApproval(this.queue, id);
+      this.schedule();
+    }
+    const outstanding = this.approvals.get(id);
+    if (!outstanding) return;
+    const before = outstanding.size;
+    for (const [approvalId, request] of outstanding) {
+      if (request.turnId === null || request.turnId === turnId) continue;
+      outstanding.delete(approvalId);
+      this.queue = dropResolvedApproval(this.queue, id, approvalId);
+    }
+    if (outstanding.size !== before) this.restoreApproval(id);
+  }
+
+  /** A withdrawn draft may have displaced another request before either was shown. */
+  private restoreApproval(id: ThreadId): void {
+    this.schedule();
+    const outstanding = this.approvals.get(id);
+    if (!outstanding) return;
+    if (outstanding.size === 0) this.approvals.delete(id);
+    if (this.queue[threadKey(id)]) return;
+    for (const { draft } of outstanding.values()) {
+      if (!draft) continue;
+      this.queueDraft(draft);
+      break;
+    }
   }
 
   /** Whether a summary (live or listed) already names this thread. */
@@ -778,7 +819,10 @@ export class NotificationRuntime {
     for (const id of pending) {
       if (splitThreadId(id).machine !== key) continue;
       const summary = threads[id];
-      if (summary?.agent_state === "awaiting_approval" && !summary.parent_thread_id) continue;
+      if (summary?.agent_state === "awaiting_approval" && !summary.parent_thread_id) {
+        if (summary.active_turn_id) this.retainTurnApprovals(id, summary.active_turn_id);
+        continue;
+      }
       this.approvals.delete(id);
       this.queue = dropThreadApproval(this.queue, id);
     }
@@ -788,17 +832,14 @@ export class NotificationRuntime {
       if (!previous) continue;
       // A skipped replay can hide turn_started. Its replacement list is
       // then the first evidence that the old turn's alert no longer applies.
-      if (
-        summary.active_turn_id &&
-        summary.active_turn_id !== previous.active_turn_id &&
-        !this.memory.lastTurn(id, summary.active_turn_id)
-      ) {
+      const newTurn = summary.active_turn_id && summary.active_turn_id !== previous.active_turn_id;
+      if (newTurn && !this.memory.lastTurn(id, summary.active_turn_id)) {
         this.memory.startTurn(id);
       }
       this.streamed.set(id, baselineOf(summary));
       if (summary.parent_thread_id || summary.side_chat_of) continue;
       if (summary.agent_state === "awaiting_approval") {
-        if (previous.agent_state !== "awaiting_approval" && !this.approvals.has(id)) {
+        if ((newTurn || previous.agent_state !== "awaiting_approval") && !this.approvals.has(id)) {
           const draft: NotificationDraft = {
             key: threadKey(id),
             kind: "approval",

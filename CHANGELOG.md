@@ -79,8 +79,9 @@ All notable changes to rein are recorded here. The format follows
   computer up to a minute before retrying. Relay-only connections wait for a sleeping computer
   to come back online and keep retrying through a relay restart.
 - **Desktop and browser alerts catch up after a disconnect.** A finished turn or pending approval
-  you missed can notify once when the computer reconnects. If the app cannot tell why a turn
-  ended, it leaves the reason out. Streaming text and terminal output also leave the sidebar alone.
+  you missed can notify once when the computer reconnects, even if the previous turn was also
+  waiting for approval. If the app cannot tell why a turn ended, it leaves the reason out.
+  Streaming text and terminal output also leave the sidebar alone.
 - **Windows CI no longer fails at random on the resource-limit tests.** The CPU cap test
   measured the worker's whole life, including the burst Windows allows a new job before it
   enforces the cap, so it sometimes read 0.34 cores for a 0.25-core cap. It now measures a

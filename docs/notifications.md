@@ -42,9 +42,13 @@ list can still show that a known thread finished or started waiting for approval
 has no approval text, so the alert just says an approval is needed. If the list reports
 an error, the app uses the matching turn’s outcome when it has one. Otherwise the alert
 says “The turn ended.” because a stop or a limit looks the same as a failure in the list.
-A new active turn clears the previous turn’s alert history. The first connection to
-a computer and a replacement journal start fresh. The first live list silently replaces
-saved rows while keeping any newer summaries the app already heard from the daemon.
+A new active turn clears the previous turn’s alert history. If two consecutive turns
+both need approval, the new turn can still alert after a gap. A subagent’s request can
+stay open across turns on its parent thread and is announced only once.
+
+The first connection to a computer and a replacement journal start fresh. The first live
+list silently replaces saved rows while keeping any newer summaries the app already heard
+from the daemon.
 
 A turn counts as finished when the summary's `working` goes from true to false after the
 daemon's 2-second grace and no turn is left running. A pinned thread can finish too. During
