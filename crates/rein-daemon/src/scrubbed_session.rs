@@ -120,6 +120,16 @@ impl HarnessSession for ScrubbedSession {
         self.scrub(result)
     }
 
+    fn interrupt_handle(&self) -> Option<rein_harness::InterruptHandle> {
+let handle=self.inner.interrupt_handle()?;
+let guard=self.guard.clone();
+Some(rein_harness::InterruptHandle::new(move || {
+let handle=handle.clone();
+let guard=guard.clone();
+async move {handle.interrupt().await.map_err(|error|scrub_error(error,&guard))}
+}))
+}
+
     async fn interrupt(&mut self) -> Result<(), HarnessError> {
         let result = self.inner.interrupt().await;
         self.scrub(result)

@@ -910,6 +910,21 @@ pub enum ThreadWait {
     },
 }
 
+/// Live controls for the named active turn and its follow-ups (ADR-180).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct TurnControls {
+    /// Stop requested, awaiting a terminal event.
+    #[serde(default)]
+    pub stopping: bool,
+    /// The Stop deadline passed. Pass this target to ForceStopAgent.
+    #[serde(default)]
+    #[ts(optional)]
+    pub force_stop: Option<String>,
+    /// Automatic promotion is paused until the person chooses Send now.
+    #[serde(default)]
+    pub queue_held: bool,
+}
+
 /// A thread as projected for the list pane.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ThreadSummary {
@@ -1164,6 +1179,10 @@ pub struct ThreadSummary {
     /// this is true and a turn is running.
     #[serde(default)]
     pub steer: bool,
+    /// Absent on older daemons.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    #[ts(optional)]
+    pub turn_controls: Option<TurnControls>,
     /// What the thread waits on now that its turn ended (ADR-078).
     ///
     /// Non-empty only while background work holds the thread: a client shows
@@ -1930,6 +1949,7 @@ mod tests {
             queue_revision: 0,
             active_turn_id: None,
             steer: false,
+            turn_controls: None,
             lifecycle: Box::default(),
             chat: false,
             start_id: None,

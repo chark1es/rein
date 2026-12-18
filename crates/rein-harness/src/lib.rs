@@ -767,6 +767,27 @@ impl TransportHealth {
     }
 }
 
+/// The control writer, independent of the session's request and settings lock.
+/// The daemon fences it against subsequent prompts on the same session.
+#[derive(Clone)]
+pub struct InterruptHandle(Arc<dyn Fn() -> futures::future::BoxFuture<'static, Result<(), HarnessError>> + Send + Sync>);
+
+impl InterruptHandle {
+    /// Wraps a cancel operation that owns only its transport and turn state.
+    pub fn new<F, Fut>(send: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), HarnessError>> + Send + 'static,
+    {
+        Self(Arc::new(move || Box::pin(send())))
+    }
+
+    /// Sends a cancel. Only the event stream can confirm a terminal state.
+    pub async fn interrupt(&self) -> Result<(), HarnessError> {
+        (self.0)().await
+    }
+}
+
 /// A running harness session.
 #[async_trait]
 pub trait HarnessSession: Send {
@@ -802,13 +823,14 @@ pub trait HarnessSession: Send {
         })
     }
 
+    /// A separate cancel path for sessions with a control channel.
+    fn interrupt_handle(&self) -> Option<InterruptHandle> { None }
+
     /// Interrupts the running turn without killing the session.
-    ///
-    /// The daemon holds this session's lock across both the claim and the wait
-    /// for `send` to return, so an adapter may keep issuing the cancel without
-    /// racing a prompt that is still being written: by the time `interrupt`
-    /// runs, a prompt whose `send` returned has already reached the harness.
-    async fn interrupt(&mut self) -> Result<(), HarnessError>;
+    async fn interrupt(&mut self) -> Result<(), HarnessError> {
+        let handle = self.interrupt_handle().ok_or_else(|| HarnessError::Unsupported { harness:self.kind(),feature:"interrupt".into() })?;
+        handle.interrupt().await
+    }
 
     /// Sends a user message tagged with the prompt id the harness records.
     ///

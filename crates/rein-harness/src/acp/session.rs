@@ -1103,27 +1103,24 @@ impl HarnessSession for AcpSession {
         Ok(())
     }
 
-    async fn interrupt(&mut self) -> Result<(), HarnessError> {
-        let harness = self.policy.harness;
-        if self.closed || self.shutting_down.load(Ordering::SeqCst) {
-            return Err(HarnessError::Transport {
-                harness,
-                message: "session is shut down".into(),
-            });
-        }
-        // `send` only returns once `session/prompt` was flushed, so a running
-        // prompt is always on the wire by the time a cancel can reach here.
-        // That holds because the daemon serializes `send` and `interrupt` on
-        // this session's lock: a cancel can only run after the send that took
-        // the prompt slot has returned.
-        if self.prompt_running.load(Ordering::SeqCst) {
-            self.interrupt_requested.store(true, Ordering::SeqCst);
-            self.client
-                .cancel(&self.session_id)
-                .await
-                .map_err(|error| map_acp_error(error, harness))?;
-        }
-        Ok(())
+    fn interrupt_handle(&self) -> Option<crate::InterruptHandle> {
+let harness=self.policy.harness;        let client = self.client.clone();
+        let session_id = self.session_id.clone();
+        let prompt_running = self.prompt_running.clone();
+        let interrupt_requested = self.interrupt_requested.clone();
+        Some(crate::InterruptHandle::new(move || {
+            let client = client.clone();
+            let session_id = session_id.clone();
+            let prompt_running = prompt_running.clone();
+            let interrupt_requested = interrupt_requested.clone();
+            async move {
+if prompt_running.load(Ordering::SeqCst) {
+interrupt_requested.store(true, Ordering::SeqCst);
+client.cancel(&session_id).await.map_err(|error| map_acp_error(error,harness))?;
+}
+Ok(())
+            }
+        }))
     }
 
     async fn respond_approval(

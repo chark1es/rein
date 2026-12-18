@@ -334,6 +334,9 @@ pub struct ThreadMeta {
 /// What restarts of rein left on a thread (ADR-117).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestartRecord {
+    /// Stop keeps the queue paused across daemon restarts (ADR-180).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queue_held: bool,
     /// The turn a restart cut short, while it waits to continue.
     ///
     /// Cleared in the append that starts the thread's next turn, whichever
@@ -6040,6 +6043,7 @@ mod tests {
             queue_revision: 0,
             active_turn_id: None,
             steer: false,
+            turn_controls: None,
             chat: false,
             start_id: None,
             waits: Vec::new(),

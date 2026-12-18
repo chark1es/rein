@@ -193,6 +193,14 @@
     }
   },
   "queue": {
+    "stopping": "Stopping…",
+    "unresponsive": "Agent not responding to Stop",
+    "forceStop": "Force stop",
+    "held": "Queue paused",
+    "front": "Move to front",
+    "fallback": "Queued first because the agent declined the steer",
+    "restart": "Stop this turn and start a new one",
+    "restartHint": "Send now stops this turn and starts a new one",
     "queued": "Queued",
     "maybeDelivered": "May have been delivered",
     "hint": {

@@ -95,6 +95,7 @@ import {
   editQueuedMessage,
   getState,
   interruptThread,
+  forceStopTurn,
   pushToast,
   sendMessage,
   setUi,
@@ -202,7 +203,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const editRevision = useRef(0);
   const followUp = useFollowUpBehavior();
   const running = isTurnRunning(summary);
-  const canSteer = summary.steer;
+  const pendingStop=useApp(state=>state.pendingActions?.[summary.thread_id]==="interrupt");
+  const stopping=pendingStop || summary.turn_controls?.stopping;
+  const forceTarget=summary.turn_controls?.force_stop;
+  const canSteer = summary.steer && !stopping;
   // `defaultAction` is set below, once `writable` is known: a reply written
   // while the daemon is out of reach always waits in the queue (ADR-093).
   const beginEditRef = useRef<(message: QueuedMessage) => void>(() => {});
@@ -290,6 +294,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const writable = online && hostOnline;
   // Steering needs the running turn's daemon now, so the button shows Steer
   // only when a press would really steer; offline it queues and says so.
+  const stopNotice=forceTarget ? <div className="q-stop-notice" role="status">
+  <span>{t("queue.unresponsive")}</span>
+  <button className="q-btn secondary" type="button" disabled={!writable || pendingStop} onClick={()=>void forceStopTurn(summary.thread_id,forceTarget)}>{t("queue.forceStop")}</button>
+  </div> : isPhone && stopping ? <div className="q-stop-notice" role="status">{t("queue.stopping")}</div>:null;
   const defaultAction = running && canSteer && writable ? followUp : "queue";
   // A text reply to a thread the daemon already has can be written and sent
   // while its host reconnects: the outbox holds it and sends it when the host
@@ -1306,10 +1314,10 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     const sendSlot = showStop ? (
       <button
         type="button"
-        className="q-send q-ph-stop"
+        className="q-send q-ph-stop" disabled={stopping}
         onClick={() => void interruptThread(summary.thread_id)}
-        aria-label={t("thread:header.stop")}
-        title={t("thread:header.stop")}
+        aria-label={stopping?t("queue.stopping"):t("thread:header.stop")}
+        title={stopping?t("queue.stopping"):t("thread:header.stop")}
         data-action="stop"
       >
         <SquareIcon className="q-icon" strokeWidth={2} aria-hidden />
@@ -1367,6 +1375,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           editor.closeMenu(false);
         }}
       >
+        {stopNotice}
         {goalChip}
         {suggestionButton ? <div className="q-ph-suggest">{suggestionButton}</div> : null}
         <div className="q-ph-pill" data-expanded={phoneExpanded ? "" : undefined}>
@@ -1441,6 +1450,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
           onRetry={attachments.retry}
         />
 
+        {stopNotice}
         {goalChip}
 
         {editBar}

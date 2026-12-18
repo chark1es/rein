@@ -4328,6 +4328,7 @@ mod tests {
             queue_revision: 0,
             active_turn_id: None,
             steer: true,
+            turn_controls: None,
             chat: false,
             start_id: None,
             waits: Vec::new(),

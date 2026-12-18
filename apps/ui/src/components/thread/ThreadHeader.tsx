@@ -165,6 +165,9 @@ export function ThreadHeader({
   // Stop applies while a turn runs, including one waiting on an approval,
   // which T3's Working predicate leaves out (the hand is raised).
   const working = isWorking(summary) || isTurnRunning(summary);
+  const pendingStop = useApp(state=>state.pendingActions?.[summary.thread_id]==="interrupt");
+  const stopping=pendingStop || summary.turn_controls?.stopping;
+  const stopLabel=stopping?t("composer:queue.stopping"):t("header.stop");
   const turns = useApp((state) => state.logs[summary.thread_id]?.turns ?? NO_TURNS);
   const forkTurn = latestForkableTurn(turns);
   const project = useThreadProject(summary);
@@ -376,15 +379,15 @@ export function ThreadHeader({
       <div className="q-th-actions">
         {gitActions(summary.agent_state !== "awaiting_approval")}
         {canStopTurn(summary, { stale, hostOnline }) ? (
-          <Tip label={t("header.stop")} command="turn.interrupt">
+          <Tip label={stopLabel} command="turn.interrupt">
             <button
               type="button"
               className="q-btn secondary q-th-stop"
-              aria-label={t("header.stop")}
+              disabled={stopping} aria-label={stopLabel}
               onClick={() => void interruptThread(summary.thread_id)}
             >
               <SquareIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-              <span className="q-clabel">{t("header.stop")}</span>
+              <span className="q-clabel">{stopLabel}</span>
             </button>
           </Tip>
         ) : null}

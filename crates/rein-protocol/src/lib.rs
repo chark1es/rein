@@ -102,7 +102,7 @@ pub use common::{
     RuntimeMode, SettledOverride, SnoozePresetDay, SnoozePresetSetting, SuggestedPrompt,
     THREAD_GROUP_ID_MAX, THREAD_GROUP_NAME_MAX, ThreadFilter, ThreadGroup, ThreadGroupRef,
     ThreadLifecycleSettings, ThreadLifecycleView, ThreadOrderKey, ThreadPullRequestBrief,
-    ThreadSearchHit, ThreadSearchHitKind, ThreadSection, ThreadSummary, ThreadTab, ThreadWait,
+    ThreadSearchHit, ThreadSearchHitKind, ThreadSection, ThreadSummary, TurnControls, ThreadTab, ThreadWait,
     ToolCall, ToolCallStatus, ToolStats, Topic, TurnStatus, Usage, WaitTaskKind, WorktreeRequest,
     context_fill_percent, default_snooze_presets, queue_page,
 };

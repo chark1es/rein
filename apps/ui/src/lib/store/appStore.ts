@@ -4375,6 +4375,7 @@ async function runThreadAction(
         | "set_thread_fast"
         | "snooze"
         | "interrupt"
+        | "force_stop_agent"
         | "rename_thread"
         | "settle_thread"
         | "unsettle_thread"
@@ -4419,6 +4420,7 @@ async function runThreadAction(
     return true;
   } catch (error) {
     const proto = toProtoError(error);
+    if(body.type==="interrupt" && (sliceFor(key)?.threads[own]?.turn_controls?.stopping || proto.code==="conflict"))return true;
     if (report) {
       report(proto.hint ?? proto.message);
       return false;
@@ -5253,7 +5255,14 @@ export async function moveThread(
 }
 
 export async function interruptThread(threadId: ThreadId): Promise<void> {
+  const {key,threadId:own}=threadTarget(threadId);
+  const slice=sliceFor(key);
+  if(slice?.pendingActions[own]==="interrupt" || slice?.threads[own]?.turn_controls?.stopping)return;
   await runThreadAction(threadId, "interrupt", { type: "interrupt", thread_id: threadId });
+}
+
+export async function forceStopTurn(threadId: ThreadId, target:string):Promise<void>{
+  await runThreadAction(threadId,"interrupt",{type:"force_stop_agent",thread_id:threadId,agent_id:target});
 }
 
 /** Changes a thread's permission mode; the daemon applies it in place or next turn. */

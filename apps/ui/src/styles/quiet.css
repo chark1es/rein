@@ -1706,6 +1706,18 @@ body {
   }
 }
 /* The thread's goal (ADR-144): one line at the top of the composer. */
+.q-stop-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 4px 8px 8px;
+  color: var(--fg-2);
+}
+.q-stop-notice span {
+  flex: 1 1 10rem;
+}
 .q-goal {
   display: flex;
   align-items: center;

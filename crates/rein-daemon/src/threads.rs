@@ -1724,7 +1724,20 @@ struct AgentFacts {
 /// `send` can take as long as the adapter likes; keeping it behind its own lock
 /// means the thread record stays available for snapshots, listings and settings
 /// requests while a harness accepts input.
-type SharedSession = Arc<Mutex<Box<dyn HarnessSession>>>;
+type SharedSession = Arc<SessionAccess>;
+
+struct SessionAccess {
+    session: Mutex<Box<dyn HarnessSession>>,
+    interrupt: Option<rein_harness::InterruptHandle>,
+    // A session-wide cancel must finish before another prompt can start.
+    // No settings, steer or provider request holds this fence.
+    cancel: Mutex<()>,
+}
+
+impl std::ops::Deref for SessionAccess {
+    type Target = Mutex<Box<dyn HarnessSession>>;
+    fn deref(&self) -> &Self::Target { &self.session }
+}
 
 /// How long a force stop gives the running turn, Stop and settlement
 /// together, before it ends the agent's processes itself (ADR-140).
@@ -2556,6 +2569,8 @@ struct TurnDispatch {
     /// still live. The grant id and token family never leave the daemon.
     grant: Option<WorkGrant>,
     state: std::sync::Mutex<DispatchState>,
+    stopping: AtomicBool,
+    stop_unresponsive: AtomicBool,
     /// The session generation that was started for this turn, once one was.
     ///
     /// A startup records its generation here before it tries to deliver the
@@ -3079,6 +3094,8 @@ impl TurnDispatch {
             ceiling,
             grant,
             state: std::sync::Mutex::new(DispatchState::Pending),
+            stopping: AtomicBool::new(false),
+            stop_unresponsive: AtomicBool::new(false),
             started_generation: AtomicU64::new(NO_GENERATION),
             on_the_wire: AtomicBool::new(false),
             write_attempt: AtomicU64::new(0),
@@ -4334,6 +4351,11 @@ impl ThreadRecord {
             queue_revision: self.queue_revision,
             active_turn_id: self.active.as_ref().map(|active| active.turn_id.clone()),
             steer: rein_harness::capabilities(self.meta.harness).steer,
+            turn_controls: Some(rein_protocol::TurnControls {
+                stopping: self.active.as_ref().is_some_and(|a|a.dispatch.stopping.load(Ordering::SeqCst)),
+                force_stop: self.active.as_ref().filter(|a|a.dispatch.stop_unresponsive.load(Ordering::SeqCst)).map(|a|format!("stop:{}",a.turn_id)),
+                queue_held: self.meta.restart.queue_held && !self.meta.queued.is_empty(),
+            }),
             waits: self.waits.current().to_vec(),
             title_generating: self.title_generating,
             suggested_prompt: self.suggested_prompt.clone().map(Box::new),
@@ -11239,7 +11261,7 @@ impl ThreadManager {
         // prompt and at the back for anything else (ADR-144).
         let control_waits = record.goal_control_waits();
         if control_waits
-            || (continuation.is_none()
+            || (!record.meta.restart.queue_held && continuation.is_none()
                 && goal.is_none()
                 && record
                     .meta
@@ -12176,6 +12198,7 @@ impl ThreadManager {
             return Ok(queue_update(thread_id, &record, seq));
         }
         let snapshot = snapshot.expect("an idle start snapshots the whole turn");
+        record.meta.restart.queue_held=false;
         // The dispatch gate (ADR-144): a command for the harness's own goal
         // still waiting starts first, and this message, now at the front of
         // the queue, runs right after it.
@@ -12536,7 +12559,12 @@ impl ThreadManager {
             let Some(generation) = record.live_generation() else {
                 return Ok(());
             };
-            if agent_id.is_some_and(|id| id != crate::host_load::agent_id(generation)) {
+            // A Stop banner is scoped to one turn even if its process is reused.
+            if let Some(stopped) = agent_id.and_then(|id|id.strip_prefix("stop:")) {
+                if !record.active.as_ref().is_some_and(|active| active.turn_id.as_str()==stopped && active.dispatch.stop_unresponsive.load(Ordering::SeqCst)) {
+                    return Ok(());
+                }
+            } else if agent_id.is_some_and(|id| id != crate::host_load::agent_id(generation)) {
                 return Err(ManagerError::Conflict(
                     "That agent already ended; the thread's newer agent was left running."
                         .to_owned(),
@@ -12716,17 +12744,45 @@ impl ThreadManager {
     /// turn that took its place.
     pub async fn interrupt(&self, thread_id: &ThreadId) -> Result<(), ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
-        let (turn_id, dispatch) = {
-            let record = handle.lock().await;
-            let Some(active) = record.active.as_ref() else {
-                // No turn runs, but the thread may be Waiting: Stop then ends
-                // what it can of the wait (ADR-078).
-                drop(record);
-                return self.stop_waiting(&handle, thread_id).await;
-            };
-            (active.turn_id.clone(), Arc::clone(&active.dispatch))
+        let mut record=handle.lock().await;
+        let Some(active)=record.active.as_ref() else {
+            drop(record);
+            return self.stop_waiting(&handle,thread_id).await;
         };
-        self.stop_turn(handle, turn_id, dispatch).await
+        let dispatch=active.dispatch.clone();
+        if dispatch.stopping.swap(true,Ordering::SeqCst) {return Ok(());}
+        let turn_id=active.turn_id.clone();
+        let outcome=dispatch.stop();
+        record.meta.restart.queue_held=true;
+        if !record.meta.queued.is_empty(){record.note_queue_change();}
+        let live=record.live_session().is_some();
+        if outcome==StopOutcome::StoppedBeforeSend || !live {
+            drop(record);
+            self.finish_stopped_turn(handle,turn_id).await;
+            return Ok(());
+        }
+        let manager=self.clone();
+        let target=handle.clone();
+        let pending=dispatch.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let mut record=target.lock().await;
+            if record.active.as_ref().is_some_and(|a|Arc::ptr_eq(&a.dispatch,&pending)) && pending.stopping.load(Ordering::SeqCst) {
+                pending.stop_unresponsive.store(true,Ordering::SeqCst);
+                let _=manager.inner.emit(&mut record,Vec::new(),Vec::new()).await;
+            }
+        });
+        // A slow provider never holds the caller's socket open. The turn
+        // stays active until its own terminal event, including on timeout.
+        let manager=self.clone();
+        let target=handle.clone();
+        tokio::spawn(async move {
+            let _=tokio::time::timeout(Duration::from_secs(10),manager.cancel_claimed_turn(target,turn_id)).await;
+        });
+        if let Err(error)=self.inner.emit(&mut record,Vec::new(),Vec::new()).await {
+            tracing::warn!(%error,"could not publish Stop request");
+        }
+        Ok(())
     }
 
     /// Stops `turn_id` through its own `dispatch`: drops a prompt that was
@@ -12775,9 +12831,8 @@ impl ThreadManager {
             (released, goal_paused)
         };
         if !released && !watched && !goal_paused {
-            return Err(ManagerError::Conflict(format!(
-                "thread {thread_id} has no running turn and nothing to stop waiting for"
-            )));
+            // A second press during the lifecycle exit grace has nothing to do.
+            return Ok(());
         }
         // Noted before the release is published, so the phone alert that the
         // release would trigger knows the person ended the wait.
@@ -12799,9 +12854,7 @@ impl ThreadManager {
 
     /// Sends the harness cancel for a turn whose prompt is on the wire.
     ///
-    /// The session lock is taken before the final check, so a prompt claimed by
-    /// a later turn cannot slip in between the check and the cancel: delivery
-    /// claims under that same lock.
+    /// The control fence orders cancellation with the next delivery claim.
     async fn cancel_claimed_turn(
         &self,
         handle: ThreadHandle,
@@ -12821,9 +12874,7 @@ impl ThreadManager {
             // cancel.
             return Ok(());
         };
-        let mut session = shared.lock().await;
-        // Test-only interleaving point: the Stop holds the session lock and has
-        // not checked the record yet.
+        let _cancel = shared.cancel.lock().await;
         #[cfg(test)]
         self.inner.pause_stop().await;
         {
@@ -12833,16 +12884,11 @@ impl ThreadManager {
                 return Ok(());
             }
         }
-        match session.interrupt().await {
-            Ok(()) => Ok(()),
-            // A Stop that races the prompt write's timeout: the transport is
-            // already dead, so there is no cancel to deliver and nothing the
-            // person needs to be told.
-            Err(error) if session.is_closed() => {
-                tracing::debug!(%error, "the session died before the stop reached it");
-                Ok(())
-            }
-            Err(error) => Err(ManagerError::Internal(error.to_string())),
+        if let Some(control)=&shared.interrupt {
+            control.interrupt().await.map_err(|error|ManagerError::Internal(error.to_string()))
+        } else {
+            // Compatibility for third-party implementations without a control writer.
+            shared.lock().await.interrupt().await.map_err(|error|ManagerError::Internal(error.to_string()))
         }
     }
 
@@ -18295,7 +18341,8 @@ impl Inner {
         // sends it.
         let control_next = gate_open && record.goal_control_waits();
         let control_held = !record.meta.goal_controls.is_empty() && !control_next;
-        let promotable = (gate_open && !control_next && !control_held)
+        if record.meta.queued.is_empty(){ record.meta.restart.queue_held=false; }
+        let promotable = (gate_open && !control_next && !control_held && !record.meta.restart.queue_held)
             .then(|| {
                 record.meta.queued.iter().position(|entry| {
                     !entry.message.delivery_unknown
@@ -19295,7 +19342,11 @@ impl Inner {
             pid,
             identity: self.agent_killer().identify(pid),
         });
-        let session: SharedSession = Arc::new(Mutex::new(session));
+        let session: SharedSession = Arc::new(SessionAccess {
+    interrupt: session.interrupt_handle(),
+    session: Mutex::new(session),
+    cancel: Mutex::new(()),
+});
         // No settings lock here: it is not what keeps a value the person picked
         // while the harness was booting. The only write below that could undo
         // such a change is the resumed-model reconcile, and it writes only
@@ -20663,6 +20714,7 @@ impl Inner {
         // (ADR-157): a slow or half-gone computer never holds up a Stop.
         let confirmation = self.confirm_peer_ahead(dispatch.grant()).await;
         let mut guard = session.lock().await;
+        let cancel = session.cancel.lock().await;
         let generation = match self
             .claim_delivery(&handle, &dispatch, &session, handoff)
             .await
@@ -20685,6 +20737,7 @@ impl Inner {
                 return;
             }
         };
+        drop(cancel);
         // Test-only interleaving point: the dispatch is claimed and its prompt
         // is not on the wire yet.
         #[cfg(test)]
@@ -20818,7 +20871,17 @@ impl Inner {
             if let Some(prepared) = &memory {
                 input.text = rein_memory::render::with_prompt(&prepared.block, &input.text);
             }
-            guard.send_tagged(input, Some(&prompt_tag)).await
+            let fence=session.cancel.lock().await;
+            if dispatch.state()==DispatchState::ClaimedStopped {
+                return Err(rein_harness::HarnessError::NotSent{harness:guard.kind(), message:"the turn was stopped before its prompt was written".into()});
+            }
+            let mut write=guard.send_tagged(input,Some(&prompt_tag));
+            let first=std::future::poll_fn(|cx| std::task::Poll::Ready(write.as_mut().poll(cx))).await;
+            drop(fence);
+            match first {
+                std::task::Poll::Ready(result)=>result,
+                std::task::Poll::Pending=>write.await,
+            }
         }
         .await;
         drop(write_ticket);
@@ -28827,18 +28890,15 @@ mod tests {
         sends.wait_for(1).await;
         manager.interrupt(&created.thread_id).await.unwrap();
         let summary = || async { serde_json::to_value(manager.thread_summary(&created.thread_id).await.unwrap()).unwrap() };
-        assert_eq!(summary().await["stopping"],true);
+        assert_eq!(summary().await["turn_controls"]["stopping"],true);
         tokio::time::sleep(Duration::from_millis(10100)).await;
         let state = summary().await;
-        assert_eq!(state["stop_unresponsive"],true);
+        assert!(state["turn_controls"]["force_stop"].is_string());
         assert!(state["active_turn_id"].is_string());
     }
 
-    /// A cancel the harness rejected without closing the session is not a
-    /// stop: the next Stop must try again instead of reporting the turn as
-    /// already stopped while it keeps running.
     #[tokio::test]
-    async fn a_second_stop_retries_a_failed_cancel() {
+    async fn a_second_stop_while_waiting_for_confirmation_is_idempotent() {
         let workspace = tempfile::tempdir().expect("tempdir");
         let (harness, completion) = FakeHarness::new().with_completion_gate();
         let (harness, sends) = harness.with_send_count();
@@ -28846,7 +28906,6 @@ mod tests {
         let harness = harness.with_interrupt_failure_once();
         let host = HostId::new("host_test");
         let manager = open_test_manager(harness, host.clone()).await;
-        let mut events = manager.subscribe();
         let created = manager
             .create_thread(new_thread(host, workspace.path(), "first"))
             .await
@@ -28858,39 +28917,11 @@ mod tests {
             .await
             .expect("thread handle");
 
-        // The first cancel fails with the session still open, so the turn is
-        // still live: the failure reaches the caller and nothing ended.
-        let error = manager
-            .interrupt(&created.thread_id)
-            .await
-            .expect_err("a failed cancel is reported, not acknowledged");
-        assert!(matches!(error, ManagerError::Internal(_)), "{error:?}");
-        assert_eq!(cancels.get(), 1, "the first Stop tried the cancel");
-        assert!(
-            handle.lock().await.active.is_some(),
-            "the turn is still running after a cancel that never arrived"
-        );
-
-        // The second Stop retries the cancel on the same claimed turn.
-        manager
-            .interrupt(&created.thread_id)
-            .await
-            .expect("the second Stop retries the cancel");
-        assert_eq!(cancels.get(), 2, "the second Stop sent the cancel again");
-        let (turn, status) =
-            tokio::time::timeout(Duration::from_secs(10), next_turn_completion(&mut events))
-                .await
-                .expect("the turn completed");
-        assert_eq!(turn, created.turn_id);
-        assert_eq!(
-            status,
-            TurnStatus::Interrupted,
-            "the retried cancel ended the turn"
-        );
-        assert!(
-            handle.lock().await.active.is_none(),
-            "the stopped turn is no longer active"
-        );
+        manager.interrupt(&created.thread_id).await.unwrap();
+        assert!(wait_until(|| cancels.get()==1).await);
+        manager.interrupt(&created.thread_id).await.unwrap();
+        assert_eq!(cancels.get(),1);
+        assert!(handle.lock().await.active.is_some());
         completion.release();
     }
 
@@ -29160,6 +29191,7 @@ mod tests {
         assert_eq!(stopped, created.turn_id);
         assert_eq!(status, TurnStatus::Interrupted);
 
+        manager.queue_message(&created.thread_id,&queued.queued_message_id.unwrap(),QueueAction::SendNow{turn_id:None}).await.unwrap();
         // The startup A outlived now fails. B is already the active turn, so
         // the failure must start a fresh session for it instead of leaving it
         // Working with no session.
@@ -60446,31 +60478,21 @@ mod tests {
         };
         answer_pause.removed.notified().await;
 
-        // Hold the session so the Stop is queued on it before the answer gets
-        // there, then let the Stop take it and pause before the record lock.
-        let session = handle
-            .lock()
-            .await
-            .live_session()
-            .cloned()
-            .expect("live session");
-        let held_session = session.lock().await;
-        let stopping = {
-            let manager = Arc::clone(&manager);
-            let thread_id = created.thread_id.clone();
-            tokio::spawn(async move { manager.interrupt(&thread_id).await })
-        };
-        tokio::task::yield_now().await;
         let stop_pause = Arc::new(StopPause::default());
         *manager
             .inner
             .stop_pause
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(stop_pause.clone());
-        drop(held_session);
+        let stopping = {
+            let manager = Arc::clone(&manager);
+            let thread_id = created.thread_id.clone();
+            tokio::spawn(async move { manager.interrupt(&thread_id).await })
+        };
+        tokio::task::yield_now().await;
         stop_pause.held.notified().await;
 
-        // With the Stop holding the session, the answer must not be holding
+        // With the Stop holding the cancel fence, the answer must not be holding
         // the record while it waits for that session.
         answer_pause.resume.notify_one();
         tokio::task::yield_now().await;

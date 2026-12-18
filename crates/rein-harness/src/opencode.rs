@@ -516,27 +516,25 @@ impl HarnessSession for OpenCodeSession {
         Ok(())
     }
 
-    async fn interrupt(&mut self) -> Result<(), HarnessError> {
-        self.ensure_open()?;
-        let Some(session_id) = self.current_session_id() else {
-            return Ok(());
-        };
-        let response = self
-            .http
-            .post(format!(
-                "{}/api/session/{session_id}/interrupt",
-                self.base_url
-            ))
-            .basic_auth("opencode", Some(&self.password))
-            .timeout(REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HarnessError::Transport {
-                harness: self.kind,
-                message: format!("opencode interrupt failed: {error}"),
-            })?;
-        ensure_success(response, "interrupt", self.kind).await?;
-        Ok(())
+    fn interrupt_handle(&self) -> Option<crate::InterruptHandle> {
+let kind=self.kind;        let http = self.http.clone();
+        let password = self.password.clone();
+        let base_url = self.base_url.clone();
+        let parser = self.parser.clone();
+        Some(crate::InterruptHandle::new(move || {
+            let http = http.clone();
+            let password = password.clone();
+            let base_url = base_url.clone();
+            let parser = parser.clone();
+            async move {
+let Some(id) = lock(&parser).session_id().map(str::to_owned) else {return Ok(())};
+let response = http.post(format!("{base_url}/api/session/{id}/interrupt"))
+.basic_auth("opencode",Some(password)).timeout(Duration::from_secs(10)).send().await
+.map_err(|error| HarnessError::Transport {harness:kind,message: format!("opencode interrupt failed: {error}")})?;
+ensure_success(response,"interrupt",kind).await?;
+Ok(())
+            }
+        }))
     }
 
     async fn respond_approval(

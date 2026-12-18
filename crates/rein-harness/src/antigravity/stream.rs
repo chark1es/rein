@@ -548,18 +548,13 @@ impl HarnessSession for StreamJsonSession {
         Ok(())
     }
 
-    async fn interrupt(&mut self) -> Result<(), HarnessError> {
-        if self.closed {
-            return Err(HarnessError::Transport {
-                harness: self.kind,
-                message: "session is shut down".into(),
-            });
-        }
-        // Print mode has no control channel; SIGINT ends the current turn the
-        // same way the TUI's interrupt does.
-        signal_group(self.pid, GroupSignal::Interrupt);
-        lock(&self.shared).state = AgentState::Thinking;
-        Ok(())
+    fn interrupt_handle(&self) -> Option<crate::InterruptHandle> {
+if self.closed {return None;} let pid = self.pid;        Some(crate::InterruptHandle::new(move || {
+            async move {
+signal_group(pid, GroupSignal::Interrupt);
+Ok(())
+            }
+        }))
     }
 
     async fn respond_approval(

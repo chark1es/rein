@@ -59,7 +59,7 @@ export function QueuedTurn({
     <div className="q-queued" data-editing={editing || undefined}>
       <div className="q-queued-h">
         <span className="q-queued-label">
-          {message.delivery_unknown ? t("queue.maybeDelivered") : t("queue.queued")}
+          {message.delivery_unknown ? t("queue.maybeDelivered") : summary.turn_controls?.queue_held?t("queue.held"):t("queue.queued")}
         </span>
         <span className="q-faint">{sendNowHint(summary, message)}</span>
       </div>

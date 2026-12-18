@@ -761,7 +761,11 @@ impl ClaudeCodeSession {
                 message: "session is shut down".into(),
             });
         }
+        self.interrupt_requested.store(false,Ordering::SeqCst);
         self.restore_thread_mode().await;
+        if self.interrupt_requested.load(Ordering::SeqCst) {
+            return Err(HarnessError::NotSent {harness:self.kind,message:"stopped before sending the prompt".into()});
+        }
 
         let mut attachments = input.attachments;
         if self.first_send {
@@ -786,7 +790,6 @@ impl ClaudeCodeSession {
             state.prompts_sent = state.prompts_sent.wrapping_add(1);
         }
         self.write_frame(frame).await?;
-        self.interrupt_requested.store(false, Ordering::SeqCst);
         self.mark_state(AgentState::Thinking);
         Ok(())
     }
@@ -826,37 +829,17 @@ impl HarnessSession for ClaudeCodeSession {
         }
     }
 
-    async fn interrupt(&mut self) -> Result<(), HarnessError> {
-        if self.closed || self.shutting_down.load(Ordering::SeqCst) {
-            return Err(HarnessError::Transport {
-                harness: self.kind,
-                message: "session is shut down".into(),
-            });
-        }
-
-        self.interrupt_requested.store(true, Ordering::SeqCst);
-        let request_id = self.next_request_id();
-        let frame = json!({
-            "type": "control_request",
-            "request_id": request_id,
-            "request": { "subtype": "interrupt" }
-        });
-        let bytes = match encode_frame(&frame) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                signal_group(self.pid, GroupSignal::Interrupt);
-                return Err(error);
+    fn interrupt_handle(&self) -> Option<crate::InterruptHandle> {
+let kind=self.kind;let sender = self.stdin_tx.as_ref()?.downgrade();        let interrupt_requested = self.interrupt_requested.clone();
+        Some(crate::InterruptHandle::new(move || {
+            let interrupt_requested = interrupt_requested.clone();
+let sender=sender.upgrade();            async move {
+interrupt_requested.store(true, Ordering::SeqCst);
+let frame = json!({"type":"control_request","request_id":format!("rein-stop-{}",rand::random::<u64>()),"request":{"subtype":"interrupt"}});
+let bytes=encode_frame(&frame)?;
+let Some(sender)=sender else {return Ok(())}; sender.send(bytes).await.map_err(|_| HarnessError::Transport {harness:kind,message:"Claude interrupt writer closed".into()})
             }
-        };
-
-        if self.write_frame(bytes).await.is_ok() {
-            // The control request is the supported path; verified against
-            // Claude Code 2.1.323, which answers with control_response.
-            Ok(())
-        } else {
-            signal_group(self.pid, GroupSignal::Interrupt);
-            Ok(())
-        }
+        }))
     }
 
     async fn respond_approval(
