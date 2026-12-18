@@ -21,11 +21,11 @@ the daemon and other apps.
 These are ceilings. Other programs can still use that room and more. CPU limits apply
 over scheduling intervals, so brief spikes are possible.
 
-The budgets follow the computer. When its memory or CPUs change while rein runs (a virtual
-machine or container resized live, Hyper-V dynamic memory, WSL started again with another
-size), rein rewrites every limit at the next launch or within a minute. A larger computer stops
-throttling agents at the old size, and a smaller one gets limits that fit what is there before
-the system runs out. Changes in memory smaller than 1/64 are ignored.
+When a computer or container gains or loses memory or CPUs, rein updates its budgets at the
+next launch or within a minute. It ignores memory changes smaller than 1/64. On Windows and
+on Linux with cgroup delegation, rein updates the limits for running workloads too. On Linux
+without delegation, the sampler uses the new budget, but running builds keep the CPU affinity
+they received at launch. The new affinity and default worker counts apply to new launches.
 
 The same budget follows a harness's commands, builds, test runners, browser workers such
 as Playwright, and their descendants. A delegated agent running as a separate session on
@@ -211,7 +211,8 @@ true and a Stop could not reach it; they come back when it reconnects.
   own. The total is the smaller of the computer's memory and the limit. Memory warnings and
   the decision to start new work use the same available memory reading with different thresholds.
   CPU capacity is the smaller of the number of CPUs rein can run on and its quota, including
-  fractions of a CPU. With a quota, idle time also depends on how much CPU the host has free.
+  fractions of a CPU. With a cgroup v2 quota, rein checks both the group's CPU usage and the
+  host's idle time. With a v1 CPU controller, the idle check uses the host's idle time alone.
 - **macOS:** memory follows the system's own memory-pressure level (normal, warning, critical)
   instead of a figure, so the notice says no amount. Disk space, load and the agents named work
   as on Linux; the process list comes from `ps`.

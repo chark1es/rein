@@ -85,8 +85,8 @@ All notable changes to rein are recorded here. The format follows
   start new work use the same cgroup memory reading, with different thresholds. The load notice
   can warn when a container exhausts its CPU quota even if the host has idle CPUs.
 - **Agent limits follow a computer whose memory or CPUs change while rein runs.** After a live
-  resize of a VM or container, rein rewrites its workload limits instead of keeping those from
-  when it started.
+  resize of a VM or container, rein updates its workload budgets. On Linux without cgroup
+  delegation, running builds keep their original CPU affinity.
 - **A computer whose clock drifted still connects.** rein-connect only accepts a request signed
   within a minute of its own clock, so a WSL distribution after the Windows host slept, or a
   dual-boot PC keeping local time, could stay offline for good. The daemon now learns
