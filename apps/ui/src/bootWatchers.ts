@@ -6,6 +6,7 @@ import { startComputerSignIn } from "@/features/remote/computerSignIn";
 import { initializeSubagents } from "@/features/subagents/subagentStore";
 import { startThreadGroupSync } from "@/features/threads/groups";
 import { startUsageWatch } from "@/features/usage/usageStore";
+import { startDaemonStateNotice } from "@/lib/platform/daemonState";
 
 /**
  * Post-first-paint background watchers started by `App`. Loaded as one chunk
@@ -26,4 +27,6 @@ export function startBootWatchers(): void {
   initializeSubagents();
   // A computer that missed a group rename or ungroup catches up (ADR-145).
   startThreadGroupSync();
+  // The desktop shell says when this computer's daemon cannot start (ADR-220).
+  startDaemonStateNotice();
 }

@@ -437,6 +437,7 @@
     "wantsToChange": "想要修改：{{files}}",
     "wantsToChangeFiles": "想要修改文件。",
     "needsApproval": "需要审批。",
+    "ended": "本回合已结束。",
     "finished": "已完成：本回合已结束。",
     "failed": "失败：{{error}}",
     "failedUnknown": "失败：本回合因错误而结束。",
@@ -748,5 +749,9 @@
     "open": "打开 设置 → Harness",
     "stillOutdated": "{{harness}} 仍需要更新",
     "lost": "已无法跟踪 {{harness}}"
+  },
+  "localDaemon": {
+    "newerDataTitle": "rein 无法在此电脑上启动",
+    "newerDataBody": "它的数据由更新版本的 rein 保存。请重新安装该版本或更新的版本，然后重新打开 rein。"
   }
 }

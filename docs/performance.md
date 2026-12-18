@@ -52,6 +52,8 @@ otherwise load it lazily (see below).
   map's identity for events that only change a log, so a streamed token redraws its own turn and
   nothing else. Components read the fields they draw (`useApp((state) => state.threads)`, never the
   whole state); the inbox reads through `useInboxInput`.
+  The client tracks the last incoming frame privately and publishes latency in whole milliseconds.
+  The sidebar budget sends 20 text updates and 100 binary frames through the client.
 - **A streaming reply parses only its open tail.** `splitMarkdownBlocks` cuts a reply at blank lines
   that close every block; finished blocks render once. Code in the block still being written is
   highlighted once it stops changing, and highlighted code is kept (`highlightCache.ts`), so a row

@@ -437,6 +437,7 @@
     "wantsToChange": "変更しようとしています：{{files}}",
     "wantsToChangeFiles": "ファイルを変更しようとしています。",
     "needsApproval": "承認が必要です。",
+    "ended": "ターンが終了しました。",
     "finished": "完了：ターンが終わりました。",
     "failed": "失敗：{{error}}",
     "failedUnknown": "失敗：ターンがエラーで終了しました。",
@@ -748,5 +749,9 @@
     "open": "設定 → Harness を開く",
     "stillOutdated": "{{harness}} はまだアップデートが必要です",
     "lost": "{{harness}} の状況がわからなくなりました"
+  },
+  "localDaemon": {
+    "newerDataTitle": "このコンピュータで rein を起動できません",
+    "newerDataBody": "データは新しいバージョンの rein で保存されています。そのバージョン以降をもう一度インストールしてから、rein を開き直してください。"
   }
 }

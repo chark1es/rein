@@ -559,6 +559,23 @@ ChaCha20-Poly1305 and a sibling `<path>.key` file with mode `0600`. `logout`
 revokes the refresh token, forgets the local session, and leaves the transport
 identity in place.
 
+rein-connect replaces the refresh token on every refresh. The daemon runs each
+refresh (the request and saving the new pair) as a task of its own that holds
+the one-refresh-at-a-time lock, so a caller that stops waiting (a check with a
+shorter timeout, the daemon stopping) cannot drop the new token after
+rein-connect has already spent the old one. A stopping daemon waits up to 2 s
+(`SHUTDOWN_REFRESH_WAIT`) for a refresh in flight, alongside the rest of its
+teardown, so the stop still fits the desktop shell's 3.5 s quit budget; the HTTP
+client's 20 s timeout bounds the refresh itself.
+
+Every proof carries a timestamp rein-connect accepts only within 60 s of its own
+clock; a stale one is refused as `proof_stale`, with a hint that says how far
+off the device's clock is ("This device's clock is 600 s behind the relay's"). The daemon reads rein-connect's time from the `Date` header of every
+answer. When it differs by 10 s or more (a WSL clock after the Windows host
+slept, a dual-boot PC keeping local time), proofs, the relay socket's included,
+are signed with rein-connect's time, and a 401 that taught the daemon a new
+offset is sent once more at once. The offset is logged when it changes.
+
 `login` also publishes the machine's hosts (including WSL distributions) and
 its address candidates immediately; `serve` republishes them on every start.
 
@@ -781,7 +798,10 @@ The daemon publishes, in order: an explicit `--extra-bind` address, the
 primary LAN IPv4 address, the Tailscale IPv4 address when `tailscale` is
 `auto` and the node is up, and finally `relay:<connect base URL>`. Tailscale is
 detected with `tailscale status --json` and falls back to `tailscale ip -4`;
-detection failures mean "off" and never block startup. When Tailscale is up,
+detection failures mean "off" and never block startup. A proxy's TUN fake-IP
+address (`198.18.0.0/15`, and `fdfe:dcba:9876::/48` for IPv6, used by Clash,
+Surge, sing-box and mihomo) is never advertised: nothing else can reach it,
+and the routing table would otherwise put it first. When Tailscale is up,
 the secure listener also binds the tailnet address, so a client can keep a
 direct tailnet path warm next to the relay.
 
@@ -797,6 +817,18 @@ the relay is reachable the same record is mirrored best-effort with
 local file is always the first write.
 
 ## Browser client
+
+A slow daemon request can delay the app's liveness check. Before replacing the session the
+client checks the last packet the encryption engine accepted on the active path. While it is
+within that path's timeout the client waits up to a minute from the last application frame,
+without adding more probes to the daemon's queue. After that it retries the path and replaces
+an unresponsive session. Relay presence messages and rejected packets do not count.
+
+A failing client listener leaves the other listeners and the reconnect timer running. If the
+app cannot apply an event, it keeps the rest of the batch and requests a fresh thread, or a
+fresh list for an event without a thread. In the background, unopened threads share one list
+refresh per batch. Open logs are read again when their computer comes to the front. Repeated
+failures for the same thread trigger at most one repair per minute.
 
 `apps/ui/src/gen/transport-wasm` is built with `scripts/wasm.sh build` and
 verified by `scripts/wasm.sh check`, which CI runs: it rebuilds with the pinned
@@ -856,7 +888,11 @@ relay path, which is re-dialed later. The minted URL is only dialed; the path's
 status label stays `relay`, so the token never reaches the status bar. A relay
 error `peer_offline`, `daemon_offline` or `daemon_missing` for the path's
 `conn_id` (or with no `conn_id`, from an older relay) fails the relay path at
-once. Any other error naming the path's `conn_id` means the relay refused that
+once. A daemon can still be registering after a relay restart, so a single refusal
+keeps the normal retry schedule. When the relay is the only route, an offline presence
+report or repeated refusals at least eight seconds apart move retries to the client,
+even for an established session. It tries again on an online signal or after three minutes.
+Any other error naming the path's `conn_id` means the relay refused that
 `open` (busy, `conn_id` in use) or a frame on it (`session_not_found`,
 `session_forbidden`), so it fails the path too and the engine re-dials it. The
 exception is `relay_backpressure` once a session exists: an older relay (2.1.x)

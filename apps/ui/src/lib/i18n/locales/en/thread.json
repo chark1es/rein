@@ -527,7 +527,12 @@
     "exitedStatus": "Exited with status {{status}}.",
     "failed": "The terminal failed.",
     "failedHint": "Check that the working directory exists and the daemon is still running.",
-    "streamFailed": "The terminal stream failed."
+    "streamFailed": "The terminal stream failed.",
+    "reconnecting": "Reconnecting. The shell keeps running.",
+    "closedAway": "This terminal closed while you were away.",
+    "inputNotSent": "Terminal input wasn’t sent",
+    "inputPartlySent": "Only part of the paste reached the terminal",
+    "inputNotSentHint": "The connection was busy or down. Try again once the terminal is live."
   },
   "wait": {
     "pullRequest": "#{{number}}",

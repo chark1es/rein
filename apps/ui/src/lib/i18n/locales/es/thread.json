@@ -544,7 +544,12 @@
     "exitedStatus": "Terminó con el estado {{status}}.",
     "failed": "La terminal falló.",
     "failedHint": "Comprueba que el directorio de trabajo existe y que el daemon sigue en marcha.",
-    "streamFailed": "Falló el flujo de la terminal."
+    "streamFailed": "Falló el flujo de la terminal.",
+    "reconnecting": "Reconectando. El shell sigue en marcha.",
+    "closedAway": "Esta terminal se cerró mientras no estabas.",
+    "inputNotSent": "La entrada no llegó a la terminal",
+    "inputPartlySent": "Solo una parte de lo pegado llegó a la terminal",
+    "inputNotSentHint": "La conexión estaba ocupada o caída. Vuelve a intentarlo cuando la terminal esté activa."
   },
   "wait": {
     "pullRequest": "#{{number}}",

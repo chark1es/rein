@@ -7,6 +7,18 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **The desktop app restarts this computer's daemon when it stops.** A daemon that crashes, runs
+  out of memory or is stopped from Activity Monitor or Task Manager starts again on its own, backing
+  off when it keeps failing, instead of leaving the app reconnecting until you quit and reopen
+  rein. If its data was saved by a newer rein, the app says so and stops retrying (ADR-220).
+- **Agents get your login shell's environment.** When rein is opened from the Dock, Finder or a
+  launcher, or runs as a launchd service, agents now see the `PATH`, language, certificate bundle
+  and SSH agent variables from your shell's startup files, so nvm or Homebrew tools, corporate CAs
+  and an SSH agent your shell sets up (1Password, Secretive) work; on macOS the shell's agent takes
+  the place of the system's default one. Nothing you set explicitly is replaced; set
+  `REIN_NO_SHELL_ENV=1` to turn it off (ADR-220).
+- **A window whose page crashed comes back by itself** on Windows, Linux and macOS, waiting longer
+  and showing a short note if it keeps crashing (ADR-220).
 - **WSL headless install across distributions and Use WSL only mode on Windows.** On a Windows
   desktop with WSL, Settings → Hosts (and the Welcome page) detect installed user distributions
   (skipping Docker, Rancher and Podman helper distros), offer one-click **Install rein in WSL**
@@ -78,7 +90,63 @@ All notable changes to rein are recorded here. The format follows
   messages and offers Force stop if the agent does not respond. Steer waits for the first
   prompt to reach the harness and puts declined messages first. Queued replies stay visible
   while the computer confirms delivery. See [Follow-ups](docs/composer.md#follow-ups-the-queue-and-the-outbox).
-
+- The desktop app's logging no longer crashes the app when its stderr is a closed pipe, a closed
+  terminal or a full disk (ADR-220).
+- **A computer whose clock drifted still connects.** rein-connect only accepts a request signed
+  within a minute of its own clock, so a WSL distribution after the Windows host slept, or a
+  dual-boot PC keeping local time, could stay offline for good. The daemon now learns
+  rein-connect's time from its answers and signs with it, retrying a refused request once at once
+  instead of again with the same wrong clock. rein-connect's refusal says how far off the clock is.
+- **A token refresh that its caller stopped waiting for still finishes.** rein-connect replaces
+  the refresh token on every refresh; a check that gave up after 8 s, or a daemon stopping, could
+  drop the new one and sign the computer out about 30 s later. The refresh now runs and saves on
+  its own, and a stopping daemon waits up to 2 s for it while it shuts everything else down.
+- **Pairing links skip a proxy's TUN address.** With Clash, Surge or sing-box in TUN mode, the
+  computer's `198.18.x.x` fake-IP address was offered first, so a phone tried a dead address
+  before the real one. It is no longer advertised.
+- **Devices stay listed when a tool fails for a moment.** If `adb` or `xcrun simctl` fails or
+  times out, the Device tab keeps that tool's last devices beside the error, and taps on a running
+  device keep working. An emulator kept this way is first asked which AVD it runs before rein stops
+  it or sends it input, since another emulator may have taken its serial, and an emulator or
+  Simulator you stopped is not shown running again.
+- **Threads keep updating after a bad event or a failed listener.** The app repairs the affected
+  thread and keeps the other updates. If the encrypted link still answers, the app gives a busy
+  computer up to a minute before retrying. Relay-only connections wait for a sleeping computer
+  to come back online and keep retrying through a relay restart.
+- **Desktop and browser alerts catch up after a disconnect.** A finished turn or pending approval
+  you missed can notify once when the computer reconnects, even if the previous turn was also
+  waiting for approval. This includes a subagent still waiting after the parent turn ended.
+  If the app cannot tell why a turn ended, it leaves the reason out.
+  Streaming text and terminal output also leave the sidebar alone.
+- **The IDE never saves the wrong text after Undo.** Each editor tab has its own undo history,
+  and opening a file, a reload after an agent's edit, or **Take theirs** is no longer an undo step.
+  Before, Undo could put another tab's file, an empty buffer or your older text into the tab, and
+  Save then wrote it to disk with no conflict prompt. This also holds when the agent's file has the
+  same text as yours. Opening a search hit in a tab with unsaved edits now keeps the edits instead
+  of reading the file again.
+- **Files keep their line endings in the IDE.** A CRLF file no longer shows as unsaved as soon as
+  it opens, saving it keeps CRLF instead of rewriting every line as LF (even after you save it down
+  to one line and undo that), and an agent's edits to it reload into the open tab again. A file
+  with mixed endings is saved byte for byte until you change it.
+- **A tapped pairing link can no longer add or switch a computer on its own.** On the phone, a
+  `rein://pair` link from a web page, chat or email now opens Add a computer with a card that names
+  the computer and its address, says whether it is new or replaces the one you paired by link, and
+  changes nothing until you tap **Connect** or **Pair**. If you paired another computer meanwhile,
+  the card shows the new facts and asks again. Expired or damaged links are refused with no card. A
+  link that arrives while the app is in the background waits until you look at it, and release
+  builds refuse daemon-and-token links. See
+  [docs/mobile.md](docs/mobile.md) (ADR-230).
+- **Windows CI no longer fails at random on the resource-limit tests.** The CPU cap test
+  measured the worker's whole life, including the burst Windows allows a new job before it
+  enforces the cap, so it sometimes read 0.34 cores for a 0.25-core cap. It now measures a
+  two-second window after that burst, inside a 1-core parent so a broken cap reads 0.5 or more.
+  The Playwright test starts Chrome once with no limits before the run inside a thread's jobs, so
+  a cold Chrome start on a fresh runner no longer hits a 15 s launch timeout; it now prints how
+  long each step took.
+- **Codex turns stop showing Working when the app-server exits.** rein reports the exit and
+  starts a fresh process for your next message. A reconnect or a stray line from a launcher
+  no longer marks the turn failed. Approvals disappear when Codex resolves them, and unfinished
+  tools stop showing Running when the turn ends.
 - **The model picker stays open after you choose a model.** You can adjust reasoning or speed
   right away, or try another model. If you choose several in quick succession, rein keeps your
   last choice and waits for the computer to accept it before applying your reasoning or speed
@@ -101,6 +169,32 @@ All notable changes to rein are recorded here. The format follows
 - **Computer names stick after a refresh or reconnect.** The hosts menu and Settings keep the
   name you saved while rein-connect catches up. You can also clear a computer's name in
   Settings → Devices to use its host name again.
+- **Claude turns no longer stay Working on a frame rein could not read, and Claude's API errors say
+  what happened.** A gateway's `null` or fractional token counts, or a reply cut in the middle of
+  an emoji, no longer lose the line; a turn whose result still cannot be read ends as failed
+  instead of running forever. Text a shell wrapper prints to Claude's output is ignored rather
+  than shown as an error (100 such lines in a row end the session with one message). An MCP
+  server's question rein cannot show is cancelled, so the tool that asked does not wait forever.
+  An expired Claude login says to sign in to Claude on that computer, a failed turn shows the
+  reason Claude gave, and a CLIProxyAPI cooldown ("All credentials … are cooling down (reset
+  after 1h2m3s)") or other terminal 429 pauses the thread until the reset. A successful Claude
+  retry clears the earlier limit, so the thread can continue. A plan
+  window used up while extra usage pays for the turn no longer pauses it. Resumed sessions wait for
+  rein's tools to connect before the first request. rein prefers a private folder for the MCP
+  config and removes day-old copies you own. On Windows, an administrator-owned folder no
+  longer blocks startup, and cleanup skips files owned by a group.
+- **A terminal keeps working after the connection drops.** It used to freeze silently: no output,
+  and typing went nowhere. Now it stays on screen with a quiet "Reconnecting" line and picks up
+  where the shell is when the connection returns, sized to your window again. If the terminal
+  closed while you were away, it says so instead of opening a new shell. A resize the computer
+  missed is sent once more.
+- **Large pastes reach the terminal in one piece.** A paste is sent in pieces of up to 32 KiB, in
+  order and never inside a character, and keys you type meanwhile wait behind it. If the
+  connection stops a paste part way, rein tells you, and a program in paste mode is told the paste
+  ended so it does not treat later keys as pasted text. The phone's Paste key now pastes the way
+  the desktop does.
+- **Mouse clicks reach older terminal programs.** Programs such as htop and mc that use the classic
+  mouse encoding now get every click and wheel turn.
 
 ## 2.7.0 — 2026-12-15
 

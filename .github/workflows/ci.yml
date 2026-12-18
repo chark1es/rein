@@ -114,13 +114,15 @@ jobs:
               - 'deploy/site.*'
               - 'PRIVACY.md'
             # The desktop and mobile shells are their own Cargo workspaces; their
-            # one path dependency on crates/* is the preview forward (ADR-158).
+            # path dependencies on crates/* are the preview forward (ADR-158)
+            # and, for the desktop, the login shell's environment (ADR-220).
             # tauri-desktop tests both.
             desktop:
               - *ci
               - 'apps/desktop/**'
               - 'apps/mobile/**'
               - 'crates/rein-port-forward/**'
+              - 'crates/rein-shell-env/**'
               # Interface updates: the publish script is checked with the
               # phone crate's verifier (ADR-120).
               - 'scripts/ota-fingerprint.mjs'
@@ -363,7 +365,7 @@ jobs:
       - run: >-
           cargo nextest run --locked --profile ci
           -p rein-daemon -p rein-harness --lib
-          -E '(package(rein-daemon) & (test(terminal::session) | test(project_config::) | test(local_servers::) | test(workflows::shell))) | (package(rein-harness) & test(windows_cmd_shim))'
+          -E '(package(rein-daemon) & (test(terminal::session) | test(project_config::) | test(local_servers::) | test(workflows::shell))) | (package(rein-harness) & test(windows_cmd_shim)) | (package(rein-harness) & test(private_files))'
 
       - run: cargo test --locked -p rein-daemon --test terminal windows_interrupt_keeps_the_packaged_terminal_alive
       - name: Measure nested job limits and verify Playwright workers
