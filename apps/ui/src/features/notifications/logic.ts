@@ -260,6 +260,8 @@ export function finishedDraft(
     announcedFailure?: boolean;
     /** A live (not replayed) `turn_completed` for the current turn was seen. */
     liveCompletion?: boolean;
+    /** The first refreshed list after a gap can establish the transition on its own. */
+    catchUp?: boolean;
     /**
      * The summary says the person just placed the thread (settled,
      * un-settled or pinned it).
@@ -284,18 +286,18 @@ export function finishedDraft(
   // it), and staying quiet would hide the one thing worth saying.
   if (transition === "done" && options.placedByUser) return null;
   if (!options.settings.finishedTurns) return null;
-  // The thread stopping work is not news by itself: a different client may
-  // have moved the thread, or the list may have healed a gap after a failed
-  // subscribe. Only a live completion for this thread's current turn makes
-  // this the end of something the person was waiting for.
-  if (!options.liveCompletion) return null;
-  if (transition === "done" && options.announcedFailure) return null;
-  if (transition === "failure" && !isFailureStatus(options.lastTurn)) return null;
+  // A routine list can outrun the event that explains the transition.
+  if (!options.liveCompletion && !options.catchUp) return null;
+  if (options.announcedFailure) return null;
+  // A summary alone groups interruptions, limits and failures under error.
+  const unknownOutcome = options.catchUp && next.agent_state === "error" && !options.lastTurn;
+  if (transition === "failure" && !unknownOutcome && !isFailureStatus(options.lastTurn))
+    return null;
   const draft: NotificationDraft = {
     key: threadKey(next.thread_id),
     kind: "finished",
     title: next.title,
-    body: finishedBody(options.lastTurn),
+    body: unknownOutcome ? i18n.t("shell:notifications.ended") : finishedBody(options.lastTurn),
     threadId: next.thread_id,
   };
   return alreadyVisible(draft, options.focus) ? null : draft;
@@ -351,7 +353,7 @@ export function failedOutcomeDraft(
   return alreadyVisible(draft, options.focus) ? null : draft;
 }
 
-function threadKey(threadId: ThreadId): string {
+export function threadKey(threadId: ThreadId): string {
   return `thread:${threadId}`;
 }
 
@@ -615,7 +617,12 @@ export function dropResolvedApproval(
 ): NotificationQueue {
   const key = threadKey(threadId);
   const pending = queue[key];
-  if (!pending || pending.approvalId !== approvalId) return queue;
+  // A list-only catch-up can say an approval is pending without its id.
+  if (
+    pending?.kind !== "approval" ||
+    (pending.approvalId !== undefined && pending.approvalId !== approvalId)
+  )
+    return queue;
   const next = { ...queue };
   delete next[key];
   return next;

@@ -6,6 +6,7 @@ const host = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
+  clientFor: () => null,
   keepMachine: () => undefined,
   bringMachineToFront: () => false,
   focusMachine: () => false,
