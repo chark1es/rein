@@ -1,3 +1,5 @@
+// @vitest-environment jsdom
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const toast = vi.hoisted(() => ({ push: vi.fn(), dismiss: vi.fn() }));
@@ -56,7 +58,11 @@ describe("the local daemon's state from the desktop shell", () => {
 
   it("follows the shell's events, and clears once the daemon runs again", async () => {
     invoke.mockImplementation(async (command: string) =>
-      command === "plugin:event|listen" ? 7 : command === "daemon_state" ? { failure: null } : undefined,
+      command === "plugin:event|listen"
+        ? 7
+        : command === "daemon_state"
+          ? { failure: null }
+          : undefined,
     );
     const stop = startDaemonStateNotice();
     await vi.waitFor(() => expect(listeners.size).toBe(1));
