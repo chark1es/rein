@@ -66,8 +66,10 @@ checkout never wait on a person or a dead connection (ADR-194):
   with a passphrase therefore needs an ssh agent.
 
 Several new worktrees that start from origin at once share one fetch of the
-branch instead of racing for its remote-tracking ref, and a submodule checkout
-that finds `.git/config` locked by another create tries again shortly.
+branch instead of racing for its remote-tracking ref. If another create holds
+`.git/config.lock` during submodule registration, rein tries again shortly.
+If a submodule checkout fails, rein rolls back the new worktree so the agent
+doesn't start with an empty submodule.
 
 When rein has to stop a git command at its deadline on Linux or macOS, it
 sends it SIGTERM first and SIGKILL only after a second, so git can usually

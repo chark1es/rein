@@ -87,7 +87,9 @@ All notable changes to rein are recorded here. The format follows
   HTTPS transfer and never wait on a password or host-key prompt over ssh (your own
   `core.sshCommand` or `GIT_SSH_COMMAND` is kept). A fetch retries once when another fetch raced
   it; a push is never repeated by itself, and one whose connection broke off says it may or may
-  not have arrived. Several new worktrees that start from origin at once share one fetch. On Windows rein runs Git for Windows' real `git.exe` instead of its launcher, and on
+  not have arrived. Several new worktrees that start from origin at once share one fetch. If a
+  submodule checkout fails, rein rolls back the worktree so the agent doesn't start with an empty
+  folder. On Windows rein runs Git for Windows' real `git.exe` instead of its launcher, and on
   macOS it skips the `/usr/bin/git` xcrun shim, so each git call starts one process instead of
   two (ADR-194).
 - **The IDE never saves the wrong text after Undo.** Each editor tab has its own undo history,

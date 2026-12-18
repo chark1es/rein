@@ -901,13 +901,35 @@ pub(crate) type RawOutput = (ExitStatus, Vec<u8>, Vec<u8>);
 /// first line is git's own refusal.
 const GIT_DIED: i32 = 128;
 
-/// A failed run that names a lock anywhere in its stderr: for commands that
-/// run no hooks (`add`, `submodule update`).
+/// A failed run that names a lock anywhere in its stderr, for `git add`.
 pub(crate) fn failed_on_lock((status, _, stderr): &RawOutput) -> Option<HeldLock> {
     if status.success() {
         return None;
     }
     lock_failure(&String::from_utf8_lossy(stderr))
+}
+
+/// Git registers submodules before checkout. Require the config error
+/// immediately before the fatal registration error. A lock elsewhere in
+/// the output could come from a checkout that must never be replayed.
+pub(crate) fn submodule_registration_lock((status, _, stderr): &RawOutput) -> Option<HeldLock> {
+    if status.code() != Some(GIT_DIED) {
+        return None;
+    }
+    let stderr = String::from_utf8_lossy(stderr);
+    let mut lines = stderr.trim_end().lines().rev();
+    let fatal = lines.next()?;
+    if !fatal.starts_with("fatal: Failed to register url for submodule path ")
+        && !fatal.starts_with("fatal: Failed to register update mode for submodule path ")
+        && !fatal.starts_with("fatal: Failed to register submodule ")
+    {
+        return None;
+    }
+    let path = lines
+        .next()?
+        .strip_prefix("error: could not lock config file ")?
+        .strip_suffix(": File exists")?;
+    Some(HeldLock::file(format!("{path}.lock")))
 }
 
 /// A run git itself abandoned because of a lock: it died (exit 128) and the
@@ -3706,6 +3728,16 @@ mod lock_and_network_tests {
     }
 
     #[test]
+    fn a_config_lock_outside_submodule_registration_is_not_retried() {
+        let stderr = b"error: could not lock config file .git/config: File exists\n\
+                       fatal: Unable to checkout 'abc' in submodule path 'sub'";
+        assert_eq!(
+            submodule_registration_lock(&(exited(128), Vec::new(), stderr.to_vec())),
+            None
+        );
+    }
+
+    #[test]
     fn only_git_dying_on_a_lock_counts_not_a_hook_that_printed_one() {
         let index = b"fatal: Unable to create '/r/.git/index.lock': File exists.\n".to_vec();
         let config = b"error: could not lock config file .git/config: File exists\n".to_vec();
@@ -4114,27 +4146,30 @@ pub(crate) mod network_unix_tests {
                 command.args(["submodule", "update", "--init"]);
                 command
             },
-            failed_on_lock,
+            submodule_registration_lock,
             Duration::from_secs(20),
         )
         .expect("ran")
     }
 
     #[test]
-    fn a_write_retries_while_config_is_locked_then_reports_it() {
+    fn submodule_registration_retries_while_config_is_locked_then_reports_it() {
         let dir = tempfile::tempdir().expect("dir");
-        let locked = "error: could not lock config file .git/config: File exists";
-        let fake = fake_git(dir.path(), 2, 1, locked);
+        let locked = "error: could not lock config file .git/config: File exists\n\
+                      fatal: Failed to register url for submodule path 'sub'";
+        let fake = fake_git(dir.path(), 2, 128, locked);
         let (status, _, _) = with_git(fake, || submodule_update(dir.path()));
         assert!(status.success(), "the third try got the lock");
         assert_eq!(calls(dir.path()).len(), 3);
 
         let held = tempfile::tempdir().expect("dir");
-        let fake = fake_git(held.path(), 100, 1, locked);
+        let fake = fake_git(held.path(), 100, 128, locked);
         let output = with_git(fake, || submodule_update(held.path()));
         assert!(!output.0.success());
         assert_eq!(
-            failed_on_lock(&output).map(|lock| lock.path).as_deref(),
+            submodule_registration_lock(&output)
+                .map(|lock| lock.path)
+                .as_deref(),
             Some(".git/config.lock")
         );
         assert_eq!(calls(held.path()).len(), 1 + LOCK_RETRIES as usize);

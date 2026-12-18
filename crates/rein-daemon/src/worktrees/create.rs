@@ -2020,7 +2020,9 @@ fn clean_failed_add(
 ///
 /// Registering a submodule writes the repository's shared `.git/config`, and
 /// git refuses rather than waits when another create holds `config.lock`
-/// (t3code #25700), so a run that found it held is tried again shortly.
+/// (t3code #25700). Retry only that registration failure. A failed checkout
+/// can leave HEAD at the pinned commit with no files, so a second update
+/// might skip checkout and mask the failure that should trigger rollback.
 fn init_submodules(dest: &Path, mode: rein_protocol::WorktreeSubmodules) -> Result<String, String> {
     let args = submodule_args(dest, mode);
     let default_ssh = git::uses_default_ssh(dest);
@@ -2030,7 +2032,7 @@ fn init_submodules(dest: &Path, mode: rein_protocol::WorktreeSubmodules) -> Resu
             command.args(&args);
             command
         },
-        git::failed_on_lock,
+        git::submodule_registration_lock,
         CREATE_TIMEOUT,
     )
     .and_then(git::into_text)
@@ -3156,8 +3158,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_repository_with_submodules_gets_them_checked_out() {
+    fn repo_with_submodule() -> (tempfile::TempDir, tempfile::TempDir) {
         let sub = tempfile::tempdir().expect("submodule");
         run(sub.path(), &["init", "-q", "-b", "main"]);
         run(sub.path(), &["config", "user.email", "wt@example.invalid"]);
@@ -3184,6 +3185,12 @@ mod tests {
         );
         run(repo.path(), &["commit", "-q", "-m", "add submodule"]);
 
+        (repo, sub)
+    }
+
+    #[test]
+    fn a_repository_with_submodules_gets_them_checked_out() {
+        let (repo, _sub) = repo_with_submodule();
         let data = tempfile::tempdir().expect("data");
         let created = create_blocking(
             repo.path(),
@@ -3197,6 +3204,68 @@ mod tests {
         assert!(
             created.path.join("sub").join("inner.txt").is_file(),
             "the submodule is checked out in the worktree"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_submodule_checkout_rolls_back_without_retrying_the_index_lock() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (repo, _sub) = repo_with_submodule();
+        let data = tempfile::tempdir().expect("data");
+        // Git copies the template into the new submodule gitdir before checkout.
+        // Release the lock after the failure. A second update can now succeed
+        // with an empty index because the clone's HEAD is already the pinned commit.
+        let template = data.path().join("template");
+        std::fs::create_dir(&template).unwrap();
+        std::fs::write(template.join("index.lock"), "").unwrap();
+        let wrapper = data.path().join("git");
+        std::fs::write(
+            &wrapper,
+            r#"#!/bin/sh
+case "$*" in
+    *"submodule update"*)
+        dir=$(dirname "$0")
+        echo update >> "$dir/calls"
+        GIT_TEMPLATE_DIR="$dir/template" git "$@"
+        status=$?
+        admin=$(git -C "$2/sub" rev-parse --absolute-git-dir) || exit 1
+        if test -f "$admin/index.lock"; then
+            mv "$admin/index.lock" "$dir/released"
+        fi
+        exit "$status"
+        ;;
+esac
+exec git "$@"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let branch = "locked-submodule";
+        let result = git::network_unix_tests::with_git(wrapper, || {
+            create_blocking(
+                repo.path(),
+                &WorktreeRequest::Named(branch.into()),
+                "with a submodule",
+                &settings(None),
+                data.path(),
+                None,
+            )
+        });
+        assert!(data.path().join("released").exists());
+        assert_eq!(git::network_unix_tests::calls(data.path()), ["update"]);
+        let error = result.expect_err("the submodule checkout failed");
+        assert!(error.contains("index.lock"), "{error}");
+        assert!(!branch_exists(repo.path(), branch));
+        assert!(
+            !checkout_path(
+                &data.path().join("worktrees"),
+                &project_name(repo.path()),
+                branch
+            )
+            .exists()
         );
     }
 
@@ -3217,28 +3286,7 @@ mod tests {
             ["submodule", "update", "--init", "--recursive"]
         );
 
-        let sub = tempfile::tempdir().expect("submodule");
-        run(sub.path(), &["init", "-q", "-b", "main"]);
-        run(sub.path(), &["config", "user.email", "wt@example.invalid"]);
-        run(sub.path(), &["config", "user.name", "worktree test"]);
-        std::fs::write(sub.path().join("inner.txt"), "inside\n").expect("inner");
-        run(sub.path(), &["add", "inner.txt"]);
-        run(sub.path(), &["commit", "-q", "-m", "sub init"]);
-        let repo = repo();
-        run(repo.path(), &["config", "protocol.file.allow", "always"]);
-        run(
-            repo.path(),
-            &[
-                "-c",
-                "protocol.file.allow=always",
-                "submodule",
-                "add",
-                "-q",
-                sub.path().to_str().unwrap(),
-                "sub",
-            ],
-        );
-        run(repo.path(), &["commit", "-q", "-m", "add submodule"]);
+        let (repo, _sub) = repo_with_submodule();
         let data = tempfile::tempdir().expect("data");
         let created = create_blocking_with(
             repo.path(),

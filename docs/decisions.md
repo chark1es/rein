@@ -14538,9 +14538,11 @@ xcrun shim.
    `cannot lock ref '<ref>': is at … but expected …` and git 2.53's `fetching ref <ref> failed:
    incorrect old value provided` as a ref another git changed (no file is held); `remote:` lines,
    permission errors and ref name clashes are not locks. Only git's own refusal before any hook ran
-   is retried, up to five times, 100 ms apart, inside the command's deadline: `git add` and
-   `git submodule update` (no hooks) on any lock line, `git commit` only when git died (exit 128)
-   with the index lock on its first line, which it takes before the hooks. A failing hook makes
+   is retried, up to five times, 100 ms apart, inside the command's deadline. `git add` retries on
+   any lock line. `git submodule update --init` retries only when a config lock prevents registration.
+   A failed checkout can leave the submodule at the requested commit with an empty index, so another
+   update could skip the checkout and report success. `git commit` retries only when git died (exit
+   128) with the index lock on its first line, which it takes before the hooks. A failing hook makes
    commit and push exit 1 whatever it printed, so it runs once and its output is kept. Before each
    rerun a commit checks again that the branch, `HEAD` and the absence of a rebase, merge or
    cherry-pick are as they were, and repeats the scope check on the index, because the lock's
