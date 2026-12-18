@@ -973,7 +973,7 @@ export class ReinClient {
   /** The server frame being joined from chunks, if any. */
   private receivedChunk: { index: number; text: string } | null = null;
 
-  private transport: Transport | null = null;
+  private transport: (Transport & { hasFreshPacket?: () => boolean }) | null = null;
   private frameId = 0;
   /**
    * Highest sequence actually delivered to listeners.
@@ -3031,6 +3031,7 @@ export class ReinClient {
       if (slept) {
         this.probeLink(WAKE_PROBE_MS, true);
       } else if (idle >= deadAfter) {
+        if (this.keepFreshPath()) return;
         if (!this.transport?.redialNow) {
           this.dropDeadLink();
           return;
@@ -3155,6 +3156,7 @@ export class ReinClient {
           this.probeLink(WAKE_PROBE_MS, true, afterRedial);
           return;
         }
+        if (this.keepFreshPath()) return;
         if (!redialed && transport.redialNow) {
           this.probeLink(WAKE_PROBE_MS, true, true);
           return;
@@ -3162,6 +3164,15 @@ export class ReinClient {
         this.dropDeadLink();
       },
     );
+  }
+
+  /** Authenticated control packets can still arrive while a daemon request
+   * blocks list_hosts. Give that session a normal idle interval to catch up. */
+  private keepFreshPath(): boolean {
+    if (!this.transport?.hasFreshPacket?.()) return false;
+    this.lastInboundAt = Date.now();
+    this.scheduleLiveness();
+    return true;
   }
 
   /** Replaces a socket that stopped answering, as if it had closed. */

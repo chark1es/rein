@@ -1084,6 +1084,26 @@ describe("secure transport on resume (ADR-113)", () => {
 
   const answer = (socket: FakeSocket) => socket.onmessage?.({ data: new ArrayBuffer(8) });
   const added = (core: FakeCore) => core.calls.filter(([name]) => name === "add_path");
+  it("counts only packets the engine accepts on the active path, until its timeout", async () => {
+    await withSockets(async () => {
+      const { transport, core, old } = await established("test.path.fresh");
+      try {
+        expect(transport.hasFreshPacket()).toBe(false);
+        answer(old);
+        expect(transport.hasFreshPacket()).toBe(true);
+        await vi.advanceTimersByTimeAsync(1_501);
+        expect(transport.hasFreshPacket()).toBe(false);
+        core.onReceive = () => {
+          throw new Error("bad packet");
+        };
+        answer(old);
+        expect(transport.hasFreshPacket()).toBe(false);
+      } finally {
+        transport.close();
+        vi.useRealTimers();
+      }
+    });
+  });
 
   it("ticks the core fast only while frames move, slower when quiet or hidden", async () => {
     await withSockets(async () => {

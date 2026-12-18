@@ -431,6 +431,21 @@ export class SecureTransport implements Transport {
   private sessionKey: string = SESSION_KEY;
   /** Packets received per path, so a resume can tell whether a path answered. */
   private inbound: number[] = [];
+  private readonly authenticatedAt = new Map<number, number>();
+
+  /** Path deadlines from rein-transport's EngineConfig. Raw socket traffic,
+   * including relay presence and failed Noise records, is not proof of life. */
+  hasFreshPacket(): boolean {
+    const index = this.activeIndex;
+    if (index === null || !this.established) return false;
+    const at = this.authenticatedAt.get(index);
+    if (at === undefined) return false;
+    const kind = this.paths[index]?.kind;
+    const timeout = kind === "relay" ? 4_000 : kind === "tailscale" ? 3_000 : 1_500;
+    const age = Date.now() - at;
+    return age >= 0 && age < timeout;
+  }
+
   /** The replacement timer a resume armed (ADR-113). */
   private resumeTimer: ReturnType<typeof setTimeout> | null = null;
   /**
@@ -913,6 +928,7 @@ export class SecureTransport implements Transport {
 
   /** Closes path `index`'s socket, if any, and forgets its identity. */
   private retireSocket(index: number): void {
+    this.authenticatedAt.delete(index);
     const id = this.socketIds[index] ?? 0;
     if (id !== 0) this.clearOpenTimer(id);
     this.socketIds[index] = 0;
@@ -1433,7 +1449,10 @@ export class SecureTransport implements Transport {
     const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
     let failed = false;
     try {
-      this.wasm?.receive(index, bytes, nowMs());
+      if (!this.wasm) return;
+      this.wasm.receive(index, bytes, nowMs());
+      if (this.established && this.activeIndex === index)
+        this.authenticatedAt.set(index, Date.now());
     } catch (error) {
       // A malformed or unauthenticated packet fails only its own path inside
       // the engine; the session goes on over the others (or a re-dial).

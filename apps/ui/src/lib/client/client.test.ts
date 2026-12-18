@@ -4167,3 +4167,29 @@ describe("connection publication budget", () => {
     },
   );
 });
+
+it("waits for a busy daemon while the active path still receives authenticated packets", async () => {
+  vi.useFakeTimers();
+  let fresh = true;
+  const { client, transports } = harness(() =>
+    Object.assign(new FakeTransport(), {
+      redialNow: vi.fn(),
+      hasFreshPacket: () => fresh,
+    }),
+  );
+  try {
+    client.start();
+    await settle();
+    const first = transports[0];
+    if (first) first.answerAll = false;
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(first?.closed).toBe(false);
+    expect(client.getSnapshot().status).toBe("online");
+    fresh = false;
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(first?.closed).toBe(true);
+  } finally {
+    client.stop();
+    vi.useRealTimers();
+  }
+});
