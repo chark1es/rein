@@ -101,8 +101,7 @@ export function TerminalView({
   useKeybindingsVersion();
   const controlsHint = focusControlsHint();
 
-  // `attempt` is a retry counter: bumping it tears the controller down and
-  // starts a fresh xterm/session, which is the only reason it is a dependency.
+  // Only retry startup when there is no known shell to attach to.
   // biome-ignore lint/correctness/useExhaustiveDependencies: attempt remounts the controller
   useEffect(() => {
     const element = surfaceRef.current;
@@ -228,6 +227,7 @@ export function TerminalView({
               type="button"
               className="mt-1 inline-flex h-7 items-center gap-1.5 rounded-lg border border-[var(--line-2)] px-2.5 text-xs font-medium text-[var(--fg)] transition-colors hover:bg-[var(--hover)]"
               onClick={() => {
+                if (showError && controllerRef.current?.retryAttach()) return;
                 if (showOffline) client.reconnectNow();
                 setAttempt((value) => value + 1);
               }}

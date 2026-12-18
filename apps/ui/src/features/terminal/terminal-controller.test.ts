@@ -954,6 +954,54 @@ describe("terminal controller query replies", () => {
       }
     });
 
+    it("retries a timed out attach without closing or replacing the shell", async () => {
+      const sent: BinaryFrame[] = [];
+      const { controller, link, term } = await startLinked(sent);
+      link.attach = () => {
+        throw new Error("timeout");
+      };
+      link.drop();
+      link.hello();
+      await flush();
+      expect(controller.currentStatus.phase).toBe("error");
+      expect(term.options.disableStdin).toBe(true);
+      link.attach = null;
+      expect(controller.retryAttach()).toBe(true);
+      await flush();
+      expect(link.types()).toEqual([
+        "terminal_open",
+        "terminal_attach",
+        "terminal_attach",
+        "terminal_attach",
+      ]);
+      expect(link.requests.at(-1)?.terminal_id).toBe(TERMINAL_INFO.terminal_id);
+      expect(controller.currentStatus.phase).toBe("attached");
+      term.input("x");
+      expect(sent.map(payload)).toEqual(["x"]);
+      controller.dispose();
+    });
+
+    it("recovers the known id if the socket drops during the first attach", async () => {
+      const { client, link } = linkedClient([]);
+      const request = client.request.bind(client);
+      let first = true;
+      vi.spyOn(client, "request").mockImplementation((body) => {
+        if (body.type === "terminal_attach" && first) {
+          first = false;
+          link.drop();
+          return Promise.reject(new Error("socket closed"));
+        }
+        return request(body);
+      });
+      const { controller } = await startController([], 0, { client });
+      expect(controller.currentStatus.phase).toBe("reconnecting");
+      link.hello();
+      await flush();
+      expect(link.types()).toEqual(["terminal_open", "terminal_attach"]);
+      expect(controller.currentStatus.phase).toBe("attached");
+      controller.dispose();
+    });
+
     it("keeps xterm and says it is reconnecting while the connection is down", async () => {
       const { controller, term, link } = await startLinked([]);
       link.drop();

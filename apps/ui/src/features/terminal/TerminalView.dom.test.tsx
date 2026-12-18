@@ -12,6 +12,8 @@ const controllers = vi.hoisted(() => ({
   /** The last controller's status callback, to act like the session changing. */
   onStatus: null as null | ((status: { phase: string; message?: string; hint?: string }) => void),
   pasted: [] as string[],
+  retryAttach: vi.fn(() => true),
+  dispose: vi.fn(),
 }));
 
 // Stands in for the controller: like the real one it opens xterm inside the
@@ -36,7 +38,8 @@ vi.mock("./terminal-controller", () => ({
     paste(text: string): void {
       controllers.pasted.push(text);
     }
-    dispose(): void {}
+    retryAttach = controllers.retryAttach;
+    dispose = controllers.dispose;
   },
 }));
 
@@ -114,6 +117,16 @@ describe("TerminalView", () => {
       "This terminal closed while you were away. Close this tab and open a new terminal.",
     );
     expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
+  it("uses the existing viewer on Try again when the shell is known", async () => {
+    render(<TerminalView client={client} threadId={null} host="host_1" cwd="/tmp" active />);
+    await screen.findByRole("textbox", { name: "Terminal input" });
+    controllers.dispose.mockClear();
+    act(() => controllers.onStatus?.({ phase: "error" }));
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(controllers.retryAttach).toHaveBeenCalledOnce();
+    expect(controllers.dispose).not.toHaveBeenCalled();
   });
 
   it("pastes from the key row the way xterm pastes", async () => {

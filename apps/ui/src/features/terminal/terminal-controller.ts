@@ -328,40 +328,9 @@ export class TerminalController {
         this.onShell?.(opened.terminal.shell);
       }
 
-      const attached = await options.client.request({
-        type: "terminal_attach",
-        terminal_id: this.terminalId,
-        cols: Math.max(term.cols, 2),
-        rows: Math.max(term.rows, 1),
-        reply_positions_v2: true,
-      });
-      if (this.disposed) {
-        // The view went away while it attached: its detach may have reached
-        // the daemon first, so stop viewing again now the attach landed.
-        if (this.borrowed && !borrowedViewCount(options.client, this.terminalId)) {
-          detach(options.client, this.terminalId);
-        }
-        return;
-      }
-      this.streamId = attached.terminal.stream_id;
-      this.tracker = new AckTracker(attached.start_seq);
-      term.write(attached.snapshot);
-      if (this.borrowed) {
-        this.pending = this.pending.filter((frame) => frame.streamId === this.streamId);
-        this.onShell?.(attached.terminal.shell);
-      }
-
-      const queued = this.pending.splice(0);
-      this.pending = [];
-      for (const frame of queued) {
-        if (frame) this.applyFrame(frame);
-      }
-
-      this.emit({ phase: "attached", message: attached.terminal.shell });
-      // A command that already ended shows how, as a live exit would.
-      if (attached.terminal.exit) this.noteExit(attached.terminal.exit);
+      // From here on even the first attach can recover without replacing the shell.
       this.bindConnection(options.client);
-      term.focus();
+      await this.attach(true);
     } catch (error) {
       this.pending = [];
       if (this.disposed) return;
@@ -414,7 +383,11 @@ export class TerminalController {
   /** Queues input behind anything still going out, and sends what it can. */
   private enqueueInput(bytes: Uint8Array, seq: number, bracketed: boolean): void {
     if (bytes.length === 0) return;
-    if (this.status.phase === "reconnecting" || this.status.phase === "closed") {
+    if (
+      this.status.phase === "reconnecting" ||
+      this.status.phase === "closed" ||
+      this.status.phase === "error"
+    ) {
       // Nobody is attached to write it: say so rather than lose it quietly.
       this.notSent(false);
       return;
@@ -761,7 +734,7 @@ export class TerminalController {
         // then online. Only a session end invalidates the existing viewer.
         this.attachGeneration++;
         this.liveStatus = null;
-        if (this.status.phase === "attached") this.pauseInput();
+        if (this.status.phase === "attached" || this.status.phase === "opening") this.pauseInput();
       }),
       client.onStatus(({ status }) => {
         if (this.disposed) return;
@@ -775,7 +748,7 @@ export class TerminalController {
       client.onReady(() => {
         // A hello (including replayReady) replaces the daemon's viewer.
         if (this.status.phase === "attached" || this.status.phase === "reconnecting") {
-          void this.reattach();
+          void this.attach(false);
         }
       }),
     );
@@ -795,17 +768,26 @@ export class TerminalController {
     this.pumpInput();
   }
 
-  /** Attaches again on a new connection and redraws from its snapshot. */
-  private async reattach(): Promise<void> {
+  /** A known shell must survive Try again. Only a failed open needs a fresh controller. */
+  retryAttach(): boolean {
+    if (!this.terminalId || this.disposed) return false;
+    if (this.status.phase === "error") void this.attach(false);
+    return true;
+  }
+
+  private async attach(initial: boolean): Promise<void> {
     const client = this.client;
     const term = this.term;
     if (this.disposed || !client || !term || !this.terminalId) return;
     const generation = ++this.attachGeneration;
     this.liveStatus = null;
-    if (this.status.phase !== "reconnecting") this.pauseInput();
-    // Output of the new viewer is held until the snapshot says where it starts.
-    this.tracker = null;
-    this.pending = [];
+    this.failed = false;
+    if (!initial) {
+      if (this.status.phase !== "reconnecting") this.pauseInput();
+      // Hold output until the new viewer's snapshot says where it starts.
+      this.tracker = null;
+      this.pending = [];
+    }
     try {
       const attached = await client.request({
         type: "terminal_attach",
@@ -823,21 +805,30 @@ export class TerminalController {
       }
       this.streamId = attached.terminal.stream_id;
       this.tracker = new AckTracker(attached.start_seq);
-      // Drawn like a resync: the snapshot replaces the screen kept meanwhile.
-      const snapshot = new TextEncoder().encode(attached.snapshot);
-      term.reset();
-      this.queryTracker.resetAt(attached.start_seq);
-      this.queryTracker.beginChunk(attached.start_seq, snapshot);
-      term.write(snapshot, () => {
-        this.queryTracker.endChunk();
-        this.scheduleAck();
-      });
+      if (this.borrowed) this.onShell?.(attached.terminal.shell);
+      if (initial) {
+        term.write(attached.snapshot);
+        term.focus();
+      } else {
+        // Drawn like a resync: the snapshot replaces the screen kept meanwhile.
+        const snapshot = new TextEncoder().encode(attached.snapshot);
+        term.reset();
+        this.queryTracker.resetAt(attached.start_seq);
+        this.queryTracker.beginChunk(attached.start_seq, snapshot);
+        term.write(snapshot, () => {
+          this.queryTracker.endChunk();
+          this.scheduleAck();
+        });
+      }
       const queued = this.pending.splice(0);
       for (const frame of queued) this.applyFrame(frame);
       const status = { phase: "attached", message: attached.terminal.shell } as const;
       if (attached.terminal.exit) this.noteExit(attached.terminal.exit);
       else if (client.getSnapshot().status === "online") this.resumeViewer(status);
-      else this.liveStatus = status;
+      else {
+        this.liveStatus = status;
+        if (initial) this.pauseInput();
+      }
     } catch (error) {
       if (generation !== this.attachGeneration || this.disposed) return;
       this.pending = [];
@@ -845,9 +836,8 @@ export class TerminalController {
         this.closedWhileAway();
         return;
       }
-      this.liveStatus = null;
-      this.input = [];
-      this.pasteEndOwed = false;
+      this.setStdin(false);
+      if (this.input.length) this.dropInput();
       this.failed = true;
       this.fail(error);
     }
