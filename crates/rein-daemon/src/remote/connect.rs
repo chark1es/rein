@@ -2819,7 +2819,7 @@ mod tests {
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(&tokens)
-                    .set_delay(Duration::from_secs(30)),
+                    .set_delay(Duration::from_secs(5)),
             )
             .mount(&server)
             .await;
