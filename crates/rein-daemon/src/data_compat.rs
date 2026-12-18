@@ -108,10 +108,9 @@ mod tests {
         drop(journal);
         stamp_unknown_migration(&path, 9_000).await;
 
-        let error = crate::journal::SqliteJournal::connect(&path)
-            .await
-            .err()
-            .expect("an older reind cannot open it");
+        let Err(error) = crate::journal::SqliteJournal::connect(&path).await else {
+            panic!("an older reind cannot open it");
+        };
         assert_eq!(missing_migration(&error), Some(9_000));
         let error = open_journal_error(error);
         assert_eq!(exit_code(&error), Some(INCOMPATIBLE_DATA_EXIT_CODE));
