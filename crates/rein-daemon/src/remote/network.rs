@@ -44,8 +44,9 @@ pub fn local_ipv4() -> Option<IpAddr> {
 ///
 /// IPv4 comes before IPv6 unless the routing table prefers an IPv4 address, in
 /// which case that address leads. Link-local addresses (IPv4 `169.254/16` and
-/// IPv6 `fe80::/10`), loopback interfaces and obvious container/bridge
-/// interfaces are skipped; tailnet addresses (`tailscale0`, `utun*`) are kept.
+/// IPv6 `fe80::/10`), proxy TUN fake-IP addresses (`198.18.0.0/15`),
+/// loopback interfaces and obvious container/bridge interfaces are skipped;
+/// tailnet addresses (`tailscale0`, `utun*`) are kept.
 ///
 /// An empty result is normal on a host with only loopback, so callers must
 /// treat "no address" as a state rather than an error.
@@ -112,8 +113,31 @@ pub fn addresses_for_port(port: u16) -> Vec<String> {
         .collect()
 }
 
+/// Whether `ip` is a proxy's TUN fake-IP address.
+///
+/// Clash, Surge, sing-box and mihomo in TUN mode give the computer an
+/// address from the RFC 2544 benchmarking range `198.18.0.0/15` (and, for
+/// IPv6, `fdfe:dcba:9876::/48`) on a virtual interface, and route the default
+/// route through it. Nothing else can reach that address, so a phone that
+/// dials it waits for a timeout before it tries the real one.
+fn is_proxy_fake_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [first, second, ..] = ip.octets();
+            first == 198 && second & 0xfe == 18
+        }
+        IpAddr::V6(ip) => {
+            let segments = ip.segments();
+            segments[0] == 0xfdfe && segments[1] == 0xdcba && segments[2] == 0x9876
+        }
+    }
+}
+
 /// Whether an address is worth advertising.
 fn is_usable(ip: IpAddr) -> bool {
+    if is_proxy_fake_ip(ip) {
+        return false;
+    }
     match ip {
         IpAddr::V4(ip) => {
             !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() && !ip.is_broadcast()
@@ -463,6 +487,32 @@ mod tests {
                 "100.64.1.5".parse::<IpAddr>().unwrap(),
             ]
         );
+    }
+
+    #[test]
+    fn proxy_tun_fake_ip_addresses_are_never_advertised() {
+        // Clash, Surge and sing-box in TUN mode give the computer a fake-IP
+        // address on a `utun` interface and route the default route through
+        // it, so the routing table "prefers" it. A phone can never reach it.
+        let tun: IpAddr = "198.18.0.1".parse().unwrap();
+        let lan: IpAddr = "192.168.1.20".parse().unwrap();
+        let interfaces = vec![
+            ("utun4".to_owned(), tun),
+            ("en0".to_owned(), lan),
+            ("utun4".to_owned(), "fdfe:dcba:9876::1".parse().unwrap()),
+            ("utun5".to_owned(), "100.64.1.5".parse().unwrap()),
+        ];
+        assert_eq!(
+            ordered_addresses(interfaces, Some(tun)),
+            vec![lan, "100.64.1.5".parse().unwrap()],
+            "the LAN address leads and the tailnet stays"
+        );
+        // The whole 198.18.0.0/15 benchmarking range, and nothing beside it.
+        assert!(!is_usable("198.19.255.254".parse().unwrap()));
+        assert!(is_usable("198.17.255.254".parse().unwrap()));
+        assert!(is_usable("198.20.0.1".parse().unwrap()));
+        // Tailscale's own IPv6 range stays.
+        assert!(is_usable("fd7a:115c:a1e0::1".parse().unwrap()));
     }
 
     #[test]

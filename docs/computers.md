@@ -16,6 +16,29 @@ every device on the account), when you removed it on this device, or when this d
 paired with it yet (Settings → Hosts shows how to pair). The desktop never reaches its own daemon
 a second time through the relay.
 
+## When this computer's daemon stops
+
+The desktop app runs this computer's daemon itself and watches it (ADR-220). If it crashes, runs
+out of memory or is stopped from Activity Monitor or Task Manager, the app starts it again on its
+own: at once the first time, then waiting longer (up to 10 seconds) while it keeps failing, and
+never more than six times in five minutes. Quitting rein, or installing an update, stops it for
+good. If the daemon's data was saved by a newer version of rein (you reinstalled an older one),
+starting it again cannot help: the app stops trying and says so until you install that version or
+a newer one.
+
+Agents the daemon runs get your login shell's `PATH`, language, certificate bundle
+(`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, …) and `SSH_AUTH_SOCK`, read once from `$SHELL` when the
+app starts, even when rein was opened from the Dock, Finder or a launcher. The shell's `PATH`
+entries come first (unless your `PATH` already has them all, as in a terminal with a virtualenv)
+and nothing already set is replaced. On macOS every app gets a default SSH agent socket from the
+system; an agent your shell sets up (1Password, Secretive) takes its place. Whatever your profile
+prints (a banner, a terminal title) and options such as `set -e` don't get in the way. The first
+start waits up to about five seconds for a slow shell. A launchd service (`reind service install`)
+does the same at start. Set `REIN_NO_SHELL_ENV=1` to turn it off.
+
+If the window's page crashes, it reloads after a second; if it keeps crashing, it waits up to a
+minute between reloads and shows a short note meanwhile.
+
 ## One inbox
 
 The sidebar, and the phone's inbox, show every connected computer's threads and projects

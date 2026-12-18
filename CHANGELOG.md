@@ -7,6 +7,18 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **The desktop app restarts this computer's daemon when it stops.** A daemon that crashes, runs
+  out of memory or is stopped from Activity Monitor or Task Manager starts again on its own, backing
+  off when it keeps failing, instead of leaving the app reconnecting until you quit and reopen
+  rein. If its data was saved by a newer rein, the app says so and stops retrying (ADR-220).
+- **Agents get your login shell's environment.** When rein is opened from the Dock, Finder or a
+  launcher, or runs as a launchd service, agents now see the `PATH`, language, certificate bundle
+  and SSH agent variables from your shell's startup files, so nvm or Homebrew tools, corporate CAs
+  and an SSH agent your shell sets up (1Password, Secretive) work; on macOS the shell's agent takes
+  the place of the system's default one. Nothing you set explicitly is replaced; set
+  `REIN_NO_SHELL_ENV=1` to turn it off (ADR-220).
+- **A window whose page crashed comes back by itself** on Windows, Linux and macOS, waiting longer
+  and showing a short note if it keeps crashing (ADR-220).
 - **WSL headless install across distributions and Use WSL only mode on Windows.** On a Windows
   desktop with WSL, Settings → Hosts (and the Welcome page) detect installed user distributions
   (skipping Docker, Rancher and Podman helper distros), offer one-click **Install rein in WSL**
@@ -86,6 +98,25 @@ All notable changes to rein are recorded here. The format follows
 - **Agents started from a daemon launched inside Claude Code no longer join that session.**
   Claude, ACP and title runs drop the session id, messaging token, task list and effort a Claude
   Code terminal exports.
+- The desktop app's logging no longer crashes the app when its stderr is a closed pipe, a closed
+  terminal or a full disk (ADR-220).
+- **A computer whose clock drifted still connects.** rein-connect only accepts a request signed
+  within a minute of its own clock, so a WSL distribution after the Windows host slept, or a
+  dual-boot PC keeping local time, could stay offline for good. The daemon now learns
+  rein-connect's time from its answers and signs with it, retrying a refused request once at once
+  instead of again with the same wrong clock. rein-connect's refusal says how far off the clock is.
+- **A token refresh that its caller stopped waiting for still finishes.** rein-connect replaces
+  the refresh token on every refresh; a check that gave up after 8 s, or a daemon stopping, could
+  drop the new one and sign the computer out about 30 s later. The refresh now runs and saves on
+  its own, and a stopping daemon waits up to 2 s for it while it shuts everything else down.
+- **Pairing links skip a proxy's TUN address.** With Clash, Surge or sing-box in TUN mode, the
+  computer's `198.18.x.x` fake-IP address was offered first, so a phone tried a dead address
+  before the real one. It is no longer advertised.
+- **Devices stay listed when a tool fails for a moment.** If `adb` or `xcrun simctl` fails or
+  times out, the Device tab keeps that tool's last devices beside the error, and taps on a running
+  device keep working. An emulator kept this way is first asked which AVD it runs before rein stops
+  it or sends it input, since another emulator may have taken its serial, and an emulator or
+  Simulator you stopped is not shown running again.
 - **Threads keep updating after a bad event or a failed listener.** The app repairs the affected
   thread and keeps the other updates. If the encrypted link still answers, the app gives a busy
   computer up to a minute before retrying. Relay-only connections wait for a sleeping computer
