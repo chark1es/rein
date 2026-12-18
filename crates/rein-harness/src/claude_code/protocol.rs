@@ -246,6 +246,7 @@ pub struct ClaudeStreamParser {
     last_turn: Option<TurnReport>,
     /// The most recent assistant message's provider uuid.
     last_assistant_uuid: Option<String>,
+    pending_limit: Option<PendingLimit>,
     limit_seen: bool,
     limit_reset: Option<DateTime<Utc>>,
     error_seen: bool,
@@ -288,6 +289,13 @@ pub struct ClaudeStreamParser {
     api_retry: Option<ApiRetry>,
     /// This turn's assistant frame reported `authentication_failed`.
     auth_failed: bool,
+}
+
+/// The CLI may retry an assistant failure. Even an undated limit is
+/// evidence until a root reply succeeds or the turn settles.
+#[derive(Debug, Default)]
+struct PendingLimit {
+    reset_at: Option<DateTime<Utc>>,
 }
 
 /// One unanswered `can_use_tool` request.
@@ -398,6 +406,7 @@ impl ClaudeStreamParser {
             touched: Vec::new(),
             last_turn: None,
             last_assistant_uuid: None,
+            pending_limit: None,
             limit_seen: false,
             limit_reset: None,
             error_seen: false,
@@ -1157,17 +1166,25 @@ impl ClaudeStreamParser {
                 return events;
             }
             if api_error.as_deref() == Some("rate_limit") || frame.api_error_status == Some(429) {
-                if let Some(info) = frame
+                let info = frame
                     .api_error_params
                     .and_then(|mut params| params.get_mut("rate_limit_info").map(Value::take))
-                    .and_then(|info| serde_json::from_value::<RateLimitInfo>(info).ok())
-                    && info.overage_allowed()
-                {
+                    .and_then(|info| serde_json::from_value::<RateLimitInfo>(info).ok());
+                if info.as_ref().is_some_and(RateLimitInfo::overage_allowed) {
+                    self.pending_limit = None;
                     return events;
                 }
                 // A 429 is a limit even when its text never says "limit"
                 // (a gateway's cooldown, t3code #25438).
-                events.extend(self.note_limit(limit::parse_reset_time(text, Utc::now())));
+                let structured = info
+                    .as_ref()
+                    .and_then(|info| info.resets_at.as_ref())
+                    .and_then(epoch_value_to_utc);
+                let pending = self.pending_limit.get_or_insert_default();
+                pending.reset_at = pending
+                    .reset_at
+                    .max(structured)
+                    .max(limit::parse_reset_time(text, Utc::now()));
                 return events;
             }
             if text.is_empty() {
@@ -1181,7 +1198,8 @@ impl ClaudeStreamParser {
                 return events;
             }
             if let Some(signal) = limit::detect_limit(text, Utc::now()) {
-                events.extend(self.note_limit(signal.reset_at));
+                let pending = self.pending_limit.get_or_insert_default();
+                pending.reset_at = pending.reset_at.max(signal.reset_at);
             } else if !self.error_seen {
                 self.error_seen = true;
                 self.state = AgentState::Error;
@@ -1193,6 +1211,7 @@ impl ClaudeStreamParser {
             return events;
         }
 
+        self.pending_limit = None;
         for block in &blocks {
             match block.get("type").and_then(Value::as_str) {
                 Some("text") => {
@@ -1460,7 +1479,13 @@ impl ClaudeStreamParser {
             });
 
         let mut events = Vec::new();
-        if is_error && !aborted && !reports_cancellation(&frame) {
+        let pending = self
+            .pending_limit
+            .take()
+            .filter(|_| !self.error_seen && !context_full);
+        let cancelled =
+            !api_failed && !matches!(status, Some(400..=599)) && reports_cancellation(&frame);
+        if is_error && !aborted && !cancelled {
             // Display only the actionable line. Either original field can
             // carry the cooldown, including a later line of a gateway error.
             let result = frame.result.as_deref().unwrap_or_default().trim();
@@ -1473,12 +1498,13 @@ impl ClaudeStreamParser {
                 .into_iter()
                 .flatten()
                 .filter_map(|raw| {
-                    if status == Some(429) {
+                    if status == Some(429) || pending.is_some() {
                         Some(limit::parse_reset_time(raw, now))
                     } else {
                         limit::detect_limit(raw, now).map(|signal| signal.reset_at)
                     }
                 })
+                .chain(pending.map(|limit| limit.reset_at))
                 .max();
             if let Some(reset_at) = limit {
                 events.extend(self.note_limit(reset_at));

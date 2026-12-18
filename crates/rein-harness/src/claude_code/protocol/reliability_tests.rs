@@ -581,7 +581,9 @@ fn a_status_only_assistant_error_preserves_the_reply_boundary() {
                 .any(|e| matches!(e, HarnessEvent::TextDelta { .. }))
         );
         if status == 429 {
-            assert_eq!(limits(&events), [None]);
+            assert!(limits(&events).is_empty());
+            let end = parser.push_line(r#"{"type":"result","terminal_reason":"api_error"}"#);
+            assert_eq!(limits(&end), [None]);
         } else {
             assert_eq!(errors(&events), [("request failed", true)]);
         }
@@ -604,5 +606,62 @@ fn an_assistant_window_paid_by_overage_does_not_pause_the_turn() {
     ] {
         let events = turn_parser().push_line(&format!(r#"{{"type":"assistant","error":"rate_limit","api_error_params":{{"rate_limit_info":{info}}},"message":{{"model":"<synthetic>","content":[{{"type":"text","text":"Limit reached"}}]}}}}"#));
         assert!(events.is_empty(), "{events:?}");
+    }
+}
+
+// t3code ClaudeAdapter.test.ts, "parent limit" and "parent limit then parent response".
+#[test]
+fn a_retried_parent_limit_only_explains_an_unrecovered_api_failure() {
+    for recovered in [false, true] {
+        let mut parser = turn_parser();
+        let early = parser.push_line(r#"{"type":"assistant","parent_tool_use_id":null,"error":"rate_limit","api_error_params":{"rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":1790298600}},"message":{"model":"claude","content":[{"type":"text","text":"Claude could not complete this request."}]}}"#);
+        assert!(limits(&early).is_empty(), "{early:?}");
+        parser.push_line(r#"{"type":"assistant","parent_tool_use_id":"child","message":{"model":"claude","content":[]}}"#);
+        if recovered {
+            parser.push_line(r#"{"type":"assistant","parent_tool_use_id":null,"message":{"model":"claude","content":[{"type":"text","text":"ok"}]}}"#);
+        }
+        let end = parser.push_line(r#"{"type":"result","result":"API Error","is_error":true,"terminal_reason":"api_error"}"#);
+        assert_eq!(statuses(&end), [TurnStatus::Failed]);
+        if recovered {
+            assert!(limits(&end).is_empty());
+            assert_eq!(errors(&end), [("API Error", true)]);
+        } else {
+            assert_eq!(limits(&end), [DateTime::from_timestamp(1790298600, 0)]);
+            assert!(errors(&end).is_empty());
+        }
+    }
+}
+
+#[test]
+fn pending_limits_keep_the_longest_reset_and_end_with_the_turn() {
+    for (text, result, expected) in [
+        ("reset at 2035-01-01T00:00:00Z", "API Error", 2051222400),
+        ("", "API Error|2100000000", 2100000000),
+    ] {
+        let mut parser = turn_parser();
+        let assistant = serde_json::json!({"type":"assistant","error":"rate_limit","api_error_params":{"rate_limit_info":{"status":"rejected","resetsAt":1790298600}},"message":{"content":[{"type":"text","text":text}]}});
+        let end =
+            serde_json::json!({"type":"result","terminal_reason":"api_error","result":result});
+        let early = parser.push_line(&assistant.to_string());
+        assert!(limits(&early).is_empty());
+        assert_eq!(
+            limits(&parser.push_line(&end.to_string())),
+            [DateTime::from_timestamp(expected, 0)]
+        );
+        parser.push_line(&assistant.to_string());
+        assert!(limits(&parser.push_line(r#"{"type":"result","subtype":"success"}"#)).is_empty());
+        assert!(limits(&parser.push_line(&end.to_string())).is_empty());
+    }
+}
+
+#[test]
+fn cancellation_words_do_not_hide_typed_api_failures() {
+    for marker in [
+        r#""terminal_reason":"api_error""#,
+        r#""api_error_status":403"#,
+        r#""api_error_status":503"#,
+    ] {
+        let events = turn_parser().push_line(&format!(r#"{{"type":"result","is_error":true,{marker},"errors":["Upstream cancelled the request"]}}"#));
+        assert_eq!(errors(&events), [("Upstream cancelled the request", true)]);
     }
 }
