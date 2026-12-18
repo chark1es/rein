@@ -13050,7 +13050,7 @@ impl ThreadManager {
             .link_facts
             .get()
             .is_some_and(|source| source.is_watched(thread_id));
-        let (released, goal_paused) = {
+        {
             let mut record = handle.lock().await;
             let released = record.waits.release();
             // A goal rein drives would start its next turn once the wait
@@ -13058,11 +13058,23 @@ impl ThreadManager {
             let goal_paused = self
                 .pause_goal_for_person(&mut record, rein_protocol::GoalHalt::Interrupted)
                 .await?;
-            (released, goal_paused)
-        };
-        if !released && !watched && !goal_paused {
-            // A second press during the lifecycle exit grace has nothing to do.
-            return Ok(());
+            if !released && !watched && !goal_paused {
+                // A finished turn can still show Stop during the exit grace.
+                // An actual wait, such as a scheduled wake-up, is different:
+                // Stop must not report that it released that wait.
+                if !rein_core::is_working(&record.state)
+                    && rein_core::working_with_grace(
+                        &record.state,
+                        self.now(),
+                        &self.inner.options.settings,
+                    )
+                {
+                    return Ok(());
+                }
+                return Err(ManagerError::Conflict(format!(
+                    "thread {thread_id} has no running turn and nothing to stop waiting for"
+                )));
+            }
         }
         // Noted before the release is published, so the phone alert that the
         // release would trigger knows the person ended the wait.
@@ -29122,7 +29134,14 @@ mod tests {
         let (harness, cancels) = harness.with_interrupt_count();
         let (harness, sessions) = harness.with_session_count();
         let host = HostId::new("host_test");
-        let manager = open_test_manager(harness, host.clone()).await;
+        let clock = Arc::new(ManualClock::new());
+        let manager = open_test_manager_with_clock(
+            harness,
+            host.clone(),
+            Arc::new(SqliteJournal::in_memory().await.unwrap()),
+            Some(clock.clone()),
+        )
+        .await;
         let mut events = manager.subscribe();
         let created = manager
             .create_thread(new_thread(host, workspace.path(), "first"))
@@ -29134,6 +29153,7 @@ mod tests {
         );
         assert_eq!(sessions.get(), 1);
 
+        clock.advance(chrono::Duration::seconds(1));
         let handle = manager.inner.handle(&created.thread_id).await.unwrap();
         let session = handle.lock().await.live_session().unwrap().clone();
         let _busy = session.lock().await;
@@ -29149,6 +29169,15 @@ mod tests {
         let (turn, status) = next_turn_completion(&mut events).await;
         assert_eq!(turn, created.turn_id);
         assert_eq!(status, TurnStatus::Interrupted);
+        manager
+            .interrupt(&created.thread_id)
+            .await
+            .expect("exit grace");
+        clock.advance(chrono::Duration::seconds(3));
+        assert!(matches!(
+            manager.interrupt(&created.thread_id).await,
+            Err(ManagerError::Conflict(_))
+        ));
         assert_eq!(cancels.get(), 1, "the prompt on the wire was cancelled");
 
         // Releasing the withheld completion must not publish a second end.
