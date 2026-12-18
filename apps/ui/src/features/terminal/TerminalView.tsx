@@ -101,8 +101,7 @@ export function TerminalView({
   useKeybindingsVersion();
   const controlsHint = focusControlsHint();
 
-  // `attempt` is a retry counter: bumping it tears the controller down and
-  // starts a fresh xterm/session, which is the only reason it is a dependency.
+  // Only retry startup when there is no known shell to attach to.
   // biome-ignore lint/correctness/useExhaustiveDependencies: attempt remounts the controller
   useEffect(() => {
     const element = surfaceRef.current;
@@ -169,7 +168,8 @@ export function TerminalView({
   const paste = async () => {
     try {
       const text = await navigator.clipboard?.readText();
-      if (text) controllerRef.current?.send(text);
+      // Through xterm, so a program in bracketed-paste mode gets the markers.
+      if (text) controllerRef.current?.paste(text);
     } catch {
       // Clipboard access can be denied on a non-secure origin; the user can
       // still paste straight into xterm on desktop.
@@ -179,6 +179,8 @@ export function TerminalView({
   const showOpening = status.phase === "opening";
   const showError = status.phase === "error";
   const showOffline = status.phase === "offline";
+  const showReconnecting = status.phase === "reconnecting";
+  const showClosed = status.phase === "closed";
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -225,6 +227,7 @@ export function TerminalView({
               type="button"
               className="mt-1 inline-flex h-7 items-center gap-1.5 rounded-lg border border-[var(--line-2)] px-2.5 text-xs font-medium text-[var(--fg)] transition-colors hover:bg-[var(--hover)]"
               onClick={() => {
+                if (showError && controllerRef.current?.retryAttach()) return;
                 if (showOffline) client.reconnectNow();
                 setAttempt((value) => value + 1);
               }}
@@ -283,6 +286,24 @@ export function TerminalView({
         />
         <KeyButton label={t("terminal.paste")} onPress={() => void paste()} />
       </Toolbar>
+
+      {showReconnecting || showClosed ? (
+        // Quiet: the screen stays readable; a reconnect attaches on its own,
+        // and a closed terminal is never replaced by a new shell.
+        <div
+          role="status"
+          className="flex min-h-8 shrink-0 items-center justify-center gap-1.5 border-t border-[var(--line)] bg-[var(--bg-sunk)] px-3 py-1.5 text-center text-xs text-[var(--fg-3)]"
+        >
+          {showReconnecting ? (
+            <WifiOffIcon className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden />
+          ) : null}
+          <span>
+            {showReconnecting
+              ? (status.message ?? t("terminal.reconnecting"))
+              : `${status.message ?? t("terminal.closedAway")} ${status.hint ?? t("terminal.closeHint")}`}
+          </span>
+        </div>
+      ) : null}
 
       {status.phase === "exited" ? (
         <div className="flex h-8 shrink-0 items-center justify-center border-t border-[var(--line)] bg-[var(--bg-sunk)] text-xs text-[var(--fg-3)]">
