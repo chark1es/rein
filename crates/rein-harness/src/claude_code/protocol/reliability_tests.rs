@@ -594,3 +594,15 @@ fn a_mixed_api_failure_shows_the_first_actionable_line() {
     assert_eq!(errors(&events), [("Tool execution failed: EACCES", true)]);
     assert_eq!(statuses(&events), [TurnStatus::Failed]);
 }
+
+#[test]
+fn an_assistant_window_paid_by_overage_does_not_pause_the_turn() {
+    for info in [
+        r#"{"overageStatus":"allowed"}"#,
+        r#"{"isUsingOverage":true}"#,
+        r#"{"overageInUse":true}"#,
+    ] {
+        let events = turn_parser().push_line(&format!(r#"{{"type":"assistant","error":"rate_limit","api_error_params":{{"rate_limit_info":{info}}},"message":{{"model":"<synthetic>","content":[{{"type":"text","text":"Limit reached"}}]}}}}"#));
+        assert!(events.is_empty(), "{events:?}");
+    }
+}

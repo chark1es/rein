@@ -1157,6 +1157,14 @@ impl ClaudeStreamParser {
                 return events;
             }
             if api_error.as_deref() == Some("rate_limit") || frame.api_error_status == Some(429) {
+                if let Some(info) = frame
+                    .api_error_params
+                    .and_then(|mut params| params.get_mut("rate_limit_info").map(Value::take))
+                    .and_then(|info| serde_json::from_value::<RateLimitInfo>(info).ok())
+                    && info.overage_allowed()
+                {
+                    return events;
+                }
                 // A 429 is a limit even when its text never says "limit"
                 // (a gateway's cooldown, t3code #25438).
                 events.extend(self.note_limit(limit::parse_reset_time(text, Utc::now())));
@@ -2020,6 +2028,8 @@ struct AssistantFrame {
     /// The failed request's HTTP status.
     #[serde(default, deserialize_with = "lenient_counter")]
     api_error_status: Option<u64>,
+    #[serde(default)]
+    api_error_params: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
