@@ -222,6 +222,7 @@ export class TerminalController {
   private liveStatus: TerminalStatus | null = null;
   /** Tells a stale resize answer from the latest one. */
   private resizeGeneration = 0;
+  private resizePending = false;
 
   async start(options: TerminalControllerOptions): Promise<void> {
     this.client = options.client;
@@ -689,6 +690,8 @@ export class TerminalController {
 
   private scheduleResize(): void {
     if (this.disposed || !this.client || !this.terminalId) return;
+    this.resizePending = true;
+    if (this.status.phase !== "attached") return;
     if (this.resizeTimer) clearTimeout(this.resizeTimer);
     this.resizeTimer = setTimeout(() => {
       this.resizeTimer = null;
@@ -696,16 +699,27 @@ export class TerminalController {
     }, RESIZE_DEBOUNCE_MS);
   }
 
+  /** Both attach and resize carry the latest grid. */
+  private consumeResize(): void {
+    this.resizePending = false;
+    if (this.resizeTimer) clearTimeout(this.resizeTimer);
+    this.resizeTimer = null;
+  }
+
   /**
    * Sends the current grid. A failed resize is sent once more with the grid
-   * as it is then, unless a newer resize replaced it. While reconnecting it
-   * is not sent: the attach that follows carries the grid.
+   * as it is then, unless a newer resize replaced it. Changes while paused
+   * are folded into the next attach or flushed when the viewer resumes.
    */
   private sendResize(retry: boolean): void {
     const term = this.term;
     const client = this.client;
     if (this.disposed || !client || !this.terminalId || !term) return;
-    if (this.status.phase === "reconnecting" || this.status.phase === "closed") return;
+    if (this.status.phase !== "attached") {
+      this.resizePending = true;
+      return;
+    }
+    this.consumeResize();
     const generation = ++this.resizeGeneration;
     void client
       .request({
@@ -765,6 +779,7 @@ export class TerminalController {
     this.liveStatus = null;
     this.setStdin(true);
     this.emit(status);
+    if (this.resizePending) this.sendResize(false);
     this.pumpInput();
   }
 
@@ -789,6 +804,8 @@ export class TerminalController {
       this.pending = [];
     }
     try {
+      this.consumeResize();
+      this.resizeGeneration++;
       const attached = await client.request({
         type: "terminal_attach",
         terminal_id: this.terminalId,

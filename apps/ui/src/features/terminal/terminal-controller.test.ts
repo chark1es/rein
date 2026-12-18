@@ -1152,6 +1152,37 @@ describe("terminal controller query replies", () => {
       return { controller, term, link };
     }
 
+    it.each(["secure resume", "pending attach"])(
+      "flushes the latest grid after a %s",
+      async (mode) => {
+        const { controller, term, link } = await startSized();
+        let resume = () => link.status("online");
+        if (mode === "pending attach") {
+          link.attach = () =>
+            new Promise((resolve) => {
+              resume = () => resolve({ terminal: TERMINAL_INFO, snapshot: "", start_seq: 0 });
+            });
+          link.drop();
+          link.hello();
+        } else link.status("degraded");
+
+        term.cols = 100;
+        term.resizeHandler?.();
+        term.cols = 124;
+        term.rows = 42;
+        term.resizeHandler?.();
+        await vi.advanceTimersByTimeAsync(300);
+        const resizes = () => link.requests.filter((request) => request.type === "terminal_resize");
+        expect(resizes()).toEqual([]);
+        resume();
+        await vi.advanceTimersByTimeAsync(300);
+        expect(resizes()).toEqual([
+          { type: "terminal_resize", terminal_id: TERMINAL_INFO.terminal_id, cols: 124, rows: 42 },
+        ]);
+        controller.dispose();
+      },
+    );
+
     it("sends a failed resize once more with the current grid", async () => {
       const { controller, term, link } = await startSized();
       let failures = 0;
