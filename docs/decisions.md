@@ -14451,26 +14451,40 @@ xcrun shim.
    by the unreaped leader, so the final kill still reaches helpers that ignored SIGTERM and never
    another group. The tree stays registered during the grace, so a daemon shutdown still ends it.
    Windows keeps ending the job at once. The shutdown path and the read-only diff watchdog keep
-   SIGKILL.
+   SIGKILL. The leader is looked at after 1, 2, 5 and 10 ms, then every 20 ms, so a tree that
+   stops at once on SIGTERM (a review's `cat-file`) is not held up.
 2. **Locks are recognised, waited out briefly, and reported.** `git::lock_failure` reads
-   `Unable to create '<path>.lock': File exists`, `could not lock config file <path>: File exists`,
+   `Unable to create '<path>.lock': File exists` and `could not lock config file <path>: File
+   exists` (reported as `<path>.lock`, the file actually held) as held lock files, and
    `cannot lock ref '<ref>': is at … but expected …` and git 2.53's `fetching ref <ref> failed:
-   incorrect old value provided`; `remote:` lines, permission errors and ref name clashes are not
-   locks. `git add`, `git commit`, `git push` and `git submodule update` retry up to five times,
-   100 ms apart, inside their own deadline. A lock still held becomes
-   `GitActionError::Locked { path }` (protocol code `conflict`, message "Another git process is
-   using this repository: <path> is locked …"). For commands that run hooks only git's first line
-   counts (`leading_lock_failure`), so a hook's own lock trouble stays the hook's failure. rein
-   never deletes a lock. No protocol change: the message is the daemon's, as for every git error.
+   incorrect old value provided` as a ref another git changed (no file is held); `remote:` lines,
+   permission errors and ref name clashes are not locks. Only git's own refusal before any hook ran
+   is retried, up to five times, 100 ms apart, inside the command's deadline: `git add` and
+   `git submodule update` (no hooks) on any lock line, `git commit` only when git died (exit 128)
+   with the index lock on its first line, which it takes before the hooks. A failing hook makes
+   commit and push exit 1 whatever it printed, so it runs once and its output is kept. Before each
+   rerun a commit checks again that the branch, `HEAD` and the absence of a rebase, merge or
+   cherry-pick are as they were, and repeats the scope check on the index, because the lock's
+   holder may have changed any of them. A lock that is still held, or a commit or push git
+   abandoned over a lock (exit 128, lock first), becomes `GitActionError::Locked { path,
+   ref_changed }` (protocol code `conflict`): "Another git process is using this repository: it
+   holds <path>" or "Another git process changed <ref> at the same time". rein never deletes a lock
+   and never advises deleting one: the reported name can be a ref or a config file. No protocol
+   change: the message is the daemon's, as for every git error.
 3. **One network command.** `git::network_command` adds `http.lowSpeedLimit=1000` /
    `http.lowSpeedTime=30`, an empty `GIT_ASKPASS` (git asks credential helpers but never falls back
    to `core.askPass` or `SSH_ASKPASS`, and with `GIT_TERMINAL_PROMPT=0` fails at once),
    `SSH_ASKPASS_REQUIRE=never`, and `GIT_SSH_COMMAND=ssh -o BatchMode=yes -o ConnectTimeout=10`
    unless `GIT_SSH_COMMAND`, `GIT_SSH` or the repository's `core.sshCommand` names another ssh.
-   `ls-remote`, the origin fetch, the dry-run and real push, and the submodule checkout use it. A
-   fetch (and `ls-remote`) that lost a ref race or whose HTTP transfer stalled or dropped
-   (`RPC failed; curl …`, `Operation too slow`) runs once more without the stall limit; a push
-   does the same for a stalled transfer.
+   `ls-remote`, the origin fetch, the dry-run and real push, and the submodule checkout use it;
+   which ssh to use is asked once per operation. A fetch, `ls-remote` or dry-run push
+   (`git::run_network_read`) that lost a ref race (including git 2.47's `cannot lock ref '<ref>':
+   reference already exists` when another fetch created the ref first) or whose HTTP transfer
+   stalled or dropped (`RPC failed; curl` 16, 18, 28, 52, 55, 56 or 92, `Operation too slow`) runs
+   once more without the stall limit. An HTTP status (curl 22) is not retried. A real push is never
+   repeated: a rerun would resolve the branch again, maybe after an agent moved it, and run the
+   pre-push hook again. A push whose transfer broke off reports that it may or may not have reached
+   the remote.
 4. **One fetch per branch at a time.** Start-from-origin fetches are serialised per (common git
    dir, remote, branch). A create that waited while that fetch was in flight reuses its success;
    a failure is never shared.
@@ -14487,10 +14501,11 @@ xcrun shim.
 
 - A timed-out tree lives up to one second longer. Windows still cannot let git clean up before the
   job ends.
-- An ssh key with a passphrase needs an ssh agent for rein's fetches and pushes. A remote slower
-  than 1000 B/s for 30 s is retried once without the limit, so it still completes within the
-  deadline.
-- A commit or push blocked by a lock costs up to about half a second more before it reports.
+- An ssh key with a passphrase needs an ssh agent for rein's fetches and pushes. A fetch from a
+  remote slower than 1000 B/s for 30 s is retried once without the limit, so it still completes
+  within the deadline; a push that slow fails with the uncertain-outcome message and is pushed
+  again by the person.
+- A commit blocked by a lock costs up to about half a second more before it reports.
 - Follow-ups: route `rein-memory` and the other crates' git calls through the resolved binary;
   retry `git worktree add`/checkout on locks (owned by the worktree-removal work); a global cap on
   concurrent git processes (t3code's permits) now that SIGTERM-first makes one safe.

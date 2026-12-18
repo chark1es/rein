@@ -308,14 +308,23 @@ message.
 
 ### When another git is busy
 
-Agents run git in the same repository, so a commit or push can find a lock
-another git holds (`index.lock`, a ref, `.git/config`). rein tries again up to
-five times, 100 ms apart, then answers "Another git process is using this
-repository" with the lock git named (a `conflict` error). rein never deletes a
-lock: if no git is running, the lock was left behind and you can delete it.
-Only git's own refusal counts; a hook that fails because of a lock is reported
-as the hook's failure, with its output. A push never waits on a password or an
-ssh prompt and gives up on a stalled HTTPS transfer (see
+Agents run git in the same repository, so a commit can find the index lock
+another git holds. rein tries again up to five times, 100 ms apart, then
+answers "Another git process is using this repository" with the lock file git
+named (a `conflict` error). When another git changed a ref the command was
+updating, the answer says so instead ("changed <ref> at the same time"). rein
+never deletes a lock. Before each new try it checks that the branch and its
+commit are unchanged, that no rebase or merge started, and, for a commit in a
+subfolder, that nothing was staged outside it meanwhile; otherwise it stops
+and says why. Only git's own refusal before any hook ran is tried again; a hook
+that fails, even with a lock message, runs once and is reported with its
+output.
+
+A push is never tried again by itself, because a second try would push
+whatever the branch names by then and run the pre-push hook again. If the
+connection breaks off during a push, rein says the push may or may not have
+reached the remote, so you can check before pushing again. A push never waits
+on a password or an ssh prompt and gives up on a stalled HTTPS transfer (see
 [worktrees.md](worktrees.md#network-git)).
 
 ## Pull request

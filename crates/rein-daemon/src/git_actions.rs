@@ -128,15 +128,31 @@ pub enum GitActionError {
     #[error("{0}")]
     Local(String),
     /// Another git process holds a lock this write needs, and still did after
-    /// a few short retries (ADR-194). rein never deletes the lock itself: it
-    /// is usually an agent's git that is still running.
-    #[error(
-        "Another git process is using this repository: {path} is locked. Wait for it to finish, then try again. If no git is running, the lock was left behind and can be deleted."
-    )]
+    /// a few short retries, or changed a ref this write was updating
+    /// (ADR-194). rein never deletes a lock: it is usually an agent's git that
+    /// is still running.
+    #[error("{}", locked_message(.path, *.ref_changed))]
     Locked {
-        /// The lock file, or the ref, git named.
+        /// The lock file git named (`…/index.lock`, `.git/config.lock`), or
+        /// the ref when `ref_changed`.
         path: String,
+        /// Another git moved the ref meanwhile; no lock file is held.
+        ref_changed: bool,
     },
+}
+
+/// [`GitActionError::Locked`]'s message: a held lock file, or a ref another
+/// git changed. Neither tells anyone to delete anything.
+fn locked_message(path: &str, ref_changed: bool) -> String {
+    if ref_changed {
+        format!(
+            "Another git process changed {path} at the same time. Check the workspace, then try again."
+        )
+    } else {
+        format!(
+            "Another git process is using this repository: it holds {path}. Wait for it to finish, then try again."
+        )
+    }
 }
 
 impl GitActionError {
@@ -163,9 +179,17 @@ impl GitActionError {
                 ProtoErrorCode::Internal,
                 "Check the workspace path and the daemon log.",
             ),
-            Self::Locked { .. } => (
+            Self::Locked {
+                ref_changed: false, ..
+            } => (
                 ProtoErrorCode::Conflict,
                 "Wait for the other git process to finish, then try again.",
+            ),
+            Self::Locked {
+                ref_changed: true, ..
+            } => (
+                ProtoErrorCode::Conflict,
+                "Check the workspace, then try again.",
             ),
         };
         ProtoError::new(code, self.to_string(), hint)
@@ -630,32 +654,108 @@ fn git_bytes(workspace: &Path, args: &[&str], limit: Duration) -> Result<Vec<u8>
     git_read(workspace, args, limit).map_err(GitActionError::Git)
 }
 
-/// Runs a git write, retrying briefly while another git holds a lock
-/// ([`git::run_write_with_timeout`]), and reports a lock that stayed held as
+/// Runs a git write, retrying briefly while `retry_on` finds a lock it may
+/// wait out ([`git::LockRetry`]), and reports a lock as
 /// [`GitActionError::Locked`].
 ///
-/// `locked` is [`git::leading_lock_failure`] for commands that run hooks, so a
-/// hook's own lock trouble is reported as the hook's failure.
+/// `recheck` runs before every rerun, after the pause: the lock's holder may
+/// have changed the branch, started a rebase or staged other files, and a
+/// rerun must write only what was checked before the first try. Its error
+/// ends the write.
+///
+/// `retry_on` is [`git::failed_on_lock`] for commands that run no hooks and
+/// [`git::died_on_index_lock`] for `commit`, whose index lock is taken before
+/// any hook runs: a hook is never run twice, and a hook's own lock trouble is
+/// reported as the hook's failure, with its output.
 fn git_write(
     workspace: &Path,
     args: &[&str],
-    locked: fn(&str) -> Option<String>,
+    retry_on: fn(&git::RawOutput) -> Option<git::HeldLock>,
+    mut recheck: impl FnMut() -> Result<(), GitActionError>,
     limit: Duration,
 ) -> Result<String, GitActionError> {
-    let output =
-        git::run_write_with_timeout(workspace, args, locked, limit).map_err(GitActionError::Git)?;
-    locked_error(&output, locked)?;
+    let mut retry = git::LockRetry::new(limit);
+    let output = loop {
+        let output =
+            git::run_raw_output(workspace, args, retry.remaining()).map_err(GitActionError::Git)?;
+        if !retry.again(retry_on(&output).is_some()) {
+            break output;
+        }
+        recheck()?;
+    };
+    if let Some(lock) = retry_on(&output).or_else(|| git::died_on_lock(&output)) {
+        return Err(locked_error(lock));
+    }
     git::into_text(output).map_err(GitActionError::Git)
 }
 
-/// [`GitActionError::Locked`] when a failed run says another git holds a lock.
-fn locked_error(
-    (status, _, stderr): &git::RawOutput,
-    locked: fn(&str) -> Option<String>,
-) -> Result<(), GitActionError> {
-    match locked(&String::from_utf8_lossy(stderr)) {
-        Some(path) if !status.success() => Err(GitActionError::Locked { path }),
-        _ => Ok(()),
+fn locked_error(lock: git::HeldLock) -> GitActionError {
+    GitActionError::Locked {
+        path: lock.path,
+        ref_changed: lock.ref_changed,
+    }
+}
+
+/// The branch and commit a commit was checked against before its first try.
+#[derive(Debug, PartialEq, Eq)]
+struct CommitTarget {
+    /// `HEAD`'s symbolic ref (`refs/heads/main`).
+    branch: Option<String>,
+    /// `HEAD`'s commit; `None` on an unborn branch.
+    head: Option<String>,
+}
+
+/// Reads the [`CommitTarget`] now, never from a read memo.
+fn commit_target(workspace: &Path) -> CommitTarget {
+    let read = |args: &[&str]| {
+        git::run_bytes_with_timeout(workspace, args, STATUS_TIMEOUT)
+            .ok()
+            .map(|stdout| String::from_utf8_lossy(&stdout).trim().to_owned())
+            .filter(|value| !value.is_empty())
+    };
+    CommitTarget {
+        branch: read(&["symbolic-ref", "-q", "HEAD"]),
+        head: read(&["rev-parse", "-q", "--verify", "HEAD"]),
+    }
+}
+
+/// Before a rerun of a commit's `add` or `commit` (ADR-194): the branch and
+/// commit are the ones checked before the first try, and no operation
+/// started meanwhile.
+fn ensure_commit_target(workspace: &Path, target: &CommitTarget) -> Result<(), GitActionError> {
+    if let Some(operation) = operation_in_progress(workspace) {
+        return Err(GitActionError::Conflict(format!(
+            "a {} started while rein waited for another git; finish or abort it before committing",
+            operation.label()
+        )));
+    }
+    if commit_target(workspace) != *target {
+        return Err(GitActionError::Conflict(
+            "another git process changed the branch while rein waited for it; check the workspace, then commit again".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The rebase, merge or cherry-pick in progress in `workspace`, if any.
+fn operation_in_progress(workspace: &Path) -> Option<GitOperation> {
+    let [rebase_merge, rebase_apply, merge, cherry_pick] = git_paths_exist(
+        workspace,
+        [
+            "rebase-merge",
+            "rebase-apply",
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+        ],
+    );
+    if rebase_merge || rebase_apply {
+        Some(GitOperation::Rebase)
+    } else if merge {
+        Some(GitOperation::Merge)
+    } else if cherry_pick {
+        Some(GitOperation::CherryPick)
+    } else {
+        None
     }
 }
 
@@ -792,24 +892,7 @@ pub(crate) fn status_blocking(workspace: &Path) -> Result<GitThreadStatus, GitAc
         STATUS_TIMEOUT,
     )?);
 
-    let [rebase_merge, rebase_apply, merge, cherry_pick] = git_paths_exist(
-        workspace,
-        [
-            "rebase-merge",
-            "rebase-apply",
-            "MERGE_HEAD",
-            "CHERRY_PICK_HEAD",
-        ],
-    );
-    let operation = if rebase_merge || rebase_apply {
-        Some(GitOperation::Rebase)
-    } else if merge {
-        Some(GitOperation::Merge)
-    } else if cherry_pick {
-        Some(GitOperation::CherryPick)
-    } else {
-        None
-    };
+    let operation = operation_in_progress(workspace);
 
     let default_branch = default_branch(workspace);
     let push_target = branch
@@ -1255,6 +1338,8 @@ pub(crate) fn commit_blocking(
     let paths = paths
         .map(|paths| validate_paths(workspace, paths))
         .transpose()?;
+    // What a rerun after a held lock must still find (ADR-194).
+    let target = commit_target(workspace);
 
     if include_unstaged || paths.is_some() {
         let mut args = vec!["--literal-pathspecs", "add"];
@@ -1269,29 +1354,21 @@ pub(crate) fn commit_blocking(
             Some(paths) => args.extend(paths.iter().map(String::as_str)),
             None => args.push("."),
         }
-        git_write(workspace, &args, git::lock_failure, COMMIT_TIMEOUT)?;
+        git_write(
+            workspace,
+            &args,
+            git::failed_on_lock,
+            || ensure_commit_target(workspace, &target),
+            COMMIT_TIMEOUT,
+        )?;
     }
 
-    // Without paths, `git commit` records the whole index. Refuse when another
-    // folder in the repository has staged changes this workspace does not
-    // show. A path-limited commit uses `--only`, which leaves them alone.
-    if paths.is_none() {
-        let prefix =
-            git_opt(workspace, &["rev-parse", "--show-prefix"], STATUS_TIMEOUT).unwrap_or_default();
-        if !prefix.is_empty() {
-            for path in nul_paths(git_bytes(
-                workspace,
-                &["diff", "--cached", "--name-only", "-z"],
-                STATUS_TIMEOUT,
-            )?) {
-                if !path.starts_with(&prefix) {
-                    return Err(GitActionError::InvalidRequest(format!(
-                        "the index has staged changes outside this workspace ({path}); commit or unstage them there first"
-                    )));
-                }
-            }
-        }
-    }
+    let prefix = if paths.is_none() {
+        git_opt(workspace, &["rev-parse", "--show-prefix"], STATUS_TIMEOUT).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    refuse_staged_outside(workspace, &prefix)?;
 
     // The "nothing to commit" answer covers exactly the paths this request
     // names, so a staged change elsewhere neither enables nor blocks it.
@@ -1335,7 +1412,19 @@ pub(crate) fn commit_blocking(
     if let Some(paths) = &paths {
         args.extend(paths.iter().map(String::as_str));
     }
-    if let Err(error) = git_write(workspace, &args, git::leading_lock_failure, COMMIT_TIMEOUT) {
+    // A rerun records the index as it is then: the lock's holder may have
+    // staged files elsewhere, so the scope check runs again before it.
+    let recheck = || {
+        ensure_commit_target(workspace, &target)?;
+        refuse_staged_outside(workspace, &prefix)
+    };
+    if let Err(error) = git_write(
+        workspace,
+        &args,
+        git::died_on_index_lock,
+        recheck,
+        COMMIT_TIMEOUT,
+    ) {
         let GitActionError::Git(message) = error else {
             return Err(error);
         };
@@ -1354,6 +1443,28 @@ pub(crate) fn commit_blocking(
         subject: subject.trim().to_owned(),
         status: status_blocking(workspace)?,
     })
+}
+
+/// Without paths, `git commit` records the whole index. Refuses when another
+/// folder in the repository has staged changes this workspace does not show.
+/// `prefix` is the workspace's folder in the repository, empty for the root
+/// or a path-limited commit (`--only` leaves other staged work alone).
+fn refuse_staged_outside(workspace: &Path, prefix: &str) -> Result<(), GitActionError> {
+    if prefix.is_empty() {
+        return Ok(());
+    }
+    for path in nul_paths(git_bytes(
+        workspace,
+        &["diff", "--cached", "--name-only", "-z"],
+        STATUS_TIMEOUT,
+    )?) {
+        if !path.starts_with(prefix) {
+            return Err(GitActionError::InvalidRequest(format!(
+                "the index has staged changes outside this workspace ({path}); commit or unstage them there first"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Names an in-progress operation instead of a detached `HEAD` when both are
@@ -1495,7 +1606,9 @@ fn remote_is_up_to_date(
     let args = dry_run_push_args(branch, remote);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-    let (success, stdout, stderr) = match git::run_fetch(workspace, &args, limit) {
+    // A dry run with `--no-verify` sends nothing and runs no hook, so it is
+    // safe to repeat after a dropped transfer, as a fetch is.
+    let (success, stdout, stderr) = match git::run_network_read(workspace, &args, limit) {
         Ok(output) => combined(output),
         Err(error) => return Err(classify_push_error(&error)),
     };
@@ -1608,11 +1721,21 @@ fn run_push(workspace: &Path, args: &[String]) -> Result<(), GitActionError> {
 /// [`run_push`] with the time that step is allowed inside a shared budget.
 fn run_push_with(workspace: &Path, args: &[String], limit: Duration) -> Result<(), GitActionError> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let output = git::run_network_write(workspace, &args, git::leading_lock_failure, limit)
+    // Never repeated (ADR-194): a rerun would resolve the branch again, maybe
+    // after an agent moved it, and run the pre-push hook again.
+    let output = git::run_network_once(workspace, &args, limit)
         .map_err(|error| classify_push_error(&error))?;
-    locked_error(&output, git::leading_lock_failure)?;
+    if let Some(lock) = git::died_on_lock(&output) {
+        return Err(locked_error(lock));
+    }
     match combined(output) {
         (true, _stdout, _stderr) => Ok(()),
+        (false, _stdout, stderr) if git::transfer_dropped(&stderr) => {
+            Err(GitActionError::Git(format!(
+                "the connection broke off during the push, so it may or may not have reached the remote; check the remote branch before pushing again: {}",
+                tail(&rein_forge::redact(&redact_url_credentials(&stderr)))
+            )))
+        }
         (false, stdout, stderr) => Err(classify_push_failure(&stdout, &stderr)),
     }
 }

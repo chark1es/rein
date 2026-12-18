@@ -56,8 +56,9 @@ Asking the remote for its default branch, the fetch, a push and the submodule
 checkout never wait on a person or a dead connection (ADR-194):
 
 - an HTTPS transfer slower than 1000 bytes a second for 30 seconds is
-  abandoned; a fetch or push that stalled (or lost a race for a
-  remote-tracking ref to another fetch) runs once more without that limit;
+  abandoned; a fetch that stalled or dropped (or lost a race for a
+  remote-tracking ref to another fetch) runs once more without that limit.
+  A push is never repeated (see [git-actions.md](git-actions.md));
 - credentials come from your credential helper as usual, but git never opens
   an askpass prompt and never waits at a terminal;
 - ssh runs with `BatchMode=yes` and a 10 second connect timeout, unless you set
@@ -68,9 +69,11 @@ Several new worktrees that start from origin at once share one fetch of the
 branch instead of racing for its remote-tracking ref, and a submodule checkout
 that finds `.git/config` locked by another create tries again shortly.
 
-When rein has to stop a git command at its deadline, it sends it SIGTERM first
-and SIGKILL only after a second (on Windows the process tree is ended at once),
-so git can remove its lock files on the way out.
+When rein has to stop a git command at its deadline on Linux or macOS, it
+sends it SIGTERM first and SIGKILL only after a second, so git can usually
+remove its lock files on the way out. A git that is stuck (in a hook that
+ignores SIGTERM, say) is still killed after that second and can leave a lock
+behind. On Windows the process tree is ended at once, as before.
 
 On Windows rein runs Git for Windows' real `git.exe`
 (`<Git>\{ucrt64,clangarm64,mingw64,mingw32}\bin\git.exe`) instead of the

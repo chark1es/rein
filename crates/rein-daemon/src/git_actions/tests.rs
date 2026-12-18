@@ -2377,3 +2377,202 @@ fn a_commit_waits_out_a_lock_that_is_released() {
     release.join().expect("released");
     assert_eq!(result.subject, "Waited");
 }
+
+/// Neither message tells anyone to delete a file, and each names what is
+/// actually held: `config.lock`, never the config; a ref another git moved,
+/// never a lock file.
+#[test]
+fn a_lock_error_names_what_is_held_and_never_advises_deleting() {
+    let config = GitActionError::Locked {
+        path: ".git/config.lock".into(),
+        ref_changed: false,
+    };
+    let moved = GitActionError::Locked {
+        path: "refs/heads/main".into(),
+        ref_changed: true,
+    };
+    assert!(
+        config.to_string().contains("holds .git/config.lock"),
+        "{config}"
+    );
+    assert!(
+        moved
+            .to_string()
+            .contains("changed refs/heads/main at the same time"),
+        "{moved}"
+    );
+    for error in [config, moved] {
+        let proto = error.into_proto();
+        assert_eq!(proto.code, ProtoErrorCode::Conflict);
+        let text = format!("{} {}", proto.message, proto.hint.unwrap_or_default());
+        assert!(!text.to_lowercase().contains("delet"), "{text}");
+    }
+}
+
+#[cfg(unix)]
+mod lock_retry_unix {
+    use super::*;
+    use crate::worktrees::git::network_unix_tests::{calls, fake_git, with_git};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn executable(path: &Path, body: &str) {
+        std::fs::write(path, body).expect("script");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    /// A git that runs the real one, then, the first time a run whose
+    /// arguments contain ` <word> ` fails, runs `then` (standing in for the
+    /// lock's holder finishing its own work and releasing the lock).
+    fn wrapper(dir: &Path, word: &str, then: &str) -> PathBuf {
+        let path = dir.join("git-wrapper");
+        let mark = dir.join("released");
+        executable(
+            &path,
+            &format!(
+                "#!/bin/sh\ngit \"$@\"\nrc=$?\ncase \" $* \" in *' {word} '*)\n\
+                 if [ $rc -ne 0 ] && [ ! -e '{mark}' ]; then : > '{mark}'\n{then}\nfi;;\nesac\nexit $rc\n",
+                mark = mark.display(),
+            ),
+        );
+        path
+    }
+
+    /// A pre-commit hook that fails with a lock message as its first line is
+    /// the hook's failure: it runs once and its output is kept.
+    #[test]
+    fn a_failing_hook_that_mentions_a_lock_runs_once() {
+        for (message, kept) in [
+            (
+                "error: could not lock config file .git/config: File exists",
+                "could not lock config file",
+            ),
+            (
+                "fatal: Unable to create '/elsewhere/.git/index.lock': File exists.",
+                "/elsewhere/.git/index.lock",
+            ),
+        ] {
+            let repo = Repo::new();
+            repo.write("a.txt", "changed\n");
+            let runs = repo.path().join("hook-runs");
+            executable(
+                &repo.path().join(".git/hooks/pre-commit"),
+                &format!(
+                    "#!/bin/sh\necho run >> '{}'\necho \"{message}\" >&2\nexit 1\n",
+                    runs.display()
+                ),
+            );
+            let error = commit_blocking(repo.path(), "Hooked", true, None).expect_err("hook");
+            let ran = std::fs::read_to_string(&runs).expect("ran").lines().count();
+            assert_eq!(ran, 1, "the hook ran once for {message}");
+            assert!(matches!(error, GitActionError::Git(_)), "{error:?}");
+            assert!(error.to_string().contains(kept), "{error}");
+        }
+    }
+
+    /// The lock's holder stages a file in another folder and publishes the
+    /// index while the commit waits: the rerun checks the index's scope again
+    /// and refuses, rather than committing that file too.
+    #[test]
+    fn a_commit_rerun_checks_what_the_lock_holder_staged() {
+        let repo = Repo::new();
+        std::fs::create_dir(repo.path().join("sub")).expect("subdir");
+        repo.write("sub/c.txt", "one\n");
+        repo.git(&["add", "sub/c.txt"]);
+        repo.git(&["commit", "-m", "Add sub"]);
+        repo.write("sub/c.txt", "two\n");
+        repo.git(&["add", "sub/c.txt"]);
+        repo.write("b.txt", "the holder's change\n");
+        let before = repo.head();
+        let git_dir = repo.path().join(".git");
+        std::fs::write(git_dir.join("index.lock"), "").expect("hold the lock");
+        let scratch = repo.path().join("holder-index");
+        let publish = format!(
+            "cp '{git}/index' '{scratch}'\nGIT_INDEX_FILE='{scratch}' git -C '{root}' add b.txt\n\
+             cp '{scratch}' '{git}/index.lock'\nmv '{git}/index.lock' '{git}/index'",
+            git = git_dir.display(),
+            scratch = scratch.display(),
+            root = repo.path().display(),
+        );
+        let fake = wrapper(repo.path(), "commit", &publish);
+        let error = with_git(fake, || {
+            commit_blocking(&repo.path().join("sub"), "Only sub", false, None)
+        })
+        .expect_err("the sibling file is refused");
+        assert!(
+            matches!(&error, GitActionError::InvalidRequest(message) if message.contains("outside this workspace")),
+            "{error:?}"
+        );
+        assert_eq!(repo.head(), before, "nothing was committed");
+    }
+
+    /// A checkout to another branch while `git add` waits: the rerun stops
+    /// instead of committing onto that branch.
+    #[test]
+    fn a_commit_rerun_stops_when_the_branch_changed() {
+        let repo = Repo::new();
+        repo.git(&["branch", "other"]);
+        repo.write("a.txt", "changed\n");
+        let before = repo.head();
+        let git_dir = repo.path().join(".git");
+        std::fs::write(git_dir.join("index.lock"), "").expect("hold the lock");
+        let switch = format!(
+            "git -C '{root}' symbolic-ref HEAD refs/heads/other\nrm -f '{git}/index.lock'",
+            root = repo.path().display(),
+            git = git_dir.display(),
+        );
+        let fake = wrapper(repo.path(), "add", &switch);
+        let error = with_git(fake, || commit_blocking(repo.path(), "Moved", true, None))
+            .expect_err("the branch changed");
+        assert!(matches!(error, GitActionError::Conflict(_)), "{error:?}");
+        assert_eq!(repo.git(&["rev-parse", "refs/heads/other"]), before);
+        assert_eq!(repo.git(&["rev-parse", "refs/heads/main"]), before);
+    }
+
+    fn push(dir: &Path) -> Result<(), GitActionError> {
+        run_push_with(
+            dir,
+            &push_args("main", "origin", false),
+            Duration::from_secs(20),
+        )
+    }
+
+    /// A push whose transfer broke off is not repeated (a rerun would push
+    /// whatever the branch names by then and rerun the pre-push hook): rein
+    /// says the outcome is uncertain.
+    #[test]
+    fn a_push_that_lost_its_connection_is_not_repeated() {
+        let dir = tempfile::tempdir().expect("dir");
+        let fake = fake_git(
+            dir.path(),
+            100,
+            1,
+            "error: RPC failed; curl 28 Operation too slow. Less than 1000 bytes/sec transferred the last 30 seconds",
+        );
+        let error = with_git(fake, || push(dir.path())).expect_err("dropped");
+        assert_eq!(calls(dir.path()).len(), 1);
+        assert!(
+            error.to_string().contains("may or may not have reached"),
+            "{error}"
+        );
+    }
+
+    /// git's own refusal over a held lock is a Locked error; the same text
+    /// from a failing pre-push hook (exit 1) is the push's failure.
+    #[test]
+    fn a_push_git_refused_over_a_lock_is_reported_as_locked() {
+        let held = "fatal: Unable to create '/r/.git/packed-refs.lock': File exists.";
+        let dir = tempfile::tempdir().expect("dir");
+        let fake = fake_git(dir.path(), 100, 128, held);
+        let error = with_git(fake, || push(dir.path())).expect_err("locked");
+        assert_eq!(calls(dir.path()).len(), 1);
+        assert!(
+            matches!(&error, GitActionError::Locked { path, ref_changed: false } if path == "/r/.git/packed-refs.lock"),
+            "{error:?}"
+        );
+
+        let hook = tempfile::tempdir().expect("dir");
+        let fake = fake_git(hook.path(), 100, 1, held);
+        let error = with_git(fake, || push(hook.path())).expect_err("hook");
+        assert!(!matches!(error, GitActionError::Locked { .. }), "{error:?}");
+    }
+}

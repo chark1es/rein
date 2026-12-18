@@ -408,8 +408,26 @@ fn terminate_group(group: libc::pid_t, grace: Duration) {
         libc::killpg(group, libc::SIGCONT);
     }
     let deadline = Instant::now() + grace;
+    let mut polls = 0;
     while !leader_exited(group) && Instant::now() < deadline {
-        std::thread::sleep(POLL_INTERVAL);
+        std::thread::sleep(term_poll_delay(polls));
+        polls += 1;
+    }
+}
+
+/// The pause before the `poll`th look at a terminated group's leader: git
+/// usually exits within a millisecond or two of SIGTERM, so the first looks
+/// come quickly and a tree that stops at once (a review's `cat-file`) is not
+/// held up a whole [`POLL_INTERVAL`]; a slower exit is then polled at that
+/// interval.
+#[cfg(unix)]
+fn term_poll_delay(poll: u32) -> Duration {
+    match poll {
+        0 => Duration::from_millis(1),
+        1 => Duration::from_millis(2),
+        2 => Duration::from_millis(5),
+        3 => Duration::from_millis(10),
+        _ => POLL_INTERVAL,
     }
 }
 
@@ -1108,6 +1126,18 @@ mod tests {
             "the leader exited on SIGTERM, so no grace was waited out"
         );
         wait_gone(helper);
+    }
+
+    /// A tree that stops at once on SIGTERM is looked at again within a
+    /// millisecond, not a whole poll interval later.
+    #[test]
+    fn a_terminated_group_is_polled_quickly_at_first() {
+        assert_eq!(term_poll_delay(0), Duration::from_millis(1));
+        let ramp: Duration = (0..4).map(term_poll_delay).sum();
+        assert!(ramp < POLL_INTERVAL, "{ramp:?}");
+        assert!((0..4).all(|poll| term_poll_delay(poll) <= term_poll_delay(poll + 1)));
+        assert_eq!(term_poll_delay(4), POLL_INTERVAL);
+        assert_eq!(term_poll_delay(1000), POLL_INTERVAL);
     }
 
     #[test]

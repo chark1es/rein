@@ -152,7 +152,7 @@ fn origin_remote(repo: &Path) -> Result<String, String> {
 /// The remote's default branch, asked of the remote itself; when it does not
 /// say (some servers do not), the `refs/remotes/<remote>/HEAD` a clone left.
 fn origin_default_branch(repo: &Path, remote: &str) -> Result<String, String> {
-    let listed = git::run_fetch(
+    let listed = git::run_network_read(
         repo,
         &["ls-remote", "--symref", "--", remote, "HEAD"],
         FETCH_TIMEOUT,
@@ -218,7 +218,7 @@ pub fn resolve_origin_base_on(repo: &Path, branch: Option<&str>) -> Result<Origi
     }
     let tracking = format!("refs/remotes/{remote}/{branch}");
     fetch_coalesced(repo, &remote, &branch, || {
-        git::run_fetch(
+        git::run_network_read(
             repo,
             &[
                 "fetch",
@@ -2023,13 +2023,14 @@ fn clean_failed_add(
 /// (t3code #25700), so a run that found it held is tried again shortly.
 fn init_submodules(dest: &Path, mode: rein_protocol::WorktreeSubmodules) -> Result<String, String> {
     let args = submodule_args(dest, mode);
+    let default_ssh = git::uses_default_ssh(dest);
     git::run_write_command(
         || {
-            let mut command = git::network_command(dest, true);
+            let mut command = git::network_command(dest, true, default_ssh);
             command.args(&args);
             command
         },
-        git::lock_failure,
+        git::failed_on_lock,
         CREATE_TIMEOUT,
     )
     .and_then(git::into_text)
