@@ -780,11 +780,7 @@ describe("terminal controller query replies", () => {
         return () => readyListeners.delete(listener);
       },
       request: async (body: Record<string, unknown>) => {
-        if (
-          body.type === "terminal_attach" &&
-          link.attach &&
-          link.types().includes("terminal_attach")
-        ) {
+        if (body.type === "terminal_attach" && link.attach) {
           requests.push(body);
           return link.attach(body);
         }
@@ -987,21 +983,16 @@ describe("terminal controller query replies", () => {
 
     it("recovers the known id if the socket drops during the first attach", async () => {
       const { client, link } = linkedClient([]);
-      const request = client.request.bind(client);
-      let first = true;
-      vi.spyOn(client, "request").mockImplementation((body) => {
-        if (body.type === "terminal_attach" && first) {
-          first = false;
-          link.drop();
-          return Promise.reject(new Error("socket closed"));
-        }
-        return request(body);
-      });
+      link.attach = () => {
+        link.attach = null;
+        link.drop();
+        throw new Error("socket closed");
+      };
       const { controller } = await startController([], 0, { client });
       expect(controller.currentStatus.phase).toBe("reconnecting");
       link.hello();
       await flush();
-      expect(link.types()).toEqual(["terminal_open", "terminal_attach"]);
+      expect(link.types()).toEqual(["terminal_open", "terminal_attach", "terminal_attach"]);
       expect(controller.currentStatus.phase).toBe("attached");
       controller.dispose();
     });
@@ -1070,6 +1061,30 @@ describe("terminal controller query replies", () => {
       await flush();
       term.input("a");
       expect(sent.map((frame) => frame.streamId)).toEqual([9]);
+      controller.dispose();
+    });
+
+    it("keeps early output on the new stream and ignores the old stream", async () => {
+      const { controller, term, link } = await startLinked([]);
+      link.attach = () => ({
+        terminal: { ...TERMINAL_INFO, stream_id: 9 },
+        snapshot: "snapshot",
+        start_seq: 1,
+      });
+      link.drop();
+      link.hello();
+      pushOutput(link.binary, 2, "stale");
+      link.binary.handler?.(
+        encodeBinaryFrame({
+          kind: BinaryKind.PtyOutput,
+          streamId: 9,
+          seq: 2,
+          payload: new TextEncoder().encode("fresh"),
+        }).slice().buffer as ArrayBuffer,
+      );
+      await flush();
+      expect(term.written.slice(-2)).toEqual(["snapshot", "fresh"]);
+      expect(term.written).not.toContain("stale");
       controller.dispose();
     });
 
