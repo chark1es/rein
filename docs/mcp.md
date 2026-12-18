@@ -48,7 +48,7 @@ the adapter:
 
 | Harness | Delivery |
 | --- | --- |
-| Claude Code | `--mcp-config <0600 tempfile> --strict-mcp-config`, server name `rein` |
+| Claude Code | `--mcp-config <0600 tempfile> --strict-mcp-config`, server name `rein` (see below) |
 | Codex | per-thread `mcp_servers.rein` config with `http_headers.Authorization` |
 | OpenCode | `PUT /api/experimental/mcp/rein` management API |
 | Antigravity | ACP `mcpServers` over HTTP when advertised, `mcp-remote` stdio otherwise |
@@ -501,3 +501,24 @@ and subagents until they are stopped, so a thread waiting only on those offers n
   ```text
   cargo test -p rein-daemon --test e2e_mcp -- --ignored --nocapture
   ```
+
+## Claude Code's MCP config file
+
+Claude Code reads its MCP servers from a temporary file that contains the hub's bearer token.
+rein removes the file when the session ends. On Linux and macOS, rein uses a `0600` file in
+`rein-claude-<uid>`, a `0700` folder in the system temp folder. On Windows, rein checks that
+your account owns `%TEMP%\rein-claude` and restricts access to your account.
+
+If rein cannot verify or write the folder, it logs a warning and creates the file directly in
+the system temp folder. On Windows, the file then inherits the permissions of `%TEMP%`. Use a
+private temp folder, especially if you sometimes run rein as administrator.
+
+After a crash, the next session can clean up old copies. At most once an hour, rein checks both
+locations for regular `rein-claude-mcp-*.json` files at least a day old that you own. Windows
+checks the individual account SID and skips files and folders owned by a group such as
+Administrators. Claude reads this file once at startup, so a running session no longer needs
+a day-old copy.
+
+When rein resumes a Claude conversation it sets `MCP_CONNECTION_NONBLOCKING=0` (unless you set it
+yourself), so the first request waits for rein's tools instead of telling the model they
+disconnected. A fresh session keeps the CLI's default.

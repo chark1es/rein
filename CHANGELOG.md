@@ -82,6 +82,13 @@ All notable changes to rein are recorded here. The format follows
   link that arrives while the app is in the background waits until you look at it, and release
   builds refuse daemon-and-token links. See
   [docs/mobile.md](docs/mobile.md) (ADR-230).
+- **Windows CI no longer fails at random on the resource-limit tests.** The CPU cap test
+  measured the worker's whole life, including the burst Windows allows a new job before it
+  enforces the cap, so it sometimes read 0.34 cores for a 0.25-core cap. It now measures a
+  two-second window after that burst, inside a 1-core parent so a broken cap reads 0.5 or more.
+  The Playwright test starts Chrome once with no limits before the run inside a thread's jobs, so
+  a cold Chrome start on a fresh runner no longer hits a 15 s launch timeout; it now prints how
+  long each step took.
 - **Codex turns stop showing Working when the app-server exits.** rein reports the exit and
   starts a fresh process for your next message. A reconnect or a stray line from a launcher
   no longer marks the turn failed. Approvals disappear when Codex resolves them, and unfinished
@@ -108,6 +115,20 @@ All notable changes to rein are recorded here. The format follows
 - **Computer names stick after a refresh or reconnect.** The hosts menu and Settings keep the
   name you saved while rein-connect catches up. You can also clear a computer's name in
   Settings → Devices to use its host name again.
+- **Claude turns no longer stay Working on a frame rein could not read, and Claude's API errors say
+  what happened.** A gateway's `null` or fractional token counts, or a reply cut in the middle of
+  an emoji, no longer lose the line; a turn whose result still cannot be read ends as failed
+  instead of running forever. Text a shell wrapper prints to Claude's output is ignored rather
+  than shown as an error (100 such lines in a row end the session with one message). An MCP
+  server's question rein cannot show is cancelled, so the tool that asked does not wait forever.
+  An expired Claude login says to sign in to Claude on that computer, a failed turn shows the
+  reason Claude gave, and a CLIProxyAPI cooldown ("All credentials … are cooling down (reset
+  after 1h2m3s)") or other terminal 429 pauses the thread until the reset. A successful Claude
+  retry clears the earlier limit, so the thread can continue. A plan
+  window used up while extra usage pays for the turn no longer pauses it. Resumed sessions wait for
+  rein's tools to connect before the first request. rein prefers a private folder for the MCP
+  config and removes day-old copies you own. On Windows, an administrator-owned folder no
+  longer blocks startup, and cleanup skips files owned by a group.
 - **A terminal keeps working after the connection drops.** It used to freeze silently: no output,
   and typing went nowhere. Now it stays on screen with a quiet "Reconnecting" line and picks up
   where the shell is when the connection returns, sized to your window again. If the terminal
