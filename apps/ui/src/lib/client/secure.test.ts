@@ -1708,23 +1708,41 @@ describe("secure transport failures that name a reason", () => {
     await withSockets(async () => {
       let mints = 0;
       const { frames } = start({
-        remote: remote([{ kind: "relay", endpoint: "relay" }], "test.clear"),
+        remote: remote(
+          [
+            { kind: "direct", endpoint: "ws://192.168.1.20:47810/secure" },
+            { kind: "relay", endpoint: "relay" },
+          ],
+          "test.clear",
+        ),
         mintRelayUrl: async () => {
           mints += 1;
           return `wss://relay.invalid/relay?${mints}`;
         },
       });
-      await waitFor(() => FakeSocket.instances.length === 1);
+      await waitFor(() => FakeSocket.instances.length === 2);
       const core = cores[0] as FakeCore;
-      const first = FakeSocket.instances[0] as FakeSocket;
+      const first = FakeSocket.instances.find((socket) =>
+        socket.url.startsWith("wss:"),
+      ) as FakeSocket;
       first.accept();
       (core.callbacks.ticket as (token: string) => void)("22".repeat(32));
+      // Keep a direct candidate so the engine still owns the retry. Name
+      // the relay as last active so a stale failure would reach the client.
+      (core.callbacks.status as (json: string) => void)(
+        JSON.stringify({
+          state: "online",
+          active: { kind: "relay", endpoint: "relay" },
+          candidates: [],
+        }),
+      );
       first.onmessage?.({
         data: JSON.stringify({ type: "error", error: { code: "daemon_offline", message: "x" } }),
       });
-      (core.callbacks.redial as (index: number) => void)(0);
-      await waitFor(() => FakeSocket.instances.length === 2);
-      (FakeSocket.instances[1] as FakeSocket).accept();
+      expect(frames).toEqual([]);
+      (core.callbacks.redial as (index: number) => void)(1);
+      await waitFor(() => FakeSocket.instances.length === 3);
+      (FakeSocket.instances[2] as FakeSocket).accept();
       (core.callbacks.status as (json: string) => void)(status("offline", "grace"));
       await flush();
       expect(frames[0]?.error?.kind).toBe("noSecurePath");
