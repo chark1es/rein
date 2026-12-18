@@ -80,9 +80,14 @@ All notable changes to rein are recorded here. The format follows
   when idle. A turn that ends takes its own open cards with it (the agent is told no, so it is not
   left waiting; a Claude background subagent's card stays up while it runs), and tool calls the turn
   still showed as running are shown stopped, after a daemon restart too; a late update never brings
-  the spinner back. If rein itself hits an internal error while running a turn, the turn ends as failed with a
-  note to send again, instead of showing Working for good. Live events can no longer reach a client
-  out of order after a rewind falls back to a handoff or a conversation is imported (ADR-196).
+  the spinner back. If rein itself hits an internal error while running a turn, the turn ends as
+  failed with a note to send again, instead of showing Working for good. Live events can no longer
+  reach a client out of order after a rewind falls back to a handoff or a conversation is imported
+  (ADR-196).
+- **Codex turns stop showing Working when the app-server exits.** rein reports the exit and
+  starts a fresh process for your next message. A reconnect or a stray line from a launcher
+  no longer marks the turn failed. Approvals disappear when Codex resolves them, and unfinished
+  tools stop showing Running when the turn ends.
 - **The model picker stays open after you choose a model.** You can adjust reasoning or speed
   right away, or try another model. If you choose several in quick succession, rein keeps your
   last choice and waits for the computer to accept it before applying your reasoning or speed

@@ -62,9 +62,11 @@ impl<R: AsyncRead + Unpin> Lines<R> {
                 "agent output exceeded Rein's frame memory limit",
             ));
         }
-        String::from_utf8(bytes)
-            .map(Some)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        // Keep the allocation for ordinary frames. One invalid byte should
+        // not discard the rest of a worker's replies.
+        Ok(Some(String::from_utf8(bytes).unwrap_or_else(|error| {
+            String::from_utf8_lossy(error.as_bytes()).into_owned()
+        })))
     }
 }
 
@@ -83,6 +85,13 @@ mod tests {
             last = line;
         }
         assert_eq!(last, "last");
+    }
+
+    #[tokio::test]
+    async fn invalid_utf8_does_not_end_the_protocol_stream() {
+        let mut lines = Lines::protocol(&b"a\xffb\nnext\n"[..], Default::default());
+        assert_eq!(lines.next_line().await.unwrap().unwrap(), "a�b");
+        assert_eq!(lines.next_line().await.unwrap().unwrap(), "next");
     }
 
     #[tokio::test]

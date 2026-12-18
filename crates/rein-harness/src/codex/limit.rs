@@ -12,26 +12,28 @@ use serde_json::Value;
 
 use crate::{LimitSignal, parse_reset_time as parse_text_reset_time};
 
-/// Detects a provider limit in a Codex error message.
-///
-/// Codex's transport errors often read `429 Too Many Requests` without the
-/// word "limit"; those are still capacity limits. Everything else delegates to
-/// the shared tolerant message parser so both adapters agree on what pauses a
-/// thread (ADR-004).
-pub fn detect_limit(text: &str, now: DateTime<Utc>) -> Option<LimitSignal> {
+pub(super) fn has_word(text: &str, word: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|part| part == word)
+}
+
+/// A terminal provider error can identify quota exhaustion even if the
+/// message says only that retries ran out. A number in prose cannot.
+pub(super) fn detect_limit(text: &str, info: &Value, now: DateTime<Utc>) -> Option<LimitSignal> {
+    // Unknown codes still need evidence in the provider's message.
+    let structured = info == "usageLimitExceeded"
+        || info["responseTooManyFailedAttempts"]["httpStatusCode"] == 429;
     let lower = text.to_ascii_lowercase();
-    if lower.trim().is_empty() {
+    let too_many = lower.contains("too many requests") && has_word(&lower, "429");
+    // The shared prose parser treats any 429 substring as a hard stop.
+    // Still recognize explicit quota wording, and parse dates from the original.
+    if !structured && !too_many && crate::detect_limit(&lower.replace("429", " "), now).is_none() {
         return None;
     }
-
-    if lower.contains("too many requests") || lower.contains("429") {
-        return Some(LimitSignal {
-            reset_at: parse_reset_time(&Value::String(text.to_string()), now),
-            message: truncate(text.trim(), 240),
-        });
-    }
-
-    crate::detect_limit(text, now)
+    Some(LimitSignal {
+        reset_at: parse_text_reset_time(text, now),
+        message: truncate(text.trim(), 240),
+    })
 }
 
 /// Extracts a reset time from a Codex `resetsAt` value.
@@ -205,7 +207,8 @@ mod tests {
 
     #[test]
     fn recognizes_429_transport_errors() {
-        let signal = detect_limit("stream error: 429 Too Many Requests", now()).expect("limit");
+        let signal = detect_limit("stream error: 429 Too Many Requests", &Value::Null, now())
+            .expect("limit");
         assert!(signal.reset_at.is_none());
     }
 }
