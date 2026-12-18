@@ -599,6 +599,9 @@ pub async fn bootstrap(app: AppHandle) {
     };
 
     let url = ui_url(&app, &view, &endpoint);
+    // A page whose process dies is reloaded at this URL (ADR-220).
+    app.state::<crate::renderer::RendererState>()
+        .set_boot_url(url.clone());
     if let Err(error) = view.navigate(url) {
         diagnostics::warn(&format!(
             "could not load the UI at the daemon endpoint: {error}"

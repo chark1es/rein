@@ -789,5 +789,9 @@
     "open": "Abrir Ajustes → Harnesses",
     "stillOutdated": "{{harness}} todavía necesita una actualización",
     "lost": "Se perdió el seguimiento de {{harness}}"
+  },
+  "localDaemon": {
+    "newerDataTitle": "rein no puede iniciarse en este equipo",
+    "newerDataBody": "Sus datos los guardó una versión más reciente de rein. Vuelve a instalar esa versión u otra más reciente y abre rein de nuevo."
   }
 }
