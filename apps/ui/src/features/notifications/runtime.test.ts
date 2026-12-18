@@ -547,6 +547,33 @@ describe("notification runtime wiring", () => {
     expect(h.shown.map((message) => message.body)).toEqual(["Finished: the turn is done."]);
   });
 
+  it("forgets a list-only failure when the next refreshed list reveals a new turn", async () => {
+    vi.useFakeTimers();
+    const h = harness({
+      threads: { [THREAD]: threadSummary(THREAD, { active_turn_id: "turn_1" }) },
+    });
+    h.runtime.start();
+    const refreshAfterGap = (lastSyncAt: number, summary: ThreadSummary) => {
+      h.updateState({ connection: connection("degraded") });
+      h.updateState({ connection: connection("online") });
+      h.updateState({ lastSyncAt, threads: { [THREAD]: summary } });
+    };
+
+    refreshAfterGap(
+      2,
+      threadSummary(THREAD, { tab: "done", agent_state: "error", needs_attention: true }),
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.shown).toHaveLength(1);
+
+    refreshAfterGap(3, threadSummary(THREAD, { active_turn_id: "turn_2" }));
+    h.emit(turnCompleted(THREAD, "completed", "turn_2"));
+    h.emit(threadUpserted(threadSummary(THREAD, { tab: "done", agent_state: "done" })));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.shown).toHaveLength(2);
+    expect(h.shown[1]?.body).toBe("Finished: the turn is done.");
+  });
+
   it("stays quiet for saved history at startup or after the journal changes", async () => {
     vi.useFakeTimers();
     const h = harness({ connected: false });

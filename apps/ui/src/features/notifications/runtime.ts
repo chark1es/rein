@@ -780,6 +780,11 @@ export class NotificationRuntime {
       if (splitThreadId(id).machine !== key) continue;
       const previous = this.streamed.get(id) ?? this.listed.get(id);
       if (!previous) continue;
+      // A skipped replay can hide turn_started. Its replacement list is
+      // then the first evidence that the old turn's alert no longer applies.
+      if (summary.active_turn_id && summary.active_turn_id !== previous.active_turn_id) {
+        this.memory.startTurn(id);
+      }
       this.streamed.set(id, baselineOf(summary));
       if (summary.parent_thread_id || summary.side_chat_of) continue;
       if (summary.agent_state === "awaiting_approval") {
