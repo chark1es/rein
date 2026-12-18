@@ -661,6 +661,30 @@ impl CodexParser {
                 usage: usage.clone(),
             });
         }
+        // Codex can omit item/completed, even on a successful turn. A
+        // missing result is never evidence that the command succeeded.
+        let completed_at = Utc::now();
+        for (tool_call_id, meta) in self.tool_calls.drain() {
+            events.push(HarnessEvent::ToolCall {
+                tool_call: ToolCall {
+                    tool_call_id,
+                    name: meta.name,
+                    status: ToolCallStatus::Failed,
+                    summary: meta.summary,
+                    input: meta.input,
+                    output: Some(if status == TurnStatus::Interrupted {
+                        "Interrupted".into()
+                    } else {
+                        "Codex ended the turn without reporting a tool result".into()
+                    }),
+                    started_at: meta.started_at,
+                    completed_at: Some(completed_at),
+                    stats: None,
+                    is_command: None,
+                    mcp_app: None,
+                },
+            });
+        }
         events.push(HarnessEvent::TurnCompleted { status, usage });
 
         self.limit_seen = false;
@@ -1608,6 +1632,50 @@ mod retry_tests {
                     "{frame}"
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tool_tests {
+    use super::*;
+    #[test]
+    fn a_turn_closes_only_its_unfinished_tools() {
+        for status in ["completed", "interrupted", "failed"] {
+            let mut parser = CodexParser::new();
+            let item = json!({"type":"commandExecution","id":"cmd","command":"pwd"});
+            let started =
+                parser.push_value(&json!({"method":"item/started","params":{"item":item}}));
+            let Some(HarnessEvent::ToolCall { tool_call: open }) = started.first() else {
+                panic!()
+            };
+            for method in ["item/started", "item/completed"] {
+                parser.push_value(
+                    &json!({"method":method,"params":{"item":{"type":"webSearch","id":"done"}}}),
+                );
+            }
+            let events = parser.push_value(
+                &json!({"method":"turn/completed","params":{"turn":{"status":status}}}),
+            );
+            let tools: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    HarnessEvent::ToolCall { tool_call } => Some(tool_call),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(tools.len(), 1);
+            let closed = tools[0];
+            assert_eq!(closed.tool_call_id, "cmd");
+            assert_eq!(closed.started_at, open.started_at);
+            assert_eq!(closed.input, open.input);
+            assert_eq!(closed.status, ToolCallStatus::Failed);
+            assert!(closed.completed_at.is_some());
+            assert!(matches!(
+                events.last(),
+                Some(HarnessEvent::TurnCompleted { .. })
+            ));
+            assert!(parser.tool_calls.is_empty());
         }
     }
 }
