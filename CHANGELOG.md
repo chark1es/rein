@@ -84,6 +84,10 @@ All notable changes to rein are recorded here. The format follows
   it opens, saving it keeps CRLF instead of rewriting every line as LF (even after you save it down
   to one line and undo that), and an agent's edits to it reload into the open tab again. A file
   with mixed endings is saved byte for byte until you change it.
+- **Codex turns stop showing Working when the app-server exits.** rein reports the exit and
+  starts a fresh process for your next message. A reconnect or a stray line from a launcher
+  no longer marks the turn failed. Approvals disappear when Codex resolves them, and unfinished
+  tools stop showing Running when the turn ends.
 - **The model picker stays open after you choose a model.** You can adjust reasoning or speed
   right away, or try another model. If you choose several in quick succession, rein keeps your
   last choice and waits for the computer to accept it before applying your reasoning or speed
