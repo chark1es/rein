@@ -571,9 +571,8 @@ fn glob_matches(tokens: &[GlobToken], text: &[char]) -> bool {
 /// the first reads. Without the placeholder, "every required check passed"
 /// would be true while one has not even started.
 ///
-/// A glob rule this matcher cannot evaluate makes every reported check gate
-/// the merge, so a rule that cannot be read never lets the PR pass early. A
-/// rule the forge itself would not compile gates nothing, as on the forge.
+/// An unsupported glob keeps its own pending row even when every reported
+/// check passes. A rule the forge itself would not compile gates nothing.
 pub fn mark_required(
     checks: &mut Vec<rein_protocol::ForgeCheck>,
     rules: &[String],
@@ -588,8 +587,10 @@ pub fn mark_required(
         };
         match pattern {
             RequiredPattern::Invalid => {}
-            RequiredPattern::Unsupported => unsupported = true,
-            pattern => compiled.push((rule, pattern)),
+            pattern => {
+                unsupported |= matches!(pattern, RequiredPattern::Unsupported);
+                compiled.push((rule, pattern));
+            }
         }
     }
     for check in checks.iter_mut() {
