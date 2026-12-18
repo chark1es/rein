@@ -46,6 +46,7 @@ pub mod cli;
 pub(crate) mod coalesce;
 pub mod computer_name;
 pub mod config;
+pub mod data_compat;
 pub mod daemon;
 pub mod devices;
 pub mod doctor;

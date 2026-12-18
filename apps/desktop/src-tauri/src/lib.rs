@@ -226,6 +226,7 @@ pub fn run() {
         .invoke_handler(main_view::only_main(tauri::generate_handler![
             commands::daemon_endpoints,
             commands::own_daemon,
+            daemon::daemon_state,
             commands::open_external,
             preview::preview_capabilities,
             preview::preview_prepare,

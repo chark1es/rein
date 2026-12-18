@@ -50,5 +50,14 @@ async fn async_main() -> anyhow::Result<()> {
     if ended > 0 {
         tracing::info!(ended, "ended child processes still running at exit");
     }
+    // Data a newer rein wrote: starting again cannot help, and the code says
+    // so to whatever started this daemon (ADR-220).
+    if let Err(error) = &result
+        && let Some(code) = rein_daemon::data_compat::exit_code(error)
+    {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "Error: {error:#}");
+        std::process::exit(code);
+    }
     result
 }
