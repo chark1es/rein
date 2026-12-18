@@ -2049,9 +2049,21 @@ impl WatchedPr {
             } else {
                 previous_failure_seen
             };
-            let events = events_between(&previous, &snapshot, viewer, prior_failure);
+            // A read that lists no checks for a commit that had some is not
+            // news: checks do not vanish from a commit. Taking it as the new
+            // baseline would wake "checks finished" now and replay every
+            // failure as new on the next full read, so the checks this
+            // watcher already knows stay its baseline.
+            let mut seen = snapshot.clone();
+            let mut failure_now = failure_now;
+            if !new_head && seen.checks.total == 0 && previous.checks.total > 0 {
+                seen.checks = previous.checks.clone();
+                failure_now = previous_failure_seen;
+            }
+            let events = events_between(&previous, &seen, viewer, prior_failure);
+            let message = (!events.is_empty()).then(|| wake_message(&events, &seen));
             watch.failure_seen = failure_now;
-            watch.baseline = Some(snapshot.clone());
+            watch.baseline = Some(seen);
             if events.is_empty() {
                 if terminal {
                     // Already merged or closed when this watcher last looked:
@@ -2073,7 +2085,7 @@ impl WatchedPr {
             // terminal one. `poll_once` removes it after a delivered wake.
             wakes.push(Wake {
                 thread_id: ThreadId::new(thread.clone()),
-                message: wake_message(&events, &snapshot),
+                message: message.unwrap_or_default(),
                 ends_watch: terminal || last_comment,
                 generation: watch.generation,
                 previous,
@@ -2203,7 +2215,11 @@ fn events_between(
         events.push(WatchEvent::RequiredChecksPassed { url: url.clone() });
     }
 
-    if prior_failure && previous.checks.pending > 0 && next.checks.pending == 0 {
+    if prior_failure
+        && previous.checks.pending > 0
+        && next.checks.pending == 0
+        && next.checks.total > 0
+    {
         events.push(WatchEvent::ChecksFinishedAfterFailure {
             passed: next.checks.passed,
             failed: next.checks.failed,
@@ -3966,6 +3982,100 @@ mod tests {
                 ],
             );
         });
+        service.poll_once().await;
+        assert!(sink.wakes().is_empty(), "{:?}", sink.wakes());
+    }
+
+    #[tokio::test]
+    async fn a_read_with_no_checks_does_not_replay_a_known_failure() {
+        let (service, source, sink) = service().await;
+        let thread_id = thread("th_empty_read");
+        watched(&service, &sink, &thread_id).await;
+
+        let failed = || {
+            checks(
+                "sha-1",
+                vec![check(
+                    "build",
+                    ForgeCheckStatus::Failure,
+                    Some(true),
+                    Some(3),
+                )],
+            )
+        };
+        source.set(|state| state.checks = failed());
+        service.poll_once().await;
+        assert_eq!(sink.wakes().len(), 1);
+
+        // One read lists nothing for the same commit, then the next lists the
+        // same failure again. The agent heard about it once.
+        source.set(|state| state.checks = checks("sha-1", Vec::new()));
+        service.poll_once().await;
+        source.set(|state| state.checks = failed());
+        service.poll_once().await;
+        let wakes = sink.wakes();
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+    }
+
+    #[tokio::test]
+    async fn a_read_with_no_checks_does_not_say_the_checks_finished() {
+        let (service, source, sink) = service().await;
+        let thread_id = thread("th_empty_finish");
+        source.set(|state| {
+            state.checks = checks(
+                "sha-1",
+                vec![
+                    check("build", ForgeCheckStatus::Failure, Some(true), Some(3)),
+                    check("test", ForgeCheckStatus::InProgress, Some(true), None),
+                ],
+            );
+        });
+        watched(&service, &sink, &thread_id).await;
+
+        // `test` is still running; a read that lists nothing must not read as
+        // "the other checks finished".
+        source.set(|state| state.checks = checks("sha-1", Vec::new()));
+        service.poll_once().await;
+        assert!(sink.wakes().is_empty(), "{:?}", sink.wakes());
+
+        // When `test` really finishes, that is the one wake.
+        source.set(|state| {
+            state.checks = checks(
+                "sha-1",
+                vec![
+                    check("build", ForgeCheckStatus::Failure, Some(true), Some(3)),
+                    check("test", ForgeCheckStatus::Success, Some(true), Some(5)),
+                ],
+            );
+        });
+        service.poll_once().await;
+        let wakes = sink.wakes();
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        assert!(wakes[0].1.contains("other checks"), "{wakes:?}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_read_keeps_the_baseline_and_wakes_nothing() {
+        let (service, source, sink) = service().await;
+        let thread_id = thread("th_failed_read");
+        source.set(|state| {
+            state.checks = checks(
+                "sha-1",
+                vec![
+                    check("build", ForgeCheckStatus::Failure, Some(true), Some(3)),
+                    check("test", ForgeCheckStatus::InProgress, Some(true), None),
+                ],
+            );
+        });
+        watched(&service, &sink, &thread_id).await;
+
+        // A forge read that failed (rein-forge now fails a partial check
+        // list) changes nothing and wakes nobody.
+        source.set(|state| {
+            state.error = Some(PrSourceError::Other("the forge returned HTTP 502".into()));
+        });
+        service.poll_once().await;
+        source.set(|state| state.error = None);
         service.poll_once().await;
         assert!(sink.wakes().is_empty(), "{:?}", sink.wakes());
     }

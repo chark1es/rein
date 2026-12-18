@@ -289,15 +289,22 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
     }
 
     /// Every check run on a commit, following pages until `total_count`.
-    /// Any failed page fails the read: a partial list is not an answer.
+    /// Any failed page fails the read: a partial list is not an answer. A 404
+    /// for the first page (the commit is gone after a force-push) is no runs,
+    /// as it is for the combined status.
     async fn check_runs(&self, base: &str, sha: &str) -> Result<Vec<Value>> {
         let mut runs = Vec::new();
         for page in 1..=CHECK_RUN_PAGES {
-            let value = self
+            let value = match self
                 .get_json(&format!(
                     "{base}/commits/{sha}/check-runs?per_page=100&page={page}"
                 ))
-                .await?;
+                .await
+            {
+                Ok(value) => value,
+                Err(ForgeError::NotFound(_)) if page == 1 => break,
+                Err(error) => return Err(error),
+            };
             let batch = value["check_runs"].as_array().ok_or_else(|| {
                 ForgeError::Parse("GitHub returned no check_runs collection".into())
             })?;

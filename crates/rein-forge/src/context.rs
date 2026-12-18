@@ -189,7 +189,13 @@ pub fn pr_context_for_agent(
 }
 
 fn check_line(check: &rein_protocol::ForgeCheck) -> String {
-    let status = check_status_label(check.status);
+    // A required check the forge has not reported yet has not started: "queued"
+    // would suggest it is waiting for a runner.
+    let status = if check.expected == Some(true) {
+        "required, not reported yet"
+    } else {
+        check_status_label(check.status)
+    };
     let mut line = format!("`{}` — {status}", check.name);
     if let Some(description) = check.description.as_deref().filter(|text| !text.is_empty()) {
         line.push_str(" — ");
@@ -411,6 +417,27 @@ mod tests {
         assert!(text.contains("### Failing"));
         assert!(text.contains("ci/test"));
         assert!(!text.contains("ci/lint"));
+    }
+
+    #[test]
+    fn a_required_check_that_has_not_reported_says_so() {
+        let mut checks = checks();
+        checks.checks.push(ForgeCheck {
+            name: "deploy".into(),
+            status: ForgeCheckStatus::Queued,
+            details_url: None,
+            description: None,
+            started_at: None,
+            completed_at: None,
+            duration_ms: None,
+            required: Some(true),
+            expected: Some(true),
+        });
+        let text = pr_context_for_agent(&pr(), &[], &checks);
+        assert!(
+            text.contains("`deploy` — required, not reported yet"),
+            "{text}"
+        );
     }
 
     #[test]
