@@ -14427,3 +14427,70 @@ into a WSL computer were not translated.
 - `reind --bind <addr> service install` writes the chosen `REIN_BIND` (and legacy `H4RN_BIND`) into
   the systemd unit and preserves an existing unit's bind when `--bind` is omitted, so `reind update`
   and ADR-095 remote updates probe and restart the right port automatically.
+
+## ADR-194: Git that stops cleanly, explains locks, and talks to remotes safely
+
+**Status:** Accepted (2026-12-17). Extends ADR-099 (child process trees), ADR-125 (bounded helper
+processes) and ADR-147 (project worktree options). Ports t3code #26601, #11340, #57500, #19411,
+#25700, #17707 and #22759.
+
+**Problem.** A git that outlived its deadline was killed with SIGKILL at once. git removes its
+`index.lock`, `config.lock`, ref locks and temporary packs in its SIGTERM handler, so a slow commit
+hook or LFS smudge left a lock behind and every later git in the repository failed until someone
+deleted it. A held lock reached the person as raw git output. Network git in worktree creation had
+no stall limit, could sit at an ssh prompt until its deadline, raced other fetches for the same
+remote-tracking ref, and parallel creates collided on `.git/config.lock`. Every git spawn on
+Windows went through Git for Windows' launcher (two processes per call) and on macOS through the
+xcrun shim.
+
+### Decision
+
+1. **SIGTERM, then SIGKILL.** `ChildTree::kill` (every `run_bounded` deadline) sends SIGTERM and
+   SIGCONT to the tree's process group, waits up to one second for the leader to exit without
+   reaping it (`waitid(WNOWAIT)`), then SIGKILLs the group and reaps. The group id stays reserved
+   by the unreaped leader, so the final kill still reaches helpers that ignored SIGTERM and never
+   another group. The tree stays registered during the grace, so a daemon shutdown still ends it.
+   Windows keeps ending the job at once. The shutdown path and the read-only diff watchdog keep
+   SIGKILL.
+2. **Locks are recognised, waited out briefly, and reported.** `git::lock_failure` reads
+   `Unable to create '<path>.lock': File exists`, `could not lock config file <path>: File exists`,
+   `cannot lock ref '<ref>': is at … but expected …` and git 2.53's `fetching ref <ref> failed:
+   incorrect old value provided`; `remote:` lines, permission errors and ref name clashes are not
+   locks. `git add`, `git commit`, `git push` and `git submodule update` retry up to five times,
+   100 ms apart, inside their own deadline. A lock still held becomes
+   `GitActionError::Locked { path }` (protocol code `conflict`, message "Another git process is
+   using this repository: <path> is locked …"). For commands that run hooks only git's first line
+   counts (`leading_lock_failure`), so a hook's own lock trouble stays the hook's failure. rein
+   never deletes a lock. No protocol change: the message is the daemon's, as for every git error.
+3. **One network command.** `git::network_command` adds `http.lowSpeedLimit=1000` /
+   `http.lowSpeedTime=30`, an empty `GIT_ASKPASS` (git asks credential helpers but never falls back
+   to `core.askPass` or `SSH_ASKPASS`, and with `GIT_TERMINAL_PROMPT=0` fails at once),
+   `SSH_ASKPASS_REQUIRE=never`, and `GIT_SSH_COMMAND=ssh -o BatchMode=yes -o ConnectTimeout=10`
+   unless `GIT_SSH_COMMAND`, `GIT_SSH` or the repository's `core.sshCommand` names another ssh.
+   `ls-remote`, the origin fetch, the dry-run and real push, and the submodule checkout use it. A
+   fetch (and `ls-remote`) that lost a ref race or whose HTTP transfer stalled or dropped
+   (`RPC failed; curl …`, `Operation too slow`) runs once more without the stall limit; a push
+   does the same for a stalled transfer.
+4. **One fetch per branch at a time.** Start-from-origin fetches are serialised per (common git
+   dir, remote, branch). A create that waited while that fetch was in flight reuses its success;
+   a failure is never shared.
+5. **The real git binary.** `git::program()` resolves once and re-resolves only when the cached
+   file disappears. On Windows, a `PATH` git at `<Git>\cmd\git.exe` or `<Git>\bin\git.exe` is
+   replaced by the first existing `<Git>\{ucrt64,clangarm64,mingw64,mingw32}\bin\git.exe`, unless
+   `MSYSTEM` is set (the real binary adds its folders to `PATH` for hooks, `sh`, ssh and credential
+   helpers only without it). On macOS a `PATH` git of `/usr/bin/git` is replaced by
+   `xcrun --find git` (bounded to 5 s). Other layouts and Linux keep `git`. The daemon's own git
+   calls in `worktrees::git`, `projects` and project cloning use it; agents and terminals keep
+   `PATH`.
+
+### Consequences
+
+- A timed-out tree lives up to one second longer. Windows still cannot let git clean up before the
+  job ends.
+- An ssh key with a passphrase needs an ssh agent for rein's fetches and pushes. A remote slower
+  than 1000 B/s for 30 s is retried once without the limit, so it still completes within the
+  deadline.
+- A commit or push blocked by a lock costs up to about half a second more before it reports.
+- Follow-ups: route `rein-memory` and the other crates' git calls through the resolved binary;
+  retry `git worktree add`/checkout on locks (owned by the worktree-removal work); a global cap on
+  concurrent git processes (t3code's permits) now that SIGTERM-first makes one safe.

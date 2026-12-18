@@ -306,6 +306,18 @@ whitespace inside its quoted field is replaced whole: no real URL contains raw
 whitespace, and splitting at it would leave the rest of the token in the
 message.
 
+### When another git is busy
+
+Agents run git in the same repository, so a commit or push can find a lock
+another git holds (`index.lock`, a ref, `.git/config`). rein tries again up to
+five times, 100 ms apart, then answers "Another git process is using this
+repository" with the lock git named (a `conflict` error). rein never deletes a
+lock: if no git is running, the lock was left behind and you can delete it.
+Only git's own refusal counts; a hook that fails because of a lock is reported
+as the hook's failure, with its output. A push never waits on a password or an
+ssh prompt and gives up on a stalled HTTPS transfer (see
+[worktrees.md](worktrees.md#network-git)).
+
 ## Pull request
 
 **Create pull request…** detects the forge remote from the workspace, then

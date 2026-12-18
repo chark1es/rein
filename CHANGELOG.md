@@ -74,6 +74,19 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Git no longer leaves lock files behind, and says when another git is busy.** When rein has to
+  stop a git command that ran too long (a slow commit hook, a stuck checkout), it now asks git to
+  stop first and gives it a second to clean up, so `index.lock` and similar files are no longer
+  left behind to break every later git in that repository. A commit or push that finds another
+  git (often an agent's) holding a lock waits briefly and tries again, then says "Another git
+  process is using this repository" and names the lock instead of showing raw git output. rein
+  never deletes a lock itself. Fetching, asking a remote for its default branch, pushing and
+  checking out submodules now give up on a stalled HTTPS transfer, never wait on a password or
+  host-key prompt over ssh (your own `core.sshCommand` or `GIT_SSH_COMMAND` is kept), retry once
+  when another fetch raced them, and share one fetch when several new worktrees start from origin
+  at once. On Windows rein runs Git for Windows' real `git.exe` instead of its launcher, and on
+  macOS it skips the `/usr/bin/git` xcrun shim, so each git call starts one process instead of
+  two (ADR-194).
 - **The model picker stays open after you choose a model.** You can adjust reasoning or speed
   right away, or try another model. If you choose several in quick succession, rein keeps your
   last choice and waits for the computer to accept it before applying your reasoning or speed
