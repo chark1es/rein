@@ -926,6 +926,10 @@ pub struct TurnControls {
     /// The first prompt is accepted and this turn still takes input.
     #[serde(default)]
     pub steer_ready: bool,
+    /// Row promoted into the active turn, so clients can retire it immediately.
+    #[serde(default)]
+    #[ts(optional)]
+    pub promoted: Option<crate::QueuedMessageId>,
 }
 
 /// A thread as projected for the list pane.

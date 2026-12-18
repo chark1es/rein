@@ -1836,8 +1836,11 @@ export function flushEvents(): void {
   // The summary only counts the queue; it never carries the rows, because a
   // full queue can be larger than a paired transport's frame.
   for (const { envelope, app } of batch) {
-    if ((app === null || app === client) && envelope.event.type === "thread_upserted") {
-      syncQueueWithSummary(envelope.event);
+    if (envelope.event.type !== "thread_upserted") continue;
+    if(app===null || app===client) syncQueueWithSummary(envelope.event);
+    else {
+      const key=clientKeys.get(app);
+      if(key!==undefined && background.get(key)?.client===app)syncQueueWithSummary(envelope.event,key);
     }
   }
 }
@@ -6097,7 +6100,8 @@ async function pumpOutbox(machine: MachineKey | null, threadId: ThreadId, steer=
             machine,
             threadId,
             entry.localId,
-            attempt.queuedId ? null : { sending: false, waiting: false },
+            attempt.queuedId && sliceFor(machine)?.queues[threadId]?.queued.some(row=>row.message_id===attempt.queuedId)
+            ? null : { sending: false, waiting: false, ...(attempt.queuedId?{queuedId:attempt.queuedId}:{}) },
           );
           release(entry);
           report(entry, "sent");
@@ -6547,7 +6551,11 @@ function applyQueue(
     const held = slice.queues[threadId];
     if (held && revision < held.revision) return null;
     if (revision < (slice.threads[threadId]?.queue_revision ?? 0)) return null;
-    return { queues: { ...slice.queues, [threadId]: { queued, total, revision } } };
+    const log=slice.logs[threadId];
+    const ids=new Set(queued.map(row=>row.message_id));
+    const pending=log?.pending.filter(row=>!row.queuedId || !ids.has(row.queuedId));
+    return { queues: { ...slice.queues, [threadId]: { queued, total, revision } },
+        ...(log && pending && pending.length!==log.pending.length?{logs:{...slice.logs,[threadId]:{...log,pending}}}:{}) };
   });
 }
 
@@ -6622,32 +6630,17 @@ export async function loadThreadQueue(threadId: ThreadId): Promise<void> {
  *
  * Exposed for tests; the live path calls it for each `thread_upserted`.
  */
-export function syncQueueWithSummary(summary: ThreadSummary): void {
-  const state = getState();
-  const held = state.queues[summary.thread_id];
-  // A summary the daemon wrote before the rows this client already holds is
-  // delayed, not news: applying its count would hide (or clear) a queue that
-  // has moved on, and end an edit of a row that still exists.
-  if (held && summary.queue_revision < held.revision) return;
-  if (summary.queued_count === 0) {
-    if (held && held.total === 0 && held.revision === summary.queue_revision) return;
-    setState({
-      ...state,
-      queues: {
-        ...state.queues,
-        [summary.thread_id]: {
-          queued: [],
-          total: 0,
-          revision: summary.queue_revision,
-        },
-      },
-    });
-    return;
+export function syncQueueWithSummary(summary: ThreadSummary,key:MachineKey|null=getState().focus):void {
+  const id=summary.thread_id;
+  const held=sliceFor(key)?.queues[id];
+  if(held && summary.queue_revision<held.revision)return;
+  if(held && held.revision===summary.queue_revision && held.total===summary.queued_count)return;
+  if(summary.queued_count===0){applyQueue(key,id,[],0,summary.queue_revision);return;}
+  const promoted=summary.turn_controls?.promoted;
+  if(promoted && held?.queued.some(row=>row.message_id===promoted)){
+    patchMachine(key,slice=>({queues:{...slice.queues,[id]:{...held,queued:held.queued.filter(row=>row.message_id!==promoted),total:held.total-1}}}));
   }
-  if (held && held.revision === summary.queue_revision && held.total === summary.queued_count) {
-    return;
-  }
-  void loadThreadQueue(summary.thread_id);
+  void loadThreadQueue(idOn(key,id));
 }
 
 export function editQueuedMessage(

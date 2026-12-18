@@ -2108,6 +2108,7 @@ struct ThreadRecord {
 }
 
 struct ActiveTurn {
+    queue_id: Option<QueuedMessageId>,
     turn_id: TurnId,
     /// The assistant message the provider's text is streaming into now.
     item_id: String,
@@ -4347,7 +4348,7 @@ impl ThreadRecord {
             limit: self.limit.clone(),
             rewind: self.rewind_method(),
             file_rewind: self.offers_file_rewind(),
-            queued_count: self.meta.queued.len() as u32,
+            queued_count: self.visible_queue_len(),
             queue_revision: self.queue_revision,
             active_turn_id: self.active.as_ref().map(|active| active.turn_id.clone()),
             steer: rein_harness::capabilities(self.meta.harness).steer,
@@ -4355,6 +4356,7 @@ impl ThreadRecord {
                 stopping: self.active.as_ref().is_some_and(|a|a.dispatch.stopping.load(Ordering::SeqCst)),
                 force_stop: self.active.as_ref().filter(|a|a.dispatch.stop_unresponsive.load(Ordering::SeqCst)).map(|a|format!("stop:{}",a.turn_id)),
                 steer_ready: self.steer_ready(),
+                promoted:self.active.as_ref().and_then(|a|a.queue_id.clone()),
                 queue_held: self.meta.restart.queue_held && !self.meta.queued.is_empty(),
             }),
             waits: self.waits.current().to_vec(),
@@ -4766,6 +4768,7 @@ impl ThreadRecord {
             grant,
         ));
         self.active = Some(ActiveTurn {
+            queue_id: None,
             turn_id: turn_id.clone(),
             item_id: item_id.clone(),
             text: String::new(),
@@ -4849,12 +4852,14 @@ impl ThreadRecord {
         if row.replaces_binding {
             self.replace_peer_binding(row.grant.as_ref());
         }
-        self.begin_turn_for_work(
+        let dispatch=self.begin_turn_for_work(
             at,
             queued_input(&row.message),
             row.ceiling,
             row.grant.clone(),
-        )
+        );
+        if let Some(active)=self.active.as_mut(){active.queue_id=Some(row.message.message_id.clone());}
+        dispatch
     }
 
     /// Whether rein pursues the thread's goal itself: active, on rein's loop.
@@ -5010,6 +5015,13 @@ impl ThreadRecord {
         self.live_session().is_some() && rein_harness::capabilities(self.meta.harness).steer &&
         self.active.as_ref().is_some_and(|active| active.dispatch.state()==DispatchState::Claimed && active.dispatch.write_accepted())
     }
+
+    // Keep the row in the projection until the adapter answers. Claimed
+    // messages are absent from the runnable queue and cannot be sent twice.
+    fn steering_rows(&self)->impl Iterator<Item=&QueuedClaim> {
+        self.meta.claimed.iter().filter(|claim|claim.from_queue && !claim.promoted && !self.meta.queued.iter().any(|entry|entry.message.message_id==claim.message.message.message_id))
+    }
+    fn visible_queue_len(&self)->u32{(self.meta.queued.len()+self.steering_rows().count()) as u32}
 
     fn note_queue_change(&mut self) {
         self.queue_revision = self.queue_revision.saturating_add(1);
@@ -11697,7 +11709,7 @@ impl ThreadManager {
         Ok(QueueUpdate {
             thread_id: thread_id.clone(),
             queued: stored_queue_page(&record, offset as usize),
-            total: record.meta.queued.len() as u32,
+            total: record.visible_queue_len(),
             revision: record.queue_revision,
             seq: 0,
         })
@@ -11959,6 +11971,7 @@ impl ThreadManager {
             // The text is in the turn now. A rewind that saw the claim in flight
             // may have queued the same row; it is delivered once, not twice.
             record.drop_queued_row(message_id);
+            record.note_queue_change();
             let mut domain = Vec::new();
             let released = self
                 .inner
@@ -18064,6 +18077,7 @@ impl Inner {
                     dispatch.set_prompt_item_id(item_id);
                 }
                 record.active = Some(ActiveTurn {
+            queue_id: None,
                     turn_id: parked.turn_id.clone(),
                     item_id: assistant_item_id(&parked.turn_id),
                     text: String::new(),
@@ -26076,7 +26090,7 @@ fn restore_queue_item(record: &mut ThreadRecord, index: usize, message: StoredQu
 /// whether Send now would really steer this row into the turn running now.
 fn stored_queue_page(record: &ThreadRecord, offset: usize) -> Vec<rein_protocol::QueuedMessage> {
     let steer_ready = record.steer_ready();
-    let messages: Vec<rein_protocol::QueuedMessage> = record
+    let mut messages: Vec<rein_protocol::QueuedMessage> = record
         .meta
         .queued
         .iter()
@@ -26086,6 +26100,11 @@ fn stored_queue_page(record: &ThreadRecord, offset: usize) -> Vec<rein_protocol:
             message
         })
         .collect();
+    for claim in record.steering_rows(){
+        let mut message=claim.message.message.clone();
+        message.steerable=false;
+        messages.insert((claim.index as usize).min(messages.len()),message);
+    }
     rein_protocol::queue_page(&messages, offset)
 }
 
@@ -26094,7 +26113,7 @@ fn queue_update(thread_id: &ThreadId, record: &ThreadRecord, seq: u64) -> QueueU
     QueueUpdate {
         thread_id: thread_id.clone(),
         queued: stored_queue_page(record, 0),
-        total: record.meta.queued.len() as u32,
+        total: record.visible_queue_len(),
         revision: record.queue_revision,
         seq,
     }

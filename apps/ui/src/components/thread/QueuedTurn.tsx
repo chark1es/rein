@@ -24,7 +24,7 @@ import { moveQueuedMessage, removeQueuedMessage, sendQueuedNow } from "@/lib/sto
 export function sendNowHint(summary: ThreadSummary, message: QueuedMessage): string {
   if (message.delivery_unknown) return i18n.t("composer:queue.hint.maybeDelivered");
   if (isTurnRunning(summary)) {
-    return message.steerable
+    return message.steerable && summary.turn_controls?.steer_ready!==false
       ? i18n.t("composer:queue.hint.steers")
       : i18n.t("composer:queue.hint.waits");
   }
@@ -54,7 +54,7 @@ export function QueuedTurn({
   editing: boolean;
 }) {
   const { t } = useTranslation(["composer", "common"]);
-  const steers = isTurnRunning(summary) && message.steerable;
+  const steers = isTurnRunning(summary) && message.steerable && summary.turn_controls?.steer_ready!==false;
   return (
     <div className="q-queued" data-editing={editing || undefined}>
       <div className="q-queued-h">
@@ -77,11 +77,11 @@ export function QueuedTurn({
               ? t("queue.sendAgainTitle")
               : steers
                 ? t("queue.steerTitle")
-                : t("queue.frontTitle")
+                : isTurnRunning(summary)?t("queue.frontTitle"):t("queue.sendNow")
           }
         >
           <CornerDownRightIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          {message.delivery_unknown ? t("queue.sendAgain") : t("queue.sendNow")}
+          {message.delivery_unknown ? t("queue.sendAgain") : isTurnRunning(summary)&&!steers?t("queue.front"):t("queue.sendNow")}
         </button>
         <button
           type="button"
