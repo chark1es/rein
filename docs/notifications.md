@@ -34,24 +34,20 @@ timeout the client keeps holding the buffer until the answer names the boundary 
 closes and the next subscribe replays the range); an older daemon that accepts a live-edge
 subscribe with a plain ack, or with no boundary, delivers those frames untagged, since nothing was
 replayed.
-Finished and failed turns follow the
-daemon's thread summary but need a live `turn_completed` for the current turn. A turn counts as
-finished when the summary's `working` goes from true to false (after the daemon's 2-second grace)
-and no turn is left running, whatever section the thread is in, so a pinned thread that
-finishes notifies too. A thread settled at that moment was placed, not finished, and a thread
-placed by another client, or a replayed completion followed by a live summary tick, stays quiet. A
-summary names a manual placement (`placed_by_user`), so a `Finished` message is only ever the
-daemon's own lifecycle transition: settling or un-settling a thread by hand, locally or from
-another client, is a placement and never notifies, and a pin toggle is not a placement at all. The
-flag is also set for the hand-set Working pin and a manual move to Working; those are per-thread
-overrides, not a finished turn, so a failure that raises its hand while a thread is pinned still
-notifies. A live completion is spent on the one daemon transition it caused; a manual tab move by
-the person discards it once the daemon accepts the move (a failed move leaves no placement note),
-and a reconnection clears every remembered completion. The notifier keeps the last streamed summary
-per thread separately from list snapshots: a routine refresh only adds threads the stream has not
-named yet, so a list that answers "stopped working" before the completion and its upsert cannot swallow the
-finish. Both baselines are re-seeded when the client becomes ready, so a list-healed gap after a
-failed subscribe cannot announce history. A turn that hands off to a queued turn says
+
+During a disconnect the app remembers the last state of each thread on that computer. Once
+the same journal reconnects, a completion or approval in the gap can alert once. An approval
+answered during the gap stays quiet. If the daemon skips a long replay, the first refreshed
+list can still show that a known thread finished or started waiting for approval. That list
+has no approval text, so the alert just says an approval is needed. The first connection to
+a computer and a replacement journal start fresh. Saved history stays quiet.
+
+A turn counts as finished when the summary's `working` goes from true to false after the
+daemon's 2-second grace and no turn is left running. A pinned thread can finish too. During
+normal streaming the app also waits for the turn's `turn_completed` event. A routine list
+refresh that arrives ahead of that event cannot swallow the alert. A manual placement
+(`placed_by_user`) stays quiet. A failure can still alert while the thread is pinned.
+A turn that hands off to a queued turn says
 nothing; an interrupted turn reads “Stopped: the turn was interrupted.”, and token and turn limits
 say “Stopped”, never “Finished”. A subagent child thread never notifies on its own; the parent's
 mirrored approval already covers it, and an approval that arrives before the child summary is
@@ -65,9 +61,7 @@ the summary's raised hand, whichever arrives first. A live failure can arrive be
 names its thread; the alert waits for that summary, keeping the failed turn's outcome by turn id so
 a queued turn that starts in the meantime does not erase it, and is cancelled when the summary
 names it a subagent child, whose parent mirrors the moment. A first-connect child failure therefore
-stays quiet. The notifier's baseline is the last streamed summary, never a list snapshot for a
-thread the stream has spoken about, so a list that answers "stopped working" before the completion cannot
-swallow the finish.
+stays quiet.
 
 Approvals and finished turns never wait for the host-presence check: a due thread message is shown
 as soon as the OS permission allows, and the presence request for a host alert runs beside it. A

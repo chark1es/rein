@@ -798,6 +798,15 @@ local file is always the first write.
 
 ## Browser client
 
+A slow daemon request can delay the app's liveness check. Before replacing the session the
+client checks the last packet the encryption engine accepted on the active path. While it is
+within that path's timeout the client gives the daemon another idle interval to answer. Relay
+presence messages and rejected packets do not count.
+
+A failing client listener leaves the other listeners and the reconnect timer running. If the
+app cannot apply an event, it keeps the rest of the batch and requests a fresh thread, or a
+fresh list for an event without a thread. A background thread is read when its computer comes
+to the front. Repeated failures for the same thread trigger at most one repair per minute.
 `apps/ui/src/gen/transport-wasm` is built with `scripts/wasm.sh build` and
 verified by `scripts/wasm.sh check`, which CI runs: it rebuilds with the pinned
 `wasm-bindgen` CLI and a path-remapped release build (no machine paths in the
