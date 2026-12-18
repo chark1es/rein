@@ -1800,7 +1800,7 @@ export function queuedEventCountForTests(): number {
 // per client and thread, without retaining a history of failed threads.
 const foldRepairs = new WeakMap<ReinClient, Map<ThreadId | null, number>>();
 
-function repairFold(app: ReinClient, { event, seq }: EventEnvelope): void {
+function repairFold(app: ReinClient, { event, seq }: EventEnvelope, lists: Set<ReinClient>): void {
   const id =
     typeof event === "object" &&
     event &&
@@ -1832,8 +1832,12 @@ function repairFold(app: ReinClient, { event, seq }: EventEnvelope): void {
   if (entry?.client !== app) return;
   // Only the front can load a transcript. Read it whole on the next focus,
   // even for older daemons that do not support watch_threads.
-  if (!id) void listBackground(key, app);
-  else if (!entry.reread.includes(id)) entry.reread.push(id);
+  if (id && getState().elsewhere[key]?.logs[id]) {
+    if (!entry.reread.includes(id)) entry.reread.push(id);
+  } else if (!lists.has(app)) {
+    lists.add(app);
+    void listBackground(key, app);
+  }
 }
 
 /** Exposed for tests and for the pause/resume path. */
@@ -1880,7 +1884,10 @@ export function flushEvents(): void {
   }
   if (next !== before) setState(next);
   // Reads write to the store, so start them only after committing the batch.
-  for (const [envelope, source] of failed) repairFold(source, envelope);
+  if (failed.size) {
+    const lists = new Set<ReinClient>();
+    for (const [envelope, source] of failed) repairFold(source, envelope, lists);
+  }
   if (next === before) return;
   for (const threadId of adoptedStarts.splice(0)) void loadThread(threadId, 0, { fresh: true });
   if (routePath(before.ui.route) !== routePath(next.ui.route)) replaceRoute(next.ui.route);

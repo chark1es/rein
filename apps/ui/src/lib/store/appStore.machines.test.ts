@@ -311,6 +311,30 @@ describe("every computer at once (ADR-115)", () => {
     expect(store.getState().connection.nextRetryAt).toBeNull();
   });
 
+  it("refreshes the background list once for broken events on unopened threads", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const app = clientNamed("laptop");
+    app.requests.length = 0;
+    try {
+      for (const send of app.handlers.event) {
+        for (const id of ["t_1", "other"]) {
+          const event = { type: "thread_upserted" as const, ...thread(id, "host_laptop") };
+          Object.defineProperty(event, "title", {
+            get() {
+              throw new Error("broken summary");
+            },
+          });
+          send({ seq: 2, event });
+        }
+      }
+      store.flushEvents();
+      await settle();
+      expect(app.requests).toMatchObject([{ type: "list_threads" }]);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it("folds past a bad event and repairs each computer's own log only once", async () => {
     await store.loadThread("t_1");
     store.focusMachine(LAPTOP);

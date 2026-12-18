@@ -806,8 +806,8 @@ an unresponsive session. Relay presence messages and rejected packets do not cou
 
 A failing client listener leaves the other listeners and the reconnect timer running. If the
 app cannot apply an event, it keeps the rest of the batch and requests a fresh thread, or a
-fresh list for an event without a thread. A background thread is read when its computer comes
-to the front. Repeated failures for the same thread trigger at most one repair per minute.
+fresh list for an event without a thread. In the background, unopened threads share one list refresh per
+batch. Open logs are read again when their computer comes to the front. Repeated failures for the same thread trigger at most one repair per minute.
 `apps/ui/src/gen/transport-wasm` is built with `scripts/wasm.sh build` and
 verified by `scripts/wasm.sh check`, which CI runs: it rebuilds with the pinned
 `wasm-bindgen` CLI and a path-remapped release build (no machine paths in the
