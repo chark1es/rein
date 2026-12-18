@@ -14527,8 +14527,12 @@ sent whole and could close the paired session with every thread on it.
   sequence. The snapshot holds the whole credit window until that ack, so a
   viewer that keeps lagging cannot queue one large replay after another. On
   attach the reply sets `snapshot_follows` and keeps the captured `start_seq`.
-  The viewer ignores queued output from the previous attach and replaces the
-  screen once the parts at that sequence arrive, before any live output.
+  The daemon queues all promised parts before handling another request on
+  that connection. Otherwise a second view could replace the first viewer
+  mid-transfer, even with an inline reply only the second view receives.
+  While waiting, the client ignores queued output and older snapshots. It
+  can also finish with a newer multipart snapshot starting at offset zero
+  if another view replaces the transfer on a daemon that allows overlap.
   Older clients keep the inline snapshot. Older daemons ignore the opt-in.
 - Snapshots copy the grid and its sequence under the screen lock and render
   outside it, on a blocking thread, so the PTY reader is not stalled. The

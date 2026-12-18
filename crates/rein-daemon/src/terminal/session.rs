@@ -2804,6 +2804,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_second_attach_cannot_cancel_promised_parts() {
+        let session = output_session();
+        session.push_output(b"history");
+        let snapshot = session.snapshot();
+        let limit = BINARY_HEADER_LEN + SNAPSHOT_PART_HEADER_LEN + snapshot.ansi.len() / 2;
+        let (tx, mut rx) = mpsc::channel(3);
+        let first = Arc::new(Viewer::for_connection(tx.clone(), Some(limit), true));
+        session.add_viewer(1, 160, 24, true, first.clone());
+        let expected = snapshot.ansi.clone();
+        let mut attached = crate::terminal::Attached {
+            terminal: session.info(),
+            parts: first.needs_parts(&snapshot),
+            snapshot,
+            output: session.subscribe(),
+            viewer: first,
+            session: session.clone(),
+        };
+        assert!(matches!(
+            attached.response(),
+            rein_protocol::ResponseBody::TerminalAttached {
+                snapshot_follows: true,
+                ..
+            }
+        ));
+        attached.start(1).await;
+
+        // The next request can replace the viewer before its live task runs.
+        session.push_output(b"more");
+        session.add_viewer(1, 160, 24, true, Arc::new(Viewer::new(tx)));
+        let mut history = Vec::new();
+        while let Ok(Outbound::Binary(bytes)) = rx.try_recv() {
+            let frame = BinaryFrame::decode(&bytes).unwrap();
+            assert_eq!(frame.kind, BinaryKind::PtySnapshotPart);
+            assert_eq!(frame.seq, 1);
+            history.extend_from_slice(&frame.payload[SNAPSHOT_PART_HEADER_LEN..]);
+        }
+        assert_eq!(history, expected.as_bytes());
+    }
+
+    #[tokio::test]
     async fn an_exit_during_attach_render_follows_the_last_output() {
         let session = output_session();
         session.push_output(b"history");

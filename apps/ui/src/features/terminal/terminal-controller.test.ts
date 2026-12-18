@@ -832,6 +832,10 @@ describe("terminal controller query replies", () => {
     const sessionEndListeners = new Set<() => void>();
     const readyListeners = new Set<() => void>();
     const terminalListeners = new Set<(notice: TerminalExitNotice) => void>();
+    const binaryListeners = new Set<(data: ArrayBuffer) => void>();
+    binary.handler = (data) => {
+      for (const listener of binaryListeners) listener(data);
+    };
     const link = {
       binary,
       requests,
@@ -866,6 +870,10 @@ describe("terminal controller query replies", () => {
     const client = {
       ...base,
       getSnapshot: () => snapshot,
+      onBinary: (listener: (data: ArrayBuffer) => void) => {
+        binaryListeners.add(listener);
+        return () => binaryListeners.delete(listener);
+      },
       onTerminalEvent: (listener: (notice: TerminalExitNotice) => void) => {
         terminalListeners.add(listener);
         return () => terminalListeners.delete(listener);
@@ -1165,6 +1173,49 @@ describe("terminal controller query replies", () => {
       pushOutput(link.binary, 41, "next");
       expect(term.written.at(-1)).toBe("next");
       controller.dispose();
+    });
+
+    it.each([
+      { seq: 41, exits: true },
+      { seq: 45, exits: false },
+    ])("shares replacement history at $seq across overlapping attaches", async ({ seq, exits }) => {
+      const { client, link } = linkedClient([]);
+      const view = () => startController([], 0, { client, attachTo: TERMINAL_INFO.terminal_id });
+      link.attach = () => multipart;
+      const first = await view();
+      historyPart(link.binary, 40, 0, 3);
+      link.attach = () => ({ ...multipart, start_seq: seq });
+      const second = await view();
+
+      historyPart(link.binary, seq, 0, 3);
+      if (seq === 45) historyPart(link.binary, 40, 3, 7); // late tail from the replaced viewer
+      pushOutput(link.binary, seq, "covered");
+      for (const { controller, term } of [first, second]) {
+        expect(controller.currentStatus.phase).toBe("opening");
+        expect(term.options.disableStdin).toBe(true);
+        expect(term.written).toEqual([]);
+      }
+      historyPart(link.binary, seq, 3, 7);
+      pushOutput(link.binary, seq + 1, "last");
+      for (const { controller, term } of [first, second]) {
+        expect(controller.currentStatus.phase).toBe("attached");
+        expect(term.options.disableStdin).toBe(false);
+        expect(term.resets).toBe(1);
+        expect(term.written).toEqual(["history", "last"]);
+      }
+      if (exits) {
+        link.exit();
+        for (const { controller, term } of [first, second]) {
+          expect(controller.currentStatus.phase).toBe("exited");
+          expect(term.written).toEqual([
+            "history",
+            "last",
+            expect.stringContaining("[process exited"),
+          ]);
+        }
+      }
+      first.controller.dispose();
+      second.controller.dispose();
     });
 
     it("retrieves interrupted history on a fresh hello before showing the exit", async () => {

@@ -2970,7 +2970,7 @@ impl Connection {
                         Ok(Ok(mut attached)) => {
                             let reply = response_frame(id, attached.response(), limit);
                             if self.send(Outbound::Text(reply)).await.is_ok() {
-                                tokio::spawn(attached.run(viewer_id));
+                                attached.start(viewer_id).await;
                             } else {
                                 attached
                                     .session

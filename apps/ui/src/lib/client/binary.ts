@@ -184,10 +184,10 @@ const SNAPSHOT_PART_HEADER_LEN = 8;
  * Joins the `PtySnapshotPart` frames of one snapshot (ADR-192).
  *
  * Parts arrive in order on one ordered socket, all at the snapshot's sequence.
- * A part that does not continue the snapshot being joined (another sequence,
- * a gap, a different total, or a total over the cap) drops what was joined so
- * far; a part at offset zero starts a new snapshot. Only a complete snapshot is
- * returned, so the terminal is reset once, with every byte at hand.
+ * A gap or a different total invalidates a transfer. Another viewer can
+ * replace it with a newer snapshot starting at offset zero. Ignore stale
+ * parts and orphaned tails so they cannot interrupt that replacement.
+ * Only a complete snapshot is returned, so the terminal resets once.
  */
 export class SnapshotAssembler {
   private seq = -1;
@@ -204,6 +204,7 @@ export class SnapshotAssembler {
     }
     const view = new DataView(payload.buffer, payload.byteOffset, SNAPSHOT_PART_HEADER_LEN);
     const offset = view.getUint32(0, true);
+    if (frame.seq < this.seq || (frame.seq !== this.seq && offset !== 0)) return null;
     const total = view.getUint32(4, true);
     const data = payload.subarray(SNAPSHOT_PART_HEADER_LEN);
     const continues =

@@ -96,8 +96,10 @@ When a terminal opens or catches up after falling behind, the daemon sends the
 screen and recent scrollback. A paired client that asks for `snapshot_parts`
 gets a large snapshot in binary pieces and applies them together. The attach
 reply marks these with `snapshot_follows` and gives the sequence in `start_seq`.
-The old screen stays visible until the new history arrives. If the connection
-ends partway through, the viewer asks for the history again before showing
+The old screen stays visible until the new history arrives. When two views
+attach to the same terminal together, the daemon queues all the pieces for
+the first view before handling the second request. If the connection ends
+partway through, the viewer asks for the history again before showing
 the exit message. An older client gets the whole history when it attaches, and
 only the newest lines that fit one frame when it catches up. Local WebSocket
 viewers keep the full snapshot. Output after a quiet moment goes out at once.

@@ -103,9 +103,10 @@ impl Attached {
         }
     }
 
-    /// Sends the snapshot parts, if any, then runs the viewer task. Call it
-    /// only after the reply from [`Attached::response`] was queued.
-    pub(crate) async fn run(self, viewer_id: ViewerId) {
+    /// After queuing the reply, queue every promised part before accepting
+    /// another attach on this connection. A second attach closes this viewer
+    /// and may carry its own history inline, invisible to the first view.
+    pub(crate) async fn start(self, viewer_id: ViewerId) {
         if self.parts
             && !self
                 .viewer
@@ -115,9 +116,13 @@ impl Attached {
             self.session.remove_viewer_if(viewer_id, &self.viewer);
             return;
         }
-        let seq = self.snapshot.seq;
-        drop(self.snapshot);
-        run_viewer(self.session, viewer_id, self.viewer, self.output, seq).await;
+        tokio::spawn(run_viewer(
+            self.session,
+            viewer_id,
+            self.viewer,
+            self.output,
+            self.snapshot.seq,
+        ));
     }
 }
 

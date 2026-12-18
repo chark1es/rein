@@ -124,6 +124,7 @@ All notable changes to rein are recorded here. The format follows
 - **Busy terminals keep their connection.** A large terminal history can no longer disconnect
   a paired phone or computer when it catches up. The previous screen stays visible
   while history loads, and an interrupted transfer starts again on reconnect.
+  Two views of the same terminal can reconnect together without one freezing.
   Small bursts of output travel together, and the exit message follows the last line.
 - **A terminal keeps working after the connection drops.** It used to freeze silently: no output,
   and typing went nowhere. Now it stays on screen with a quiet "Reconnecting" line and picks up

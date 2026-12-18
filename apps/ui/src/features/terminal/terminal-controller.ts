@@ -960,11 +960,12 @@ export class TerminalController {
     if (!term || !this.tracker || received.streamId !== this.streamId) return;
 
     const expected = this.pendingAttach?.snapshotSeq ?? null;
-    // The new viewer sends its parts before any live output. Other frames
-    // here were queued by the viewer it replaced on this connection.
+    // Another view on this connection can replace the viewer mid-transfer.
+    // Its snapshot also covers this attach, but queued output never does.
+    // The assembler only switches sequences at the start of a new snapshot.
     if (
       expected !== null &&
-      (received.kind !== BinaryKind.PtySnapshotPart || received.seq !== expected)
+      (received.kind !== BinaryKind.PtySnapshotPart || received.seq < expected)
     )
       return;
 
