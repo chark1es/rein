@@ -7,6 +7,17 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **The desktop app restarts this computer's daemon when it stops.** A daemon that crashes, runs
+  out of memory or is stopped from Activity Monitor or Task Manager starts again on its own, backing
+  off when it keeps failing, instead of leaving the app reconnecting until you quit and reopen
+  rein. If its data was saved by a newer rein, the app says so and stops retrying (ADR-220).
+- **Agents get your login shell's environment.** When rein is opened from the Dock, Finder or a
+  launcher, or runs as a launchd service, agents now see the `PATH`, language, certificate bundle
+  and SSH agent variables from your shell's startup files, so nvm or Homebrew tools, corporate CAs
+  and 1Password or Secretive SSH agents work. Nothing you set explicitly is replaced; set
+  `REIN_NO_SHELL_ENV=1` to turn it off (ADR-220).
+- **A window whose page crashed comes back by itself** on Windows, Linux and macOS, waiting longer
+  and showing a short note if it keeps crashing (ADR-220).
 - **WSL headless install across distributions and Use WSL only mode on Windows.** On a Windows
   desktop with WSL, Settings → Hosts (and the Welcome page) detect installed user distributions
   (skipping Docker, Rancher and Podman helper distros), offer one-click **Install rein in WSL**
@@ -74,6 +85,8 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- The desktop app's logging no longer crashes the app when its stderr is a closed pipe, a closed
+  terminal or a full disk (ADR-220).
 - **The model picker stays open after you choose a model.** You can adjust reasoning or speed
   right away, or try another model. If you choose several in quick succession, rein keeps your
   last choice and waits for the computer to accept it before applying your reasoning or speed

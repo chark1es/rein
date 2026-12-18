@@ -14427,3 +14427,68 @@ into a WSL computer were not translated.
 - `reind --bind <addr> service install` writes the chosen `REIN_BIND` (and legacy `H4RN_BIND`) into
   the systemd unit and preserves an existing unit's bind when `--bind` is omitted, so `reind update`
   and ADR-095 remote updates probe and restart the right port automatically.
+
+## ADR-220: The desktop supervises its local daemon, gives it the login shell's environment, and recovers a crashed page
+
+**Status:** Accepted (2026-12-17). Extends ADR-001/ADR-019 (the bundled sidecar), ADR-099
+(takeover of leftovers), ADR-127 (shell log) and ADR-178 (the `Ready` control line). Ports
+t3code #26247, #5526, #54691, #28556, #972, #19604, #4213, #35245, #37240 and #20300.
+
+**Problem.** Once the desktop's `reind` sidecar had started, nothing watched it: a crash, an
+out-of-memory kill or a stop from Activity Monitor left the app "reconnecting" until rein was quit
+and opened again. The three start attempts were for the shell's whole life, so after a frozen
+leftover made them fail, replacing that leftover started nothing. A daemon that could not open data
+a newer rein wrote was retried as if transient, and only `shell.log` said why. A daemon started from
+the Dock, Finder or launchd ran every agent with launchd's bare `PATH`, without the person's
+locale, CA bundle or SSH agent variables. A crashed WebView content process left a blank window on
+Windows and Linux (macOS reloaded at once, with no backoff), and a failed write to a closed stderr
+made the shell's logging panic.
+
+### Decision
+
+1. **The sidecar is supervised.** When the sidecar the shell still counts as its own exits while
+   the shell is neither quitting nor handing off to an installer, one supervisor task starts it
+   again through the usual `ensure_local` path (takeover, spawn gate, `launch_if_due`).
+   `SpawnAttempts` is now a restart policy: starts since the last `Ready` form a streak that backs
+   off from 500 ms, doubling to 10 s; at most 6 starts fit in any 5 minutes, and past that the next
+   waits until the oldest leaves the window. A caller waiting on a start (bootstrap, a failed
+   install's restart) still gives up after 3 starts in a streak and reports offline; the supervisor
+   goes on. `Ready` ends the streak. Replacing a frozen leftover resets the policy first, so the
+   starts that daemon made fail are not counted against this one.
+2. **Data from a newer rein is a typed, permanent failure.** `reind` exits with code 78 when a store
+   holds a migration it does not know: the journal through sqlx's `VersionMissing`, memory by reading
+   `_sqlx_migrations` read-only after its open failed. The shell does not start it again (the policy
+   is blocked until a failed install's restart resets it) and reports `{ failure: "newer_data" }`
+   through `rein://daemon-state` and the `daemon_state` command. The view shows a toast that stays
+   until the daemon runs again. Exit code 75 (restart) and every other exit are restarted.
+3. **The login shell's environment.** A new crate, `rein-shell-env`, runs `$SHELL -ilc` once with
+   no terminal, no input, its own session and a 5 s deadline (its process group is killed past it),
+   and reads an allow-list (`PATH`, `LANG`/`LC_*`, `SSH_AUTH_SOCK`, the CA variables
+   `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`,
+   `GIT_SSL_CAINFO`, and tool homes such as `HOMEBREW_PREFIX`, `NVM_DIR`, `PNPM_HOME`, `JAVA_HOME`,
+   `GH_CONFIG_DIR`) printed between marker lines, so rc output is ignored. The shell's `PATH`
+   entries go first and every existing entry stays; any other variable is set only where none is.
+   Values are never logged, only names. The desktop starts the read at bootstrap and gives the
+   result to the sidecar (the first start waits at most 1.5 s, later starts always have it). The
+   launch agent sets `REIN_LOGIN_SHELL_ENV=1` and `reind` applies the same read before its runtime
+   starts any thread. `REIN_NO_SHELL_ENV=1` turns it off; Windows has no login shell to ask.
+4. **A crashed page is reloaded.** One policy (`renderer.rs`) serves the three platforms: macOS's
+   `on_web_content_process_terminate` builder hook (browser tabs keep Tauri's immediate reload),
+   WebView2's `ProcessFailed` (renderer exited or unresponsive; a dead browser process relaunches
+   the app) and WebKitGTK's `web-process-terminated`. It reloads the URL bootstrap built after 1 s;
+   past 3 reloads in 60 s the next waits for the oldest to leave the window and shows a static,
+   translated `recovering.html` meanwhile (never given the endpoint's token). It always reloads in
+   the end.
+5. **Logging never panics.** The shell's diagnostics write to stderr with `writeln!` and ignore
+   the error; the log file stays the record.
+
+### Consequences
+
+- A crash, a kill or a stop of the local daemon no longer needs a relaunch; a daemon that crashes
+  on every start is tried about once every 50 s instead of spinning.
+- Agents started from a Dock-launched app find nvm/Homebrew tools, corporate CAs and the SSH agent
+  the person configured, without replacing anything set explicitly. A slow or interactive rc file
+  costs at most 1.5 s on the first start and never blocks a later one.
+- An existing launch agent gets `REIN_LOGIN_SHELL_ENV` the next time `reind service install`
+  rewrites its plist. launchd's `KeepAlive` still restarts a service that exits 78; only the
+  desktop stops. The systemd unit does not read the login shell yet.
