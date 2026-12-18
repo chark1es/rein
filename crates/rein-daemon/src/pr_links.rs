@@ -2056,7 +2056,10 @@ impl WatchedPr {
             // watcher already knows stay its baseline.
             let mut seen = snapshot.clone();
             let mut failure_now = failure_now;
-            if !new_head && seen.checks.total == 0 && previous.checks.total > 0 {
+            if !new_head
+                && !has_reported_checks(&seen.checks)
+                && has_reported_checks(&previous.checks)
+            {
                 seen.checks = previous.checks.clone();
                 failure_now = previous_failure_seen;
             }
@@ -2157,6 +2160,14 @@ impl WatchEvent {
     }
 }
 
+/// Expected rows belong in the UI count but are not reports from CI.
+fn has_reported_checks(checks: &ForgeChecks) -> bool {
+    checks
+        .checks
+        .iter()
+        .any(|check| check.expected != Some(true))
+}
+
 fn events_between(
     previous: &PrSnapshot,
     next: &PrSnapshot,
@@ -2218,7 +2229,7 @@ fn events_between(
     if prior_failure
         && previous.checks.pending > 0
         && next.checks.pending == 0
-        && next.checks.total > 0
+        && has_reported_checks(&next.checks)
     {
         events.push(WatchEvent::ChecksFinishedAfterFailure {
             passed: next.checks.passed,
@@ -4009,8 +4020,16 @@ mod tests {
         service.poll_once().await;
         assert_eq!(sink.wakes().len(), 1);
 
-        // One read lists nothing for the same commit, then the next lists the
-        // same failure again. The agent heard about it once.
+        // Branch protection can pad an empty read with an expected build.
+        // Neither that nor a completely empty read can erase the failure.
+        let mut expected = check("build", ForgeCheckStatus::Queued, Some(true), None);
+        expected.expected = Some(true);
+        source.set(|state| state.checks = checks("sha-1", vec![expected]));
+        service.poll_once().await;
+        source.set(|state| state.checks = failed());
+        service.poll_once().await;
+        assert_eq!(sink.wakes().len(), 1);
+
         source.set(|state| state.checks = checks("sha-1", Vec::new()));
         service.poll_once().await;
         source.set(|state| state.checks = failed());
@@ -4039,6 +4058,13 @@ mod tests {
         source.set(|state| state.checks = checks("sha-1", Vec::new()));
         service.poll_once().await;
         assert!(sink.wakes().is_empty(), "{:?}", sink.wakes());
+
+        // An expected row must preserve the failure flag too.
+        let mut expected = check("build", ForgeCheckStatus::Queued, Some(true), None);
+        expected.expected = Some(true);
+        source.set(|state| state.checks = checks("sha-1", vec![expected]));
+        service.poll_once().await;
+        assert!(sink.wakes().is_empty());
 
         // When `test` really finishes, that is the one wake.
         source.set(|state| {
