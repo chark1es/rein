@@ -168,8 +168,11 @@
       "knownMachine": "这台电脑已在你的账户中。你需要在两个屏幕上核对代码。",
       "newMachine": "添加这台电脑之前，你需要在两个屏幕上核对代码。",
       "caution": "只有在你从自己的电脑打开此链接时才继续。你连接的电脑能看到你发送给它的内容。",
-      "connect": "连接到 {{host}}",
-      "pair": "与 {{name}} 配对",
+      "connect": "连接",
+      "pairAction": "配对",
+      "connectTitleServer": "与 {{server}} 上的电脑配对？",
+      "machine": "链接中的机器",
+      "changed": "打开此链接后，你使用的电脑已更改。连接前请再看一遍。",
       "dismiss": "不连接"
     }
   },

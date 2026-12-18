@@ -331,16 +331,10 @@ export function notePinReplaced(next: string): void {
   if (previous !== null && previous !== next) void forgetSavedTarget(`paired:${previous}`);
 }
 
-/**
- * The direct computer this device pinned, as stored: its endpoint, key and
- * the name it gave. Null when none is pinned (ADR-230 names it before a link
- * may replace it).
- */
-export function pinnedDirectComputer(): Pick<
-  PairingPin,
-  "endpoint" | "daemonPublic" | "label"
-> | null {
-  const raw = peekSecret(PIN_KEY);
+/** A direct computer as this device knows it: where it is, its key and its name. */
+export type DirectComputer = Pick<PairingPin, "endpoint" | "daemonPublic" | "label">;
+
+function directComputerFrom(raw: string | null): DirectComputer | null {
   if (!raw) return null;
   try {
     const pin = JSON.parse(raw) as Partial<PairingPin>;
@@ -353,6 +347,29 @@ export function pinnedDirectComputer(): Pick<
   } catch {
     return null;
   }
+}
+
+/**
+ * The direct computer this device uses now, for ADR-230 to name before a link
+ * may replace it: a pairing stored but not yet dialed, else one waiting for
+ * its first handshake, else the pinned one. Null when there is none. A stored
+ * pairing the decoder refuses is never dialed, so it does not count.
+ */
+export async function directComputerInUse(): Promise<DirectComputer | null> {
+  const uri = peekSecret(PAIRING_URI_KEY);
+  if (uri) {
+    try {
+      const pairing = await decodeDirectPairing(uri);
+      return {
+        endpoint: pairing.endpoint,
+        daemonPublic: pairing.daemonPublic,
+        label: pairing.label,
+      };
+    } catch {
+      // Refused at dial time too; what was paired before stays in use.
+    }
+  }
+  return directComputerFrom(peekSecret(PENDING_KEY)) ?? directComputerFrom(peekSecret(PIN_KEY));
 }
 
 /** The pinned daemon key as stored, pending pairing or not. */

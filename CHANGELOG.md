@@ -77,8 +77,10 @@ All notable changes to rein are recorded here. The format follows
 - **A tapped pairing link can no longer add or switch a computer on its own.** On the phone, a
   `rein://pair` link from a web page, chat or email now opens Add a computer with a card that names
   the computer and its address, says whether it is new or replaces the one you paired by link, and
-  changes nothing until you tap **Connect** or **Pair**. A link that arrives while the app is in
-  the background waits until you look at it, and release builds refuse daemon-and-token links. See
+  changes nothing until you tap **Connect** or **Pair**. If you paired another computer meanwhile,
+  the card shows the new facts and asks again. Expired or damaged links are refused with no card. A
+  link that arrives while the app is in the background waits until you look at it, and release
+  builds refuse daemon-and-token links. See
   [docs/mobile.md](docs/mobile.md) (ADR-230).
 - **The model picker stays open after you choose a model.** You can adjust reasoning or speed
   right away, or try another model. If you choose several in quick succession, rein keeps your

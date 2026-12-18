@@ -14452,9 +14452,21 @@ pairing form.
   link), or the rein-connect server and machine; whether the computer is new, already paired, or
   takes the place of the directly paired computer (named); that rein-connect computers stay
   connected; for a relay link, that sign-in comes first or that the link names another server than
-  the one in use. **Connect to {host}** / **Pair with {name}** takes the offer once (a second tap
-  does nothing) and goes through `applyAddInput`, the same hand-off as a scanned QR; **Don't
-  connect** forgets it.
+  the one in use. A relay link's `m=` is shown as the account's own name only when the account has
+  that machine; otherwise the card is titled by the server and the id is a labelled row ("Machine
+  in the link"). **Connect** / **Pair** takes the offer once (a second tap does nothing) and goes
+  through `applyAddInput`, the same hand-off as a scanned QR; **Don't connect** forgets it.
+- **The same checks as the claim.** A relay link goes through `parseConnectPairing` (now in
+  `lib/platform/pairingUrl.ts`, so the phone's start does not load the remote store) and its expiry
+  before it is offered: a missing or truncated `k=` or a passed `e=` is refused with no card.
+- **No yes on old facts.** A direct offer records the key of the direct computer in use when it was
+  made (`directComputerInUse`: a pairing stored but not dialed, then one pending its first
+  handshake, then the pin). The yes measures it again; if it changed, the card is redrawn with the
+  new facts and a line saying so, and waits for a fresh yes. Storing another direct pairing from
+  Add a computer drops the offer outright.
+- **A first launch keeps its offer.** Boot restores a stored daemon address onto the URL in place
+  (`history.replaceState`) before React mounts, instead of reloading, so an offer made from a
+  launch link (already marked delivered) is not lost to the reload.
 - **Only while the person is looking.** An offer that arrives while `document.visibilityState` is
   `hidden` waits and is shown (and Add a computer opened) on the next `visibilitychange` to
   visible. The newest link replaces an older offer.

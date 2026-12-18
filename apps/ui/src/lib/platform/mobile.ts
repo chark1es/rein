@@ -28,17 +28,23 @@ import { clearActiveRemote, readActiveRemote } from "@/features/remote/active";
 import {
   type DirectPairing,
   decodeDirectPairing,
+  directComputerInUse,
   forgetDirectPairing,
   hasStoredSecurity,
-  pinnedDirectComputer,
 } from "@/lib/client/secure";
 import { i18n } from "@/lib/i18n";
 import { isAppProtocol } from "@/lib/legacy";
 import { openThread, pushToast } from "@/lib/store/appStore";
 import { markDelivered, takeUndelivered } from "./deliveredLinks";
 import { hostedPageCannotOpen, isHostedWeb } from "./hosted";
-import { offerPairingLink } from "./linkOffer";
-import { parsePairingUrl as classifyPairingUrl, LinkError, linkErrorText } from "./pairingUrl";
+import { directLinkOffer, offerPairingLink } from "./linkOffer";
+import {
+  parsePairingUrl as classifyPairingUrl,
+  connectPairingExpired,
+  LinkError,
+  linkErrorText,
+  parseConnectPairing,
+} from "./pairingUrl";
 import { rememberOidcCallback } from "./pending";
 import { DEV_CONNECT } from "./phoneStart";
 import { nativeTakePendingPushLink } from "./push";
@@ -181,7 +187,8 @@ async function readStoredPairing(): Promise<Pairing | null> {
 /**
  * Persists a pairing everywhere the app needs it, reloading only when the URL
  * or the token actually changed, or when `reload` says another computer gave
- * way to it.
+ * way to it. With `beforeMount` (boot, before anything read the address) the
+ * URL changes in place, with no reload.
  *
  * The daemon URL is a non-secret address and stays in the query string so a
  * reload boots against the right host. The token is written to the platform
@@ -189,7 +196,7 @@ async function readStoredPairing(): Promise<Pairing | null> {
  */
 export async function commitPairing(
   pairing: Pairing,
-  { reload = false }: { reload?: boolean } = {},
+  { reload = false, beforeMount = false }: { reload?: boolean; beforeMount?: boolean } = {},
 ): Promise<void> {
   const tokenChanged = peekSecret(TOKEN_KEY) !== pairing.token;
   const url = new URL(window.location.href);
@@ -211,6 +218,13 @@ export async function commitPairing(
 
   url.searchParams.set("daemon", pairing.daemon);
   url.searchParams.delete("token");
+  // Before React mounts nothing has read the address yet: the URL is put
+  // right in place. A reload would lose this page's memory, such as a
+  // launch link offered on Add a computer that is already marked delivered.
+  if (beforeMount) {
+    window.history.replaceState(window.history.state, "", url.toString());
+    return;
+  }
   window.location.replace(url.toString());
 }
 
@@ -347,26 +361,25 @@ export async function readDirectLink(raw: string): Promise<DirectLink> {
  */
 async function offerLink(action: { kind: "direct" | "connect"; raw: string }): Promise<void> {
   if (action.kind === "connect") {
-    const url = new URL(action.raw);
-    const relay = url.searchParams.get("c") ?? "";
-    const machineId = url.searchParams.get("m") ?? "";
-    if (!/^https?:\/\//i.test(relay) || machineId.length === 0) {
-      throw new LinkError(() => i18n.t("shell:pairingLinkErrors.notPairingLink"));
+    // The claim's own decoder and expiry check: a link `pairMachine` would
+    // refuse after the tap is refused now, with no offer.
+    const payload = parseConnectPairing(action.raw);
+    if (!payload) throw new LinkError(() => i18n.t("shell:pairingLinkErrors.notPairingLink"));
+    if (connectPairingExpired(payload)) {
+      throw new LinkError(() => i18n.t("shell:pairingErrors.expired"));
     }
-    offerPairingLink({ kind: "connect", raw: action.raw, relay, machineId });
+    offerPairingLink({
+      kind: "connect",
+      raw: action.raw,
+      relay: payload.connectUrl,
+      machineId: payload.machineId,
+    });
     return;
   }
   const link = await readDirectLink(action.raw);
-  const pinned = pinnedDirectComputer();
-  const known = pinned !== null && pinned.daemonPublic === link.pairing.daemonPublic;
-  offerPairingLink({
-    kind: "direct",
-    raw: link.raw,
-    address: link.pairing.endpoint,
-    label: link.pairing.label,
-    known,
-    replaces: pinned !== null && !known ? { endpoint: pinned.endpoint, label: pinned.label } : null,
-  });
+  offerPairingLink(
+    directLinkOffer({ raw: link.raw, ...link.pairing }, await directComputerInUse()),
+  );
 }
 
 /**
@@ -498,9 +511,9 @@ async function boot(): Promise<void> {
   //    bootstrap consumes its URI.
   if (peekSecret(DIRECT_PAIRING_KEY)) return;
 
-  // 3. Nothing in the URL: reuse the Keystore pairing.
+  // 3. Nothing in the URL: reuse the Keystore pairing, in place.
   const stored = await readStoredPairing();
-  if (stored) await commitPairing(stored);
+  if (stored) await commitPairing(stored, { beforeMount: true });
 
   // Otherwise the app opens on home. A rein-connect machine reconnects there
   // on its own; with nothing at all, home says "No computer connected" and

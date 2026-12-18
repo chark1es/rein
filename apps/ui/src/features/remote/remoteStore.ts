@@ -49,14 +49,19 @@ import {
   withHostEnabled,
 } from "@/lib/host-switch";
 import { i18n } from "@/lib/i18n";
-import { APP_REDIRECT, isAppProtocol } from "@/lib/legacy";
+import { APP_REDIRECT } from "@/lib/legacy";
 import {
   hostedKeepsOwnRelay,
   hostedRelayUrl,
   isHostedWeb,
   otherRelayApp,
 } from "@/lib/platform/hosted";
-import { parsePairingUrl } from "@/lib/platform/pairingUrl";
+import {
+  type ConnectPairingPayload,
+  connectPairingExpired,
+  parseConnectPairing,
+  parsePairingUrl,
+} from "@/lib/platform/pairingUrl";
 import { takeOidcCallback } from "@/lib/platform/pending";
 import { onSecretNotSaved, onSecretSaved } from "@/lib/platform/secrets";
 import {
@@ -118,7 +123,7 @@ import { computerOfRow, removedWith } from "./deviceGroups";
 import { browserDeviceName, deviceLabel } from "./deviceName";
 import { connectionOf, keyForMachine, ownMachineIdOf } from "./machineStatus";
 import { mockOffer, offerFromCreate, type PairingOffer } from "./pairingOffer";
-import { DEFAULT_PAIR_SCOPES, isPairScope, orderedScopes } from "./pairingScopes";
+import { DEFAULT_PAIR_SCOPES, orderedScopes } from "./pairingScopes";
 import { type RemoteError, RemoteFailure, remoteErrorText, toRemoteError } from "./remoteError";
 import { addMachineBack, clearRemovedMachines, removeMachineHere } from "./removedMachines";
 import { CREDENTIALS_SECRET } from "./secretStore";
@@ -2651,15 +2656,9 @@ export function setAsideCodeCheck(machineId?: string): void {
   }
 }
 
-export type ConnectPairingPayload = {
-  connectUrl: string;
-  machineId: string;
-  daemonNoiseKey: string;
-  expiresAt: number;
-  /** What the host says it will grant. Display only; connect enforces. */
-  scopes: PairScope[];
-  raw: string;
-};
+// The one decoder for a rein-connect pairing link lives beside the other link
+// shapes, so the phone's start can check a link without loading this store.
+export { type ConnectPairingPayload, parseConnectPairing };
 
 let pendingPairingRaw: string | null = null;
 
@@ -2668,49 +2667,6 @@ export function pendingPairing(): { raw: string; payload: ConnectPairingPayload 
   if (!pendingPairingRaw) return null;
   const payload = parseConnectPairing(pendingPairingRaw);
   return payload ? { raw: pendingPairingRaw, payload } : null;
-}
-
-/** A daemon's X25519 Noise key: 32 bytes, 64 hex digits. */
-const NOISE_KEY_HEX = /^[0-9a-f]{64}$/;
-
-/** The daemon key in a pairing QR, or null when it is not a whole key. */
-function pairingNoiseKey(key: string): string | null {
-  try {
-    const hex = base64UrlToHex(key);
-    return NOISE_KEY_HEX.test(hex) ? hex : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Parses `rein://pair?c=...&m=...&k=...&s=...&e=...`, the one decoder for a
- * rein-connect pairing link. A link it returns null for is never claimed: a
- * truncated daemon key would only produce a code that cannot match.
- */
-export function parseConnectPairing(raw: string): ConnectPairingPayload | null {
-  let url: URL;
-  try {
-    url = new URL(raw);
-  } catch {
-    return null;
-  }
-  if (!isAppProtocol(url.protocol) || url.hostname !== "pair") return null;
-  const connectUrl = url.searchParams.get("c");
-  const machineId = url.searchParams.get("m");
-  const key = url.searchParams.get("k");
-  const expires = Number(url.searchParams.get("e") ?? "0");
-  if (!connectUrl || !machineId || !key || !/^https?:\/\//i.test(connectUrl)) return null;
-  const daemonNoiseKey = pairingNoiseKey(key);
-  if (!daemonNoiseKey) return null;
-  return {
-    connectUrl,
-    machineId,
-    daemonNoiseKey,
-    expiresAt: expires * 1_000,
-    scopes: orderedScopes((url.searchParams.get("p") ?? "").split(",").filter(isPairScope)),
-    raw,
-  };
 }
 
 /**
@@ -2745,7 +2701,7 @@ export async function pairMachine(raw: string): Promise<boolean> {
     return false;
   }
   pendingPairingRaw = raw;
-  if (payload.expiresAt > 0 && payload.expiresAt < Date.now()) {
+  if (connectPairingExpired(payload)) {
     patch({ error: { kind: "pairingExpired" } });
     return false;
   }

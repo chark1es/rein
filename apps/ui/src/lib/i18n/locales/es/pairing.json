@@ -170,8 +170,11 @@
       "knownMachine": "Este ordenador ya está en tu cuenta. Compararás un código en ambas pantallas.",
       "newMachine": "Compararás un código en ambas pantallas antes de añadir este ordenador.",
       "caution": "Continúa solo si abriste este enlace desde tu propio ordenador. Un ordenador al que te conectas ve lo que le envías.",
-      "connect": "Conectar con {{host}}",
-      "pair": "Vincular con {{name}}",
+      "connect": "Conectar",
+      "pairAction": "Vincular",
+      "connectTitleServer": "¿Vincular con un ordenador de {{server}}?",
+      "machine": "Equipo en el enlace",
+      "changed": "El ordenador que usas cambió después de abrir este enlace. Vuelve a leerlo antes de conectar.",
       "dismiss": "No conectar"
     }
   },

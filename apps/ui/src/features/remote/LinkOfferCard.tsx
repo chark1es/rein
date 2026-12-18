@@ -1,11 +1,15 @@
 import { useId, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 
+import { directComputerInUse } from "@/lib/client/secure";
 import { i18n } from "@/lib/i18n";
 import {
   currentLinkOffer,
+  type DirectLinkOffer,
+  directLinkOffer,
   dismissLinkOffer,
   type LinkOffer,
+  replaceLinkOffer,
   subscribeLinkOffer,
   takeLinkOffer,
 } from "@/lib/platform/linkOffer";
@@ -24,8 +28,21 @@ export function addressHost(address: string): string {
   }
 }
 
-/** The person said yes: the offer goes through the same hand-off as a scanned QR. */
+/**
+ * The person said yes: the offer goes through the same hand-off as a scanned
+ * QR. A direct offer is measured again first: if the direct computer in use
+ * changed since it was drawn (another pairing took over, or one was
+ * forgotten), the card is redrawn with the new facts and waits for a fresh
+ * yes instead of replacing a computer the person was never told about.
+ */
 async function accept(offer: LinkOffer): Promise<void> {
+  if (offer.kind === "direct") {
+    const inUse = await directComputerInUse();
+    if ((inUse?.daemonPublic ?? null) !== offer.inUse) {
+      replaceLinkOffer(offer, directLinkOffer(linkOf(offer), inUse, true));
+      return;
+    }
+  }
   const taken = takeLinkOffer(offer);
   if (taken === null) return;
   try {
@@ -39,17 +56,28 @@ async function accept(offer: LinkOffer): Promise<void> {
   }
 }
 
+function linkOf(offer: DirectLinkOffer) {
+  return {
+    raw: offer.raw,
+    endpoint: offer.address,
+    label: offer.label,
+    daemonPublic: offer.daemonPublic,
+  };
+}
+
 function OfferCard({
   offer,
   title,
   rows,
   relation,
+  changed = false,
   action,
 }: {
   offer: LinkOffer;
   title: string;
   rows: Array<{ label: string; value: string }>;
   relation: string;
+  changed?: boolean;
   action: string;
 }) {
   const { t } = useTranslation("pairing");
@@ -67,6 +95,11 @@ function OfferCard({
           </div>
         ))}
       </dl>
+      {changed ? (
+        <p className="q-ac-note-body" role="status">
+          {t("add.offer.changed")}
+        </p>
+      ) : null}
       <p className="q-ac-note-body">{relation}</p>
       <p className="q-ac-note-body">{t("add.offer.caution")}</p>
       <div className="q-ac-note-acts">
@@ -81,7 +114,7 @@ function OfferCard({
   );
 }
 
-function DirectOffer({ offer }: { offer: Extract<LinkOffer, { kind: "direct" }> }) {
+function DirectOffer({ offer }: { offer: DirectLinkOffer }) {
   const { t } = useTranslation("pairing");
   const host = addressHost(offer.address);
   const rows = [{ label: t("add.offer.address"), value: offer.address }];
@@ -99,7 +132,8 @@ function DirectOffer({ offer }: { offer: Extract<LinkOffer, { kind: "direct" }> 
       title={t("add.offer.directTitle", { host })}
       rows={rows}
       relation={relation}
-      action={t("add.offer.connect", { host })}
+      changed={offer.changed}
+      action={t("add.offer.connect")}
     />
   );
 }
@@ -111,7 +145,6 @@ function ConnectOffer({ offer }: { offer: Extract<LinkOffer, { kind: "connect" }
   const known = useRemote((state) =>
     [...state.machines, ...state.linkedMachines].find((machine) => machine.id === offer.machineId),
   );
-  const name = known?.name ?? offer.machineId;
   const server = addressHost(offer.relay);
   const relation = !signedIn
     ? t("add.offer.signInFirst", { server })
@@ -120,13 +153,22 @@ function ConnectOffer({ offer }: { offer: Extract<LinkOffer, { kind: "connect" }
       : known
         ? t("add.offer.knownMachine")
         : t("add.offer.newMachine");
+  // A computer on the account goes by its own name. Otherwise the only name
+  // is the link's `m=`, written by whoever made the link: it stays a labelled
+  // row, never the title or the button.
+  const rows = [{ label: t("add.offer.server"), value: server }];
+  if (!known) rows.push({ label: t("add.offer.machine"), value: offer.machineId });
   return (
     <OfferCard
       offer={offer}
-      title={t("add.offer.connectTitle", { name })}
-      rows={[{ label: t("add.offer.server"), value: server }]}
+      title={
+        known
+          ? t("add.offer.connectTitle", { name: known.name })
+          : t("add.offer.connectTitleServer", { server })
+      }
+      rows={rows}
       relation={relation}
-      action={t("add.offer.pair", { name })}
+      action={t("add.offer.pairAction")}
     />
   );
 }

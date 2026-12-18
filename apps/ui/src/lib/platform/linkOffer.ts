@@ -23,19 +23,27 @@ import { navigate } from "@/lib/store/appStore";
 /** The directly paired computer a direct offer would take the place of. */
 export type ReplacedComputer = { endpoint: string; label: string | null };
 
+export type DirectLinkOffer = {
+  kind: "direct";
+  raw: string;
+  /** The endpoint as the link names it (`host:port` or a `ws(s)://` URL). */
+  address: string;
+  /** The name the link gives itself. Written by whoever made the link. */
+  label: string | null;
+  /** The daemon key the link names. */
+  daemonPublic: string;
+  /** The key of the direct computer in use when this was offered, or null. */
+  inUse: string | null;
+  /** Whether this device already uses the daemon key the link names. */
+  known: boolean;
+  /** The direct computer it would replace, or null when there is none. */
+  replaces: ReplacedComputer | null;
+  /** The computer in use changed after the person first saw this offer. */
+  changed: boolean;
+};
+
 export type LinkOffer =
-  | {
-      kind: "direct";
-      raw: string;
-      /** The endpoint as the link names it (`host:port` or a `ws(s)://` URL). */
-      address: string;
-      /** The name the link gives itself. Written by whoever made the link. */
-      label: string | null;
-      /** Whether this device already pinned the daemon key the link names. */
-      known: boolean;
-      /** The direct computer it would replace, or null when there is none. */
-      replaces: ReplacedComputer | null;
-    }
+  | DirectLinkOffer
   | {
       kind: "connect";
       raw: string;
@@ -43,6 +51,29 @@ export type LinkOffer =
       relay: string;
       machineId: string;
     };
+
+/**
+ * The offer for a decoded direct link, measured against the direct computer
+ * in use now. `changed` says it replaces an offer measured against another.
+ */
+export function directLinkOffer(
+  link: { raw: string; endpoint: string; label: string | null; daemonPublic: string },
+  inUse: { endpoint: string; daemonPublic: string; label: string | null } | null,
+  changed = false,
+): DirectLinkOffer {
+  const known = inUse !== null && inUse.daemonPublic === link.daemonPublic;
+  return {
+    kind: "direct",
+    raw: link.raw,
+    address: link.endpoint,
+    label: link.label,
+    daemonPublic: link.daemonPublic,
+    inUse: inUse?.daemonPublic ?? null,
+    known,
+    replaces: inUse !== null && !known ? { endpoint: inUse.endpoint, label: inUse.label } : null,
+    changed,
+  };
+}
 
 let shown: LinkOffer | null = null;
 let waiting: LinkOffer | null = null;
@@ -107,6 +138,18 @@ export function takeLinkOffer(expected: LinkOffer): LinkOffer | null {
   shown = null;
   emit();
   return expected;
+}
+
+/**
+ * Puts `next` on screen in place of `expected`, when the facts the person
+ * read changed under it: a fresh look before any yes. False when `expected`
+ * is no longer the offer on screen.
+ */
+export function replaceLinkOffer(expected: LinkOffer, next: LinkOffer): boolean {
+  if (shown !== expected) return false;
+  shown = next;
+  emit();
+  return true;
 }
 
 /** The person said no: the link is forgotten and nothing changed. */

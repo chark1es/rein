@@ -14,10 +14,12 @@ vi.mock("./addComputer", async (importOriginal) => {
 import "@/lib/i18n";
 import {
   currentLinkOffer,
+  type DirectLinkOffer,
   dismissLinkOffer,
   type LinkOffer,
   offerPairingLink,
 } from "@/lib/platform/linkOffer";
+import { forgetSecret, rememberSecret } from "@/lib/platform/secrets";
 import { store as appStore, getState } from "@/lib/store/appStore";
 import { LinkOfferCard } from "./LinkOfferCard";
 import { remoteStore } from "./remoteStore";
@@ -27,13 +29,16 @@ await ensureNamespaces(["pairing", "shell"]);
 const initialRemote = remoteStore.getState();
 const initialApp = getState();
 
-const DIRECT: LinkOffer = {
+const DIRECT: DirectLinkOffer = {
   kind: "direct",
   raw: "rein://pair?e=192.168.1.24%3A47800&d=ab&p=one-time",
   address: "192.168.1.24:47800",
   label: null,
+  daemonPublic: "ab".repeat(32),
+  inUse: null,
   known: false,
   replaces: null,
+  changed: false,
 };
 
 const CONNECT: LinkOffer = {
@@ -49,6 +54,7 @@ function offer(value: LinkOffer): void {
 
 afterEach(() => {
   cleanup();
+  forgetSecret("rein.secure.pin");
   act(() => dismissLinkOffer());
   remoteStore.setState(initialRemote);
   appStore.setState(initialApp);
@@ -69,7 +75,7 @@ describe("a pairing link waiting for a yes (ADR-230)", () => {
     expect(screen.getByText(/This computer is new to this device/)).toBeTruthy();
     expect(hand.applyAddInput).not.toHaveBeenCalled();
 
-    const connect = screen.getByRole("button", { name: "Connect to 192.168.1.24:47800" });
+    const connect = screen.getByRole("button", { name: "Connect" });
     await act(async () => {
       fireEvent.click(connect);
       // A second tap on the same card does not pair twice.
@@ -109,11 +115,17 @@ describe("a pairing link waiting for a yes (ADR-230)", () => {
     remoteStore.setState({ ...initialRemote, phase: "signed_out", user: null });
     render(<LinkOfferCard />);
     offer(CONNECT);
-    expect(screen.getByRole("heading", { name: "Pair with m-orion?" })).toBeTruthy();
+    // The link's `m=` is not a name the account knows: the title names the
+    // server, and the id is a labelled row, not the button.
+    expect(
+      screen.getByRole("heading", { name: "Pair with a computer on relay.example?" }),
+    ).toBeTruthy();
     expect(screen.getByText("relay.example")).toBeTruthy();
+    expect(screen.getByText("Machine in the link")).toBeTruthy();
+    expect(screen.getByText("m-orion")).toBeTruthy();
     expect(screen.getByText(/You'll sign in to relay\.example first/)).toBeTruthy();
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Pair with m-orion" }));
+      fireEvent.click(screen.getByRole("button", { name: "Pair" }));
     });
     expect(hand.applyAddInput).toHaveBeenCalledWith({ kind: "connect", raw: CONNECT.raw });
   });
@@ -132,12 +144,48 @@ describe("a pairing link waiting for a yes (ADR-230)", () => {
     ).toBeTruthy();
   });
 
+  it("names a computer already on the account by its own name", () => {
+    remoteStore.setState({
+      ...initialRemote,
+      machines: [{ id: "m-orion", name: "orion", hosts: [] } as never],
+    });
+    render(<LinkOfferCard />);
+    offer(CONNECT);
+    expect(screen.getByRole("heading", { name: "Pair with orion?" })).toBeTruthy();
+    expect(screen.queryByText("Machine in the link")).toBeNull();
+  });
+
+  it("asks again, with the new facts, when the computer in use changed before the yes", async () => {
+    // Offered on a phone with no direct computer; then the person paired B.
+    render(<LinkOfferCard />);
+    offer(DIRECT);
+    expect(screen.getByText(/This computer is new to this device/)).toBeTruthy();
+    rememberSecret(
+      "rein.secure.pin",
+      JSON.stringify({ endpoint: "192.168.1.30:47800", daemonPublic: "cd".repeat(32) }),
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+    });
+    // B is not replaced under the old description: the card says so first.
+    expect(hand.applyAddInput).not.toHaveBeenCalled();
+    expect(screen.getByText(/The computer you use changed after this link opened/)).toBeTruthy();
+    expect(screen.getByText(/It takes the place of 192\.168\.1\.30:47800/)).toBeTruthy();
+
+    // A fresh yes on the card that names B acts.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+    });
+    expect(hand.applyAddInput).toHaveBeenCalledWith({ kind: "direct", raw: DIRECT.raw });
+  });
+
   it("says why a yes could not be used", async () => {
     hand.applyAddInput.mockRejectedValueOnce(new Error("This pairing link is incomplete."));
     render(<LinkOfferCard />);
     offer(DIRECT);
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Connect to 192.168.1.24:47800" }));
+      fireEvent.click(screen.getByRole("button", { name: "Connect" }));
     });
     const { lastToast } = await import("@/test/toasts");
     expect(lastToast()).toMatchObject({

@@ -230,13 +230,19 @@ A pairing link opened from outside the app (a tapped link in a browser, chat or 
 system camera) never pairs, claims or switches anything by itself (ADR-230). The app opens **Add a
 computer** with a card at the top that names the computer and where it is: the address of a direct
 link (and the name the link gives itself, which whoever made the link chose), or the rein-connect
-server and computer of a relay link. It says whether the computer is new, is the one you already
-paired, or takes the place of the computer you paired by link, and that your rein-connect computers
-stay connected. For a relay link it says when you will have to sign in first or when the link names
-another rein-connect server than yours. Nothing changes until you tap **Connect to {host}** or
-**Pair with {name}**, which goes through the same steps as a scanned QR; **Don't connect** forgets
-the link. A link that arrives while the app is hidden (the phone locked or rein in the background)
-waits until you are looking at the app. A link the decoder refuses is reported and never offered.
+server of a relay link. A relay link's computer goes by its name only when it is already on your
+account; otherwise the card is titled by the server and shows the id the link gives under
+"Machine in the link". It says whether the computer is new, is the one you already paired, or takes
+the place of the computer you paired by link (or one still being paired), and that your
+rein-connect computers stay connected. For a relay link it says when you will have to sign in first
+or when the link names another rein-connect server than yours. Nothing changes until you tap
+**Connect** or **Pair**, which goes through the same steps as a scanned QR; **Don't connect**
+forgets the link. If the computer you use changed after the card appeared (you paired another one
+meanwhile), the tap does not act: the card is redrawn with the new facts and waits for a fresh tap,
+and pairing another computer by link from Add a computer drops the card. A link that arrives while
+the app is hidden (the phone locked or rein in the background) waits until you are looking at the
+app. A link that cannot be used is reported and never offered: a direct link the decoder refuses,
+and a relay link with a missing or damaged key or a time that has passed.
 A QR you scan, or a link you paste, inside Add a computer is already your choice, so it is used
 straight away as before.
 

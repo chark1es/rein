@@ -27,6 +27,7 @@ import { isDemoMode } from "@/features/demo/demoMode";
 import { forgetDirectPairing, pinnedDaemonKey } from "@/lib/client/secure";
 import { i18n } from "@/lib/i18n";
 import { isAppProtocol } from "@/lib/legacy";
+import { dismissLinkOffer } from "@/lib/platform/linkOffer";
 import { commitPairing, normaliseDaemon, readDirectLink } from "@/lib/platform/mobile";
 import { parsePairingUrl as classifyPairingUrl } from "@/lib/platform/pairingUrl";
 import { DEV_CONNECT } from "@/lib/platform/phoneStart";
@@ -127,6 +128,9 @@ export async function adoptDirectPairing(raw: string): Promise<void> {
   const replaced = pinnedDaemonKey();
   if (replaced !== null) await forgetSavedTarget(`paired:${replaced}`);
   await setSecret(DIRECT_PAIRING_KEY, link.raw);
+  // A link offered earlier was measured against the computer this replaces:
+  // it goes, rather than later replacing this one under an old description.
+  dismissLinkOffer();
   // The pairing comes to the front on a client rebuilt to read it, which
   // selects Noise; the account's computers stay connected (ADR-115).
   restartOnOwnWayIn();
