@@ -554,10 +554,14 @@ impl Forge for BitbucketClient {
             self.repo_url(repo),
             urlencode(&sha)
         );
-        let (values, _) = self
-            .get_pages(&url, 5)
-            .await
-            .unwrap_or_else(|_| (Vec::new(), false));
+        // A commit nothing reported on is a 200 with no rows. A failed or
+        // rate-limited read is an error, never an empty, "unknown" list a
+        // watch would take as the new state.
+        let (values, _) = match self.get_pages(&url, 5).await {
+            Ok(read) => read,
+            Err(ForgeError::NotFound(_)) => (Vec::new(), false),
+            Err(error) => return Err(error),
+        };
         let checks = values.iter().map(map_status).collect::<Vec<_>>();
         Ok(finish_checks(repo, number, sha, checks))
     }
@@ -1040,6 +1044,7 @@ fn map_status(value: &Value) -> ForgeCheck {
         status: bitbucket_check_status(value["state"].as_str().unwrap_or_default()),
         details_url: optional_text(value, "url"),
         required: None,
+        expected: None,
         description: optional_text(value, "description"),
         duration_ms: duration_ms(created_at.as_ref(), updated_at.as_ref()),
         started_at: created_at,

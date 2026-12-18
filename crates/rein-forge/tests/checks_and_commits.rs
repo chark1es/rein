@@ -254,9 +254,9 @@ async fn gitlab_rerun_retries_the_head_pipeline() {
         .rerun_failed_checks(&repo(ForgeKind::GitLab, &server.uri()), 7)
         .await
         .unwrap();
-    // Two jobs failed (`test` and the allow-failure `lint`); the pipeline retry
-    // re-queues both.
-    assert_eq!(requested, 2);
+    // Only `test` failed the pipeline: the allow-failure `lint` passed it
+    // "with warnings", so it is not counted (the retry re-queues it anyway).
+    assert_eq!(requested, 1);
 }
 
 #[tokio::test]

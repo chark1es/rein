@@ -2626,6 +2626,7 @@ mod tests {
             completed_at: completed.map(at),
             duration_ms: None,
             required,
+            expected: None,
         }
     }
 

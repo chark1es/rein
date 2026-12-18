@@ -378,6 +378,7 @@ mod tests {
                     completed_at: None,
                     duration_ms: None,
                     required: None,
+                    expected: None,
                 },
                 ForgeCheck {
                     name: "ci/lint".into(),
@@ -388,6 +389,7 @@ mod tests {
                     completed_at: None,
                     duration_ms: None,
                     required: None,
+                    expected: None,
                 },
             ],
             rerun: crate::rerun_support(ForgeKind::GitHub),

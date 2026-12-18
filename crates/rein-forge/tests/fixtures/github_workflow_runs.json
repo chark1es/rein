@@ -1,0 +1,14 @@
+{
+  "total_count": 3,
+  "workflow_runs": [
+    {"id": 611, "name": "CI", "head_sha": "9f2c1d0e8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d",
+     "run_number": 42, "event": "pull_request", "status": "completed", "conclusion": "success",
+     "workflow_id": 7001, "check_suite_id": 31},
+    {"id": 610, "name": "CI", "head_sha": "9f2c1d0e8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d",
+     "run_number": 41, "event": "pull_request", "status": "completed", "conclusion": "cancelled",
+     "workflow_id": 7001, "check_suite_id": 30},
+    {"id": 612, "name": "Release", "head_sha": "9f2c1d0e8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d",
+     "run_number": 9, "event": "push", "status": "completed", "conclusion": "cancelled",
+     "workflow_id": 7002, "check_suite_id": 32}
+  ]
+}

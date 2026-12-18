@@ -3931,6 +3931,7 @@ mod watch_grant {
                     completed_at: None,
                     duration_ms: None,
                     required: Some(true),
+                    expected: None,
                 }]
             } else {
                 (0..failures)
@@ -3943,6 +3944,7 @@ mod watch_grant {
                         completed_at: None,
                         duration_ms: None,
                         required: Some(true),
+                        expected: None,
                     })
                     .collect()
             };

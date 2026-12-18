@@ -10,12 +10,12 @@
 
 use async_trait::async_trait;
 use rein_protocol::{
-    ForgeCapabilities, ForgeCheck, ForgeChecks, ForgeChecksState, ForgeComment, ForgeCommentPage,
-    ForgeCommit, ForgeCommits, ForgeDiffPage, ForgeDiffSide, ForgeFileDiff, ForgeFileStatus,
-    ForgeIssue, ForgeIssueComment, ForgeIssueCommentPage, ForgeIssueFilter, ForgeIssuePage,
-    ForgeIssueUpdate, ForgeKind, ForgeLabel, ForgeMergeable, ForgeNewPr, ForgePrFilter,
-    ForgePrState, ForgePrSummary, ForgePullRequest, ForgeRepoRef, ForgeReview, ForgeReviewComment,
-    ForgeReviewState, ForgeReviewThread,
+    ForgeCapabilities, ForgeCheck, ForgeCheckStatus, ForgeChecks, ForgeChecksState, ForgeComment,
+    ForgeCommentPage, ForgeCommit, ForgeCommits, ForgeDiffPage, ForgeDiffSide, ForgeFileDiff,
+    ForgeFileStatus, ForgeIssue, ForgeIssueComment, ForgeIssueCommentPage, ForgeIssueFilter,
+    ForgeIssuePage, ForgeIssueUpdate, ForgeKind, ForgeLabel, ForgeMergeable, ForgeNewPr,
+    ForgePrFilter, ForgePrState, ForgePrSummary, ForgePullRequest, ForgeRepoRef, ForgeReview,
+    ForgeReviewComment, ForgeReviewState, ForgeReviewThread,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -312,10 +312,17 @@ impl Forge for GitLabClient {
                 "{}/pipelines/{id}/jobs?per_page=100",
                 self.project_url(repo)
             );
-            if let Ok(jobs) = self.get_all(&jobs_url, 5).await {
-                for job in &jobs {
-                    checks.push(map_job(job));
-                }
+            // Jobs this token may not list (hidden pipelines answer 403 or
+            // 404) leave the pipeline's own status, which already sums every
+            // job. Any other failure fails the read: a rate limit or a 5xx is
+            // not an empty job list.
+            let jobs = match self.get_all(&jobs_url, 5).await {
+                Ok(jobs) => jobs,
+                Err(ForgeError::NotFound(_) | ForgeError::Forbidden { .. }) => Vec::new(),
+                Err(error) => return Err(error),
+            };
+            for job in &jobs {
+                checks.push(map_job(job));
             }
         }
         if checks.is_empty() && pipeline["status"].as_str().is_some() {
@@ -872,12 +879,17 @@ fn map_job(value: &Value) -> ForgeCheck {
     let completed_at = parse_optional_datetime(value.get("finished_at"), "finished_at")
         .ok()
         .flatten();
+    let allow_failure = value["allow_failure"].as_bool();
     ForgeCheck {
         name: text(value, "name"),
-        status: gitlab_check_status(value["status"].as_str().unwrap_or_default()),
+        status: job_status(
+            gitlab_check_status(value["status"].as_str().unwrap_or_default()),
+            allow_failure == Some(true),
+        ),
         details_url: optional_text(value, "web_url"),
         // A job that may not fail is what GitLab gates the merge on.
-        required: value["allow_failure"].as_bool().map(|allowed| !allowed),
+        required: allow_failure.map(|allowed| !allowed),
+        expected: None,
         description: optional_text(value, "failure_reason"),
         duration_ms: value["duration"]
             .as_f64()
@@ -888,12 +900,35 @@ fn map_job(value: &Value) -> ForgeCheck {
     }
 }
 
+/// A job's status as the pipeline counts it.
+///
+/// GitLab passes a pipeline "with warnings" when a job that is allowed to fail
+/// fails or is cancelled, and a manual job that is allowed to fail (the usual
+/// manual deploy) never holds the pipeline up. Both read as neutral, so such a
+/// job neither fails the PR nor keeps it pending forever. A blocking manual
+/// job (`allow_failure: false`) really does wait for someone, and stays
+/// "action required".
+fn job_status(status: ForgeCheckStatus, allow_failure: bool) -> ForgeCheckStatus {
+    match status {
+        ForgeCheckStatus::Failure
+        | ForgeCheckStatus::Cancelled
+        | ForgeCheckStatus::TimedOut
+        | ForgeCheckStatus::ActionRequired
+            if allow_failure =>
+        {
+            ForgeCheckStatus::Neutral
+        }
+        status => status,
+    }
+}
+
 fn map_pipeline(value: &Value) -> ForgeCheck {
     ForgeCheck {
         name: "pipeline".into(),
         status: gitlab_check_status(value["status"].as_str().unwrap_or_default()),
         details_url: optional_text(value, "web_url"),
         required: None,
+        expected: None,
         description: optional_text(value, "ref"),
         started_at: None,
         completed_at: None,

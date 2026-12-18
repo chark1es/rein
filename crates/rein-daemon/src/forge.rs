@@ -2327,6 +2327,7 @@ mod tests {
             completed_at: None,
             duration_ms: None,
             required: None,
+            expected: None,
         });
         let second = checks_signature(&changed);
         assert_ne!(first, second);

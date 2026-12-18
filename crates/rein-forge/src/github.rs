@@ -9,26 +9,29 @@
 use async_trait::async_trait;
 use chrono::Utc;
 use rein_protocol::{
-    ForgeCapabilities, ForgeCheck, ForgeChecks, ForgeChecksState, ForgeComment, ForgeCommentPage,
-    ForgeCommits, ForgeDiffPage, ForgeDiffSide, ForgeFileDiff, ForgeFileStatus, ForgeIssue,
-    ForgeIssueComment, ForgeIssueCommentPage, ForgeIssueFilter, ForgeIssuePage, ForgeIssueUpdate,
-    ForgeKind, ForgeLabel, ForgeMergeable, ForgeNewPr, ForgePrFilter, ForgePrState, ForgePrSummary,
-    ForgePullRequest, ForgeRepoRef, ForgeReview, ForgeReviewComment, ForgeReviewState,
-    ForgeReviewThread,
+    ForgeCapabilities, ForgeCheck, ForgeCheckStatus, ForgeChecks, ForgeChecksState, ForgeComment,
+    ForgeCommentPage, ForgeCommits, ForgeDiffPage, ForgeDiffSide, ForgeFileDiff, ForgeFileStatus,
+    ForgeIssue, ForgeIssueComment, ForgeIssueCommentPage, ForgeIssueFilter, ForgeIssuePage,
+    ForgeIssueUpdate, ForgeKind, ForgeLabel, ForgeMergeable, ForgeNewPr, ForgePrFilter,
+    ForgePrState, ForgePrSummary, ForgePullRequest, ForgeRepoRef, ForgeReview, ForgeReviewComment,
+    ForgeReviewState, ForgeReviewThread,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
 use url::form_urlencoded;
 
 use crate::common::{
-    duration_ms, end_times, finish_checks, github_check_status, lenient_datetime,
-    map_commit_gh_like, optional_text, parse_datetime, parse_optional_datetime, text,
-    validate_repo,
+    RequiredSyntax, duration_ms, end_times, finish_checks, github_check_status, lenient_datetime,
+    map_commit_gh_like, mark_required, optional_text, parse_datetime, parse_optional_datetime,
+    text, validate_repo,
 };
 use crate::error::{ForgeError, Result};
 use crate::http::{ForgeHttp, auth_header, next_link};
 use crate::remote::{api_base_url, validate_base_url};
 use crate::{Forge, ForgeViewer, PrPage};
+
+/// Check-run pages read per commit (100 runs each).
+const CHECK_RUN_PAGES: usize = 10;
 
 /// GitHub REST and GraphQL client.
 pub struct GitHubClient {
@@ -116,11 +119,17 @@ impl GitHubClient {
         Ok(values.iter().filter_map(map_review).collect())
     }
 
+    /// The PR's review threads with their resolved flags, and whether any
+    /// thread has more comments than were read. `None` when GraphQL is not
+    /// available to this token (an old GHES, a missing scope), so the caller
+    /// falls back to REST. A rate limit, a 5xx or a network failure is an
+    /// error: the resolved flags are then unknown, and showing every thread
+    /// as open would tell the agent to address threads already resolved.
     async fn review_threads(
         &self,
         repo: &ForgeRepoRef,
         number: u32,
-    ) -> Result<Option<Vec<ForgeReviewThread>>> {
+    ) -> Result<Option<(Vec<ForgeReviewThread>, bool)>> {
         let query = r#"
 query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
   repository(owner: $owner, name: $repo) {
@@ -136,6 +145,7 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
           originalLine
           diffSide
           comments(first: 100) {
+            pageInfo { hasNextPage }
             nodes {
               id
               databaseId
@@ -153,6 +163,7 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
   }
 }"#;
         let mut threads = Vec::new();
+        let mut truncated = false;
         let mut cursor: Option<String> = None;
         loop {
             let body = json!({
@@ -166,16 +177,24 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
             });
             let value = match self.http.post_json(&self.graphql, &body).await {
                 Ok(value) => value,
-                Err(ForgeError::Unauthorized { .. } | ForgeError::Forbidden { .. }) => {
-                    return Ok(None);
-                }
-                Err(_) => return Ok(None),
+                Err(
+                    ForgeError::Unauthorized { .. }
+                    | ForgeError::Forbidden { .. }
+                    | ForgeError::NotFound(_),
+                ) => return Ok(None),
+                Err(error) => return Err(error),
             };
+            if let Some(error) = graphql_rate_limit(&value) {
+                return Err(error);
+            }
             let connection = &value["data"]["repository"]["pullRequest"]["reviewThreads"];
             let Some(nodes) = connection["nodes"].as_array() else {
                 return Ok(None);
             };
             for node in nodes {
+                if node["comments"]["pageInfo"]["hasNextPage"].as_bool() == Some(true) {
+                    truncated = true;
+                }
                 if let Some(thread) = map_review_thread(node) {
                     threads.push(thread);
                 }
@@ -193,7 +212,7 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
                 break;
             }
         }
-        Ok(Some(threads))
+        Ok(Some((threads, truncated)))
     }
 
     fn fallback_threads(comments: &[Value]) -> Vec<ForgeReviewThread> {
@@ -267,6 +286,118 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
             }
         }
         known.then_some(names)
+    }
+
+    /// Every check run on a commit, following pages until `total_count`.
+    /// Any failed page fails the read: a partial list is not an answer.
+    async fn check_runs(&self, base: &str, sha: &str) -> Result<Vec<Value>> {
+        let mut runs = Vec::new();
+        for page in 1..=CHECK_RUN_PAGES {
+            let value = self
+                .get_json(&format!(
+                    "{base}/commits/{sha}/check-runs?per_page=100&page={page}"
+                ))
+                .await?;
+            let batch = value["check_runs"].as_array().ok_or_else(|| {
+                ForgeError::Parse("GitHub returned no check_runs collection".into())
+            })?;
+            runs.extend(batch.iter().cloned());
+            let total = value["total_count"].as_u64().unwrap_or(0) as usize;
+            if batch.is_empty() || runs.len() >= total {
+                break;
+            }
+        }
+        Ok(runs)
+    }
+
+    /// Drops cancelled check runs that a newer pull-request run of the same
+    /// workflow replaced.
+    ///
+    /// `concurrency: cancel-in-progress` cancels the older run when a commit
+    /// is pushed again or the PR is re-synchronised, and the cancelled jobs
+    /// can carry other names (an unexpanded matrix), so "latest per name"
+    /// keeps them and the PR reads as failing. Runs are grouped by workflow
+    /// and event; only `pull_request` events are compared, because other
+    /// events can run one commit in different scopes (a branch and a tag)
+    /// that replace nothing. A required check is only replaced by a newer
+    /// check of the same name, which GitHub's latest-per-name listing already
+    /// does, so required checks are kept. When the runs cannot be read, the
+    /// cancelled checks stay: a missed replacement reads as a failure, never
+    /// as a pass.
+    async fn drop_superseded_cancelled(
+        &self,
+        base: &str,
+        sha: &str,
+        runs: &[Value],
+        checks: &mut Vec<ForgeCheck>,
+    ) {
+        let cancelled_suites: Vec<u64> = runs
+            .iter()
+            .filter(|run| run["conclusion"] == "cancelled")
+            .filter_map(|run| run["check_suite"]["id"].as_u64())
+            .collect();
+        if cancelled_suites.is_empty() {
+            return;
+        }
+        let Ok(value) = self
+            .get_json(&format!("{base}/actions/runs?head_sha={sha}&per_page=100"))
+            .await
+        else {
+            return;
+        };
+        let Some(workflow_runs) = value["workflow_runs"].as_array() else {
+            return;
+        };
+        // (workflow id, event) → newest run number, and suite → its run.
+        let mut newest: std::collections::HashMap<(u64, String), u64> =
+            std::collections::HashMap::new();
+        let mut by_suite: std::collections::HashMap<u64, ((u64, String), u64)> =
+            std::collections::HashMap::new();
+        for run in workflow_runs {
+            let event = text(run, "event");
+            if !matches!(event.as_str(), "pull_request" | "pull_request_target") {
+                continue;
+            }
+            let (Some(workflow), Some(number), Some(suite)) = (
+                run["workflow_id"].as_u64(),
+                run["run_number"].as_u64(),
+                run["check_suite_id"].as_u64(),
+            ) else {
+                continue;
+            };
+            let lineage = (workflow, event);
+            let entry = newest.entry(lineage.clone()).or_insert(number);
+            *entry = (*entry).max(number);
+            by_suite.insert(suite, (lineage, number));
+        }
+        let superseded: std::collections::HashSet<u64> = runs
+            .iter()
+            .filter(|run| run["conclusion"] == "cancelled")
+            .filter_map(|run| {
+                let suite = run["check_suite"]["id"].as_u64()?;
+                let (lineage, number) = by_suite.get(&suite)?;
+                (newest.get(lineage).is_some_and(|top| number < top))
+                    .then(|| run["id"].as_u64())
+                    .flatten()
+            })
+            .collect();
+        if superseded.is_empty() {
+            return;
+        }
+        let superseded_names: std::collections::HashSet<String> = runs
+            .iter()
+            .filter(|run| {
+                run["id"]
+                    .as_u64()
+                    .is_some_and(|id| superseded.contains(&id))
+            })
+            .map(|run| text(run, "name"))
+            .collect();
+        checks.retain(|check| {
+            check.status != ForgeCheckStatus::Cancelled
+                || check.required == Some(true)
+                || !superseded_names.contains(&check.name)
+        });
     }
 
     async fn head_sha(&self, repo: &ForgeRepoRef, number: u32) -> Result<String> {
@@ -450,11 +581,11 @@ impl Forge for GitHubClient {
             .await?;
         let reviews = self.fetch_reviews(repo, number).await?;
         let comments = general.iter().filter_map(map_comment).collect::<Vec<_>>();
-        let threads = match self.review_threads(repo, number).await? {
-            Some(threads) => threads,
-            None => Self::fallback_threads(&inline),
+        let (threads, threads_truncated) = match self.review_threads(repo, number).await? {
+            Some(read) => read,
+            None => (Self::fallback_threads(&inline), false),
         };
-        let has_more = general.len() >= 500 || inline.len() >= 500;
+        let has_more = general.len() >= 500 || inline.len() >= 500 || threads_truncated;
         Ok(ForgeCommentPage {
             repo: repo.clone(),
             number,
@@ -473,36 +604,34 @@ impl Forge for GitHubClient {
             .map(ToOwned::to_owned)
             .ok_or_else(|| ForgeError::Parse("the PR has no head SHA".into()))?;
         let base = self.repo_url(repo);
-        let mut checks = Vec::new();
 
-        if let Ok(value) = self
-            .get_json(&format!("{base}/commits/{sha}/check-runs?per_page=100"))
-            .await
-        {
-            if let Some(runs) = value["check_runs"].as_array() {
-                for run in runs {
-                    checks.push(map_check_run(run));
+        // Both sources must be read in full. A rate-limited or failed
+        // check-runs read next to a green commit status would otherwise look
+        // like a complete, passing list while CI is still running.
+        let runs = self.check_runs(&base, &sha).await?;
+        let mut checks: Vec<ForgeCheck> = runs.iter().map(map_check_run).collect();
+        let statuses = match self.get_json(&format!("{base}/commits/{sha}/status")).await {
+            Ok(value) => value,
+            // No combined status for this commit: nothing posted one.
+            Err(ForgeError::NotFound(_)) => Value::Null,
+            Err(error) => return Err(error),
+        };
+        if let Some(contexts) = statuses["statuses"].as_array() {
+            for context in contexts {
+                let name = text(context, "context");
+                if checks.iter().any(|check| check.name == name) {
+                    continue;
                 }
-            }
-        }
-        if let Ok(value) = self.get_json(&format!("{base}/commits/{sha}/status")).await {
-            if let Some(contexts) = value["statuses"].as_array() {
-                for context in contexts {
-                    let name = text(context, "context");
-                    if checks.iter().any(|check| check.name == name) {
-                        continue;
-                    }
-                    checks.push(map_status_context(context));
-                }
+                checks.push(map_status_context(context));
             }
         }
         if let Some(base_ref) = pr["base"]["ref"].as_str()
             && let Some(required) = self.required_contexts(repo, base_ref).await
         {
-            for check in &mut checks {
-                check.required = Some(required.iter().any(|name| name == &check.name));
-            }
+            mark_required(&mut checks, &required, RequiredSyntax::Exact);
         }
+        self.drop_superseded_cancelled(&base, &sha, &runs, &mut checks)
+            .await;
         Ok(finish_checks(repo, number, sha, checks))
     }
 
@@ -681,6 +810,23 @@ impl Forge for GitHubClient {
     ) -> Result<ForgeIssue> {
         crate::issues::github::update(&self.http, &self.api, repo, number, update).await
     }
+}
+
+/// A GraphQL answer that is a rate limit. GitHub sends the GraphQL limit as
+/// HTTP 200 with an error of type `RATE_LIMITED`, not as a status code.
+fn graphql_rate_limit(value: &Value) -> Option<ForgeError> {
+    // The forge's own message is not echoed: a fixed one cannot carry
+    // anything that should not reach a client or a log.
+    value["errors"]
+        .as_array()?
+        .iter()
+        .any(|error| error["type"] == "RATE_LIMITED")
+        .then(|| ForgeError::RateLimited {
+            forge: ForgeKind::GitHub,
+            retry_after_secs: None,
+            retry_at: None,
+            message: "the GraphQL rate limit was reached".into(),
+        })
 }
 
 fn graphql_url(base_url: &str) -> String {
@@ -1010,6 +1156,7 @@ fn map_check_run(value: &Value) -> ForgeCheck {
         details_url: optional_text(value, "html_url")
             .or_else(|| optional_text(value, "details_url")),
         required: None,
+        expected: None,
         description: optional_text(&value["output"], "title")
             .or_else(|| optional_text(&value["output"], "summary")),
         duration_ms: duration_ms(started_at.as_ref(), completed_at.as_ref()),
@@ -1030,6 +1177,7 @@ fn map_status_context(value: &Value) -> ForgeCheck {
         status: github_check_status(value["state"].as_str().unwrap_or_default(), None),
         details_url: optional_text(value, "target_url"),
         required: None,
+        expected: None,
         description: optional_text(value, "description"),
         duration_ms: duration_ms(created_at.as_ref(), updated_at.as_ref()),
         started_at: created_at,
