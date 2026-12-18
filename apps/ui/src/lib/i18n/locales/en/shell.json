@@ -430,6 +430,10 @@
     "devicesUnsupported": {
       "message": "This computer can't show devices yet.",
       "hint": "Update rein on that computer to see its simulators, emulators and Android phones."
+    },
+    "guardedDeleteUnsupported": {
+      "message": "This computer can't safely delete a file a turn created yet.",
+      "hint": "Update rein on that computer, then revert again. Nothing was deleted."
     }
   },
   "workflowAsk": {

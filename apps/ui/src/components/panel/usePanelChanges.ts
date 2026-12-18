@@ -7,8 +7,8 @@ import {
   loadDiffsBounded,
   loadFileDiff,
   loadTurnChanges,
+  type RevertPlan,
   revertFiles,
-  revertFile as revertOne,
 } from "@/features/changes/store";
 import type { FsDiff, FsTurnChanges, ThreadSummary, TurnId } from "@/gen";
 import { toProtoError } from "@/lib/client/errors";
@@ -32,6 +32,7 @@ export type PanelChanges = {
   selectTurn: (turnId: TurnId | null) => void;
   mode: ChangeMode;
   setMode: (mode: ChangeMode) => void;
+  /** The listed turn's files, only while they are the selected turn's. */
   changes: FsTurnChanges | null;
   diffs: Record<string, FsDiff | null>;
   loading: boolean;
@@ -39,8 +40,18 @@ export type PanelChanges = {
   error: string | null;
   added: number;
   removed: number;
-  revertAll: () => Promise<void>;
-  revertFile: (path: string) => Promise<void>;
+  /**
+   * Whether Revert may act: the list on screen is the selected thread and
+   * turn's, and no reload of it is in flight.
+   */
+  actionable: boolean;
+  /**
+   * Freezes what a confirmation shows (one file, or every listed file) so
+   * the revert runs on exactly that, whatever the panel loads meanwhile.
+   * `null` while the panel is not actionable.
+   */
+  planRevert: (path?: string) => RevertPlan | null;
+  runRevert: (plan: RevertPlan) => Promise<void>;
   reload: () => void;
 };
 
@@ -78,6 +89,12 @@ export function usePanelChanges(
 
   const latestTurn = latestRealTurn(log?.turns)?.id ?? null;
   const turnId = pickedTurn ?? latestTurn;
+
+  // Only a list that is the selected thread and turn's is shown and acted
+  // on. Between picking another turn (or a new turn starting) and its list
+  // arriving, the old list would revert the wrong turn's files.
+  const listed =
+    changes && changes.thread_id === threadId && changes.turn_id === turnId ? changes : null;
 
   // A different thread starts from its latest logged turn again.
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset when the selection changes, not when the setter identity does.
@@ -128,20 +145,20 @@ export function usePanelChanges(
   // A string, so a fresh `{ path }` object each render does not reload.
   const wantedKey = typeof wanted === "string" ? wanted : `path:${wanted.path ?? ""}`;
   useEffect(() => {
-    if (!thread || !changes || changes.files.length === 0 || wantedKey === "none") {
+    if (!thread || !listed || listed.files.length === 0 || wantedKey === "none") {
       setDiffs({});
       setDiffsLoading(false);
       return;
     }
     const paths =
       wantedKey === "all"
-        ? changes.files.map((file) => file.path)
+        ? listed.files.map((file) => file.path)
         : [
-            changes.files.find((file) => `path:${file.path}` === wantedKey)?.path ??
-              (changes.files[0]?.path as string),
+            listed.files.find((file) => `path:${file.path}` === wantedKey)?.path ??
+              (listed.files[0]?.path as string),
           ];
     let cancelled = false;
-    const against = againstFor(mode, thread, turnId ?? changes.turn_id);
+    const against = againstFor(mode, thread, listed.turn_id);
     setDiffs({});
     setDiffsLoading(true);
     void loadDiffsBounded(
@@ -155,7 +172,7 @@ export function usePanelChanges(
     return () => {
       cancelled = true;
     };
-  }, [thread, changes, mode, turnId, wantedKey]);
+  }, [thread, listed, mode, wantedKey]);
 
   const reload = useCallback(() => setNonce((value) => value + 1), []);
 
@@ -188,39 +205,37 @@ export function usePanelChanges(
     [reload],
   );
 
-  // A revert always undoes the listed turn, whichever comparison is shown:
-  // the store reuses a shown diff only when it is that turn's.
-  const revertAll = useCallback(async () => {
-    if (!thread || !changes) return;
-    const results = await revertFiles(
-      (request) => getClient().request(request),
-      thread,
-      changes.turn_id,
-      changes.files,
-      diffs,
-    );
-    report(results, changes.files.length);
-  }, [thread, changes, diffs, report]);
+  const actionable = listed !== null && thread !== null && !loading;
 
-  const revertFile = useCallback(
-    async (path: string) => {
-      if (!thread || !changes) return;
-      const file = changes.files.find((candidate) => candidate.path === path);
-      if (!file) return;
-      const result = await revertOne(
-        (request) => getClient().request(request),
-        thread,
-        changes.turn_id,
-        file,
-        diffs[path] ?? null,
-      );
-      report([result], 1);
+  const planRevert = useCallback(
+    (path?: string): RevertPlan | null => {
+      if (!actionable || !listed || !thread) return null;
+      const files =
+        path === undefined ? listed.files : listed.files.filter((file) => file.path === path);
+      if (files.length === 0) return null;
+      return { thread, turnId: listed.turn_id, files, scope: path === undefined ? "all" : "file" };
     },
-    [thread, changes, diffs, report],
+    [actionable, listed, thread],
   );
 
-  const added = changes?.files.reduce((sum, file) => sum + file.added, 0) ?? 0;
-  const removed = changes?.files.reduce((sum, file) => sum + file.removed, 0) ?? 0;
+  // A revert always undoes the planned turn, whichever comparison is shown:
+  // the store reuses a shown diff only when it is that turn's.
+  const runRevert = useCallback(
+    async (plan: RevertPlan) => {
+      const results = await revertFiles(
+        (request) => getClient().request(request),
+        plan.thread,
+        plan.turnId,
+        plan.files,
+        diffs,
+      );
+      report(results, plan.files.length);
+    },
+    [diffs, report],
+  );
+
+  const added = listed?.files.reduce((sum, file) => sum + file.added, 0) ?? 0;
+  const removed = listed?.files.reduce((sum, file) => sum + file.removed, 0) ?? 0;
 
   return {
     turns,
@@ -228,15 +243,16 @@ export function usePanelChanges(
     selectTurn: setPickedTurn,
     mode,
     setMode,
-    changes,
+    changes: listed,
     diffs,
     loading,
     diffsLoading,
     error,
     added,
     removed,
-    revertAll,
-    revertFile,
+    actionable,
+    planRevert,
+    runRevert,
     reload,
   };
 }

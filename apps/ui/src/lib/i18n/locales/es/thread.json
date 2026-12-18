@@ -335,8 +335,9 @@
       "allDeletes_one": "{{count, number}} de ellos se creó en este turno y se elimina.",
       "allDeletes_many": "{{count, number}} de ellos se crearon en este turno y se eliminan.",
       "allDeletes_other": "{{count, number}} de ellos se crearon en este turno y se eliminan.",
-      "headNote": "Revertir deshace solo este turno, aunque estés comparando con HEAD.",
-      "keepsLater": "Un archivo que cambió después de cargar esta lista no se toca."
+      "headNote": "Comparar con HEAD solo cambia la vista: Revertir sigue devolviendo cada archivo a como estaba antes de este turno.",
+      "keepsLater": "Un archivo que cambió después de cargar esta lista no se toca.",
+      "discardsLater": "Eso también descarta todas las ediciones hechas desde entonces en estos archivos que ya están en esta lista, incluidas las de turnos posteriores y las tuyas."
     },
     "reverted_one": "Se revirtió {{count, number}} archivo.",
     "reverted_many": "Se revirtieron {{count, number}} archivos.",
@@ -351,7 +352,8 @@
       "notWritten": "El daemon no escribió el archivo.",
       "conflict": "El archivo cambió después de cargar el diff. Recarga y vuelve a intentarlo.",
       "alreadyGone": "El archivo ya no existe.",
-      "noSnapshot": "rein no guardó el estado de este archivo antes del turno, así que no se tocó."
+      "noSnapshot": "rein no guardó el estado de este archivo antes del turno, así que no se tocó.",
+      "unknownBase": "rein en ese ordenador es demasiado antiguo para saber si este turno creó el archivo, así que no se tocó. Actualiza rein allí para revertirlo."
     },
     "card": {
       "changed_one": "{{count, number}} archivo cambiado",

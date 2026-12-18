@@ -1240,6 +1240,88 @@ describe("ReinClient", () => {
     client.stop();
   });
 
+  it("never sends a revert's guarded delete to a daemon that ignores the etag (ADR-222)", async () => {
+    const { client, transports } = harness(
+      () =>
+        new FakeTransport((frame, reply) => {
+          if (frame.body.type !== "fs_delete") return false;
+          reply({
+            type: "fs_deleted",
+            result: { path: frame.body.path, trash_id: "t1", trashed_to: "/trash" },
+          });
+          return true;
+        }),
+    );
+    client.start();
+    await settle();
+    // The default hello is an older daemon's: no `guarded_delete`.
+    const guarded = await client
+      .request({
+        type: "fs_delete",
+        host: "host_test",
+        workspace: "/w",
+        path: "a.ts",
+        base_etag: "e1",
+      })
+      .catch((caught: unknown) => caught);
+    expect(guarded).toBeInstanceOf(ReinRequestError);
+    expect(clientSource((guarded as ReinRequestError).proto)?.kind).toBe(
+      "guardedDeleteUnsupported",
+    );
+    // A plain delete (the file tree's) still works with that daemon.
+    const plain = await client.request({
+      type: "fs_delete",
+      host: "host_test",
+      workspace: "/w",
+      path: "b.ts",
+    });
+    expect(plain.type).toBe("fs_deleted");
+    const deletes = (transports[0]?.sent ?? []).filter((frame) => frame.body.type === "fs_delete");
+    expect(deletes.map((frame) => (frame.body as { path: string }).path)).toEqual(["b.ts"]);
+    client.stop();
+  });
+
+  it("sends a guarded delete to a daemon that checks the etag", async () => {
+    const { client, transports } = harness(
+      () =>
+        new FakeTransport((frame, reply) => {
+          if (frame.body.type === "hello") {
+            reply({
+              type: "hello",
+              protocol_version: 1,
+              server_version: "test",
+              device_id: "dev_test",
+              daemon_machine_id: null,
+              local_host: "host_test",
+              hosts: [],
+              daemon_timezone: "UTC",
+              guarded_delete: true,
+            });
+            return true;
+          }
+          if (frame.body.type !== "fs_delete") return false;
+          reply({
+            type: "fs_deleted",
+            result: { path: frame.body.path, trash_id: "t1", trashed_to: "/trash" },
+          });
+          return true;
+        }),
+    );
+    client.start();
+    await settle();
+    const deleted = await client.request({
+      type: "fs_delete",
+      host: "host_test",
+      workspace: "/w",
+      path: "a.ts",
+      base_etag: "e1",
+    });
+    expect(deleted.type).toBe("fs_deleted");
+    const sent = (transports[0]?.sent ?? []).find((frame) => frame.body.type === "fs_delete");
+    expect((sent?.body as { base_etag?: string } | undefined)?.base_etag).toBe("e1");
+    client.stop();
+  });
+
   it("folds a release pushed while subscribing into that handshake's ready (ADR-138)", async () => {
     vi.useFakeTimers();
     try {

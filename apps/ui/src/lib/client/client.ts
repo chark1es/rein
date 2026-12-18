@@ -132,6 +132,11 @@ type ResponseOfRest<T extends ClientRequest["type"]> = T extends "thread_move_op
             ? Extract<ResponseBody, { type: "secret_reference_checked" }>
             : ResponseOfOthers<T>;
 
+/** A delete that relies on the daemon checking `base_etag` (a revert's, ADR-222). */
+function isGuardedDelete(body: ClientRequest): boolean {
+  return body.type === "fs_delete" && body.base_etag !== undefined;
+}
+
 /** Requests only a daemon that reports `hello.secrets` understands (ADR-151). */
 const SECRETS_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set([
   "get_secrets_status",
@@ -1148,6 +1153,8 @@ export class ReinClient {
   private machineAppearanceSupported = false;
   /** Whether the daemon reads `op://` references and opens secret cards (ADR-151). */
   private secretsSupported = false;
+  /** Whether `fs_delete` honours `base_etag` (`hello.guarded_delete`, ADR-222). */
+  private guardedDeleteSupported = false;
   private snapshot: ConnectionSnapshot;
   private readonly transportFactory: (context: {
     url: string;
@@ -1683,6 +1690,11 @@ export class ReinClient {
     if (SECRETS_REQUESTS.has(body.type) && !this.secretsSupported) {
       throw new ReinRequestError(clientProto("unsupported", "secretsUnsupported"));
     }
+    // An older daemon ignores `base_etag` and deletes whatever the path holds,
+    // so a delete that depends on it is never sent there (ADR-222).
+    if (isGuardedDelete(body) && !this.guardedDeleteSupported) {
+      throw new ReinRequestError(clientProto("unsupported", "guardedDeleteUnsupported"));
+    }
     for (;;) {
       try {
         return await this.dispatch(body, { timeoutMs: Math.max(1, deadline - Date.now()) });
@@ -2026,6 +2038,7 @@ export class ReinClient {
       this.hostLoadNow = hello.host_load ?? null;
       this.machineAppearanceSupported = hello.machine_appearance ?? false;
       this.secretsSupported = hello.secrets ?? false;
+      this.guardedDeleteSupported = hello.guarded_delete ?? false;
 
       const reconnected = this.everReady;
       this.everReady = true;

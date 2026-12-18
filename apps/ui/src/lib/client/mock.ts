@@ -397,6 +397,7 @@ function turnChanges(threadId: string, turnId: string): FsTurnChanges {
         removed: 1,
         before_etag: "mock-before-setup",
         after_etag: "mock-after-setup",
+        baseline: "present",
       },
       {
         path: "src/auth/session.test.ts",
@@ -404,6 +405,7 @@ function turnChanges(threadId: string, turnId: string): FsTurnChanges {
         removed: 2,
         before_etag: "mock-before-test",
         after_etag: "mock-after-test",
+        baseline: "present",
       },
     ],
   };
@@ -3283,6 +3285,7 @@ class MockDaemon {
           machine_appearance: true,
           appearance: this.appearance,
           secrets: true,
+          guarded_delete: true,
         });
         return;
       case "force_stop_agent": {

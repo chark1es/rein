@@ -16,8 +16,8 @@ import {
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
-import { revertDeletes } from "@/features/changes/store";
-import type { FsTurnFile, ThreadSummary } from "@/gen";
+import { type RevertPlan, revertDeletes, shownAsNew } from "@/features/changes/store";
+import type { ThreadSummary } from "@/gen";
 import { harnessLabel, harnessSeed } from "@/lib/entities";
 import { absoluteTime } from "@/lib/format";
 import { joinSentences } from "@/lib/i18n/sentences";
@@ -49,9 +49,13 @@ export function ChangesSection({
   const { mode, setMode, turns, turnId, changes: turnChanges, diffs, loading, error } = changes;
   const files = turnChanges?.files ?? [];
   const turnLabel = pickedLabel(turns, turnId, t("changes.noTurns"));
-  const [confirm, setConfirm] = useState<
-    { kind: "all" } | { kind: "file"; path: string; name: string } | null
-  >(null);
+  // The confirmation holds a frozen plan, so it reverts exactly what it
+  // describes even if the list reloads or another turn is picked meanwhile.
+  const [confirm, setConfirm] = useState<RevertPlan | null>(null);
+  const askToRevert = (path?: string) => {
+    const plan = changes.planRevert(path);
+    if (plan) setConfirm(plan);
+  };
 
   return (
     <>
@@ -161,7 +165,7 @@ export function ChangesSection({
                         <span>{directory}</span>
                         {name}
                       </span>
-                      {file.before_etag === null ? (
+                      {shownAsNew(file) ? (
                         <span className="q-badge ok" style={{ height: 18 }}>
                           {t("changes.new")}
                         </span>
@@ -176,7 +180,8 @@ export function ChangesSection({
                         type="button"
                         className="q-ibtn"
                         aria-label={t("changes.revertFile", { name })}
-                        onClick={() => setConfirm({ kind: "file", path: file.path, name })}
+                        disabled={!changes.actionable}
+                        onClick={() => askToRevert(file.path)}
                       >
                         <RotateCcwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                       </button>
@@ -208,8 +213,8 @@ export function ChangesSection({
         <button
           type="button"
           className="q-btn ghost q-inline-start"
-          disabled={files.length === 0}
-          onClick={() => setConfirm({ kind: "all" })}
+          disabled={files.length === 0 || !changes.actionable}
+          onClick={() => askToRevert()}
         >
           {t("changes.revertAll")}
         </button>
@@ -232,18 +237,17 @@ export function ChangesSection({
       <ConfirmDialog
         open={confirm !== null}
         title={
-          confirm?.kind === "file"
-            ? t("changes.confirm.fileTitle", { name: confirm.name })
-            : t("changes.confirm.allTitle", { count: files.length })
+          confirm?.scope === "file"
+            ? t("changes.confirm.fileTitle", { name: splitPath(confirm.files[0]?.path ?? "").name })
+            : t("changes.confirm.allTitle", { count: confirm?.files.length ?? 0 })
         }
-        description={confirmBody(confirm, files, mode, t)}
+        description={confirm ? confirmBody(confirm, mode, t) : ""}
         confirmLabel={t("changes.confirm.confirm")}
         onOpenChange={(open) => {
           if (!open) setConfirm(null);
         }}
         onConfirm={() => {
-          if (confirm?.kind === "file") void changes.revertFile(confirm.path);
-          else if (confirm?.kind === "all") void changes.revertAll();
+          if (confirm) void changes.runRevert(confirm);
         }}
       />
     </>
@@ -252,26 +256,25 @@ export function ChangesSection({
 
 /**
  * What a revert will do, in the words the person confirms: a file the turn
- * created is deleted, and "vs HEAD" changes only the view, never the revert.
+ * created is deleted, later edits already in the list are discarded, and
+ * "vs HEAD" changes only the view, never the revert.
  */
 function confirmBody(
-  confirm: { kind: "all" } | { kind: "file"; path: string } | null,
-  files: FsTurnFile[],
+  plan: RevertPlan,
   mode: "agent" | "head",
   t: TFunction<["thread", "common"]>,
 ): string {
-  const picked =
-    confirm?.kind === "file" ? files.filter((file) => file.path === confirm.path) : files;
-  const deletes = picked.filter(revertDeletes).length;
+  const deletes = plan.files.filter(revertDeletes).length;
   return joinSentences([
-    confirm?.kind === "file"
+    plan.scope === "file"
       ? deletes > 0
         ? t("changes.confirm.fileDeletes")
         : t("changes.confirm.fileBody")
-      : t("changes.confirm.allBody", { count: files.length }),
-    confirm?.kind !== "file" && deletes > 0
+      : t("changes.confirm.allBody", { count: plan.files.length }),
+    plan.scope !== "file" && deletes > 0
       ? t("changes.confirm.allDeletes", { count: deletes })
       : null,
+    t("changes.confirm.discardsLater"),
     t("changes.confirm.keepsLater"),
     mode === "head" ? t("changes.confirm.headNote") : null,
   ]);

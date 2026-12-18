@@ -129,20 +129,6 @@ const written = (path: string): ResponseBody => ({
   result: { path, etag: "new", size_bytes: 4, modified_at: null, conflict: null },
 });
 
-const fileRead = (path: string, etag: string | null): ResponseBody => ({
-  type: "fs_file",
-  file: {
-    path,
-    content: "x",
-    etag,
-    encoding: "utf-8",
-    size_bytes: 1,
-    binary: false,
-    truncated: false,
-    modified_at: null,
-  } as never,
-});
-
 describe("revertFile", () => {
   test("writes the pre-turn bytes with the listed etag as the base", async () => {
     const seen: ClientRequest[] = [];
@@ -213,13 +199,18 @@ describe("revertFile", () => {
     expect(seen.some((request) => request.type === "fs_delete")).toBe(false);
   });
 
-  test("deletes a file the turn created only while it holds the listed bytes", async () => {
+  const created: FsTurnFile = {
+    ...file,
+    path: "tests/new.ts",
+    before_etag: null,
+    baseline: "absent",
+  };
+
+  test("deletes a file the turn created, guarded by the listed etag, with no pre-read", async () => {
     const seen: ClientRequest[] = [];
-    const created = { ...file, path: "tests/new.ts", before_etag: null };
     const result = await revertFile(
       async (request) => {
         seen.push(request);
-        if (request.type === "fs_read") return fileRead("tests/new.ts", "after");
         return {
           type: "fs_deleted",
           result: { path: "tests/new.ts", trash_id: "t1", trashed_to: "/tmp" },
@@ -231,40 +222,81 @@ describe("revertFile", () => {
       null,
     );
     expect(result.outcome).toBe("deleted");
-    expect(seen.map((request) => request.type)).toEqual(["fs_read", "fs_delete"]);
-    expect(seen[1]).toMatchObject({
+    // The daemon's own check is the only one that counts: a client read
+    // first would leave a gap for another save and cannot hash a big file.
+    expect(seen.map((request) => request.type)).toEqual(["fs_delete"]);
+    expect(seen[0]).toMatchObject({
       type: "fs_delete",
       path: "tests/new.ts",
       base_etag: "after",
     });
   });
 
-  test("leaves a created file alone when it changed after the list loaded", async () => {
+  test("never deletes an existing file too large to snapshot (null before_etag)", async () => {
+    // The daemon writes a null `before_etag` for a file over 8 MiB that
+    // existed before the turn; only `baseline: "absent"` proves creation.
+    for (const baseline of ["unavailable", "present"] as const) {
+      const seen: ClientRequest[] = [];
+      const result = await revertFile(
+        async (request) => {
+          seen.push(request);
+          return { type: "ack" };
+        },
+        thread,
+        "turn_2",
+        { ...file, path: "data/big.bin", before_etag: null, baseline },
+        null,
+      );
+      expect(result.outcome).toBe("skipped");
+      expect(result.message).toContain("did not keep");
+      expect(seen).toEqual([]);
+    }
+  });
+
+  test("never deletes on an older daemon's list, which cannot prove creation", async () => {
     const seen: ClientRequest[] = [];
     const result = await revertFile(
       async (request) => {
         seen.push(request);
-        return fileRead("tests/new.ts", "edited-later");
+        return { type: "ack" };
       },
       thread,
       "turn_2",
       { ...file, path: "tests/new.ts", before_etag: null },
       null,
     );
+    expect(result.outcome).toBe("skipped");
+    expect(result.message).toContain("too old");
+    expect(seen).toEqual([]);
+  });
+
+  test("reports a daemon that cannot check the etag as an update, not a delete", async () => {
+    // The client refuses the frame for a daemon without `guarded_delete`.
+    const result = await revertFile(
+      async () => {
+        throw new ReinRequestError({
+          code: "unsupported",
+          message: "This computer can't safely delete a file a turn created yet.",
+          hint: "Update rein on that computer, then revert again. Nothing was deleted.",
+        });
+      },
+      thread,
+      "turn_2",
+      created,
+      null,
+    );
     expect(result.outcome).toBe("failed");
-    expect(result.message).toContain("changed");
-    expect(seen.some((request) => request.type === "fs_delete")).toBe(false);
+    expect(result.message).toContain("Update rein");
   });
 
   test("reports the daemon's own etag refusal as a change, not a crash", async () => {
     const result = await revertFile(
-      async (request) => {
-        if (request.type === "fs_read") return fileRead("tests/new.ts", null);
+      async () => {
         throw new ReinRequestError({ code: "conflict", message: "changed", hint: null });
       },
       thread,
       "turn_2",
-      { ...file, path: "tests/new.ts", before_etag: null },
+      created,
       null,
     );
     expect(result.outcome).toBe("failed");
@@ -280,11 +312,11 @@ describe("revertFile", () => {
       },
       thread,
       "turn_2",
-      { ...file, path: "tests/new.ts", before_etag: null },
+      created,
       null,
     );
     expect(result.outcome).toBe("skipped");
-    expect(seen.some((request) => request.type === "fs_delete")).toBe(false);
+    expect(result.message).toContain("already gone");
   });
 
   test("never deletes a file that existed before the turn, even with no saved bytes", async () => {
@@ -394,10 +426,15 @@ describe("revertFile", () => {
 });
 
 describe("revertDeletes", () => {
-  test("is the turn's own fact: created by this turn and still there", () => {
-    expect(revertDeletes({ ...file, before_etag: null })).toBe(true);
+  test("only a recorded absence that is still there is a delete", () => {
+    expect(revertDeletes({ ...file, before_etag: null, baseline: "absent" })).toBe(true);
     expect(revertDeletes(file)).toBe(false);
-    expect(revertDeletes({ ...file, before_etag: null, after_etag: null })).toBe(false);
+    // Too large to snapshot, or an older daemon: never a delete.
+    expect(revertDeletes({ ...file, before_etag: null, baseline: "unavailable" })).toBe(false);
+    expect(revertDeletes({ ...file, before_etag: null })).toBe(false);
+    expect(
+      revertDeletes({ ...file, before_etag: null, after_etag: null, baseline: "absent" }),
+    ).toBe(false);
   });
 });
 

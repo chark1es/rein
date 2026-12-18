@@ -835,6 +835,7 @@ export class MockFs {
           removed,
           before_etag: etag(AGENT_FILES[path] ?? ""),
           after_etag: etag(this.current(path) ?? ""),
+          baseline: "present" as const,
         };
       }),
     };

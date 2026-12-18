@@ -141,9 +141,21 @@ export function turnAgainst(thread: ThreadSummary, turnId: TurnId): DiffAgainst 
   return againstFor("agent", thread, turnId);
 }
 
-/** A file the turn created: reverting it means deleting it. */
+/**
+ * Whether the turn created the file, so reverting it deletes it.
+ *
+ * Only the snapshot's recorded absence (`baseline: "absent"`) is proof. A
+ * null `before_etag` also covers a file that existed but was too large to
+ * keep, and an older daemon sends no `baseline` at all: neither is ever
+ * deleted.
+ */
 export function revertDeletes(file: FsTurnFile): boolean {
-  return file.before_etag === null && file.after_etag !== null;
+  return file.baseline === "absent" && file.after_etag !== null;
+}
+
+/** Whether the list can show the file as new (for the badge, not for a revert). */
+export function shownAsNew(file: FsTurnFile): boolean {
+  return file.baseline != null ? file.baseline === "absent" : file.before_etag === null;
 }
 
 function failed(path: string, error: unknown): FileRevert {
@@ -151,14 +163,19 @@ function failed(path: string, error: unknown): FileRevert {
   return {
     path,
     outcome: "failed",
-    message: proto.code === "conflict" ? i18n.t("thread:changes.errors.conflict") : proto.message,
+    message:
+      proto.code === "conflict"
+        ? i18n.t("thread:changes.errors.conflict")
+        : [proto.message, proto.hint].filter(Boolean).join(" "),
   };
 }
 
 /**
  * Deletes a file the turn created, but only while it still holds the bytes
- * the panel listed. The daemon checks `base_etag` itself; an older daemon
- * ignores it, so the current etag is read first as well.
+ * the panel listed. The daemon checks `base_etag` (hashing the whole file,
+ * whatever its size) and refuses a symlinked path. The client refuses to send
+ * the delete at all to a daemon that does not report `guarded_delete`, since
+ * an older one would ignore the etag and trash whatever is there.
  */
 async function deleteCreated(
   request: ChangesRequest,
@@ -173,14 +190,14 @@ async function deleteCreated(
       message: i18n.t("thread:changes.errors.alreadyGone"),
     };
   }
-  let read: ResponseBody;
+  let response: ResponseBody;
   try {
-    read = await request({
-      type: "fs_read",
+    response = await request({
+      type: "fs_delete",
       host: thread.host,
       workspace: thread.workspace_path,
       path: file.path,
-      bytes_base64: false,
+      base_etag: shown,
     });
   } catch (error) {
     if (toProtoError(error).code !== "not_found") throw error;
@@ -190,21 +207,6 @@ async function deleteCreated(
       message: i18n.t("thread:changes.errors.alreadyGone"),
     };
   }
-  // A file too large to read has no etag here; the daemon's own check decides.
-  if (read.type === "fs_file" && read.file.etag != null && read.file.etag !== shown) {
-    return {
-      path: file.path,
-      outcome: "failed",
-      message: i18n.t("thread:changes.errors.conflict"),
-    };
-  }
-  const response = await request({
-    type: "fs_delete",
-    host: thread.host,
-    workspace: thread.workspace_path,
-    path: file.path,
-    base_etag: shown,
-  });
   return response.type === "fs_deleted"
     ? { path: file.path, outcome: "deleted" }
     : { path: file.path, outcome: "failed", message: i18n.t("thread:changes.errors.notDeleted") };
@@ -232,7 +234,20 @@ export async function revertFile(
   shown: FsDiff | null,
 ): Promise<FileRevert> {
   try {
-    if (file.before_etag === null) return await deleteCreated(request, thread, file);
+    if (file.baseline === "absent") return await deleteCreated(request, thread, file);
+    if (file.before_etag === null) {
+      // No pre-turn bytes and no proof the turn created the file: too large
+      // to keep, a lost blob, or an older daemon that cannot say.
+      return {
+        path: file.path,
+        outcome: "skipped",
+        message: i18n.t(
+          file.baseline == null
+            ? "thread:changes.errors.unknownBase"
+            : "thread:changes.errors.noSnapshot",
+        ),
+      };
+    }
     const against = turnAgainst(thread, turnId);
     const resolved =
       shown && sameAgainst(shown.against, against)
@@ -297,6 +312,20 @@ function sameAgainst(a: DiffAgainst, b: DiffAgainst): boolean {
     a.turn_id === b.turn_id
   );
 }
+
+/**
+ * What one confirmation reverts, frozen when the dialog opens: the thread
+ * (so its host and workspace), the turn, and each file with the etags the
+ * person reviewed. A reload or turn switch while the dialog is open changes
+ * the panel, never the plan, and the daemon refuses any file whose bytes no
+ * longer match.
+ */
+export type RevertPlan = {
+  thread: ThreadSummary;
+  turnId: TurnId;
+  files: FsTurnFile[];
+  scope: "all" | "file";
+};
 
 /** Reverts every file, continuing after failures, and reports each outcome. */
 export async function revertFiles(
