@@ -56,7 +56,10 @@ pub fn detect_limit(text: &str, now: DateTime<Utc>) -> Option<LimitSignal> {
         || lower.contains("rate_limit")
         || lower.contains("rate limit")
         || lower.contains("quota")
-        || lower.contains("out of credits");
+        || lower.contains("out of credits")
+        // A gateway's cooldown (CLIProxyAPI: "All credentials for model X
+        // are cooling down"), which never says "limit" (t3code #25438).
+        || lower.contains("cooling down");
     if !mentions_limit {
         return None;
     }
@@ -88,7 +91,9 @@ pub fn detect_limit(text: &str, now: DateTime<Utc>) -> Option<LimitSignal> {
 /// - `"resetsAt": <epoch>` / `resets_at=<epoch>` from a JSON error body.
 /// - `resets at 2026-11-13T15:00:00Z`, `resets at 15:00`, `resets 3pm`,
 ///   `resets Monday 9am`, `resets tomorrow 09:00`.
-/// - `resets in 2h 10m`.
+/// - `resets in 2h 10m`, and a gateway's `(reset after 1h2m3s)`.
+/// - `Retry-After: 120`, `"retry_after": 30`, `retry after 2m` (seconds
+///   when no unit is named).
 ///
 /// Wall-clock phrases are resolved in [`chrono::Local`], because that is what
 /// the CLI prints. Epochs are UTC.
@@ -120,7 +125,40 @@ pub fn parse_reset_time(text: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>>
         }
     }
 
+    for key in ["retry-after", "retry_after", "retryafter", "retry after"] {
+        if let Some(index) = lower.find(key) {
+            let rest = lower[index + key.len()..].trim_start_matches(|c: char| {
+                c.is_whitespace() || c == ':' || c == '=' || c == '"'
+            });
+            if let Some(delta) = parse_retry_after(rest) {
+                return Some(now + delta);
+            }
+        }
+    }
+
     None
+}
+
+/// Parses a Retry-After value: a number of seconds, or a duration with
+/// units (`2m`, `1h 5m`).
+fn parse_retry_after(text: &str) -> Option<Duration> {
+    let end = text
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == ' '))
+        .unwrap_or(text.len());
+    let value = text[..end].trim();
+    if !value.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    if let Ok(seconds) = value.parse::<i64>() {
+        return (seconds > 0).then(|| Duration::seconds(seconds));
+    }
+    // A number followed by words that are not units ("30 to be safe") is
+    // still that many seconds.
+    parse_human_duration(value).or_else(|| {
+        let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
+        let seconds: i64 = digits.parse().ok()?;
+        (seconds > 0).then(|| Duration::seconds(seconds))
+    })
 }
 
 /// Parses a leading epoch token: 10 digits is seconds, 13 is milliseconds.
@@ -149,6 +187,12 @@ fn parse_reset_phrase(phrase: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>>
         && let Some(delta) = parse_human_duration(rest)
     {
         return Some(now + delta);
+    }
+    // A gateway's cooldown: "(reset after 4m 6s) (last error: …)". The
+    // duration ends at the closing parenthesis.
+    if let Some(rest) = lower.strip_prefix("after ") {
+        let duration = rest.split(')').next().unwrap_or(rest);
+        return parse_human_duration(duration).map(|delta| now + delta);
     }
 
     if let Some(absolute) = parse_iso(phrase) {
@@ -564,5 +608,42 @@ mod tests {
         )
         .expect("limit");
         assert!(signal.reset_at.is_none());
+    }
+
+    /// CLIProxyAPI's cooldown (t3code #25438): "reset after" with a compact
+    /// or spaced duration, and a trailing "(last error: …)" that is not part
+    /// of it.
+    #[test]
+    fn parses_a_gateway_reset_after() {
+        let cooled = "API Error: Request rejected (429) · All credentials for model claude-opus-5-5 are cooling down";
+        for (suffix, seconds) in [
+            (" (reset after 1h2m3s)", 3723),
+            (" (reset after 4m 6s) (last error: rate limited)", 246),
+            (" (reset after 45s)", 45),
+        ] {
+            let reset = parse_reset_time(&format!("{cooled}{suffix}"), now())
+                .unwrap_or_else(|| panic!("{suffix}"));
+            assert_eq!(reset, now() + Duration::seconds(seconds), "{suffix}");
+        }
+        let signal = detect_limit(&format!("{cooled} (reset after 2m)"), now()).expect("limit");
+        assert_eq!(signal.reset_at, Some(now() + Duration::minutes(2)));
+    }
+
+    /// A Retry-After header or field is a number of seconds.
+    #[test]
+    fn parses_retry_after_seconds() {
+        for (text, seconds) in [
+            ("429 Too Many Requests; Retry-After: 120", 120),
+            (r#"{"error":{"type":"rate_limit_error"},"retry_after": 30}"#, 30),
+            ("rate limited, retry after 2m", 120),
+            ("retry-after=15", 15),
+        ] {
+            assert_eq!(
+                parse_reset_time(text, now()),
+                Some(now() + Duration::seconds(seconds)),
+                "{text}"
+            );
+        }
+        assert_eq!(parse_reset_time("retry after a while", now()), None);
     }
 }
