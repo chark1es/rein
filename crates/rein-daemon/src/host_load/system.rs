@@ -7,7 +7,11 @@
 //! level stays where it was.
 //!
 //! - **Linux:** `/proc/meminfo`'s `MemAvailable`, `statvfs`, the load
-//!   average with idle time from `/proc/stat`, and `/proc/<pid>/stat`.
+//!   average with idle time from `/proc/stat`, and `/proc/<pid>/stat`. In a
+//!   container or a unit with limits, memory and CPU are rein's cgroup's:
+//!   its `memory.max` caps the total and what is available (the reading that
+//!   admits new work), and idle time is that of the `cpu.max` quota, never
+//!   more than the host has idle.
 //! - **macOS:** the kernel's own memory-pressure level, `statvfs`, the load
 //!   average, and `ps` for the process table.
 //! - **Windows:** available memory and free disk space; Windows has no load
@@ -24,6 +28,9 @@ pub(crate) struct SystemReader {
     /// `/proc/stat`'s idle and total CPU ticks at the last sample (Linux).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     cpu_ticks: Option<(u64, u64)>,
+    /// The CPU quota's cgroup usage at the last sample, and when (Linux).
+    #[cfg(target_os = "linux")]
+    quota_usage: Option<(rein_harness::resources::CpuQuota, u64, std::time::Instant)>,
 }
 
 impl SystemReader {
@@ -44,10 +51,35 @@ impl SystemReader {
     fn cpu_idle(&mut self) -> Option<f64> {
         let text = std::fs::read_to_string("/proc/stat").ok()?;
         let now = parse_cpu_ticks(&text)?;
+        let quota = rein_harness::resources::CpuQuota::find();
+        let usage = quota.as_ref().and_then(|quota| {
+            let used = quota.usage_usec()?;
+            Some((quota.clone(), used, std::time::Instant::now()))
+        });
+        let previous = std::mem::replace(&mut self.quota_usage, usage.clone());
         let before = self.cpu_ticks.replace(now)?;
         let total = now.1.checked_sub(before.1)?;
         let idle = now.0.checked_sub(before.0)?;
-        (total > 0).then(|| idle as f64 / total as f64)
+        if total == 0 {
+            return None;
+        }
+        let host_idle = idle as f64 / total as f64;
+        let Some(quota) = quota else {
+            return Some(host_idle);
+        };
+        let used = match (previous, usage) {
+            (Some((was, before, then)), Some((is, now, at))) if was == is => {
+                let wall = at.duration_since(then).as_micros() as f64;
+                (wall > 0.0).then(|| now.saturating_sub(before) as f64 / wall)
+            }
+            _ => None,
+        };
+        Some(quota_idle(
+            host_idle,
+            online_cpus(&text),
+            quota.millicores as f64 / 1000.0,
+            used,
+        ))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -75,6 +107,39 @@ pub(crate) fn parse_cpu_ticks(text: &str) -> Option<(u64, u64)> {
     Some((idle, total))
 }
 
+/// The number of CPUs `/proc/stat` lists (`cpu0`, `cpu1`, …).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn online_cpus(text: &str) -> usize {
+    text.lines()
+        .filter(|line| {
+            line.strip_prefix("cpu")
+                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        })
+        .count()
+}
+
+/// The idle share of a CPU quota: the CPUs it has free (the quota less what
+/// its cgroup used, or all of it when usage could not be read), but never
+/// more than the host has idle, because agents in other cgroups load the
+/// host too. A saturated container on an idle host reads busy, and an idle
+/// container on a host busy with other tenants reads as busy as the host's
+/// free CPUs leave it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn quota_idle(
+    host_idle: f64,
+    host_cpus: usize,
+    quota_cpus: f64,
+    used_cpus: Option<f64>,
+) -> f64 {
+    let host_cpus = host_cpus as f64;
+    if host_cpus <= 0.0 || quota_cpus <= 0.0 {
+        return host_idle;
+    }
+    let capacity = quota_cpus.min(host_cpus);
+    let free = used_cpus.map_or(capacity, |used| (capacity - used).max(0.0));
+    (free.min(host_idle * host_cpus) / capacity).clamp(0.0, 1.0)
+}
+
 /// `/proc/meminfo`'s `MemAvailable` and `MemTotal`, in bytes.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn parse_meminfo(text: &str) -> (Option<u64>, Option<u64>) {
@@ -95,6 +160,11 @@ pub(crate) fn parse_meminfo(text: &str) -> (Option<u64>, Option<u64>) {
 
 #[cfg(target_os = "linux")]
 fn memory() -> (Option<u64>, Option<u64>, Option<rein_protocol::LoadLevel>) {
+    // The same reading admits new workloads, so a warning and a refusal
+    // never disagree inside a container.
+    if let Some(memory) = rein_harness::resources::memory() {
+        return (Some(memory.available), Some(memory.total), None);
+    }
     match std::fs::read_to_string("/proc/meminfo") {
         Ok(text) => {
             let (available, total) = parse_meminfo(&text);
@@ -298,6 +368,35 @@ mod tests {
         let text = "cpu  100 5 50 800 45 0 0 0 0 0\ncpu0 1 2 3 4 5 6 7 8 9 10\n";
         assert_eq!(parse_cpu_ticks(text), Some((845, 1000)));
         assert_eq!(parse_cpu_ticks("intr 1 2 3"), None);
+    }
+
+    #[test]
+    fn online_cpus_are_the_numbered_lines() {
+        let text = "cpu  1 2 3 4\ncpu0 1 2 3 4\ncpu1 1 2 3 4\ncpu12 1 2 3 4\nintr 5\ncpufreq 1\n";
+        assert_eq!(online_cpus(text), 3);
+        assert_eq!(online_cpus(""), 0);
+    }
+
+    #[test]
+    fn quota_idle_is_the_quota_free_within_the_host_idle() {
+        let close = |actual: f64, expected: f64| {
+            assert!((actual - expected).abs() < 1e-9, "{actual} != {expected}")
+        };
+        // One CPU of quota, three quarters of it used, on an idle host.
+        close(quota_idle(1.0, 8, 1.0, Some(0.75)), 0.25);
+        // A 2-CPU container running 4 busy loops on an idle 16-CPU host:
+        // host idle stays high, but the container has nothing free.
+        close(quota_idle(0.87, 16, 2.0, Some(2.0)), 0.0);
+        // An idle 2-CPU container on an 8-CPU host 90% busy elsewhere:
+        // only 0.8 CPUs are free, 40% of the quota.
+        close(quota_idle(0.1, 8, 2.0, Some(0.0)), 0.4);
+        // Usage unreadable: the host's free CPUs still bound it.
+        close(quota_idle(0.1, 8, 2.0, None), 0.4);
+        close(quota_idle(0.9, 8, 2.0, None), 1.0);
+        // A quota larger than the host counts the host's CPUs.
+        close(quota_idle(0.5, 4, 32.0, Some(2.0)), 0.5);
+        // Nothing to divide by: the host's own figure.
+        close(quota_idle(0.3, 0, 2.0, Some(1.0)), 0.3);
     }
 
     #[test]
