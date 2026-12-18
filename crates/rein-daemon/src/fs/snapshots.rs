@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
-use rein_protocol::{FsTurnChanges, FsTurnFile, ThreadId, TurnId};
+use rein_protocol::{DiffBaseline, FsTurnChanges, FsTurnFile, ThreadId, TurnId};
 use serde::{Deserialize, Serialize};
 
 use super::line_count::count_lines;
@@ -461,6 +461,15 @@ impl SnapshotStore {
                 removed,
                 before_etag: entry.etag.clone(),
                 after_etag: current.as_deref().map(text::etag),
+                // Only a recorded absence proves the turn created the file;
+                // a file too large to keep, or a blob since lost, is unknown.
+                baseline: Some(if !entry.existed {
+                    DiffBaseline::Absent
+                } else if before.is_some() {
+                    DiffBaseline::Present
+                } else {
+                    DiffBaseline::Unavailable
+                }),
             });
         }
         files.sort_by(|left, right| left.path.cmp(&right.path));

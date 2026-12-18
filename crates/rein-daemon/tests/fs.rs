@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rein_daemon::fs::{FsError, FsService};
-use rein_protocol::{DiffAgainst, FsCreateKind, FsFileContent, ThreadId, TurnId};
+use rein_protocol::{DiffAgainst, DiffBaseline, FsCreateKind, FsFileContent, ThreadId, TurnId};
 
 /// A temporary workspace plus daemon data directory.
 struct Fixture {
@@ -738,6 +738,134 @@ fn reverting_turn_one_deletes_only_the_bytes_it_was_shown() {
         .delete(fixture.workspace(), "foo.ts", Some(&current), None)
         .expect("delete what was shown");
     assert!(!fixture.workspace.join("foo.ts").exists());
+}
+
+/// More than the snapshot store keeps (8 MiB) and more than `fs_read`
+/// hashes (2 MiB), so neither side can learn its etag the cheap way.
+fn oversized_text() -> String {
+    "0123456789abcdef\n".repeat(9 * 1024 * 1024 / 17 + 1)
+}
+
+#[test]
+fn a_turn_list_only_calls_a_recorded_absence_a_creation() {
+    // An existing file too large to snapshot has a null `before_etag` just
+    // like a file the turn created. Only `baseline` tells them apart, and a
+    // revert deletes only on `absent`.
+    let fixture = Fixture::new();
+    let big = oversized_text();
+    fixture.write("data/big.txt", &big);
+    let thread = ThreadId::new("th_oversized");
+    let turn = TurnId::new("turn_1");
+    fixture
+        .service
+        .snapshots()
+        .capture(
+            &fixture.workspace,
+            &thread,
+            &turn,
+            &["data/big.txt".to_owned(), "src/new.rs".to_owned()],
+        )
+        .expect("capture");
+    // The turn creates one file and appends to the big one.
+    fixture.write("src/new.rs", "created\n");
+    fixture.write("data/big.txt", &format!("{big}one more\n"));
+
+    let changes = fixture
+        .service
+        .turn_changes(fixture.workspace(), &thread, &turn)
+        .expect("changes");
+    let big_file = changes
+        .files
+        .iter()
+        .find(|file| file.path == "data/big.txt")
+        .expect("big file listed");
+    assert_eq!(big_file.before_etag, None, "too large to snapshot");
+    assert_eq!(big_file.baseline, Some(DiffBaseline::Unavailable));
+    let created = changes
+        .files
+        .iter()
+        .find(|file| file.path == "src/new.rs")
+        .expect("new file listed");
+    assert_eq!(created.before_etag, None);
+    assert_eq!(created.baseline, Some(DiffBaseline::Absent));
+}
+
+#[test]
+fn a_guarded_delete_checks_a_file_too_large_to_read() {
+    // `fs_read` gives no etag above 2 MiB; the daemon's own check still
+    // hashes the whole file (streamed), so a stale etag is refused and the
+    // shown one deletes.
+    let fixture = Fixture::new();
+    let big = oversized_text();
+    fixture.write("gen/out.txt", &big);
+    let read = fixture
+        .service
+        .read(fixture.workspace(), "gen/out.txt")
+        .expect("read");
+    assert_eq!(read.etag, None, "fs_read cannot hash a file this large");
+    let shown = blake3::hash(big.as_bytes()).to_hex().to_string();
+
+    fixture.write("gen/out.txt", &format!("{big}edited\n"));
+    let refused = fixture
+        .service
+        .delete(fixture.workspace(), "gen/out.txt", Some(&shown), None)
+        .expect_err("changed since shown");
+    assert!(matches!(refused, FsError::Conflict(_)), "{refused:?}");
+    assert!(fixture.workspace.join("gen/out.txt").exists());
+
+    fixture.write("gen/out.txt", &big);
+    fixture
+        .service
+        .delete(fixture.workspace(), "gen/out.txt", Some(&shown), None)
+        .expect("the shown bytes delete");
+    assert!(!fixture.workspace.join("gen/out.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_guarded_delete_never_follows_a_link_to_the_file_behind_it() {
+    let fixture = Fixture::new();
+    fixture.write("keep.txt", "the person's file\n");
+    fixture.write("real/inner.txt", "inside a linked folder\n");
+    // A turn creates a link to an existing file, and a linked folder.
+    std::os::unix::fs::symlink(
+        fixture.workspace.join("keep.txt"),
+        fixture.workspace.join("link.txt"),
+    )
+    .expect("file link");
+    std::os::unix::fs::symlink(
+        fixture.workspace.join("real"),
+        fixture.workspace.join("alias"),
+    )
+    .expect("folder link");
+    // The list and a read hash the target, so the shown etag matches it.
+    let shown = etag_of(&fixture, "link.txt");
+    let refused = fixture
+        .service
+        .delete(fixture.workspace(), "link.txt", Some(&shown), None)
+        .expect_err("a link is refused");
+    assert!(matches!(refused, FsError::Conflict(_)), "{refused:?}");
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join("keep.txt")).expect("target survives"),
+        "the person's file\n",
+    );
+    assert!(
+        fixture
+            .workspace
+            .join("link.txt")
+            .symlink_metadata()
+            .is_ok()
+    );
+
+    let shown = etag_of(&fixture, "alias/inner.txt");
+    let refused = fixture
+        .service
+        .delete(fixture.workspace(), "alias/inner.txt", Some(&shown), None)
+        .expect_err("a path through a linked folder is refused");
+    assert!(matches!(refused, FsError::Conflict(_)), "{refused:?}");
+    assert!(fixture.workspace.join("real/inner.txt").exists());
+    let audit = fs::read_to_string(fixture.data.join("audit.jsonl")).expect("audit log");
+    assert!(audit.contains("symlink"), "{audit}");
 }
 
 #[test]

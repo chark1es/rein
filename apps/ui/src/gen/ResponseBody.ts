@@ -432,7 +432,13 @@ appearance?: MachineAppearance,
  * cards (ADR-151). An older daemon omits it, and Settings → Secrets
  * says to update it.
  */
-secrets?: boolean, } | { "type": "host_update", 
+secrets?: boolean, 
+/**
+ * Whether `fs_delete` honours `base_etag` and refuses symlinked
+ * paths (ADR-222). An older daemon omits it and deletes whatever
+ * the path holds, so a client never sends a revert's delete to it.
+ */
+guarded_delete?: boolean, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */

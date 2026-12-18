@@ -2442,6 +2442,7 @@ impl Connection {
                             machine_appearance: true,
                             appearance: self.state.machine_appearance.get(),
                             secrets: true,
+                            guarded_delete: true,
                         })
                     }
                 }

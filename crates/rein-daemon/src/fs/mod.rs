@@ -694,10 +694,22 @@ impl FsService {
         }
         if let Some(expected) = base_etag {
             let rel_path = relative_of(&root, &target);
+            // A guarded delete removes exactly the path the caller named. A
+            // symlink anywhere on the way would hash, and then trash, the
+            // file it points at (a link a turn created to an existing file
+            // would cost that file), so a redirected path is refused before
+            // anything is read or moved.
+            if let Some(link) = first_symlink(&root, rel)? {
+                let _ = self.audit(device, "delete-conflict", &root, &rel_path, "symlink");
+                return Err(FsError::Conflict(format!(
+                    "{link:?} is a link, so it was not deleted; remove it yourself if you meant to"
+                )));
+            }
             // Only a regular file has an etag; a directory (or a file swapped
-            // for one) is not the thing the caller saw.
+            // for one) is not the thing the caller saw. Hashed while it is
+            // read, so a large generated file is never held in memory.
             let current = if target.is_file() {
-                fs::read(&target).ok().map(|bytes| text::etag(&bytes))
+                streamed_etag(&target)
             } else {
                 None
             };
@@ -1461,6 +1473,32 @@ fn earlier_side(
         }
     }
     Ok(EarlierSide::absent())
+}
+
+/// The first component of `rel` under `root` that is a symlink (or, on
+/// Windows, a junction), as a workspace-relative path; `None` when the path
+/// names its target directly.
+fn first_symlink(root: &Path, rel: &str) -> Result<Option<String>, FsError> {
+    let relative = normalize_relative(rel)?;
+    let mut walked = root.to_path_buf();
+    for component in relative.components() {
+        walked.push(component);
+        let is_link = fs::symlink_metadata(&walked)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false);
+        if is_link {
+            return Ok(Some(relative_of(root, &walked)));
+        }
+    }
+    Ok(None)
+}
+
+/// [`text::etag`] of a file, hashed as it streams from disk.
+fn streamed_etag(path: &Path) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(file).ok()?;
+    Some(hasher.finalize().to_hex().to_string())
 }
 
 #[cfg(test)]
