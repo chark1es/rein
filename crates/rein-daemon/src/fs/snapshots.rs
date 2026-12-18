@@ -9,8 +9,8 @@
 //! Storage is content-addressed: blobs live once under
 //! `<data>/blobs/<aa>/<blake3>`, and each turn has a small JSON manifest under
 //! `<data>/snapshots/<thread>/<turn>/manifest.json`. Snapshots are append-only
-//! within a turn (the first observation wins), so a later tool call cannot
-//! overwrite the base the diff needs.
+//! within a turn. Only the complete pre-dispatch tree can authorize Revert.
+//! Without it the first observation is available for display only.
 //!
 //! Snapshots are kept for each thread's last [`KEEP_TURNS_PER_THREAD`] turns
 //! and for [`MAX_SNAPSHOT_AGE`] (ADR-123): [`SnapshotStore::prune`] removes
@@ -44,7 +44,7 @@ pub struct SnapshotEntry {
     pub etag: Option<String>,
     /// Size at capture time.
     pub size_bytes: u64,
-    /// True when the file was too large to capture.
+    /// True when the file was too large or could not be safely resolved.
     pub skipped: bool,
     /// The file's Unix permission bits at capture time, when the platform has
     /// them. A restore keeps the current bits and only toggles the exec bit, so
@@ -93,7 +93,7 @@ struct Manifest {
     /// not mean they were absent. An older manifest has no list: its checkpoint
     /// predates the completeness of this record and is refused by the restore.
     #[serde(default)]
-    ignored: Vec<String>,
+    ignored: Option<Vec<String>>,
     /// Why this turn's checkpoint cannot be complete, when the capture could
     /// not be taken (too many ignored paths, or a git-version refusal an older
     /// daemon recorded). The restore names this instead of a generic refusal.
@@ -323,7 +323,7 @@ impl SnapshotStore {
                 checkpoint: None,
                 checkpoint_complete: false,
                 checkpoint_prefix: None,
-                ignored: Vec::new(),
+                ignored: None,
                 checkpoint_reason: None,
                 files: BTreeMap::new(),
             });
@@ -344,16 +344,11 @@ impl SnapshotStore {
             if !entry.skipped
                 && let Some(tree) = manifest.checkpoint.as_deref()
                 && let Some(prefix) = manifest.checkpoint_prefix.as_deref()
+                && let Some(ignored) = manifest.ignored.as_deref()
                 && manifest.checkpoint_complete
                 && Path::new(&manifest.workspace) == workspace
-                && let Some(base) = checkpoint::lookup(
-                    workspace,
-                    tree,
-                    prefix,
-                    &manifest.ignored,
-                    &rel,
-                    MAX_SNAPSHOT_BYTES,
-                )
+                && let Some(base) =
+                    checkpoint::lookup(workspace, tree, prefix, ignored, &rel, MAX_SNAPSHOT_BYTES)
             {
                 entry.authoritative = true;
                 entry.pre_turn = true;
@@ -485,6 +480,7 @@ impl SnapshotStore {
             return Vec::new();
         };
         let trusted = manifest.checkpoint_complete
+            && manifest.ignored.is_some()
             && manifest.checkpoint.is_some()
             && manifest.checkpoint_prefix.is_some()
             && Path::new(&manifest.workspace) == root
@@ -532,7 +528,14 @@ impl SnapshotStore {
                     Ok(bytes) => Some(bytes),
                     Err(_) => continue,
                 },
-                Err(FsError::NotFound(_)) => None,
+                Err(FsError::NotFound(_))
+                    if matches!(
+                        workspace.join(&entry.path).symlink_metadata(),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                    ) =>
+                {
+                    None
+                }
                 Err(_) => continue,
             };
             let before = entry.blob.as_deref().and_then(|blob| self.read_blob(blob));
@@ -622,7 +625,7 @@ impl SnapshotStore {
                 checkpoint: None,
                 checkpoint_complete: false,
                 checkpoint_prefix: None,
-                ignored: Vec::new(),
+                ignored: None,
                 checkpoint_reason: None,
                 files: BTreeMap::new(),
             });
@@ -648,7 +651,7 @@ impl SnapshotStore {
         // The capture stages the whole worktree in git, untracked files
         // included, so a recorded checkpoint is complete by construction.
         manifest.checkpoint_complete = true;
-        manifest.ignored = ignored.to_vec();
+        manifest.ignored = Some(ignored.to_vec());
         manifest.checkpoint_reason = None;
         if let Some(parent) = manifest_path.parent() {
             fs::create_dir_all(parent).map_err(|error| FsError::Io(error.to_string()))?;
@@ -681,13 +684,13 @@ impl SnapshotStore {
                 checkpoint: None,
                 checkpoint_complete: false,
                 checkpoint_prefix: None,
-                ignored: Vec::new(),
+                ignored: None,
                 checkpoint_reason: None,
                 files: BTreeMap::new(),
             });
         manifest.checkpoint = None;
         manifest.checkpoint_complete = false;
-        manifest.ignored.clear();
+        manifest.ignored = None;
         manifest.checkpoint_reason = Some(reason.to_owned());
         if let Some(parent) = manifest_path.parent() {
             fs::create_dir_all(parent).map_err(|error| FsError::Io(error.to_string()))?;
@@ -727,7 +730,7 @@ impl SnapshotStore {
             return Vec::new();
         };
         self.load_manifest(&path)
-            .map(|manifest| manifest.ignored)
+            .and_then(|manifest| manifest.ignored)
             .unwrap_or_default()
     }
 

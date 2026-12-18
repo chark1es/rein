@@ -20634,6 +20634,11 @@ impl Inner {
             if let Some((workspace, thread)) = checkpoint {
                 let turn = dispatch.turn_id.clone();
                 let _ = tokio::task::spawn_blocking(move || {
+                    // Pin the same root for Git and the recorded checkpoint,
+                    // even if a project alias is retargeted while Git runs.
+                    let Ok(workspace) = workspace.canonicalize() else {
+                        return;
+                    };
                     match crate::worktrees::git::checkpoint_commit(&workspace) {
                         Ok(Some(checkpoint)) => {
                             let _ = store.record_checkpoint(

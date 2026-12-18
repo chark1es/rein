@@ -582,7 +582,23 @@ impl FsService {
             )));
         }
 
-        let restore = if let Some(against) = revert {
+        let target = if revert.is_some() {
+            guard::direct(&root, rel)?;
+            let direct = root.join(normalize_relative(rel)?);
+            let resolved = resolve_inside(&root, rel, ResolveMode::Create)?;
+            if checkpoint::identity(&relative_of(&root, &direct))
+                != checkpoint::identity(&relative_of(&root, &resolved))
+            {
+                return Err(FsError::Conflict(
+                    "The path was redirected. Check its target.".into(),
+                ));
+            }
+            direct
+        } else {
+            resolve_inside(&root, rel, ResolveMode::Create)?
+        };
+        let rel_path = relative_of(&root, &target);
+        if let Some(against) = revert {
             let bytes = self
                 .revert_base(&root, rel, against)?
                 .ok_or_else(|| FsError::Conflict("No checkpoint file to restore.".into()))?;
@@ -591,20 +607,21 @@ impl FsService {
                     "The requested text differs from the checkpoint.".into(),
                 ));
             }
-            Some(bytes)
-        } else {
-            None
-        };
-        let target = resolve_inside(&root, rel, ResolveMode::Create)?;
-        let rel_path = relative_of(&root, &target);
-        let version = match (revert, base_etag) {
-            (Some(_), Some(expected)) => Some(
-                guard::FileVersion::hash(&target, expected, || {}).ok_or_else(|| {
-                    FsError::Conflict("The file changed. Reload and try again.".into())
-                })?,
-            ),
-            _ => None,
-        };
+            let changed = || FsError::Conflict("The file changed. Reload and try again.".into());
+            let version = base_etag
+                .map(|expected| {
+                    guard::FileVersion::hash(&target, expected, || {}).ok_or_else(changed)
+                })
+                .transpose()?;
+            atomic_write(&target, &bytes, base_etag.is_none(), || {
+                guard::direct(&root, rel)?;
+                if version.is_some_and(|version| !version.matches(&target)) {
+                    return Err(changed());
+                }
+                Ok(())
+            })?;
+            return self.written(&root, &target, rel_path, &bytes, device);
+        }
         let existing = match fs::read(&target) {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -680,21 +697,22 @@ impl FsService {
         }
 
         let encoding = current_encoding.as_deref().unwrap_or("utf-8");
-        let bytes = restore.unwrap_or_else(|| text::encode(content, encoding));
-        atomic_write(&target, &bytes, base_etag.is_none(), || {
-            if revert.is_some() {
-                guard::direct(&root, rel)?;
-                if version.is_some_and(|version| !version.matches(&target)) {
-                    return Err(FsError::Conflict(
-                        "The file changed. Reload and try again.".into(),
-                    ));
-                }
-            }
-            Ok(())
-        })?;
-        let etag = text::etag(&bytes);
-        let metadata = fs::metadata(&target).map_err(|error| FsError::Io(error.to_string()))?;
-        let _ = self.audit(device, "write", &root, &rel_path, "ok");
+        let bytes = text::encode(content, encoding);
+        atomic_write(&target, &bytes, base_etag.is_none(), || Ok(()))?;
+        self.written(&root, &target, rel_path, &bytes, device)
+    }
+
+    fn written(
+        &self,
+        root: &Path,
+        target: &Path,
+        rel_path: String,
+        bytes: &[u8],
+        device: Option<&str>,
+    ) -> Result<FsWriteResult, FsError> {
+        let etag = text::etag(bytes);
+        let metadata = fs::metadata(target).map_err(|error| FsError::Io(error.to_string()))?;
+        let _ = self.audit(device, "write", root, &rel_path, "ok");
         Ok(FsWriteResult {
             path: rel_path,
             etag,
@@ -795,7 +813,20 @@ impl FsService {
                 "This checkpoint does not authorize deletion.".into(),
             ));
         }
-        let target = resolve_inside(&root, rel, ResolveMode::Existing)?;
+        let resolved = resolve_inside(&root, rel, ResolveMode::Existing)?;
+        let target = if base_etag.is_some() {
+            let direct = root.join(normalize_relative(rel)?);
+            if checkpoint::identity(&relative_of(&root, &direct))
+                != checkpoint::identity(&relative_of(&root, &resolved))
+            {
+                return Err(FsError::Conflict(
+                    "The path was redirected. Check its target.".into(),
+                ));
+            }
+            direct
+        } else {
+            resolved
+        };
         if target == root {
             return Err(FsError::Forbidden(
                 "cannot delete the workspace root".into(),
