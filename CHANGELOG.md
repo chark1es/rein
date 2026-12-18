@@ -74,6 +74,11 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Stop, Steer and Queue** now show what happens to your follow-ups. Stop holds queued
+  messages and offers Force stop if the agent does not respond. Steer waits for the first
+  prompt to reach the harness and puts declined messages first. Queued replies stay visible
+  while the computer confirms delivery. See [Follow-ups](docs/composer.md#follow-ups-the-queue-and-the-outbox).
+
 - **The model picker stays open after you choose a model.** You can adjust reasoning or speed
   right away, or try another model. If you choose several in quick succession, rein keeps your
   last choice and waits for the computer to accept it before applying your reasoning or speed

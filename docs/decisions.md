@@ -14427,3 +14427,69 @@ into a WSL computer were not translated.
 - `reind --bind <addr> service install` writes the chosen `REIN_BIND` (and legacy `H4RN_BIND`) into
   the systemd unit and preserves an existing unit's bind when `--bind` is omitted, so `reind update`
   and ADR-095 remote updates probe and restart the right port automatically.
+
+## ADR-180: Stop holds the queue and steering follows the observed turn
+
+**Status:** Accepted (2026-12-17). Extends ADR-093 and ADR-157.
+
+**Problem.** A slow prompt or settings call could hold the session lock through Stop.
+The next queued message could then start as soon as the interrupted turn ended.
+Clients also offered Steer before the first prompt arrived and retried a definite
+refusal as if the connection had dropped.
+
+### Decision
+
+- A live session supplies a separate interrupt handle. A short lock orders cancellation
+  against starting another prompt on that session. Stop marks the dispatch immediately,
+  drops unwritten input and holds the queue across restarts. Repeated requests are safe.
+  After ten seconds without a terminal event, offer Force stop for that turn alone.
+  Reuse the process identity check and history handoff. Wait for actual exit or completion.
+- Keep the wire boolean for older clients. Optional turn controls carry readiness, the
+  delivery method, the promoted row id, and the stop and queue states. Publish readiness
+  when the first write is accepted. The daemon checks the observed turn again before
+  delivery. A computer's own state supplies that id even when another computer has focus.
+- Keep order within ordinary replies and within steers. A steer can pass a reply that
+  is waiting for a receipt. A definite provider refusal restores the message at the
+  front. An ambiguous write keeps the existing uncertain claim and requires a decision
+  from the person. Permission checks still apply at delivery.
+- Keep a local row until its matching queue page arrives. Keep a claimed queue row
+  visible during admission and hide a promoted row as soon as its turn appears.
+  Send now on an idle thread releases the hold. Automatic stops retain their existing policy.
+
+### Consequences
+
+A person can stop work without losing follow-ups. Older daemons lack readiness and
+stop progress, so clients fall back to the existing turn and capability fields.
+
+## ADR-181: Choose steering from the live harness
+
+**Status:** Accepted (2026-12-17). Extends ADR-180.
+
+**Problem.** Only Codex had an attributed mid-turn write. A successful pipe write by
+itself cannot establish which Claude prompt produced a result. OpenCode can report
+idle while admitting a follow-up. ACP does not promise concurrent prompt handling.
+
+### Decision
+
+- Codex keeps `turn/steer` with the expected turn id. Clear the live id on completion.
+- Claude Code from 2.1.352, the version checked with a local stream-json fixture, takes
+  a user frame with its own UUID. Hold an earlier result until the matching command
+  starts, its replay arrives or its result names the UUID. Carry usage across the
+  boundary. An explicit refusal releases the held result. Slash commands wait for
+  their own turn.
+- OpenCode from 2.3.1 uses v2 prompt delivery with `delivery: "steer"` and a message
+  id. Match the session's inbox receipt and hold an intervening completion. A successful
+  HTTP status alone does not confirm delivery.
+- Antigravity ACP from 1.5.0 accepts another `session/prompt`. Drain the replies in
+  request order and finish only at the last boundary. Decline steering during a
+  pending ACP permission request.
+- For generic ACP, Antigravity's stream transport and older supported CLIs, commit
+  the message first in the queue, cancel the observed turn and start a fresh turn
+  on settlement. This does not apply the user Stop hold. Queue-only sessions can
+  report no steering. Never infer concurrent input from ACP cancellation support.
+
+### Consequences
+
+The version gates are conservative. Adapters that require an acknowledgment allow
+eight seconds for it. If the write may have landed and no receipt arrives, show
+**May have been delivered**. A late reply must never cause automatic resubmission.
