@@ -108,9 +108,11 @@ oversized protocol frames before decoding them.
 
 Run `cargo test --locked -p rein-resources --lib` for the current host. On Windows
 this includes concurrent sleeping process trees, cancellation and a 32 MiB allocation
-request inside a 24 MiB job. A two-second Windows worker measures the thread's
-62.5% share of a test parent capped at 0.4 cores, for a target of 0.25 cores.
-Windows CI also checks a local Playwright page and Ctrl+C in a terminal.
+request inside a 24 MiB job. A spinning Windows worker measures a 0.25-core job
+inside a 1-core parent over two seconds, starting one second in, because Windows lets
+a new job run above its cap at first. Windows CI also checks a local Playwright page
+inside a thread's jobs (after one launch with no limits, so a cold Chrome start on a
+fresh runner doesn't count against the job) and Ctrl+C in a terminal.
 On Linux with a systemd user
 manager, this also exercises kernel enforcement in a disposable scope. Only the test
 binary runs in the scope. The CPU worker spins for 300 ms under a 5% single-core
