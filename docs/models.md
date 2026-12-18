@@ -87,6 +87,23 @@ model, so its next session refuses to start with "This harness now routes throug
 choose one of its models" (shown translated in the thread) until a model from the profile is
 picked. A cached list an older daemon wrote (one with a `default` entry) is dropped on load and detected again, since its default lived on that entry.
 
+## If a Codex session stops responding
+
+When a thread opens, rein waits up to 10 seconds for Codex to list the model's settings. A slow
+list leaves those settings unknown and the thread can still run. Codex also gets up to 10 seconds
+to start optional MCP servers. A server that fails to start gets one warning in the daemon log
+per session. The turn can continue with the available tools.
+
+If the app-server exits, rein ends the stream and reports the exit with a short, redacted
+summary of any diagnostics. If Codex takes more than two minutes to initialize, open the
+thread or accept a turn, rein retires that process. Your next message starts a fresh process.
+Check what ran before resending a message that Codex might have accepted.
+
+If a proxy or gateway rejects a Codex request with a 401, check the credentials for that route.
+When Codex reports an expired login on a direct connection, run `codex login` on the
+computer running the thread.
+Set `CODEX_HOME` to the directory in the error so you sign back in to the same account setup.
+
 ## Cache and refresh
 
 The lists are kept in `harness-models.json` in the daemon's data directory and answered from

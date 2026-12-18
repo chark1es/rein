@@ -39,6 +39,8 @@ const DIAGNOSTIC_CHARS: usize = 320;
 /// those separately.
 #[derive(Debug)]
 pub struct CodexParser {
+    home: std::path::PathBuf,
+    provider_override: bool,
     session_id: Option<String>,
     model: Option<String>,
     started: bool,
@@ -46,6 +48,7 @@ pub struct CodexParser {
     turn_id: Option<String>,
     tool_calls: HashMap<String, ToolMeta>,
     agent_deltas: HashSet<String>,
+    failed_servers: HashSet<String>,
     touched: Vec<String>,
     last_turn: Option<TurnReport>,
     usage: Usage,
@@ -65,6 +68,24 @@ struct ToolMeta {
     started_at: DateTime<Utc>,
 }
 
+fn is_unauthorized(info: &Value, message: &str) -> bool {
+    if info == "unauthorized"
+        || info.as_object().is_some_and(|fields| {
+            fields
+                .values()
+                .any(|detail| detail["httpStatusCode"] == 401)
+        })
+    {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    limit::has_word(&lower, "unauthorized")
+        || (limit::has_word(&lower, "401")
+            && ["http", "status", "token", "refresh", "login", "sign in"]
+                .iter()
+                .any(|cue| lower.contains(cue)))
+}
+
 impl Default for CodexParser {
     fn default() -> Self {
         Self::new()
@@ -75,6 +96,8 @@ impl CodexParser {
     /// Creates a parser with no session state.
     pub fn new() -> Self {
         Self {
+            home: "~/.codex".into(),
+            provider_override: false,
             session_id: None,
             model: None,
             started: false,
@@ -82,6 +105,7 @@ impl CodexParser {
             turn_id: None,
             tool_calls: HashMap::new(),
             agent_deltas: HashSet::new(),
+            failed_servers: HashSet::new(),
             touched: Vec::new(),
             last_turn: None,
             usage: Usage::default(),
@@ -89,6 +113,30 @@ impl CodexParser {
             last_total: None,
             limit_seen: false,
             error_seen: false,
+        }
+    }
+
+    pub(super) fn for_session(spec: &crate::SessionSpec) -> Self {
+        // Resolve relative overrides from the app-server's working directory.
+        let env = |name: &str| {
+            spec.env_overrides
+                .get(name)
+                .map(std::ffi::OsString::from)
+                .or_else(|| std::env::var_os(name))
+        };
+        let user =
+            env(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_else(|| "~".into());
+        let home = crate::resolve_home(
+            rein_protocol::HarnessKind::Codex,
+            std::path::Path::new(&user),
+            env("CODEX_HOME").as_deref(),
+            Some(&spec.workspace),
+        )
+        .unwrap_or_else(|_| "~/.codex".into());
+        Self {
+            home,
+            provider_override: super::model_provider(&spec.env_overrides).is_some(),
+            ..Self::new()
         }
     }
 
@@ -219,10 +267,24 @@ impl CodexParser {
             "account/rateLimits/updated" => self.on_rate_limits(params),
             "error" => self.on_error(params),
             "turn/completed" => self.on_turn_completed(params),
+            "mcpServer/startupStatus/updated" | "mcpServer/startupStatus" => {
+                // A failed optional server does not fail the turn. Keep its
+                // private error (which may include headers) out of diagnostics.
+                if params["status"] == "failed"
+                    && let Some(name) = params["name"].as_str()
+                    && self.failed_servers.insert(name.to_owned())
+                {
+                    if name == "rein" {
+                        tracing::warn!("Codex could not start the rein MCP hub");
+                    } else if let Some(server) = crate::models::stderr_summary(name) {
+                        tracing::warn!(%server, "Codex could not start an MCP server");
+                    }
+                }
+                Vec::new()
+            }
             "warning"
             | "configWarning"
             | "account/updated"
-            | "mcpServer/startupStatus/updated"
             | "remoteControl/status/changed"
             | "thread/closed" => Vec::new(),
             _ => Vec::new(),
@@ -314,13 +376,26 @@ impl CodexParser {
     }
 
     fn on_error(&mut self, params: &Value) -> Vec<HarnessEvent> {
-        let message = crate::context::provider_error(&params["error"], "codex reported an error");
-        let retryable = params["willRetry"].as_bool().unwrap_or(false);
-        if retryable && crate::is_context_overflow(&message) {
-            // Codex owns this retry. A terminal refusal follows if it fails.
+        if params["willRetry"] == true {
+            // Codex owns the retry. Only a terminal refusal can pause or
+            // fail this turn, and its message must still be shown.
+            tracing::info!("Codex is retrying the provider request");
             return Vec::new();
         }
-        if let Some(signal) = limit::detect_limit(&message, Utc::now()) {
+        let error = &params["error"];
+        let message = crate::context::provider_error(error, "codex reported an error");
+        self.terminal_error(error, &message, false)
+    }
+
+    fn terminal_error(
+        &mut self,
+        error: &Value,
+        message: &str,
+        retryable: bool,
+    ) -> Vec<HarnessEvent> {
+        let info = &error["codexErrorInfo"];
+        let unauthorized = is_unauthorized(info, message);
+        if !unauthorized && let Some(signal) = limit::detect_limit(message, info, Utc::now()) {
             if self.limit_seen {
                 return Vec::new();
             }
@@ -335,14 +410,24 @@ impl CodexParser {
             return Vec::new();
         }
         self.error_seen = true;
-        self.state = if retryable {
-            AgentState::Thinking
+        self.state = AgentState::Error;
+        let message = if unauthorized {
+            let detail = crate::models::stderr_summary(message)
+                .unwrap_or_else(|| "Codex authentication failed.".into());
+            if self.provider_override {
+                format!("{detail} Check the provider credentials for this route.")
+            } else {
+                format!(
+                    "{detail} Run `codex login` with CODEX_HOME set to {}.",
+                    self.home.display()
+                )
+            }
         } else {
-            AgentState::Error
+            truncate_chars(message, OUTPUT_PREVIEW_CHARS)
         };
         vec![HarnessEvent::Error {
-            message: truncate_chars(&message, OUTPUT_PREVIEW_CHARS),
-            retryable,
+            message,
+            retryable: retryable && !unauthorized,
         }]
     }
 
@@ -596,32 +681,16 @@ impl CodexParser {
             .unwrap_or(self.usage.duration_ms);
         self.usage.duration_ms = duration_ms;
 
-        let mut events = Vec::new();
-        match status_text {
-            "failed" => {
-                if let Some(message) = &error_message
-                    && let Some(signal) = limit::detect_limit(message, Utc::now())
-                {
-                    if !self.limit_seen {
-                        self.limit_seen = true;
-                        self.state = AgentState::RateLimited;
-                        events.push(HarnessEvent::LimitHit {
-                            reset_at: signal.reset_at,
-                            auto_resume: signal.reset_at.is_some(),
-                        });
-                    }
-                } else if !self.error_seen {
-                    self.error_seen = true;
-                    self.state = AgentState::Error;
-                    events.push(HarnessEvent::Error {
-                        message: error_message.clone().unwrap_or_default(),
-                        retryable: true,
-                    });
-                }
-            }
-            "interrupted" => self.state = AgentState::Done,
-            _ => self.state = AgentState::Done,
-        }
+        let mut events = if status_text == "failed" {
+            self.terminal_error(
+                &turn["error"],
+                error_message.as_deref().unwrap_or_default(),
+                true,
+            )
+        } else {
+            self.state = AgentState::Done;
+            Vec::new()
+        };
 
         let status = match status_text {
             "completed" => TurnStatus::Completed,
@@ -644,6 +713,30 @@ impl CodexParser {
         if !self.usage_emitted && usage.total_tokens() > 0 {
             events.push(HarnessEvent::Usage {
                 usage: usage.clone(),
+            });
+        }
+        // Codex can omit item/completed, even on a successful turn. A
+        // missing result is never evidence that the command succeeded.
+        let completed_at = Utc::now();
+        for (tool_call_id, meta) in self.tool_calls.drain() {
+            events.push(HarnessEvent::ToolCall {
+                tool_call: ToolCall {
+                    tool_call_id,
+                    name: meta.name,
+                    status: ToolCallStatus::Failed,
+                    summary: meta.summary,
+                    input: meta.input,
+                    output: Some(if status == TurnStatus::Interrupted {
+                        "Interrupted".into()
+                    } else {
+                        "Codex ended the turn without reporting a tool result".into()
+                    }),
+                    started_at: meta.started_at,
+                    completed_at: Some(completed_at),
+                    stats: None,
+                    is_command: None,
+                    mcp_app: None,
+                },
             });
         }
         events.push(HarnessEvent::TurnCompleted { status, usage });
@@ -1489,5 +1582,240 @@ mod tests {
             }]
         ));
         assert!(parser.push_line("").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tracing::span::{Attributes, Id, Record};
+
+    #[derive(Clone, Default)]
+    struct Notices(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Notices {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut text = format!("{} ", event.metadata().level());
+            event.record(
+                &mut |_: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    text.push_str(&format!("{value:?}"));
+                },
+            );
+            self.0.lock().unwrap().push(text);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn intermittent_banners_warn_only_at_session_milestones() {
+        let notices = Notices::default();
+        let _guard = tracing::subscriber::set_default(notices.clone());
+        let _ = crate::codex::transport_tests::start(
+            r#"
+          i=0
+          while [ "$i" -lt 101 ]; do
+            echo 'private banner'
+            echo '{"method":"keepalive"}'
+            i=$((i+1))
+          done
+          exit 1"#,
+        )
+        .await;
+        let messages = notices.0.lock().unwrap();
+        let banners: Vec<_> = messages
+            .iter()
+            .filter(|line| line.contains("non-RPC output"))
+            .collect();
+        assert_eq!(banners.len(), 101);
+        let warnings: Vec<_> = banners
+            .iter()
+            .enumerate()
+            .filter_map(|(i, line)| line.starts_with("WARN ").then_some(i + 1))
+            .collect();
+        assert_eq!(warnings, [1, 10, 50, 100]);
+        assert_eq!(
+            banners
+                .iter()
+                .filter(|line| line.starts_with("DEBUG "))
+                .count(),
+            97
+        );
+        assert!(!messages.join("").contains("private banner"));
+    }
+
+    #[test]
+    fn startup_failure_is_a_notice_once_per_server() {
+        let notices = Notices::default();
+        tracing::subscriber::with_default(notices.clone(), || {
+            let mut parser = CodexParser::new();
+            for (name, status) in [
+                ("rein", "ready"),
+                ("rein", "failed"),
+                ("rein", "failed"),
+                ("other", "failed"),
+            ] {
+                let events = parser.push_value(&json!({"method":"mcpServer/startupStatus/updated","params":{"name":name,"status":status,"error":"private detail"}}));
+                assert!(events.is_empty());
+            }
+        });
+        let messages = notices.0.lock().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert!(messages[0].contains("hub") && messages[1].contains("other"));
+        assert!(!messages.join("").contains("private detail"));
+    }
+
+    #[test]
+    fn retries_neither_pause_nor_suppress_a_final_failure() {
+        let mut parser = CodexParser::new();
+        for message in ["429 Too Many Requests", "reconnecting"] {
+            let events = parser.push_value(&json!({"method":"error","params":{"willRetry":true,"error":{"message":message,"codexErrorInfo":"usageLimitExceeded"}}}));
+            assert!(events.is_empty(), "{events:?}");
+        }
+        let events = parser.push_value(&json!({"method":"turn/completed","params":{"turn":{"status":"failed","error":{"message":"terminal"}}}}));
+        assert!(
+            matches!(&events[..], [HarnessEvent::Error {message,..},HarnessEvent::TurnCompleted{status:TurnStatus::Failed,..}] if message == "terminal")
+        );
+    }
+
+    #[test]
+    fn terminal_limits_require_quota_evidence() {
+        for (info, message, expected) in [
+            (json!("usageLimitExceeded"), "try later", true),
+            (json!("rateLimitExceeded"), "try later", false),
+            (json!("rateLimitExceeded"), "429 Too Many Requests", true),
+            (
+                json!({"responseTooManyFailedAttempts":{"httpStatusCode":429}}),
+                "gave up",
+                true,
+            ),
+            (
+                json!({"responseTooManyFailedAttempts":{"httpStatusCode":500}}),
+                "gave up",
+                false,
+            ),
+            (Value::Null, "Too many requests at offset 4290", false),
+            (Value::Null, "429", false),
+            (Value::Null, "Too many requests", false),
+            (Value::Null, "429 Too Many Requests", true),
+            (Value::Null, "Usage limit reached", true),
+        ] {
+            let error = json!({"codexErrorInfo":info,"message":message});
+            for frame in [
+                json!({"method":"error","params":{"error":error}}),
+                json!({"method":"turn/completed","params":{"turn":{"status":"failed","error":error}}}),
+            ] {
+                let events = CodexParser::new().push_value(&frame);
+                assert_eq!(
+                    matches!(events.first(), Some(HarnessEvent::LimitHit { .. })),
+                    expected,
+                    "{frame}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_turn_closes_only_its_unfinished_tools() {
+        for status in ["completed", "interrupted", "failed"] {
+            let mut parser = CodexParser::new();
+            let item = json!({"type":"commandExecution","id":"cmd","command":"pwd"});
+            let started =
+                parser.push_value(&json!({"method":"item/started","params":{"item":item}}));
+            let Some(HarnessEvent::ToolCall { tool_call: open }) = started.first() else {
+                panic!()
+            };
+            for method in ["item/started", "item/completed"] {
+                parser.push_value(
+                    &json!({"method":method,"params":{"item":{"type":"webSearch","id":"done"}}}),
+                );
+            }
+            let events = parser.push_value(
+                &json!({"method":"turn/completed","params":{"turn":{"status":status}}}),
+            );
+            let tools: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    HarnessEvent::ToolCall { tool_call } => Some(tool_call),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(tools.len(), 1);
+            let closed = tools[0];
+            assert_eq!(closed.tool_call_id, "cmd");
+            assert_eq!(closed.started_at, open.started_at);
+            assert_eq!(closed.input, open.input);
+            assert_eq!(closed.status, ToolCallStatus::Failed);
+            assert!(closed.completed_at.is_some());
+            assert!(matches!(
+                events.last(),
+                Some(HarnessEvent::TurnCompleted { .. })
+            ));
+            assert!(parser.tool_calls.is_empty());
+        }
+    }
+
+    #[test]
+    fn unauthorized_preserves_provider_detail_and_names_the_right_credentials() {
+        let detail = "401 Unauthorized: invalid API key";
+        let credential = "sensitive".repeat(3);
+        let error = json!({"message":format!("{detail} token={credential}")});
+        for provider in ["cliproxyapi", "rein-proxy_0", ""] {
+            let mut spec = crate::test_spec();
+            spec.env_overrides
+                .insert(crate::ENV_MODEL_PROVIDER.into(), provider.into());
+            for frame in [
+                json!({"method":"error","params":{"error":error}}),
+                json!({"method":"turn/completed","params":{"turn":{"status":"failed","error":error}}}),
+            ] {
+                let events = CodexParser::for_session(&spec).push_value(&frame);
+                let Some(HarnessEvent::Error {
+                    message,
+                    retryable: false,
+                }) = events.first()
+                else {
+                    panic!("unexpected events {events:?}");
+                };
+                assert!(message.contains(detail), "{message}");
+                assert!(!message.contains(&credential));
+                assert_eq!(message.contains("codex login"), provider.is_empty());
+                assert_eq!(message.contains("CODEX_HOME"), provider.is_empty());
+                assert_eq!(
+                    message.contains("provider credentials"),
+                    !provider.is_empty()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn expired_login_is_not_retryable() {
+        for error in [
+            json!({"codexErrorInfo":"unauthorized","message":"expired"}),
+            json!({"message":"401 Unauthorized"}),
+            json!({"message":"401 token refresh failed"}),
+            json!({"codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":401}}}),
+        ] {
+            for frame in [
+                json!({"method":"error","params":{"error":error}}),
+                json!({"method":"turn/completed","params":{"turn":{"status":"failed","error":error}}}),
+            ] {
+                let events = CodexParser::new().push_value(&frame);
+                assert!(
+                    matches!(events.first(), Some(HarnessEvent::Error{message,retryable:false}) if message.contains("codex login") && message.contains("CODEX_HOME")),
+                    "{events:?}"
+                );
+            }
+        }
     }
 }
