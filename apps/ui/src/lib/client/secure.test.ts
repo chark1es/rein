@@ -1088,6 +1088,7 @@ describe("secure transport on resume (ADR-113)", () => {
     await withSockets(async () => {
       const { transport, core, old } = await established("test.path.fresh");
       try {
+        expect(transport.relayOnly).toBe(false);
         expect(transport.hasFreshPacket()).toBe(false);
         answer(old);
         expect(transport.hasFreshPacket()).toBe(true);
@@ -1531,7 +1532,7 @@ describe("secure transport and the relay", () => {
   for (const withConnId of [true, false]) {
     it(`fails the relay path at once when the host is offline (${withConnId ? "with" : "without"} conn_id)`, async () => {
       await withSockets(async () => {
-        const { frames, errors } = start({
+        const { frames, errors, transport } = start({
           remote: remote([{ kind: "relay", endpoint: "relay" }], `test.offline.${withConnId}`),
           mintRelayUrl: async () => "wss://relay.invalid/relay",
         });
@@ -1563,6 +1564,7 @@ describe("secure transport and the relay", () => {
         // and says why, instead of waiting out a 10 s handshake.
         expect(frames).toHaveLength(1);
         expect(frames[0]?.error?.kind).toBe("relayHostOffline");
+        expect(transport.relayOnly).toBe(true);
       });
     });
   }

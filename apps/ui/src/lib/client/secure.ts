@@ -906,6 +906,12 @@ export class SecureTransport implements Transport {
     for (let index = 0; index < this.paths.length; index += 1) this.dial(index);
   }
 
+  /** An offline relay host may still answer directly or over Tailscale. */
+  get relayOnly(): boolean {
+    const live = this.livePaths();
+    return live.length > 0 && live.every((index) => this.isRelay(index));
+  }
+
   /** The indexes of paths still in use (not withdrawn). */
   private livePaths(): number[] {
     return this.paths.map((_, index) => index).filter((index) => !this.retired.has(index));

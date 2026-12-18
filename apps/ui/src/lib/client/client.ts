@@ -779,6 +779,8 @@ const WAKE_PROBE_MS = 3_000;
 export const LONG_BACKGROUND_MS = 10_000;
 /** A frame this recent proves the link alive; a wake needs no probe then. */
 const WAKE_FRESH_MS = 1_000;
+/** Fallback when the online push is missed and no other relay socket is open. */
+const OFFLINE_HOST_POLL_MS = 180_000;
 /**
  * A liveness check that runs this much later than it was due means the
  * device slept or the tab was frozen: probe before deciding, since the
@@ -973,7 +975,9 @@ export class ReinClient {
   /** The server frame being joined from chunks, if any. */
   private receivedChunk: { index: number; text: string } | null = null;
 
-  private transport: (Transport & { hasFreshPacket?: () => boolean }) | null = null;
+  private transport:
+    | (Transport & { hasFreshPacket?: () => boolean; readonly relayOnly?: boolean })
+    | null = null;
   private frameId = 0;
   /**
    * Highest sequence actually delivered to listeners.
@@ -1016,6 +1020,8 @@ export class ReinClient {
   private attempt = 0;
   /** Mockable wall-clock start of the in-flight connect attempt. */
   private attemptStartedAt = 0;
+  private relayOffline = false;
+  private relayOnly = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   /** The next idle-liveness check, and when it was due. */
   private livenessTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1876,6 +1882,7 @@ export class ReinClient {
     this.deferredSubscribeResult = null;
     this.transportDegraded = false;
     this.transportRtt = false;
+    this.relayOnly = false;
     this.receivedChunk = null;
     this.attemptStartedAt = Date.now();
     if (this.snapshot.nextRetryAt != null) this.patchSnapshot({ nextRetryAt: null });
@@ -2057,6 +2064,7 @@ export class ReinClient {
       // for a live-edge start, a refused or timed-out subscribe, or a skip.
       let resumedFrom: number | null = null;
       let followedThreads: string[] | null = null;
+      this.relayOffline = false;
       this.attemptBeforeOnline = this.attempt;
       this.onlineAt = Date.now();
       this.attempt = 0;
@@ -2686,6 +2694,8 @@ export class ReinClient {
   }
 
   private handleClose(code: number, reason: string, source?: ClientErrorSource): void {
+    this.relayOnly = this.transport?.relayOnly === true;
+    if (source?.kind === "relayHostOffline") this.relayOffline = true;
     try {
       this.clearSession(code, reason, source);
     } finally {
@@ -2829,6 +2839,21 @@ export class ReinClient {
     this.retryImmediately();
   }
 
+  /** Presence can shorten a backoff, but never restarts an open or opening socket. */
+  wakeForPresence(): void {
+    this.relayOffline = false;
+    if (this.reconnectTimer) this.retryImmediately();
+  }
+
+  /** An offline push can arrive after a close has already scheduled a retry. */
+  noteRelayOffline(): void {
+    if (this.relayOffline) return;
+    this.relayOffline = true;
+    if (!this.relayOnly || !this.reconnectTimer) return;
+    this.clearReconnect();
+    this.scheduleReconnect();
+  }
+
   /** Retries now and resets the backoff after a browser wake signal. */
   private retryImmediately(): void {
     if (this.stopped || this.fatal || this.suspended || this.socketOpen) return;
@@ -2918,7 +2943,9 @@ export class ReinClient {
       : options.relayRestart
         ? RELAY_RESTART_MIN_JITTER_MS +
           Math.round(Math.random() * (RELAY_RESTART_MAX_JITTER_MS - RELAY_RESTART_MIN_JITTER_MS))
-        : this.retryDelay(maxAttempts);
+        : this.relayOnly && this.relayOffline
+          ? OFFLINE_HOST_POLL_MS
+          : this.retryDelay(maxAttempts);
     this.setSnapshot({
       status: "degraded",
       attempt: this.attempt,
@@ -3062,6 +3089,7 @@ export class ReinClient {
   setBackground(background: boolean): void {
     if (this.background === background) return;
     this.background = background;
+    if (!background && this.relayOnly && this.relayOffline) this.wakeForPresence();
     if (background && this.latencyTimer) {
       clearInterval(this.latencyTimer);
       this.latencyTimer = null;

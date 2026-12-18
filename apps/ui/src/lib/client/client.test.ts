@@ -4193,3 +4193,62 @@ it("waits for a busy daemon while the active path still receives authenticated p
     vi.useRealTimers();
   }
 });
+
+describe("relay parking", () => {
+  it("extends a pending retry on an offline push without delaying a manual wake", () => {
+    vi.useFakeTimers();
+    const { client, transports } = harness(() =>
+      Object.assign(new PendingTransport(), { relayOnly: true }),
+    );
+    try {
+      client.start();
+      transports[0]?.drop();
+      client.noteRelayOffline();
+      vi.advanceTimersByTime(60_000);
+      expect(transports).toHaveLength(1);
+      client.wake();
+      expect(transports).toHaveLength(2);
+    } finally {
+      client.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([true, false])(
+    "parks only a relay-only computer (%s) until presence wakes it",
+    async (relayOnly) => {
+      vi.useFakeTimers();
+      const { client, transports } = harness(() =>
+        Object.assign(new PendingTransport(), { relayOnly }),
+      );
+      try {
+        client.start();
+        transports[0]?.handlers?.onClose({
+          code: 1011,
+          reason: "",
+          wasClean: false,
+          error: { kind: "relayHostOffline" },
+        });
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(transports).toHaveLength(relayOnly ? 1 : 2);
+        client.wakeForPresence();
+        expect(transports).toHaveLength(2);
+        client.wakeForPresence();
+        expect(transports).toHaveLength(2);
+        if (relayOnly) {
+          transports[1]?.handlers?.onClose({
+            code: 1011,
+            reason: "",
+            wasClean: false,
+            error: { kind: "relayHostOffline" },
+          });
+          await vi.advanceTimersByTimeAsync(180_000);
+          expect(transports).toHaveLength(3);
+        }
+      } finally {
+        client.stop();
+        vi.useRealTimers();
+      }
+    },
+  );
+});

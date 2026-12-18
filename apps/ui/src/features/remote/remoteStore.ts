@@ -68,6 +68,7 @@ import { listenOnShell } from "@/lib/platform/tauri";
 import { AUTH_CALLBACK_ROUTE, isAuthCallbackPath, safeReturnTo, withBase } from "@/lib/router";
 import {
   bringMachineToFront,
+  clientFor,
   getState as getAppState,
   keepMachine,
   navigate,
@@ -503,7 +504,23 @@ export function getRemoteState(): RemoteState {
 }
 
 function patch(next: Partial<RemoteState>): void {
-  remoteStore.setState({ ...remoteStore.getState(), ...next });
+  const previous = remoteStore.getState();
+  remoteStore.setState({ ...previous, ...next });
+  // A poll can recover a missed push too. Use only the rows accepted after
+  // applying newer pushes, so a late read cannot undo a wake.
+  if (next.machines && next.lastSyncAt !== undefined) {
+    for (const machine of next.machines) {
+      if (previous.machines.find((row) => row.id === machine.id)?.online !== machine.online) {
+        notePresence(machine.id, machine.online);
+      }
+    }
+  }
+}
+
+function notePresence(machineId: string, online: boolean): void {
+  const client = clientFor(machineKeyFor(machineId));
+  if (online) client?.wakeForPresence();
+  else client?.noteRelayOffline();
 }
 
 function describe(error: unknown): RemoteError {
@@ -1580,6 +1597,7 @@ export function applyRelayPresence(presence: RelayPresence): void {
     // A push came over the relay socket, so rein-connect is reachable.
     relayReachable: true,
   });
+  notePresence(presence.machineId, presence.online);
 }
 
 /**
