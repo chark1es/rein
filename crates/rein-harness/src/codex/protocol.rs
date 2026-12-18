@@ -1692,6 +1692,8 @@ mod session_tests {
     fn terminal_limits_require_quota_evidence() {
         for (info, message, expected) in [
             (json!("usageLimitExceeded"), "try later", true),
+            (json!("rateLimitExceeded"), "try later", false),
+            (json!("rateLimitExceeded"), "429 Too Many Requests", true),
             (
                 json!({"responseTooManyFailedAttempts":{"httpStatusCode":429}}),
                 "gave up",

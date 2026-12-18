@@ -20,10 +20,9 @@ pub(super) fn has_word(text: &str, word: &str) -> bool {
 /// A terminal provider error can identify quota exhaustion even if the
 /// message says only that retries ran out. A number in prose cannot.
 pub(super) fn detect_limit(text: &str, info: &Value, now: DateTime<Utc>) -> Option<LimitSignal> {
-    let structured = matches!(
-        info.as_str(),
-        Some("usageLimitExceeded" | "rateLimitExceeded")
-    ) || info["responseTooManyFailedAttempts"]["httpStatusCode"] == 429;
+    // Unknown codes still need evidence in the provider's message.
+    let structured = info == "usageLimitExceeded"
+        || info["responseTooManyFailedAttempts"]["httpStatusCode"] == 429;
     let lower = text.to_ascii_lowercase();
     let too_many = lower.contains("too many requests") && has_word(&lower, "429");
     // The shared prose parser treats any 429 substring as a hard stop.
