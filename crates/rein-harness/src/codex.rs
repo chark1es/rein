@@ -1301,7 +1301,12 @@ fn spawn_stdout_reader(
         let mut samples: u64 = 0;
         let mut stray = 0;
         loop {
-            let line = match lines.next_line().await {
+            let read = tokio::select! {
+                biased;
+                result = lines.next_line() => result,
+                _ = transport.stdout_idle_after_exit() => break,
+            };
+            let line = match read {
                 Ok(Some(line)) => line,
                 Ok(None) => {
                     transport.close(TransportCloseKind::Eof, "codex stdout closed".into());

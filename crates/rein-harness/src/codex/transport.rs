@@ -13,7 +13,7 @@ pub(super) struct Transport {
     pub health: TransportHealth,
     pub pending: Pending,
     failure: watch::Sender<Option<String>>,
-    reaped: Arc<AtomicBool>,
+    reaped: watch::Sender<bool>,
     exit: watch::Sender<Option<String>>,
 }
 
@@ -52,7 +52,15 @@ impl Transport {
     }
 
     pub fn reaped(&self) -> bool {
-        self.reaped.load(Ordering::SeqCst)
+        *self.reaped.borrow()
+    }
+
+    // Race only a pending read against this deadline. A descendant may
+    // inherit stdout, but a full event queue must never cost a turn's tail.
+    pub async fn stdout_idle_after_exit(&self) {
+        let mut reaped = self.reaped.subscribe();
+        let _ = reaped.wait_for(|done| *done).await;
+        tokio::time::sleep(EXIT_GRACE).await
     }
 }
 
@@ -89,12 +97,12 @@ impl Supervisor {
                 wait_after_close(&mut child).await
             }
         };
-        self.transport.reaped.store(true, Ordering::SeqCst);
+        self.transport.reaped.send_replace(true);
         self.writer.abort();
         // Refuse new work immediately. Let already-buffered responses and
         // deltas through before dropping waiters and ending the stream.
         self.transport.health.close_with(TransportCloseKind::Exit);
-        tokio::join!(drain(&mut self.reader), drain(&mut self.diagnostics));
+        let _ = tokio::join!(self.reader, drain_stderr(&mut self.diagnostics));
         lock(&self.transport.pending).clear();
 
         let tail = self.stderr.snapshot();
@@ -144,7 +152,7 @@ async fn wait_after_close(
 }
 
 // A descendant may still hold an inherited pipe after the leader exited.
-async fn drain(task: &mut JoinHandle<()>) {
+async fn drain_stderr(task: &mut JoinHandle<()>) {
     if timeout(EXIT_GRACE, &mut *task).await.is_err() {
         task.abort();
     }

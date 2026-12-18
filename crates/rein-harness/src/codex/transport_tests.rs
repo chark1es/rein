@@ -299,3 +299,72 @@ done"#
         Err(HarnessError::NotSent { .. })
     ));
 }
+
+#[tokio::test]
+async fn a_slow_consumer_receives_the_whole_turn_before_exit() {
+    let count = EVENT_CHANNEL_CAPACITY + 1;
+    let mut session = peer(&format!(
+        r#"
+      printf '{{"id":%s,"result":{{"turn":{{"id":"turn"}}}}}}\n' "$id"
+      i=0
+      while [ "$i" -lt {count} ]; do
+        printf '{{"method":"item/agentMessage/delta","params":{{"delta":"%s"}}}}\n' "$i"
+        i=$((i+1))
+      done
+      echo '{{"method":"turn/completed","params":{{"turn":{{"status":"completed"}}}}}}'
+      exit 0"#
+    ))
+    .await;
+    let events = session.events();
+    session.send(input()).await.unwrap();
+    // The reader cannot see EOF while it is blocked publishing the last delta.
+    timeout(BOUND, async {
+        while !session.is_closed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("child did not exit");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let events = timeout(BOUND, events.collect::<Vec<_>>()).await.unwrap();
+    for i in 0..count {
+        assert!(
+            matches!(events.get(i), Some(HarnessEvent::TextDelta { text }) if text == &i.to_string()),
+            "missing delta {i}"
+        );
+    }
+    assert!(matches!(
+        &events[count..],
+        [
+            HarnessEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                ..
+            },
+            HarnessEvent::TransportClosed {
+                kind: TransportCloseKind::Exit,
+                ..
+            }
+        ]
+    ));
+}
+
+#[tokio::test]
+async fn an_inherited_stdout_does_not_hold_the_stream_open() {
+    let mut session = peer(
+        r#"
+      printf '{"id":%s,"result":{}}\n' "$id"
+      sleep 3 &
+      exit 0"#,
+    )
+    .await;
+    let events = session.events();
+    session.send(input()).await.unwrap();
+    let events = timeout(BOUND, events.collect::<Vec<_>>()).await.unwrap();
+    assert!(matches!(
+        events.last(),
+        Some(HarnessEvent::TransportClosed {
+            kind: TransportCloseKind::Exit,
+            ..
+        })
+    ));
+}
