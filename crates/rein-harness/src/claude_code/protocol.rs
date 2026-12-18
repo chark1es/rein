@@ -1104,8 +1104,9 @@ impl ClaudeStreamParser {
             .and_then(Value::as_str)
             .filter(|error| !error.is_empty())
             .map(str::to_owned);
-        let synthetic =
-            frame.message.model.as_deref() == Some("<synthetic>") || api_error.is_some();
+        let synthetic = frame.message.model.as_deref() == Some("<synthetic>")
+            || api_error.is_some()
+            || matches!(frame.api_error_status, Some(400..=599));
         if !synthetic && let Some(uuid) = frame.uuid.as_deref().filter(|uuid| !uuid.is_empty()) {
             self.last_assistant_uuid = Some(uuid.to_string());
         }

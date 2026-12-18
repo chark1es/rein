@@ -565,3 +565,25 @@ fn a_later_reset_can_supply_or_extend_but_never_shorten_the_wait() {
         [None]
     );
 }
+
+#[test]
+fn a_status_only_assistant_error_preserves_the_reply_boundary() {
+    for status in [429, 500] {
+        let mut parser = turn_parser();
+        parser.push_line(
+            r#"{"type":"assistant","uuid":"real","message":{"model":"claude","content":[]}}"#,
+        );
+        let events = parser.push_line(&serde_json::json!({"type":"assistant","uuid":"error","api_error_status":status,"message":{"model":"claude","content":[{"type":"text","text":"request failed"}]}}).to_string());
+        assert_eq!(parser.last_assistant_uuid(), Some("real"));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, HarnessEvent::TextDelta { .. }))
+        );
+        if status == 429 {
+            assert_eq!(limits(&events), [None]);
+        } else {
+            assert_eq!(errors(&events), [("request failed", true)]);
+        }
+    }
+}
