@@ -41,6 +41,7 @@ mod platform;
 mod port_forward;
 mod preview;
 mod remote_update;
+mod reload_policy;
 mod remote_updates;
 mod renderer;
 mod settings;
