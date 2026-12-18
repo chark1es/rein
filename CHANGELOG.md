@@ -91,6 +91,10 @@ All notable changes to rein are recorded here. The format follows
   device keep working. An emulator kept this way is first asked which AVD it runs before rein stops
   it or sends it input, since another emulator may have taken its serial, and an emulator or
   Simulator you stopped is not shown running again.
+- **Codex turns stop showing Working when the app-server exits.** rein reports the exit and
+  starts a fresh process for your next message. A reconnect or a stray line from a launcher
+  no longer marks the turn failed. Approvals disappear when Codex resolves them, and unfinished
+  tools stop showing Running when the turn ends.
 - **The model picker stays open after you choose a model.** You can adjust reasoning or speed
   right away, or try another model. If you choose several in quick succession, rein keeps your
   last choice and waits for the computer to accept it before applying your reasoning or speed
