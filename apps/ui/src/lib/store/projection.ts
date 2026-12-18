@@ -759,7 +759,9 @@ function foldInto(draft: Draft, event: Event, at: string): void {
     case "tool_call": {
       const turn = ensureTurn(draft, event.turn_id, event.tool_call.started_at);
       // An ended turn runs nothing (ADR-196): a late "running" update for one
-      // of its calls never puts a spinner back. A real result still lands.
+      // of its calls never puts a spinner back. The daemon already drops every
+      // late update for a call its settlement closed, results included; a
+      // finished result landing here can only come from an older daemon.
       if (turn.status !== "running" && event.tool_call.status === "running") {
         const shown = turn.items.find(
           (item) => item.kind === "tool" && item.itemId === `tool:${event.tool_call.tool_call_id}`,

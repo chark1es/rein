@@ -266,6 +266,69 @@ async fn a_settled_turn_resolves_its_own_open_approval() {
     manager.shutdown().await;
 }
 
+/// A Claude background subagent (ADR-155) asks over stdio while the main
+/// turn runs, so its hand is stamped with the main turn. The main turn then
+/// completes while the subagent keeps running and waiting: its hand must stay
+/// up and answerable. The main agent's own open request ends with the turn,
+/// and the live session is refused it instead of being left blocked.
+#[tokio::test]
+async fn a_subagent_approval_outlives_the_main_turn_and_can_still_be_answered() {
+    let (harness, injector) = FakeHarness::with_events(Vec::new()).with_event_injector();
+    let (harness, answers) = harness.with_approval_answers();
+    let (manager, mut events, thread_id, turn_id, handle, _workspace) =
+        running_thread(harness).await;
+    injector.emit(approval("approval-main", ApprovalKind::Command));
+    injector.emit(HarnessEvent::ApprovalRequested {
+        approval_id: "approval-sub".into(),
+        kind: ApprovalKind::Command,
+        prompt: "run the tests?".into(),
+        options: Vec::new(),
+        native_subagent: Some("task-1".into()),
+        questions: Vec::new(),
+    });
+    let main_cue = approval_cue(&handle, "approval-main").await;
+    let sub_cue = approval_cue(&handle, "approval-sub").await;
+    injector.emit(HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        usage: Usage::default(),
+    });
+    let seen = until_completed(&mut events, &turn_id).await;
+    let resolved: Vec<&String> = seen
+        .iter()
+        .filter_map(|event| match event {
+            Event::ApprovalResolved { approval_id, .. } => Some(approval_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(resolved, vec![&main_cue], "only the main agent's hand came down");
+    {
+        let record = handle.lock().await;
+        assert!(!record.pending_approvals.contains_key(&main_cue));
+        assert!(record.pending_approvals.contains_key(&sub_cue));
+    }
+
+    manager
+        .respond_approval(&thread_id, &sub_cue, ApprovalDecision::Approve, None, None)
+        .await
+        .expect("the subagent's hand is still answerable");
+    assert!(handle.lock().await.pending_approvals.is_empty());
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let seen = answers.get();
+            if seen.len() >= 2 {
+                assert!(seen.contains(&("approval-main".into(), ApprovalDecision::Deny, None)));
+                assert!(seen.contains(&("approval-sub".into(), ApprovalDecision::Approve, None)));
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("both answers reached the session");
+    manager.shutdown().await;
+}
+
 /// An update for a tool the settlement already closed is late: it must not
 /// put a running card back on a turn that has ended.
 #[tokio::test]

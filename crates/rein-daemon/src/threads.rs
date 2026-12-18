@@ -4661,23 +4661,43 @@ impl ThreadRecord {
         self.dropped_approvals.extend(dropped);
     }
 
-    /// Drops the approvals `turn_id` raised itself: the turn is over, so no
-    /// answer can reach it (ADR-196). A subagent's hand shown here, and one
-    /// mirrored or answered on another computer, keeps its own lifecycle.
-    fn drop_turn_approvals(&mut self, turn_id: &TurnId) {
+    /// Drops the approvals the main agent raised during `turn_id`: the turn
+    /// is over, so the card must come down (ADR-196).
+    ///
+    /// A hand one of the harness's own subagents raised (ADR-155) stays: that
+    /// subagent can still be running on the live session after the main turn
+    /// ends, and it is waiting for the answer. Its card goes when the session
+    /// leaves the slot. A hand mirrored from, or answered on, another computer
+    /// keeps its own lifecycle too.
+    ///
+    /// Returns the harness's own ids of the dropped requests the live session
+    /// raised, so the caller can refuse them there: an agent still blocked on
+    /// one would otherwise wait for an answer nothing can send any more.
+    fn drop_turn_approvals(&mut self, turn_id: &TurnId) -> Vec<String> {
         let owner = WaitOwner::Turn(Some(turn_id.clone()));
+        let live = self.session.generation();
+        let mut refuse = Vec::new();
         let dropped: Vec<(String, ApprovalKind)> = self
             .pending_approvals
             .iter()
             .filter(|(_, pending)| {
-                pending.forward.is_none() && pending.remote.is_none() && pending.owner == owner
+                pending.forward.is_none()
+                    && pending.remote.is_none()
+                    && pending.native_subagent.is_none()
+                    && pending.owner == owner
             })
-            .map(|(approval_id, pending)| (approval_id.clone(), pending.kind))
+            .map(|(approval_id, pending)| {
+                if live == Some(pending.generation) {
+                    refuse.push(pending.provider_id.clone());
+                }
+                (approval_id.clone(), pending.kind)
+            })
             .collect();
         for (approval_id, _) in &dropped {
             self.pending_approvals.remove(approval_id);
         }
         self.dropped_approvals.extend(dropped);
+        refuse
     }
 
     /// Closes the calls the active turn still shows running, as stopped
@@ -18323,7 +18343,12 @@ impl Inner {
         // Nothing the turn left open outlives it (ADR-196): its own approvals
         // are resolved and its running tool calls stopped, in this same
         // append, before its completion.
-        record.drop_turn_approvals(turn_id);
+        let refused = record.drop_turn_approvals(turn_id);
+        if !refused.is_empty()
+            && let Some(session) = record.live_session().cloned()
+        {
+            refuse_dropped_approvals(record.meta.thread_id.clone(), session, refused);
+        }
         wire.extend(record.close_open_tools(now));
         let mut domain = Vec::new();
         // A transport death noted while the turn ran is part of the turn's one
@@ -26035,6 +26060,33 @@ fn user_item_id(turn_id: &TurnId) -> String {
 ///
 /// The harness's request ids are only unique inside one session, so they are
 /// never shown to clients: a daemon-minted id is what a client answers.
+/// Refuses, on the live session, the requests a settled turn left open
+/// (ADR-196, like t3code #54073).
+///
+/// The card already came down with the settlement, so an agent still blocked
+/// on one of them gets a Deny instead of waiting forever. Deny, not Cancel: a
+/// Cancel can abandon whatever turn the session runs next. The answer is sent
+/// from a task because the caller holds the record lock, and a Stop takes the
+/// session lock before the record lock. A request the agent no longer waits
+/// for is refused by the adapter, which is fine.
+fn refuse_dropped_approvals(thread_id: ThreadId, session: SharedSession, provider_ids: Vec<String>) {
+    tokio::spawn(async move {
+        let mut session = session.lock().await;
+        for provider_id in provider_ids {
+            if let Err(error) = session
+                .respond_approval(&provider_id, ApprovalDecision::Deny, None)
+                .await
+            {
+                tracing::debug!(
+                    thread = %thread_id,
+                    %error,
+                    "a settled turn's approval was not refused on its session"
+                );
+            }
+        }
+    });
+}
+
 fn approval_cue_id() -> String {
     let id = ThreadId::new_uuid_v7();
     let suffix = id

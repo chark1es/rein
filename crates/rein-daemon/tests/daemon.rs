@@ -2055,24 +2055,29 @@ async fn approvals_are_answered_through_the_stream() {
     use rein_harness::HarnessEvent;
     use rein_protocol::{ApprovalKind, ApprovalOption};
 
+    let ask = |approval_id: &str, native_subagent: Option<&str>| HarnessEvent::ApprovalRequested {
+        approval_id: approval_id.into(),
+        kind: ApprovalKind::Command,
+        prompt: "Run `git status`?".into(),
+        options: vec![ApprovalOption {
+            id: "go".into(),
+            label: "Go".into(),
+            decision: None,
+        }],
+        native_subagent: native_subagent.map(str::to_owned),
+        questions: Vec::new(),
+    };
+    // The main agent asks, one of Claude's background subagents asks, and
+    // the main turn completes while both are still up.
     let script = vec![
-        HarnessEvent::ApprovalRequested {
-            approval_id: "appr_1".into(),
-            kind: ApprovalKind::Command,
-            prompt: "Run `git status`?".into(),
-            options: vec![ApprovalOption {
-                id: "go".into(),
-                label: "Go".into(),
-                decision: None,
-            }],
-            native_subagent: None,
-            questions: Vec::new(),
-        },
+        ask("appr_main", None),
+        ask("appr_sub", Some("task_1")),
         HarnessEvent::TurnCompleted {
             status: TurnStatus::Completed,
             usage: Default::default(),
         },
     ];
+    let (harness, answers) = FakeHarness::with_events(script).with_approval_answers();
     let daemon = boot_with(
         ThreadManagerOptions {
             settings: LifecycleSettings::default()
@@ -2080,45 +2085,97 @@ async fn approvals_are_answered_through_the_stream() {
             tick_interval: Duration::from_millis(20),
             clock: None,
         },
-        FakeHarness::with_events(script),
+        harness,
     )
     .await;
     let host = host_id_for(&daemon).await;
 
     let mut client = Client::connect(&daemon).await;
     client.hello().await;
-    // A scripted session emits approval + completion immediately, so the turn
-    // may already be complete by the time the response arrives.
+    // A scripted session emits both approvals and the completion
+    // immediately, so the turn may already be complete by the time the
+    // response arrives.
     let summary = create_with_host(&mut client, host, "approve me", HarnessKind::ClaudeCode).await;
     let thread_id = summary.thread_id;
 
-    let (_, event) = client
-        .wait_event(|event| matches!(event, Event::ApprovalRequested { .. }))
-        .await;
-    let approval_id = match event {
-        Event::ApprovalRequested {
-            approval_id,
-            prompt,
-            ..
-        } => {
-            // The harness's own id is private; the client answers the cue the
-            // daemon minted for it.
-            assert!(approval_id.starts_with("ap_"), "{approval_id}");
-            assert!(prompt.contains("git status"));
-            approval_id
+    let mut asked = Vec::new();
+    let mut resolved = Vec::new();
+    loop {
+        let (_, event) = client.next_event().await;
+        match event {
+            Event::ApprovalRequested {
+                approval_id,
+                prompt,
+                native_subagent,
+                ..
+            } => {
+                // The harness's own id is private; the client answers the
+                // cue the daemon minted for it.
+                assert!(approval_id.starts_with("ap_"), "{approval_id}");
+                assert!(prompt.contains("git status"));
+                asked.push((approval_id, native_subagent));
+            }
+            Event::ApprovalResolved { approval_id, .. } => resolved.push(approval_id),
+            Event::TurnCompleted { .. } => break,
+            _ => {}
         }
-        _ => unreachable!(),
+    }
+    let [(main_cue, None), (sub_cue, Some(task))] = asked.as_slice() else {
+        panic!("both approvals were raised in order: {asked:?}");
     };
+    assert_eq!(task, "task_1");
 
-    client
+    // The main agent's own request ended with its turn (ADR-196): its card
+    // came down in the settlement, it cannot be answered any more, and the
+    // agent was refused instead of being left waiting.
+    assert_eq!(resolved, vec![main_cue.clone()]);
+    let gone = client
         .request(ClientRequest::RespondApproval {
-            thread_id,
-            approval_id,
+            thread_id: thread_id.clone(),
+            approval_id: main_cue.clone(),
             decision: ApprovalDecision::Approve,
             option_id: None,
         })
         .await
-        .expect("respond approval");
+        .expect_err("the settled turn's approval is gone");
+    assert_eq!(gone.code, ProtoErrorCode::NotFound, "{gone:?}");
+
+    // The subagent still runs on the live session and is still waiting: its
+    // request outlives the main turn and is answered through the stream.
+    client
+        .request(ClientRequest::RespondApproval {
+            thread_id,
+            approval_id: sub_cue.clone(),
+            decision: ApprovalDecision::Approve,
+            option_id: None,
+        })
+        .await
+        .expect("respond to the subagent's approval");
+
+    let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
+    loop {
+        let seen: Vec<(String, ApprovalDecision)> = answers
+            .get()
+            .into_iter()
+            .map(|(provider_id, decision, _)| (provider_id, decision))
+            .collect();
+        if seen.len() >= 2 {
+            assert!(
+                seen.contains(&("appr_main".to_owned(), ApprovalDecision::Deny)),
+                "{seen:?}"
+            );
+            assert!(
+                seen.contains(&("appr_sub".to_owned(), ApprovalDecision::Approve)),
+                "{seen:?}"
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "both answers reached the session: {seen:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     daemon.stop().await;
 }

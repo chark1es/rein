@@ -221,8 +221,10 @@ The diagram names where a thread is listed, not every fact it carries: a pinned 
 - **Nothing outlives its session or turn (ADR-196).** When an agent dies, is restarted or detached,
   its approval and question cards come down at once: nothing can answer them any more, so they do
   not keep the thread waiting, block a rewind or keep its next session from being ended when idle.
-  A turn that ends takes its own open cards with it, and every tool call it still showed running is
-  shown stopped ("Stopped when the turn ended."), also after a daemon restart; a late update from
+  A turn that ends takes the main agent's open cards with it, and the agent is told no so it is not
+  left waiting. A card from one of the agent's own background subagents stays up and answerable
+  while that subagent runs, and comes down when its session ends. Every tool call the turn still
+  showed running is shown stopped ("Stopped when the turn ended."), also after a daemon restart; a late update from
   the agent does not bring the spinner back. A subagent's card shown on its parent keeps its own
   lifecycle. If rein itself hits an internal error while running a turn, the turn ends as failed with
   "rein hit an internal error; send again to retry", and the next message starts a fresh session.

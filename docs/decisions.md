@@ -14454,8 +14454,13 @@ with their session) and ADR-157 (remote subagents). Ports t3code #33535, #5127, 
 
 1. **Approvals leave with their session.** When a generation leaves the slot (`clear_session`,
    which `detach_session` and `retire_injected_session` use, and `mark_session_dying`), every
-   approval no current session can answer is dropped. `settle_turn_locked` drops the approvals
-   owned by `WaitOwner::Turn(settled turn)`. Dropped ids wait in `ThreadRecord::dropped_approvals`,
+   approval no current session can answer is dropped. `settle_turn_locked` drops the main agent's
+   approvals owned by `WaitOwner::Turn(settled turn)` and, for those the live session raised, sends
+   it a Deny from a task (like t3code #54073), so an agent still blocked on one is not left
+   waiting. Deny, not Cancel: a Cancel can abandon the session's next turn. A hand one of the
+   harness's own subagents raised (`native_subagent` set, ADR-155) is not dropped at settlement:
+   a Claude background subagent keeps running, and waiting for its answer, after the main turn
+   completes. It goes when its session leaves the slot. Dropped ids wait in `ThreadRecord::dropped_approvals`,
    and `commit_emit` writes them as the same `ApprovalResolved` / `QuestionAnswered { automatic }`
    rows the harness switch builds (now one helper, `approval_resolutions`), at the front of the next
    append. They are cleared only after that append is durable, so a refused write keeps them for the
@@ -14477,8 +14482,10 @@ with their session) and ADR-157 (remote subagents). Ports t3code #33535, #5127, 
    for the advance) and, when nothing is left to finish the turn, settles it `Failed` with "rein hit
    an internal error; send again to retry" (retryable). A pump reading a dead session's exit report
    never fails the turn a fresh session runs. `reind` installs a process-wide panic hook that writes
-   the panic through `tracing` with its location, its text cut to 200 characters so a slicing panic
-   cannot copy a payload into the log.
+   the panic through `tracing` with its location and a short summary of its text: the first line,
+   at most 120 characters, and for std's string slicing panics only the part before the quoted
+   string, so a panic cannot copy a payload into the log. With `RUST_BACKTRACE` set it logs the
+   backtrace the replaced default hook would have printed.
 4. **One publish lane.** Both rewind fallbacks go through `Inner::publish_rewind_fallback`, which
    holds `emit_lock` across its append and broadcast; the import holds it through its publish. In
    debug builds `broadcast` asserts that sequence numbers only increase.
