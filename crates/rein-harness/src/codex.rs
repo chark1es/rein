@@ -1296,6 +1296,7 @@ fn spawn_stdout_reader(
         let mut subagents = subagents::CodexSubagentTracker::default();
         let mut samples: u64 = 0;
         let mut stray = 0;
+        let mut total_stray = 0_u64;
         loop {
             let read = tokio::select! {
                 biased;
@@ -1325,7 +1326,22 @@ fn spawn_stdout_reader(
                         && (frame.get("result").is_some() || frame.get("error").is_some()))
             }) else {
                 stray += 1;
-                tracing::warn!(consecutive = stray, "Ignoring non-RPC output from Codex");
+                // A wrapper can print a banner between every pair of frames.
+                // Only the consecutive count resets after valid output.
+                total_stray += 1;
+                if matches!(total_stray, 1 | 10 | 50 | 100) {
+                    tracing::warn!(
+                        total_stray,
+                        consecutive = stray,
+                        "Ignoring non-RPC output from Codex"
+                    );
+                } else {
+                    tracing::debug!(
+                        total_stray,
+                        consecutive = stray,
+                        "Ignoring non-RPC output from Codex"
+                    );
+                }
                 if stray >= 100 {
                     transport.close(
                         TransportCloseKind::Read,

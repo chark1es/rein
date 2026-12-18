@@ -1606,7 +1606,7 @@ mod session_tests {
         fn enter(&self, _: &Id) {}
         fn exit(&self, _: &Id) {}
         fn event(&self, event: &tracing::Event<'_>) {
-            let mut text = String::new();
+            let mut text = format!("{} ", event.metadata().level());
             event.record(
                 &mut |_: &tracing::field::Field, value: &dyn std::fmt::Debug| {
                     text.push_str(&format!("{value:?}"));
@@ -1614,6 +1614,44 @@ mod session_tests {
             );
             self.0.lock().unwrap().push(text);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn intermittent_banners_warn_only_at_session_milestones() {
+        let notices = Notices::default();
+        let _guard = tracing::subscriber::set_default(notices.clone());
+        let _ = crate::codex::transport_tests::start(
+            r#"
+          i=0
+          while [ "$i" -lt 101 ]; do
+            echo 'private banner'
+            echo '{"method":"keepalive"}'
+            i=$((i+1))
+          done
+          exit 1"#,
+        )
+        .await;
+        let messages = notices.0.lock().unwrap();
+        let banners: Vec<_> = messages
+            .iter()
+            .filter(|line| line.contains("non-RPC output"))
+            .collect();
+        assert_eq!(banners.len(), 101);
+        let warnings: Vec<_> = banners
+            .iter()
+            .enumerate()
+            .filter_map(|(i, line)| line.starts_with("WARN ").then_some(i + 1))
+            .collect();
+        assert_eq!(warnings, [1, 10, 50, 100]);
+        assert_eq!(
+            banners
+                .iter()
+                .filter(|line| line.starts_with("DEBUG "))
+                .count(),
+            97
+        );
+        assert!(!messages.join("").contains("private banner"));
     }
 
     #[test]

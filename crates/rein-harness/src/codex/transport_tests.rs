@@ -5,7 +5,7 @@ use tokio::time::timeout;
 
 const BOUND: Duration = Duration::from_secs(2);
 
-async fn start(script: &str) -> Result<Box<dyn HarnessSession>, HarnessError> {
+pub(super) async fn start(script: &str) -> Result<Box<dyn HarnessSession>, HarnessError> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("codex");
     crate::test_scripts::write_script(&path, &format!("#!/bin/sh\n{script}\n"));
