@@ -484,7 +484,13 @@ export class NotificationRuntime {
       }
     }
     if (event.type === "turn_completed") {
-      this.memory.completeTurn(event.thread_id, event.status, this.now(), !envelope.replayed);
+      this.memory.completeTurn(
+        event.thread_id,
+        event.turn_id,
+        event.status,
+        this.now(),
+        !envelope.replayed,
+      );
       // The completion is the turn's own outcome, wherever the tab sits. A
       // person who already moved a running thread to Done still needs to hear
       // that its turn failed; the summary may never raise `needs_attention`
@@ -782,7 +788,11 @@ export class NotificationRuntime {
       if (!previous) continue;
       // A skipped replay can hide turn_started. Its replacement list is
       // then the first evidence that the old turn's alert no longer applies.
-      if (summary.active_turn_id && summary.active_turn_id !== previous.active_turn_id) {
+      if (
+        summary.active_turn_id &&
+        summary.active_turn_id !== previous.active_turn_id &&
+        !this.memory.lastTurn(id, summary.active_turn_id)
+      ) {
         this.memory.startTurn(id);
       }
       this.streamed.set(id, baselineOf(summary));
@@ -801,17 +811,22 @@ export class NotificationRuntime {
         continue;
       }
       if (!finishedTransition(previous, summary)) continue;
-      const failed = summary.agent_state === "error";
+      // During the Working grace the active id can already be gone. Only
+      // an unconsumed completion can explain that transition without an id.
+      const lastTurn =
+        previous.active_turn_id || this.memory.hasLiveCompletion(id)
+          ? this.memory.lastTurn(id, previous.active_turn_id)
+          : null;
       const draft = finishedDraft(previous, summary, {
         settings: this.deps.settings(),
         focus: this.deps.focus(),
-        lastTurn: failed ? { status: "failed", error: null } : this.memory.lastTurn(id),
-        liveCompletion: true,
+        lastTurn,
+        catchUp: true,
         placedByUser: summary.placed_by_user,
         announcedFailure: this.memory.failureAnnounced(id),
       });
       this.memory.announceFinished(id);
-      if (draft && failed) this.memory.announceFailure(id);
+      if (draft && summary.agent_state === "error") this.memory.announceFailure(id);
       this.queueDraft(draft);
     }
   }

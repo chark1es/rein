@@ -77,10 +77,10 @@ All notable changes to rein are recorded here. The format follows
 - **Threads keep updating after a bad event or a failed listener.** The app repairs the affected
   thread and keeps the other updates. If the encrypted link still answers, the app gives a busy
   computer up to a minute before retrying. Relay-only connections wait for a sleeping computer
-  to come back online.
+  to come back online and keep retrying through a relay restart.
 - **Desktop and browser alerts catch up after a disconnect.** A finished turn or pending approval
-  you missed can notify once when the computer reconnects. Streaming text and terminal output
-  also leave the sidebar alone.
+  you missed can notify once when the computer reconnects. If the app cannot tell why a turn
+  ended, it leaves the reason out. Streaming text and terminal output also leave the sidebar alone.
 
 - **The model picker stays open after you choose a model.** You can adjust reasoning or speed
   right away, or try another model. If you choose several in quick succession, rein keeps your

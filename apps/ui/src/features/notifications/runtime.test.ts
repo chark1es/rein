@@ -7,6 +7,7 @@ import type {
   MachineSummary,
   ThreadId,
   ThreadSummary,
+  TurnStatus,
 } from "@/gen";
 import type { EventEnvelope } from "@/lib/client/types";
 import { scopedThreadId } from "@/lib/store/machines";
@@ -154,7 +155,7 @@ function approvalResolved(threadId: ThreadId, approvalId = "ap_1"): Event {
 
 function turnCompleted(
   threadId: ThreadId,
-  status: "completed" | "interrupted" | "failed" = "completed",
+  status: TurnStatus = "completed",
   turnId = "turn_1",
 ): Event {
   return {
@@ -572,6 +573,71 @@ describe("notification runtime wiring", () => {
     await vi.advanceTimersByTimeAsync(1_000);
     expect(h.shown).toHaveLength(2);
     expect(h.shown[1]?.body).toBe("Finished: the turn is done.");
+  });
+
+  it.each([
+    ["interrupted", "Stopped: the turn was interrupted."],
+    ["token_limit", "Stopped: the agent hit its token limit."],
+    ["turn_limit", "Stopped: the agent hit its turn limit."],
+  ] as const)(
+    "preserves %s when a disconnect spans the Working grace period",
+    async (status, body) => {
+      vi.useFakeTimers();
+      const h = harness({
+        threads: { [THREAD]: threadSummary(THREAD, { active_turn_id: "turn_1" }) },
+      });
+      h.runtime.start();
+      h.emit(turnCompleted(THREAD, status));
+      h.updateState({ connection: connection("degraded") });
+      h.updateState({ connection: connection("online") });
+      h.updateState({
+        threads: { [THREAD]: threadSummary(THREAD, { tab: "done", agent_state: "error" }) },
+        lastSyncAt: 2,
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(h.shown.map((message) => message.body)).toEqual([body]);
+    },
+  );
+
+  it.each(["working", "done"] as const)(
+    "uses neutral wording for an unexplained %s error after a gap",
+    async (tab) => {
+      vi.useFakeTimers();
+      const h = harness({
+        threads: { [THREAD]: threadSummary(THREAD, { active_turn_id: "turn_2" }) },
+      });
+      h.runtime.start();
+      // This outcome cannot explain turn_2.
+      h.emit(turnCompleted(THREAD, "token_limit", "turn_1"));
+      h.updateState({ connection: connection("degraded") });
+      h.updateState({ connection: connection("online") });
+      h.updateState({
+        threads: {
+          [THREAD]: threadSummary(THREAD, { tab, agent_state: "error", needs_attention: true }),
+        },
+        lastSyncAt: 2,
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(h.shown.map((message) => message.body)).toEqual(["The turn ended."]);
+    },
+  );
+
+  it("does not repeat a known failure when catch-up first shows its raised hand", async () => {
+    vi.useFakeTimers();
+    const h = harness({});
+    h.runtime.start();
+    h.emit(turnCompleted(THREAD, "failed"));
+    await vi.advanceTimersByTimeAsync(1_000);
+    h.updateState({ connection: connection("degraded") });
+    h.updateState({ connection: connection("online") });
+    h.updateState({
+      threads: { [THREAD]: threadSummary(THREAD, { agent_state: "error", needs_attention: true }) },
+      lastSyncAt: 2,
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.shown.map((message) => message.body)).toEqual([
+      "Failed: the turn ended with an error.",
+    ]);
   });
 
   it("stays quiet for saved history at startup or after the journal changes", async () => {

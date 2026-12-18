@@ -39,7 +39,10 @@ During a disconnect the app remembers the last state of each thread on that comp
 the same journal reconnects, a completion or approval in the gap can alert once. An approval
 answered during the gap stays quiet. If the daemon skips a long replay, the first refreshed
 list can still show that a known thread finished or started waiting for approval. That list
-has no approval text, so the alert just says an approval is needed. The first connection to
+has no approval text, so the alert just says an approval is needed. If the list reports
+an error, the app uses the matching turn’s outcome when it has one. Otherwise the alert
+says “The turn ended.” because a stop or a limit looks the same as a failure in the list.
+A new active turn clears the previous turn’s alert history. The first connection to
 a computer and a replacement journal start fresh. The first live list silently replaces
 saved rows while keeping any newer summaries the app already heard from the daemon.
 
