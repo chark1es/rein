@@ -10,6 +10,7 @@ import {
 import { ReinClient } from "@/lib/client/client";
 import { ReinRequestError } from "@/lib/client/errors";
 import type { TransportHandlers } from "@/lib/client/types";
+import { i18n } from "@/lib/i18n";
 import type { TerminalShellChoice } from "./terminal-controller";
 
 /**
@@ -1321,6 +1322,42 @@ describe("terminal controller query replies", () => {
       await vi.advanceTimersByTimeAsync(1000);
       expect(sent.map(payload).join("")).toBe(`${paste}TYPED`);
       expect(payload(sent.at(-1) as BinaryFrame)).toBe("TYPED");
+      controller.dispose();
+    });
+
+    async function startBlockedPaste() {
+      vi.useFakeTimers();
+      toasts.pushed.length = 0;
+      const sent: BinaryFrame[] = [];
+      const { controller, term, link } = await startLinked(sent);
+      link.refuse = () => (sent.length ? new Error("window is full") : null);
+      const prefix = "\x1b[200~".padEnd(INPUT_CHUNK_BYTES, "x");
+      term.input(`${prefix}tail\x1b[201~`);
+      term.input("\r");
+      expect(sent).toHaveLength(1);
+      return { controller, term, link, sent };
+    }
+
+    it("sends only the owed end marker after a session ends mid-paste", async () => {
+      const { controller, link, sent } = await startBlockedPaste();
+      link.drop();
+      link.refuse = null;
+      link.hello();
+      await flush();
+      expect(sent.slice(1).map(payload)).toEqual(["\x1b[201~"]);
+      expect(toasts.pushed.map((toast) => toast.title)).toEqual([
+        i18n.t("thread:terminal.inputPartlySent"),
+      ]);
+      controller.dispose();
+    });
+
+    it("continues a partial paste before Enter when the secure session resumes in place", async () => {
+      const { controller, link, sent } = await startBlockedPaste();
+      link.status("degraded");
+      link.refuse = null;
+      link.status("online");
+      expect(sent.slice(1).map(payload)).toEqual(["tail\x1b[201~", "\r"]);
+      expect(toasts.pushed).toEqual([]);
       controller.dispose();
     });
 

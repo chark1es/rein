@@ -769,6 +769,9 @@ export class TerminalController {
         this.attachGeneration++;
         this.liveStatus = null;
         if (this.status.phase === "attached" || this.status.phase === "opening") this.pauseInput();
+        // The old session may have lost the prefix. Never replay the tail
+        // or the keys behind it (such as Enter) on a new connection.
+        if (this.input[0]?.sent) this.dropInput();
       }),
       client.onStatus(({ status }) => {
         if (this.disposed) return;
