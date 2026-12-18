@@ -317,7 +317,9 @@ mod tests {
             }
             Ok("child") => std::thread::sleep(Duration::from_secs(8)),
             Ok("cpu") => {
-                let until = Instant::now() + Duration::from_secs(2);
+                // Spin until the test kills it. The bound only ends a
+                // worker whose test died first.
+                let until = Instant::now() + Duration::from_secs(60);
                 while Instant::now() < until {
                     std::hint::spin_loop();
                 }
@@ -334,12 +336,15 @@ mod tests {
 
     #[test]
     fn nested_cpu_rate_limits_measured_worker_time() {
-        // Scale down to a 0.4-core parent. The same 6250 child rate used
-        // in production should deliver 0.25 cores. An absolute 62.5% rate
-        // would leave only the parent binding, even on a single-core host.
+        // A 0.25-core family inside a 1-core parent: a 2500 relative rate.
+        // If Windows read that rate as 25% of the whole machine instead of
+        // the parent, only the 1-core parent would bind, and the
+        // single-threaded worker would get about 1 core on any host with 4+
+        // logical CPUs (0.5 on two). A 1-CPU host gets a 0.5-core parent
+        // instead, so the misread rate (50% of the machine) still reads 0.5.
         let host = capacity().unwrap();
         let parent = Limits {
-            cpu: 400,
+            cpu: if host.cpu <= 1000 { 500 } else { 1000 },
             bytes: 128 * super::super::MIB,
         };
         let outer = Group::limited(parent, host).unwrap();
@@ -356,7 +361,6 @@ mod tests {
             .creation_flags(CREATE_SUSPENDED)
             .spawn()
             .unwrap();
-        let start = Instant::now();
         if ![&outer, &family, &leaf]
             .iter()
             .all(|g| g.job.assign(child.as_raw_handle()))
@@ -366,22 +370,36 @@ mod tests {
             let _ = child.wait();
             panic!("failed to launch CPU worker inside nested jobs");
         }
-        assert!(child.wait().unwrap().success());
-        let elapsed = start.elapsed();
-        let accounting = query::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>(
-            &family.job,
-            JobObjectBasicAccountingInformation,
-        )
-        .unwrap();
-        // Job time is in 100 ns units. Allow room for scheduling intervals
-        // and shared CI runner contention without accepting the parent rate.
-        let seconds = (accounting.TotalKernelTime + accounting.TotalUserTime) as f64 / 10_000_000.0;
+        // Job time is in 100 ns units.
+        let used = || {
+            let accounting = query::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>(
+                &family.job,
+                JobObjectBasicAccountingInformation,
+            )
+            .unwrap();
+            (accounting.TotalKernelTime + accounting.TotalUserTime) as f64 / 10_000_000.0
+        };
+        // Windows lets a new job run above its cap at first: the worker's
+        // first second averaged 0.33 to 0.45 cores against this 0.25 cap,
+        // which pushed CI's whole-life average to 0.342. Measure only the
+        // enforced rate, over a window that starts after that burst and
+        // ends while the worker is still spinning.
+        std::thread::sleep(Duration::from_secs(1));
+        let (from, before) = (Instant::now(), used());
+        std::thread::sleep(Duration::from_secs(2));
+        let (seconds, elapsed) = (used() - before, from.elapsed());
+        let running = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(running, "the CPU worker stopped before the window ended");
         let cores = seconds / elapsed.as_secs_f64();
         eprintln!(
             "Nested Windows CPU cap: {seconds:.3} CPU seconds in {elapsed:?} ({cores:.3} cores)"
         );
+        // Half to 1.6 times the target. Clock-tick accounting adds about
+        // 0.01 over two seconds; a parent-only cap measures 0.5 or more.
         assert!(
-            (0.05..0.34).contains(&cores),
+            (0.125..0.4).contains(&cores),
             "expected a quarter core, measured {cores:.3}"
         );
     }
@@ -434,50 +452,100 @@ mod tests {
 
     // The Windows CI runner supplies the repository's version of
     // playwright-core and its preinstalled Chrome. No network navigation.
+    // Prints how long each step took, for the CI log.
+    const BROWSER_DRIVER: &str = r#"
+        const start = Date.now();
+        (async () => {
+            const t0 = start;
+            const { chromium } = require('playwright-core');
+            const t1 = Date.now();
+            console.error(`Browser driver: require ${t1 - t0} ms`);
+            const browser = await chromium.launch({ channel: 'chrome', timeout: 120000 });
+            const t2 = Date.now();
+            console.error(`Browser driver: launch ${t2 - t1} ms`);
+            try {
+                const page = await browser.newPage();
+                await page.setContent('<title>Rein test</title>');
+                if (await page.title() !== 'Rein test') throw Error('renderer failed');
+            } finally {
+                await browser.close();
+            }
+            console.error(`Browser driver: page and close ${Date.now() - t2} ms`);
+        })().catch(error => {
+            console.error(`Browser driver failed after ${Date.now() - start} ms:`, error);
+            process.exit(1);
+        });
+    "#;
+
+    /// Start the browser driver suspended, let `attach` place it in its
+    /// jobs and resume it, and call `end` if it outlives `limit`.
+    fn drive_browser(
+        attach: impl FnOnce(&Child) -> io::Result<()>,
+        end: impl FnOnce(),
+        limit: Duration,
+    ) -> Option<std::process::ExitStatus> {
+        let mut child = Command::new("node")
+            .args(["-e", BROWSER_DRIVER])
+            .creation_flags(CREATE_SUSPENDED)
+            .spawn()
+            .unwrap();
+        if let Err(error) = attach(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("failed to attach browser driver: {error}");
+        }
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                end();
+                let _ = child.wait();
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn windows_browser_workers_join_the_thread_job() {
         if std::env::var_os("REIN_TEST_PLAYWRIGHT").is_none() {
             return;
         }
-        let tree = Tree::prepare("browser-test").unwrap();
-        let mut child = Command::new("node")
-            .args([
-                "-e",
-                r#"
-                (async () => {
-                    const { chromium } = require('playwright-core');
-                    const browser = await chromium.launch({ channel: 'chrome', timeout: 15000 });
-                    try {
-                        const page = await browser.newPage();
-                        await page.setContent('<title>Rein test</title>');
-                        if (await page.title() !== 'Rein test') throw Error('renderer failed');
-                    } finally {
-                        await browser.close();
-                    }
-                })().catch(error => { console.error(error); process.exit(1); });
-            "#,
-            ])
-            .creation_flags(CREATE_SUSPENDED)
-            .spawn()
-            .unwrap();
-        if let Err(error) = tree.attach(child.id(), Some(child.as_raw_handle()), true) {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("failed to attach browser driver: {error}");
-        }
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
+        // Start Chrome once with no limits first. On fresh CI runners the
+        // first launch inside the thread's 2-core job sometimes passed the
+        // old 15 s launch timeout, while a warm launch under the same cap
+        // took under a second on a desktop. A cold start (disk cache, a
+        // virus scan of Chrome's binaries) is the runner's cost, so pay it
+        // here, where a failure says so. The job without limits only ends
+        // Chrome if the driver hangs.
+        let warm = Job::new(true).unwrap();
+        let unlimited = |child: &Child| {
+            if !warm.assign(child.as_raw_handle()) {
+                return Err(io::Error::last_os_error());
             }
-            if Instant::now() >= deadline {
-                tree.end();
-                let _ = child.wait();
-                panic!("browser driver timed out");
-            }
-            std::thread::sleep(Duration::from_millis(20));
+            resume(child.id())
         };
-        assert!(status.success());
+        match drive_browser(unlimited, || warm.terminate(), Duration::from_secs(180)) {
+            Some(status) if status.success() => {}
+            status => panic!(
+                "Chrome did not start even without Rein's job limits ({status:?}): a runner problem"
+            ),
+        }
+        let tree = Tree::prepare("browser-test").unwrap();
+        // Playwright's 120 s launch timeout ends first, so a slow start
+        // fails with Playwright's own message in the log.
+        let status = drive_browser(
+            |child| tree.attach(child.id(), Some(child.as_raw_handle()), true),
+            || tree.end(),
+            Duration::from_secs(180),
+        )
+        .expect("browser driver timed out inside the thread job");
+        assert!(
+            status.success(),
+            "browser driver failed inside the thread job"
+        );
         // Cumulative membership includes short-lived browser workers.
         for group in [&tree.group, &tree.family.group] {
             let stats = query::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>(
