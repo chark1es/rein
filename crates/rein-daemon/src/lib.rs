@@ -227,7 +227,8 @@ fn panic_summary(text: &str) -> String {
     let line = if line.contains("byte index ") || line.starts_with("begin <= end") {
         let end = ["; it is ", " of `", " when slicing `", "`"]
             .iter()
-            .find_map(|marker| line.find(marker))
+            .filter_map(|marker| line.find(marker))
+            .min()
             .unwrap_or(line.len());
         cut_short |= end < line.len();
         &line[..end]
@@ -1196,7 +1197,7 @@ mod tests {
         let secret = ["hunter", "2-payload"].concat();
         let text = format!("é{secret}");
         // std's own wording for each, as older toolchains wrote it.
-        let quoted = format!("`{text}`");
+        let quoted = format!("`{text}; it is quoted`");
         for prefix in [
             "byte index 1 is not a char boundary; it is inside 'é' (bytes 0..2) of ",
             "byte index 99 is out of bounds of ",
