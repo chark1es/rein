@@ -56,7 +56,10 @@ pub fn detect_limit(text: &str, now: DateTime<Utc>) -> Option<LimitSignal> {
         || lower.contains("rate_limit")
         || lower.contains("rate limit")
         || lower.contains("quota")
-        || lower.contains("out of credits");
+        || lower.contains("out of credits")
+        // A gateway's cooldown (CLIProxyAPI: "All credentials for model X
+        // are cooling down"), which never says "limit" (t3code #25438).
+        || lower.contains("cooling down");
     if !mentions_limit {
         return None;
     }
@@ -88,7 +91,9 @@ pub fn detect_limit(text: &str, now: DateTime<Utc>) -> Option<LimitSignal> {
 /// - `"resetsAt": <epoch>` / `resets_at=<epoch>` from a JSON error body.
 /// - `resets at 2026-11-13T15:00:00Z`, `resets at 15:00`, `resets 3pm`,
 ///   `resets Monday 9am`, `resets tomorrow 09:00`.
-/// - `resets in 2h 10m`.
+/// - `resets in 2h 10m`, and a gateway's `(reset after 1h2m3s)`.
+/// - `Retry-After: 120`, `"retry_after": 30`, `retry after 2m` (seconds
+///   when no unit is named).
 ///
 /// Wall-clock phrases are resolved in [`chrono::Local`], because that is what
 /// the CLI prints. Epochs are UTC.
@@ -120,6 +125,17 @@ pub fn parse_reset_time(text: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>>
         }
     }
 
+    for key in ["retry-after", "retry_after", "retryafter", "retry after"] {
+        if let Some(index) = lower.find(key) {
+            let rest = lower[index + key.len()..].trim_start_matches(|c: char| {
+                c.is_whitespace() || c == ':' || c == '=' || c == '"'
+            });
+            if let Some(delta) = parse_human_duration(rest, 1) {
+                return now.checked_add_signed(delta);
+            }
+        }
+    }
+
     None
 }
 
@@ -146,9 +162,15 @@ fn parse_reset_phrase(phrase: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>>
     let lower = phrase.to_ascii_lowercase();
 
     if let Some(rest) = lower.strip_prefix("in ")
-        && let Some(delta) = parse_human_duration(rest)
+        && let Some(delta) = parse_human_duration(rest, 60)
     {
-        return Some(now + delta);
+        return now.checked_add_signed(delta);
+    }
+    // A gateway's cooldown: "(reset after 4m 6s) (last error: …)". The
+    // duration ends at the closing parenthesis.
+    if let Some(rest) = lower.strip_prefix("after ") {
+        let duration = rest.split(')').next().unwrap_or(rest);
+        return parse_human_duration(duration, 60).and_then(|delta| now.checked_add_signed(delta));
     }
 
     if let Some(absolute) = parse_iso(phrase) {
@@ -380,7 +402,7 @@ fn parse_clock(text: &str) -> Option<NaiveTime> {
             if hour == 12 {
                 12
             } else {
-                hour + 12
+                hour.checked_add(12)?
             }
         }
         _ => return None,
@@ -393,52 +415,33 @@ fn parse_clock(text: &str) -> Option<NaiveTime> {
 }
 
 /// Parses durations such as `2h 10m`, `45m`, `2 hours`, `90 minutes`.
-fn parse_human_duration(text: &str) -> Option<Duration> {
-    let mut total_seconds: i64 = 0;
-    let mut digits = String::new();
-    let mut unit = String::new();
-
-    let flush = |digits: &mut String, unit: &mut String, total: &mut i64| -> Option<()> {
-        if digits.is_empty() {
-            unit.clear();
-            return Some(());
+/// Bare amounts are seconds for Retry-After and minutes for "resets in".
+fn parse_human_duration(mut text: &str, default_unit: i64) -> Option<Duration> {
+    let mut seconds = 0i64;
+    loop {
+        text = text.trim_start();
+        let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            break;
         }
-        let value: i64 = digits.parse().ok()?;
-        let seconds = match unit.as_str() {
-            "h" | "hr" | "hrs" | "hour" | "hours" => value.checked_mul(3600)?,
-            "m" | "min" | "mins" | "minute" | "minutes" => value.checked_mul(60)?,
-            "s" | "sec" | "secs" | "second" | "seconds" => value,
-            "d" | "day" | "days" => value.checked_mul(86_400)?,
-            // A bare number after "in" is ambiguous; assume minutes, which is
-            // how the CLI's "resets in 30" reads.
-            "" => value.checked_mul(60)?,
-            _ => return None,
-        };
-        *total = total.checked_add(seconds)?;
-        digits.clear();
-        unit.clear();
-        Some(())
-    };
-
-    for character in text.chars() {
-        if character.is_ascii_digit() {
-            if !unit.is_empty() {
-                flush(&mut digits, &mut unit, &mut total_seconds)?;
+        let value: i64 = text[..digits].parse().ok()?;
+        text = text[digits..].trim_start();
+        let letters = text.bytes().take_while(u8::is_ascii_alphabetic).count();
+        let multiplier = match &text[..letters] {
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1,
+            "d" | "day" | "days" => 86_400,
+            _ => {
+                // A bare number can be followed by prose ("30 to be safe").
+                seconds = seconds.checked_add(value.checked_mul(default_unit)?)?;
+                break;
             }
-            digits.push(character);
-        } else if character.is_ascii_alphabetic() {
-            unit.push(character.to_ascii_lowercase());
-        } else {
-            flush(&mut digits, &mut unit, &mut total_seconds)?;
-        }
+        };
+        seconds = seconds.checked_add(value.checked_mul(multiplier)?)?;
+        text = &text[letters..];
     }
-    flush(&mut digits, &mut unit, &mut total_seconds)?;
-
-    if total_seconds == 0 {
-        None
-    } else {
-        Some(Duration::seconds(total_seconds))
-    }
+    Duration::try_seconds(seconds).filter(|duration| !duration.is_zero())
 }
 
 fn parse_iso(text: &str) -> Option<DateTime<Utc>> {
@@ -564,5 +567,49 @@ mod tests {
         )
         .expect("limit");
         assert!(signal.reset_at.is_none());
+    }
+
+    /// CLIProxyAPI's cooldown (t3code #25438): "reset after" with a compact
+    /// or spaced duration, and a trailing "(last error: …)" that is not part
+    /// of it.
+    #[test]
+    fn parses_a_gateway_reset_after() {
+        let cooled = "API Error: Request rejected (429) · All credentials for model claude-opus-5-5 are cooling down";
+        for (suffix, seconds) in [
+            (" (reset after 1h2m3s)", 3723),
+            (" (reset after 4m 6s) (last error: rate limited)", 246),
+            (" (reset after 45s)", 45),
+        ] {
+            let reset = parse_reset_time(&format!("{cooled}{suffix}"), now())
+                .unwrap_or_else(|| panic!("{suffix}"));
+            assert_eq!(reset, now() + Duration::seconds(seconds), "{suffix}");
+        }
+        let signal = detect_limit(&format!("{cooled} (reset after 2m)"), now()).expect("limit");
+        assert_eq!(signal.reset_at, Some(now() + Duration::minutes(2)));
+    }
+
+    /// A Retry-After header or field is a number of seconds.
+    #[test]
+    fn parses_retry_after_seconds() {
+        for (text, seconds) in [
+            ("429 Too Many Requests; Retry-After: 120", 120),
+            (
+                r#"{"error":{"type":"rate_limit_error"},"retry_after": 30}"#,
+                30,
+            ),
+            ("rate limited, retry after 2m", 120),
+            ("retry-after=15", 15),
+            ("Retry-After: 30 seconds", 30),
+            ("Retry-After: 30 to be safe", 30),
+            ("Retry-After: 1 hour 2 min 3 seconds until ready", 3723),
+            ("resets in 2 hours", 7200),
+        ] {
+            assert_eq!(
+                parse_reset_time(text, now()),
+                Some(now() + Duration::seconds(seconds)),
+                "{text}"
+            );
+        }
+        assert_eq!(parse_reset_time("retry after a while", now()), None);
     }
 }

@@ -18,6 +18,7 @@
 //! becomes a diagnostic [`HarnessEvent::Error`]; a malformed vendor frame must
 //! never panic the session (ADR-023).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use chrono::{DateTime, TimeZone, Utc};
@@ -36,7 +37,34 @@ const OUTPUT_PREVIEW_CHARS: usize = 2_000;
 /// Antigravity adapters cap theirs (ADR-123). A long session's list stopped
 /// growing without bound, and with it the copy taken on every stdout line.
 const TOUCHED_PATH_LIMIT: usize = 512;
-const DIAGNOSTIC_CHARS: usize = 320;
+
+/// What the row says when Claude's login failed (`authentication_failed`).
+pub const SIGN_IN_MESSAGE: &str = "Claude could not sign in. Sign in to Claude on this computer (run `claude auth login` in a terminal there), then send the message again.";
+/// What the row says when a turn's result line could not be read at all.
+const UNREADABLE_RESULT: &str = "Claude's reply to this turn could not be read, so the turn was ended. Send the message again to retry.";
+/// What the row says when the API kept failing and the CLI named no reason.
+const API_ERRORS_MESSAGE: &str = "Claude gave up after repeated API errors.";
+/// What the row says when the API is overloaded (HTTP 529).
+const OVERLOADED_MESSAGE: &str = "Claude's API is overloaded (529). Try again shortly.";
+
+/// One `system/api_retry` frame: the CLI is retrying a failed API request.
+///
+/// Recorded as data only, for a stall watchdog to read; it raises no row,
+/// because a retry that succeeds is not a failure. The turn's result clears
+/// it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApiRetry {
+    /// Which attempt this is, from 1.
+    pub attempt: u64,
+    /// How many attempts the CLI makes before giving up.
+    pub max_retries: u64,
+    /// How long the CLI waits before this attempt.
+    pub retry_delay_ms: u64,
+    /// The failed request's HTTP status; `None` for a connection error.
+    pub error_status: Option<u16>,
+    /// The CLI's name for the error (`server_error`, `rate_limit`, ...).
+    pub error: Option<String>,
+}
 
 /// Normalised summary of one completed Claude Code turn.
 ///
@@ -218,7 +246,9 @@ pub struct ClaudeStreamParser {
     last_turn: Option<TurnReport>,
     /// The most recent assistant message's provider uuid.
     last_assistant_uuid: Option<String>,
+    pending_limit: Option<PendingLimit>,
     limit_seen: bool,
+    limit_reset: Option<DateTime<Utc>>,
     error_seen: bool,
     /// The goal Claude's own `/goal` pursues, as its last report named it:
     /// only Stop hook feedback for this objective is the goal's check
@@ -253,6 +283,19 @@ pub struct ClaudeStreamParser {
     /// `control_response` frames the parser answered by itself (a file
     /// change in plan mode), for the reader to write.
     auto_answers: Vec<Value>,
+    /// Lines in a row that were not JSON at all (a shim's output on stdout).
+    stray_lines: u32,
+    /// The CLI's last `api_retry` in this turn.
+    api_retry: Option<ApiRetry>,
+    /// This turn's assistant frame reported `authentication_failed`.
+    auth_failed: bool,
+}
+
+/// The CLI may retry an assistant failure. Even an undated limit is
+/// evidence until a root reply succeeds or the turn settles.
+#[derive(Debug, Default)]
+struct PendingLimit {
+    reset_at: Option<DateTime<Utc>>,
 }
 
 /// One unanswered `can_use_tool` request.
@@ -279,8 +322,7 @@ impl RequestUsage {
     /// Reads a stream usage object. A field that is missing or null keeps
     /// `base`'s value: `message_delta` repeats only what changed.
     fn read(value: &Value, base: RequestUsage) -> Self {
-        let field =
-            |key: &str, fallback: u64| value.get(key).and_then(Value::as_u64).unwrap_or(fallback);
+        let field = |key: &str, fallback: u64| value.get(key).and_then(counter).unwrap_or(fallback);
         Self {
             input: field("input_tokens", base.input),
             cache_read: field("cache_read_input_tokens", base.cache_read),
@@ -364,7 +406,9 @@ impl ClaudeStreamParser {
             touched: Vec::new(),
             last_turn: None,
             last_assistant_uuid: None,
+            pending_limit: None,
             limit_seen: false,
+            limit_reset: None,
             error_seen: false,
             goal_objective: None,
             background: super::background::BackgroundTracker::default(),
@@ -378,6 +422,9 @@ impl ClaudeStreamParser {
             permission_mode: None,
             permissions: HashMap::new(),
             auto_answers: Vec::new(),
+            stray_lines: 0,
+            api_retry: None,
+            auth_failed: false,
         }
     }
 
@@ -454,27 +501,21 @@ impl ClaudeStreamParser {
 
     /// Feeds one stdout line and returns the events it produced.
     ///
-    /// Blank lines produce nothing. A line that is not JSON produces a
-    /// diagnostic [`HarnessEvent::Error`] with `retryable: false`; the parser
-    /// stays usable so the rest of the stream is still normalised.
+    /// Blank lines produce nothing. A line that is not JSON (a shim's output
+    /// on stdout) is logged and counted in [`Self::stray_lines_in_a_row`],
+    /// never raised as a failure; the reader closes the session when too many
+    /// come in a row. A known frame that does not decode is logged and
+    /// dropped, except a turn's result, which still settles the turn.
     pub fn push_line(&mut self, line: &str) -> Vec<HarnessEvent> {
         let line = line.trim();
         if line.is_empty() {
             return Vec::new();
         }
 
-        let frame: Frame = match serde_json::from_str(line) {
-            Ok(frame) => frame,
-            Err(error) => {
-                return vec![HarnessEvent::Error {
-                    message: format!(
-                        "unparseable claude output ({error}): {}",
-                        truncate_chars(line, DIAGNOSTIC_CHARS)
-                    ),
-                    retryable: false,
-                }];
-            }
+        let Some((frame, decoded)) = self.decode(line) else {
+            return Vec::new();
         };
+        let line = decoded.as_ref();
 
         // Root output with no turn open is a turn Claude started by itself
         // (a finished background task, a Monitor line, a due wake-up). It is
@@ -548,6 +589,98 @@ impl ClaudeStreamParser {
         events.extend(self.background.observe_line(line));
         events.extend(self.subagents.observe_line(line, Utc::now()));
         events
+    }
+
+    /// Decodes one line into a frame, as leniently as it can be read.
+    ///
+    /// A string the CLI cut in the middle of a surrogate pair is read with
+    /// U+FFFD in its place (t3code #40075). A result that still cannot be
+    /// read becomes a failed result, so its turn settles instead of staying
+    /// Working (t3code #40804). Returns the frame and the line as decoded,
+    /// for the trackers that read the raw line too.
+    fn decode<'a>(&mut self, line: &'a str) -> Option<(Frame, Cow<'a, str>)> {
+        let (error, text) = match serde_json::from_str::<Frame>(line) {
+            Ok(frame) => {
+                self.stray_lines = 0;
+                return Some((frame, Cow::Borrowed(line)));
+            }
+            Err(error) => match repair_lone_surrogates(line) {
+                Some(repaired) => match serde_json::from_str::<Frame>(&repaired) {
+                    Ok(frame) => {
+                        self.stray_lines = 0;
+                        return Some((frame, Cow::Owned(repaired)));
+                    }
+                    Err(error) => (error, Cow::Owned(repaired)),
+                },
+                None => (error, Cow::Borrowed(line)),
+            },
+        };
+
+        // The error's category and position only: its text can quote the
+        // payload, which is never logged.
+        let category = format!("{:?}", error.classify());
+        let column = error.column();
+        let value = serde_json::from_str::<Value>(&text).ok();
+        let kind = value
+            .as_ref()
+            .and_then(|value| value.get("type"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let is_result =
+            kind.as_deref() == Some("result") || (value.is_none() && has_result_tag(&text));
+        if is_result {
+            self.stray_lines = 0;
+            tracing::warn!(
+                target: "rein_harness::claude",
+                category,
+                column,
+                bytes = text.len(),
+                "a Claude result line could not be read; the turn fails instead of waiting"
+            );
+            let frame = Frame::Result(ResultFrame {
+                is_error: true,
+                result: Some(UNREADABLE_RESULT.to_owned()),
+                ..ResultFrame::default()
+            });
+            return Some((frame, text));
+        }
+        if value.is_some() {
+            self.stray_lines = 0;
+            tracing::warn!(
+                target: "rein_harness::claude",
+                frame = kind.as_deref().unwrap_or("-"),
+                category,
+                column,
+                "dropped a Claude frame that did not decode"
+            );
+            return None;
+        }
+        self.stray_lines = self.stray_lines.saturating_add(1);
+        if self.stray_lines == 1 {
+            tracing::warn!(
+                target: "rein_harness::claude",
+                bytes = text.len(),
+                "Claude wrote a line that is not its protocol; it is ignored"
+            );
+        } else {
+            tracing::debug!(
+                target: "rein_harness::claude",
+                in_a_row = self.stray_lines,
+                bytes = text.len(),
+                "ignored another stray Claude line"
+            );
+        }
+        None
+    }
+
+    /// How many lines in a row were not JSON at all.
+    pub fn stray_lines_in_a_row(&self) -> u32 {
+        self.stray_lines
+    }
+
+    /// The CLI's last `api_retry` in the turn now running, if any.
+    pub fn last_api_retry(&self) -> Option<&ApiRetry> {
+        self.api_retry.as_ref()
     }
 
     /// The harness-native session id, once the init frame arrived.
@@ -644,9 +777,92 @@ impl ClaudeStreamParser {
                     self.denied_tools.insert(tool_use_id, ());
                 }
             }
+            "api_retry" => {
+                // Data only: a retry that succeeds is not a failure, so no row
+                // is raised. A stall watchdog reads it from the session.
+                let retry = ApiRetry {
+                    attempt: frame.attempt.unwrap_or(0),
+                    max_retries: frame.max_retries.unwrap_or(0),
+                    retry_delay_ms: frame.retry_delay_ms.unwrap_or(0),
+                    error_status: frame
+                        .error_status
+                        .and_then(|status| u16::try_from(status).ok()),
+                    error: frame
+                        .error
+                        .as_ref()
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                };
+                tracing::info!(
+                    target: "rein_harness::claude",
+                    attempt = retry.attempt,
+                    max_retries = retry.max_retries,
+                    retry_delay_ms = retry.retry_delay_ms,
+                    status = retry.error_status,
+                    error = retry.error.as_deref().unwrap_or("-"),
+                    "Claude is retrying an API request"
+                );
+                self.api_retry = Some(retry);
+            }
             _ => {}
         }
         events
+    }
+
+    /// Answers a control request rein has no card for, so the CLI never
+    /// waits on it (t3code #33575). An MCP elicitation is cancelled ("the
+    /// person dismissed it"), as the MCP spec has a host do; anything else is
+    /// refused with an error, as the SDK refuses what it does not handle.
+    fn answer_unhandled_control(&mut self, request_id: &str, subtype: &str) {
+        tracing::debug!(
+            target: "rein_harness::claude",
+            subtype,
+            "answered a Claude control request rein does not show"
+        );
+        let response = if subtype == "elicitation" {
+            serde_json::json!({
+                "subtype": "success",
+                "request_id": request_id,
+                "response": { "action": "cancel" },
+            })
+        } else {
+            let name = if subtype.is_empty() {
+                "unnamed"
+            } else {
+                subtype
+            };
+            serde_json::json!({
+                "subtype": "error",
+                "request_id": request_id,
+                "error": format!("rein does not handle the {name} control request"),
+            })
+        };
+        self.auto_answers.push(serde_json::json!({
+            "type": "control_response",
+            "response": response,
+        }));
+    }
+
+    /// A later frame may supply a missing reset or extend the wait.
+    /// Relative cooldowns are in whole seconds. Ignore subsecond drift when
+    /// the assistant and result repeat the same delay.
+    fn note_limit(&mut self, reset_at: Option<DateTime<Utc>>) -> Option<HarnessEvent> {
+        if self.limit_seen {
+            let next = reset_at?;
+            if self
+                .limit_reset
+                .is_some_and(|previous| (next - previous).num_seconds() < 1)
+            {
+                return None;
+            }
+        }
+        self.limit_seen = true;
+        self.limit_reset = reset_at;
+        self.state = AgentState::RateLimited;
+        Some(HarnessEvent::LimitHit {
+            reset_at,
+            auto_resume: reset_at.is_some(),
+        })
     }
 
     /// A permission prompt from the CLI (`--permission-prompt-tool stdio`).
@@ -657,7 +873,12 @@ impl ClaudeStreamParser {
     /// subagent blocks until the person answers on the parent thread's card.
     fn on_control_request(&mut self, frame: ControlRequestFrame) -> Vec<HarnessEvent> {
         let request = frame.request;
-        if request.get("subtype").and_then(Value::as_str) != Some("can_use_tool") {
+        let subtype = request
+            .get("subtype")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if subtype != "can_use_tool" {
+            self.answer_unhandled_control(&frame.request_id, subtype);
             return Vec::new();
         }
         let request_id = frame.request_id;
@@ -883,7 +1104,18 @@ impl ClaudeStreamParser {
             return Vec::new();
         }
 
-        let synthetic = frame.message.model.as_deref() == Some("<synthetic>");
+        // The CLI marks an API failure structurally (`error`,
+        // `api_error_status`), usually on a `<synthetic>` message; either way
+        // the frame is the CLI's report, not model output (t3code #10321).
+        let api_error = frame
+            .error
+            .as_ref()
+            .and_then(Value::as_str)
+            .filter(|error| !error.is_empty())
+            .map(str::to_owned);
+        let synthetic = frame.message.model.as_deref() == Some("<synthetic>")
+            || api_error.is_some()
+            || matches!(frame.api_error_status, Some(400..=599));
         if !synthetic && let Some(uuid) = frame.uuid.as_deref().filter(|uuid| !uuid.is_empty()) {
             self.last_assistant_uuid = Some(uuid.to_string());
         }
@@ -919,6 +1151,42 @@ impl ClaudeStreamParser {
                 .collect::<Vec<_>>()
                 .join("\n");
             let text = text.trim();
+            if api_error.as_deref() == Some("authentication_failed") {
+                // An expired login: say where to sign in, once, and do not
+                // offer it as a retry. The result that follows only settles.
+                self.auth_failed = true;
+                if !self.error_seen {
+                    self.error_seen = true;
+                    self.state = AgentState::Error;
+                    events.push(HarnessEvent::Error {
+                        message: SIGN_IN_MESSAGE.to_owned(),
+                        retryable: false,
+                    });
+                }
+                return events;
+            }
+            if api_error.as_deref() == Some("rate_limit") || frame.api_error_status == Some(429) {
+                let info = frame
+                    .api_error_params
+                    .and_then(|mut params| params.get_mut("rate_limit_info").map(Value::take))
+                    .and_then(|info| serde_json::from_value::<RateLimitInfo>(info).ok());
+                if info.as_ref().is_some_and(RateLimitInfo::overage_allowed) {
+                    self.pending_limit = None;
+                    return events;
+                }
+                // A 429 is a limit even when its text never says "limit"
+                // (a gateway's cooldown, t3code #25438).
+                let structured = info
+                    .as_ref()
+                    .and_then(|info| info.resets_at.as_ref())
+                    .and_then(epoch_value_to_utc);
+                let pending = self.pending_limit.get_or_insert_default();
+                pending.reset_at = pending
+                    .reset_at
+                    .max(structured)
+                    .max(limit::parse_reset_time(text, Utc::now()));
+                return events;
+            }
             if text.is_empty() {
                 return events;
             }
@@ -930,14 +1198,8 @@ impl ClaudeStreamParser {
                 return events;
             }
             if let Some(signal) = limit::detect_limit(text, Utc::now()) {
-                if !self.limit_seen {
-                    self.limit_seen = true;
-                    self.state = AgentState::RateLimited;
-                    events.push(HarnessEvent::LimitHit {
-                        reset_at: signal.reset_at,
-                        auto_resume: signal.reset_at.is_some(),
-                    });
-                }
+                let pending = self.pending_limit.get_or_insert_default();
+                pending.reset_at = pending.reset_at.max(signal.reset_at);
             } else if !self.error_seen {
                 self.error_seen = true;
                 self.state = AgentState::Error;
@@ -949,6 +1211,7 @@ impl ClaudeStreamParser {
             return events;
         }
 
+        self.pending_limit = None;
         for block in &blocks {
             match block.get("type").and_then(Value::as_str) {
                 Some("text") => {
@@ -1059,7 +1322,7 @@ impl ClaudeStreamParser {
     fn on_compaction(&mut self, metadata: Option<&Value>) -> Vec<HarnessEvent> {
         let Some(post) = metadata
             .and_then(|metadata| metadata.get("post_tokens"))
-            .and_then(Value::as_u64)
+            .and_then(counter)
             .filter(|post| *post > 0)
         else {
             return Vec::new();
@@ -1077,7 +1340,7 @@ impl ClaudeStreamParser {
     /// result's per-model report: the session's model when it is named there,
     /// else the model that wrote the most.
     fn result_window(&self, models: &serde_json::Map<String, Value>) -> Option<u64> {
-        let window = |entry: &Value| entry.get("contextWindow").and_then(Value::as_u64);
+        let window = |entry: &Value| entry.get("contextWindow").and_then(counter);
         self.model
             .as_deref()
             .and_then(|model| models.get(model))
@@ -1085,12 +1348,7 @@ impl ClaudeStreamParser {
             .or_else(|| {
                 models
                     .values()
-                    .max_by_key(|entry| {
-                        entry
-                            .get("outputTokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0)
-                    })
+                    .max_by_key(|entry| entry.get("outputTokens").and_then(counter).unwrap_or(0))
                     .and_then(window)
             })
             .filter(|window| *window > 0)
@@ -1190,7 +1448,26 @@ impl ClaudeStreamParser {
             frame.terminal_reason.as_deref(),
             Some("prompt_too_long" | "blocking_limit")
         );
-        let is_error = frame.is_error || context_full;
+        // The CLI can tag an API failure `success` with `is_error: false` and
+        // say so only in `terminal_reason` or `api_error_status` (t3code
+        // #10321); an `error_*` subtype is a failure whatever its flag says.
+        let api_failed = frame.terminal_reason.as_deref() == Some("api_error");
+        let status = frame.api_error_status;
+        // The session applies a pending Stop to the completion. A cancellation
+        // is not a diagnostic, even when the SDK includes an exception stack.
+        let aborted = matches!(
+            frame.terminal_reason.as_deref(),
+            Some("aborted_streaming" | "aborted_tools")
+        );
+        let is_error = frame.is_error
+            || aborted
+            || context_full
+            || api_failed
+            || matches!(status, Some(429 | 529))
+            || frame
+                .subtype
+                .as_deref()
+                .is_some_and(|subtype| subtype.starts_with("error"));
         let usage = frame
             .usage
             .as_ref()
@@ -1202,27 +1479,52 @@ impl ClaudeStreamParser {
             });
 
         let mut events = Vec::new();
-        if is_error {
-            let text = frame.result.as_deref().unwrap_or_default().trim();
-            // A blocking limit can also be a quota refusal. A rate event
-            // or a reset reported in the result takes precedence.
-            if !self.limit_seen
-                && let Some(signal) = limit::detect_limit(text, Utc::now())
-            {
-                self.limit_seen = true;
-                events.push(HarnessEvent::LimitHit {
-                    reset_at: signal.reset_at,
-                    auto_resume: signal.reset_at.is_some(),
-                });
-            } else if !self.error_seen && !self.limit_seen && (context_full || !text.is_empty()) {
-                events.push(HarnessEvent::Error {
-                    message: if text.is_empty() {
-                        "Context window exceeded".into()
+        let pending = self
+            .pending_limit
+            .take()
+            .filter(|_| !self.error_seen && !context_full);
+        let cancelled =
+            !api_failed && !matches!(status, Some(400..=599)) && reports_cancellation(&frame);
+        if is_error && !aborted && !cancelled {
+            // Display only the actionable line. Either original field can
+            // carry the cooldown, including a later line of a gateway error.
+            let result = frame.result.as_deref().unwrap_or_default().trim();
+            let listed = first_listed_error(&frame.errors);
+            let text = listed
+                .and_then(|entry| entry.lines().next())
+                .unwrap_or(result);
+            let now = Utc::now();
+            let limit = [Some(result), listed]
+                .into_iter()
+                .flatten()
+                .filter_map(|raw| {
+                    if status == Some(429) || pending.is_some() {
+                        Some(limit::parse_reset_time(raw, now))
                     } else {
-                        truncate_chars(text, OUTPUT_PREVIEW_CHARS)
-                    },
-                    retryable: true,
-                });
+                        limit::detect_limit(raw, now).map(|signal| signal.reset_at)
+                    }
+                })
+                .chain(pending.as_ref().map(|limit| limit.reset_at))
+                .max();
+            if let Some(reset_at) = limit {
+                events.extend(self.note_limit(reset_at));
+            } else if !self.error_seen && !self.limit_seen {
+                let reason = if !text.is_empty() {
+                    Some((truncate_chars(text, OUTPUT_PREVIEW_CHARS), true))
+                } else if context_full {
+                    Some(("Context window exceeded".to_owned(), true))
+                } else if self.auth_failed {
+                    Some((SIGN_IN_MESSAGE.to_owned(), false))
+                } else if status == Some(529) {
+                    Some((OVERLOADED_MESSAGE.to_owned(), true))
+                } else if api_failed {
+                    Some((API_ERRORS_MESSAGE.to_owned(), true))
+                } else {
+                    None
+                };
+                if let Some((message, retryable)) = reason {
+                    events.push(HarnessEvent::Error { message, retryable });
+                }
             }
         }
 
@@ -1276,7 +1578,10 @@ impl ClaudeStreamParser {
 
         // The next user message starts a new turn.
         self.limit_seen = false;
+        self.limit_reset = None;
         self.error_seen = false;
+        self.auth_failed = false;
+        self.api_retry = None;
         self.partial_text = false;
         self.request_usage = None;
         self.request_message_id = None;
@@ -1286,28 +1591,27 @@ impl ClaudeStreamParser {
     }
 
     fn on_rate_limit(&mut self, frame: RateLimitFrame) -> Vec<HarnessEvent> {
-        let status = frame.rate_limit_info.status.to_ascii_lowercase();
+        let info = frame.rate_limit_info;
+        let status = info.status.to_ascii_lowercase();
         if matches!(
             status.as_str(),
             "" | "allowed" | "allowed_warning" | "ok" | "normal"
         ) {
             return Vec::new();
         }
-        if self.limit_seen {
+        // A plan window that is used up while extra usage pays for the turn
+        // does not stop it: the turn keeps answering, and only its result
+        // can fail it (t3code #10321). The CLI has used three spellings.
+        if info.overage_allowed() {
+            tracing::debug!(
+                target: "rein_harness::claude",
+                window = info.rate_limit_type.as_deref().unwrap_or("-"),
+                "a Claude window is used up; the turn runs on extra usage"
+            );
             return Vec::new();
         }
-
-        self.limit_seen = true;
-        self.state = AgentState::RateLimited;
-        let reset_at = frame
-            .rate_limit_info
-            .resets_at
-            .as_ref()
-            .and_then(epoch_value_to_utc);
-        vec![HarnessEvent::LimitHit {
-            reset_at,
-            auto_resume: reset_at.is_some(),
-        }]
+        let reset_at = info.resets_at.as_ref().and_then(epoch_value_to_utc);
+        self.note_limit(reset_at).into_iter().collect()
     }
 }
 
@@ -1403,7 +1707,7 @@ fn epoch_value_to_utc(value: &Value) -> Option<DateTime<Utc>> {
         Value::String(text) => text.trim().parse().ok(),
         _ => None,
     }?;
-    if epoch.abs() > 100_000_000_000 {
+    if epoch.unsigned_abs() > 100_000_000_000 {
         Utc.timestamp_millis_opt(epoch).single()
     } else {
         Utc.timestamp_opt(epoch, 0).single()
@@ -1667,7 +1971,7 @@ struct SystemFrame {
     session_id: Option<String>,
     #[serde(default)]
     model: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     tools: Vec<String>,
     #[serde(default)]
     status: Option<String>,
@@ -1689,6 +1993,19 @@ struct SystemFrame {
     /// On `compact_boundary`: `pre_tokens` and, from newer CLIs, `post_tokens`.
     #[serde(default)]
     compact_metadata: Option<Value>,
+    /// On `api_retry`: which attempt, of how many, after what delay.
+    #[serde(default, deserialize_with = "lenient_counter")]
+    attempt: Option<u64>,
+    #[serde(default, deserialize_with = "lenient_counter")]
+    max_retries: Option<u64>,
+    #[serde(default, deserialize_with = "lenient_counter")]
+    retry_delay_ms: Option<u64>,
+    /// On `api_retry`: the HTTP status (`null` for a connection error).
+    #[serde(default, deserialize_with = "lenient_counter")]
+    error_status: Option<u64>,
+    /// On `api_retry`: the CLI's name for the error.
+    #[serde(default)]
+    error: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1730,6 +2047,15 @@ struct AssistantFrame {
     uuid: Option<String>,
     #[serde(default)]
     parent_tool_use_id: Option<String>,
+    /// The API failure this message reports (`authentication_failed`,
+    /// `rate_limit`, `billing_error`, ...).
+    #[serde(default)]
+    error: Option<Value>,
+    /// The failed request's HTTP status.
+    #[serde(default, deserialize_with = "lenient_counter")]
+    api_error_status: Option<u64>,
+    #[serde(default)]
+    api_error_params: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1739,7 +2065,7 @@ struct AssistantMessage {
     id: Option<String>,
     #[serde(default)]
     model: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     content: Vec<Value>,
     #[serde(default)]
     usage: Option<Value>,
@@ -1755,11 +2081,11 @@ struct UserFrame {
     #[serde(default)]
     parent_tool_use_id: Option<String>,
     /// Set on the CLI's echo of a user frame rein wrote.
-    #[serde(default, rename = "isReplay")]
+    #[serde(default, rename = "isReplay", deserialize_with = "lenient_bool")]
     is_replay: bool,
     /// Set on a message the CLI wrote itself, such as a Stop hook's
     /// feedback.
-    #[serde(default, rename = "isSynthetic")]
+    #[serde(default, rename = "isSynthetic", deserialize_with = "lenient_bool")]
     is_synthetic: bool,
 }
 
@@ -1790,15 +2116,15 @@ struct ResultFrame {
     terminal_reason: Option<String>,
     #[serde(default)]
     subtype: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_bool")]
     is_error: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_u64")]
     duration_ms: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_u64")]
     duration_api_ms: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_u64")]
     num_turns: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_cost")]
     total_cost_usd: Option<f64>,
     #[serde(default)]
     result: Option<String>,
@@ -1809,17 +2135,23 @@ struct ResultFrame {
     /// Per-model totals; each names the model's `contextWindow`.
     #[serde(default, rename = "modelUsage")]
     model_usage: Option<serde_json::Map<String, Value>>,
+    /// An error subtype's reasons, in place of `result` text.
+    #[serde(default, deserialize_with = "null_as_default")]
+    errors: Vec<Value>,
+    /// The failed request's HTTP status, when the API failed.
+    #[serde(default, deserialize_with = "lenient_counter")]
+    api_error_status: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct UsageRaw {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_u64")]
     input_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_u64")]
     output_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_u64")]
     cache_creation_input_tokens: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_u64")]
     cache_read_input_tokens: u64,
 }
 
@@ -1830,10 +2162,209 @@ struct RateLimitFrame {
 
 #[derive(Debug, Default, Deserialize)]
 struct RateLimitInfo {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     status: String,
     #[serde(default, rename = "resetsAt")]
     resets_at: Option<Value>,
+    /// Which window this is (`five_hour`, `seven_day`, ...).
+    #[serde(default, rename = "rateLimitType")]
+    rate_limit_type: Option<String>,
+    /// Whether extra usage may pay once the window is used up.
+    #[serde(default, rename = "overageStatus")]
+    overage_status: Option<String>,
+    #[serde(default, rename = "isUsingOverage", deserialize_with = "lenient_bool")]
+    is_using_overage: bool,
+    #[serde(default, rename = "overageInUse", deserialize_with = "lenient_bool")]
+    overage_in_use: bool,
+}
+
+impl RateLimitInfo {
+    /// Whether extra usage carries the turn past this window.
+    fn overage_allowed(&self) -> bool {
+        matches!(
+            self.overage_status.as_deref(),
+            Some("allowed" | "allowed_warning")
+        ) || self.is_using_overage
+            || self.overage_in_use
+    }
+}
+
+/// A counter from whatever a gateway sent: an integer, a float, a numeric
+/// string. A finite value is rounded, a negative one is 0; `null` and
+/// anything else is no value (t3code #40804).
+fn counter(value: &Value) -> Option<u64> {
+    let float = match value {
+        Value::Number(number) => match number.as_u64() {
+            Some(exact) => return Some(exact),
+            None => number.as_f64(),
+        },
+        Value::String(text) => {
+            let text = text.trim();
+            match text.parse::<u64>() {
+                Ok(exact) => return Some(exact),
+                Err(_) => text.parse::<f64>().ok(),
+            }
+        }
+        _ => None,
+    }?;
+    // `as` saturates at the bounds; a negative or NaN reads as 0.
+    float.is_finite().then(|| float.max(0.0).round() as u64)
+}
+
+/// A counter field that is never fatal: unreadable reads as 0.
+fn lenient_u64<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    Ok(counter(&Value::deserialize(deserializer)?).unwrap_or(0))
+}
+
+/// An optional counter field that is never fatal.
+fn lenient_counter<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    Ok(counter(&Value::deserialize(deserializer)?))
+}
+
+/// A flag that is never fatal: `null` or anything but `true` reads as false.
+fn lenient_bool<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(match Value::deserialize(deserializer)? {
+        Value::Bool(flag) => flag,
+        Value::String(text) => text.trim().eq_ignore_ascii_case("true"),
+        _ => false,
+    })
+}
+
+/// A cost that is never fatal: a number or numeric string, else none.
+fn lenient_cost<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<f64>, D::Error> {
+    Ok(match Value::deserialize(deserializer)? {
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    })
+}
+
+/// A field whose `null` means its default (an empty list or string).
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Inspect only complete top-level fields up to the tag. The deserializer
+/// still checks the end of the map after the visitor returns, so keep the
+/// tag even if that check fails on a truncated tail.
+fn has_result_tag(line: &str) -> bool {
+    struct Probe(bool);
+
+    impl<'de> serde::de::Visitor<'de> for &mut Probe {
+        type Value = ();
+
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("a Claude frame")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "type" {
+                    self.0 = map.next_value::<String>()? == "result";
+                    break;
+                }
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+            Ok(())
+        }
+    }
+
+    let mut probe = Probe(false);
+    let mut decoder = serde_json::Deserializer::from_str(line);
+    let _ = serde::Deserializer::deserialize_map(&mut decoder, &mut probe);
+    probe.0
+}
+
+fn reports_cancellation(frame: &ResultFrame) -> bool {
+    frame
+        .result
+        .as_deref()
+        .into_iter()
+        .chain(frame.errors.iter().filter_map(Value::as_str))
+        .filter_map(|entry| entry.trim().lines().next())
+        .filter(|line| !line.starts_with("[ede_diagnostic]"))
+        .any(|line| {
+            let line = line.to_ascii_lowercase();
+            line.contains("interrupted")
+                || line.contains("cancelled")
+                || line.contains("canceled")
+                || line.contains("request was aborted")
+        })
+}
+
+/// The first entry of a result's `errors[]` a person can read: a string that
+/// is not one of the CLI's `[ede_diagnostic]` lines.
+fn first_listed_error(errors: &[Value]) -> Option<&str> {
+    errors
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|error| !error.is_empty() && !error.starts_with("[ede_diagnostic]"))
+}
+
+/// Replaces each lone UTF-16 surrogate escape in a JSON line with `\ufffd`.
+///
+/// The CLI's `JSON.stringify` writes a string cut in the middle of a
+/// surrogate pair as a lone `\ud83d`, which serde_json refuses, losing the
+/// whole frame. A whole pair and an escaped backslash are left alone.
+/// Returns `None` when there was nothing to replace.
+fn repair_lone_surrogates(line: &str) -> Option<String> {
+    fn unit_at(bytes: &[u8], at: usize) -> Option<u16> {
+        let hex = bytes.get(at..at + 4)?;
+        u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+    }
+    let high = 0xD800..=0xDBFF;
+    let low = 0xDC00..=0xDFFF;
+    let bytes = line.as_bytes();
+    let mut repaired = String::new();
+    let mut copied = 0;
+    let mut changed = false;
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != b'\\' {
+            at += 1;
+            continue;
+        }
+        if bytes.get(at + 1) != Some(&b'u') {
+            // Any other escape, `\\` included, is two bytes.
+            at += 2;
+            continue;
+        }
+        let Some(unit) = unit_at(bytes, at + 2) else {
+            at += 2;
+            continue;
+        };
+        if high.contains(&unit)
+            && bytes.get(at + 6) == Some(&b'\\')
+            && bytes.get(at + 7) == Some(&b'u')
+            && unit_at(bytes, at + 8).is_some_and(|next| low.contains(&next))
+        {
+            at += 12;
+            continue;
+        }
+        if high.contains(&unit) || low.contains(&unit) {
+            repaired.push_str(&line[copied..at]);
+            repaired.push_str("\\ufffd");
+            at += 6;
+            copied = at;
+            changed = true;
+        } else {
+            at += 6;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    repaired.push_str(&line[copied..]);
+    Some(repaired)
 }
 
 #[cfg(test)]
@@ -2645,16 +3176,13 @@ mod tests {
     }
 
     #[test]
-    fn malformed_lines_become_diagnostics() {
+    fn malformed_lines_are_counted_not_reported() {
         let mut parser = ClaudeStreamParser::new();
-        let events = parser.push_line("this is not json");
-        assert!(matches!(
-            events.as_slice(),
-            [HarnessEvent::Error {
-                retryable: false,
-                ..
-            }]
-        ));
+        assert!(parser.push_line("this is not json").is_empty());
+        assert_eq!(parser.stray_lines_in_a_row(), 1);
         assert!(parser.push_line("").is_empty());
     }
 }
+
+#[cfg(test)]
+mod reliability_tests;
