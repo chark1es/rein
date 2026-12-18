@@ -68,7 +68,7 @@ pub fn end_marked(marker: &str, since: u64, listeners: Listeners) -> Vec<(u32, u
 }
 
 /// Whether `pid` runs as this process's effective user.
-fn owned_by_me(pid: u32) -> bool {
+pub fn owned_by_me(pid: u32) -> bool {
     // SAFETY: a plain call with no arguments.
     let me = unsafe { libc::geteuid() };
     uid(pid) == Some(me)

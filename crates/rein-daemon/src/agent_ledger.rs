@@ -1,7 +1,7 @@
 //! Agents never outlive a crashed daemon (ADR-021, ADR-202; Unix).
 //!
 //! Every agent the daemon starts is written down in a ledger file for this
-//! daemon run: `<data_dir>/agent-processes/<daemon pid>-<daemon start>.json`,
+//! daemon run: `<data_dir>/agent-processes/<daemon pid>-<daemon start>-<run>.json`,
 //! holding the machine's boot id, the daemon's own pid and start time, and
 //! for each agent its pid, start time, process group and environment marker
 //! (`REIN_AGENT_LAUNCH`). The file is replaced whole through a rename, so a
@@ -12,7 +12,8 @@
 //! is continued (ADR-117), it goes through the files earlier runs left:
 //!
 //! - A file from an earlier boot is dropped: every process it names is gone.
-//! - A file whose owner still runs (same pid and start time) is left alone.
+//! - Unreadable files and incomplete identities stay for retry. A live
+//!   owner keeps its agents, except for an earlier image of this daemon.
 //! - Otherwise each recorded agent that still runs under the same pid and
 //!   start time has its group ended, and so does every process of this user
 //!   that started after it and carries its marker (a job that left its
@@ -91,9 +92,14 @@ impl AgentLedger {
     /// first agent starts.
     pub(crate) fn new(data_dir: &Path, owner: Process) -> Self {
         Self {
-            path: data_dir
-                .join(DIRECTORY)
-                .join(format!("{}-{}.json", owner.pid, owner.start)),
+            // An exec restart shares pid and start with the previous image.
+            // Never overwrite its unreadable or partially swept ledger.
+            path: data_dir.join(DIRECTORY).join(format!(
+                "{}-{}-{}.json",
+                owner.pid,
+                owner.start,
+                uuid::Uuid::now_v7().simple()
+            )),
             boot_id: boot_id(),
             owner,
             state: Mutex::default(),
@@ -190,41 +196,85 @@ pub(crate) struct SweepReport {
 
 /// Goes through the ledger files in `data_dir` (see the module notes).
 pub(crate) fn sweep(data_dir: &Path, killer: &dyn AgentKiller, wait: Duration) -> SweepReport {
+    sweep_on_boot(data_dir, killer, wait, boot_id().as_deref())
+}
+
+/// A missing start time alone cannot distinguish an exit from a read error.
+#[derive(PartialEq, Eq)]
+enum Status {
+    Running,
+    Gone,
+    Unknown,
+}
+
+fn status(process: Process, killer: &dyn AgentKiller) -> Status {
+    let Ok(pid) = libc::pid_t::try_from(process.pid) else {
+        return Status::Unknown;
+    };
+    if pid <= 1 || process.start == 0 {
+        return Status::Unknown;
+    }
+    match killer.identify(process.pid) {
+        Some(ProcessIdentity(start)) if start == process.start => Status::Running,
+        Some(_) => Status::Gone,
+        None => {
+            // SAFETY: signal zero probes a positive pid without signalling it.
+            if unsafe { libc::kill(pid, 0) } == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                Status::Gone
+            } else {
+                Status::Unknown
+            }
+        }
+    }
+}
+
+fn sweep_on_boot(
+    data_dir: &Path,
+    killer: &dyn AgentKiller,
+    wait: Duration,
+    boot: Option<&str>,
+) -> SweepReport {
     let directory = data_dir.join(DIRECTORY);
     let mut report = SweepReport::default();
     let Ok(entries) = std::fs::read_dir(&directory) else {
         return report;
     };
-    let boot = boot_id();
+    let Some(now) = boot.filter(|id| !id.trim().is_empty()) else {
+        return report;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
             continue;
         }
-        let ledger = match std::fs::read(&path)
-            .map_err(|error| error.to_string())
-            .and_then(|bytes| {
-                serde_json::from_slice::<Ledger>(&bytes).map_err(|error| error.to_string())
-            }) {
-            Ok(ledger) => ledger,
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
             Err(error) => {
-                tracing::warn!(%error, path = %path.display(), "unreadable agent process ledger dropped");
-                let _ = std::fs::remove_file(&path);
+                tracing::warn!(%error, path = %path.display(), "could not read agent ledger, keeping it for retry");
                 continue;
             }
         };
-        if let (Some(then), Some(now)) = (&ledger.boot_id, &boot)
-            && then != now
-        {
+        let Ok(ledger) = serde_json::from_slice::<Ledger>(&bytes) else {
+            tracing::warn!(path = %path.display(), "invalid agent ledger, leaving it untouched");
+            continue;
+        };
+        let (Some(then), Some(owner)) = (ledger.boot_id.as_deref(), ledger.owner) else {
+            continue;
+        };
+        if then.trim().is_empty() {
+            continue;
+        }
+        if then != now {
             let _ = std::fs::remove_file(&path);
             continue;
         }
-        if ledger
-            .owner
-            .is_some_and(|owner| killer.identify(owner.pid) == Some(ProcessIdentity(owner.start)))
-        {
-            // Its daemon still runs: its agents are its own.
-            continue;
+        match status(owner, killer) {
+            Status::Gone => {}
+            // This runs under the data lock before this image records anything.
+            Status::Running if owner.pid == std::process::id() => {}
+            Status::Running | Status::Unknown => continue,
         }
         let (ended, kept) = end_survivors(&ledger.agents, killer, wait);
         report.ended += ended;
@@ -247,6 +297,36 @@ pub(crate) fn sweep(data_dir: &Path, killer: &dyn AgentKiller, wait: Duration) -
     report
 }
 
+/// Only the original same-user group leader can authorize a group signal.
+/// end_tree rechecks the start time immediately before signalling.
+fn end_leader(
+    agent: &Agent,
+    killer: &dyn AgentKiller,
+) -> Result<KillOutcome, crate::host_load::kill::KillRefusal> {
+    use crate::host_load::kill::KillRefusal;
+    let leader = Process {
+        pid: agent.pid,
+        start: agent.start,
+    };
+    match status(leader, killer) {
+        Status::Gone => return Ok(KillOutcome::NotRunning),
+        Status::Unknown => return Err(KillRefusal::NoIdentity(agent.pid)),
+        Status::Running => {}
+    }
+    if agent.pid == std::process::id() || agent.pgid != agent.pid
+        || !rein_harness::resources::launch::owned_by_me(agent.pid)
+        // SAFETY: status checked that pid is a positive pid_t.
+        || unsafe { libc::getpgid(agent.pid as libc::pid_t) } != agent.pgid as libc::pid_t
+    {
+        return Err(KillRefusal::NoIdentity(agent.pid));
+    }
+    let outcome = killer.end_tree(agent.pid, ProcessIdentity(agent.start))?;
+    if outcome == KillOutcome::NotRunning && status(leader, killer) != Status::Gone {
+        return Err(KillRefusal::NoIdentity(agent.pid));
+    }
+    Ok(outcome)
+}
+
 /// Ends each recorded agent that still runs, and its marked jobs. Returns how
 /// many processes were signalled and the records to keep.
 fn end_survivors(
@@ -259,9 +339,8 @@ fn end_survivors(
     let mut signalled: Vec<(&Agent, Vec<Process>)> = Vec::new();
     let mut kept = Vec::new();
     for agent in agents {
-        let identity = ProcessIdentity(agent.start);
         let mut processes = Vec::new();
-        match killer.end_tree(agent.pid, identity) {
+        match end_leader(agent, killer) {
             Ok(KillOutcome::Ended) => {
                 ended += 1;
                 processes.push(Process {
@@ -292,10 +371,7 @@ fn end_survivors(
     for (agent, processes) in signalled {
         let gone = processes.iter().all(|process| {
             loop {
-                let running = rein_harness::resources::launch::start_time(process.pid)
-                    .is_some_and(|start| start == process.start)
-                    && !zombie(process.pid);
-                if !running {
+                if status(*process, killer) == Status::Gone || zombie(process.pid) {
                     return true;
                 }
                 if Instant::now() >= deadline {
@@ -537,17 +613,133 @@ mod tests {
         let _ = stranger.wait();
     }
 
+    #[test]
+    fn unreadable_ledger_survives_until_a_successful_sweep() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().join(DIRECTORY);
+        create_private_dir(&dir).unwrap();
+        let path = dir.join("old.json");
+        let target = dir.join("temporarily-unavailable");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        sweep(data.path(), &SystemKiller, Duration::ZERO);
+        assert!(path.is_symlink());
+        write_ledger(
+            &target,
+            &Ledger {
+                boot_id: boot_id(),
+                owner: Some(dead_owner()),
+                agents: vec![],
+            },
+        )
+        .unwrap();
+        sweep(data.path(), &SystemKiller, Duration::ZERO);
+        assert!(!path.is_symlink());
+    }
+
+    #[test]
+    fn an_exec_restart_sweeps_its_earlier_image_without_overwriting_retries() {
+        let data = tempfile::tempdir().unwrap();
+        let me = Process {
+            pid: std::process::id(),
+            start: identity(std::process::id()),
+        };
+        let earlier = AgentLedger::new(data.path(), me);
+        let mut leader = agent("");
+        earlier.record(leader.id(), "").unwrap();
+        let current = AgentLedger::new(data.path(), me);
+        assert_ne!(earlier.path, current.path);
+        let report = sweep(data.path(), &SystemKiller, SWEEP_WAIT);
+        assert!(gone(&mut leader));
+        assert_eq!(report.ended, 1);
+        assert!(!earlier.path.exists());
+    }
+
+    struct RecordingKiller {
+        unreadable: Option<u32>,
+        calls: Mutex<Vec<u32>>,
+    }
+
+    impl AgentKiller for RecordingKiller {
+        fn identify(&self, pid: u32) -> Option<ProcessIdentity> {
+            if self.unreadable == Some(pid) {
+                None
+            } else {
+                SystemKiller.identify(pid)
+            }
+        }
+
+        fn end_tree(
+            &self,
+            pid: u32,
+            _: ProcessIdentity,
+        ) -> Result<KillOutcome, crate::host_load::kill::KillRefusal> {
+            self.calls.lock().unwrap().push(pid);
+            Err(crate::host_load::kill::KillRefusal::Failed("EPERM".into()))
+        }
+    }
+
+    #[test]
+    fn incomplete_identities_and_unreadable_live_owners_never_authorize_cleanup() {
+        let data = tempfile::tempdir().unwrap();
+        let mut leader = agent("");
+        let mut owner = agent("");
+        let live = Process {
+            pid: owner.id(),
+            start: identity(owner.id()),
+        };
+        let dead = dead_owner();
+        let killer = RecordingKiller {
+            unreadable: Some(live.pid),
+            calls: Mutex::default(),
+        };
+        let path = data.path().join(DIRECTORY).join("old.json");
+        for (then, now, owner, pgid) in [
+            (None, Some("boot"), Some(dead), leader.id()),
+            (Some("boot"), None, Some(dead), leader.id()),
+            (Some(""), Some(""), Some(dead), leader.id()),
+            (Some("boot"), Some("boot"), None, leader.id()),
+            (Some("boot"), Some("boot"), Some(live), leader.id()),
+            (Some("boot"), Some("boot"), Some(dead), leader.id() + 1),
+        ] {
+            write_ledger(
+                &path,
+                &Ledger {
+                    boot_id: then.map(String::from),
+                    owner,
+                    agents: vec![Agent {
+                        pid: leader.id(),
+                        start: identity(leader.id()),
+                        pgid,
+                        marker: None,
+                    }],
+                },
+            )
+            .unwrap();
+            let before = std::fs::read(&path).unwrap();
+            sweep_on_boot(data.path(), &killer, Duration::ZERO, now);
+            assert!(killer.calls.lock().unwrap().is_empty());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        for child in [&mut leader, &mut owner] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+    }
+
     /// A daemon that still runs keeps its agents; a file from an earlier
     /// boot is dropped without signalling anything.
     #[test]
     fn a_live_owner_and_an_earlier_boot_are_never_signalled() {
         let data = tempfile::tempdir().expect("tempdir");
         let mut leader = agent("");
-        let me = Process {
-            pid: std::process::id(),
-            start: identity(std::process::id()),
-        };
-        let live = AgentLedger::new(data.path(), me);
+        let mut owner = agent("");
+        let live = AgentLedger::new(
+            data.path(),
+            Process {
+                pid: owner.id(),
+                start: identity(owner.id()),
+            },
+        );
         live.record(leader.id(), "x").expect("recorded");
         assert_eq!(
             sweep(data.path(), &SystemKiller, SWEEP_WAIT),
@@ -583,37 +775,24 @@ mod tests {
         }
         let _ = leader.kill();
         let _ = leader.wait();
+        owner.kill().unwrap();
+        owner.wait().unwrap();
     }
 
     /// An agent that cannot be ended keeps its record, so the next start
     /// tries again; the agents that ended drop out of it.
     #[test]
     fn a_survivor_that_cannot_be_ended_keeps_its_record() {
-        struct Refusing;
-        impl AgentKiller for Refusing {
-            fn identify(&self, pid: u32) -> Option<ProcessIdentity> {
-                SystemKiller.identify(pid)
-            }
-            fn end_tree(
-                &self,
-                pid: u32,
-                _expected: ProcessIdentity,
-            ) -> Result<KillOutcome, crate::host_load::kill::KillRefusal> {
-                if pid == 4_000_001 {
-                    Ok(KillOutcome::NotRunning)
-                } else {
-                    Err(crate::host_load::kill::KillRefusal::Failed("EPERM".into()))
-                }
-            }
-        }
         let data = tempfile::tempdir().expect("tempdir");
         let path = data.path().join(DIRECTORY).join("2-2.json");
+        let mut leader = agent("");
         let stuck = Agent {
-            pid: 4_000_000,
-            start: 1,
-            pgid: 4_000_000,
+            pid: leader.id(),
+            start: identity(leader.id()),
+            pgid: leader.id(),
             marker: None,
         };
+        let gone = dead_owner();
         write_ledger(
             &path,
             &Ledger {
@@ -622,16 +801,23 @@ mod tests {
                 agents: vec![
                     stuck.clone(),
                     Agent {
-                        pid: 4_000_001,
-                        start: 1,
-                        pgid: 4_000_001,
+                        pid: gone.pid,
+                        start: gone.start,
+                        pgid: gone.pid,
                         marker: None,
                     },
                 ],
             },
         )
         .expect("write");
-        let report = sweep(data.path(), &Refusing, Duration::ZERO);
+        let killer = RecordingKiller {
+            unreadable: None,
+            calls: Mutex::default(),
+        };
+        let report = sweep(data.path(), &killer, Duration::ZERO);
+        leader.kill().unwrap();
+        leader.wait().unwrap();
+        assert_eq!(*killer.calls.lock().unwrap(), [leader.id()]);
         assert_eq!(report.kept, 1);
         let left: Ledger =
             serde_json::from_slice(&std::fs::read(&path).expect("kept")).expect("json");
