@@ -66,7 +66,7 @@ impl Supervisor {
         let status = tokio::select! {
             biased;
             result = child.wait() => result,
-            _ = failure.wait_for(Option::is_some) => {
+            detail = async { failure.wait_for(Option::is_some).await.ok().and_then(|message| message.clone()) } => {
                 // A broken pipe often precedes a real exit by a few ms.
                 // Give Codex time to report its own status before terminating it.
                 self.writer.abort();
@@ -74,7 +74,7 @@ impl Supervisor {
                 // The definitive exit report below always goes through.
                 if !self.shutting_down.load(Ordering::SeqCst)
                     && let Some(kind) = self.transport.health.close_kind()
-                    && let Some(message) = failure.borrow().clone()
+                    && let Some(message) = detail
                 {
                     let _ = self.events.try_send(HarnessEvent::TransportClosed {
                         message, retryable: kind == TransportCloseKind::Eof, kind, reset_at: None,

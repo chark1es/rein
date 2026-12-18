@@ -1776,7 +1776,7 @@ fn entry_offers_fast(entry: &Value) -> bool {
             .is_some_and(|tiers| tiers.iter().any(|tier| tier == "fast"))
 }
 
-/// How long the session's best-effort `config/read` may take.
+/// Best-effort session probes should not delay the first turn for two minutes.
 const MODEL_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const CONFIG_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
