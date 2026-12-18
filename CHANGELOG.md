@@ -74,17 +74,12 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
-- **Revert in the Changes panel never destroys other work.** Revert always puts a file back to
-  how it was just before the picked turn, even while you compare with HEAD: before, reverting a
-  file an earlier turn created deleted it, and reverting a changed file discarded every
-  uncommitted change, not just that turn's. A file is deleted only when the picked turn created
-  it (an existing file too large to keep a copy of is never mistaken for a new one), the confirm
-  dialog says so and that later edits already in the list are discarded too, and a file that
-  changed after the list loaded is left alone with a clear message. The computer checks the
-  bytes itself, refuses to delete through a link, and a computer on an older rein is asked to
-  update instead of deleting anything. Revert waits until the list on screen is the picked
-  turn's, and a confirmation reverts exactly what it showed. Diffs load only while a view shows
-  them, a few at a time (ADR-222).
+- **Revert in Changes checks the selected turn and computer.** Even in the HEAD view,
+  Revert uses the checkpoint from before the turn. It deletes a file only when the
+  checkpoint proves it was absent. It skips files without a reliable checkpoint and
+  explains why. It refuses linked paths, files changed after review and computers that
+  need an update. Confirmation warns that later edits already in the list will be lost.
+  Diffs load a few at a time while the view is open (ADR-222).
 - **One part failing to draw no longer blanks the whole app.** The sidebar, the right panel, the
   main view, dialogs, banners and the phone's panel sheet each recover on their own with Try
   again, and anything else shows Try again, Reload and Copy details instead of an empty window.

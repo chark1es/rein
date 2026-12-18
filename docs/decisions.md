@@ -14524,29 +14524,30 @@ t3code fixed the same classes of problem (#19775, #49179, #20522, #25345, #46084
 
 ### Decision
 
-1. **Revert always undoes the listed turn.** The target is the turn's own snapshot
-   (`agent_turn`), whatever comparison is shown; "vs HEAD" changes only the view. A diff the
-   panel holds is reused only when it is that turn's. Whether a revert deletes is the turn's own
-   fact (`before_etag === null`), never a diff's; a file that existed before the turn but whose
-   bytes were not kept is skipped, never deleted. The confirm dialog names deletes and says that
-   changed files are left alone.
-2. **Every revert checks the bytes the person saw.** Writes already sent `base_etag`.
-   `fs_delete` gains an optional `base_etag` (`#[serde(default)]`, omitted when unset): the
-   daemon refuses with `conflict` unless the path is still a regular file with exactly those
-   bytes (hashed as it streams, whatever its size), refuses any path with a symlink or junction
-   on the way (it would hash and trash the target), and audits `delete-conflict`. An older daemon
-   ignores the field, so the daemon advertises `hello.guarded_delete` and the client never sends
-   a delete carrying `base_etag` to a daemon without it (an `unsupported` "update rein" error,
-   nothing deleted). There is no client pre-read.
-2a. **Only a recorded absence is a creation.** `FsTurnFile` gains an optional `baseline`
-   (`present`/`absent`/`unavailable`). A null `before_etag` also covers an existing file too large
-   to snapshot (over 8 MiB) or a lost blob, so a revert deletes only on `baseline: "absent"`;
-   `unavailable` and an older daemon's missing field are skipped with a message.
-2b. **The confirmation is bound to what it showed.** The panel shows and acts on a list only while
-   it is the selected thread and turn's and no reload is in flight; Revert is disabled otherwise.
-   Opening the confirmation freezes a plan (thread, so host and workspace; turn; files with their
-   etags), and confirming runs exactly that plan. The dialog says that restoring the pre-turn
-   state also discards later edits already in the list, including the person's own.
+1. **The complete pre-turn checkpoint decides what Revert can do.** “vs HEAD” changes
+   only the view. A tool observation identifies a path and can supply a display diff. A shell
+   command may already have changed the file by then. Only a successful lookup in the complete
+   Git checkpoint taken before dispatch establishes `baseline: "present"` or `"absent"`.
+   Capture binds the tree and its ignored paths to the canonical workspace root. We check the
+   root again on list, diff and mutation, and reject case and Unicode aliases. Ignored paths,
+   failed lookups, oversized or lost blobs and legacy manifests yield `"unavailable"`.
+   Without positive proof of absence the daemon refuses a Revert delete. A null etag alone
+   proves nothing. File rewind currently records checkpoints for linked worktrees with the
+   Labs switch on. Other turns can still show observed diffs and explain why Revert skipped them.
+2. **Revert checks the plan and the current file.** A loaded list belongs to one client,
+   workspace, thread and surviving turn. Opening confirmation freezes that computer's
+   `MachineRef`, turn, paths and displayed etags. Every request uses that client, even if
+   focus moves. Losing the client or rewinding away the turn stops further mutations.
+   Confirming discards later edits already shown in the list, including the person's own.
+   - The optional `revert` field on `fs_write` and `fs_delete` identifies the turn. The
+     client requires `hello.guarded_revert` for both and `hello.guarded_delete` for etag
+     deletes. It asks for an upgrade if support is missing. The daemon verifies the
+     checkpoint and refuses redirected components, including Windows reparse points.
+   - Writes restore the original blob after matching the reviewed text and current etag.
+     Restoring a missing file uses exclusive creation. A delete streams the hash from an
+     open handle and checks file identity, size and modification time before and after
+     moving it to trash. A mismatch is restored without overwriting a concurrent save,
+     or kept in trash with the recovery location reported.
 3. **Diffs load only for a view that draws them**, at most four at a time: all files for the
    desktop stream, one for the phone sheet, none for other tabs or the IDE.
 4. **Render errors are contained per region.** `AppErrorBoundary` wraps the shell (plain markup
@@ -14558,8 +14559,8 @@ t3code fixed the same classes of problem (#19775, #49179, #20522, #25345, #46084
    question with its choices by id and a Send for a one-tap question, the plan's text) and Retry
    without a page reload; the subagent hover card and MCP App frame use the same. The phone's
    approval sheet has a plain answer form from the thread chunk, shown if the sheet's code does not
-   load or it fails to draw. Add project runs its normal close on a failure and resets on the
-   next opening. A hidden region's toast shows at most once a minute per region. Copy details
+   load or it fails to draw. The form shows who asked, the computer and folder, and scrolls
+   inside the phone sheet. Failed dialogs close and reset on the next opening. A hidden region's toast shows at most once a minute per region. Copy details
    confirms in place, or shows the details as selectable text without a clipboard. Every app,
    region, overlay or thread-screen catch is logged and counted in `renderHealth`.
 5. **The phone confirms an OTA bundle after a quiet period.** `ota_mark_healthy` waits for the
@@ -14572,6 +14573,7 @@ t3code fixed the same classes of problem (#19775, #49179, #20522, #25345, #46084
   created it. A stale panel gets a clear "changed after the list loaded" refusal instead of
   silently losing edits.
 - A region failure can hide a bug in a test, so each catch is logged with `console.error`.
-- A dialog that keeps failing comes back on the next route change and fails again with a toast;
-  the in-app "use the built-in interface" action on the phone needs a shell command and is left
+- Older clients can still send ordinary file-tree mutations. Update both sides for these
+  Revert protections.
+- The in-app "use the built-in interface" action on the phone needs a shell command and is left
   as a follow-up (a restart already rolls back a bundle on probation).
