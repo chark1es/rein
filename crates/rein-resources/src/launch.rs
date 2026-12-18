@@ -214,87 +214,120 @@ fn procargs_environment(buffer: &[u8]) -> Option<&[u8]> {
     Some(&rest[..end])
 }
 
-/// Whether `pid` serves on a port: a listening TCP socket on Linux. macOS
-/// offers no cheap way to tell a listening socket from any other, so there
-/// any open socket counts, which spares more rather than less.
+/// Only a complete negative check permits normal retirement. Any socket
+/// counts on macOS, where checking for a listener is more expensive.
 #[cfg(target_os = "linux")]
 fn serves(pid: u32) -> bool {
+    linux_listener(std::path::Path::new(&format!("/proc/{pid}"))).unwrap_or(true)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_listener(dir: &std::path::Path) -> Option<bool> {
     let mut listening = std::collections::HashSet::new();
-    for table in ["tcp", "tcp6"] {
+    for table in ["net/tcp", "net/tcp6"] {
         // The process's own network namespace, not the daemon's.
-        if let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/net/{table}")) {
-            listening.extend(listening_inodes(&text));
+        let text = std::fs::read_to_string(dir.join(table)).ok()?;
+        listening.extend(listening_inodes(&text)?);
+    }
+    for entry in std::fs::read_dir(dir.join("fd")).ok()? {
+        let target = std::fs::read_link(entry.ok()?.path()).ok()?;
+        if let Some(socket) = target.to_str().and_then(|s| s.strip_prefix("socket:")) {
+            let inode = socket
+                .strip_prefix('[')?
+                .strip_suffix(']')?
+                .parse::<u64>()
+                .ok()?;
+            if listening.contains(&inode) {
+                return Some(true);
+            }
         }
     }
-    if listening.is_empty() {
-        return false;
+    Some(false)
+}
+
+/// Inodes of the listening sockets in a /proc/net/tcp{,6} table.
+#[cfg(any(target_os = "linux", test))]
+fn listening_inodes(table: &str) -> Option<Vec<u64>> {
+    let mut lines = table.lines();
+    if !lines
+        .next()?
+        .split_whitespace()
+        .any(|field| field == "inode")
+    {
+        return None;
     }
-    let Ok(descriptors) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
-        return false;
-    };
-    descriptors.flatten().any(|entry| {
-        std::fs::read_link(entry.path()).is_ok_and(|target| {
-            target
-                .to_str()
-                .and_then(|target| target.strip_prefix("socket:["))
-                .and_then(|target| target.strip_suffix(']'))
-                .and_then(|inode| inode.parse::<u64>().ok())
-                .is_some_and(|inode| listening.contains(&inode))
-        })
-    })
+    let mut inodes = Vec::new();
+    for line in lines {
+        let mut fields = line.split_whitespace();
+        let state = u8::from_str_radix(fields.nth(3)?, 16).ok()?;
+        let inode = fields.nth(5)?.parse().ok()?;
+        if state == 0x0a {
+            // TCP_LISTEN
+            inodes.push(inode);
+        }
+    }
+    Some(inodes)
 }
 
 #[cfg(target_os = "macos")]
 fn serves(pid: u32) -> bool {
     let Ok(pid) = libc::c_int::try_from(pid) else {
-        return false;
-    };
-    const ENTRY: usize = std::mem::size_of::<libc::proc_fdinfo>();
-    let mut entries = vec![
-        libc::proc_fdinfo {
-            proc_fd: 0,
-            proc_fdtype: 0,
-        };
-        512
-    ];
-    let Ok(size) = libc::c_int::try_from(entries.len() * ENTRY) else {
-        return false;
-    };
-    // SAFETY: an out buffer of exactly the size given.
-    let read = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDLISTFDS,
-            0,
-            entries.as_mut_ptr().cast(),
-            size,
-        )
-    };
-    let Ok(read) = usize::try_from(read) else {
-        // Unreadable: count it as serving, so it is spared.
         return true;
     };
-    entries
-        .iter()
-        .take(read / ENTRY)
-        .any(|entry| entry.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32)
+    let empty = libc::proc_fdinfo {
+        proc_fd: 0,
+        proc_fdtype: 0,
+    };
+    descriptor_list(empty, |entries| {
+        let buffer = if entries.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            entries.as_mut_ptr().cast()
+        };
+        // SAFETY: null for sizing, otherwise a checked, writable buffer.
+        unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                buffer,
+                size_of_val(entries) as i32,
+            )
+        }
+    })
+    .is_none_or(|entries| {
+        entries
+            .iter()
+            .any(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32)
+    })
+}
+
+/// PROC_PIDLISTFDS returns bytes, including for the initial size query.
+/// A full buffer might omit sockets opened since sizing. Bound retries
+/// under churn and treat zero (also returned on error) as unknown.
+#[cfg(any(target_os = "macos", test))]
+fn descriptor_list<T: Copy>(empty: T, mut query: impl FnMut(&mut [T]) -> i32) -> Option<Vec<T>> {
+    let count = |bytes: i32| {
+        let n = usize::try_from(bytes).ok()?;
+        (n > 0 && n % size_of::<T>() == 0).then_some(n / size_of::<T>())
+    };
+    let mut capacity = count(query(&mut []))?;
+    for _ in 0..3 {
+        i32::try_from(capacity.checked_mul(size_of::<T>())?).ok()?;
+        let mut entries = vec![empty; capacity];
+        let used = count(query(&mut entries))?;
+        if used < capacity {
+            entries.truncate(used);
+            return Some(entries);
+        }
+        capacity = capacity.checked_mul(2)?.max(used);
+    }
+    None
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn serves(_pid: u32) -> bool {
     true
-}
-
-/// Inodes of the listening sockets in a `/proc/net/tcp{,6}` table.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn listening_inodes(table: &str) -> impl Iterator<Item = u64> + '_ {
-    table.lines().skip(1).filter_map(|line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        // `st` 0A is TCP_LISTEN; the inode is the tenth column.
-        (fields.len() >= 10 && fields[3] == "0A")
-            .then(|| fields[9].parse().ok())
-            .flatten()
-    })
 }
 
 #[cfg(test)]
@@ -327,12 +360,66 @@ mod tests {
         assert_eq!(procargs_environment(&[1, 0]), None);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn unreadable_listener_information_spares_the_process() {
+        assert!(serves(i32::MAX as u32));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn both_tcp_tables_and_all_descriptors_must_be_readable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let header = "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n";
+        std::fs::create_dir(dir.join("net")).unwrap();
+        std::fs::write(dir.join("net/tcp"), header).unwrap();
+        assert_eq!(linux_listener(dir), None);
+        std::fs::write(dir.join("net/tcp6"), header).unwrap();
+        assert_eq!(linux_listener(dir), None);
+        std::fs::create_dir(dir.join("fd")).unwrap();
+        assert_eq!(linux_listener(dir), Some(false));
+        std::fs::write(dir.join("fd/1"), "").unwrap(); // read_link fails
+        assert_eq!(linux_listener(dir), None);
+        assert!(listening_inodes("").is_none());
+        assert!(listening_inodes(&format!("{header}0: truncated")).is_none());
+    }
+
+    #[test]
+    fn a_full_fd_buffer_requires_a_retry_and_zero_never_proves_absence() {
+        let mut calls = 0;
+        let list = descriptor_list(0u64, |buffer| {
+            calls += 1;
+            match calls {
+                1 => {
+                    assert!(buffer.is_empty());
+                    512 * 8
+                }
+                2 => {
+                    assert_eq!(buffer.len(), 512);
+                    512 * 8
+                }
+                _ => {
+                    buffer[512] = 1;
+                    513 * 8
+                }
+            }
+        })
+        .unwrap();
+        assert_eq!(list[512], 1);
+        assert!(descriptor_list(0u64, |_| 0).is_none());
+        for error in [0, -1, 7] {
+            assert!(descriptor_list(0u64, |buf| if buf.is_empty() { 16 } else { error }).is_none());
+        }
+        assert!(descriptor_list(0u64, |buf| std::mem::size_of_val(buf).max(8) as i32).is_none());
+    }
+
     #[test]
     fn only_listening_rows_count() {
         let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
    0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4242 1\n\
    1: 0100007F:A000 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 4343 1\n";
-        assert_eq!(listening_inodes(table).collect::<Vec<_>>(), [4242]);
+        assert_eq!(listening_inodes(table).unwrap(), [4242]);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
