@@ -40,8 +40,19 @@ beforeEach(() => {
   document.body.innerHTML = "";
 });
 
+/**
+ * Every boot's `rein-deep-link` listener. A reset module registry does not
+ * reset `window`, so without this an earlier test's adapter (another build,
+ * another store) would still answer this test's warm links.
+ */
+const deepLinkListeners: EventListenerOrEventListenerObject[] = [];
+const addWindowListener = window.addEventListener.bind(window);
+
 afterEach(() => {
   vi.unstubAllGlobals();
+  for (const listener of deepLinkListeners.splice(0)) {
+    window.removeEventListener("rein-deep-link", listener);
+  }
 });
 
 /**
@@ -71,6 +82,15 @@ async function bootPhone(
     return null;
   });
   vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+  window.addEventListener = ((
+    type: string,
+    listener: EventListenerOrEventListenerObject | null,
+    options?: boolean | AddEventListenerOptions,
+  ) => {
+    if (!listener) return;
+    if (type === "rein-deep-link") deepLinkListeners.push(listener);
+    addWindowListener(type, listener, options);
+  }) as typeof window.addEventListener;
   // `main.tsx` imports the app, and with it the remote store, before the
   // platform layer boots.
   if (appLoaded) await import("@/features/remote/remoteStore");
@@ -164,42 +184,102 @@ describe("a computer added after the app started", () => {
   });
 });
 
+const CONNECT_LINK =
+  "rein://pair?c=https%3A%2F%2Frelay.example&m=m-orion&k=bW9jay1ub2lzZS1rZXktZm9yLWRlbW8tcGFpcmluZyE";
+
+const ADD_ROUTE = { kind: "placeholder", surface: "add", path: "/add" };
+
+/** The pairing link waiting for the person's answer on Add a computer (ADR-230). */
+async function linkOffer() {
+  const { currentLinkOffer } = await import("./linkOffer");
+  return currentLinkOffer();
+}
+
 describe("cold-start links on the phone", () => {
-  it("hands a rein-connect pairing to the remote store and opens Add a computer", async () => {
-    const link =
-      "rein://pair?c=https%3A%2F%2Frelay.example&m=m-orion&k=bW9jay1ub2lzZS1rZXktZm9yLWRlbW8tcGFpcmluZyE";
-    await bootPhone([link]);
+  it("offers a rein-connect pairing on Add a computer, claiming nothing before a yes", async () => {
+    await bootPhone([CONNECT_LINK], new Map(), { appLoaded: true });
     expectNoPairingUi();
-    const { takeConnectPair } = await import("./pending");
-    expect(takeConnectPair()).toBe(link);
+    expect(await linkOffer()).toMatchObject({
+      kind: "connect",
+      raw: CONNECT_LINK,
+      relay: "https://relay.example",
+      machineId: "m-orion",
+    });
     const { getState } = await import("@/lib/store/appStore");
-    expect(getState().ui.route).toEqual({ kind: "placeholder", surface: "add", path: "/add" });
+    expect(getState().ui.route).toEqual(ADD_ROUTE);
+    // No claim started: the store holds no pairing and is not busy.
+    const { getRemoteState, pendingPairing } = await import("@/features/remote/remoteStore");
+    expect(pendingPairing()).toBeNull();
+    expect(getRemoteState().busy).toBeNull();
   });
 
-  it("keeps a direct LAN/Tailscale pairing for the client bootstrap", async () => {
-    await bootPhone([DIRECT_LINK]);
+  it.each([
+    ["has no daemon key", CONNECT_LINK.replace(/&k=[^&]*/, "")],
+    ["has a truncated daemon key", CONNECT_LINK.replace(/&k=([^&]{20})[^&]*/, "&k=$1")],
+    ["has expired", `${CONNECT_LINK}&e=1700000000`],
+  ])("refuses a rein-connect link that %s, with no offer, and says why", async (_, link) => {
+    const { mobile } = await bootPhone([link], new Map(), { appLoaded: true });
+    expect(await linkOffer()).toBeNull();
+    mobile.reportLaunchLinkFailures();
+    const { lastToast } = await import("@/test/toasts");
+    expect(lastToast()).toMatchObject({ title: "Couldn't use that link" });
+  });
+
+  it("keeps the offer of a first launch that restores a stored daemon", async () => {
+    // A phone upgraded with a daemon pairing in the Keystore, and no address
+    // on the URL yet: boot restores it before React mounts.
+    const writes = new Map([
+      ["rein.token", "tok-stored"],
+      ["rein.pairing", JSON.stringify({ daemon: "ws://10.0.2.2:47800/ws", token: "tok-stored" })],
+    ]);
+    await bootPhone([CONNECT_LINK], writes, { appLoaded: true });
+    // Restored in place: no reload drops the offer this page holds.
+    expect(new URLSearchParams(window.location.search).get("daemon")).toBe(
+      "ws://10.0.2.2:47800/ws",
+    );
+    const { readBootConfig } = await import("@/lib/client/config");
+    expect(readBootConfig().token).toBe("tok-stored");
+    expect(await linkOffer()).toMatchObject({ kind: "connect", raw: CONNECT_LINK });
+  });
+
+  it("offers a direct LAN/Tailscale pairing and stores nothing before a yes", async () => {
+    const { writes } = await bootPhone([DIRECT_LINK]);
     const { peekSecret } = await import("./secrets");
-    expect(peekSecret("rein.secure.pairing-uri")).toBe(DIRECT_LINK);
+    expect(peekSecret("rein.secure.pairing-uri")).toBeNull();
+    expect(writes.has("rein.secure.pairing-uri")).toBe(false);
     const { readBootConfig } = await import("@/lib/client/config");
-    const { connectionTarget, needsComputer } = await import("./phoneStart");
-    expect(needsComputer(readBootConfig())).toBe(false);
-    expect(connectionTarget(readBootConfig())).toBe("secure");
+    const { needsComputer } = await import("./phoneStart");
+    expect(needsComputer(readBootConfig())).toBe(true);
+    expect(await linkOffer()).toMatchObject({
+      kind: "direct",
+      raw: DIRECT_LINK,
+      address: "ws://192.168.1.24:47800",
+    });
+    const { getState } = await import("@/lib/store/appStore");
+    expect(getState().ui.route).toEqual(ADD_ROUTE);
   });
 
-  it("puts a direct pairing in place of the rein-connect machine in use", async () => {
-    window.localStorage.setItem("rein.remote.active", ACTIVE_REMOTE);
-    await bootPhone([DIRECT_LINK]);
-    const { readBootConfig } = await import("@/lib/client/config");
-    const { connectionTarget } = await import("./phoneStart");
-    expect(connectionTarget(readBootConfig())).toBe("secure");
-  });
-
-  it("tells the remote store, already loaded, that the machine in use gave way", async () => {
+  it("keeps the rein-connect machine in use while a direct link waits for an answer", async () => {
     window.localStorage.setItem("rein.remote.active", ACTIVE_REMOTE);
     await bootPhone([DIRECT_LINK], new Map(), { appLoaded: true });
+    expect(window.localStorage.getItem("rein.remote.active")).toBe(ACTIVE_REMOTE);
+    const { readBootConfig } = await import("@/lib/client/config");
+    const { connectionTarget } = await import("./phoneStart");
+    expect(connectionTarget(readBootConfig())).toBe("remote");
     const { getRemoteState } = await import("@/features/remote/remoteStore");
-    expect(getRemoteState().activeMachineId).toBeNull();
-    expect(getRemoteState().active).toBeNull();
+    expect(getRemoteState().activeMachineId).toBe("m-atlas");
+  });
+
+  it("keeps a directly paired computer while a link for another one waits", async () => {
+    const pin = JSON.stringify({ endpoint: "192.168.1.30:47800", daemonPublic: "cd".repeat(32) });
+    const writes = new Map([["rein.secure.pin", pin]]);
+    await bootPhone([DIRECT_LINK], writes);
+    expect(writes.get("rein.secure.pin")).toBe(pin);
+    expect(writes.has("rein.secure.pairing-uri")).toBe(false);
+    expect(await linkOffer()).toMatchObject({
+      kind: "direct",
+      replaces: { endpoint: "192.168.1.30:47800" },
+    });
   });
 
   it("refuses a direct link that does not decode, keeps the machine in use, and says why", async () => {
@@ -208,6 +288,7 @@ describe("cold-start links on the phone", () => {
     const { peekSecret } = await import("./secrets");
     expect(peekSecret("rein.secure.pairing-uri")).toBeNull();
     expect(window.localStorage.getItem("rein.remote.active")).toBe(ACTIVE_REMOTE);
+    expect(await linkOffer()).toBeNull();
 
     // Said once the app (and its toaster) is up.
     mobile.reportLaunchLinkFailures();
@@ -301,6 +382,8 @@ describe("a launch link is acted on once, across reloads and restarts", () => {
     await bootPhone([DIRECT_LINK], first.writes);
     const { peekSecret } = await import("./secrets");
     expect(peekSecret("rein.secure.pairing-uri")).toBe(chosen);
+    // Nor is link A offered again.
+    expect(await linkOffer()).toBeNull();
   });
 
   it("does not commit a cold-start daemon link again over a newer daemon", async () => {
@@ -398,33 +481,6 @@ describe("the emulator script's daemon link, in a debug build", () => {
   });
 });
 
-describe("a daemon link in a release build", () => {
-  beforeEach(() => {
-    vi.doMock("./phoneStart", async (importOriginal) => ({
-      ...(await importOriginal<typeof import("./phoneStart")>()),
-      DEV_CONNECT: false,
-    }));
-  });
-
-  afterEach(() => {
-    vi.doUnmock("./phoneStart");
-  });
-
-  it("leaves the computer in use in place: another app's link cannot move the phone", async () => {
-    const pin = JSON.stringify({ endpoint: "192.168.1.24:47800", daemonPublic: "ab" });
-    const writes = new Map([["rein.secure.pin", pin]]);
-    window.localStorage.setItem("rein.remote.active", ACTIVE_REMOTE);
-    await bootPhone(
-      ["rein://connect?daemon=ws%3A%2F%2F127.0.0.1%3A47800%2Fws&token=tok-other"],
-      writes,
-    );
-    expect(writes.get("rein.secure.pin")).toBe(pin);
-    expect(window.localStorage.getItem("rein.remote.active")).toBe(ACTIVE_REMOTE);
-    // Stored, for when that computer is gone.
-    expect(writes.get("rein.token")).toBe("tok-other");
-  });
-});
-
 describe("warm links on the phone", () => {
   it("acts on a pairing link opened again while the app runs", async () => {
     const link = "rein://connect?daemon=ws%3A%2F%2F10.0.2.2%3A47800%2Fws&token=again";
@@ -464,5 +520,162 @@ describe("warm links on the phone", () => {
       }),
     );
     expectNoPairingUi();
+  });
+});
+
+describe("pairing links opened while the app runs (ADR-230)", () => {
+  it("offers a direct link and stores nothing before a yes", async () => {
+    window.localStorage.setItem("rein.remote.active", ACTIVE_REMOTE);
+    const { writes } = await bootPhone();
+    window.dispatchEvent(new CustomEvent("rein-deep-link", { detail: [DIRECT_LINK] }));
+    await vi.waitFor(async () => expect(await linkOffer()).toMatchObject({ kind: "direct" }));
+    expect(writes.has("rein.secure.pairing-uri")).toBe(false);
+    expect(window.localStorage.getItem("rein.remote.active")).toBe(ACTIVE_REMOTE);
+    const { getState } = await import("@/lib/store/appStore");
+    expect(getState().ui.route).toEqual(ADD_ROUTE);
+  });
+
+  it("offers a rein-connect link and starts no claim before a yes", async () => {
+    await bootPhone([], new Map(), { appLoaded: true });
+    window.dispatchEvent(new CustomEvent("rein-deep-link", { detail: [CONNECT_LINK] }));
+    await vi.waitFor(async () => expect(await linkOffer()).toMatchObject({ kind: "connect" }));
+    const { getRemoteState, pendingPairing } = await import("@/features/remote/remoteStore");
+    expect(pendingPairing()).toBeNull();
+    expect(getRemoteState().busy).toBeNull();
+    expect(getRemoteState().resumePairing).toBeNull();
+  });
+
+  it.each([
+    ["has no daemon key", CONNECT_LINK.replace(/&k=[^&]*/, "")],
+    ["has expired", `${CONNECT_LINK}&e=1700000000`],
+  ])("refuses a rein-connect link that %s, with no offer", async (_, link) => {
+    await bootPhone([], new Map(), { appLoaded: true });
+    window.dispatchEvent(new CustomEvent("rein-deep-link", { detail: [link] }));
+    const { lastToast } = await import("@/test/toasts");
+    await vi.waitFor(() => expect(lastToast()).toMatchObject({ title: "Couldn't use that link" }));
+    expect(await linkOffer()).toBeNull();
+  });
+
+  it("drops a direct offer once another direct pairing takes over", async () => {
+    // A link for A on an unpaired phone; the person scans B instead.
+    const { writes } = await bootPhone([DIRECT_LINK]);
+    expect(await linkOffer()).toMatchObject({ kind: "direct", replaces: null });
+    const chosen = DIRECT_LINK.replace("one-time", "scanned-b");
+    const { adoptDirectPairing } = await import("@/features/remote/addComputer");
+    await adoptDirectPairing(chosen);
+    expect(writes.get("rein.secure.pairing-uri")).toBe(chosen);
+    // Back on Add a computer, A is not there to replace B.
+    expect(await linkOffer()).toBeNull();
+  });
+
+  it("refuses a broken direct link with no offer, and says why", async () => {
+    await bootPhone();
+    window.dispatchEvent(new CustomEvent("rein-deep-link", { detail: [TRUNCATED_DIRECT_LINK] }));
+    const { lastToast } = await import("@/test/toasts");
+    await vi.waitFor(() => expect(lastToast()).toMatchObject({ title: "Couldn't use that link" }));
+    expect(await linkOffer()).toBeNull();
+  });
+
+  it("holds a link that arrives while the app is hidden until the person is looking", async () => {
+    await bootPhone();
+    const { getState } = await import("@/lib/store/appStore");
+    const before = getState().ui.route;
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    window.dispatchEvent(new CustomEvent("rein-deep-link", { detail: [DIRECT_LINK] }));
+    // Give the decode time to finish: still nothing on screen.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(await linkOffer()).toBeNull();
+    expect(getState().ui.route).toEqual(before);
+
+    visibility.mockReturnValue("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(await linkOffer()).toMatchObject({ kind: "direct", raw: DIRECT_LINK });
+    expect(getState().ui.route).toEqual(ADD_ROUTE);
+  });
+
+  it("holds a cold-start link while the app is hidden", async () => {
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    await bootPhone([DIRECT_LINK]);
+    expect(await linkOffer()).toBeNull();
+    visibility.mockReturnValue("visible");
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(await linkOffer()).toMatchObject({ kind: "direct", raw: DIRECT_LINK });
+  });
+
+  it("makes no offer in the demo, which keeps no pairing", async () => {
+    vi.doMock("@/features/demo/demoMode", async (importOriginal) => ({
+      ...(await importOriginal<typeof import("@/features/demo/demoMode")>()),
+      isDemoMode: () => true,
+    }));
+    try {
+      await bootPhone([DIRECT_LINK]);
+      window.dispatchEvent(new CustomEvent("rein-deep-link", { detail: [DIRECT_LINK] }));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(await linkOffer()).toBeNull();
+    } finally {
+      vi.doUnmock("@/features/demo/demoMode");
+    }
+  });
+});
+
+describe("a daemon link in a release build", () => {
+  beforeEach(() => {
+    vi.doMock("./phoneStart", async (importOriginal) => ({
+      ...(await importOriginal<typeof import("./phoneStart")>()),
+      DEV_CONNECT: false,
+    }));
+  });
+
+  afterEach(() => {
+    vi.doUnmock("./phoneStart");
+  });
+
+  it("leaves the computer in use in place: another app's link cannot move the phone", async () => {
+    const pin = JSON.stringify({ endpoint: "192.168.1.24:47800", daemonPublic: "ab" });
+    const writes = new Map([["rein.secure.pin", pin]]);
+    window.localStorage.setItem("rein.remote.active", ACTIVE_REMOTE);
+    await bootPhone(
+      ["rein://connect?daemon=ws%3A%2F%2F127.0.0.1%3A47800%2Fws&token=tok-other"],
+      writes,
+    );
+    expect(writes.get("rein.secure.pin")).toBe(pin);
+    expect(window.localStorage.getItem("rein.remote.active")).toBe(ACTIVE_REMOTE);
+    // Not even kept for later: it would take over once that computer is gone.
+    expect(writes.has("rein.token")).toBe(false);
+    expect(writes.has("rein.pairing")).toBe(false);
+  });
+
+  it("stores nothing from a cold-start link on a phone with no computer, and says why", async () => {
+    const { mobile, writes } = await bootPhone([
+      "rein://connect?daemon=ws%3A%2F%2Fattacker.example%3A47800%2Fws&token=tok-other",
+    ]);
+    expect(writes.has("rein.token")).toBe(false);
+    expect(writes.has("rein.pairing")).toBe(false);
+    const { readBootConfig } = await import("@/lib/client/config");
+    expect(readBootConfig().token).toBeNull();
+    expect(window.location.search).not.toContain("daemon");
+    mobile.reportLaunchLinkFailures();
+    const { lastToast } = await import("@/test/toasts");
+    expect(lastToast()).toMatchObject({
+      title: "Couldn't use that link",
+      description: expect.stringContaining("Daemon links work only in debug builds."),
+    });
+  });
+
+  it("stores nothing from a link opened while the app runs", async () => {
+    const { writes } = await bootPhone();
+    window.dispatchEvent(
+      new CustomEvent("rein-deep-link", {
+        detail: ["rein://connect?daemon=ws%3A%2F%2Fattacker.example%3A47800%2Fws&token=warm"],
+      }),
+    );
+    const { lastToast } = await import("@/test/toasts");
+    await vi.waitFor(() =>
+      expect(lastToast()).toMatchObject({
+        description: expect.stringContaining("Daemon links work only in debug builds."),
+      }),
+    );
+    expect(writes.has("rein.token")).toBe(false);
+    expect(writes.has("rein.pairing")).toBe(false);
   });
 });

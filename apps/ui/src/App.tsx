@@ -3,7 +3,6 @@ import { useEffect } from "react";
 import { loadBootWatchers } from "@/bootWatchersLoader";
 import { AppShell } from "@/components/shell/AppShell";
 import { preloadPanes } from "@/components/shell/lazyPanes";
-import { watchDirectPairLinks } from "@/features/remote/addComputer";
 import { startLocalComputerMachineWatch } from "@/features/remote/localDaemon";
 import { startMachineSync } from "@/features/remote/machineSync";
 import { initializeRemote } from "@/features/remote/remoteStore";
@@ -35,9 +34,6 @@ export function App() {
     // if the chunk fetch fails transiently.
     return loadBootWatchers();
   }, []);
-
-  // A direct pairing link opened while the app runs.
-  useEffect(() => watchDirectPairLinks(), []);
 
   return <AppShell />;
 }
