@@ -34526,6 +34526,61 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_mid_turn_quota_exit_pauses_the_queue() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let harness = rein_harness::CodexHarness::with_install(rein_harness::HarnessInstall {
+            path: std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../rein-harness/tests/fixtures/codex/quota-exit.sh"),
+            version: "0.0.0-fake".into(),
+        });
+        let host = HostId::new("host_test");
+        let manager = ThreadManager::open(
+            Arc::new(SqliteJournal::in_memory().await.expect("journal")),
+            Arc::new(StaticHarnessCatalog::with(Arc::new(harness))),
+            host.clone(),
+            ThreadManagerOptions::default(),
+            None,
+        )
+        .await
+        .expect("manager");
+        let meter = Arc::new(rein_meter::MeterHub::in_memory().await.expect("meter"));
+        manager.set_meter(Arc::clone(&meter));
+        let mut events = manager.subscribe();
+        let mut request = new_thread(host, workspace.path(), "first");
+        request.harness = HarnessKind::Codex;
+        let created = manager.create_thread(request).await.expect("create");
+        manager
+            .send_message(&created.thread_id, "second".into(), Vec::new())
+            .await
+            .expect("send")
+            .queued_message_id
+            .expect("second prompt queued");
+
+        std::fs::write(workspace.path().join("queued"), []).expect("release Codex");
+        let mut limits = 0;
+        loop {
+            match next_event(&mut events).await.event {
+                Event::UsageLimitHit { auto_resume, .. } => {
+                    assert!(auto_resume);
+                    limits += 1;
+                }
+                Event::TurnCompleted { status, .. } => {
+                    assert_eq!(status, TurnStatus::Failed);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(limits, 1);
+        assert_eq!(meter.schedules().await.expect("schedules").len(), 1);
+        let summary = manager.thread_summary(&created.thread_id).await.expect("summary");
+        assert!(summary.resume_at.is_some());
+        assert_eq!(summary.queued_count, 1);
+        manager.shutdown().await;
+    }
+
     /// An idle death whose exit report carries a rate limit keeps the thread
     /// Scheduled: the diagnostic row is published without raising a failure,
     /// exactly as main published a between-turns row without a lifecycle

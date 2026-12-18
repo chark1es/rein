@@ -285,13 +285,17 @@ done"#
         .unwrap();
     let Some(HarnessEvent::TransportClosed {
         kind: TransportCloseKind::Exit,
-        reset_at: Some(_),
+        reset_at: Some(reset),
         message,
         ..
     }) = events.last()
     else {
         panic!("missing reset on exit")
     };
+    assert!(matches!(
+        events.iter().rev().nth(1),
+        Some(HarnessEvent::LimitHit { reset_at: Some(at), auto_resume: true }) if at == reset
+    ));
     assert!(!message.contains(&credential));
     assert!(!session.stderr_tail().contains(&credential));
     assert!(matches!(
@@ -353,7 +357,7 @@ async fn an_inherited_stdout_does_not_hold_the_stream_open() {
     let mut session = peer(
         r#"
       printf '{"id":%s,"result":{}}\n' "$id"
-      sleep 3 &
+      (i=0; while [ "$i" -lt 60 ]; do echo banner || exit; sleep 0.05; i=$((i+1)); done) &
       exit 0"#,
     )
     .await;
