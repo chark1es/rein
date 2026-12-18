@@ -247,6 +247,7 @@ pub struct ClaudeStreamParser {
     /// The most recent assistant message's provider uuid.
     last_assistant_uuid: Option<String>,
     limit_seen: bool,
+    limit_reset: Option<DateTime<Utc>>,
     error_seen: bool,
     /// The goal Claude's own `/goal` pursues, as its last report named it:
     /// only Stop hook feedback for this objective is the goal's check
@@ -398,6 +399,7 @@ impl ClaudeStreamParser {
             last_turn: None,
             last_assistant_uuid: None,
             limit_seen: false,
+            limit_reset: None,
             error_seen: false,
             goal_objective: None,
             background: super::background::BackgroundTracker::default(),
@@ -832,12 +834,21 @@ impl ClaudeStreamParser {
         }));
     }
 
-    /// Reports a provider limit once per turn.
+    /// A later frame may supply a missing reset or extend the wait.
+    /// Relative cooldowns are in whole seconds. Ignore subsecond drift when
+    /// the assistant and result repeat the same delay.
     fn note_limit(&mut self, reset_at: Option<DateTime<Utc>>) -> Option<HarnessEvent> {
         if self.limit_seen {
-            return None;
+            let next = reset_at?;
+            if self
+                .limit_reset
+                .is_some_and(|previous| (next - previous).num_seconds() < 1)
+            {
+                return None;
+            }
         }
         self.limit_seen = true;
+        self.limit_reset = reset_at;
         self.state = AgentState::RateLimited;
         Some(HarnessEvent::LimitHit {
             reset_at,
@@ -1467,9 +1478,7 @@ impl ClaudeStreamParser {
             } else {
                 limit::detect_limit(text, Utc::now()).map(|signal| signal.reset_at)
             };
-            if !self.limit_seen
-                && let Some(reset_at) = limit
-            {
+            if let Some(reset_at) = limit {
                 events.extend(self.note_limit(reset_at));
             } else if !self.error_seen && !self.limit_seen {
                 let reason = if !text.is_empty() {
@@ -1541,6 +1550,7 @@ impl ClaudeStreamParser {
 
         // The next user message starts a new turn.
         self.limit_seen = false;
+        self.limit_reset = None;
         self.error_seen = false;
         self.auth_failed = false;
         self.api_retry = None;

@@ -544,3 +544,24 @@ fn oversized_cooldowns_fail_without_a_reset() {
     let events = turn_parser().push_line(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":-9223372036854775808}}"#);
     assert_eq!(limits(&events), [None]);
 }
+
+#[test]
+fn a_later_reset_can_supply_or_extend_but_never_shorten_the_wait() {
+    for initial in [None, Some(Utc::now().timestamp() + 5)] {
+        let mut parser = turn_parser();
+        let first = parser.push_line(&serde_json::json!({"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":initial}}).to_string());
+        assert_eq!(limits(&first).len(), 1);
+        let before = Utc::now();
+        let events = parser.push_line(r#"{"type":"result","api_error_status":429,"result":"(reset after 1m)","errors":["Too many requests"]}"#);
+        assert!(events.iter().any(|e| matches!(e, HarnessEvent::LimitHit {reset_at: Some(at), auto_resume:true} if *at >= before + chrono::Duration::minutes(1))), "{events:?}");
+    }
+    let mut parser = turn_parser();
+    parser.push_line(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":4102444800}}"#);
+    let events =
+        parser.push_line(r#"{"type":"result","api_error_status":429,"result":"(reset after 1m)"}"#);
+    assert!(limits(&events).is_empty());
+    assert_eq!(
+        limits(&parser.push_line(r#"{"type":"result","api_error_status":429}"#)),
+        [None]
+    );
+}
