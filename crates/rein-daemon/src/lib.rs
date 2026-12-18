@@ -188,7 +188,14 @@ pub fn install_panic_hook() {
             .unwrap_or_else(|| "a panic without a message".to_owned());
         let location = info.location().map_or_else(
             || "an unknown location".to_owned(),
-            |location| format!("{}:{}:{}", location.file(), location.line(), location.column()),
+            |location| {
+                format!(
+                    "{}:{}:{}",
+                    location.file(),
+                    location.line(),
+                    location.column()
+                )
+            },
         );
         let thread = std::thread::current();
         tracing::error!(

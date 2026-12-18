@@ -6378,7 +6378,10 @@ const TOOL_STOPPED_NOTE: &str = "Stopped when the turn ended.";
 
 /// `call` as it ends when its turn ended first: failed, finished now, with
 /// whatever it printed so far and a note saying why.
-fn stopped_tool_call(mut call: rein_protocol::ToolCall, now: DateTime<Utc>) -> rein_protocol::ToolCall {
+fn stopped_tool_call(
+    mut call: rein_protocol::ToolCall,
+    now: DateTime<Utc>,
+) -> rein_protocol::ToolCall {
     call.status = ToolCallStatus::Failed;
     call.completed_at = Some(now);
     call.output = Some(match call.output.take() {
@@ -17933,8 +17936,8 @@ impl Inner {
                 native_live: HashMap::new(),
                 native_scrubs: Default::default(),
                 native_orphans: Vec::new(),
-            dropped_approvals: Vec::new(),
-            closed_tools: HashSet::new(),
+                dropped_approvals: Vec::new(),
+                closed_tools: HashSet::new(),
                 peer_bound: None,
                 pending_secrets: BTreeMap::new(),
                 last_signature: None,
@@ -18166,9 +18169,7 @@ impl Inner {
                 if let Some(turn_id) = interrupted {
                     // The calls it left running ended with the old daemon's
                     // agents: they are stopped with the turn (ADR-196).
-                    let open = self
-                        .open_tool_calls(&record.meta.thread_id, &turn_id)
-                        .await;
+                    let open = self.open_tool_calls(&record.meta.thread_id, &turn_id).await;
                     wire.extend(open.into_iter().map(|call| Event::ToolCall {
                         thread_id: record.meta.thread_id.clone(),
                         turn_id: turn_id.clone(),
@@ -42874,7 +42875,10 @@ mod tests {
             let mut record = handle.lock().await;
             let active = record.active.as_mut().expect("the promoted turn");
             active.text.push_str("half work");
-            active.tools.insert("tool-1".into(), session_cleanup::running_tool("tool-1", Utc::now()));
+            active.tools.insert(
+                "tool-1".into(),
+                session_cleanup::running_tool("tool-1", Utc::now()),
+            );
             active.saw_work = true;
         }
         assert!(
@@ -43009,7 +43013,10 @@ mod tests {
             let mut record = handle.lock().await;
             let active = record.active.as_mut().expect("the promoted turn");
             active.text.push_str("half an answer");
-            active.tools.insert("tool-1".into(), session_cleanup::running_tool("tool-1", Utc::now()));
+            active.tools.insert(
+                "tool-1".into(),
+                session_cleanup::running_tool("tool-1", Utc::now()),
+            );
             active.saw_work = true;
         }
         // The session detaches under the claimed turn, so its failed write takes

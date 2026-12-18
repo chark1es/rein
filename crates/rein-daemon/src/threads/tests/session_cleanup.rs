@@ -148,9 +148,9 @@ async fn a_dead_session_resolves_its_approval_and_closes_its_running_tool() {
     });
     let seen = until_completed(&mut events, &turn_id).await;
 
-    let resolved = seen.iter().position(|event| {
-        matches!(event, Event::ApprovalResolved { approval_id, .. } if approval_id == &cue)
-    });
+    let resolved = seen.iter().position(
+        |event| matches!(event, Event::ApprovalResolved { approval_id, .. } if approval_id == &cue),
+    );
     let closed = seen.iter().position(|event| {
         matches!(
             event,
@@ -415,9 +415,12 @@ async fn a_restart_stops_the_tool_calls_its_cut_short_turn_left_running() {
             tool_call: running_tool("tool-r", Utc::now()),
         },
     ];
-    let first =
-        open_test_manager_with_journal(FakeHarness::with_events(script), host.clone(), Arc::clone(&journal))
-            .await;
+    let first = open_test_manager_with_journal(
+        FakeHarness::with_events(script),
+        host.clone(),
+        Arc::clone(&journal),
+    )
+    .await;
     let mut events = first.subscribe();
     let created = first
         .create_thread(new_thread(host.clone(), workspace.path(), "build it"))

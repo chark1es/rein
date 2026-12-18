@@ -83,7 +83,10 @@ impl Inner {
             }
             // The process-wide hook already logged the panic's text and
             // location; this names the task and what happens next.
-            tracing::error!(task = label, "a thread task panicked; ending the turn it carried");
+            tracing::error!(
+                task = label,
+                "a thread task panicked; ending the turn it carried"
+            );
             let Some(inner) = weak.upgrade() else {
                 return;
             };
