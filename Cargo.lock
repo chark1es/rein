@@ -3661,6 +3661,7 @@ name = "rein-shell-env"
 version = "2.7.0"
 dependencies = [
  "libc",
+ "tempfile",
 ]
 
 [[package]]

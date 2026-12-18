@@ -15,7 +15,10 @@
 //! its whole process group is killed. [`merge`] then puts the shell's `PATH`
 //! entries first (keeping every existing entry), and sets any other variable
 //! only where it is missing: a value already in the environment is the
-//! person's explicit choice and is never replaced.
+//! person's explicit choice and is never replaced. The one exception is the
+//! SSH agent socket launchd gives every macOS app ([`is_launchd_agent_socket`]),
+//! which nobody chose: an agent the shell names (1Password, Secretive)
+//! replaces it.
 //!
 //! Values are never logged: callers report names and counts only.
 //! `REIN_NO_SHELL_ENV=1` turns the whole thing off. Windows has no login
@@ -200,7 +203,13 @@ pub fn merge(
 ) -> Vec<(String, String)> {
     let mut set = Vec::new();
     for (name, value) in captured {
-        let existing = current(name).filter(|value| !value.is_empty());
+        let existing = current(name);
+        if name != "PATH" && existing.as_deref() == Some(std::ffi::OsStr::new(value)) {
+            continue;
+        }
+        let existing = existing
+            .filter(|value| !value.is_empty())
+            .filter(|value| !(name == "SSH_AUTH_SOCK" && is_launchd_agent_socket(value)));
         if name == "PATH" {
             let existing = existing
                 .as_ref()
@@ -217,9 +226,36 @@ pub fn merge(
     set
 }
 
+/// Whether `value` is the SSH agent socket launchd hands every GUI app and
+/// launch agent on macOS (`/private/tmp/com.apple.launchd.<id>/Listeners`).
+/// Nobody chose it: an agent the login shell names instead (1Password,
+/// Secretive, a `gpg-agent`) replaces it, and a shell that names nothing
+/// keeps it.
+pub fn is_launchd_agent_socket(value: &std::ffi::OsStr) -> bool {
+    let Some(value) = value.to_str() else {
+        return false;
+    };
+    let rest = value
+        .strip_prefix("/private/tmp/com.apple.launchd.")
+        .or_else(|| value.strip_prefix("/tmp/com.apple.launchd."));
+    rest.and_then(|rest| rest.strip_suffix("/Listeners"))
+        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+}
+
 /// `first`'s entries, then `then`'s that are not among them; empty entries
-/// dropped.
+/// dropped. When `then` already holds every one of `first`'s entries it is
+/// kept as it is: a `PATH` from a terminal with a virtualenv, a nix shell or
+/// a reordered `PATH` is the person's own order.
 pub fn merge_path(first: &str, then: &str) -> String {
+    let present: HashSet<&str> = then.split(':').filter(|entry| !entry.is_empty()).collect();
+    if !present.is_empty()
+        && first
+            .split(':')
+            .filter(|entry| !entry.is_empty())
+            .all(|entry| present.contains(entry))
+    {
+        return then.to_owned();
+    }
     let mut seen = HashSet::new();
     first
         .split(':')
@@ -289,16 +325,19 @@ fn account_shell() -> Option<std::path::PathBuf> {
 /// Runs `shell -ilc` with [`capture_command`] and reads the values back.
 ///
 /// The shell runs in a session of its own with no terminal and no input, so
-/// job control cannot stop it and a prompt cannot wait for an answer. Past
-/// `timeout` its process group is killed and [`CaptureError::TimedOut`]
-/// returned; nothing waits on it after that.
+/// job control cannot stop it and a prompt cannot wait for an answer. The
+/// result is ready when the shell itself exits, not when its output closes:
+/// a background job an rc file started can hold the pipe open for as long
+/// as it runs, so after the exit only what is already written is read, for
+/// at most [`EXIT_GRACE`]. Past `timeout` the shell's process group is
+/// killed and [`CaptureError::TimedOut`] returned. One thread does all of
+/// it and nothing is left behind: no reader blocked on a pipe, no zombie.
 #[cfg(unix)]
 pub fn capture(
     shell: &std::path::Path,
     names: &[&str],
     timeout: Duration,
 ) -> Result<Vec<(String, String)>, CaptureError> {
-    use std::io::Read;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
@@ -316,34 +355,116 @@ pub fn capture(
             Ok(())
         });
     }
+    let deadline = std::time::Instant::now() + timeout;
     let mut child = command.spawn().map_err(CaptureError::Io)?;
     let pid = child.id();
-    let Some(mut stdout) = child.stdout.take() else {
+    let give_up = |child: &mut std::process::Child, error: CaptureError| {
         kill_group(pid);
         let _ = child.wait();
-        return Err(CaptureError::Io(std::io::Error::other("no stdout")));
+        Err(error)
     };
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let reader = std::thread::Builder::new()
-        .name("rein-shell-env".to_owned())
-        .spawn(move || {
-            let mut output = Vec::new();
-            let read = (&mut stdout).take(MAX_OUTPUT).read_to_end(&mut output);
-            drop(stdout);
-            let _ = child.wait();
-            let _ = sender.send(read.map(|_| output));
-        });
-    if let Err(error) = reader {
-        kill_group(pid);
-        return Err(CaptureError::Io(error));
+    let Some(stdout) = child.stdout.take() else {
+        return give_up(
+            &mut child,
+            CaptureError::Io(std::io::Error::other("no stdout")),
+        );
+    };
+    match read_until_exit(&mut child, stdout, deadline) {
+        Ok(output) => Ok(parse(&String::from_utf8_lossy(&output), names)),
+        Err(error) => give_up(&mut child, error),
     }
-    match receiver.recv_timeout(timeout) {
-        Ok(Ok(output)) => Ok(parse(&String::from_utf8_lossy(&output), names)),
-        Ok(Err(error)) => Err(CaptureError::Io(error)),
-        Err(_) => {
-            // The reader ends once the group is gone and the pipe closes.
-            kill_group(pid);
-            Err(CaptureError::TimedOut)
+}
+
+/// How long the output is still read after the shell exited, for a pipe
+/// that a background job keeps open.
+#[cfg(unix)]
+pub const EXIT_GRACE: Duration = Duration::from_millis(200);
+
+/// How long one wait on the pipe lasts before the shell's exit is checked.
+#[cfg(unix)]
+const POLL_STEP: Duration = Duration::from_millis(20);
+
+/// Reads `stdout` until the shell has exited and the pipe is closed or
+/// [`EXIT_GRACE`] has passed since the exit; `TimedOut` when the shell is
+/// still running at `deadline`. Output past [`MAX_OUTPUT`] is read and
+/// dropped, so a chatty rc file never blocks on a full pipe.
+#[cfg(unix)]
+fn read_until_exit(
+    child: &mut std::process::Child,
+    mut stdout: std::process::ChildStdout,
+    deadline: std::time::Instant,
+) -> Result<Vec<u8>, CaptureError> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::time::Instant;
+
+    let fd = stdout.as_raw_fd();
+    // SAFETY: `fd` is our open pipe end; only its status flags change.
+    let nonblocking = unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0
+    };
+    if !nonblocking {
+        return Err(CaptureError::Io(std::io::Error::last_os_error()));
+    }
+    let mut output = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut closed = false;
+    let mut exited_at: Option<Instant> = None;
+    loop {
+        if exited_at.is_none() && child.try_wait().map_err(CaptureError::Io)?.is_some() {
+            exited_at = Some(Instant::now());
+        }
+        let now = Instant::now();
+        let stop_reading_at = match exited_at {
+            Some(at) if closed || now >= at + EXIT_GRACE => return Ok(output),
+            Some(at) => at + EXIT_GRACE,
+            None if now >= deadline => return Err(CaptureError::TimedOut),
+            None => deadline,
+        };
+        let step = stop_reading_at
+            .saturating_duration_since(now)
+            .min(POLL_STEP);
+        if closed {
+            // Output is done, the shell is not: wait for its exit alone.
+            std::thread::sleep(step);
+            continue;
+        }
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let millis = libc::c_int::try_from(step.as_millis().max(1)).unwrap_or(libc::c_int::MAX);
+        // SAFETY: one valid `pollfd` for the duration of the call.
+        let ready = unsafe { libc::poll(&mut poll, 1, millis) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(CaptureError::Io(error));
+        }
+        if ready == 0 {
+            continue;
+        }
+        // Drain what is there now.
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => {
+                    closed = true;
+                    break;
+                }
+                Ok(read) => {
+                    let room = usize::try_from(MAX_OUTPUT)
+                        .unwrap_or(usize::MAX)
+                        .saturating_sub(output.len());
+                    output.extend_from_slice(&chunk[..read.min(room)]);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(CaptureError::Io(error)),
+            }
         }
     }
 }
@@ -356,6 +477,50 @@ pub fn capture(
     _timeout: Duration,
 ) -> Result<Vec<(String, String)>, CaptureError> {
     Err(CaptureError::Unsupported)
+}
+
+/// The login environment for threads that need it while another reads it:
+/// [`Pending::finish`] once, [`Pending::wait`] with a bound from anywhere.
+#[derive(Debug, Default)]
+pub struct Pending {
+    vars: std::sync::Mutex<Option<Vec<(String, String)>>>,
+    done: std::sync::Condvar,
+}
+
+impl Pending {
+    /// Stores the result (empty when the shell gave nothing) and wakes
+    /// every waiter. A later call replaces it.
+    pub fn finish(&self, vars: Vec<(String, String)>) {
+        *self.lock() = Some(vars);
+        self.done.notify_all();
+    }
+
+    /// The result, waiting up to `bound` for [`Pending::finish`]; `None` when
+    /// it did not come in time.
+    pub fn wait(&self, bound: Duration) -> Option<Vec<(String, String)>> {
+        let deadline = std::time::Instant::now() + bound;
+        let mut vars = self.lock();
+        loop {
+            if let Some(vars) = vars.as_ref() {
+                return Some(vars.clone());
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            vars = self
+                .done
+                .wait_timeout(vars, left)
+                .map(|(guard, _)| guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner().0);
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Vec<(String, String)>>> {
+        self.vars
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 #[cfg(unix)]
@@ -490,12 +655,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_real_shell_answers_through_the_markers() {
-        let dir = std::env::temp_dir().join(format!("rein-shell-env-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         // A login shell whose rc files print, then runs the command with a
         // PATH and a CA variable of their own.
         let shell = script(
-            &dir,
+            dir.path(),
             "echo 'welcome!'\nexport PATH=/from/rc:/usr/bin:/bin\nexport NODE_EXTRA_CA_CERTS=/etc/corp.pem\nshift\nexec /bin/sh -c \"$1\"",
         );
         let captured = capture(
@@ -516,11 +680,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_shell_that_hangs_is_killed_at_the_deadline() {
-        let dir = std::env::temp_dir().join(format!("rein-shell-env-hang-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         // An rc file that waits forever (an update prompt, a locked rehash),
         // with a child holding the pipe open too.
-        let shell = script(&dir, "sleep 30 &\nsleep 30");
+        let shell = script(dir.path(), "sleep 30 &\nsleep 30");
         let started = std::time::Instant::now();
         let result = capture(&shell, &["PATH"], Duration::from_millis(300));
         assert!(matches!(result, Err(CaptureError::TimedOut)), "{result:?}");
@@ -549,5 +712,140 @@ mod tests {
             DEFAULT_TIMEOUT,
         );
         assert!(matches!(result, Err(CaptureError::Io(_))), "{result:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_background_job_holding_the_output_does_not_lose_the_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        // An rc file that starts a job which keeps the shell's stdout open
+        // after the shell itself has answered and exited.
+        let shell = script(
+            dir.path(),
+            "sleep 5 &\nexport NODE_EXTRA_CA_CERTS=/etc/corp.pem\nshift\n/bin/sh -c \"$1\"",
+        );
+        let started = std::time::Instant::now();
+        let captured = capture(&shell, &["NODE_EXTRA_CA_CERTS"], DEFAULT_TIMEOUT)
+            .expect("the shell answered before it exited");
+        assert_eq!(
+            captured,
+            vec![("NODE_EXTRA_CA_CERTS".to_owned(), "/etc/corp.pem".to_owned())]
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "ready at the shell's exit, not when the job closes the pipe: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chatty_rc_file_is_read_to_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        // More than a pipe buffer before the answer.
+        let shell = script(
+            dir.path(),
+            "i=0; while [ $i -lt 4000 ]; do echo 'motd line motd line motd line'; i=$((i+1)); done\nexport LANG=C.UTF-8\nshift\nexec /bin/sh -c \"$1\"",
+        );
+        let captured = capture(&shell, &["LANG"], DEFAULT_TIMEOUT).expect("answers");
+        assert_eq!(captured, vec![("LANG".to_owned(), "C.UTF-8".to_owned())]);
+    }
+
+    #[test]
+    fn launchds_own_agent_socket_gives_way_to_the_shells() {
+        use std::ffi::OsStr;
+        assert!(is_launchd_agent_socket(OsStr::new(
+            "/private/tmp/com.apple.launchd.AbC123/Listeners"
+        )));
+        assert!(is_launchd_agent_socket(OsStr::new(
+            "/tmp/com.apple.launchd.x/Listeners"
+        )));
+        for chosen in [
+            "/Users/me/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock",
+            "/private/tmp/com.apple.launchd./Listeners",
+            "/private/tmp/com.apple.launchd.a/b/Listeners",
+            "/private/tmp/com.apple.launchd.a/Listeners.sock",
+        ] {
+            assert!(!is_launchd_agent_socket(OsStr::new(chosen)), "{chosen}");
+        }
+        let launchd = |name: &str| {
+            (name == "SSH_AUTH_SOCK")
+                .then(|| OsString::from("/private/tmp/com.apple.launchd.AbC123/Listeners"))
+        };
+        let shell_agent = "/Users/me/.1password/agent.sock".to_owned();
+        assert_eq!(
+            merge(
+                launchd,
+                &[("SSH_AUTH_SOCK".to_owned(), shell_agent.clone())]
+            ),
+            vec![("SSH_AUTH_SOCK".to_owned(), shell_agent)],
+            "1Password or Secretive configured in the shell replaces launchd's default"
+        );
+        assert!(
+            merge(
+                launchd,
+                &[(
+                    "SSH_AUTH_SOCK".to_owned(),
+                    "/private/tmp/com.apple.launchd.AbC123/Listeners".to_owned()
+                )]
+            )
+            .is_empty(),
+            "a shell that names launchd's own socket changes nothing"
+        );
+    }
+
+    #[test]
+    fn a_path_that_already_has_every_shell_entry_keeps_its_order() {
+        // Started from a terminal with a virtualenv first.
+        assert_eq!(
+            merge_path(
+                "/opt/homebrew/bin:/usr/bin",
+                "/venv/bin:/usr/bin:/opt/homebrew/bin"
+            ),
+            "/venv/bin:/usr/bin:/opt/homebrew/bin"
+        );
+        let current = |name: &str| {
+            (name == "PATH").then(|| OsString::from("/venv/bin:/usr/bin:/opt/homebrew/bin"))
+        };
+        assert!(
+            merge(
+                current,
+                &[("PATH".to_owned(), "/opt/homebrew/bin:/usr/bin".to_owned())]
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn pending_waits_at_most_its_bound() {
+        let pending = Pending::default();
+        let started = std::time::Instant::now();
+        assert_eq!(pending.wait(Duration::from_millis(50)), None);
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(pending.wait(Duration::ZERO), None);
+    }
+
+    #[test]
+    fn pending_wakes_a_waiter_as_soon_as_it_finishes() {
+        let pending = std::sync::Arc::new(Pending::default());
+        let finisher = std::sync::Arc::clone(&pending);
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            finisher.finish(vec![("LANG".to_owned(), "C".to_owned())]);
+        });
+        let started = std::time::Instant::now();
+        let vars = pending.wait(Duration::from_secs(30));
+        thread.join().unwrap();
+        assert_eq!(vars, Some(vec![("LANG".to_owned(), "C".to_owned())]));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "not the full bound"
+        );
+        // Ready results come back at once, even with no bound left.
+        assert_eq!(pending.wait(Duration::ZERO).map(|vars| vars.len()), Some(1));
+        let empty = Pending::default();
+        empty.finish(Vec::new());
+        assert_eq!(empty.wait(Duration::ZERO), Some(Vec::new()));
     }
 }
