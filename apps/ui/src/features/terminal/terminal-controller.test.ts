@@ -1375,6 +1375,19 @@ describe("terminal controller query replies", () => {
       controller.dispose();
     });
 
+    it("excludes a long secure pause from the busy window timeout", async () => {
+      const { controller, link, sent } = await startBlockedPaste();
+      link.status("degraded");
+      await vi.advanceTimersByTimeAsync(11_000);
+      link.status("online");
+      // The first attempt after resuming still finds the window full.
+      link.refuse = null;
+      await vi.advanceTimersByTimeAsync(100);
+      expect(sent.slice(1).map(payload)).toEqual(["tail\x1b[201~", "\r"]);
+      expect(toasts.pushed).toEqual([]);
+      controller.dispose();
+    });
+
     it("clears blocked input and its retry on live exit and rejects the phone key row", async () => {
       const { controller, term, link, sent } = await startBlockedPaste();
       expect(vi.getTimerCount()).toBe(1);

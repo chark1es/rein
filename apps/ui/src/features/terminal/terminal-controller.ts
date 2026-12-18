@@ -802,8 +802,7 @@ export class TerminalController {
 
   private pauseInput(): void {
     this.setStdin(false);
-    if (this.inputTimer) clearTimeout(this.inputTimer);
-    this.inputTimer = null;
+    this.cancelInputRetry();
     this.emit({ phase: "reconnecting", message: i18n.t("thread:terminal.reconnecting") });
   }
 
