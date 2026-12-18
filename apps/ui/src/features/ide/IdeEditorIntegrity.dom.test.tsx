@@ -119,6 +119,7 @@ function Pane({ workspace }: { workspace: WorkspaceOption }) {
       readOnly={false}
       revealLine={null}
       revealNonce={0}
+      revision={active.diskRevision}
       onChange={(content) => session.setTabContent(active.path, content)}
       onSave={() => undefined}
       onCursor={() => undefined}
@@ -236,6 +237,55 @@ describe("Save never writes text the file did not hold", () => {
     await save("a.ts");
     expect(writes()).toEqual([]);
     expect(latest?.active?.content).toBe("theirs\n");
+  });
+
+  it("writes nothing after taking their identical version and pressing Undo", async () => {
+    // The agent made the same edit: the text matches, but the file is newer.
+    daemon.files = { "a.ts": "base\n" };
+    const container = await mount();
+    await open("a.ts");
+    type(container, "X");
+    daemon.conflict = "base\nX";
+    await save("a.ts");
+    expect(latest?.state.conflict?.theirs).toBe("base\nX");
+    act(() => latest?.resolveConflictTakeTheirs());
+    await flush();
+    daemon.requests = [];
+    undoKey(container);
+    await save("a.ts");
+    expect(writes()).toEqual([]);
+    expect(latest?.active?.content).toBe("base\nX");
+  });
+
+  it("keeps unsaved edits when a search hit opens the same file", async () => {
+    daemon.files = { "a.ts": "one\ntwo\n" };
+    const container = await mount();
+    await open("a.ts");
+    type(container, "mine");
+    daemon.requests = [];
+    await act(async () => latest?.openFile("a.ts", 2));
+    await flush();
+    expect(daemon.requests.filter((request) => request.type === "fs_read")).toEqual([]);
+    expect(latest?.active?.content).toBe("one\ntwo\nmine");
+    expect(latest?.active?.revealLine).toBe(2);
+    expect(editorView(container).state.doc.toString()).toBe("one\ntwo\nmine");
+  });
+
+  it("keeps CRLF after a save with no line break and an Undo", async () => {
+    daemon.files = { "a.bat": "a\r\nb\r\n" };
+    const container = await mount();
+    await open("a.bat");
+    const view = editorView(container);
+    act(() => {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: "a" },
+        userEvent: "input.type",
+      });
+    });
+    await save("a.bat");
+    undoKey(container);
+    await save("a.bat");
+    expect(writes().map((request) => request.content)).toEqual(["a", "a\r\nb\r\n"]);
   });
 
   it("keeps CRLF when an edited CRLF file is saved", async () => {

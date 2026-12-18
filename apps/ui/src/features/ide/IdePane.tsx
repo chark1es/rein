@@ -471,6 +471,7 @@ export function IdePane() {
         documentKey={`${editorKeyPrefix}${active.path}`}
         snapshots={editorSnapshots.current}
         content={active.content}
+        revision={active.diskRevision}
         readOnly={readOnly}
         revealLine={active.revealLine}
         revealNonce={active.revealNonce}

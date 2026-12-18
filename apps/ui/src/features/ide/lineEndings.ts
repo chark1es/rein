@@ -12,8 +12,10 @@ export function normalizeLineEndings(text: string): string {
   return text.includes("\r") ? text.replace(/\r\n?/g, "\n") : text;
 }
 
+export type LineEnding = "\n" | "\r\n" | "\r";
+
 /** The line break used most often in `text`; a tie or no break at all is `\n`. */
-export function dominantLineEnding(text: string): "\n" | "\r\n" | "\r" {
+export function dominantLineEnding(text: string): LineEnding {
   let crlf = 0;
   let cr = 0;
   let lf = 0;
@@ -37,32 +39,32 @@ export function dominantLineEnding(text: string): "\n" | "\r\n" | "\r" {
 
 // The baseline is the same string for every keystroke in a tab, so its
 // normalised form is worth keeping rather than rebuilding per keystroke.
-let baselineCache: { source: string; normalized: string; ending: "\n" | "\r\n" | "\r" } | null =
-  null;
+let baselineCache: { source: string; normalized: string } | null = null;
 
-function baseline(source: string) {
+function normalizedBaseline(source: string): string {
   if (baselineCache?.source !== source) {
-    baselineCache = {
-      source,
-      normalized: normalizeLineEndings(source),
-      ending: dominantLineEnding(source),
-    };
+    baselineCache = { source, normalized: normalizeLineEndings(source) };
   }
-  return baselineCache;
+  return baselineCache.normalized;
 }
 
 /**
  * Maps the editor's LF text back onto the file's line endings.
  *
- * `original` is the text last read from or written to disk. When the editor
- * holds exactly that text, the file's own bytes come back, so a mixed-ending
- * file that is opened, or edited and undone, is never dirty. Otherwise every
- * line break takes the file's most common ending.
+ * `original` is the text last read from or written to disk, and `ending` the
+ * file's most common line ending when it was read. When the editor holds
+ * exactly `original`, the file's own bytes come back, so a mixed-ending file
+ * that is opened, or edited and undone, is never dirty. Otherwise every line
+ * break takes `ending`. The ending comes from the read, not from `original`:
+ * a CRLF file saved down to one line has no break left to tell, and an Undo
+ * after that must still write CRLF.
  */
-export function restoreLineEndings(editorText: string, original: string): string {
-  if (!original.includes("\r")) return editorText;
-  const base = baseline(original);
-  if (editorText === base.normalized) return original;
+export function restoreLineEndings(
+  editorText: string,
+  original: string,
+  ending: LineEnding,
+): string {
+  if (original.includes("\r") && editorText === normalizedBaseline(original)) return original;
   const text = normalizeLineEndings(editorText);
-  return base.ending === "\n" ? text : text.replace(/\n/g, base.ending);
+  return ending === "\n" ? text : text.replace(/\n/g, ending);
 }

@@ -18,23 +18,28 @@ describe("line endings", () => {
 
   it("gives back a CRLF file's own bytes when the editor text is unchanged", () => {
     const disk = "a\r\nb\r\n";
-    expect(restoreLineEndings("a\nb\n", disk)).toBe(disk);
+    expect(restoreLineEndings("a\nb\n", disk, "\r\n")).toBe(disk);
   });
 
   it("writes an edited CRLF file with CRLF on every line", () => {
-    expect(restoreLineEndings("a\nbX\nc\n", "a\r\nb\r\n")).toBe("a\r\nbX\r\nc\r\n");
+    expect(restoreLineEndings("a\nbX\nc\n", "a\r\nb\r\n", "\r\n")).toBe("a\r\nbX\r\nc\r\n");
   });
 
   it("gives back a mixed file's own bytes when nothing changed", () => {
     const disk = "a\r\nb\nc\r\n";
-    expect(restoreLineEndings("a\nb\nc\n", disk)).toBe(disk);
+    expect(restoreLineEndings("a\nb\nc\n", disk, "\r\n")).toBe(disk);
   });
 
   it("writes an edited mixed file with its most common ending", () => {
-    expect(restoreLineEndings("a\nb\nc!\n", "a\r\nb\nc\r\n")).toBe("a\r\nb\r\nc!\r\n");
+    expect(restoreLineEndings("a\nb\nc!\n", "a\r\nb\nc\r\n", "\r\n")).toBe("a\r\nb\r\nc!\r\n");
+  });
+
+  it("keeps the ending read from disk when the saved text has no line break", () => {
+    // A CRLF file saved down to one line, then the edit undone.
+    expect(restoreLineEndings("a\nb\n", "a", "\r\n")).toBe("a\r\nb\r\n");
   });
 
   it("leaves LF files exactly as the editor reports them", () => {
-    expect(restoreLineEndings("x\ny\n", "x\n")).toBe("x\ny\n");
+    expect(restoreLineEndings("x\ny\n", "x\n", "\n")).toBe("x\ny\n");
   });
 });

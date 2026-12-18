@@ -6,6 +6,7 @@ import type {
   FsDiff,
   FsDiffCommitList,
   FsDiffFiles,
+  FsFileContent,
   FsListing,
   FsSearchMatch,
   FsTurnChanges,
@@ -20,13 +21,14 @@ import { clientProto, toProtoError } from "@/lib/client/errors";
 import { retainWorkspaceWatch } from "@/lib/client/fsWatch";
 import { getClient } from "@/lib/store/appStore";
 import { conflictFromWrite, keepMineBaseEtag } from "./conflict";
-import { restoreLineEndings } from "./lineEndings";
+import { dominantLineEnding, restoreLineEndings } from "./lineEndings";
 import { againstForScope, chooseCommit, type DiffSource, firstDiffPath } from "./sources";
 import {
   activeTab,
   closeTab,
   type IdeTab,
   isDirty,
+  nextDiskRevision,
   openTab,
   reorderTabs,
   type TabState,
@@ -165,6 +167,28 @@ function initialState(): IdeState {
     agentChanges: null,
     agentLoading: false,
     agentError: null,
+  };
+}
+
+/**
+ * A tab's fields after a read from disk. Every read starts a new disk revision,
+ * so the editor drops undo history typed against the older file, and records
+ * the file's line ending for saves.
+ */
+function fromDisk(file: FsFileContent): Partial<IdeTab> {
+  const content = file.content ?? "";
+  return {
+    content,
+    savedContent: content,
+    diskRevision: nextDiskRevision(),
+    lineEnding: dominantLineEnding(content),
+    etag: file.etag,
+    encoding: file.encoding,
+    loading: false,
+    binary: file.binary,
+    truncated: file.truncated,
+    hint: file.hint,
+    error: null,
   };
 }
 
@@ -329,20 +353,12 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
           bytes_base64: false,
         });
         if (response.type !== "fs_file") return;
-        const file = response.file;
+        const loaded = fromDisk(response.file);
         setState((current) => ({
           ...current,
           external: omit(current.external, path),
           tabs: updateTab(current.tabs, path, {
-            content: file.content ?? "",
-            savedContent: file.content ?? "",
-            etag: file.etag,
-            encoding: file.encoding,
-            loading: false,
-            binary: file.binary,
-            truncated: file.truncated,
-            hint: file.hint,
-            error: null,
+            ...loaded,
             ...(line === null ? {} : { revealLine: line, revealNonce: Date.now() }),
           }),
         }));
@@ -361,9 +377,23 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
 
   const openFile = useCallback(
     (path: string, line: number | null = null) => {
+      // A tab with unsaved edits keeps them: reading the file again would
+      // replace the buffer. Only the cursor moves to the line asked for.
+      const existing = stateRef.current.tabs.tabs.find((entry) => entry.path === path);
+      if (existing && isDirty(existing)) {
+        setState((current) => ({
+          ...current,
+          tabs: updateTab(
+            openTab(current.tabs, path),
+            path,
+            line === null ? {} : { revealLine: line, revealNonce: Date.now() },
+          ),
+        }));
+        return;
+      }
       void readInto(path, line);
     },
-    [readInto],
+    [readInto, setState],
   );
 
   const activateTab = useCallback(
@@ -375,14 +405,16 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
 
   /**
    * Takes the editor's text for a tab. The editor only knows `\n`; the text
-   * goes back onto the file's own line endings, so opening a CRLF file is not
-   * an edit and saving one keeps CRLF.
+   * goes back onto the line ending the file had when it was read, so opening a
+   * CRLF file is not an edit and saving one keeps CRLF.
    */
   const setTabContent = useCallback(
     (path: string, content: string) => {
       setState((current) => {
         const tab = current.tabs.tabs.find((entry) => entry.path === path);
-        const restored = tab ? restoreLineEndings(content, tab.savedContent) : content;
+        const restored = tab
+          ? restoreLineEndings(content, tab.savedContent, tab.lineEnding)
+          : content;
         return {
           ...current,
           saveState: "idle",
@@ -531,6 +563,10 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
       tabs: updateTab(current.tabs, conflict.path, {
         content: conflict.theirs,
         savedContent: conflict.theirs,
+        // Their file replaces the buffer even when its text matches: the
+        // history before it was typed against the older file.
+        diskRevision: nextDiskRevision(),
+        lineEnding: dominantLineEnding(conflict.theirs),
         etag: conflict.currentEtag ?? null,
       }),
     }));
@@ -1363,19 +1399,10 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
           if (response.file.content === null && !response.file.binary && !response.file.truncated) {
             continue;
           }
+          const loaded = fromDisk(response.file);
           setState((current) => ({
             ...current,
-            tabs: updateTab(openTab(current.tabs, path), path, {
-              content: response.file.content ?? "",
-              savedContent: response.file.content ?? "",
-              etag: response.file.etag,
-              encoding: response.file.encoding,
-              loading: false,
-              binary: response.file.binary,
-              truncated: response.file.truncated,
-              hint: response.file.hint,
-              error: null,
-            }),
+            tabs: updateTab(openTab(current.tabs, path), path, loaded),
           }));
           return;
         } catch {

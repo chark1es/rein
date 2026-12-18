@@ -77,11 +77,13 @@ All notable changes to rein are recorded here. The format follows
 - **The IDE never saves the wrong text after Undo.** Each editor tab has its own undo history,
   and opening a file, a reload after an agent's edit, or **Take theirs** is no longer an undo step.
   Before, Undo could put another tab's file, an empty buffer or your older text into the tab, and
-  Save then wrote it to disk with no conflict prompt.
+  Save then wrote it to disk with no conflict prompt. This also holds when the agent's file has the
+  same text as yours. Opening a search hit in a tab with unsaved edits now keeps the edits instead
+  of reading the file again.
 - **Files keep their line endings in the IDE.** A CRLF file no longer shows as unsaved as soon as
-  it opens, saving it keeps CRLF instead of rewriting every line as LF, and an agent's edits to it
-  reload into the open tab again. A file with mixed endings is saved byte for byte until you
-  change it.
+  it opens, saving it keeps CRLF instead of rewriting every line as LF (even after you save it down
+  to one line and undo that), and an agent's edits to it reload into the open tab again. A file
+  with mixed endings is saved byte for byte until you change it.
 - **The model picker stays open after you choose a model.** You can adjust reasoning or speed
   right away, or try another model. If you choose several in quick succession, rein keeps your
   last choice and waits for the computer to accept it before applying your reasoning or speed

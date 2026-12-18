@@ -38,8 +38,15 @@ import { reinEditorTheme, reinHighlighting } from "./theme";
 
 export type CursorPosition = { line: number; column: number };
 
-/** One tab's document, selection, undo history and scroll position. */
-export type EditorSnapshot = { json: { doc: string }; scroll: StateEffect<unknown> };
+/**
+ * One tab's document, selection, undo history and scroll position, and the
+ * read from disk they were built on.
+ */
+export type EditorSnapshot = {
+  json: { doc: string };
+  scroll: StateEffect<unknown>;
+  revision: number;
+};
 
 /** Each tab's kept editor state, by `documentKey`. */
 export type EditorSnapshots = Map<string, EditorSnapshot>;
@@ -57,6 +64,12 @@ type CodeEditorProps = {
    */
   snapshots?: EditorSnapshots;
   content: string;
+  /**
+   * Which read from disk `content` comes from (the tab's `diskRevision`). A new
+   * one replaces the buffer with a fresh history even when the text is the
+   * same: the file it was typed against is gone. Defaults to 0.
+   */
+  revision?: number;
   readOnly: boolean;
   revealLine: number | null;
   revealNonce: number;
@@ -105,6 +118,7 @@ export function CodeEditor({
   documentKey,
   snapshots,
   content,
+  revision = 0,
   readOnly,
   revealLine,
   revealNonce,
@@ -126,6 +140,8 @@ export function CodeEditor({
   callbacks.current = { onChange, onSave, onCursor };
   const contentRef = useRef(content);
   contentRef.current = content;
+  const revisionRef = useRef(revision);
+  revisionRef.current = revision;
   const readOnlyRef = useRef(readOnly);
   readOnlyRef.current = readOnly;
   const pathRef = useRef(path);
@@ -137,11 +153,12 @@ export function CodeEditor({
   const snapshotsRef = useRef(snapshots ?? ownSnapshots.current);
   snapshotsRef.current = snapshots ?? ownSnapshots.current;
   /**
-   * The buffer on screen, and the texts the editor reported for it that the
-   * tab has not yet rendered back. A `content` among them is the editor's own
-   * echo, perhaps a keystroke behind, and never a reload.
+   * The buffer on screen, the read from disk it is built on, and the texts the
+   * editor reported for it that the tab has not yet rendered back. A `content`
+   * among them is the editor's own echo, perhaps a keystroke behind, and never
+   * a reload; a new revision clears them.
    */
-  const shown = useRef<{ key: string; reported: string[] } | null>(null);
+  const shown = useRef<{ key: string; revision: number; reported: string[] } | null>(null);
 
   const extensions = useCallback((): Extension[] => {
     const description = languageDescription(pathRef.current);
@@ -200,17 +217,19 @@ export function CodeEditor({
   }, []);
 
   /**
-   * The state to show for a buffer holding `doc`: the tab's kept state when it
-   * still holds exactly that text, else a fresh one with nothing to undo.
+   * The state to show for a buffer holding `doc` from read `diskRevision`: the
+   * tab's kept state when it was built on that same read and still holds
+   * exactly that text, else a fresh one with nothing to undo.
    */
   const stateFor = useCallback(
     (
       documentId: string,
       doc: string,
+      diskRevision: number,
     ): { state: EditorState; scroll: StateEffect<unknown> | null } => {
       const snapshot = snapshotsRef.current.get(documentId);
       snapshotsRef.current.delete(documentId);
-      if (snapshot && snapshot.json.doc === doc) {
+      if (snapshot && snapshot.revision === diskRevision && snapshot.json.doc === doc) {
         try {
           const state = EditorState.fromJSON(
             snapshot.json,
@@ -234,6 +253,7 @@ export function CodeEditor({
     snapshotsRef.current.set(current.key, {
       json: instance.state.toJSON({ history: historyField }),
       scroll: instance.scrollSnapshot(),
+      revision: current.revision,
     });
   }, []);
 
@@ -258,11 +278,13 @@ export function CodeEditor({
     const parent = host.current;
     if (!parent) return;
     const doc = normalizeLineEndings(contentRef.current);
-    const { state, scroll } = stateFor(keyRef.current, doc);
+    const { state, scroll } = stateFor(keyRef.current, doc, revisionRef.current);
     const instance = new EditorView({ state, parent });
     view.current = instance;
-    shown.current = { key: keyRef.current, reported: [] };
+    shown.current = { key: keyRef.current, revision: revisionRef.current, reported: [] };
     if (scroll) instance.dispatch({ effects: scroll });
+    // The status bar may still show the tab that was open before the skeleton.
+    callbacks.current.onCursor(cursorOf(state));
     applyLanguage(instance, keyRef.current, pathRef.current);
     return () => {
       keep(instance);
@@ -279,9 +301,9 @@ export function CodeEditor({
     if (!instance || shown.current?.key === key) return;
     keep(instance);
     const doc = normalizeLineEndings(contentRef.current);
-    const { state, scroll } = stateFor(key, doc);
+    const { state, scroll } = stateFor(key, doc, revisionRef.current);
     instance.setState(state);
-    shown.current = { key, reported: [] };
+    shown.current = { key, revision: revisionRef.current, reported: [] };
     if (scroll) instance.dispatch({ effects: scroll });
     callbacks.current.onCursor(cursorOf(state));
     applyLanguage(instance, key, pathRef.current);
@@ -289,21 +311,27 @@ export function CodeEditor({
 
   // New text for the same tab from outside the editor: a reload from disk or
   // "take theirs". It replaces the buffer with a fresh history, so Undo cannot
-  // walk back past it, and it is not reported as an edit.
+  // walk back past it, and it is not reported as an edit. A new disk revision
+  // always does, even with the same text: the history was typed against an
+  // older file, and Undo then Save would write it under the newer file's etag.
   useEffect(() => {
     const instance = view.current;
     const current = shown.current;
     if (!instance || !current) return;
     const doc = normalizeLineEndings(content);
-    const echo = current.reported.lastIndexOf(doc);
-    if (echo >= 0) {
-      current.reported.splice(0, echo + 1);
-      return;
+    const reloaded = current.revision !== revision;
+    if (!reloaded) {
+      const echo = current.reported.lastIndexOf(doc);
+      if (echo >= 0) {
+        current.reported.splice(0, echo + 1);
+        return;
+      }
+      if (doc === instance.state.doc.toString()) {
+        current.reported.length = 0;
+        return;
+      }
     }
-    if (doc === instance.state.doc.toString()) {
-      current.reported.length = 0;
-      return;
-    }
+    current.revision = revision;
     const scroll = instance.scrollSnapshot();
     const head = Math.min(instance.state.selection.main.head, doc.length);
     const state = EditorState.create({
@@ -315,7 +343,7 @@ export function CodeEditor({
     current.reported.length = 0;
     instance.dispatch({ effects: scroll });
     callbacks.current.onCursor(cursorOf(state));
-  }, [content, extensions]);
+  }, [content, revision, extensions]);
 
   useEffect(() => {
     view.current?.dispatch({

@@ -26,7 +26,9 @@ type Props = {
   content: string;
   documentKey?: string;
   snapshots?: EditorSnapshots;
+  revision?: number;
   onChange?: (content: string) => void;
+  onCursor?: (position: { line: number; column: number }) => void;
 };
 
 function editor(props: Props) {
@@ -35,13 +37,14 @@ function editor(props: Props) {
       path={props.path}
       {...(props.documentKey === undefined ? {} : { documentKey: props.documentKey })}
       {...(props.snapshots === undefined ? {} : { snapshots: props.snapshots })}
+      {...(props.revision === undefined ? {} : { revision: props.revision })}
       content={props.content}
       readOnly={false}
       revealLine={null}
       revealNonce={0}
       onChange={props.onChange ?? (() => undefined)}
       onSave={() => undefined}
-      onCursor={() => undefined}
+      onCursor={props.onCursor ?? (() => undefined)}
     />
   );
 }
@@ -169,6 +172,51 @@ describe("Undo never reaches past a load", () => {
     expect(onChange).not.toHaveBeenCalled();
   });
 
+  it("starts a new history when the file is read again with the same text", () => {
+    // The agent made the same edit the person did: the text matches, but the
+    // file on disk is a newer one, so nothing before the read may come back.
+    const onChange = vi.fn();
+    const { container, rerender } = render(
+      editor({ path: "a.ts", content: "base\n", revision: 1, onChange }),
+    );
+    type(container, "X");
+    rerender(editor({ path: "a.ts", content: "base\nX", revision: 1, onChange }));
+    onChange.mockClear();
+    rerender(editor({ path: "a.ts", content: "base\nX", revision: 2, onChange }));
+    undoKey(container);
+    expect(text(container)).toBe("base\nX");
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("drops a background tab's history when its file is read again", () => {
+    const snapshots: EditorSnapshots = new Map();
+    const onChange = vi.fn();
+    const { container, rerender } = render(
+      editor({ path: "a.ts", content: "base\n", revision: 1, snapshots, onChange }),
+    );
+    type(container, "X");
+    rerender(editor({ path: "a.ts", content: "base\nX", revision: 1, snapshots, onChange }));
+    rerender(editor({ path: "b.ts", content: "beta\n", revision: 1, snapshots, onChange }));
+    // a.ts is read again while b.ts is shown, and holds the same text.
+    rerender(editor({ path: "a.ts", content: "base\nX", revision: 2, snapshots, onChange }));
+    onChange.mockClear();
+    undoKey(container);
+    expect(text(container)).toBe("base\nX");
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it("shows a reload whose text matches an echo still waiting", () => {
+    const onChange = vi.fn();
+    const { container, rerender } = render(
+      editor({ path: "a.ts", content: "a", revision: 1, onChange }),
+    );
+    type(container, "b");
+    type(container, "c");
+    // The file is read again and holds exactly the first keystroke's text.
+    rerender(editor({ path: "a.ts", content: "ab", revision: 2, onChange }));
+    expect(text(container)).toBe("ab");
+  });
+
   it("does not treat its own late echo as a reload", () => {
     const onChange = vi.fn();
     const { container, rerender } = render(editor({ path: "a.ts", content: "a", onChange }));
@@ -180,6 +228,27 @@ describe("Undo never reaches past a load", () => {
     rerender(editor({ path: "a.ts", content: "abc", onChange }));
     undoKey(container);
     expect(text(container)).toBe("a");
+  });
+});
+
+describe("cursor", () => {
+  it("reports the cursor of the buffer it mounts with", () => {
+    const snapshots: EditorSnapshots = new Map();
+    const onCursor = vi.fn();
+    const first = render(editor({ path: "a.ts", content: "one\ntwo\n", snapshots, onCursor }));
+    expect(onCursor).toHaveBeenLastCalledWith({ line: 1, column: 1 });
+    const instance = view(first.container);
+    act(() => instance.dispatch({ selection: { anchor: 5 } }));
+    expect(onCursor).toHaveBeenLastCalledWith({ line: 2, column: 2 });
+    first.unmount();
+    // The other tab was at line 2; the editor mounts again for this one.
+    onCursor.mockClear();
+    const second = render(editor({ path: "b.ts", content: "beta\n", snapshots, onCursor }));
+    expect(onCursor).toHaveBeenLastCalledWith({ line: 1, column: 1 });
+    second.unmount();
+    // Back to a.ts: its kept selection comes back with it.
+    render(editor({ path: "a.ts", content: "one\ntwo\n", snapshots, onCursor }));
+    expect(onCursor).toHaveBeenLastCalledWith({ line: 2, column: 2 });
   });
 });
 

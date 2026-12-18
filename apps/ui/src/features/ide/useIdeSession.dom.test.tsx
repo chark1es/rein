@@ -1454,7 +1454,8 @@ describe("a file keeps its own line endings", () => {
     state.files["a.ts"] = content;
     await mount();
     await waitFor(() => tab("a.ts")?.loading === false);
-    // The editor echoes what it loaded, as it does on every open.
+    // The editor reports nothing on open; this guards a stray echo of the LF
+    // text it shows, which must not make the tab unsaved either.
     await act(async () => latest?.setTabContent("a.ts", editorText(content)));
   }
 
