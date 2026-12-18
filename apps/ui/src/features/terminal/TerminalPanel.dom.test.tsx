@@ -314,6 +314,15 @@ describe("TerminalPanel", () => {
     expect(tab.getAttribute("title")).toMatch(/^Terminal/);
   });
 
+  it("marks a closed shell on its named tab and clears the live indicator", async () => {
+    renderPanel();
+    const tab = await screen.findByRole("tab", { name: /cmd/ });
+    act(() => fakes.views.at(-1)?.onPhase?.("closed"));
+    expect(tab.querySelector(".q-danger")).toBeTruthy();
+    expect(tab.getAttribute("aria-description")).toBe("This terminal closed while you were away.");
+    expect(document.querySelector(".q-term-head .q-health")).toBeNull();
+  });
+
   it("names a tab that failed to open instead of leaving it as …", async () => {
     fakes.shells = null;
     fakes.failOpen = true;
