@@ -1414,7 +1414,14 @@ impl ClaudeStreamParser {
         // #10321); an `error_*` subtype is a failure whatever its flag says.
         let api_failed = frame.terminal_reason.as_deref() == Some("api_error");
         let status = frame.api_error_status;
+        // The session applies a pending Stop to the completion. A cancellation
+        // is not a diagnostic, even when the SDK includes an exception stack.
+        let aborted = matches!(
+            frame.terminal_reason.as_deref(),
+            Some("aborted_streaming" | "aborted_tools")
+        );
         let is_error = frame.is_error
+            || aborted
             || context_full
             || api_failed
             || matches!(status, Some(429 | 529))
@@ -1433,7 +1440,7 @@ impl ClaudeStreamParser {
             });
 
         let mut events = Vec::new();
-        if is_error {
+        if is_error && !aborted && !reports_cancellation(&frame) {
             // The result text, or for an error subtype (which has none) the
             // first entry of `errors[]` that is not a CLI diagnostic.
             let result_text = frame
@@ -2203,6 +2210,23 @@ where
     T: Default + Deserialize<'de>,
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn reports_cancellation(frame: &ResultFrame) -> bool {
+    frame
+        .result
+        .as_deref()
+        .into_iter()
+        .chain(frame.errors.iter().filter_map(Value::as_str))
+        .filter_map(|entry| entry.trim().lines().next())
+        .filter(|line| !line.starts_with("[ede_diagnostic]"))
+        .any(|line| {
+            let line = line.to_ascii_lowercase();
+            line.contains("interrupted")
+                || line.contains("cancelled")
+                || line.contains("canceled")
+                || line.contains("request was aborted")
+        })
 }
 
 /// The first entry of a result's `errors[]` a person can read: a string that

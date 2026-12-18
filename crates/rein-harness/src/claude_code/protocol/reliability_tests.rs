@@ -485,3 +485,23 @@ fn an_api_retry_is_recorded_and_raises_nothing() {
     parser.push_line(r#"{"type":"result","subtype":"success","is_error":false,"result":"ok"}"#);
     assert_eq!(parser.last_api_retry(), None);
 }
+
+/// Claude Agent SDK 0.2.111 (t3code message_steering/claude_transcript.ndjson).
+/// InterruptCarry owns the final status; the parser must not publish a failure row.
+#[test]
+fn aborted_turns_do_not_publish_errors() {
+    for line in [
+        r#"{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_streaming","result":null,"errors":["[ede_diagnostic] result_type=user …","Error: Request was aborted.\n    at vn8 (/…/cli.js:5550:1432)\n …"]}"#,
+        r#"{"type":"result","subtype":"error_during_execution","terminal_reason":"aborted_tools","errors":["tool stopped"]}"#,
+        r#"{"type":"result","is_error":true,"errors":["Error: Operation cancelled by user"]}"#,
+        r#"{"type":"result","is_error":true,"errors":["Request interrupted"]}"#,
+        r#"{"type":"result","is_error":true,"result":"[Request interrupted by user]"}"#,
+    ] {
+        let events = turn_parser().push_line(line);
+        assert_eq!(statuses(&events), [TurnStatus::Failed]);
+        assert!(errors(&events).is_empty(), "{events:?}");
+    }
+    let events = turn_parser()
+        .push_line(r#"{"type":"result","is_error":true,"errors":["Failed to cancel task"]}"#);
+    assert_eq!(errors(&events), [("Failed to cancel task", true)]);
+}
