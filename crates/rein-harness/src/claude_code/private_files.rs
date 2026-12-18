@@ -12,8 +12,11 @@
 //! shared temp folder are swept the same way, but only files this user owns.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
+
+#[cfg(windows)]
+mod windows;
 
 /// The file name every MCP config starts with.
 pub(super) const MCP_PREFIX: &str = "rein-claude-mcp-";
@@ -22,28 +25,24 @@ const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 /// How often a session start sweeps.
 const SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
 
-/// The private folder, or the system temp folder when it cannot be made
-/// safely (another user owns that name): the config is still `0600` there.
-pub(super) fn private_dir() -> PathBuf {
-    static DIR: OnceLock<PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let base = std::env::temp_dir();
-        private_dir_in(&base).unwrap_or_else(|| {
-            tracing::warn!(
-                target: "rein_harness::claude",
-                "rein's private temp folder is not usable; the MCP config goes to the system temp folder"
-            );
-            base
-        })
-    })
-    .clone()
+/// Unix temp files are created with mode 0600 even if the private folder
+/// is unavailable. On Windows the file inherits its ACL, so fail closed.
+pub(super) fn private_dir() -> std::io::Result<PathBuf> {
+    let base = std::env::temp_dir();
+    if let Some(dir) = private_dir_in(&base) {
+        return Ok(dir);
+    }
+    #[cfg(unix)]
+    return Ok(base);
+    #[cfg(not(unix))]
+    Err(std::io::Error::other("no private Claude config folder"))
 }
 
 /// Makes (or checks) the private folder under `base`.
 ///
 /// On Unix it must be a real folder, not a link, owned by this user; a folder
 /// of ours that others can read is narrowed to `0700`. Anything else is
-/// refused. On Windows the user's temp folder is already private.
+/// refused. On Windows require ownership and protect the folder's access list.
 pub(super) fn private_dir_in(base: &Path) -> Option<PathBuf> {
     let dir = base.join(dir_name());
     #[cfg(unix)]
@@ -65,6 +64,8 @@ pub(super) fn private_dir_in(base: &Path) -> Option<PathBuf> {
     #[cfg(not(unix))]
     {
         std::fs::create_dir_all(&dir).ok()?;
+        #[cfg(windows)]
+        windows::restrict_directory(&dir)?;
         if !std::fs::symlink_metadata(&dir).ok()?.file_type().is_dir() {
             return None;
         }
@@ -101,12 +102,9 @@ pub(super) fn sweep_if_due() {
     }
     let sweep = || {
         let now = SystemTime::now();
-        let private = private_dir();
-        let mut removed = sweep_stale(&private, now);
         let shared = std::env::temp_dir();
-        if shared != private {
-            removed += sweep_stale(&shared, now);
-        }
+        let removed = private_dir_in(&shared).map_or(0, |dir| sweep_stale(&dir, now))
+            + sweep_stale(&shared, now);
         if removed > 0 {
             tracing::info!(
                 target: "rein_harness::claude",
@@ -124,7 +122,7 @@ pub(super) fn sweep_if_due() {
 }
 
 /// Removes the MCP configs in `dir` that are older than [`STALE_AFTER`]:
-/// regular files only (never a link), named like rein's, and on Unix owned by
+/// regular files only (never a link), named like rein's, and owned by
 /// this user. Returns how many it removed.
 pub(super) fn sweep_stale(dir: &Path, now: SystemTime) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -152,6 +150,10 @@ pub(super) fn sweep_stale(dir: &Path, now: SystemTime) -> usize {
             if meta.uid() != effective_uid() {
                 continue;
             }
+        }
+        #[cfg(windows)]
+        if !windows::owned_file(&path) {
+            continue;
         }
         let stale = meta
             .modified()

@@ -1826,7 +1826,12 @@ fn write_mcp_config(
     let mut file = tempfile::Builder::new()
         .prefix(private_files::MCP_PREFIX)
         .suffix(".json")
-        .tempfile_in(private_files::private_dir())
+        .tempfile_in(
+            private_files::private_dir().map_err(|error| HarnessError::Spawn {
+                harness: HarnessKind::ClaudeCode,
+                message: error.to_string(),
+            })?,
+        )
         .map_err(|error| HarnessError::Spawn {
             harness: HarnessKind::ClaudeCode,
             message: format!("failed to create the MCP config temp file: {error}"),

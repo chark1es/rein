@@ -177,7 +177,7 @@ fn the_mcp_config_is_written_to_rein_s_private_folder() {
     let token = format!("tok-{}", std::process::id());
     let file = write_mcp_config("http://127.0.0.1:1/mcp", Some(&token)).expect("config");
     let folder = file.path().parent().expect("parent").to_path_buf();
-    assert_eq!(folder, private_files::private_dir());
+    assert_eq!(folder, private_files::private_dir().unwrap());
     assert!(
         folder
             .file_name()
