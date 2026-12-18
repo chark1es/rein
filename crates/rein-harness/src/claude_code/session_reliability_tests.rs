@@ -190,3 +190,24 @@ fn the_mcp_config_is_written_to_rein_s_private_folder() {
         assert_eq!(mode & 0o777, 0o600);
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn clean_exit_after_init_ends_the_stream_without_a_failure() {
+    let workspace = tempfile::tempdir().unwrap();
+    let install = stray_cli(
+        workspace.path(),
+        r#"echo '{"type":"system","subtype":"init","session_id":"s"}'
+exit 0"#,
+    );
+    let mut session = ClaudeCodeHarness::with_install(install)
+        .start_session(spec(workspace.path(), None))
+        .await
+        .unwrap();
+    let events = drain(&mut session).await;
+    assert!(
+        matches!(events.as_slice(), [HarnessEvent::SessionStarted { .. }]),
+        "{events:?}"
+    );
+    session.shutdown().await.unwrap();
+}
