@@ -84,6 +84,7 @@ describe("the phone approval sheet without its code", () => {
     );
     await flush();
     expect(document.querySelector("[data-plain-approval]")).not.toBeNull();
+    expect(screen.getByRole("dialog", { name: "Approval request" })).toBeTruthy();
     expect(screen.getByText(/host_atlas/)).toBeTruthy();
     expect(screen.getByText(/\/home\/you\/site/)).toBeTruthy();
     expect(screen.getByText("npm run deploy")).toBeTruthy();

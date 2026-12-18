@@ -512,9 +512,11 @@ export function PhoneApprovalSheet({
 }: ComponentProps<typeof phoneApprovalSheet.current> & {
   fallbackBody?: (retry: () => void, retrying: boolean) => ReactNode;
 }) {
+  const { t } = useTranslation("thread");
   return (
     <LazyTransientOverlay
       pane={phoneApprovalSheet}
+      title={t("approval.label")}
       props={props}
       onClose={props.onClose}
       fallbackBody={fallbackBody}

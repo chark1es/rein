@@ -60,7 +60,7 @@ export function PlanBody(props: ComponentProps<typeof planBody.Component>) {
 export function RetryRow({ retry }: { retry: () => void }) {
   const { t } = useTranslation(["thread", "common"]);
   return (
-    <div className="q-ask-sub" data-answer-fallback>
+    <div className="flex items-center justify-between gap-2" data-answer-fallback>
       <span className="q-faint" style={{ fontSize: 12 }}>
         {t("approval.plainForm")}
       </span>
