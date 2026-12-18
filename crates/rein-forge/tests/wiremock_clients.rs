@@ -162,6 +162,7 @@ async fn github_reads_rest_and_graphql_into_normalised_types() {
         .and(path("/api/v3/repos/acme/widget/commits/abc123/status"))
         .respond_with(json_body(json!({
             "state": "failure",
+            "total_count": 1,
             "statuses": [{
                 "context": "ci/lint",
                 "state": "failure",

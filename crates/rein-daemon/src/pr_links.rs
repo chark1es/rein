@@ -5819,16 +5819,16 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/api/v3/repos/acme/widget/commits/sha-1/check-runs"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({"check_runs": []})),
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"total_count": 0, "check_runs": []})),
             )
             .mount(&server)
             .await;
         Mock::given(method("GET"))
             .and(path("/api/v3/repos/acme/widget/commits/sha-1/status"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"state": "success", "statuses": []})),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"state": "success", "total_count": 0, "statuses": []}),
+            ))
             .mount(&server)
             .await;
 

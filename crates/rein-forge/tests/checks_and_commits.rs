@@ -62,7 +62,10 @@ async fn github_server(protection: ResponseTemplate, rules: ResponseTemplate) ->
         .and(path(format!(
             "{base}/commits/9f2c1d0e8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d/status"
         )))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"statuses": []})))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"total_count": 0, "statuses": []})),
+        )
         .mount(&server)
         .await;
     Mock::given(method("GET"))

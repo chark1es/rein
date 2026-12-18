@@ -30,8 +30,13 @@ use crate::http::{ForgeHttp, auth_header, next_link};
 use crate::remote::{api_base_url, validate_base_url};
 use crate::{Forge, ForgeViewer, PrPage};
 
-/// Check-run pages read per commit (100 runs each).
-const CHECK_RUN_PAGES: usize = 10;
+/// Pages per check source and commit (100 rows each).
+const CHECK_PAGES: usize = 10;
+
+enum CheckSource {
+    Runs,
+    Statuses,
+}
 
 /// GitHub REST and GraphQL client.
 pub struct GitHubClient {
@@ -306,33 +311,46 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
         Ok(Some(names))
     }
 
-    /// Every check run on a commit, following pages until `total_count`.
-    /// Any failed page fails the read: a partial list is not an answer. A 404
-    /// for the first page (the commit is gone after a force-push) is no runs,
-    /// as it is for the combined status.
-    async fn check_runs(&self, base: &str, sha: &str) -> Result<Vec<Value>> {
-        let mut runs = Vec::new();
-        for page in 1..=CHECK_RUN_PAGES {
-            let value = match self
-                .get_json(&format!(
-                    "{base}/commits/{sha}/check-runs?per_page=100&page={page}"
-                ))
-                .await
-            {
+    /// Both commit APIs return a total_count. Never accept a truncated
+    /// page or a changing total as evidence that a commit passed.
+    async fn check_pages(&self, commit: &str, source: CheckSource) -> Result<Vec<Value>> {
+        let (endpoint, key) = match source {
+            CheckSource::Runs => ("check-runs", "check_runs"),
+            CheckSource::Statuses => ("status", "statuses"),
+        };
+        let mut rows = Vec::new();
+        let mut expected = None;
+        for page in 1..=CHECK_PAGES {
+            let url = format!("{commit}/{endpoint}?per_page=100&page={page}");
+            let value = match self.get_json(&url).await {
                 Ok(value) => value,
-                Err(ForgeError::NotFound(_)) if page == 1 => break,
+                // A commit can have no combined status. A missing check-runs
+                // endpoint or later page leaves the state unknown.
+                Err(ForgeError::NotFound(_))
+                    if page == 1 && matches!(source, CheckSource::Statuses) =>
+                {
+                    return Ok(rows);
+                }
                 Err(error) => return Err(error),
             };
-            let batch = value["check_runs"].as_array().ok_or_else(|| {
-                ForgeError::Parse("GitHub returned no check_runs collection".into())
-            })?;
-            runs.extend(batch.iter().cloned());
-            let total = value["total_count"].as_u64().unwrap_or(0) as usize;
-            if batch.is_empty() || runs.len() >= total {
+            let total = value["total_count"]
+                .as_u64()
+                .ok_or_else(|| ForgeError::Parse(format!("GitHub returned no {key} count")))?;
+            let batch = value[key]
+                .as_array()
+                .ok_or_else(|| ForgeError::Parse(format!("GitHub returned no {key} collection")))?;
+            if *expected.get_or_insert(total) != total {
+                break;
+            }
+            rows.extend(batch.iter().cloned());
+            if rows.len() as u64 == total {
+                return Ok(rows);
+            }
+            if batch.len() != 100 || rows.len() as u64 > total {
                 break;
             }
         }
-        Ok(runs)
+        Err(ForgeError::Parse(format!("incomplete GitHub {key} list")))
     }
 
     /// Drops cancelled check runs that a newer pull-request run of the same
@@ -633,22 +651,16 @@ impl Forge for GitHubClient {
         // Both sources must be read in full. A rate-limited or failed
         // check-runs read next to a green commit status would otherwise look
         // like a complete, passing list while CI is still running.
-        let runs = self.check_runs(&base, &sha).await?;
+        let commit = format!("{base}/commits/{sha}");
+        let runs = self.check_pages(&commit, CheckSource::Runs).await?;
+        let statuses = self.check_pages(&commit, CheckSource::Statuses).await?;
         let mut checks: Vec<ForgeCheck> = runs.iter().map(map_check_run).collect();
-        let statuses = match self.get_json(&format!("{base}/commits/{sha}/status")).await {
-            Ok(value) => value,
-            // No combined status for this commit: nothing posted one.
-            Err(ForgeError::NotFound(_)) => Value::Null,
-            Err(error) => return Err(error),
-        };
-        if let Some(contexts) = statuses["statuses"].as_array() {
-            for context in contexts {
-                let name = text(context, "context");
-                if checks.iter().any(|check| check.name == name) {
-                    continue;
-                }
-                checks.push(map_status_context(context));
+        for context in &statuses {
+            let name = text(context, "context");
+            if checks.iter().any(|check| check.name == name) {
+                continue;
             }
+            checks.push(map_status_context(context));
         }
         if let Some(base_ref) = pr["base"]["ref"].as_str()
             && let Some(required) = self.required_contexts(repo, base_ref).await?

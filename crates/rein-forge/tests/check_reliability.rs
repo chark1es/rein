@@ -167,7 +167,7 @@ async fn github_required_check_that_has_not_reported_keeps_the_pr_pending() {
     ]});
     let server = github_server(
         ResponseTemplate::new(200).set_body_json(runs),
-        ok(r#"{"statuses": []}"#),
+        ok(r#"{"total_count": 0, "statuses": []}"#),
     )
     .await;
     mount_get(
@@ -194,7 +194,11 @@ async fn github_required_check_that_has_not_reported_keeps_the_pr_pending() {
 
 #[tokio::test]
 async fn github_drops_cancelled_runs_a_newer_pull_request_run_replaced() {
-    let server = github_server(ok(GH_RUNS_SUPERSEDED), ok(r#"{"statuses": []}"#)).await;
+    let server = github_server(
+        ok(GH_RUNS_SUPERSEDED),
+        ok(r#"{"total_count": 0, "statuses": []}"#),
+    )
+    .await;
     Mock::given(method("GET"))
         .and(path(format!("{GH_BASE}/actions/runs")))
         .and(query_param("head_sha", GH_SHA))
@@ -217,7 +221,7 @@ async fn github_drops_cancelled_runs_a_newer_pull_request_run_replaced() {
     runs["total_count"] = json!(3);
     let server = github_server(
         ResponseTemplate::new(200).set_body_json(runs),
-        ok(r#"{"statuses": []}"#),
+        ok(r#"{"total_count": 0, "statuses": []}"#),
     )
     .await;
     mount_get(
@@ -237,7 +241,11 @@ async fn github_drops_cancelled_runs_a_newer_pull_request_run_replaced() {
 
 #[tokio::test]
 async fn github_keeps_cancelled_runs_when_the_workflow_runs_cannot_be_read() {
-    let server = github_server(ok(GH_RUNS_SUPERSEDED), ok(r#"{"statuses": []}"#)).await;
+    let server = github_server(
+        ok(GH_RUNS_SUPERSEDED),
+        ok(r#"{"total_count": 0, "statuses": []}"#),
+    )
+    .await;
     mount_get(
         &server,
         format!("{GH_BASE}/actions/runs"),
@@ -254,7 +262,7 @@ async fn github_keeps_cancelled_runs_when_the_workflow_runs_cannot_be_read() {
 
 #[tokio::test]
 async fn github_does_not_read_workflow_runs_without_a_cancelled_check() {
-    let server = github_server(ok(GH_RUNS), ok(r#"{"statuses": []}"#)).await;
+    let server = github_server(ok(GH_RUNS), ok(r#"{"total_count": 0, "statuses": []}"#)).await;
     Mock::given(method("GET"))
         .and(path(format!("{GH_BASE}/actions/runs")))
         .respond_with(ok(GH_WORKFLOW_RUNS))
