@@ -1215,6 +1215,7 @@ async fn send_auto_answer(stdin: &mpsc::WeakSender<Vec<u8>>, answer: &serde_json
     sender.send_timeout(bytes, CONTROL_TIMEOUT).await.is_ok()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_stdout_reader(
     mut lines: crate::worker_lines::Lines<tokio::process::ChildStdout>,
     mut parser: ClaudeStreamParser,
