@@ -29,7 +29,7 @@
 //! between before it looks for processes. So a spawn can never slip in after
 //! a stop has looked: it is either seen by the stop, or stops itself.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -325,6 +325,41 @@ pub fn after_exit(code: Option<i32>) -> AfterExit {
     match code {
         Some(INCOMPATIBLE_DATA_EXIT_CODE) => AfterExit::Fail(DaemonFailure::NewerData),
         _ => AfterExit::Restart,
+    }
+}
+
+/// Lets one supervisor at a time start the sidecar again (ADR-220).
+///
+/// An exit that arrives while a supervisor runs is left to it. That supervisor
+/// must then not stop just because its own start answered: the exit may have
+/// come between the answer and the release, so [`RestartGuard::finish_after_ready`]
+/// looks once more, after releasing.
+#[derive(Debug, Default)]
+pub struct RestartGuard(AtomicBool);
+
+impl RestartGuard {
+    /// Whether the caller is now the one supervisor.
+    pub fn try_begin(&self) -> bool {
+        !self.0.swap(true, Ordering::SeqCst)
+    }
+
+    /// Releases the guard after the supervisor gave up.
+    pub fn end(&self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+
+    /// Releases the guard after the daemon answered; `true` when the caller
+    /// must go on: `own_exited` says the sidecar exited meanwhile (its exit
+    /// found the guard held), and no other supervisor took it since.
+    pub fn finish_after_ready(&self, own_exited: impl FnOnce() -> bool) -> bool {
+        self.end();
+        own_exited() && self.try_begin()
+    }
+
+    /// Whether a supervisor is running.
+    #[cfg(test)]
+    fn is_held(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
     }
 }
 
@@ -1326,5 +1361,40 @@ mod tests {
         assert!(unwound.is_err());
         assert!(gate.close(Instant::now()));
         assert_eq!(gate.spawn_if_allowed(&quitting, || 1, |n, _| n), Some(1));
+    }
+
+    #[test]
+    fn one_supervisor_at_a_time() {
+        let guard = RestartGuard::default();
+        assert!(guard.try_begin());
+        assert!(!guard.try_begin(), "an exit during a run is left to it");
+        guard.end();
+        assert!(!guard.is_held());
+        assert!(guard.try_begin(), "a later exit starts a new one");
+    }
+
+    #[test]
+    fn an_exit_between_the_answer_and_the_release_is_not_lost() {
+        let guard = RestartGuard::default();
+        assert!(guard.try_begin());
+        // The sidecar answered and nothing exited: the run ends.
+        assert!(!guard.finish_after_ready(|| false));
+        assert!(!guard.is_held());
+
+        // The sidecar answered, then exited while the guard was still held
+        // (its exit was dropped): the same run goes on and keeps the guard.
+        assert!(guard.try_begin());
+        assert!(guard.finish_after_ready(|| true));
+        assert!(guard.is_held());
+
+        // Another supervisor took over after the release: this one stops.
+        let guard = RestartGuard::default();
+        assert!(guard.try_begin());
+        let other = &guard;
+        assert!(!guard.finish_after_ready(|| {
+            assert!(other.try_begin(), "a new exit began a supervisor");
+            true
+        }));
+        assert!(guard.is_held(), "held by the other supervisor");
     }
 }

@@ -27,7 +27,8 @@ use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use crate::diagnostics;
 use crate::leftovers;
 use crate::lifecycle::{
-    self, AfterExit, DaemonFailure, NotStarted, Quitting, Settle, SpawnAttempts, SpawnGate,
+    self, AfterExit, DaemonFailure, NotStarted, Quitting, RestartGuard, Settle, SpawnAttempts,
+    SpawnGate,
 };
 use crate::platform;
 use crate::shutdown::{self, StopOutcome, StopReport, StopTarget, UpdateStopError};
@@ -44,10 +45,14 @@ const START_POLL_STEPS_MS: [u64; 4] = [15, 30, 50, 100];
 /// again: a quit or a logout that is ending the daemon first gets to say so.
 const RESTART_DELAY: Duration = Duration::from_millis(500);
 
-/// How long a sidecar start waits for the login shell's environment the
-/// first time. A slower shell is not waited for: that start goes without it,
-/// and every later one (a restart) has it.
-const LOGIN_ENV_WAIT: Duration = Duration::from_millis(1500);
+/// How long a sidecar start waits for the login shell's environment: the
+/// read's own deadline and a little more, so a slow rc file (oh-my-zsh, nvm,
+/// a cold login) is waited for rather than leaving this daemon without
+/// `PATH`, CA or locale for its whole life. The read starts at bootstrap, so
+/// only a shell slower than the takeover checks adds to the first start; a
+/// later start (a restart) has the result at once.
+const LOGIN_ENV_WAIT: Duration =
+    rein_shell_env::DEFAULT_TIMEOUT.saturating_add(Duration::from_millis(500));
 
 /// The view's event for the local daemon's state (ADR-220).
 pub const EVENT_DAEMON_STATE: &str = "rein://daemon-state";
@@ -102,9 +107,9 @@ pub struct DaemonState {
     ready_notify: Arc<tokio::sync::Notify>,
     /// Bound port announced by the latest `ToShell::Ready` from our sidecar.
     ready_port: Mutex<Option<u16>>,
-    /// Set while a supervisor task is starting the sidecar again; one at a
+    /// Held while a supervisor task is starting the sidecar again; one at a
     /// time (ADR-220).
-    restarting: AtomicBool,
+    restarting: RestartGuard,
     /// Why the local daemon cannot run, once an exit said so.
     failure: Mutex<Option<DaemonFailure>>,
     /// The login shell's variables for the sidecar (ADR-220).
@@ -116,9 +121,9 @@ pub struct DaemonState {
 #[derive(Default)]
 struct LoginEnv {
     started: AtomicBool,
-    /// `Some` once the shell answered or gave up; empty when it gave nothing.
-    vars: Mutex<Option<Vec<(String, String)>>>,
-    done: std::sync::Condvar,
+    /// Finished once the shell answered or gave up; empty when it gave
+    /// nothing.
+    vars: rein_shell_env::Pending,
 }
 
 impl LoginEnv {
@@ -167,32 +172,18 @@ impl LoginEnv {
     }
 
     fn finish(&self, vars: Vec<(String, String)>) {
-        *lock(&self.vars) = Some(vars);
-        self.done.notify_all();
+        self.vars.finish(vars);
     }
 
     /// The variables, waiting up to `bound` for the shell to answer.
-    /// Synchronous: sidecar starts run off the async workers.
+    /// Synchronous: call it off the async workers.
     fn wait(&self, bound: Duration) -> Vec<(String, String)> {
-        let deadline = Instant::now() + bound;
-        let mut vars = lock(&self.vars);
-        loop {
-            if let Some(vars) = vars.as_ref() {
-                return vars.clone();
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                diagnostics::info(
-                    "the login shell is still answering; this reind start goes without it",
-                );
-                return Vec::new();
-            }
-            vars = self
-                .done
-                .wait_timeout(vars, left)
-                .map(|(guard, _)| guard)
-                .unwrap_or_else(|poisoned| poisoned.into_inner().0);
-        }
+        self.vars.wait(bound).unwrap_or_else(|| {
+            diagnostics::info(
+                "the login shell is still answering; this reind start goes without it",
+            );
+            Vec::new()
+        })
     }
 }
 
@@ -576,7 +567,7 @@ pub async fn wsl_endpoints(app: &AppHandle, activate: Option<&str>) -> Vec<Daemo
 /// connection state.
 pub async fn bootstrap(app: AppHandle) {
     // Overlaps with the takeover checks below; the first start waits for it
-    // only briefly (ADR-220).
+    // (at most its own deadline, ADR-220).
     app.state::<DaemonState>().login_env.start();
     let endpoint = local_endpoint(&app).await;
     diagnostics::info(&format!(
@@ -700,7 +691,7 @@ fn schedule_restart(app: &AppHandle) {
     if lock(&state.spawn_attempts).is_blocked() || !app.state::<Quitting>().may_spawn_sidecar() {
         return;
     }
-    if state.restarting.swap(true, Ordering::SeqCst) {
+    if !state.restarting.try_begin() {
         return;
     }
     let app = app.clone();
@@ -727,18 +718,15 @@ fn schedule_restart(app: &AppHandle) {
                 }
             }
             if ensure_local_inline(&app).await {
-                state.restarting.store(false, Ordering::SeqCst);
-                // An exit between the answer and the flag found the flag
-                // still set and left it to this task: look once more.
-                if state.own_exited() && !state.restarting.swap(true, Ordering::SeqCst) {
+                // An exit between the answer and the release found the guard
+                // still held and left it to this task: look once more.
+                if state.restarting.finish_after_ready(|| state.own_exited()) {
                     continue;
                 }
                 return;
             }
         }
-        app.state::<DaemonState>()
-            .restarting
-            .store(false, Ordering::SeqCst);
+        app.state::<DaemonState>().restarting.end();
     });
 }
 
@@ -1097,6 +1085,10 @@ async fn launch_local(app: &AppHandle) -> Option<Launch> {
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = handle.state::<DaemonState>();
+        // Before the gate, so a stop never waits behind a slow login shell;
+        // the start below reads the result without waiting (ADR-220).
+        state.login_env.start();
+        let login_env = state.login_env.wait(LOGIN_ENV_WAIT);
         let quitting = handle.state::<Quitting>();
         lifecycle::launch_if_due(
             &state.spawn_gate,
@@ -1107,7 +1099,7 @@ async fn launch_local(app: &AppHandle) -> Option<Launch> {
                     .as_ref()
                     .is_some_and(|sidecar| !sidecar.has_exited())
             },
-            || spawn_local(&handle),
+            || spawn_local(&handle, login_env),
             |spawned, settle| settle_local(&state, spawned, settle),
         )
     })
@@ -1198,7 +1190,7 @@ fn settle_local(
 ///
 /// Synchronous, and does not register the child: the caller settles it
 /// under the spawn gate.
-fn spawn_local(app: &AppHandle) -> Result<Sidecar, String> {
+fn spawn_local(app: &AppHandle, login_env: Vec<(String, String)>) -> Result<Sidecar, String> {
     *lock(&app.state::<DaemonState>().ready_port) = None;
     let shell = app.shell();
     let sidecar = shell
@@ -1209,13 +1201,9 @@ fn spawn_local(app: &AppHandle) -> Result<Sidecar, String> {
     // daemon reads this shell's lines on stdin and writes its own, prefixed,
     // on stdout. A daemon too old to know the variable ignores it.
     let (control_key, control_value) = crate::control::CONTROL_ENV;
-    // PATH, locale, CA and agent-socket variables from the login shell: an
-    // app opened from the Dock or a launcher has none of them (ADR-220).
-    let login_env = {
-        let state = app.state::<DaemonState>();
-        state.login_env.start();
-        state.login_env.wait(LOGIN_ENV_WAIT)
-    };
+    // `login_env`: PATH, locale, CA and agent-socket variables from the
+    // login shell; an app opened from the Dock or a launcher has none of
+    // them (ADR-220).
     let (receiver, mut child) = match sidecar
         .args(["serve"])
         .envs(login_env.clone())
