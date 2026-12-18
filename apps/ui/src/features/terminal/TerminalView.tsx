@@ -188,11 +188,7 @@ export function TerminalView({
       <div className="relative min-h-0 flex-1">
         <div
           ref={surfaceRef}
-          className={cn(
-            "terminal-surface absolute inset-0 motion-safe:transition-opacity",
-            // Read-only until it is live again.
-            (showReconnecting || showClosed) && "opacity-60",
-          )}
+          className="terminal-surface absolute inset-0"
           role="application"
           aria-label={t("terminal.session")}
         />

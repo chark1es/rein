@@ -563,8 +563,8 @@ terminal gives jobs time to clean up on Unix, then ends the managed process tree
 sampling, a process that detaches before observation can survive. Disconnect the
 viewer to leave the terminal running.
 
-**Terminals across a reconnect.** When the connection drops, an open terminal keeps its screen,
-dims, and shows a quiet "Reconnecting" line; typing is paused. When a new connection is up, the
+**Terminals across a reconnect.** When the connection drops, an open terminal keeps its screen
+and shows a quiet "Reconnecting" line under it; typing is paused. When a new connection is up, the
 view attaches to the same terminal again with its current size and redraws from the computer's
 screen, so nothing typed in the meantime goes to a dead viewer. A terminal that ended while the
 view was away is shown as closed and is never replaced by a new shell. A secure session that kept
