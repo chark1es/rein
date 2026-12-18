@@ -237,6 +237,13 @@ impl ConnectSignIn {
         }
     }
 
+    /// Waits up to `wait` for a token refresh in flight to store the
+    /// rotated tokens, so stopping the daemon does not lose them
+    /// ([`ConnectClient::settle_refresh`]).
+    pub async fn settle_refresh(&self, wait: std::time::Duration) {
+        self.client.settle_refresh(wait).await;
+    }
+
     /// Stops the sign-in in progress, if any. Its grant expires unused.
     ///
     /// It takes the commit lock, so it waits for a commit in flight and then
