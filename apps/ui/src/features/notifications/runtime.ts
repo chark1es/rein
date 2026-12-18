@@ -88,6 +88,7 @@ type NotificationSource = {
   journalId: string | null;
   status: ConnectionStatus;
   lastSyncAt: number | null;
+  cached?: boolean;
 };
 
 /** The bits of remote state the notifier reads. */
@@ -203,7 +204,7 @@ export class NotificationRuntime {
       journalId: string | null;
       online: boolean;
       resumed: boolean;
-      awaitingList: boolean;
+      awaitingList: "seed" | "resume" | null;
       lastSyncAt: number | null;
     }
   >();
@@ -223,7 +224,7 @@ export class NotificationRuntime {
     this.started = true;
 
     this.seedListed();
-    this.updateSessions();
+    this.updateSessions(true);
 
     this.deps.channel.onClick((threadId) => {
       if (threadId) this.deps.openThread?.(threadId);
@@ -703,7 +704,7 @@ export class NotificationRuntime {
   }
 
   /** The hello publishes online before this computer's replay is delivered. */
-  private updateSessions(): void {
+  private updateSessions(starting = false): void {
     const gone = new Set(this.sessions.keys());
     for (const source of this.deps.sources()) {
       const { key, journalId, status, lastSyncAt } = source;
@@ -719,7 +720,8 @@ export class NotificationRuntime {
           journalId,
           online: true,
           resumed: false,
-          awaitingList: true,
+          // A watcher mounted on an already live list has its baseline.
+          awaitingList: starting && lastSyncAt !== null && !source.cached ? null : "seed",
           lastSyncAt,
         });
         continue;
@@ -727,14 +729,18 @@ export class NotificationRuntime {
       if (!session.online) {
         session.online = true;
         session.resumed = true;
-        session.awaitingList = true;
+        session.awaitingList ??= "resume";
       }
-      if (session.awaitingList && lastSyncAt !== null && session.lastSyncAt !== lastSyncAt) {
-        session.awaitingList = false;
+      if (
+        session.awaitingList &&
+        !source.cached &&
+        lastSyncAt !== null &&
+        session.lastSyncAt !== lastSyncAt
+      ) {
         // A warm resume advances lastSyncAt without replacing the map. Its
         // on-screen rows can still be a frame behind the replay just heard.
         if (this.seededFrom !== this.deps.state().threads) {
-          if (session.resumed) this.catchUpList(key);
+          if (session.awaitingList === "resume") this.catchUpList(key);
           else {
             // The first live list replaces any saved rows silently. seedListed
             // runs next and leaves newer summaries in streamed in charge.
@@ -743,6 +749,7 @@ export class NotificationRuntime {
             }
           }
         }
+        session.awaitingList = null;
       }
       session.lastSyncAt = lastSyncAt;
     }
@@ -758,15 +765,19 @@ export class NotificationRuntime {
     const threads = this.deps.state().threads;
     // A skipped gap can include resolutions. The list carries no ids, but
     // once work resumes none of the remembered requests can still be due.
-    for (const id of this.approvals.keys()) {
+    const pending = new Set(this.approvals.keys());
+    for (const draft of Object.values(this.queue)) {
+      if (draft.kind === "approval" && draft.threadId) pending.add(draft.threadId);
+    }
+    for (const id of pending) {
       if (splitThreadId(id).machine !== key) continue;
-      if (threads[id]?.agent_state !== "awaiting_approval") this.approvals.delete(id);
+      const summary = threads[id];
+      if (summary?.agent_state === "awaiting_approval" && !summary.parent_thread_id) continue;
+      this.approvals.delete(id);
+      this.queue = dropThreadApproval(this.queue, id);
     }
     for (const [id, summary] of Object.entries(threads)) {
       if (splitThreadId(id).machine !== key) continue;
-      if (summary.agent_state !== "awaiting_approval" || summary.parent_thread_id) {
-        this.queue = dropThreadApproval(this.queue, id);
-      }
       const previous = this.streamed.get(id) ?? this.listed.get(id);
       if (!previous) continue;
       this.streamed.set(id, baselineOf(summary));
@@ -936,6 +947,7 @@ export function startNotifications(): void {
           journalId: clientFor(key)?.cursor().journalId ?? slice.daemonMachineId,
           status: slice.connection.status,
           lastSyncAt: slice.lastSyncAt,
+          cached: slice.savedData != null,
         };
       }
     },

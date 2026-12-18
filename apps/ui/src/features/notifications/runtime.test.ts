@@ -472,6 +472,33 @@ describe("notification runtime wiring", () => {
     expect(h.shown.map((message) => message.body)).toEqual(["Needs an approval."]);
   });
 
+  it("drops a pending approval when the refreshed list no longer includes the thread", async () => {
+    vi.useFakeTimers();
+    const h = harness({});
+    h.runtime.start();
+    h.emit(approvalRequested(THREAD));
+    h.updateState({ connection: connection("degraded") });
+    h.updateState({ connection: connection("online") });
+    h.updateState({ threads: {}, lastSyncAt: 2 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.shown).toEqual([]);
+  });
+
+  it("keeps the first list silent if the initial connection drops before it arrives", async () => {
+    vi.useFakeTimers();
+    const h = harness({ connected: false });
+    h.runtime.start();
+    h.updateState({ connection: connection("online") });
+    h.updateState({ connection: connection("degraded") });
+    h.updateState({ connection: connection("online") });
+    h.updateState({
+      threads: { [THREAD]: threadSummary(THREAD, { tab: "done", agent_state: "done" }) },
+      lastSyncAt: 2,
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.shown).toEqual([]);
+  });
+
   it("silently replaces cached Working with the first live Done list for each journal", async () => {
     vi.useFakeTimers();
     const h = harness({ connected: false });
