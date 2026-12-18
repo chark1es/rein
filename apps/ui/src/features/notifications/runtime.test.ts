@@ -129,12 +129,12 @@ function host(hostId: string, name: string): HostSummary {
   };
 }
 
-function approvalRequested(threadId: ThreadId): Event {
+function approvalRequested(threadId: ThreadId, approvalId = "ap_1"): Event {
   return {
     type: "approval_requested",
     thread_id: threadId,
     turn_id: "turn_1",
-    approval_id: "ap_1",
+    approval_id: approvalId,
     subagent_id: null,
     kind: "command",
     prompt: "npm test",
@@ -435,6 +435,41 @@ describe("notification runtime wiring", () => {
       await vi.advanceTimersByTimeAsync(1_000);
       expect(h.shown).toHaveLength(1);
     }
+  });
+
+  it("restores an unannounced approval when replay resolves only the newer request", async () => {
+    vi.useFakeTimers();
+    const h = harness({});
+    h.runtime.start();
+    h.updateState({ connection: connection("degraded") });
+    h.updateState({ connection: connection("online") });
+    h.emit(approvalRequested(THREAD), true);
+    h.emit(approvalRequested(THREAD, "ap_2"), true);
+    h.emit(approvalResolved(THREAD, "ap_2"), true);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.shown.map((message) => message.body)).toEqual(["Wants to run: npm test"]);
+    h.emit(approvalRequested(THREAD, "ap_3"));
+    h.emit(approvalResolved(THREAD, "ap_3"));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.shown).toHaveLength(1);
+  });
+
+  it("forgets approvals resolved in a skipped gap before a later list-only request", async () => {
+    vi.useFakeTimers();
+    const h = harness({});
+    h.runtime.start();
+    h.emit(approvalRequested(THREAD));
+    for (const lastSyncAt of [2, 3]) {
+      h.updateState({ connection: connection("degraded") });
+      h.updateState({ connection: connection("online") });
+      const summary =
+        lastSyncAt === 2
+          ? threadSummary()
+          : threadSummary(THREAD, { agent_state: "awaiting_approval" });
+      h.updateState({ lastSyncAt, threads: { [THREAD]: summary } });
+      await vi.advanceTimersByTimeAsync(1_000);
+    }
+    expect(h.shown.map((message) => message.body)).toEqual(["Needs an approval."]);
   });
 
   it("alerts for a missed approval once, unless the replay also resolved it", async () => {

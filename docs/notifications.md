@@ -51,8 +51,9 @@ A turn that hands off to a queued turn says
 nothing; an interrupted turn reads “Stopped: the turn was interrupted.”, and token and turn limits
 say “Stopped”, never “Finished”. A subagent child thread never notifies on its own; the parent's
 mirrored approval already covers it, and an approval that arrives before the child summary is
-withdrawn once that summary names the child. An answered approval cancels that thread's queued
-approval unless a newer one has already replaced it. Choices are stored per device.
+withdrawn once that summary names the child. When several approvals arrive together,
+answering one still leaves an alert for an unanswered request the app has yet to announce.
+A refreshed list that shows work resumed clears old requests after a gap. Choices are stored per device.
 
 A failure is the turn's own outcome, not a tab's reputation: a live completion that reports a
 failure alerts even when the person already placed the running thread by hand, while a manual move

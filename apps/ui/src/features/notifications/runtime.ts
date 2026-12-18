@@ -207,7 +207,9 @@ export class NotificationRuntime {
       lastSyncAt: number | null;
     }
   >();
-  private readonly approvals = new Map<ThreadId, string>();
+  /** All outstanding requests. A null draft was already announced or silent
+   * from the outset. Coalescing a newer request must not lose an older one. */
+  private readonly approvals = new Map<ThreadId, Map<string, NotificationDraft | null>>();
   private started = false;
 
   constructor(deps: NotificationRuntimeDeps) {
@@ -405,6 +407,9 @@ export class NotificationRuntime {
     const next = { ...this.queue };
     delete next[draft.key];
     this.queue = next;
+    if (draft.threadId && draft.approvalId) {
+      this.approvals.get(draft.threadId)?.set(draft.approvalId, null);
+    }
     return pending;
   }
 
@@ -507,6 +512,7 @@ export class NotificationRuntime {
         // An approval can arrive before the summary that names the child. The
         // parent mirrors it, so withdraw the queued child draft now.
         this.childThreads.add(event.thread_id);
+        this.approvals.delete(event.thread_id);
         this.queue = dropThreadApproval(this.queue, event.thread_id);
         this.schedule();
       } else {
@@ -548,27 +554,37 @@ export class NotificationRuntime {
     }
 
     if (event.type === "approval_resolved") {
-      if (this.approvals.get(event.thread_id) === event.approval_id)
-        this.approvals.delete(event.thread_id);
-      this.queue = dropResolvedApproval(this.queue, event.thread_id, event.approval_id);
+      const { thread_id: id, approval_id: approvalId } = event;
+      const outstanding = this.approvals.get(id);
+      outstanding?.delete(approvalId);
+      if (outstanding?.size === 0) this.approvals.delete(id);
+      this.queue = dropResolvedApproval(this.queue, id, approvalId);
       this.schedule();
+      if (outstanding && !this.queue[threadKey(id)]) {
+        // A newer draft may have displaced this one before either was shown.
+        for (const draft of outstanding.values()) {
+          if (!draft) continue;
+          this.queueDraft(draft);
+          break;
+        }
+      }
       return;
     }
 
     if (event.type !== "approval_requested") return;
-    if (this.approvals.get(event.thread_id) === event.approval_id) return;
-    this.approvals.set(event.thread_id, event.approval_id);
-    const isChild =
-      this.childThreads.has(event.thread_id) ||
-      this.deps.state().threads[event.thread_id]?.parent_thread_id != null;
-    this.queueDraft(
-      draftForEnvelope(envelope, {
-        threads: this.deps.state().threads,
-        settings: this.deps.settings(),
-        focus: this.deps.focus(),
-        childThread: isChild,
-      }),
-    );
+    const { thread_id: id, approval_id: approvalId } = event;
+    const outstanding = this.approvals.get(id) ?? new Map<string, NotificationDraft | null>();
+    if (outstanding.has(approvalId)) return;
+    const threads = this.deps.state().threads;
+    const draft = draftForEnvelope(envelope, {
+      threads,
+      settings: this.deps.settings(),
+      focus: this.deps.focus(),
+      childThread: this.childThreads.has(id) || threads[id]?.parent_thread_id != null,
+    });
+    outstanding.set(approvalId, draft);
+    this.approvals.set(id, outstanding);
+    this.queueDraft(draft);
   }
 
   /** Whether a summary (live or listed) already names this thread. */
@@ -730,8 +746,18 @@ export class NotificationRuntime {
   /** A large gap can be replaced by a list instead of events. Compare only
    * the first sync after reconnect. Routine reads can outrun live events. */
   private catchUpList(key: MachineKey | null): void {
-    for (const [id, summary] of Object.entries(this.deps.state().threads)) {
+    const threads = this.deps.state().threads;
+    // A skipped gap can include resolutions. The list carries no ids, but
+    // once work resumes none of the remembered requests can still be due.
+    for (const id of this.approvals.keys()) {
       if (splitThreadId(id).machine !== key) continue;
+      if (threads[id]?.agent_state !== "awaiting_approval") this.approvals.delete(id);
+    }
+    for (const [id, summary] of Object.entries(threads)) {
+      if (splitThreadId(id).machine !== key) continue;
+      if (summary.agent_state !== "awaiting_approval" || summary.parent_thread_id) {
+        this.queue = dropThreadApproval(this.queue, id);
+      }
       const previous = this.streamed.get(id) ?? this.listed.get(id);
       if (!previous) continue;
       this.streamed.set(id, baselineOf(summary));
