@@ -756,5 +756,9 @@
     "open": "打开 设置 → Harness",
     "stillOutdated": "{{harness}} 仍需要更新",
     "lost": "已无法跟踪 {{harness}}"
+  },
+  "localDaemon": {
+    "newerDataTitle": "rein 无法在此电脑上启动",
+    "newerDataBody": "它的数据由更新版本的 rein 保存。请重新安装该版本或更新的版本，然后重新打开 rein。"
   }
 }

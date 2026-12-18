@@ -3454,6 +3454,7 @@ dependencies = [
  "rein-meter",
  "rein-protocol",
  "rein-proxy",
+ "rein-shell-env",
  "rein-skills",
  "rein-transport",
  "rein-vt",
@@ -3654,6 +3655,14 @@ dependencies = [
  "tempfile",
  "tracing",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "rein-shell-env"
+version = "2.7.0"
+dependencies = [
+ "libc",
+ "tempfile",
 ]
 
 [[package]]

@@ -756,5 +756,9 @@
     "open": "設定 → Harness を開く",
     "stillOutdated": "{{harness}} はまだアップデートが必要です",
     "lost": "{{harness}} の状況がわからなくなりました"
+  },
+  "localDaemon": {
+    "newerDataTitle": "このコンピュータで rein を起動できません",
+    "newerDataBody": "データは新しいバージョンの rein で保存されています。そのバージョン以降をもう一度インストールしてから、rein を開き直してください。"
   }
 }
