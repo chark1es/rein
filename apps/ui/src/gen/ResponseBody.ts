@@ -438,7 +438,11 @@ secrets?: boolean,
  * paths (ADR-222). An older daemon omits it and deletes whatever
  * the path holds, so a client never sends a revert's delete to it.
  */
-guarded_delete?: boolean, } | { "type": "host_update", 
+guarded_delete?: boolean, 
+/**
+ * Revert verifies a checkpoint and refuses linked writes and deletes.
+ */
+guarded_revert?: boolean, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */
