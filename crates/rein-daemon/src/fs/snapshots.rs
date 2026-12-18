@@ -636,17 +636,18 @@ impl SnapshotStore {
             .to_str()
             .ok_or_else(|| FsError::Invalid("workspace is not UTF-8".into()))?
             .to_owned();
-        manifest.checkpoint_prefix = super::git::repository_root(&root)
-            .and_then(|repo| repo.canonicalize().ok())
-            .and_then(|repo| root.strip_prefix(repo).ok())
-            .and_then(Path::to_str)
-            .map(|prefix| {
-                if prefix.is_empty() {
-                    String::new()
-                } else {
-                    format!("{}/", prefix.replace('\\', "/"))
-                }
-            });
+        manifest.checkpoint_prefix =
+            crate::worktrees::git::toplevel(&crate::worktrees::git::norm(&root))
+                .and_then(|repo| repo.canonicalize().ok())
+                .and_then(|repo| root.strip_prefix(repo).ok())
+                .and_then(Path::to_str)
+                .map(|prefix| {
+                    if prefix.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}/", prefix.replace('\\', "/"))
+                    }
+                });
         manifest.checkpoint = Some(commit.to_owned());
         // The capture stages the whole worktree in git, untracked files
         // included, so a recorded checkpoint is complete by construction.

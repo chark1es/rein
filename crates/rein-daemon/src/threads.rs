@@ -20639,7 +20639,8 @@ impl Inner {
                     let Ok(workspace) = workspace.canonicalize() else {
                         return;
                     };
-                    match crate::worktrees::git::checkpoint_commit(&workspace) {
+                    let git_root = crate::worktrees::git::norm(&workspace);
+                    match crate::worktrees::git::checkpoint_commit(&git_root) {
                         Ok(Some(checkpoint)) => {
                             let _ = store.record_checkpoint(
                                 &workspace,
@@ -22502,9 +22503,9 @@ impl Inner {
                         tool_call: tool_call.clone(),
                     });
                     // IDE mode's "diff vs agent changes": the first time a turn
-                    // reports a file tool, capture the bytes it is about to
-                    // change. The first observation wins, so the diff base is
-                    // the pre-turn state even after several edits.
+                    // reports a file tool, resolve its paths against the
+                    // checkpoint off the async worker. A first observation
+                    // without a checkpoint is only a display fallback.
                     if tool_call.status == ToolCallStatus::Running
                         && let Some(store) = self.snapshots.get()
                     {
@@ -22519,19 +22520,21 @@ impl Inner {
                         paths.dedup();
                         if !paths.is_empty() {
                             let workspace = std::path::PathBuf::from(&record.meta.workspace_path);
-                            match store.capture(
-                                &workspace,
-                                &record.meta.thread_id,
-                                &turn_id,
-                                &paths,
-                            ) {
+                            let store = Arc::clone(store);
+                            let thread = record.meta.thread_id.clone();
+                            let turn = turn_id.clone();
+                            let captured = tokio::task::spawn_blocking(move || {
+                                store.capture(&workspace, &thread, &turn, &paths)
+                            })
+                            .await
+                            .unwrap_or_else(|error| Err(crate::fs::FsError::Io(error.to_string())));
+                            match captured {
                                 Ok(0) => {}
                                 Ok(count) => tracing::info!(
                                     thread_id = %thread_id,
                                     %turn_id,
                                     count,
-                                    ?paths,
-                                    "captured pre-turn file snapshots"
+                                    "captured turn file snapshots"
                                 ),
                                 Err(error) => tracing::warn!(
                                     thread_id = %thread_id,

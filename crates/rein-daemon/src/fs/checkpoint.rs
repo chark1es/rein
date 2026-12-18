@@ -5,7 +5,12 @@ use std::path::Path;
 
 use unicode_normalization::UnicodeNormalization;
 
-use super::git::run_git;
+use crate::worktrees::git;
+
+/// Use the same repository environment as the original checkpoint.
+fn run_git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    git::run_bytes_with_timeout(&git::norm(root), args, git::observation_timeout()).ok()
+}
 
 pub(super) fn identity(path: &str) -> String {
     // Conservatively reject case and normalization aliases even on a
