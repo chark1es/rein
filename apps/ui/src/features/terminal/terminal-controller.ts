@@ -390,6 +390,7 @@ export class TerminalController {
     if (
       this.status.phase === "reconnecting" ||
       this.status.phase === "closed" ||
+      this.status.phase === "exited" ||
       this.status.phase === "error"
     ) {
       // Nobody is attached to write it: say so rather than lose it quietly.
@@ -467,6 +468,12 @@ export class TerminalController {
     }, delay);
   }
 
+  private cancelInputRetry(): void {
+    if (this.inputTimer) clearTimeout(this.inputTimer);
+    this.inputTimer = null;
+    this.inputBusySince = null;
+  }
+
   /**
    * Gives up on queued input after the connection refused it. A bracketed
    * paste that was cut short owes the program its end marker, or the
@@ -474,9 +481,7 @@ export class TerminalController {
    * the marker goes first once input can be sent again.
    */
   private dropInput(): void {
-    if (this.inputTimer) clearTimeout(this.inputTimer);
-    this.inputTimer = null;
-    this.inputBusySince = null;
+    this.cancelInputRetry();
     const dropped = this.input.splice(0);
     if (dropped.some((item) => item.bracketed && item.sent > 0)) this.pasteEndOwed = true;
     this.notSent(dropped.some((item) => item.sent > 0));
@@ -647,6 +652,10 @@ export class TerminalController {
   private noteExit(exit: TerminalExit): void {
     if (this.status.phase === "exited") return;
     this.liveStatus = null;
+    this.setStdin(false);
+    this.cancelInputRetry();
+    this.input = [];
+    this.pasteEndOwed = false;
     const suffix = exit.signal ? `signal ${exit.signal}` : `status ${exit.status}`;
     this.term?.write(`\r\n\u001b[38;5;244m[process exited with ${suffix}]\u001b[0m\r\n`);
     this.emit({

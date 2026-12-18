@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ClientFrame, ResponseBody } from "@/gen";
+import type { ClientFrame, ResponseBody, TerminalExitNotice } from "@/gen";
 import {
   type BinaryFrame,
   BinaryKind,
@@ -156,6 +156,12 @@ const TERMINAL_INFO = {
   alive: true,
   viewers: 1,
   exit: null,
+};
+
+const EXIT_NOTICE: TerminalExitNotice = {
+  terminal_id: TERMINAL_INFO.terminal_id,
+  thread_id: null,
+  exit: { status: 0, signal: null, at: "2026-12-17T00:00:00Z" },
 };
 
 type BinarySink = { handler: ((data: ArrayBuffer) => void) | null };
@@ -737,9 +743,13 @@ describe("terminal controller query replies", () => {
     let snapshot = { status: "online", lastConnectedAt: 1 };
     const sessionEndListeners = new Set<() => void>();
     const readyListeners = new Set<() => void>();
+    const terminalListeners = new Set<(notice: TerminalExitNotice) => void>();
     const link = {
       binary,
       requests,
+      exit() {
+        for (const listener of terminalListeners) listener(EXIT_NOTICE);
+      },
       /** Answers the next attach; by default the terminal is still there. */
       attach: null as null | ((body: Record<string, unknown>) => unknown),
       /** Answers each resize; by default it succeeds. */
@@ -768,6 +778,10 @@ describe("terminal controller query replies", () => {
     const client = {
       ...base,
       getSnapshot: () => snapshot,
+      onTerminalEvent: (listener: (notice: TerminalExitNotice) => void) => {
+        terminalListeners.add(listener);
+        return () => terminalListeners.delete(listener);
+      },
       onSessionEnd: (listener: () => void) => {
         sessionEndListeners.add(listener);
         return () => sessionEndListeners.delete(listener);
@@ -1358,6 +1372,39 @@ describe("terminal controller query replies", () => {
       link.status("online");
       expect(sent.slice(1).map(payload)).toEqual(["tail\x1b[201~", "\r"]);
       expect(toasts.pushed).toEqual([]);
+      controller.dispose();
+    });
+
+    it("clears blocked input and its retry on live exit and rejects the phone key row", async () => {
+      const { controller, term, link, sent } = await startBlockedPaste();
+      expect(vi.getTimerCount()).toBe(1);
+      link.exit();
+      expect(controller.currentStatus.phase).toBe("exited");
+      expect(vi.getTimerCount()).toBe(0);
+      expect(term.options.disableStdin).toBe(true);
+      controller.send("\r");
+      expect(controller).toHaveProperty("input.length", 0);
+      expect(sent).toHaveLength(1);
+      controller.dispose();
+    });
+
+    it("disables stdin and rejects direct input when attaching to an exited process", async () => {
+      const sent: BinaryFrame[] = [];
+      const { client, link } = linkedClient(sent);
+      link.attach = () => ({
+        terminal: { ...TERMINAL_INFO, alive: false, exit: EXIT_NOTICE.exit },
+        snapshot: "finished",
+        start_seq: 0,
+      });
+      const { controller, term } = await startController(sent, 0, {
+        client,
+        attachTo: TERMINAL_INFO.terminal_id,
+      });
+      expect(controller.currentStatus.phase).toBe("exited");
+      expect(term.options.disableStdin).toBe(true);
+      controller.send("\r");
+      expect(controller).toHaveProperty("input.length", 0);
+      expect(sent).toEqual([]);
       controller.dispose();
     });
 
