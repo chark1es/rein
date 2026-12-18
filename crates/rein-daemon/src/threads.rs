@@ -26069,7 +26069,11 @@ fn user_item_id(turn_id: &TurnId) -> String {
 /// from a task because the caller holds the record lock, and a Stop takes the
 /// session lock before the record lock. A request the agent no longer waits
 /// for is refused by the adapter, which is fine.
-fn refuse_dropped_approvals(thread_id: ThreadId, session: SharedSession, provider_ids: Vec<String>) {
+fn refuse_dropped_approvals(
+    thread_id: ThreadId,
+    session: SharedSession,
+    provider_ids: Vec<String>,
+) {
     tokio::spawn(async move {
         let mut session = session.lock().await;
         for provider_id in provider_ids {

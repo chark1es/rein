@@ -300,7 +300,11 @@ async fn a_subagent_approval_outlives_the_main_turn_and_can_still_be_answered() 
             _ => None,
         })
         .collect();
-    assert_eq!(resolved, vec![&main_cue], "only the main agent's hand came down");
+    assert_eq!(
+        resolved,
+        vec![&main_cue],
+        "only the main agent's hand came down"
+    );
     {
         let record = handle.lock().await;
         assert!(!record.pending_approvals.contains_key(&main_cue));

@@ -1201,7 +1201,11 @@ mod tests {
             let message = payload
                 .downcast_ref::<String>()
                 .cloned()
-                .or_else(|| payload.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+                .or_else(|| {
+                    payload
+                        .downcast_ref::<&str>()
+                        .map(|text| (*text).to_owned())
+                })
                 .expect("a message");
             assert!(message.contains(&secret), "std quotes it: {message}");
             let summary = super::panic_summary(&message);
