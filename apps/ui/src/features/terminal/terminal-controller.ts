@@ -372,7 +372,9 @@ export class TerminalController {
    * the program asked for them, with line endings the program expects.
    */
   paste(text: string): void {
-    if (this.term) this.term.paste(text);
+    // xterm silently ignores paste when stdin is disabled.
+    if (this.term?.options.disableStdin) this.notSent(false);
+    else if (this.term) this.term.paste(text);
     else this.send(text);
   }
 
@@ -591,7 +593,7 @@ export class TerminalController {
         void navigator.clipboard
           ?.readText()
           .then((text) => {
-            if (text) term.paste(text);
+            if (text) this.paste(text);
           })
           .catch(() => undefined);
         return false;

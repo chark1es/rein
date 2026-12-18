@@ -112,6 +112,10 @@ const fakes = vi.hoisted(() => {
       this.dataHandler?.(data);
     }
 
+    paste(data: string) {
+      if (!this.options.disableStdin) this.input(data);
+    }
+
     /** Acts like xterm reporting a legacy mouse event, one char per byte. */
     binaryInput(data: string) {
       this.binaryHandler?.(data);
@@ -1106,6 +1110,25 @@ describe("terminal controller query replies", () => {
       await flush();
       expect(link.types()).toEqual(["terminal_attach", "terminal_attach"]);
       expect(controller.currentStatus.phase).toBe("attached");
+      controller.dispose();
+    });
+
+    it.each(["reconnecting", "closed"])("reports phone Paste as unsent while %s", async (phase) => {
+      toasts.pushed.length = 0;
+      const sent: BinaryFrame[] = [];
+      const { controller, link } = await startLinked(sent);
+      link.drop();
+      if (phase === "closed") {
+        link.attach = () => {
+          throw new ReinRequestError({ code: "not_found", message: "gone", hint: null });
+        };
+        link.hello();
+        await flush();
+      }
+      expect(controller.currentStatus.phase).toBe(phase);
+      controller.paste("ls");
+      expect(sent).toEqual([]);
+      expect(toasts.pushed).toHaveLength(1);
       controller.dispose();
     });
 
