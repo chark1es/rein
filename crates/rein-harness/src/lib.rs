@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 pub mod account_limits;
 pub mod acp;
 mod acp_agent;
+mod admission;
 pub mod agent_process;
 mod antigravity;
 mod attachments;

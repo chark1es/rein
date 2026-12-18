@@ -416,11 +416,14 @@ impl Harness for ClaudeCodeHarness {
             stdin_tx.downgrade(),
         );
         spawn_stderr_reader(stderr, stderr_ring.clone());
+        let completion=Some(events_tx.downgrade());
         let writer = spawn_stdin_writer(stdin, stdin_rx, events_tx.clone());
         let supervisor =
             spawn_supervisor(child, stderr_ring.clone(), shutting_down.clone(), events_tx);
 
         Ok(Box::new(ClaudeCodeSession {
+            native_steer:crate::opencode::parse_semver(&install.version).is_some_and(|v|v>=(2,1,352)),
+            completion,
             kind: self.kind(),
             stdin_tx: Some(stdin_tx),
             events_rx: Some(events_rx),
@@ -447,6 +450,8 @@ impl Harness for ClaudeCodeHarness {
 
 /// The session returned by [`ClaudeCodeHarness`].
 pub struct ClaudeCodeSession {
+    native_steer:bool,
+    completion:Option<mpsc::WeakSender<HarnessEvent>>,
     kind: HarnessKind,
     stdin_tx: Option<mpsc::Sender<Vec<u8>>>,
     events_rx: Option<mpsc::Receiver<HarnessEvent>>,
@@ -491,6 +496,8 @@ pub struct ClaudeCodeSession {
 /// State the session exposes from the parser running on the stdout task.
 #[derive(Debug)]
 struct SharedState {
+    admission:crate::admission::Admission,
+    prompt_open:bool,
     session_id: Option<String>,
     model: Option<String>,
     tools: Vec<String>,
@@ -540,6 +547,7 @@ struct SharedState {
 impl SharedState {
     fn new() -> Self {
         Self {
+            admission:Default::default(),prompt_open:false,
             session_id: None,
             model: None,
             tools: Vec::new(),
@@ -787,6 +795,7 @@ impl ClaudeCodeSession {
             // Counted before the write: the reply can be on stdout before
             // the write returns, and it must not read as a turn Claude
             // started by itself.
+            state.prompt_open=true;
             state.prompts_sent = state.prompts_sent.wrapping_add(1);
         }
         self.write_frame(frame).await?;
@@ -797,6 +806,40 @@ impl ClaudeCodeSession {
 
 #[async_trait]
 impl HarnessSession for ClaudeCodeSession {
+    fn steer_mode(&self)->rein_protocol::SteerMode {
+        if self.native_steer {rein_protocol::SteerMode::Native} else {rein_protocol::SteerMode::Restart}
+    }
+
+    async fn steer(&mut self,input:UserInput)->Result<(),HarnessError>{
+        if !self.native_steer || input.text.trim_start().starts_with('/') {
+            return Err(HarnessError::Unsupported{harness:self.kind,feature:"steering a running turn".into()});
+        }
+        let uuid=rein_protocol::TurnId::new_uuid_v7();
+        let id=uuid.as_str().rsplit('_').next().unwrap_or_default();
+        let bytes=build_user_frame(&input.text,&input.attachments,Some(id))?;
+        let mut frame:serde_json::Value=serde_json::from_slice(&bytes).map_err(|e|HarnessError::Protocol{harness:self.kind,message:e.to_string()})?;
+        frame["priority"]=json!("next");
+        let bytes=encode_frame(&frame)?;
+        let rx={
+            let mut state=lock(&self.shared);
+            if !state.prompt_open || self.interrupt_requested.load(Ordering::SeqCst){
+                return Err(HarnessError::NotSent{harness:self.kind,message:"Claude already ended the turn".into()});
+            }
+            state.admission.begin(id.to_owned())
+        };
+        let result=match self.write_frame(bytes).await {
+            Ok(())=>crate::admission::confirm(self.kind,rx).await,
+            Err(error)=>Err(error),
+        };
+        if result.is_err(){
+            let held=lock(&self.shared).admission.abandon();
+            if let Some(event)=held && let Some(tx)=self.completion.as_ref().and_then(|tx|tx.upgrade()){
+                let _=tx.send(event).await;
+            }
+        }
+        result
+    }
+
     fn process_id(&self) -> Option<u32> {
         Some(self.pid)
     }
@@ -1140,6 +1183,14 @@ fn spawn_stdout_reader(
             }
 
             carry.on_events(&mut events, &interrupt_requested, parser.queued_prompts());
+            {
+                let mut state=lock(&shared);
+                let receipt=state.admission.id().and_then(|id|steer_receipt(&line,id));
+                state.admission.observe(receipt,&mut events);
+                if events.iter().any(|event|matches!(event,HarnessEvent::TurnCompleted{..})){
+                    state.prompt_open=false;
+                }
+            }
 
             for event in events {
                 if events_tx.send(event).await.is_err() {
@@ -1157,6 +1208,7 @@ fn spawn_stdout_reader(
             let mut state = lock(&shared);
             state.control_closed = true;
             state.pending_controls.clear();
+            state.admission.abandon();
         }
     })
 }
@@ -1208,6 +1260,23 @@ impl InterruptCarry {
     /// Whether to send the carried interrupt now: a turn of rein's started.
     fn on_prompt_turn(&mut self, started: bool) -> bool {
         started && std::mem::take(&mut self.pending)
+    }
+}
+
+// A command can complete without ever being started. Only its own
+// lifecycle or echo identifies the prompt. An unrelated init does not.
+fn steer_receipt(line:&str,id:&str)->Option<bool>{
+    if !line.contains(id){return None;}
+    let frame:serde_json::Value=serde_json::from_str(line).ok()?;
+    match frame["type"].as_str()? {
+        "command_lifecycle" if frame["command_uuid"]==id=>match frame["state"].as_str()? {
+            "started"=>Some(true),
+            "cancelled"|"discarded"|"refused"=>Some(false),
+            _=>None,
+        },
+        "user" if frame["uuid"]==id && frame["isReplay"]==true=>Some(true),
+        "result" if frame["user_message_uuid"]==id || frame["user_message_uuids"].as_array().is_some_and(|ids|ids.iter().any(|value|value==id))=>Some(true),
+        _=>None
     }
 }
 
@@ -2380,6 +2449,8 @@ done
     /// definite pre-write failure, not an uncertain transport loss.
     fn closed_session() -> ClaudeCodeSession {
         ClaudeCodeSession {
+            native_steer:false,
+            completion:None,
             kind: HarnessKind::ClaudeCode,
             stdin_tx: None,
             events_rx: None,
@@ -2460,12 +2531,9 @@ read -r more
         session.shutdown().await.unwrap();
     }
 
-    /// Claude's stdin is a queue of turns, so a steer written mid-turn cannot be
-    /// attributed to the running turn or to the next one. The adapter refuses it
-    /// instead of letting the daemon settle the wrong turn, and writes nothing.
     #[cfg(unix)]
     #[tokio::test]
-    async fn claude_refuses_a_steer_instead_of_writing_a_second_turn() {
+    async fn old_claude_refuses_native_input_without_lifecycle_receipts() {
         let workspace = tempfile::tempdir().expect("tempdir");
         let (install, log) = fake_cli(workspace.path(), "      :");
         let harness = ClaudeCodeHarness::with_install(install);
