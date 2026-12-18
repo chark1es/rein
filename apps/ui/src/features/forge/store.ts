@@ -599,6 +599,17 @@ export function rerunAction(checks: ForgeChecks): RerunAction {
   return { kind: "ready" };
 }
 
+/** Separate same-named runs and commit statuses, even when neither has a log URL. */
+export function keyedChecks(checks: ForgeChecks["checks"]) {
+  const counts = new Map<string, number>();
+  return checks.map((check) => {
+    const id = JSON.stringify([check.name, check.details_url]);
+    const occurrence = counts.get(id) ?? 0;
+    counts.set(id, occurrence + 1);
+    return { check, key: `${id}:${occurrence}` };
+  });
+}
+
 /** The check "View log" opens: the first failing one with a link, else any link. */
 export function logCheck(checks: ForgeChecks): ForgeChecks["checks"][number] | null {
   const linked = checks.checks.filter((check) => check.details_url);
