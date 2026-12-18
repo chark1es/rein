@@ -2700,6 +2700,53 @@ impl crate::host_load::AgentSource for ManagerAgents {
 mod tests {
     use super::*;
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn build_sweeps_the_agent_ledger_before_journal_restore() {
+        // Installing the ledger is process-wide. Isolate it from other tests.
+        const DATA: &str = "REIN_AGENT_LEDGER_TEST_DATA";
+        if let Some(data) = std::env::var_os(DATA) {
+            let config = Config::with_data_dir(data);
+            let blocked = config.event_db_path().is_dir();
+            let mut builder = DaemonBuilder::new(config)
+                .without_title_agents()
+                .with_catalog(Arc::new(StaticHarnessCatalog::new()));
+            builder.agent_ledger = true;
+            let result = builder.build().await;
+            if blocked {
+                assert!(
+                    result
+                        .err()
+                        .unwrap()
+                        .to_string()
+                        .contains("open event journal")
+                );
+            } else {
+                result.expect("build");
+            }
+            return;
+        }
+
+        for block_restore in [true, false] {
+            let data = tempfile::tempdir().unwrap();
+            let path = crate::agent_ledger::tests::leave_dead_owner_ledger(data.path());
+            if block_restore {
+                // If the hook moves below journal open this run will leave the ledger behind.
+                std::fs::create_dir(Config::with_data_dir(data.path()).event_db_path()).unwrap();
+            }
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "daemon::tests::build_sweeps_the_agent_ledger_before_journal_restore",
+                ])
+                .env(DATA, data.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(!path.exists());
+        }
+    }
+
     #[test]
     fn a_stop_signal_wins_over_an_update_restart() {
         assert_eq!(after_serve(true, false), AfterServe::Restart);

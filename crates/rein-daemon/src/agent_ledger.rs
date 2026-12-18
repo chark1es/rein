@@ -492,7 +492,7 @@ fn boot_id() -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use rein_harness::agent_process::Ledger as _;
     use std::os::unix::process::CommandExt as _;
@@ -516,6 +516,20 @@ mod tests {
         drop(child.stdin.take());
         child.wait().expect("wait");
         owner
+    }
+
+    pub(crate) fn leave_dead_owner_ledger(data: &Path) -> PathBuf {
+        let path = data.join(DIRECTORY).join("previous.json");
+        write_ledger(
+            &path,
+            &Ledger {
+                boot_id: boot_id(),
+                owner: Some(dead_owner()),
+                agents: vec![],
+            },
+        )
+        .unwrap();
+        path
     }
 
     fn marker() -> String {
