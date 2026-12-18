@@ -29,7 +29,7 @@
 //! between before it looks for processes. So a spawn can never slip in after
 //! a stop has looked: it is either seen by the stop, or stops itself.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -331,35 +331,61 @@ pub fn after_exit(code: Option<i32>) -> AfterExit {
 /// Lets one supervisor at a time start the sidecar again (ADR-220).
 ///
 /// An exit that arrives while a supervisor runs is left to it. That supervisor
-/// must then not stop just because its own start answered: the exit may have
-/// come between the answer and the release, so [`RestartGuard::finish_after_ready`]
-/// looks once more, after releasing.
+/// must then not stop just because the daemon answered: the sidecar that
+/// answered may have exited between the answer and the release. So every
+/// exit of the shell's own sidecar is counted ([`RestartGuard::record_exit`]),
+/// the supervisor notes the count before the check that answered
+/// ([`RestartGuard::mark`]), and [`RestartGuard::finish_after_ready`] goes on
+/// only for an exit after that. An exit the supervisor already saw (a start
+/// that failed before another daemon, a launch agent, answered) is behind
+/// the mark and never makes it poll a healthy daemon again.
 #[derive(Debug, Default)]
-pub struct RestartGuard(AtomicBool);
+pub struct RestartGuard {
+    held: AtomicBool,
+    exits: AtomicU64,
+}
+
+/// How many of the shell's own sidecars had exited when a supervisor checked
+/// that the daemon answers ([`RestartGuard::mark`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExitMark(u64);
 
 impl RestartGuard {
     /// Whether the caller is now the one supervisor.
     pub fn try_begin(&self) -> bool {
-        !self.0.swap(true, Ordering::SeqCst)
+        !self.held.swap(true, Ordering::SeqCst)
     }
 
     /// Releases the guard after the supervisor gave up.
     pub fn end(&self) {
-        self.0.store(false, Ordering::SeqCst);
+        self.held.store(false, Ordering::SeqCst);
+    }
+
+    /// Counts an exit of the sidecar the shell runs as its own. Before the
+    /// exit tries [`RestartGuard::try_begin`], so a supervisor releasing at
+    /// the same time sees one or the other.
+    pub fn record_exit(&self) {
+        self.exits.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The exits so far: taken just before the check whose answer ends a
+    /// supervisor run.
+    pub fn mark(&self) -> ExitMark {
+        ExitMark(self.exits.load(Ordering::SeqCst))
     }
 
     /// Releases the guard after the daemon answered; `true` when the caller
-    /// must go on: `own_exited` says the sidecar exited meanwhile (its exit
-    /// found the guard held), and no other supervisor took it since.
-    pub fn finish_after_ready(&self, own_exited: impl FnOnce() -> bool) -> bool {
+    /// must go on: an own sidecar exited after `mark` (its exit found the
+    /// guard held), and no other supervisor took it since.
+    pub fn finish_after_ready(&self, mark: ExitMark) -> bool {
         self.end();
-        own_exited() && self.try_begin()
+        self.mark() != mark && self.try_begin()
     }
 
     /// Whether a supervisor is running.
     #[cfg(test)]
     fn is_held(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.held.load(Ordering::SeqCst)
     }
 }
 
@@ -1378,23 +1404,67 @@ mod tests {
         let guard = RestartGuard::default();
         assert!(guard.try_begin());
         // The sidecar answered and nothing exited: the run ends.
-        assert!(!guard.finish_after_ready(|| false));
+        let mark = guard.mark();
+        assert!(!guard.finish_after_ready(mark));
         assert!(!guard.is_held());
 
         // The sidecar answered, then exited while the guard was still held
         // (its exit was dropped): the same run goes on and keeps the guard.
         assert!(guard.try_begin());
-        assert!(guard.finish_after_ready(|| true));
+        let mark = guard.mark();
+        guard.record_exit();
+        assert!(!guard.try_begin(), "the exit found the guard held");
+        assert!(guard.finish_after_ready(mark));
         assert!(guard.is_held());
+    }
 
-        // Another supervisor took over after the release: this one stops.
+    /// The supervisor's loop, as `daemon::schedule_restart` runs it: each
+    /// pass ends when the daemon answers, `pass` returning the mark taken
+    /// before the check that answered. Returns how many passes ran.
+    fn supervise(guard: &RestartGuard, mut pass: impl FnMut(&RestartGuard) -> ExitMark) -> usize {
+        let mut passes = 0;
+        loop {
+            passes += 1;
+            let mark = pass(guard);
+            if !guard.finish_after_ready(mark) || passes >= 10 {
+                return passes;
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_start_then_a_healthy_external_daemon_ends_the_supervisor() {
+        // A launch agent holds the data lock while it starts: the bundled
+        // sidecar this run started exits, then the agent answers. Nothing of
+        // the shell's own is running, so nothing is left to watch.
         let guard = RestartGuard::default();
         assert!(guard.try_begin());
-        let other = &guard;
-        assert!(!guard.finish_after_ready(|| {
-            assert!(other.try_begin(), "a new exit began a supervisor");
-            true
-        }));
-        assert!(guard.is_held(), "held by the other supervisor");
+        let passes = supervise(&guard, |guard| {
+            // The start: the sidecar exits before it answers, and its exit
+            // event finds this supervisor holding the guard.
+            guard.record_exit();
+            assert!(!guard.try_begin());
+            // The next check: the external daemon answers.
+            guard.mark()
+        });
+        assert_eq!(passes, 1, "no second look at a healthy daemon");
+        assert!(!guard.is_held());
+    }
+
+    #[test]
+    fn a_sidecar_that_answers_then_exits_gets_one_more_pass() {
+        let guard = RestartGuard::default();
+        assert!(guard.try_begin());
+        let mut first = true;
+        let passes = supervise(&guard, |guard| {
+            let mark = guard.mark();
+            if std::mem::take(&mut first) {
+                // It answered, then crashed before the release.
+                guard.record_exit();
+            }
+            mark
+        });
+        assert_eq!(passes, 2);
+        assert!(!guard.is_held());
     }
 }

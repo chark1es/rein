@@ -27,8 +27,8 @@ use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use crate::diagnostics;
 use crate::leftovers;
 use crate::lifecycle::{
-    self, AfterExit, DaemonFailure, NotStarted, Quitting, RestartGuard, Settle, SpawnAttempts,
-    SpawnGate,
+    self, AfterExit, DaemonFailure, ExitMark, NotStarted, Quitting, RestartGuard, Settle,
+    SpawnAttempts, SpawnGate,
 };
 use crate::platform;
 use crate::shutdown::{self, StopOutcome, StopReport, StopTarget, UpdateStopError};
@@ -415,13 +415,6 @@ impl DaemonState {
             failure: *lock(&self.failure),
         }
     }
-
-    /// Whether the sidecar this shell started last has exited.
-    fn own_exited(&self) -> bool {
-        lock(&self.sidecar)
-            .as_ref()
-            .is_some_and(StopTarget::has_exited)
-    }
 }
 
 /// The local daemon's state, for a view that loaded after an event (ADR-220).
@@ -612,7 +605,7 @@ pub async fn bootstrap(app: AppHandle) {
 /// bounded number of times ([`SpawnAttempts`]); past those this caller
 /// reports offline and the supervisor keeps trying ([`schedule_restart`]).
 async fn ensure_local(app: &AppHandle) -> bool {
-    let online = ensure_local_inline(app).await;
+    let online = ensure_local_inline(app).await.is_some();
     if !online {
         // This caller stops waiting; the supervisor goes on, more slowly,
         // unless the daemon said starting it again cannot help.
@@ -622,29 +615,34 @@ async fn ensure_local(app: &AppHandle) -> bool {
 }
 
 /// [`ensure_local`] for this caller alone: at most [`lifecycle::INLINE_ATTEMPTS`]
-/// starts in a row before it reports offline.
-async fn ensure_local_inline(app: &AppHandle) -> bool {
+/// starts in a row before it reports offline. `Some` once the daemon
+/// answers, with the own-exit count taken just before the check that said
+/// so: an exit of the shell's sidecar after it is one the supervisor has not
+/// seen ([`RestartGuard::finish_after_ready`]).
+async fn ensure_local_inline(app: &AppHandle) -> Option<ExitMark> {
+    let daemon = app.state::<DaemonState>();
+    let restarting = &daemon.restarting;
+    let mut mark = restarting.mark();
     let mut port_state = take_over_leftovers(app).await;
     loop {
         match port_state {
-            PortState::AlreadyHealthy => return true,
+            PortState::AlreadyHealthy => return Some(mark),
             PortState::NotListening => {
                 // `take_over_leftovers` just saw ECONNREFUSED on the loopback
                 // port; skip a duplicate `/healthz` probe before spawning.
                 port_state = PortState::CheckAgain;
             }
             PortState::CheckAgain => {
+                mark = restarting.mark();
                 let healthy = tauri::async_runtime::spawn_blocking(|| is_healthy(LOCAL_PORT))
                     .await
                     .unwrap_or(false);
                 if healthy {
-                    return true;
+                    return Some(mark);
                 }
             }
         }
-        let Some(launch) = launch_local(app).await else {
-            return false;
-        };
+        let launch = launch_local(app).await?;
         if launch == Launch::Skipped {
             // Nothing was started now. Only a sidecar of ours that is still
             // starting is worth the start timeout; otherwise answer at once
@@ -660,19 +658,20 @@ async fn ensure_local_inline(app: &AppHandle) -> bool {
                     tokio::time::sleep_until(at.into()).await;
                     continue;
                 }
-                NotStarted::Offline => return false,
+                NotStarted::Offline => return None,
             }
         }
+        mark = restarting.mark();
         match wait_for_start(app, launch).await {
-            Start::Healthy => return true,
-            Start::TimedOut => return false,
+            Start::Healthy => return Some(mark),
+            Start::TimedOut => return None,
             Start::Exited => {
                 let next = lock(&app.state::<DaemonState>().spawn_attempts).inline_retry_at();
                 let Some(next) = next else {
                     diagnostics::warn(
                         "reind exited before it answered; trying again later in the background",
                     );
-                    return false;
+                    return None;
                 };
                 diagnostics::info("reind exited before it answered; starting it again");
                 tokio::time::sleep_until(next.into()).await;
@@ -717,10 +716,12 @@ fn schedule_restart(app: &AppHandle) {
                     break;
                 }
             }
-            if ensure_local_inline(&app).await {
-                // An exit between the answer and the release found the guard
-                // still held and left it to this task: look once more.
-                if state.restarting.finish_after_ready(|| state.own_exited()) {
+            if let Some(mark) = ensure_local_inline(&app).await {
+                // An exit of the shell's own sidecar after the check that
+                // answered found the guard still held and left it to this
+                // task: look once more. One it already saw (a start that
+                // failed before a launch agent answered) does not count.
+                if state.restarting.finish_after_ready(mark) {
                     continue;
                 }
                 return;
@@ -732,6 +733,10 @@ fn schedule_restart(app: &AppHandle) {
 
 /// What the shell does once its sidecar exited on its own with `code`.
 fn on_sidecar_exit(app: &AppHandle, code: Option<i32>, current: bool) {
+    if current {
+        // Before any supervisor may begin below (ADR-220).
+        app.state::<DaemonState>().restarting.record_exit();
+    }
     match lifecycle::after_exit(code) {
         AfterExit::Fail(failure) => {
             let state = app.state::<DaemonState>();
