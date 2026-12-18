@@ -50,6 +50,7 @@ impl Fake {
                 r#"#!/bin/sh
 printf '%s\n' --- "$@" >> '{log}'
 {hold}
+if [ "$*" = "devices -l" ] && [ -f '{dir}/fail-devices' ]; then echo 'error: protocol fault (no status)' >&2; exit 1; fi
 case "$*" in
   "devices -l") hold devices ;;
   *" exec-out screencap") hold screencap ;;
@@ -560,6 +561,50 @@ async fn a_device_that_goes_away_ends_its_stream() {
             ..
         }
     ));
+}
+
+#[tokio::test]
+async fn a_failed_listing_keeps_the_last_devices_and_input_still_reaches_them() {
+    let fake = Fake::new();
+    let data = tempfile::tempdir().unwrap();
+    let service = fake.service(data.path(), true);
+    let listing = service.list().await;
+    assert!(listing.devices.iter().any(|d| d.id == EMULATOR));
+
+    // adb's server restarts, or `simctl` times out while Xcode boots a
+    // Simulator: the tool fails for a moment.
+    std::fs::write(fake.dir.path().join("fail-devices"), "").unwrap();
+    let listing = service.list().await;
+    assert_eq!(listing.problems.len(), 1, "{:?}", listing.problems);
+    let running = listing
+        .devices
+        .iter()
+        .find(|d| d.id == EMULATOR)
+        .expect("the emulator stays listed");
+    assert_eq!(running.state, DeviceState::Running);
+    assert!(
+        !listing.devices.iter().any(|d| d.id == "avd:Pixel_8_API_35"),
+        "the AVD it runs is not offered to start a second time"
+    );
+    service
+        .input(
+            EMULATOR,
+            DeviceInput::Tap { x: 0.5, y: 0.5 },
+            InputOrigin::Person,
+        )
+        .await
+        .expect("input still reaches the running emulator");
+
+    // A listing that works and no longer names it is believed.
+    std::fs::remove_file(fake.dir.path().join("fail-devices")).unwrap();
+    std::fs::write(
+        fake.dir.path().join("devices.txt"),
+        "List of devices attached\n",
+    )
+    .unwrap();
+    let listing = service.list().await;
+    assert!(listing.problems.is_empty(), "{:?}", listing.problems);
+    assert!(!listing.devices.iter().any(|d| d.id == EMULATOR));
 }
 
 fn provider(fake: &Fake, data: &Path, agent_tools: bool) -> (DeviceToolsProvider, HostId) {

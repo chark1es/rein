@@ -111,6 +111,17 @@ pub struct Listing {
     pub problems: Vec<String>,
 }
 
+/// One tool whose devices a listing reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ListSource {
+    /// `adb devices`: phones and running emulators.
+    Adb,
+    /// `emulator -list-avds`: emulators that can start.
+    Avds,
+    /// `xcrun simctl list`: Simulators.
+    Simctl,
+}
+
 /// A running device, as the commands address it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Target {
@@ -224,6 +235,11 @@ pub struct DeviceService {
     /// Each device's id, platform, state and kind from the newest listing;
     /// input and watches only reach a device a listing named.
     known: Mutex<HashMap<String, (DevicePlatform, DeviceState, DeviceKind)>>,
+    /// What each tool listed the last time it answered. A tool that fails
+    /// or times out for a moment (adb's server restarting, `simctl` while
+    /// Xcode boots a Simulator) lists these again, beside its error, instead
+    /// of emptying its platform and making input to a running device fail.
+    last_good: Mutex<HashMap<ListSource, Vec<DeviceSummary>>>,
     /// Each device's input queue, so inputs run one at a time, in the order
     /// they arrived, from every client and agent. The number tells a queue
     /// that went idle whether the entry is still its own.
@@ -278,6 +294,7 @@ impl DeviceService {
             streams: Mutex::new(HashMap::new()),
             screens: Mutex::new(HashMap::new()),
             known: Mutex::new(HashMap::new()),
+            last_good: Mutex::new(HashMap::new()),
             inputs: Mutex::new(HashMap::new()),
             next_queue: AtomicU64::new(0),
         })
@@ -367,6 +384,10 @@ impl DeviceService {
     /// nothing more once it goes off part-way; such a listing is empty.
     pub async fn list(&self) -> Listing {
         if !self.settings().enabled {
+            self.last_good
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
             return Listing::default();
         }
         let tools = Toolchain::detect(&self.env);
@@ -377,16 +398,20 @@ impl DeviceService {
         if let Some(adb) = &tools.adb {
             self.list_android(adb, tools.emulator.as_deref(), &mut listing)
                 .await;
+        } else {
+            self.forget(ListSource::Adb);
+            self.forget(ListSource::Avds);
         }
         if let Some(xcrun) = &tools.xcrun {
             let args = ["simctl", "list", "-j", "devices"].map(str::to_owned);
-            match self.list_tool(xcrun, &args, LIST_TIMEOUT).await {
-                Ok(output) => match parse::simctl_devices(&output.text()) {
-                    Ok(devices) => listing.devices.extend(devices),
-                    Err(error) => listing.problems.push(error),
-                },
-                Err(error) => listing.problems.push(error),
-            }
+            let listed = self
+                .list_tool(xcrun, &args, LIST_TIMEOUT)
+                .await
+                .and_then(|output| parse::simctl_devices(&output.text()));
+            let devices = self.settle(ListSource::Simctl, listed, &mut listing.problems);
+            listing.devices.extend(devices);
+        } else {
+            self.forget(ListSource::Simctl);
         }
         listing.devices.sort_by(|a, b| {
             let rank = |d: &DeviceSummary| {
@@ -408,81 +433,56 @@ impl DeviceService {
         listing
     }
 
-    async fn list_android(&self, adb: &Path, emulator: Option<&Path>, listing: &mut Listing) {
-        let args = ["devices", "-l"].map(str::to_owned);
-        let mut running_avds = Vec::new();
-        match self.list_tool(adb, &args, LIST_TIMEOUT).await {
-            Ok(output) => {
-                for device in parse::adb_devices(&output.text()) {
-                    let kind = if device.is_emulator() {
-                        DeviceKind::Emulator
-                    } else {
-                        DeviceKind::Physical
-                    };
-                    let mut summary = DeviceSummary {
-                        id: device.serial.clone(),
-                        name: device
-                            .model
-                            .clone()
-                            .unwrap_or_else(|| device.serial.clone()),
-                        platform: DevicePlatform::Android,
-                        kind,
-                        state: device.state,
-                        os_version: None,
-                        accepts_input: device.state == DeviceState::Running,
-                        avd: None,
-                    };
-                    if device.state == DeviceState::Running {
-                        let props = self
-                            .list_tool(
-                                adb,
-                                &command::adb_shell(&device.serial, &["getprop"]),
-                                QUERY_TIMEOUT,
-                            )
-                            .await
-                            .map(|output| parse::getprop(&output.text()))
-                            .unwrap_or_default();
-                        summary.os_version = props.get("ro.build.version.release").cloned();
-                        if let Some(model) = props.get("ro.product.model") {
-                            summary.name = model.clone();
-                        }
-                        if device.is_emulator() {
-                            if props.get("sys.boot_completed").map(String::as_str) != Some("1") {
-                                summary.state = DeviceState::Booting;
-                                summary.accepts_input = false;
-                            }
-                            let args =
-                                ["-s", &device.serial, "emu", "avd", "name"].map(str::to_owned);
-                            if let Some(name) = self
-                                .list_tool(adb, &args, QUERY_TIMEOUT)
-                                .await
-                                .ok()
-                                .and_then(|output| parse::emu_avd_name(&output.text()))
-                            {
-                                summary.name = name.replace('_', " ");
-                                summary.avd = Some(name.clone());
-                                running_avds.push(name);
-                            }
-                        }
-                    }
-                    listing.devices.push(summary);
-                }
+    /// What `source` lists this time: what it found, remembered as its last
+    /// good answer, or after a failure its last good answer again, with the
+    /// failure in `problems`.
+    fn settle(
+        &self,
+        source: ListSource,
+        listed: Result<Vec<DeviceSummary>, String>,
+        problems: &mut Vec<String>,
+    ) -> Vec<DeviceSummary> {
+        let mut last_good = self.last_good.lock().unwrap_or_else(|p| p.into_inner());
+        match listed {
+            Ok(devices) => {
+                last_good.insert(source, devices.clone());
+                devices
             }
-            Err(error) => listing.problems.push(error),
+            Err(error) => {
+                problems.push(error);
+                last_good.get(&source).cloned().unwrap_or_default()
+            }
         }
+    }
+
+    /// Forgets what `source` listed: its tool is gone.
+    fn forget(&self, source: ListSource) {
+        self.last_good
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&source);
+    }
+
+    async fn list_android(&self, adb: &Path, emulator: Option<&Path>, listing: &mut Listing) {
+        let listed = self.list_adb(adb).await;
+        let devices = self.settle(ListSource::Adb, listed, &mut listing.problems);
+        // An AVD that runs is listed once, as its emulator.
+        let running_avds: Vec<String> = devices
+            .iter()
+            .filter_map(|device| device.avd.clone())
+            .collect();
+        listing.devices.extend(devices);
         let Some(emulator) = emulator else {
+            self.forget(ListSource::Avds);
             return;
         };
-        match self
+        let listed = self
             .list_tool(emulator, &["-list-avds".to_owned()], LIST_TIMEOUT)
             .await
-        {
-            Ok(output) => {
-                for name in parse::avd_names(&output.text()) {
-                    if running_avds.contains(&name) {
-                        continue;
-                    }
-                    listing.devices.push(DeviceSummary {
+            .map(|output| {
+                parse::avd_names(&output.text())
+                    .into_iter()
+                    .map(|name| DeviceSummary {
                         id: format!("avd:{name}"),
                         name: name.replace('_', " "),
                         platform: DevicePlatform::Android,
@@ -491,11 +491,75 @@ impl DeviceService {
                         os_version: None,
                         accepts_input: false,
                         avd: Some(name),
-                    });
+                    })
+                    .collect()
+            });
+        let avds = self.settle(ListSource::Avds, listed, &mut listing.problems);
+        listing.devices.extend(avds.into_iter().filter(|avd| {
+            avd.avd
+                .as_ref()
+                .is_none_or(|name| !running_avds.contains(name))
+        }));
+    }
+
+    /// The devices `adb` reaches, each running one asked for its details.
+    async fn list_adb(&self, adb: &Path) -> Result<Vec<DeviceSummary>, String> {
+        let args = ["devices", "-l"].map(str::to_owned);
+        let output = self.list_tool(adb, &args, LIST_TIMEOUT).await?;
+        let mut devices = Vec::new();
+        for device in parse::adb_devices(&output.text()) {
+            let kind = if device.is_emulator() {
+                DeviceKind::Emulator
+            } else {
+                DeviceKind::Physical
+            };
+            let mut summary = DeviceSummary {
+                id: device.serial.clone(),
+                name: device
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| device.serial.clone()),
+                platform: DevicePlatform::Android,
+                kind,
+                state: device.state,
+                os_version: None,
+                accepts_input: device.state == DeviceState::Running,
+                avd: None,
+            };
+            if device.state == DeviceState::Running {
+                let props = self
+                    .list_tool(
+                        adb,
+                        &command::adb_shell(&device.serial, &["getprop"]),
+                        QUERY_TIMEOUT,
+                    )
+                    .await
+                    .map(|output| parse::getprop(&output.text()))
+                    .unwrap_or_default();
+                summary.os_version = props.get("ro.build.version.release").cloned();
+                if let Some(model) = props.get("ro.product.model") {
+                    summary.name = model.clone();
+                }
+                if device.is_emulator() {
+                    if props.get("sys.boot_completed").map(String::as_str) != Some("1") {
+                        summary.state = DeviceState::Booting;
+                        summary.accepts_input = false;
+                    }
+                    let args = ["-s", &device.serial, "emu", "avd", "name"].map(str::to_owned);
+                    if let Some(name) = self
+                        .list_tool(adb, &args, QUERY_TIMEOUT)
+                        .await
+                        .ok()
+                        .and_then(|output| parse::emu_avd_name(&output.text()))
+                    {
+                        summary.name = name.replace('_', " ");
+                        summary.avd = Some(name);
+                    }
                 }
             }
-            Err(error) => listing.problems.push(error),
+            devices.push(summary);
         }
+        Ok(devices)
     }
 
     /// The running device `id` names, from the newest listing or a fresh
