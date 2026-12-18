@@ -1395,6 +1395,31 @@ fn spawn_stdout_reader(
                     continue;
                 }
 
+                // Server request ids are scoped to the connection, including
+                // requests from child threads. Match the JSON type as well.
+                if method == "serverRequest/resolved" {
+                    let request_id = &value["params"]["requestId"];
+                    let withdrawn = {
+                        let mut pending = lock(&approvals);
+                        let id = pending.iter().find_map(|(id, request)| {
+                            (&request.rpc_id == request_id).then(|| id.clone())
+                        });
+                        if let Some(id) = &id {
+                            pending.remove(id);
+                        }
+                        id
+                    };
+                    if let Some(approval_id) = withdrawn {
+                        let mut events: Vec<_> =
+                            subagents.note_answered(&approval_id).into_iter().collect();
+                        events.push(HarnessEvent::ApprovalWithdrawn { approval_id });
+                        if publish(&events_tx, &interrupt_requested, &mut events).await {
+                            return;
+                        }
+                    }
+                    continue;
+                }
+
                 // A subagent's own thread is not this session's turn: its
                 // notifications only update the subagent (ADR-156).
                 let own = parser

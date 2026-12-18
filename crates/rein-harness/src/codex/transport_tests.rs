@@ -211,3 +211,34 @@ async fn persistent_noise_closes_the_transport() {
         })
     ));
 }
+
+#[tokio::test]
+async fn server_resolution_withdraws_only_the_matching_approval() {
+    let mut session = peer(r#"
+      printf '{"id":%s,"result":{}}\n' "$id"
+      echo '{"id":7,"method":"item/commandExecution/requestApproval","params":{"itemId":"one","command":"pwd"}}'
+      echo '{"id":"7","method":"item/commandExecution/requestApproval","params":{"itemId":"two","command":"ls"}}'
+      echo '{"method":"serverRequest/resolved","params":{"requestId":"7"}}'
+      echo '{"method":"serverRequest/resolved","params":{"requestId":"7"}}'
+      echo '{"method":"serverRequest/resolved","params":{"requestId":7}}'"#).await;
+    let mut events = session.events();
+    session.send(input()).await.unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let Some(HarnessEvent::ApprovalRequested { approval_id, .. }) = events.next().await else {
+            panic!("missing approval")
+        };
+        ids.push(approval_id);
+    }
+    for expected in ids.into_iter().rev() {
+        assert!(
+            matches!(timeout(BOUND,events.next()).await.unwrap(),Some(HarnessEvent::ApprovalWithdrawn{approval_id}) if approval_id==expected)
+        );
+        assert!(matches!(
+            session
+                .respond_approval(&expected, ApprovalDecision::Approve, None)
+                .await,
+            Err(HarnessError::Unsupported { .. })
+        ));
+    }
+}
