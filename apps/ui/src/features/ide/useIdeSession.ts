@@ -192,6 +192,21 @@ function fromDisk(file: FsFileContent): Partial<IdeTab> {
   };
 }
 
+/**
+ * A watcher reread that finds exactly what the tab last read or wrote. The
+ * daemon reports the editor's own save as a change too (it renames the written
+ * file into place), and that report can come after the write has returned.
+ */
+function isSaveConfirmation(tab: IdeTab, file: FsFileContent): boolean {
+  return (
+    !tab.loading &&
+    !tab.error &&
+    tab.etag !== null &&
+    file.etag === tab.etag &&
+    (file.content ?? "") === tab.savedContent
+  );
+}
+
 function omit<T>(record: Record<string, T>, key: string): Record<string, T> {
   if (!(key in record)) return record;
   const next = { ...record };
@@ -334,8 +349,14 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
   // Files and tabs
   // -------------------------------------------------------------------
 
+  /**
+   * Reads a file into its tab. `fromWatcher` marks a reread after a change
+   * event: when the file still holds what the tab last acknowledged (same etag
+   * and text), the event was the editor's own save arriving late, so the buffer,
+   * its undo history and its line ending stay as they are.
+   */
   const readInto = useCallback(
-    async (path: string, line: number | null = null, activate = true) => {
+    async (path: string, line: number | null = null, activate = true, fromWatcher = false) => {
       const target = workspaceRef.current;
       if (!target) return;
       if (activate) {
@@ -353,15 +374,21 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
           bytes_base64: false,
         });
         if (response.type !== "fs_file") return;
-        const loaded = fromDisk(response.file);
-        setState((current) => ({
-          ...current,
-          external: omit(current.external, path),
-          tabs: updateTab(current.tabs, path, {
-            ...loaded,
-            ...(line === null ? {} : { revealLine: line, revealNonce: Date.now() }),
-          }),
-        }));
+        const read = response.file;
+        setState((current) => {
+          const tab = current.tabs.tabs.find((entry) => entry.path === path);
+          if (fromWatcher && tab && isSaveConfirmation(tab, read)) {
+            return { ...current, external: omit(current.external, path) };
+          }
+          return {
+            ...current,
+            external: omit(current.external, path),
+            tabs: updateTab(current.tabs, path, {
+              ...fromDisk(read),
+              ...(line === null ? {} : { revealLine: line, revealNonce: Date.now() }),
+            }),
+          };
+        });
       } catch (error) {
         setState((current) => ({
           ...current,
@@ -1454,7 +1481,7 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
         }));
         return;
       }
-      void readInto(event.path);
+      void readInto(event.path, null, true, true);
     });
     return off;
   }, [watchedPath, readInto, setState]);

@@ -22,6 +22,10 @@ const daemon = vi.hoisted(() => ({
   requests: [] as Request[],
   /** The next write is refused because the file changed to this text. */
   conflict: null as string | null,
+  /** The etag each file got from its last accepted write. */
+  etags: {} as Record<string, string>,
+  /** The session's daemon event listeners, to deliver watcher events. */
+  listeners: [] as ((envelope: { event: unknown }) => void)[],
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
@@ -59,11 +63,12 @@ vi.mock("@/lib/store/appStore", () => ({
             };
           }
           daemon.files[path] = request.content ?? "";
+          daemon.etags[path] = `etag-${daemon.requests.length}`;
           return {
             type: "fs_written",
             result: {
               path,
-              etag: `etag-${daemon.requests.length}`,
+              etag: daemon.etags[path],
               size_bytes: request.content?.length ?? 0,
               modified_at: null,
               conflict: null,
@@ -74,7 +79,12 @@ vi.mock("@/lib/store/appStore", () => ({
           throw new Error(`unexpected request ${request.type}`);
       }
     },
-    onEvent: () => () => undefined,
+    onEvent: (listener: (envelope: { event: unknown }) => void) => {
+      daemon.listeners.push(listener);
+      return () => {
+        daemon.listeners = daemon.listeners.filter((entry) => entry !== listener);
+      };
+    },
   }),
 }));
 
@@ -87,7 +97,7 @@ function file(path: string): FsFileContent {
   return {
     path,
     content,
-    etag: `etag-${path}`,
+    etag: daemon.etags[path] ?? `etag-${path}`,
     encoding: "utf-8",
     size_bytes: content.length,
     binary: false,
@@ -139,6 +149,8 @@ beforeEach(() => {
   daemon.files = {};
   daemon.requests = [];
   daemon.conflict = null;
+  daemon.etags = {};
+  daemon.listeners = [];
   latest = null;
 });
 
@@ -192,6 +204,18 @@ function type(container: HTMLElement, insert: string): void {
 async function save(path: string): Promise<void> {
   await act(async () => {
     await latest?.saveTab(path);
+  });
+  await flush();
+}
+
+/** The workspace watcher reports a change to `path`, as after a rename into place. */
+async function changedOnDisk(path: string): Promise<void> {
+  await act(async () => {
+    for (const listener of daemon.listeners) {
+      listener({
+        event: { type: "fs_changed", workspace: `/work-${project}`, path, change: "modified" },
+      });
+    }
   });
   await flush();
 }
@@ -286,6 +310,46 @@ describe("Save never writes text the file did not hold", () => {
     undoKey(container);
     await save("a.bat");
     expect(writes().map((request) => request.content)).toEqual(["a", "a\r\nb\r\n"]);
+  });
+
+  it("keeps Undo and CRLF when the watcher reports the editor's own save late", async () => {
+    daemon.files = { "a.bat": "a\r\nb\r\n" };
+    const container = await mount();
+    await open("a.bat");
+    const view = editorView(container);
+    act(() => {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: "a" },
+        userEvent: "input.type",
+      });
+    });
+    await save("a.bat");
+    const revision = latest?.active?.diskRevision;
+    daemon.requests = [];
+    await changedOnDisk("a.bat");
+    // The reread happened and found the acknowledged write.
+    expect(daemon.requests.map((request) => request.type)).toEqual(["fs_read"]);
+    expect(latest?.active?.diskRevision).toBe(revision);
+    undoKey(container);
+    expect(editorView(container).state.doc.toString()).toBe("a\nb\n");
+    await save("a.bat");
+    expect(writes().map((request) => request.content)).toEqual(["a\r\nb\r\n"]);
+    // Adding the lines back by hand after another save also writes CRLF.
+    act(() => {
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: "a" },
+        userEvent: "input.type",
+      });
+    });
+    await save("a.bat");
+    await changedOnDisk("a.bat");
+    type(container, "\nb\nc\n");
+    await save("a.bat");
+    expect(writes().map((request) => request.content)).toEqual([
+      "a\r\nb\r\n",
+      "a",
+      "a\r\nb\r\nc\r\n",
+    ]);
   });
 
   it("keeps CRLF when an edited CRLF file is saved", async () => {
