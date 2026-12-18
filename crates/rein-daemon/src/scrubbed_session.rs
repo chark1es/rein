@@ -93,6 +93,7 @@ fn scrub_error(error: HarnessError, guard: &LiveGuard) -> HarnessError {
 
 #[async_trait]
 impl HarnessSession for ScrubbedSession {
+    fn steer_mode(&self)->rein_protocol::SteerMode {self.inner.steer_mode()}
     fn kind(&self) -> HarnessKind {
         self.inner.kind()
     }

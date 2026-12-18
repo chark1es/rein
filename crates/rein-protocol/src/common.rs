@@ -910,6 +910,19 @@ pub enum ThreadWait {
     },
 }
 
+/// How the live adapter takes a follow-up.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Serialize,Deserialize,TS)]
+#[serde(rename_all="snake_case")]
+pub enum SteerMode {
+    /// Queue only.
+    #[default]
+    None,
+    /// The provider can take input during a turn.
+    Native,
+    /// Cancel the observed turn and start the message next.
+    Restart,
+}
+
 /// Live controls for the named active turn and its follow-ups (ADR-180).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct TurnControls {
@@ -926,6 +939,10 @@ pub struct TurnControls {
     /// The first prompt is accepted and this turn still takes input.
     #[serde(default)]
     pub steer_ready: bool,
+    /// A session can narrow this based on the executable or handshake.
+    #[serde(default)]
+    #[ts(optional)]
+    pub steer_mode: Option<SteerMode>,
     /// Row promoted into the active turn, so clients can retire it immediately.
     #[serde(default)]
     #[ts(optional)]

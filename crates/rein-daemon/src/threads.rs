@@ -1728,6 +1728,7 @@ type SharedSession = Arc<SessionAccess>;
 
 struct SessionAccess {
     session: Mutex<Box<dyn HarnessSession>>,
+    steer_mode:rein_protocol::SteerMode,
     interrupt: Option<rein_harness::InterruptHandle>,
     // A session-wide cancel must finish before another prompt can start.
     // No settings, steer or provider request holds this fence.
@@ -4351,10 +4352,11 @@ impl ThreadRecord {
             queued_count: self.visible_queue_len(),
             queue_revision: self.queue_revision,
             active_turn_id: self.active.as_ref().map(|active| active.turn_id.clone()),
-            steer: rein_harness::capabilities(self.meta.harness).steer,
+            steer: self.steer_mode()!=rein_protocol::SteerMode::None,
             turn_controls: Some(rein_protocol::TurnControls {
                 stopping: self.active.as_ref().is_some_and(|a|a.dispatch.stopping.load(Ordering::SeqCst)),
                 force_stop: self.active.as_ref().filter(|a|a.dispatch.stop_unresponsive.load(Ordering::SeqCst)).map(|a|format!("stop:{}",a.turn_id)),
+                steer_mode: Some(self.steer_mode()),
                 steer_ready: self.steer_ready(),
                 promoted:self.active.as_ref().and_then(|a|a.queue_id.clone()),
                 queue_held: self.meta.restart.queue_held && !self.meta.queued.is_empty(),
@@ -5011,8 +5013,16 @@ impl ThreadRecord {
     /// The revision is what a client compares with the one its cached rows came
     /// from, so bump it for every mutation (edit, removal, reorder, enqueue,
     /// promotion) and before the emit that publishes the change.
+    fn steer_mode(&self) -> rein_protocol::SteerMode {
+        self.live_session().map_or_else(||rein_harness::capabilities(self.meta.harness).steer,|session|session.steer_mode)
+    }
+
     fn steer_ready(&self) -> bool {
-        self.live_session().is_some() && rein_harness::capabilities(self.meta.harness).steer &&
+        if matches!(self.meta.harness,HarnessKind::Acp|HarnessKind::Antigravity) {
+            let waits=self.open_waits();
+            if waits.approval || waits.question {return false;}
+        }
+        self.live_session().is_some() && self.steer_mode()!=rein_protocol::SteerMode::None &&
         self.active.as_ref().is_some_and(|active| active.dispatch.state()==DispatchState::Claimed && active.dispatch.write_accepted())
     }
 
@@ -10697,6 +10707,7 @@ impl ThreadManager {
             .await?;
         let harness_attachments = harness_refs(&resolved_attachments);
 
+        let mut restart=None;
         if mode == SendMode::Steer {
             let active = {
                 let mut record = handle.lock().await;
@@ -10729,7 +10740,7 @@ impl ThreadManager {
                                 .into(),
                         ));
                     }
-                    if !rein_harness::capabilities(harness).steer {
+                    if live.as_ref().is_some_and(|s|s.steer_mode==rein_protocol::SteerMode::None) {
                         return Err(ManagerError::Unsupported(format!(
                             "{harness:?} cannot take a message into a running turn; send it as a follow-up instead"
                         )));
@@ -10747,6 +10758,9 @@ impl ThreadManager {
                             "the agent is still starting; try steering again in a moment".into(),
                         ));
                     };
+                    if session.steer_mode==rein_protocol::SteerMode::Restart {
+                        restart=Some(active_turn_id);
+                    } else {
                     let now = self.now();
                     let message_id = QueuedMessageId::new_uuid_v7();
                     // The claim is in flight from before its `sending` write
@@ -11073,6 +11087,7 @@ impl ThreadManager {
                         }
                     }
                     return Ok(accepted);
+                    }
                 }
                 // A turn runs but the client named none: it last saw idle, so
                 // this message waits in the queue instead of steering a turn
@@ -11102,6 +11117,9 @@ impl ThreadManager {
         }
 
         let now = self.now();
+        if let Some(expected)=&restart && (!record.steer_ready() || record.active.as_ref().is_none_or(|a|&a.turn_id!=expected)) {
+            return Err(ManagerError::Conflict("the turn is no longer accepting a steer".into()));
+        }
         if restart_of.is_some() && record.active.is_some() {
             return Err(ManagerError::Conflict(RESTART_CONTINUE_SUPERSEDED.into()));
         }
@@ -11162,6 +11180,7 @@ impl ThreadManager {
                     record.drop_goal_prompts();
                     record.meta.queued.insert(0, row);
                 }
+                None if restart.is_some()=>record.meta.queued.insert(0,row),
                 None => record.meta.queued.push(row),
             }
             record.note_queue_change();
@@ -11194,6 +11213,9 @@ impl ThreadManager {
             drop(record);
             let (_, seq) = emitted?;
             self.inner.cancel_released_limit(thread_id, released).await;
+            if let Some(expected)=restart {
+                self.restart_after_queue(&handle,&expected).await;
+            }
             if release_pending {
                 // The delivery owner must exist now that the schedule is really
                 // cancelled: without this the parked turn would stay Pending
@@ -11779,7 +11801,7 @@ impl ThreadManager {
                 .await;
         }
 
-        let steer_ready = rein_harness::capabilities(harness).steer
+        let steer_ready = live.as_ref().is_some_and(|s|s.steer_mode!=rein_protocol::SteerMode::None)
             && active.as_ref().is_some_and(|(_, accepted)| *accepted)
             && live.is_some()
             // A steer lands in a turn that already started with its own
@@ -11791,6 +11813,11 @@ impl ThreadManager {
         if steer_ready
             && let (Some(active_turn_id), Some(session)) = (active_turn_id.clone(), live.clone())
         {
+            if session.steer_mode==rein_protocol::SteerMode::Restart {
+                let update=self.move_queued_to_front(handle.clone(),thread_id,message_id,index).await?;
+                self.restart_after_queue(&handle,&active_turn_id).await;
+                return Ok(update);
+            }
             let now = self.now();
             #[cfg(test)]
             self.inner.pause_queue_read().await;
@@ -12084,7 +12111,7 @@ impl ThreadManager {
                      turn that is already running; send it as a follow-up instead"
                         .into(),
                 ),
-                Some(_) if rein_harness::capabilities(harness).steer => ManagerError::Conflict(
+                Some(_) if live.as_ref().is_none_or(|s|s.steer_mode!=rein_protocol::SteerMode::None) => ManagerError::Conflict(
                     "the agent is still starting; try steering again in a moment".into(),
                 ),
                 Some(_) => ManagerError::Unsupported(format!(
@@ -12783,16 +12810,28 @@ impl ThreadManager {
     /// turn that took its place.
     pub async fn interrupt(&self, thread_id: &ThreadId) -> Result<(), ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
+        self.request_stop(handle,None).await
+    }
+
+    async fn request_stop(&self, handle:ThreadHandle, restart:Option<&TurnId>)->Result<(),ManagerError> {
         let mut record=handle.lock().await;
+        if let Some(expected)=restart && record.active.as_ref().is_none_or(|active| &active.turn_id!=expected){return Ok(());}
         let Some(active)=record.active.as_ref() else {
+            let thread_id=record.meta.thread_id.clone();
             drop(record);
-            return self.stop_waiting(&handle,thread_id).await;
+            return self.stop_waiting(&handle,&thread_id).await;
         };
         let dispatch=active.dispatch.clone();
-        if dispatch.stopping.swap(true,Ordering::SeqCst) {return Ok(());}
+        if dispatch.stopping.swap(true,Ordering::SeqCst) {
+            if restart.is_none() && !record.meta.restart.queue_held {
+                record.meta.restart.queue_held=true;
+                self.inner.emit(&mut record,vec![],vec![]).await?;
+            }
+            return Ok(());
+        }
         let turn_id=active.turn_id.clone();
         let outcome=dispatch.stop();
-        record.meta.restart.queue_held=true;
+        if restart.is_none(){record.meta.restart.queue_held=true;}
         if !record.meta.queued.is_empty(){record.note_queue_change();}
         let live=record.live_session().is_some();
         if outcome==StopOutcome::StoppedBeforeSend || !live {
@@ -12822,6 +12861,11 @@ impl ThreadManager {
             tracing::warn!(%error,"could not publish Stop request");
         }
         Ok(())
+    }
+
+    /// A restart has committed its follow-up before interrupting the observed turn.
+    async fn restart_after_queue(&self,handle:&ThreadHandle,expected:&TurnId) {
+        self.request_stop(handle.clone(),Some(expected)).await.ok();
     }
 
     /// Stops `turn_id` through its own `dispatch`: drops a prompt that was
@@ -19384,6 +19428,7 @@ impl Inner {
             identity: self.agent_killer().identify(pid),
         });
         let session: SharedSession = Arc::new(SessionAccess {
+    steer_mode:session.steer_mode(),
     interrupt: session.interrupt_handle(),
     session: Mutex::new(session),
     cancel: Mutex::new(()),
@@ -46467,6 +46512,31 @@ mod tests {
             !manager.working_without_grace(&created.thread_id).await,
             "the finished thread reads as busy"
         );
+    }
+
+    #[tokio::test]
+    async fn generic_acp_steer_cancels_then_reprompts() {
+        let workspace=tempfile::tempdir().unwrap();
+        let (harness,gate)=FakeHarness::new().with_kind(HarnessKind::Acp).with_instance("demo").with_completion_gate();
+        let (harness,sends)=harness.with_send_count();
+        let (harness,stops)=harness.with_interrupt_count();
+        let host=HostId::new("host_test");
+        let manager=open_test_manager(harness,host.clone()).await;
+        let mut events=manager.subscribe();
+        let mut request=new_thread(host,workspace.path(),"first");
+        request.harness=HarnessKind::Acp;
+        request.agent_id=Some("demo".into());
+        let created=manager.create_thread(request).await.unwrap();
+        sends.wait_for(1).await;
+        let handle=manager.inner.handle(&created.thread_id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5),async {
+            while !handle.lock().await.active.as_ref().unwrap().dispatch.write_accepted(){tokio::task::yield_now().await;}
+        }).await.unwrap();
+        manager.send_message_with(&created.thread_id,"change direction".into(),vec![],SendMode::Steer,Some(created.turn_id.clone())).await.unwrap();
+        assert_eq!(next_turn_status(&mut events).await,TurnStatus::Interrupted);
+        sends.wait_for(2).await;
+        assert_eq!(stops.get(),1);
+        gate.release();
     }
 
     #[tokio::test]

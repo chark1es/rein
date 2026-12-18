@@ -797,6 +797,9 @@ pub trait HarnessSession: Send {
     /// adapter when a session-level switch is not supported.
     fn kind(&self) -> HarnessKind;
 
+    /// Session-specific steering, including any version or transport gate.
+    fn steer_mode(&self)->rein_protocol::SteerMode { capabilities(self.kind()).steer }
+
     /// Seeds a fresh session with attributed historical messages. Only a definite
     /// lack of support may return false and allow the caller to inline the text.
     async fn inject_history(
@@ -1060,9 +1063,8 @@ impl InstanceSnapshot {
 /// adapter really implements it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HarnessCapabilities {
-    /// The adapter can take a user message into the turn that is already
-    /// running, without starting a new turn.
-    pub steer: bool,
+    /// How the adapter takes a follow-up, refined by the live session.
+    pub steer: rein_protocol::SteerMode,
     /// The adapter delivers [`SessionSpec::session_instructions`] through the
     /// harness's own session instructions (ADR-087).
     pub session_instructions: bool,
@@ -1070,27 +1072,14 @@ pub struct HarnessCapabilities {
 
 /// What one harness adapter can do beyond the common trait.
 ///
-/// This is a per-harness fact, not a per-thread one: everything rein spawns for
-/// a harness has the same mid-turn input. Keeping the matrix here means the
-/// daemon, the capability listing and the UI all answer from one place.
+/// Sessions refine this default after probing the provider.
 pub fn capabilities(kind: HarnessKind) -> HarnessCapabilities {
+    use rein_protocol::SteerMode;
     HarnessCapabilities {
-        // Only Codex app-server has a request that really lands inside the
-        // running turn (`turn/steer`, which names the expected turn).
-        //
-        // Claude Code's stream-json stdin is a queue of turns, not a mid-turn
-        // channel. Measured against 2.1.330: a frame written while a turn is
-        // running is read between tool calls and folded into that turn's single
-        // `result` (`num_turns` counts it), but a frame that reaches the CLI
-        // after the `result` was emitted becomes a second turn with its own
-        // `result`. Both orders are legal and the stream does not say which one
-        // happened, so the daemon could not tell whether the first `result`
-        // settles the steer or a second one will follow. Guessing would settle a
-        // turn too early (losing the steer's answer) or wait for a `result` that
-        // never comes; rein's durable queue already gives Claude the honest
-        // follow-up, so Claude advertises no steer. OpenCode's HTTP prompt
-        // starts a queued message and ACP has one prompt at a time.
-        steer: matches!(kind, HarnessKind::Codex),
+        steer: match kind {
+            HarnessKind::Codex | HarnessKind::ClaudeCode | HarnessKind::Opencode => SteerMode::Native,
+            HarnessKind::Acp | HarnessKind::Antigravity => SteerMode::Restart,
+        },
         // Claude Code appends a file to its system prompt
         // (`--append-system-prompt-file`, checked against 2.1.333). Codex's
         // `developer_instructions` and OpenCode's prompt `system` field are
@@ -1302,14 +1291,13 @@ mod capability_tests {
     use super::*;
 
     #[test]
-    fn only_a_harness_with_a_real_mid_turn_input_advertises_steer() {
-        assert!(capabilities(HarnessKind::Codex).steer);
-        assert!(
-            !capabilities(HarnessKind::ClaudeCode).steer,
-            "Claude's stdin is a turn queue, so a steer cannot be attributed"
-        );
-        assert!(!capabilities(HarnessKind::Opencode).steer);
-        assert!(!capabilities(HarnessKind::Antigravity).steer);
-        assert!(!capabilities(HarnessKind::Acp).steer);
+    fn steering_distinguishes_native_input_from_restarting() {
+        use rein_protocol::SteerMode;
+        for kind in [HarnessKind::ClaudeCode,HarnessKind::Opencode,HarnessKind::Codex] {
+            assert_eq!(capabilities(kind).steer,SteerMode::Native);
+        }
+        for kind in [HarnessKind::Antigravity,HarnessKind::Acp]{
+            assert_eq!(capabilities(kind).steer,SteerMode::Restart);
+        }
     }
 }

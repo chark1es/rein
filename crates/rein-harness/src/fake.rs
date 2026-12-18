@@ -2651,6 +2651,10 @@ enum InterruptMode {
 
 #[async_trait]
 impl HarnessSession for FakeSession {
+    fn steer_mode(&self)->rein_protocol::SteerMode {
+        if self.kind==HarnessKind::ClaudeCode && self.steer_count.is_none() {rein_protocol::SteerMode::None}
+        else {crate::capabilities(self.kind).steer}
+    }
     fn kind(&self) -> HarnessKind {
         self.kind
     }
