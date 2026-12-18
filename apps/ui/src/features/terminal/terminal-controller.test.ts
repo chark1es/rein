@@ -285,6 +285,9 @@ describe("terminal controller query replies", () => {
     expect(reset).toHaveBeenCalledTimes(1);
     expect(write).toHaveBeenCalledWith(data, expect.any(Function));
     term.finishWrite();
+    // The daemon holds the credit window until the whole snapshot is acked.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(requests).toContainEqual(expect.objectContaining({ type: "terminal_ack", up_to_chunk: 5 }));
     pushOutput(binary, 5, "covered");
     pushOutput(binary, 6, "next");
     expect(write).toHaveBeenCalledTimes(2);
