@@ -1739,6 +1739,27 @@ describe("secure transport when the relay restarts", () => {
       reason: "relay_restarting",
     });
 
+  it("hands an established relay-only offline refusal back to the client for parking", async () => {
+    await withSockets(async () => {
+      const { frames } = start({
+        remote: remote([{ kind: "relay", endpoint: "relay" }], "test.offline-established"),
+        mintRelayUrl: async () => "wss://relay.invalid/relay",
+      });
+      await waitFor(() => FakeSocket.instances.length === 1);
+      const socket = FakeSocket.instances[0] as FakeSocket;
+      socket.accept();
+      const core = cores[0] as FakeCore;
+      (core.callbacks.ticket as (token: string) => void)("22".repeat(32));
+      socket.onmessage?.({
+        data: JSON.stringify({ type: "error", error: { code: "daemon_offline" } }),
+      });
+      (core.callbacks.redial as (index: number) => void)(0);
+      await flush();
+      expect(frames).toMatchObject([{ error: { kind: "relayHostOffline" } }]);
+      expect(FakeSocket.instances).toHaveLength(1);
+    });
+  });
+
   it("keeps an established relay-only session open, degraded, for the engine to resume", async () => {
     await withSockets(async () => {
       const statuses: Array<{ state: string; detail: string | null }> = [];

@@ -2290,6 +2290,10 @@ export class ReinClient {
     // `degraded` (ADR-091): the link is down even though the socket is not
     // closed, so say so, and come back online when a path returns.
     const degraded = status.state === "degraded";
+    if (degraded && this.relayOffline && this.transport?.relayOnly) {
+      this.parkDegradedRelay();
+      return;
+    }
     // Why the transport is degraded (e.g. `relay_restarting`, ADR-091), for
     // the status model; it can change while the state stays degraded.
     const detail = degraded ? (status.detail ?? null) : null;
@@ -2699,8 +2703,13 @@ export class ReinClient {
     }
   }
 
-  private handleClose(code: number, reason: string, source?: ClientErrorSource): void {
-    this.relayOnly = this.transport?.relayOnly === true;
+  private handleClose(
+    code: number,
+    reason: string,
+    source?: ClientErrorSource,
+    relayOnly = this.transport?.relayOnly === true,
+  ): void {
+    this.relayOnly = relayOnly;
     if (source?.kind === "relayHostOffline") this.relayOffline = true;
     try {
       this.clearSession(code, reason, source);
@@ -2851,10 +2860,20 @@ export class ReinClient {
     if (this.reconnectTimer) this.retryImmediately();
   }
 
+  /** The engine retries degraded paths inside its resume grace. Once the
+   * only route is known offline, let the client's safety poll take over. */
+  private parkDegradedRelay(): void {
+    this.abandonTransport(this.transport, 1011, "host offline", { kind: "relayHostOffline" });
+  }
+
   /** An offline push can arrive after a close has already scheduled a retry. */
   noteRelayOffline(): void {
     if (this.relayOffline) return;
     this.relayOffline = true;
+    if (this.transportDegraded && this.transport?.relayOnly) {
+      this.parkDegradedRelay();
+      return;
+    }
     if (!this.relayOnly || !this.reconnectTimer) return;
     this.clearReconnect();
     this.scheduleReconnect();
@@ -3238,9 +3257,11 @@ export class ReinClient {
     source?: ClientErrorSource,
   ): void {
     if (!transport || this.transport !== transport) return;
+    const relayOnly = this.transport.relayOnly === true;
     this.transport = null;
+    this.socketSeq += 1;
     transport.close();
-    this.handleClose(code, reason, source);
+    this.handleClose(code, reason, source, relayOnly);
   }
 
   private rejectPending(error: ReinRequestError): void {

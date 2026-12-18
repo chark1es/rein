@@ -4220,6 +4220,44 @@ it("replaces a wedged daemon despite fresh control packets without stacking prob
 });
 
 describe("relay parking", () => {
+  it.each([true, false])(
+    "parks an established relay session with offline push first: %s",
+    async (pushFirst) => {
+      vi.useFakeTimers();
+      const { client, transports } = harness(() =>
+        Object.assign(new FakeTransport(), { relayOnly: true }),
+      );
+      try {
+        client.start();
+        await settle();
+        const first = transports[0] as FakeTransport;
+        if (pushFirst) client.noteRelayOffline();
+        expect(first.closed).toBe(false);
+        first.handlers?.onTransportStatus?.({
+          session_id: "00",
+          state: "degraded",
+          active: null,
+          candidates: [],
+          switched: false,
+          detail: null,
+          updated_at: "",
+        });
+        if (!pushFirst) client.noteRelayOffline();
+        expect(first.closed).toBe(true);
+        expect(client.getSnapshot().nextRetryAt).toBe(Date.now() + 180_000);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(transports).toHaveLength(1);
+        client.wakeForPresence();
+        await settle();
+        expect(transports).toHaveLength(2);
+        expect(client.getSnapshot().status).toBe("online");
+      } finally {
+        client.stop();
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("extends a pending retry on an offline push without delaying a manual wake", () => {
     vi.useFakeTimers();
     const { client, transports } = harness(() =>
