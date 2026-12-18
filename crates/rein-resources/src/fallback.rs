@@ -215,7 +215,7 @@ impl Tracked {
         }
     }
 
-    pub(super) fn end(&mut self) {
+    pub(super) fn end(mut self) -> Option<impl FnOnce() + Send + 'static> {
         self.refresh();
         for p in self.0.values() {
             if p.pid > 1
@@ -228,13 +228,13 @@ impl Tracked {
                 }
             }
         }
-        self.0.clear();
-        // A job that left the tree before the first sample was never
-        // tracked; it still carries the launch's marker. A dev server it
-        // serves is left for the person (ADR-202).
-        if let (Some(marker), Some(since)) = (self.1.marker.take(), self.1.since) {
+        // Return the expensive marker search separately. The caller can
+        // release the tree lock and schedule the scan on a blocking thread.
+        let marker = self.1.marker?;
+        let since = self.1.since?;
+        Some(move || {
             super::launch::end_marked(&marker, since, super::launch::Listeners::Spare, None);
-        }
+        })
     }
 }
 
@@ -353,7 +353,9 @@ mod tests {
         // Started after the leader and outside its tree.
         let mut escaped = sleep();
         std::thread::sleep(std::time::Duration::from_millis(200));
-        tracked.end();
+        let scan = tracked.end().expect("a separate marker scan");
+        assert!(escaped.try_wait().unwrap().is_none());
+        std::thread::spawn(scan).join().unwrap();
         assert!(!leader.wait().expect("wait").success());
         assert!(!escaped.wait().expect("wait").success());
     }

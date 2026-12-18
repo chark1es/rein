@@ -290,13 +290,29 @@ impl Tree {
 
     /// End the leaf promptly, even while a sampler has a reference.
     pub fn end(&self) {
+        #[cfg(windows)]
         if !self.stopped.swap(true, Ordering::AcqRel) {
             self.group.end();
-            #[cfg(unix)]
-            if self.group.sampled() {
-                lock(&self.tracked).end();
-            }
         }
+        #[cfg(unix)]
+        if let Some(scan) = self.end_and_take_scan() {
+            scan();
+        }
+    }
+
+    /// End the tree immediately and return any remaining search for detached
+    /// jobs. Async callers must run this search on a blocking thread.
+    #[cfg(unix)]
+    pub fn end_and_take_scan(&self) -> Option<impl FnOnce() + Send + 'static + use<>> {
+        if self.stopped.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        self.group.end();
+        if !self.group.sampled() {
+            return None;
+        }
+        let tracked = std::mem::take(&mut *lock(&self.tracked));
+        tracked.end()
     }
 
     /// Diagnostic context for a single command. A long-lived harness may

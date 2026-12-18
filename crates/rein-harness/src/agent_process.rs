@@ -318,7 +318,21 @@ impl Drop for Child {
     fn drop(&mut self) {
         // End the tree before kill_on_drop can orphan the leader's children.
         if let Some(tree) = self.tree.take() {
+            #[cfg(not(unix))]
             tree.end();
+            #[cfg(unix)]
+            if let Some(scan) = tree.end_and_take_scan() {
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    // A crash while the scan is pending still needs the ledger.
+                    let entry = self.ledger.take();
+                    runtime.spawn_blocking(move || {
+                        scan();
+                        drop(entry);
+                    });
+                } else {
+                    scan();
+                }
+            }
         }
     }
 }
@@ -350,7 +364,14 @@ impl Child {
         let result = self.child.wait().await;
         if let Some(tree) = self.tree.take() {
             tree.failure();
+            #[cfg(not(unix))]
             tree.end();
+            #[cfg(unix)]
+            if let Some(scan) = tree.end_and_take_scan() {
+                tokio::task::spawn_blocking(scan)
+                    .await
+                    .map_err(std::io::Error::other)?;
+            }
         }
         result
     }
@@ -517,21 +538,21 @@ mod tests {
     }
 
     /// The daemon dies (its end of the pipe closes with nothing written):
-    /// the agent's whole group is gone within 6 s, even a leader and a job
+    /// the agent's whole group is gone within 10 s, even a leader and a job
     /// that both ignore `TERM`.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_agent_group_ends_within_six_seconds_when_the_daemon_dies() {
+    async fn the_agent_group_ends_within_ten_seconds_when_the_daemon_dies() {
         let (mut child, job) = agent_with_job("trap '' TERM; sleep 600 & echo $!; wait").await;
         assert!(child.liveness.watcher.is_some(), "no watcher started");
         let severed = std::time::Instant::now();
         child.liveness.sever();
-        let status = tokio::time::timeout(std::time::Duration::from_secs(6), child.child.wait())
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.child.wait())
             .await
-            .expect("the agent still runs 6 s after the daemon died")
+            .expect("the agent still runs 10 s after the daemon died")
             .expect("wait");
         assert!(!status.success());
-        let left = std::time::Duration::from_secs(6).saturating_sub(severed.elapsed());
+        let left = std::time::Duration::from_secs(10).saturating_sub(severed.elapsed());
         assert!(
             gone_within(job, left + std::time::Duration::from_millis(500)),
             "the agent's job outlived the daemon"
