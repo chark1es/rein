@@ -107,22 +107,29 @@ fn end_marker(name: &str) -> String {
     format!("__REIN_ENV_END_{name}__")
 }
 
-/// The command the login shell runs: each name's value between two marker
-/// lines, through the external `printenv` so it works the same in sh, bash,
-/// zsh, fish and nushell (only `;` and quoted words).
+/// The command the login shell runs: one helper, `/bin/sh -c '…'`, that
+/// prints each name's value between two marker lines.
+///
+/// The login shell runs a single external command, so its own options and
+/// hooks touch nothing inside: `set -e` or `set -u` cannot stop the helper
+/// at an unset name, and a `DEBUG` trap or `preexec` that prints a title
+/// escape runs once, before it. The helper inherits every exported variable,
+/// starts with a newline so its first marker is a line of its own whatever
+/// came before, and reads each value as `${NAME-}`, which is empty for an
+/// unset name. Inside the single quotes there is no `'` and no `\\`, so sh,
+/// bash, zsh, fish, nushell and csh all pass the helper through as is.
 pub fn capture_command(names: &[&str]) -> String {
-    names
-        .iter()
-        .filter(|name| valid_name(name))
-        .map(|name| {
+    let script = std::iter::once("printf \"\\n\"".to_owned())
+        .chain(names.iter().filter(|name| valid_name(name)).map(|name| {
             format!(
-                "printf '%s\\n' '{}'; printenv {name}; printf '%s\\n' '{}'",
+                "printf \"%s\\n%s\\n%s\\n\" \"{}\" \"${{{name}-}}\" \"{}\"",
                 start_marker(name),
                 end_marker(name)
             )
-        })
+        }))
         .collect::<Vec<_>>()
-        .join("; ")
+        .join("; ");
+    format!("/bin/sh -c '{script}'")
 }
 
 fn valid_name(name: &str) -> bool {
@@ -134,7 +141,8 @@ fn valid_name(name: &str) -> bool {
 }
 
 /// Reads what [`capture_command`] printed: each name's value, in `names`
-/// order. A name that is unset, empty or not framed is left out. Anything
+/// order. A name that is unset, empty, not framed or holding a NUL byte is
+/// left out. Anything
 /// outside the markers (banners, prompts, rc output) is ignored.
 pub fn parse(output: &str, names: &[&str]) -> Vec<(String, String)> {
     let mut values = Vec::new();
@@ -154,7 +162,9 @@ pub fn parse(output: &str, names: &[&str]) -> Vec<(String, String)> {
             .strip_suffix('\n')
             .unwrap_or(&output[value_start..end_line]);
         let value = value.strip_suffix('\r').unwrap_or(value);
-        if !value.is_empty() {
+        // A NUL cannot be in an environment variable: another writer's bytes
+        // got into the frame. Dropped without a word: never print a value.
+        if !value.is_empty() && !value.contains('\0') {
             values.push(((*name).to_owned(), value.to_owned()));
         }
     }
@@ -394,7 +404,6 @@ fn read_until_exit(
     mut stdout: std::process::ChildStdout,
     deadline: std::time::Instant,
 ) -> Result<Vec<u8>, CaptureError> {
-    use std::io::Read;
     use std::os::fd::AsRawFd;
     use std::time::Instant;
 
@@ -408,7 +417,6 @@ fn read_until_exit(
         return Err(CaptureError::Io(std::io::Error::last_os_error()));
     }
     let mut output = Vec::new();
-    let mut chunk = [0u8; 8192];
     let mut closed = false;
     let mut exited_at: Option<Instant> = None;
     loop {
@@ -448,25 +456,49 @@ fn read_until_exit(
         if ready == 0 {
             continue;
         }
-        // Drain what is there now.
-        loop {
-            match stdout.read(&mut chunk) {
-                Ok(0) => {
-                    closed = true;
-                    break;
-                }
-                Ok(read) => {
-                    let room = usize::try_from(MAX_OUTPUT)
-                        .unwrap_or(usize::MAX)
-                        .saturating_sub(output.len());
-                    output.extend_from_slice(&chunk[..read.min(room)]);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(CaptureError::Io(error)),
-            }
+        if drain_step(&mut stdout, &mut output).map_err(CaptureError::Io)? == Drained::Closed {
+            closed = true;
         }
     }
+}
+
+/// The most one [`drain_step`] reads before the deadline and the exit are
+/// checked again: a writer that keeps the pipe full never holds the loop.
+#[cfg(unix)]
+const DRAIN_STEP_BYTES: usize = 64 * 1024;
+
+/// What one [`drain_step`] saw.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum Drained {
+    /// The pipe is still open: empty for now, or the step's share was read.
+    Open,
+    /// The writers are gone (end of file).
+    Closed,
+}
+
+/// Reads what the pipe has now, at most [`DRAIN_STEP_BYTES`], keeping up to
+/// [`MAX_OUTPUT`] in `output` and dropping the rest.
+#[cfg(unix)]
+fn drain_step(stdout: &mut impl std::io::Read, output: &mut Vec<u8>) -> std::io::Result<Drained> {
+    let mut chunk = [0u8; 8192];
+    let mut taken = 0;
+    while taken < DRAIN_STEP_BYTES {
+        match stdout.read(&mut chunk) {
+            Ok(0) => return Ok(Drained::Closed),
+            Ok(read) => {
+                taken += read;
+                let room = usize::try_from(MAX_OUTPUT)
+                    .unwrap_or(usize::MAX)
+                    .saturating_sub(output.len());
+                output.extend_from_slice(&chunk[..read.min(room)]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Drained::Open)
 }
 
 /// Windows has no login shell to ask.
@@ -631,7 +663,13 @@ mod tests {
     #[test]
     fn the_command_only_names_safe_variables() {
         let command = capture_command(&["PATH", "BAD;rm", "9X", ""]);
-        assert!(command.contains("printenv PATH"));
+        assert!(command.contains("${PATH-}"));
+        assert!(command.starts_with("/bin/sh -c '"));
+        assert_eq!(command.matches('\'').count(), 2, "one quoted word");
+        assert!(
+            !command.contains("\\\\"),
+            "fish would fold a double backslash"
+        );
         assert!(!command.contains("BAD"));
         assert!(!command.contains("9X"));
         for name in NAMES {
@@ -749,6 +787,217 @@ mod tests {
         );
         let captured = capture(&shell, &["LANG"], DEFAULT_TIMEOUT).expect("answers");
         assert_eq!(captured, vec![("LANG".to_owned(), "C.UTF-8".to_owned())]);
+    }
+
+    #[test]
+    fn a_value_with_a_nul_byte_is_dropped_and_the_rest_survive() {
+        // Another stdout writer (a DEBUG trap) put a NUL inside a frame:
+        // `set_var` and `Command::env` cannot take it.
+        let output = format!(
+            "{}\n/usr/bin\0junk\n{}\n{}\n/etc/ca.pem\n{}\n",
+            start_marker("PATH"),
+            end_marker("PATH"),
+            start_marker("NODE_EXTRA_CA_CERTS"),
+            end_marker("NODE_EXTRA_CA_CERTS"),
+        );
+        assert_eq!(
+            parse(&output, &["PATH", "NODE_EXTRA_CA_CERTS"]),
+            vec![("NODE_EXTRA_CA_CERTS".to_owned(), "/etc/ca.pem".to_owned())]
+        );
+    }
+
+    /// A login shell for `capture`: `shell` itself, with `HOME` (and zsh's
+    /// `ZDOTDIR`) at `home`, so its profile is the test's.
+    #[cfg(unix)]
+    fn shell_at_home(
+        dir: &std::path::Path,
+        shell: &str,
+        home: &std::path::Path,
+    ) -> std::path::PathBuf {
+        script(
+            dir,
+            &format!(
+                "HOME='{home}' ZDOTDIR='{home}' exec {shell} \"$@\"",
+                home = home.display()
+            ),
+        )
+    }
+
+    #[cfg(unix)]
+    fn which(program: &str) -> Option<std::path::PathBuf> {
+        std::env::var_os("PATH")?
+            .to_str()?
+            .split(':')
+            .map(|dir| std::path::Path::new(dir).join(program))
+            .find(|path| path.is_file())
+            .or_else(|| {
+                let fixed = std::path::Path::new("/bin").join(program);
+                fixed.is_file().then_some(fixed)
+            })
+    }
+
+    /// Runs `shell` as a login shell whose profile is `profile`, and returns
+    /// what it reports for the CA variable, the SSH agent and `PATH`'s first
+    /// entry.
+    #[cfg(unix)]
+    fn capture_with_profile(
+        shell: &str,
+        profile_file: &str,
+        profile: &str,
+    ) -> Vec<(String, String)> {
+        let Some(program) = which(shell) else {
+            return Vec::new();
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(home.join(profile_file), profile).unwrap();
+        let shell = shell_at_home(dir.path(), &program.display().to_string(), &home);
+        capture(
+            &shell,
+            // PATH first: noise before the first marker must not lose it.
+            &["PATH", "LC_ALL", "SSH_AUTH_SOCK", "NODE_EXTRA_CA_CERTS"],
+            DEFAULT_TIMEOUT,
+        )
+        .expect("the shell answers")
+        .into_iter()
+        .map(|(name, value)| {
+            if name == "PATH" {
+                let first = value.split(':').next().unwrap_or_default().to_owned();
+                (name, first)
+            } else {
+                (name, value)
+            }
+        })
+        .collect()
+    }
+
+    /// What every profile below exports.
+    #[cfg(unix)]
+    const PROFILE_EXPORTS: &str = "unset LC_ALL\n\
+        export PATH=/from/profile:$PATH\n\
+        export SSH_AUTH_SOCK=/run/agent.sock\n\
+        export NODE_EXTRA_CA_CERTS=/etc/corp.pem\n";
+
+    #[cfg(unix)]
+    fn expected() -> Vec<(String, String)> {
+        vec![
+            ("PATH".to_owned(), "/from/profile".to_owned()),
+            ("SSH_AUTH_SOCK".to_owned(), "/run/agent.sock".to_owned()),
+            ("NODE_EXTRA_CA_CERTS".to_owned(), "/etc/corp.pem".to_owned()),
+        ]
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_a_title_escape_without_a_newline_loses_nothing() {
+        if which("bash").is_none() {
+            return;
+        }
+        let profile = format!("{PROFILE_EXPORTS}printf '\\033]0;my title\\007'\n");
+        assert_eq!(
+            capture_with_profile("bash", ".bash_profile", &profile),
+            expected()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_a_debug_trap_that_prints_loses_nothing() {
+        if which("bash").is_none() {
+            return;
+        }
+        // A prompt framework's title update before every command, with a
+        // NUL in it for good measure.
+        let profile = format!("{PROFILE_EXPORTS}trap 'printf \"\\033]0;cmd\\007\\000\"' DEBUG\n");
+        assert_eq!(
+            capture_with_profile("bash", ".bash_profile", &profile),
+            expected()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_set_e_with_an_unset_name_loses_nothing() {
+        if which("bash").is_none() {
+            return;
+        }
+        let profile = format!("{PROFILE_EXPORTS}set -eu\n");
+        assert_eq!(
+            capture_with_profile("bash", ".bash_profile", &profile),
+            expected()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zsh_noise_and_err_exit_lose_nothing() {
+        if which("zsh").is_none() {
+            return;
+        }
+        let profile = format!(
+            "{PROFILE_EXPORTS}setopt ERR_EXIT NO_UNSET\nprint -n '\\e]0;my title\\a'\n\
+             TRAPDEBUG() {{ print -n '\\e]0;cmd\\a' }}\n"
+        );
+        assert_eq!(capture_with_profile("zsh", ".zshrc", &profile), expected());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_that_never_stops_writing_still_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        // Several writers keep the pipe readable at every poll.
+        let shell = script(dir.path(), "yes & yes & yes & exec yes");
+        let started = std::time::Instant::now();
+        let result = capture(&shell, &["PATH"], Duration::from_millis(300));
+        assert!(matches!(result, Err(CaptureError::TimedOut)), "{result:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the deadline holds: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_drain_step_hands_back_a_pipe_that_never_runs_dry() {
+        // A reader that always has more, like a pipe a fast writer refills
+        // between reads: the step must come back for the deadline check.
+        let mut endless = std::io::repeat(b'y');
+        let mut output = Vec::new();
+        let step = drain_step(&mut endless, &mut output).expect("reads");
+        assert_eq!(step, Drained::Open);
+        assert!(output.len() <= DRAIN_STEP_BYTES, "{}", output.len());
+        // Past the cap, what is read is dropped.
+        let mut output = vec![0; usize::try_from(MAX_OUTPUT).unwrap()];
+        drain_step(&mut endless, &mut output).expect("reads");
+        assert_eq!(output.len() as u64, MAX_OUTPUT);
+        // A closed pipe says so.
+        let mut closed: &[u8] = b"tail";
+        let mut output = Vec::new();
+        assert_eq!(
+            drain_step(&mut closed, &mut output).unwrap(),
+            Drained::Closed
+        );
+        assert_eq!(output, b"tail");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_job_that_never_stops_writing_after_the_answer_ends_at_the_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = script(
+            dir.path(),
+            "yes & yes & yes &\nexport NODE_EXTRA_CA_CERTS=/etc/corp.pem\nshift\n/bin/sh -c \"$1\"",
+        );
+        let started = std::time::Instant::now();
+        // The answer may be lost in the noise; the point is that it ends.
+        let _ = capture(&shell, &["NODE_EXTRA_CA_CERTS"], Duration::from_secs(30));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the exit grace holds: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
