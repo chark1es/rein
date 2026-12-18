@@ -80,10 +80,11 @@ All notable changes to rein are recorded here. The format follows
   when idle. A turn that ends takes its own open cards with it (the agent is told no, so it is not
   left waiting; a Claude background subagent's card stays up while it runs), and tool calls the turn
   still showed as running are shown stopped, after a daemon restart too; a late update never brings
-  the spinner back. If rein itself hits an internal error while running a turn, the turn ends as
-  failed with a note to send again, instead of showing Working for good. Live events can no longer
-  reach a client out of order after a rewind falls back to a handoff or a conversation is imported
-  (ADR-196).
+  the spinner back. Stopped tools keep masked values hidden even after the mask expires.
+  Ending a turn never selects “always reject” for an ACP permission. If rein itself hits an
+  internal error while running a turn, the turn ends as failed with a note to send again, instead
+  of showing Working for good. Live events can no longer reach a client out of order after a
+  rewind falls back to a handoff or a conversation is imported (ADR-196).
 - **The IDE never saves the wrong text after Undo.** Each editor tab has its own undo history,
   and opening a file, a reload after an agent's edit, or **Take theirs** is no longer an undo step.
   Before, Undo could put another tab's file, an empty buffer or your older text into the tab, and

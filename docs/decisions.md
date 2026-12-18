@@ -14535,17 +14535,20 @@ with their session) and ADR-157 (remote subagents). Ports t3code #33535, #5127, 
    which `detach_session` and `retire_injected_session` use, and `mark_session_dying`), every
    approval no current session can answer is dropped. `settle_turn_locked` drops the main agent's
    approvals owned by `WaitOwner::Turn(settled turn)` and, for those the live session raised, sends
-   it a Deny from a task (like t3code #54073), so an agent still blocked on one is not left
-   waiting. Deny, not Cancel: a Cancel can abandon the session's next turn. A hand one of the
-   harness's own subagents raised (`native_subagent` set, ADR-155) is not dropped at settlement:
-   a Claude background subagent keeps running, and waiting for its answer, after the main turn
-   completes. It goes when its session leaves the slot. Dropped ids wait in `ThreadRecord::dropped_approvals`,
+   a refusal from a task (like t3code #54073). ACP and Antigravity cancel only that request,
+   since a rejection may select `reject_always`. Claude, Codex and OpenCode get Deny because a
+   cancellation can abandon the session's next turn. A harness subagent's request
+   (`native_subagent` set, ADR-155) stays up until its session leaves the slot. A Claude background
+   subagent can keep running and waiting for its answer after the main turn completes.
+   Dropped ids wait in `ThreadRecord::dropped_approvals`,
    and `commit_emit` writes them as the same `ApprovalResolved` / `QuestionAnswered { automatic }`
    rows the harness switch builds (now one helper, `approval_resolutions`), at the front of the next
-   append. They are cleared only after that append is durable, so a refused write keeps them for the
-   next one. Approvals mirrored from or answered on another computer (`forward` or `remote` set)
-   keep their own lifecycle.
-2. **Tool calls end with their turn.** `ActiveTurn::tools` keeps each running call's last report.
+   append. When no settlement follows, an idle restart, stream end or panic publishes the
+   resolutions immediately. A failed append keeps the ids for the next tick or event to retry.
+   A failed answer rechecks the session and owning turn under the record lock before restoring
+   the card. Mirrored and remote approvals (`forward` or `remote` set) keep their own lifecycle.
+2. **Tool calls end with their turn.** `ActiveTurn::tools` keeps each running call's last
+   scrubbed wire report. Settlement scrubs it again so both old and new masks apply.
    `settle_turn_locked` closes the ones still open as `Failed`, `completed_at` now, with the output
    so far followed by "Stopped when the turn ended.", in the settlement's own append before
    `TurnCompleted`. The restart path rebuilds the interrupted turn's open calls from the journal and
