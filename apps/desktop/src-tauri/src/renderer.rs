@@ -132,7 +132,9 @@ pub fn recovering_url(boot: &tauri::Url) -> tauri::Url {
 /// The main page's process died (`what` says how, for the log): reload it
 /// as the policy says.
 pub fn on_main_death(app: &AppHandle, what: &str) {
-    let state = app.state::<RendererState>();
+    let Some(state) = app.try_state::<RendererState>() else {
+        return;
+    };
     let Some(recovery) = lock(&state.policy).on_death(Instant::now()) else {
         diagnostics::warn(&format!(
             "the window's page ended again ({what}); a reload is already scheduled"
@@ -167,8 +169,9 @@ pub fn on_main_death(app: &AppHandle, what: &str) {
 }
 
 fn reload_main(app: &AppHandle, boot: Option<tauri::Url>) {
-    let state = app.state::<RendererState>();
-    lock(&state.policy).reloaded();
+    if let Some(state) = app.try_state::<RendererState>() {
+        lock(&state.policy).reloaded();
+    }
     let Some(view) = crate::main_view::webview(app) else {
         diagnostics::warn("the main window is gone; not reloading it");
         return;
@@ -240,11 +243,12 @@ fn attach(platform: tauri::webview::PlatformWebview, app: AppHandle) {
                     on_main_death(&app, "renderer stopped responding");
                 } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
                     // The whole view is gone; a reload cannot reach it.
-                    let state = app.state::<RendererState>();
-                    if !state
-                        .relaunching
-                        .swap(true, std::sync::atomic::Ordering::SeqCst)
-                    {
+                    let first = app.try_state::<RendererState>().is_some_and(|state| {
+                        !state
+                            .relaunching
+                            .swap(true, std::sync::atomic::Ordering::SeqCst)
+                    });
+                    if first {
                         diagnostics::warn("the window's browser process exited; relaunching rein");
                         app.request_restart();
                     }

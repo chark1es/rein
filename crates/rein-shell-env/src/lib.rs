@@ -241,10 +241,48 @@ pub fn login_environment(timeout: Duration) -> Result<Vec<(String, String)>, Cap
     Ok(merge(|name| std::env::var_os(name), &captured))
 }
 
-/// The person's login shell: `$SHELL` when it is an absolute path.
+/// The person's login shell: `$SHELL` when it is an absolute path that
+/// exists, else the account's shell from the user database.
 pub fn login_shell() -> Option<std::path::PathBuf> {
-    let shell = std::path::PathBuf::from(std::env::var_os("SHELL")?);
-    (shell.is_absolute() && shell.exists()).then_some(shell)
+    let usable = |shell: std::path::PathBuf| (shell.is_absolute() && shell.exists()).then_some(shell);
+    std::env::var_os("SHELL")
+        .map(std::path::PathBuf::from)
+        .and_then(usable)
+        .or_else(|| account_shell().and_then(usable))
+}
+
+/// The shell the user database names for this account.
+#[cfg(unix)]
+fn account_shell() -> Option<std::path::PathBuf> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: `passwd` is plain data; all-zero is a valid empty record.
+    let mut record: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    let mut buffer = vec![0 as libc::c_char; 16 * 1024];
+    // SAFETY: every pointer is valid for the call, and `buffer` outlives the
+    // strings `record` points into.
+    let status = unsafe {
+        libc::getpwuid_r(
+            libc::getuid(),
+            &mut record,
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut found,
+        )
+    };
+    if status != 0 || found.is_null() || record.pw_shell.is_null() {
+        return None;
+    }
+    // SAFETY: a non-null `pw_shell` is a C string inside `buffer`.
+    let shell = unsafe { CStr::from_ptr(record.pw_shell) };
+    let shell = std::ffi::OsStr::from_bytes(shell.to_bytes());
+    (!shell.is_empty()).then(|| std::path::PathBuf::from(shell))
+}
+
+#[cfg(not(unix))]
+fn account_shell() -> Option<std::path::PathBuf> {
+    None
 }
 
 /// Runs `shell -ilc` with [`capture_command`] and reads the values back.
@@ -479,6 +517,16 @@ mod tests {
         let result = capture(&shell, &["PATH"], Duration::from_millis(300));
         assert!(matches!(result, Err(CaptureError::TimedOut)), "{result:?}");
         assert!(started.elapsed() < Duration::from_secs(5), "never blocks past the deadline");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_account_has_a_shell() {
+        // An account in the user database names one; a container user may
+        // have no entry at all.
+        if let Some(shell) = account_shell() {
+            assert!(shell.is_absolute(), "{}", shell.display());
+        }
     }
 
     #[cfg(unix)]

@@ -600,8 +600,9 @@ pub async fn bootstrap(app: AppHandle) {
 
     let url = ui_url(&app, &view, &endpoint);
     // A page whose process dies is reloaded at this URL (ADR-220).
-    app.state::<crate::renderer::RendererState>()
-        .set_boot_url(url.clone());
+    if let Some(renderer) = app.try_state::<crate::renderer::RendererState>() {
+        renderer.set_boot_url(url.clone());
+    }
     if let Err(error) = view.navigate(url) {
         diagnostics::warn(&format!(
             "could not load the UI at the daemon endpoint: {error}"
@@ -618,7 +619,8 @@ pub async fn bootstrap(app: AppHandle) {
 ///
 /// A sidecar that exits before it answers (a daemon that was still shutting
 /// down held the data directory) is started again after a short backoff, a
-/// bounded number of times ([`SpawnAttempts`]).
+/// bounded number of times ([`SpawnAttempts`]); past those this caller
+/// reports offline and the supervisor keeps trying ([`schedule_restart`]).
 async fn ensure_local(app: &AppHandle) -> bool {
     let online = ensure_local_inline(app).await;
     if !online {

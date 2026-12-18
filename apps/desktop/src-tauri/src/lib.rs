@@ -305,6 +305,9 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             diagnostics::init(&handle);
+            // Before any webview exists: macOS reports a dead page to it
+            // from the main window built below (ADR-220).
+            app.manage(renderer::RendererState::default());
             for note in &carried_over {
                 diagnostics::info(note);
             }
@@ -343,7 +346,6 @@ pub fn run() {
                 });
             }
             // A page whose process dies is reloaded (ADR-220).
-            app.manage(renderer::RendererState::default());
             renderer::watch(&handle);
             // Reads the install record, so it needs the app's paths.
             app.manage(UpdateState::new(&handle));
