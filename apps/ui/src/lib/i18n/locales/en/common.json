@@ -86,6 +86,8 @@
     "reload": "Reload",
     "copyDetails": "Copy details",
     "copied": "Details copied",
-    "hidden": "Part of rein failed to draw and was closed."
+    "hidden": "Part of rein failed to draw and was closed.",
+    "partLoadFailed": "This part didn’t load.",
+    "copyManual": "Copying isn’t available here. Select the text below to copy it."
   }
 }

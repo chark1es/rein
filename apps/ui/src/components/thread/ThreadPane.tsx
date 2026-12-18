@@ -46,6 +46,7 @@ import { Composer } from "./Composer";
 import { GuestRequestCard } from "./GuestRequestCard";
 import { ThreadCite } from "./MessageActions";
 import { PhoneApprovalSummary } from "./PhoneApprovalSummary";
+import { PlainApprovalAnswer } from "./PlainApprovalAnswer";
 import { ThreadContextBar } from "./ThreadContextBar";
 import { ThreadHeader } from "./ThreadHeader";
 import { ThreadLoadingSkeleton, ThreadLoadingStream, useThreadLoadClock } from "./ThreadSkeletons";
@@ -543,6 +544,14 @@ export function ThreadPane({ threadId }: { threadId: string }) {
           hostName={hostName}
           approval={firstApproval}
           onClose={() => setApprovalSheetOpen(false)}
+          fallbackBody={(retry) => (
+            <PlainApprovalAnswer
+              thread={summary}
+              approval={firstApproval}
+              retry={retry}
+              onDone={() => setApprovalSheetOpen(false)}
+            />
+          )}
         />
       ) : null}
     </main>

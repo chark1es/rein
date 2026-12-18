@@ -106,8 +106,10 @@ The command palette (⌘K) is an overlay, not a route. Deep links use `rein://` 
   or a page. The `Thread | IDE` toggle (⌘E) sits in the same place in both views, next to the
   terminal and right-panel buttons.
 - **One right panel, scoped to the selected thread.** Tabs: **Changes** (agent diff by turn or
-  vs HEAD; Revert always undoes the picked turn, deletes only a file that turn created, and leaves
-  alone a file that changed after the list loaded, ADR-222), **Files** (the thread's workspace tree), **Preview** (one HTML file, sandboxed), and
+  vs HEAD; Revert always restores the state before the picked turn, which also discards later
+  edits already in the list; it deletes only a file the turn's snapshot recorded as absent, never
+  through a link or on a daemon without `guarded_delete`, leaves alone a file that changed after
+  the list loaded, and acts only while the list is the picked turn's, ADR-222), **Files** (the thread's workspace tree), **Preview** (one HTML file, sandboxed), and
   **Subagents** (tree and details). Closed by default; open/closed state, width and last tab are
   remembered in `localStorage`. It never holds a second thread, app navigation, or the terminal.
 - **Terminal** stays a bottom drawer under the composer (<code>⌘`</code>), not a panel tab.

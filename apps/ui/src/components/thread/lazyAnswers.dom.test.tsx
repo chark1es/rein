@@ -70,6 +70,47 @@ describe("approval answers without their chunk", () => {
     expect(screen.getByRole("button", { name: /Retry/ })).toBeTruthy();
   });
 
+  it("offers a one-tap question's choices by their ids, and a Send for typed words", async () => {
+    const onSend = vi.fn();
+    const answers = [{ picked: [] as string[], text: "" }];
+    const oneTap: QuestionDraft = {
+      questions: [
+        {
+          id: "q1",
+          header: "",
+          question: "Deploy now?",
+          options: [
+            { id: "q1.o1", label: "Yes", description: null },
+            { id: "q1.o2", label: "Not yet", description: null },
+          ],
+          multi_select: false,
+        },
+      ] as unknown as QuestionDraft["questions"],
+      answers,
+      pick: () => {},
+      write: (_index, text) => {
+        answers[0] = { picked: [], text };
+      },
+      get complete() {
+        return (answers[0]?.text ?? "") !== "";
+      },
+      optionId: (override) => override?.key ?? (answers[0]?.text || null),
+      oneTap: true,
+    };
+    const { rerender } = render(<QuestionFields draft={oneTap} disabled={false} onSend={onSend} />);
+    await flush();
+    // The choices are on screen and answer with the agent's own ids.
+    fireEvent.click(screen.getByRole("button", { name: "Not yet" }));
+    expect(onSend).toHaveBeenLastCalledWith("q1.o2");
+    // The card hides its own Send for a one-tap question; this form has one.
+    fireEvent.change(screen.getByPlaceholderText("Or answer in your own words"), {
+      target: { value: "after lunch" },
+    });
+    rerender(<QuestionFields draft={oneTap} disabled={false} onSend={onSend} />);
+    fireEvent.click(screen.getByRole("button", { name: "Send answer" }));
+    expect(onSend).toHaveBeenLastCalledWith("after lunch");
+  });
+
   it("shows a plan as its text", async () => {
     const approval = {
       approvalKind: "plan",

@@ -13,7 +13,13 @@ vi.mock("@/lib/toast", () => ({
 
 import { renderCrashCount, resetRenderHealthForTests } from "@/lib/renderHealth";
 
-import { AppErrorBoundary, appReload, errorDetails, RegionBoundary } from "./ErrorBoundaries";
+import {
+  AppErrorBoundary,
+  appReload,
+  errorDetails,
+  RegionBoundary,
+  resetHiddenToastsForTests,
+} from "./ErrorBoundaries";
 
 const broken = { on: true };
 function Fragile({ label }: { label: string }) {
@@ -38,6 +44,7 @@ function Host() {
 beforeEach(() => {
   broken.on = true;
   toasts.pushed = [];
+  resetHiddenToastsForTests();
   vi.spyOn(console, "error").mockImplementation(() => {});
 });
 afterEach(() => {
@@ -74,7 +81,81 @@ describe("AppErrorBoundary", () => {
   });
 });
 
+/** A hidden region that fails again on every navigation. */
+function Looping() {
+  const [key, setKey] = useState(0);
+  return (
+    <>
+      <button type="button" onClick={() => setKey((value) => value + 1)}>
+        navigate
+      </button>
+      <RegionBoundary region="banners" resetKey={key} fallback="hidden">
+        <Fragile label="banner" />
+      </RegionBoundary>
+    </>
+  );
+}
+
+describe("Copy details on the app fallback", () => {
+  it("confirms in place, since the app fallback has no toaster", async () => {
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    render(
+      <AppErrorBoundary>
+        <Fragile label="shell" />
+      </AppErrorBoundary>,
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy details" }));
+    });
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Details copied" })).toBeTruthy();
+    expect(toasts.pushed).toHaveLength(0);
+  });
+
+  it("shows the details as selectable text when there is no clipboard", async () => {
+    Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+    render(
+      <AppErrorBoundary>
+        <Fragile label="shell" />
+      </AppErrorBoundary>,
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy details" }));
+    });
+    const details = document.querySelector("[data-crash-details] pre");
+    expect(details?.textContent).toContain("where: app");
+    expect(details?.textContent).toContain("shell broke");
+  });
+
+  it("shows the details when the clipboard refuses", async () => {
+    const writeText = vi.fn(async () => {
+      throw new Error("denied");
+    });
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    render(
+      <AppErrorBoundary>
+        <Fragile label="shell" />
+      </AppErrorBoundary>,
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Copy details" }));
+    });
+    expect(document.querySelector("[data-crash-details] pre")?.textContent).toContain(
+      "shell broke",
+    );
+  });
+});
+
 describe("RegionBoundary", () => {
+  it("toasts a crash-looping hidden region once, not on every reset", () => {
+    render(<Looping />);
+    fireEvent.click(screen.getByText("navigate"));
+    fireEvent.click(screen.getByText("navigate"));
+    expect(renderCrashCount()).toBe(3);
+    expect(toasts.pushed).toHaveLength(1);
+  });
+
   it("keeps a failure inside its region", () => {
     render(
       <>

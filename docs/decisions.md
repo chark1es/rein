@@ -14453,9 +14453,21 @@ t3code fixed the same classes of problem (#19775, #49179, #20522, #25345, #46084
    changed files are left alone.
 2. **Every revert checks the bytes the person saw.** Writes already sent `base_etag`.
    `fs_delete` gains an optional `base_etag` (`#[serde(default)]`, omitted when unset): the
-   daemon refuses with `conflict` unless the path is still a file with exactly those bytes, and
-   audits `delete-conflict`. An older daemon ignores the field, so the client also reads the
-   file's etag first; no capability is needed for the client half.
+   daemon refuses with `conflict` unless the path is still a regular file with exactly those
+   bytes (hashed as it streams, whatever its size), refuses any path with a symlink or junction
+   on the way (it would hash and trash the target), and audits `delete-conflict`. An older daemon
+   ignores the field, so the daemon advertises `hello.guarded_delete` and the client never sends
+   a delete carrying `base_etag` to a daemon without it (an `unsupported` "update rein" error,
+   nothing deleted). There is no client pre-read.
+2a. **Only a recorded absence is a creation.** `FsTurnFile` gains an optional `baseline`
+   (`present`/`absent`/`unavailable`). A null `before_etag` also covers an existing file too large
+   to snapshot (over 8 MiB) or a lost blob, so a revert deletes only on `baseline: "absent"`;
+   `unavailable` and an older daemon's missing field are skipped with a message.
+2b. **The confirmation is bound to what it showed.** The panel shows and acts on a list only while
+   it is the selected thread and turn's and no reload is in flight; Revert is disabled otherwise.
+   Opening the confirmation freezes a plan (thread, so host and workspace; turn; files with their
+   etags), and confirming runs exactly that plan. The dialog says that restoring the pre-turn
+   state also discards later edits already in the list, including the person's own.
 3. **Diffs load only for a view that draws them**, at most four at a time: all files for the
    desktop stream, one for the phone sheet, none for other tabs or the IDE.
 4. **Render errors are contained per region.** `AppErrorBoundary` wraps the shell (plain markup
@@ -14464,8 +14476,13 @@ t3code fixed the same classes of problem (#19775, #49179, #20522, #25345, #46084
    the banners and the phone panel sheet; overlays fall back to nothing plus a toast. Message
    blocks get a `BlockBoundary` that shows the block's text; lazily loaded thread parts use
    `lazyChunk` + `ChunkBoundary` with plain fallbacks (Markdown for math, one field per
-   question, the plan's text) and Retry without a page reload. Every app or region catch is
-   logged and counted in `renderHealth`.
+   question with its choices by id and a Send for a one-tap question, the plan's text) and Retry
+   without a page reload; the subagent hover card and MCP App frame use the same. The phone's
+   approval sheet has a plain answer form from the thread chunk, shown if the sheet's code does not
+   load or it fails to draw. Add project runs its normal close on a failure and resets on the
+   next opening. A hidden region's toast shows at most once a minute per region. Copy details
+   confirms in place, or shows the details as selectable text without a clipboard. Every app,
+   region, overlay or thread-screen catch is logged and counted in `renderHealth`.
 5. **The phone confirms an OTA bundle after a quiet period.** `ota_mark_healthy` waits for the
    thread chunk and then five seconds with no app or region catch (amends ADR-120).
 6. Lookup tables keyed by file extensions, URL segments or daemon ids use own-property checks.

@@ -78,15 +78,21 @@ All notable changes to rein are recorded here. The format follows
   how it was just before the picked turn, even while you compare with HEAD: before, reverting a
   file an earlier turn created deleted it, and reverting a changed file discarded every
   uncommitted change, not just that turn's. A file is deleted only when the picked turn created
-  it, the confirm dialog says so, and a file that changed after the list loaded is left alone
-  with a clear message (the daemon checks it too). Diffs load only while a view shows them, a
-  few at a time (ADR-222).
+  it (an existing file too large to keep a copy of is never mistaken for a new one), the confirm
+  dialog says so and that later edits already in the list are discarded too, and a file that
+  changed after the list loaded is left alone with a clear message. The computer checks the
+  bytes itself, refuses to delete through a link, and a computer on an older rein is asked to
+  update instead of deleting anything. Revert waits until the list on screen is the picked
+  turn's, and a confirmation reverts exactly what it showed. Diffs load only while a view shows
+  them, a few at a time (ADR-222).
 - **One part failing to draw no longer blanks the whole app.** The sidebar, the right panel, the
   main view, dialogs, banners and the phone's panel sheet each recover on their own with Try
   again, and anything else shows Try again, Reload and Copy details instead of an empty window.
   One message block that fails to draw shows as its text instead of taking the thread down. If
   the code for math, a question's answer fields or a plan cannot be fetched, they show plain text
-  and fields, so a pending question can still be answered. A file named like `x.__proto__` no
+  and fields (with each choice and a Send button), so a pending question can still be answered;
+  the phone's approval sheet falls back to a plain answer form too. A subagent's hover card or an
+  MCP App that cannot load leaves the thread drawing. A file named like `x.__proto__` no
   longer crashes the editor. On the phone, a downloaded interface counts as working only after a
   few seconds without such an error, so a broken one rolls back on the next start.
 - **The model picker stays open after you choose a model.** You can adjust reasoning or speed

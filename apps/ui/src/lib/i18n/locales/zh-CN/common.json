@@ -85,6 +85,8 @@
     "reload": "重新加载",
     "copyDetails": "复制详细信息",
     "copied": "已复制详细信息",
-    "hidden": "rein 的某个部分未能绘制，已将其关闭。"
+    "hidden": "rein 的某个部分未能绘制，已将其关闭。",
+    "partLoadFailed": "这部分没有加载出来。",
+    "copyManual": "这里无法复制。请选中下面的文字进行复制。"
   }
 }

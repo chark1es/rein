@@ -1,5 +1,5 @@
 import { CircleAlertIcon, CopyIcon, RefreshCwIcon, RotateCcwIcon } from "lucide-react";
-import { Component, type ErrorInfo, type ReactNode } from "react";
+import { Component, type ErrorInfo, type ReactNode, useEffect, useState } from "react";
 
 import { i18n } from "@/lib/i18n";
 import { noteRenderCrash } from "@/lib/renderHealth";
@@ -32,10 +32,59 @@ export function errorDetails(error: Error, where: string, componentStack?: strin
     .trim();
 }
 
-function copyDetails(text: string): void {
-  void navigator.clipboard?.writeText(text).then(
-    () => pushToast({ title: i18n.t("common:crash.copied"), variant: "success" }),
-    () => undefined,
+/**
+ * Copy details, confirmed in place: the app fallback has no toaster (it
+ * replaced the shell that held it), and a webview may have no clipboard. When
+ * copying is not possible the details appear as selectable text instead.
+ */
+export function CopyDetailsButton({ details }: { details: () => string }) {
+  const [state, setState] = useState<"idle" | "copied" | "manual">("idle");
+  const [text, setText] = useState("");
+  useEffect(() => {
+    if (state !== "copied") return;
+    const timer = window.setTimeout(() => setState("idle"), 2_000);
+    return () => window.clearTimeout(timer);
+  }, [state]);
+  const copy = () => {
+    const value = details();
+    setText(value);
+    const clipboard = typeof navigator === "undefined" ? undefined : navigator.clipboard;
+    if (!clipboard?.writeText) {
+      setState("manual");
+      return;
+    }
+    clipboard.writeText(value).then(
+      () => setState("copied"),
+      () => setState("manual"),
+    );
+  };
+  return (
+    <>
+      <button type="button" className="q-btn ghost" onClick={copy} aria-live="polite">
+        <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+        {state === "copied" ? i18n.t("common:crash.copied") : i18n.t("common:crash.copyDetails")}
+      </button>
+      {state === "manual" ? (
+        <div className="w-full basis-full text-start" data-crash-details>
+          <p className="m-0 q-faint" style={{ fontSize: 12 }}>
+            {i18n.t("common:crash.copyManual")}
+          </p>
+          <pre
+            className="q-mono q-scroll"
+            style={{
+              maxHeight: 160,
+              overflow: "auto",
+              userSelect: "text",
+              whiteSpace: "pre-wrap",
+              fontSize: 11,
+              margin: "4px 0 0",
+            }}
+          >
+            {text}
+          </pre>
+        </div>
+      ) : null}
+    </>
   );
 }
 
@@ -91,20 +140,34 @@ export class AppErrorBoundary extends Component<{ children: ReactNode }, AppStat
                 <RefreshCwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                 {i18n.t("common:crash.reload")}
               </button>
-              <button
-                type="button"
-                className="q-btn ghost"
-                onClick={() => copyDetails(errorDetails(error, "app", stack))}
-              >
-                <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                {i18n.t("common:crash.copyDetails")}
-              </button>
+              <CopyDetailsButton details={() => errorDetails(error, "app", stack)} />
             </div>
           </div>
         </div>
       </div>
     );
   }
+}
+
+/** How long one region's "failed and was closed" toast stays quiet after showing. */
+export const HIDDEN_TOAST_QUIET_MS = 60_000;
+const hiddenToastAt = new Map<string, number>();
+
+/**
+ * Whether a hidden region's failure should say so now. A banner that fails
+ * on every route change would otherwise toast on every click; it says so once
+ * a minute at most.
+ */
+function shouldToastHidden(region: string): boolean {
+  const now = Date.now();
+  const last = hiddenToastAt.get(region);
+  if (last !== undefined && now - last < HIDDEN_TOAST_QUIET_MS) return false;
+  hiddenToastAt.set(region, now);
+  return true;
+}
+
+export function resetHiddenToastsForTests(): void {
+  hiddenToastAt.clear();
 }
 
 type RegionProps = {
@@ -151,7 +214,7 @@ export class RegionBoundary extends Component<RegionProps, RegionState> {
     this.setState({ stack: info.componentStack ?? null });
     // i18n-ignore-next-line: a developer log, not shown to the person
     console.error(`The ${this.props.region} region failed to draw`, error, info.componentStack);
-    if (this.props.fallback === "hidden") {
+    if (this.props.fallback === "hidden" && shouldToastHidden(this.props.region)) {
       pushToast({ title: i18n.t("common:crash.hidden"), variant: "error" });
     }
     this.props.onFail?.();
@@ -182,14 +245,7 @@ export class RegionBoundary extends Component<RegionProps, RegionState> {
                 <RotateCcwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                 {i18n.t("common:crash.tryAgain")}
               </button>
-              <button
-                type="button"
-                className="q-btn ghost"
-                onClick={() => copyDetails(errorDetails(error, this.props.region, stack))}
-              >
-                <CopyIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-                {i18n.t("common:crash.copyDetails")}
-              </button>
+              <CopyDetailsButton details={() => errorDetails(error, this.props.region, stack)} />
             </div>
           </div>
         </div>

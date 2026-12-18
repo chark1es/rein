@@ -62,7 +62,9 @@ import { useIsPhone } from "@/hooks/use-media-query";
 import { useViewportWidth } from "@/hooks/use-viewport-width";
 import { useDesktopQuitShortcut } from "@/lib/platform/desktopShell";
 import {
+  closeAddProject,
   closeLinkPullRequest,
+  getState,
   navigate,
   panelPlacement,
   setPanelWidth,
@@ -139,6 +141,28 @@ function guard(region: string, resetKey: string, node: ReactNode): ReactNode {
 }
 
 /**
+ * Add project inside its own boundary. A failure runs the normal close, so a
+ * chooser waiting on the add is released and what the dialog closed opens
+ * again; the boundary resets whenever the dialog opens or closes, so the next
+ * opening draws it afresh instead of staying invisible.
+ */
+export function AddProjectRegion() {
+  const open = useApp((state) => state.ui.addProjectOpen);
+  return (
+    <RegionBoundary
+      region="add-project"
+      resetKey={open}
+      fallback="hidden"
+      onFail={() => {
+        if (getState().ui.addProjectOpen) closeAddProject();
+      }}
+    >
+      <AddProjectDialog />
+    </RegionBoundary>
+  );
+}
+
+/**
  * One toaster outside the layout switch, so toasts on screen stay put when
  * the window crosses the phone breakpoint; it moves itself between corners.
  * Add project is one dialog there too (ADR-134 rule 4): its own work (a
@@ -157,7 +181,7 @@ export function AppShell() {
   return (
     <>
       <ShellLayout />
-      {guard("add-project", "", <AddProjectDialog />)}
+      <AddProjectRegion />
       <Toaster />
     </>
   );

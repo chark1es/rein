@@ -87,6 +87,8 @@
     "reload": "Recargar",
     "copyDetails": "Copiar detalles",
     "copied": "Detalles copiados",
-    "hidden": "Una parte de rein no se pudo dibujar y se cerró."
+    "hidden": "Una parte de rein no se pudo dibujar y se cerró.",
+    "partLoadFailed": "Esta parte no se cargó.",
+    "copyManual": "Aquí no se puede copiar. Selecciona el texto de abajo para copiarlo."
   }
 }
