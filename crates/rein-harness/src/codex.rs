@@ -492,6 +492,7 @@ impl CodexSession {
     async fn handshake(&mut self, spec: &SessionSpec, sample: bool) -> Result<(), HarnessError> {
         self.request("initialize", initialize_params(sample))
             .await?;
+        self.write_frame(json!({ "method": "initialized" })).await?;
 
         let config = mcp_config(spec);
         let mut params = json!({
@@ -2446,6 +2447,9 @@ done
             .lines()
             .filter_map(|line| serde_json::from_str(line).ok())
             .collect();
+        assert_eq!(frames[0]["method"], "initialize");
+        assert_eq!(frames[1], json!({"method":"initialized"}));
+        assert_eq!(frames[2]["method"], "thread/fork");
         let fork = frames
             .iter()
             .find(|frame| frame["method"] == "thread/fork")
