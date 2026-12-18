@@ -1504,7 +1504,7 @@ impl ClaudeStreamParser {
                         limit::detect_limit(raw, now).map(|signal| signal.reset_at)
                     }
                 })
-                .chain(pending.map(|limit| limit.reset_at))
+                .chain(pending.as_ref().map(|limit| limit.reset_at))
                 .max();
             if let Some(reset_at) = limit {
                 events.extend(self.note_limit(reset_at));
