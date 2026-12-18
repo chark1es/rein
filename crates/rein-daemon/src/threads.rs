@@ -42286,9 +42286,11 @@ mod tests {
         .expect("the promoted turn completed");
         assert_eq!(turn, promoted);
         assert_eq!(status, TurnStatus::Completed);
+        // The last "tool" is the settlement closing the call the turn left
+        // running (ADR-196), published before the completion.
         assert_eq!(
             order,
-            vec!["text", "tool", "plan", "text"],
+            vec!["text", "tool", "plan", "text", "tool"],
             "the accepted write did not release the held output in the adapter's order"
         );
         assert_eq!(text, "held words", "the held text was lost or reordered");
@@ -42576,9 +42578,17 @@ mod tests {
         );
         pause.resume.notify_one();
 
+        // The hold keeps more tool rows than the live feed buffers, and the
+        // settlement adds a closing row for each call still running (ADR-196):
+        // this receiver may lag past them. Only the completion matters here,
+        // and it is the newest row, so a lag is skipped over.
         let (turn, status) = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                let wire = next_event(&mut events).await;
+                let wire = match events.recv().await {
+                    Ok(wire) => wire,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => panic!("the feed closed"),
+                };
                 if let Event::TurnCompleted {
                     turn_id, status, ..
                 } = wire.event
