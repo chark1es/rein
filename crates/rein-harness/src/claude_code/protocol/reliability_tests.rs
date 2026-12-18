@@ -505,3 +505,23 @@ fn aborted_turns_do_not_publish_errors() {
         .push_line(r#"{"type":"result","is_error":true,"errors":["Failed to cancel task"]}"#);
     assert_eq!(errors(&events), [("Failed to cancel task", true)]);
 }
+
+#[test]
+fn a_truncated_result_needs_a_top_level_tag() {
+    let fixture = include_str!("../../../tests/fixtures/claude/basic.ndjson");
+    let tag = r#""type": "result","#;
+    let (prefix, _) = fixture.lines().nth(9).unwrap().split_once(tag).unwrap();
+    for line in [format!("{prefix}{tag}"), r#"{ "type" : "result" ,"#.into()] {
+        let events = turn_parser().push_line(&line);
+        assert_eq!(statuses(&events), [TurnStatus::Failed]);
+        assert_eq!(errors(&events), [(UNREADABLE_RESULT, true)]);
+    }
+    for line in [
+        r#"{"message":{"type":"result"},"#,
+        r#"{"type":"assistant","content":[{"type":"result"}],"#,
+    ] {
+        let mut parser = turn_parser();
+        assert!(parser.push_line(line).is_empty());
+        assert_eq!(parser.stray_lines_in_a_row(), 1);
+    }
+}

@@ -615,8 +615,8 @@ impl ClaudeStreamParser {
             .and_then(|value| value.get("type"))
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let is_result = kind.as_deref() == Some("result")
-            || (value.is_none() && text.starts_with(r#"{"type":"result""#));
+        let is_result =
+            kind.as_deref() == Some("result") || (value.is_none() && has_result_tag(&text));
         if is_result {
             self.stray_lines = 0;
             tracing::warn!(
@@ -2210,6 +2210,37 @@ where
     T: Default + Deserialize<'de>,
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Inspect only complete top-level fields up to the tag. The deserializer
+/// still checks the end of the map after the visitor returns, so keep the
+/// tag even if that check fails on a truncated tail.
+fn has_result_tag(line: &str) -> bool {
+    struct Probe(bool);
+
+    impl<'de> serde::de::Visitor<'de> for &mut Probe {
+        type Value = ();
+
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("a Claude frame")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "type" {
+                    self.0 = map.next_value::<String>()? == "result";
+                    break;
+                }
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+            Ok(())
+        }
+    }
+
+    let mut probe = Probe(false);
+    let mut decoder = serde_json::Deserializer::from_str(line);
+    let _ = serde::Deserializer::deserialize_map(&mut decoder, &mut probe);
+    probe.0
 }
 
 fn reports_cancellation(frame: &ResultFrame) -> bool {
