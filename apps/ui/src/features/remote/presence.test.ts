@@ -5,8 +5,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ConnectClient } from "@/features/remote/connect";
 import { setConnectClient } from "@/features/remote/session";
 import type { MachineSummary } from "@/gen";
-import { CREDENTIALS_CHANGED_EVENT } from "@/lib/client/client";
+import { CREDENTIALS_CHANGED_EVENT, type ReinClient } from "@/lib/client/client";
 import { emitRelayPresence, onRelayPresence, type RelayPresence } from "@/lib/client/relayPresence";
+import * as appStore from "@/lib/store/appStore";
 import {
   announceSignIns,
   applyRelayPresence,
@@ -63,6 +64,41 @@ describe("relay presence pushes (ADR-092)", () => {
         onlineSince: Date.parse("2026-12-06T14:05:00Z"),
       },
     ]);
+  });
+
+  it("forwards online pushes even when the machine already looks online", () => {
+    remoteStore.setState({ ...initial, machines: [machine("m1", false)] });
+    const wakeForPresence = vi.fn();
+    const lookup = vi
+      .spyOn(appStore, "clientFor")
+      .mockReturnValue({ wakeForPresence } as unknown as ReinClient);
+    try {
+      applyRelayPresence({ machineId: "m1", online: true, lastSeenAt: null, onlineSince: null });
+      applyRelayPresence({ machineId: "m1", online: true, lastSeenAt: null, onlineSince: 123 });
+      expect(lookup).toHaveBeenCalledWith("machine:m1");
+      expect(wakeForPresence).toHaveBeenCalledTimes(2);
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
+  it("forwards an accepted online poll even after a missed offline push", async () => {
+    remoteStore.setState({ ...initial, phase: "signed_in", machines: [machine("m1", true)] });
+    setConnectClient({
+      machines: async () => [machine("m1", true)],
+      linkedMachines: async () => null,
+    } as unknown as ConnectClient);
+    const wakeForPresence = vi.fn();
+    const lookup = vi
+      .spyOn(appStore, "clientFor")
+      .mockReturnValue({ wakeForPresence } as unknown as ReinClient);
+    try {
+      expect(await refreshMachines()).toBe(true);
+      expect(lookup).toHaveBeenCalledWith("machine:m1");
+      expect(wakeForPresence).toHaveBeenCalledOnce();
+    } finally {
+      lookup.mockRestore();
+    }
   });
 
   it("updates the machine row at once, in both lists, without waiting for a poll", () => {

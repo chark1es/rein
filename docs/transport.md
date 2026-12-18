@@ -818,6 +818,18 @@ local file is always the first write.
 
 ## Browser client
 
+A slow daemon request can delay the app's liveness check. Before replacing the session the
+client checks the last packet the encryption engine accepted on the active path. While it is
+within that path's timeout the client waits up to a minute from the last application frame,
+without adding more probes to the daemon's queue. After that it retries the path and replaces
+an unresponsive session. Relay presence messages and rejected packets do not count.
+
+A failing client listener leaves the other listeners and the reconnect timer running. If the
+app cannot apply an event, it keeps the rest of the batch and requests a fresh thread, or a
+fresh list for an event without a thread. In the background, unopened threads share one list
+refresh per batch. Open logs are read again when their computer comes to the front. Repeated
+failures for the same thread trigger at most one repair per minute.
+
 `apps/ui/src/gen/transport-wasm` is built with `scripts/wasm.sh build` and
 verified by `scripts/wasm.sh check`, which CI runs: it rebuilds with the pinned
 `wasm-bindgen` CLI and a path-remapped release build (no machine paths in the
@@ -876,7 +888,11 @@ relay path, which is re-dialed later. The minted URL is only dialed; the path's
 status label stays `relay`, so the token never reaches the status bar. A relay
 error `peer_offline`, `daemon_offline` or `daemon_missing` for the path's
 `conn_id` (or with no `conn_id`, from an older relay) fails the relay path at
-once. Any other error naming the path's `conn_id` means the relay refused that
+once. A daemon can still be registering after a relay restart, so a single refusal
+keeps the normal retry schedule. When the relay is the only route, an offline presence
+report or repeated refusals at least eight seconds apart move retries to the client,
+even for an established session. It tries again on an online signal or after three minutes.
+Any other error naming the path's `conn_id` means the relay refused that
 `open` (busy, `conn_id` in use) or a frame on it (`session_not_found`,
 `session_forbidden`), so it fails the path too and the engine re-dials it. The
 exception is `relay_backpressure` once a session exists: an older relay (2.1.x)

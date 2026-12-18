@@ -145,7 +145,7 @@ export function useConnectionProblem(options: { effects?: boolean } = {}): {
     const before = wasOnline.current;
     wasOnline.current = hostOnline;
     if (effects && before === false && hostOnline === true && snapshot.status !== "online") {
-      getClient().wake();
+      getClient().wakeForPresence();
     }
   }, [effects, hostOnline, snapshot.status]);
 
@@ -167,6 +167,21 @@ export function sidebarSpeaksFor(
   status: ConnectionSnapshot["status"],
 ): boolean {
   return status === "offline" && problem?.severity !== "blocked";
+}
+
+/** Only the offline notice decision can change the thread list. Blocked
+ * problems have no display delay, so this needs no banner timer. */
+export function useSidebarOfflineNotice(): boolean {
+  const deviceOnline = useDeviceOnline();
+  const { facts } = useRemoteFacts();
+  return useApp(
+    ({ connection: snapshot }) =>
+      snapshot.status === "offline" &&
+      sidebarSpeaksFor(
+        diagnoseConnection({ snapshot, deviceOnline, remote: facts }),
+        snapshot.status,
+      ),
+  );
 }
 
 /**
