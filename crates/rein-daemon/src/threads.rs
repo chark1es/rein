@@ -2127,8 +2127,8 @@ struct ActiveTurn {
     seen_tools: HashSet<String>,
     usage: Usage,
     meter: TurnMeter,
-    /// The calls still running, by tool call id, as last reported: what a
-    /// settlement closes when the turn ends before they do (ADR-196).
+    /// The last scrubbed wire report for each running call, by tool call id.
+    /// Settlement closes these when the turn ends before they do (ADR-196).
     tools: HashMap<String, rein_protocol::ToolCall>,
     /// Whether the provider did anything observable for this prompt.
     ///
@@ -17034,6 +17034,23 @@ impl Inner {
                 self.note_secret_family(&scope).await;
             }
         }
+        // Keep exactly the running report the client sees. Its mask may
+        // expire before settlement republishes it as stopped, at which
+        // point the same redaction above also applies any new masks.
+        if let Some(active) = record.active.as_mut() {
+            for event in &wire {
+                if let Event::ToolCall {
+                    turn_id, tool_call, ..
+                } = event
+                    && turn_id == &active.turn_id
+                    && tool_call.status == ToolCallStatus::Running
+                {
+                    active
+                        .tools
+                        .insert(tool_call.tool_call_id.clone(), tool_call.clone());
+                }
+            }
+        }
         // A send's receipt belongs to this append only, written or not.
         let receipt = record.next_receipt.take();
         // The thread's open waits decide its hands, whichever call site
@@ -22754,11 +22771,8 @@ impl Inner {
                         }
                         match tool_call.status {
                             ToolCallStatus::Running => {
-                                if active
-                                    .tools
-                                    .insert(tool_call.tool_call_id.clone(), tool_call.clone())
-                                    .is_none()
-                                {
+                                // commit_emit stores the report after redaction.
+                                if !active.tools.contains_key(&tool_call.tool_call_id) {
                                     active.meter.tool_started(now);
                                 }
                             }

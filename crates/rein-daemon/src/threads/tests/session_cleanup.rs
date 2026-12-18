@@ -206,6 +206,57 @@ async fn a_dead_session_resolves_its_approval_and_closes_its_running_tool() {
     manager.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_stopped_tool_keeps_the_mask_from_its_running_report() {
+    let (harness, injector) = FakeHarness::with_events(Vec::new()).with_event_injector();
+    let (manager, mut events, thread_id, turn_id, handle, _workspace) =
+        running_thread(harness).await;
+    manager.set_redactor(Arc::new(crate::mcp_server::Redactor::new()));
+    let secret = ["tool", &"Q7w".repeat(9)].concat();
+    let later = ["later", &"V9k".repeat(9)].concat();
+    let hold = |text: &str| {
+        rein_mcp::references::live_values()
+            .hold(vec![zeroize::Zeroizing::new(text.to_owned())])
+            .expect("held")
+    };
+    let held = hold(&secret);
+    let mut tool_call = running_tool("masked", Utc::now());
+    tool_call.input = Some(serde_json::json!({"command": secret}));
+    tool_call.output = Some(format!("{secret} {later}"));
+    injector.emit(HarnessEvent::ToolCall { tool_call });
+    wait_for_tool(&handle, "masked").await;
+    drop(held);
+    let _next = hold(&later);
+    injector.emit(HarnessEvent::TurnCompleted {
+        status: TurnStatus::Failed,
+        usage: Usage::default(),
+    });
+    let live = until_completed(&mut events, &turn_id).await;
+    let replay = manager
+        .inner
+        .journal
+        .read_wire_since(&thread_id, 0)
+        .await
+        .expect("replay");
+    let replay: Vec<_> = replay.into_iter().map(|row| row.event).collect();
+    for rows in [&live, &replay] {
+        let mut statuses = Vec::new();
+        for event in rows {
+            if let Event::ToolCall { tool_call, .. } = event {
+                let text = serde_json::to_string(tool_call).expect("tool");
+                assert!(!text.contains(&secret));
+                assert_eq!(
+                    text.contains(&later),
+                    tool_call.status == ToolCallStatus::Running
+                );
+                statuses.push(tool_call.status);
+            }
+        }
+        assert_eq!(statuses, [ToolCallStatus::Running, ToolCallStatus::Failed]);
+    }
+    manager.shutdown().await;
+}
+
 /// A session detached under a running turn (a restart or a retirement takes
 /// it) takes its approvals with it: nothing it raised can be answered any
 /// more, so nothing it raised may keep the thread waiting.
