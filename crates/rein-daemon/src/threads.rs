@@ -4354,6 +4354,7 @@ impl ThreadRecord {
             turn_controls: Some(rein_protocol::TurnControls {
                 stopping: self.active.as_ref().is_some_and(|a|a.dispatch.stopping.load(Ordering::SeqCst)),
                 force_stop: self.active.as_ref().filter(|a|a.dispatch.stop_unresponsive.load(Ordering::SeqCst)).map(|a|format!("stop:{}",a.turn_id)),
+                steer_ready: self.steer_ready(),
                 queue_held: self.meta.restart.queue_held && !self.meta.queued.is_empty(),
             }),
             waits: self.waits.current().to_vec(),
@@ -5005,6 +5006,11 @@ impl ThreadRecord {
     /// The revision is what a client compares with the one its cached rows came
     /// from, so bump it for every mutation (edit, removal, reorder, enqueue,
     /// promotion) and before the emit that publishes the change.
+    fn steer_ready(&self) -> bool {
+        self.live_session().is_some() && rein_harness::capabilities(self.meta.harness).steer &&
+        self.active.as_ref().is_some_and(|active| active.dispatch.state()==DispatchState::Claimed && active.dispatch.write_accepted())
+    }
+
     fn note_queue_change(&mut self) {
         self.queue_revision = self.queue_revision.saturating_add(1);
     }
@@ -10693,7 +10699,7 @@ impl ThreadManager {
                         active.turn_id.clone(),
                         record.meta.harness,
                         record.live_session().cloned(),
-                        active.dispatch.write_accepted(),
+                        record.steer_ready(),
                         record.peer_bound.clone(),
                     )
                 })
@@ -10747,7 +10753,7 @@ impl ThreadManager {
                     {
                         let mut record = handle.lock().await;
                         let still_active = record.active.as_ref().is_some_and(|active| {
-                            active.turn_id == active_turn_id && active.dispatch.write_accepted()
+                            active.turn_id == active_turn_id && record.steer_ready()
                         }) && record.session.is_live(&session);
                         if !still_active {
                             return Err(ManagerError::Conflict(
@@ -10833,6 +10839,20 @@ impl ThreadManager {
                     drop(guard);
                     match steered {
                         Ok(()) => {}
+                        Err(SteerFailure::Declined) => {
+                            let (id, row, _) = direct_claim.expect("a steer was claimed");
+                            let mut record = handle.lock().await;
+                            record.meta.claimed.retain(|claim|claim.message.message.message_id!=id);
+                            record.drop_queued_row(&id);
+                            record.meta.queued.insert(0,row);
+                            record.note_queue_change();
+                            record.next_receipt=receipt(&active_turn_id,Some(&id));
+                            let (_,seq)=self.inner.emit(&mut record,vec![ThreadEvent::MessageReceived{source,at:now}],Vec::new()).await?;
+                            let start=record.active.is_none() && !record.meta.restart.queue_held && record.scheduled_limit.is_none();
+                            drop(record);
+                            if start {let _=self.move_queued_to_front(handle,thread_id,&id,0).await;}
+                            return Ok(AcceptedMessage{thread_id:thread_id.clone(),turn_id:active_turn_id,seq,queued_message_id:Some(id),unrecorded:false});
+                        }
                         Err(SteerFailure::Rejected(error)) => {
                             // A definite refusal never reached the turn, so its
                             // claim is removed instead of being restored as an
@@ -11720,7 +11740,7 @@ impl ThreadManager {
                 record
                     .active
                     .as_ref()
-                    .map(|active| (active.turn_id.clone(), active.dispatch.write_accepted())),
+                    .map(|active| (active.turn_id.clone(), record.steer_ready())),
                 record.meta.harness,
                 record.live_session().cloned(),
                 stored.ceiling,
@@ -11838,7 +11858,7 @@ impl ThreadManager {
                         .active
                         .as_ref()
                         .is_some_and(|active| active.turn_id == active_turn_id)
-                        && record.session.is_live(&session)
+                        && record.steer_ready() && record.session.is_live(&session)
                 };
                 if !still_active {
                     Err(SteerFailure::Rejected(ManagerError::Conflict(
@@ -11864,7 +11884,7 @@ impl ThreadManager {
             };
             match steered {
                 Ok(()) => {}
-                Err(SteerFailure::Rejected(error)) => {
+                Err(failure @ (SteerFailure::Rejected(_) | SteerFailure::Declined)) => {
                     // A definite refusal never reached the turn, so the message
                     // goes back where it was and stays deliverable. The refusal
                     // is written down first: if the restore write fails, the
@@ -11884,10 +11904,16 @@ impl ThreadManager {
                     // the same text as an uncertain row before this refusal;
                     // the refused message is one row, not two.
                     record.drop_queued_row(message_id);
-                    restore_queue_item(&mut record, index, message);
+                    let refused=matches!(&failure,SteerFailure::Declined);
+                    restore_queue_item(&mut record, if refused {0}else{index}, message);
                     record.note_queue_change();
                     self.inner.save_restored_queue(&mut record).await;
-                    return Err(error);
+                    if let SteerFailure::Rejected(error)=failure {return Err(error);}
+                    if record.active.is_none() && !record.meta.restart.queue_held && record.scheduled_limit.is_none() {
+                        drop(record);
+                        return self.move_queued_to_front(handle,thread_id,message_id,0).await;
+                    }
+                    return Err(ManagerError::Conflict("The harness declined the steer. The message is first in the queue.".into()));
                 }
                 Err(SteerFailure::Unclear(error)) => {
                     // The harness may already have the message. Requiring the
@@ -12087,7 +12113,7 @@ impl ThreadManager {
         let accepted = record
             .active
             .as_ref()
-            .is_some_and(|active| active.turn_id == *turn_id && active.dispatch.write_accepted());
+            .is_some_and(|active| active.turn_id == *turn_id && record.steer_ready());
         if !accepted {
             return Ok(None);
         }
@@ -18307,6 +18333,7 @@ impl Inner {
                 .is_some_and(|item_id| crate::goals::is_control_item(&item_id))
         });
         let snapshot = record.start_snapshot();
+        if !record.meta.queued.is_empty() {record.note_queue_change();}
         // The pause, if any, was holding that turn's prompt. A settled turn has
         // nothing left for a schedule to deliver, and the row must not restore
         // a prompt that already ended.
@@ -20972,7 +20999,16 @@ impl Inner {
                 // settled, switched and handed over while the journal still
                 // calls the person's prompt undelivered. The handoff would then
                 // contain the reply without the request that produced it.
-                dispatch.accept_write(attempt);
+                {
+                    let mut record=handle.lock().await;
+                    dispatch.accept_write(attempt);
+                    if record.dispatch_for(&turn_id).is_some() && record.steer_ready() {
+                        if !record.meta.queued.is_empty(){record.note_queue_change();}
+                        if let Err(error)=self.emit(&mut record,Vec::new(),Vec::new()).await {
+                            tracing::warn!(%error,"could not publish steer readiness");
+                        }
+                    }
+                }
                 // It also ends a promoted claim, before the turn's held
                 // completion is released.
                 self.record_accepted_write(&handle, &dispatch, attempt)
@@ -26039,11 +26075,7 @@ fn restore_queue_item(record: &mut ThreadRecord, index: usize, message: StoredQu
 /// cannot read them back out. `steerable` is computed for this read: it says
 /// whether Send now would really steer this row into the turn running now.
 fn stored_queue_page(record: &ThreadRecord, offset: usize) -> Vec<rein_protocol::QueuedMessage> {
-    let steer_ready = record
-        .active
-        .as_ref()
-        .is_some_and(|active| active.dispatch.write_accepted())
-        && rein_harness::capabilities(record.meta.harness).steer;
+    let steer_ready = record.steer_ready();
     let messages: Vec<rein_protocol::QueuedMessage> = record
         .meta
         .queued
@@ -26153,7 +26185,7 @@ fn steer_error(error: rein_harness::HarnessError) -> ManagerError {
     if matches!(&error, rein_harness::HarnessError::Unsupported { .. }) {
         ManagerError::Unsupported(error.to_string())
     } else {
-        ManagerError::Internal(format!("could not steer the running turn: {error}"))
+        ManagerError::Conflict(format!("could not steer the running turn: {error}"))
     }
 }
 
@@ -26164,6 +26196,8 @@ fn steer_error(error: rein_harness::HarnessError) -> ManagerError {
 enum SteerFailure {
     /// The harness answered, and the message was not taken.
     Rejected(ManagerError),
+    /// The adapter itself reported a definite refusal. Grants are checked separately.
+    Declined,
     /// The outcome is unknown: a timeout, a dead transport, a channel closed.
     Unclear(ManagerError),
 }
@@ -26184,7 +26218,7 @@ fn steer_failure(error: rein_harness::HarnessError) -> SteerFailure {
         | HarnessError::Unsupported { .. }
         | HarnessError::ResumeUnconfirmed { .. }
         | HarnessError::Deferred { .. }
-        | HarnessError::NotSent { .. } => SteerFailure::Rejected(steer_error(error)),
+        | HarnessError::NotSent { .. } => SteerFailure::Declined,
         HarnessError::Transport { .. } | HarnessError::RateLimited { .. } => {
             SteerFailure::Unclear(steer_error(error))
         }
@@ -48028,7 +48062,7 @@ mod tests {
         let page=manager.thread_queue(&created.thread_id,0).await.unwrap();
         assert_eq!(page.queued[0].text,"urgent");
         assert_eq!(reply.queued_message_id,Some(page.queued[0].message_id.clone()));
-        assert_eq!(steers.get(),1);
+        assert_eq!(steers.get(),0,"no steer reached the agent");
     }
 
     #[tokio::test]

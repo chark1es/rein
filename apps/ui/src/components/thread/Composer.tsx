@@ -206,7 +206,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const pendingStop=useApp(state=>state.pendingActions?.[summary.thread_id]==="interrupt");
   const stopping=pendingStop || summary.turn_controls?.stopping;
   const forceTarget=summary.turn_controls?.force_stop;
-  const canSteer = summary.steer && !stopping;
+  const canSteer = summary.steer && !stopping && !!summary.active_turn_id && (summary.turn_controls?.steer_ready ?? true);
   // `defaultAction` is set below, once `writable` is known: a reply written
   // while the daemon is out of reach always waits in the queue (ADR-093).
   const beginEditRef = useRef<(message: QueuedMessage) => void>(() => {});

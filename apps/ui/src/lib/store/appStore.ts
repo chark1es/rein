@@ -6016,15 +6016,15 @@ function refusalToast(
  * [`OUTBOX_GIVE_UP_MS`], ends a message as a Not sent row that keeps the
  * text.
  */
-async function pumpOutbox(machine: MachineKey | null, threadId: ThreadId): Promise<void> {
-  const pump = pumpKey(machine, threadId);
+async function pumpOutbox(machine: MachineKey | null, threadId: ThreadId, steer=false): Promise<void> {
+  const pump = (steer?"steer:":"queue:")+pumpKey(machine, threadId);
   if (pumping.has(pump)) return;
   pumping.add(pump);
   const generation = outboxGeneration;
   try {
     for (;;) {
       if (generation !== outboxGeneration) return;
-      const entry = outbox.find((candidate) => sameThread(candidate, machine, threadId));
+      const entry = outbox.find((candidate) => candidate.steer===steer && sameThread(candidate, machine, threadId));
       if (!entry) return;
       const left = entry.since + OUTBOX_GIVE_UP_MS - Date.now();
       if (left <= 0) {
@@ -6075,6 +6075,9 @@ async function pumpOutbox(machine: MachineKey | null, threadId: ThreadId): Promi
       switch (attempt.kind) {
         case "accepted": {
           dequeue(entry);
+          if(entry.steer && attempt.queuedId && entry.observedTurn){
+            pushToast({variant:"info",title:i18n.t("composer:queue.fallback")});
+          }
           if (attempt.unrecorded) {
             // The agent has the words but the transcript row was not saved.
             // The send succeeded, so the row stays sent and nothing invites a
@@ -6156,7 +6159,7 @@ async function pumpOutbox(machine: MachineKey | null, threadId: ThreadId): Promi
 function enqueueSend(entry: OutboxEntry): void {
   persistHeld(entry, "waiting");
   outbox.push(entry);
-  void pumpOutbox(entry.machine, entry.threadId);
+  void pumpOutbox(entry.machine, entry.threadId, entry.steer);
 }
 
 /** Says the outbox is full; the message itself stays where it is. */
@@ -6254,7 +6257,7 @@ export async function sendMessage(
     at,
     held: false,
   };
-  if (!online || waitingAhead > 0) {
+  if (!online || outbox.some(previous=>sameThread(previous,machine,threadId)&&previous.steer===entry.steer)) {
     hold(entry);
     enqueueSend(entry);
     return "queued";
@@ -6701,7 +6704,7 @@ export function steerQueuedMessage(threadId: ThreadId, messageId: string): Promi
  * catching whatever runs next.
  */
 function observedTurn(threadId: ThreadId): TurnId | null {
-  return getState().threads[threadId]?.active_turn_id ?? null;
+  return summaryOf(threadId)?.active_turn_id ?? null;
 }
 
 /**
@@ -6712,10 +6715,11 @@ function observedTurn(threadId: ThreadId): TurnId | null {
  * refuse or mean something else, so the key does nothing instead of guessing.
  */
 export function steerOldestQueued(threadId: ThreadId): boolean {
-  const state = getState();
-  const summary = state.threads[threadId];
-  if (!summary?.steer || !isTurnRunning(summary)) return false;
-  const oldest = state.queues[threadId]?.queued[0];
+  const {key,threadId:own}=threadTarget(threadId);
+  const slice=sliceFor(key);
+  const summary = slice?.threads[own];
+  if (!summary?.steer || !isTurnRunning(summary) || summary.turn_controls?.steer_ready===false || slice?.pendingActions[own]==="interrupt") return false;
+  const oldest = slice?.queues[own]?.queued[0];
   if (!oldest?.steerable) return false;
   void steerQueuedMessage(threadId, oldest.message_id);
   return true;

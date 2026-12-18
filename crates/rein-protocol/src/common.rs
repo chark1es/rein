@@ -923,6 +923,9 @@ pub struct TurnControls {
     /// Automatic promotion is paused until the person chooses Send now.
     #[serde(default)]
     pub queue_held: bool,
+    /// The first prompt is accepted and this turn still takes input.
+    #[serde(default)]
+    pub steer_ready: bool,
 }
 
 /// A thread as projected for the list pane.
