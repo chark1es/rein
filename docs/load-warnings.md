@@ -208,9 +208,10 @@ true and a Stop could not reach it; they come back when it reconnects.
 
 - **Linux:** everything above. Memory is the kernel's `MemAvailable`. In a container or a service
   with limits (`docker --memory --cpus`, `MemoryMax=`, `CPUQuota=`), memory and CPU are rein's
-  own: the total is the smaller of the computer's memory and the limit, what is available is the
-  same figure that lets new work start, and the CPU is idle only as far as both the quota and the
-  computer have room.
+  own. The total is the smaller of the computer's memory and the limit. Memory warnings and
+  the decision to start new work use the same available memory reading with different thresholds.
+  CPU capacity is the smaller of the number of CPUs rein can run on and its quota, including
+  fractions of a CPU. With a quota, idle time also depends on how much CPU the host has free.
 - **macOS:** memory follows the system's own memory-pressure level (normal, warning, critical)
   instead of a figure, so the notice says no amount. Disk space, load and the agents named work
   as on Linux; the process list comes from `ps`.

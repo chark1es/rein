@@ -177,8 +177,8 @@ pub(crate) fn parse_meminfo(text: &str) -> (Option<u64>, Option<u64>) {
 
 #[cfg(target_os = "linux")]
 fn memory() -> (Option<u64>, Option<u64>, Option<rein_protocol::LoadLevel>) {
-    // The same reading admits new workloads, so a warning and a refusal
-    // never disagree inside a container.
+    // Warnings and workload admission use the same cgroup memory reading
+    // with different thresholds.
     if let Some(memory) = rein_harness::resources::memory() {
         return (Some(memory.available), Some(memory.total), None);
     }
