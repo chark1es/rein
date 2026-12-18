@@ -834,11 +834,9 @@ fn lock_in_line(line: &str) -> Option<HeldLock> {
     }
     if let Some(at) = line.find("Unable to create ") {
         let rest = &line[at + "Unable to create ".len()..];
-        if rest.contains("File exists") {
-            return quoted(rest)
-                .filter(|path| path.ends_with(".lock"))
-                .map(HeldLock::file);
-        }
+        return quoted(rest, ": File exists")
+            .filter(|path| path.ends_with(".lock"))
+            .map(HeldLock::file);
     }
     if let Some(at) = line.find("could not lock config file ") {
         let rest = &line[at + "could not lock config file ".len()..];
@@ -851,7 +849,7 @@ fn lock_in_line(line: &str) -> Option<HeldLock> {
     if let Some(at) = line.find("cannot lock ref ") {
         let rest = &line[at + "cannot lock ref ".len()..];
         if rest.contains(" but expected ") {
-            return quoted(rest).map(HeldLock::changed_ref);
+            return quoted(rest, ": ").map(HeldLock::changed_ref);
         }
     }
     if let Some(rest) = line.strip_prefix("error: fetching ref ")
@@ -884,13 +882,12 @@ fn fetch_ref_created_meanwhile(stderr: &str) -> bool {
     })
 }
 
-/// The text inside the first pair of `'…'` or `"…"` quotes.
-fn quoted(text: &str) -> Option<String> {
-    let open = text.find(['\'', '"'])?;
-    let quote = text[open..].chars().next()?;
-    let rest = &text[open + 1..];
-    let close = rest.find(quote)?;
-    Some(rest[..close].to_owned()).filter(|inner| !inner.is_empty())
+/// Git prints apostrophes in paths verbatim. Only the closing quote
+/// immediately before the diagnostic ends the path or ref.
+fn quoted(text: &str, diagnostic: &str) -> Option<String> {
+    let quote = text.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+    let (name, reason) = text[1..].rsplit_once(quote)?;
+    (!name.is_empty() && reason.starts_with(diagnostic)).then(|| name.to_owned())
 }
 
 /// What one git run printed and how it ended.
@@ -963,10 +960,7 @@ pub(crate) fn died_on_index_lock(output: &RawOutput, index: &Path) -> Option<Hel
         .map(str::trim)
         .find(|line| !line.is_empty() && !line.starts_with("hint:"))?;
     let rest = line.strip_prefix("fatal: Unable to create ")?;
-    if !rest.contains("File exists") {
-        return None;
-    }
-    quoted(rest)
+    quoted(rest, ": File exists")
         .filter(|path| is_lock_of(path, index))
         .map(HeldLock::file)
 }
@@ -3698,6 +3692,7 @@ mod lock_and_network_tests {
             "error: cannot lock ref 'refs/heads/a/b': 'refs/heads/a' exists; cannot create 'refs/heads/a/b'",
             "remote: error: cannot lock ref 'refs/heads/main': is at 1 but expected 2",
             "fatal: Unable to create '/repo/.git/index.lock': Permission denied",
+            "fatal: Unable to create '/repo/File exists/.git/index.lock': Permission denied",
             // A ref that must be created and already is: a real collision
             // everywhere but a fetch's one rerun.
             "fatal: cannot lock ref 'refs/heads/topic': reference already exists",
@@ -3734,6 +3729,18 @@ mod lock_and_network_tests {
         assert_eq!(
             submodule_registration_lock(&(exited(128), Vec::new(), stderr.to_vec())),
             None
+        );
+    }
+
+    #[test]
+    fn an_apostrophe_in_the_index_lock_path_is_preserved() {
+        let stderr = "fatal: Unable to create '/repo/O'Brien/.git/index.lock': File exists.";
+        let output = (exited(128), Vec::new(), stderr.as_bytes().to_vec());
+        let expected = Some(HeldLock::file("/repo/O'Brien/.git/index.lock".into()));
+        assert_eq!(lock_failure(stderr), expected);
+        assert_eq!(
+            died_on_index_lock(&output, Path::new("/repo/O'Brien/.git/index")),
+            expected
         );
     }
 
