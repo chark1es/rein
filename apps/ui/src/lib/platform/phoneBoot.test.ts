@@ -87,7 +87,8 @@ async function bootPhone(
     listener: EventListenerOrEventListenerObject | null,
     options?: boolean | AddEventListenerOptions,
   ) => {
-    if (type === "rein-deep-link" && listener) deepLinkListeners.push(listener);
+    if (!listener) return;
+    if (type === "rein-deep-link") deepLinkListeners.push(listener);
     addWindowListener(type, listener, options);
   }) as typeof window.addEventListener;
   // `main.tsx` imports the app, and with it the remote store, before the
