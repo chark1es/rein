@@ -14473,26 +14473,65 @@ idle while admitting a follow-up. ACP does not promise concurrent prompt handlin
 
 - Codex keeps `turn/steer` with the expected turn id. Clear the live id on completion.
 - Claude Code from 2.1.352, the version checked with a local stream-json fixture, takes
-  a user frame with its own UUID. Hold an earlier result until the matching command
-  starts, its replay arrives or its result names the UUID. Carry usage across the
-  boundary. An explicit refusal releases the held result. Slash commands wait for
+  a user frame with its own UUID and `priority: "next"`. Slash commands wait for
   their own turn.
 - OpenCode from 2.3.1 uses v2 prompt delivery with `delivery: "steer"` and a message
-  id. Match the session's inbox receipt and hold an intervening completion. A successful
-  HTTP status alone does not confirm delivery.
+  id.
+- **Receipts come later (Claude Code, OpenCode).** These providers read a steer only at a
+  tool or step boundary, or after the turn's result, which can be minutes away (T3's
+  `heldResult`, `markSteersAccepted`, `requeueUnreadSteers` and OpenCode v2 `heldEnd`).
+  So `steer_tagged` returns `SteerWrite::Pending` once the transport took the message: the
+  stdin frame is queued, or the POST got a 2xx answer. It does not wait for the receipt,
+  and the daemon releases the session lock before the answer, so approvals and Stop never
+  wait behind a steer. The steer stays pending in the adapter:
+  - While any steer is pending, a completed result (`result`, `session.execution.succeeded`)
+    is held, not published as the turn's end.
+  - **Read.** Claude reports `command_lifecycle started`, replays the uuid, or sends a
+    result that names it. OpenCode reports `session.inbox.delivered`. The adapter sends
+    `SteerReceipt { accepted: true }` ahead of anything it affects. The daemon then
+    journals the steer as a user row of the running turn, where the agent read it. A held
+    result's usage carries into the steer's own result, and only that result ends the turn.
+    A steer Claude starts after the held result continues rein's turn.
+  - **Declined.** Claude reports `cancelled`, `discarded` or `refused`, or OpenCode
+    reports `session.inbox.cancelled`. The turn can also end interrupted or failed with
+    the steer still unread, which includes a Stop. A Stop after the held result declines
+    the steer at once. In each case `SteerReceipt { accepted: false }` comes before the
+    end it releases. The daemon puts the message back at the queue front as an ordinary
+    row, never as **May have been delivered**: the model never read it. Under a Stop's
+    hold it waits there.
+  - An echo of a steer, read or declined, is never counted as one of rein's waiting
+    prompts. Before this, a late echo could settle the next promoted prompt's turn. An
+    echo of a declined steer opens nothing, so if Claude runs it anyway it shows as a turn
+    Claude started by itself.
+  - Until the receipt, the claim stays durably `sending` and is shown as the steering row
+    in the queue. `MessageAccepted.steer_pending` marks it, so a client does not read it as
+    a fallback.
+- **No receipt and no end.** If the provider process dies, the adapter declines every
+  unread steer when its stream closes. Whatever settles the turn also requeues any steer
+  still waiting, at the queue front. Neither provider persists an unread queued steer, so a
+  new session would not have it. Claude reports `started` before the model reads the
+  message, so the only window where it could have been read is a crash between those two
+  steps, which the next turn would show. A daemon restart is different: it keeps the
+  durable `sending` claim, which becomes **May have been delivered**, because the daemon
+  cannot tell what the provider read.
 - Antigravity ACP from 1.5.0 accepts another `session/prompt`. Drain the replies in
   request order and finish only at the last boundary. Decline steering during a
   pending ACP permission request.
 - For generic ACP, Antigravity's stream transport and older supported CLIs, commit
   the message first in the queue, cancel the observed turn and start a fresh turn
-  on settlement. This does not apply the user Stop hold. Queue-only sessions can
-  report no steering. Never infer concurrent input from ACP cancellation support.
+  on settlement. That row starts even while a user Stop holds the queue: the person
+  asked for it now. The rows the Stop held stay held, and a later Stop cancels the
+  restart's claim to go first. Queue-only sessions can report no steering. Never infer
+  concurrent input from ACP cancellation support.
+- A queue row's declined steer is answered with `QueueUpdated.steer_declined`, not a
+  conflict error whose English text a client would have to match.
 
 ### Consequences
 
-The version gates are conservative. Adapters that require an acknowledgment allow
-eight seconds for it. If the write may have landed and no receipt arrives, show
-**May have been delivered**. A late reply must never cause automatic resubmission.
+The version gates are conservative. No adapter allows a fixed time for a receipt. A
+receipt that arrives after its turn settled changes nothing. A write that fails after it
+may have landed (a lost OpenCode reply, a Codex `turn/steer` timeout) still shows
+**May have been delivered**, and a late reply never causes automatic resubmission.
 ## ADR-191: The Claude adapter reads gateway frames leniently and always answers the CLI
 
 **Status:** Accepted (2026-12-17). Extends ADR-023 (malformed vendor frames never panic a
