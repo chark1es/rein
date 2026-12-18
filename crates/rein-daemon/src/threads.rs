@@ -4759,6 +4759,9 @@ impl ThreadRecord {
         // waiting: it is cleared in the append that records this one, so no
         // continuation can follow it (ADR-117).
         self.meta.restart.interrupted = None;
+        if self.meta.queued.is_empty() && self.meta.claimed.iter().all(|claim| claim.promoted) {
+            self.meta.restart.queue_held = false;
+        }
         self.transport_error_reported = None;
         self.transport_report = None;
         // Whatever starts now answers the suggestion, or makes it stale
@@ -18589,7 +18592,8 @@ impl Inner {
         // sends it.
         let control_next = gate_open && record.goal_control_waits();
         let control_held = !record.meta.goal_controls.is_empty() && !control_next;
-        if record.meta.queued.is_empty() {
+        // A late steer refusal can restore a follow-up after settlement.
+        if record.meta.queued.is_empty() && record.meta.claimed.iter().all(|claim| claim.promoted) {
             record.meta.restart.queue_held = false;
         }
         let promotable =
@@ -48413,7 +48417,10 @@ mod tests {
         let reply = steering.await.unwrap().unwrap();
         let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
         assert_eq!(page.queued.len(), 1);
-        assert_eq!(reply.queued_message_id, Some(page.queued[0].message_id.clone()));
+        assert_eq!(
+            reply.queued_message_id,
+            Some(page.queued[0].message_id.clone())
+        );
         let summary = manager.thread_summary(&created.thread_id).await.unwrap();
         assert!(summary.active_turn_id.is_none());
         assert!(summary.turn_controls.unwrap().queue_held);
