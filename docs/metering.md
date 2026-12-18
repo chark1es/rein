@@ -229,6 +229,10 @@ was named.
 
 ## Limits and resets
 
+While Codex says it is retrying, rein logs the retry and lets the turn continue. A terminal
+error can report a limit through Codex's error code, explicit quota wording or
+`429 Too Many Requests`. A number such as `4290` in a diagnostic cannot pause a thread by itself.
+
 A harness limit becomes a `LimitHit` with the harness, provider/account, model,
 `reset_at` (when the provider says), any consumption numbers and the provider's
 message. The daemon records it, keeps the thread in Working and sets
