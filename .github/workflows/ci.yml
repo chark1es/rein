@@ -363,7 +363,7 @@ jobs:
       - run: >-
           cargo nextest run --locked --profile ci
           -p rein-daemon -p rein-harness --lib
-          -E '(package(rein-daemon) & (test(terminal::session) | test(project_config::) | test(local_servers::) | test(workflows::shell))) | (package(rein-harness) & test(windows_cmd_shim))'
+          -E '(package(rein-daemon) & (test(terminal::session) | test(project_config::) | test(local_servers::) | test(workflows::shell))) | (package(rein-harness) & test(windows_cmd_shim)) | (package(rein-harness) & test(private_files))'
 
       - run: cargo test --locked -p rein-daemon --test terminal windows_interrupt_keeps_the_packaged_terminal_alive
       - name: Measure nested job limits and verify Playwright workers
