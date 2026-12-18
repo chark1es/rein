@@ -108,8 +108,9 @@ All notable changes to rein are recorded here. The format follows
   name you saved while rein-connect catches up. You can also clear a computer's name in
   Settings → Devices to use its host name again.
 - **Busy terminals keep their connection.** A large terminal history can no longer disconnect
-  a paired phone or computer when it catches up. Small bursts of output travel together,
-  and the exit message follows the last line.
+  a paired phone or computer when it catches up. The previous screen stays visible
+  while history loads, and an interrupted transfer starts again on reconnect.
+  Small bursts of output travel together, and the exit message follows the last line.
 - **A terminal keeps working after the connection drops.** It used to freeze silently: no output,
   and typing went nowhere. Now it stays on screen with a quiet "Reconnecting" line and picks up
   where the shell is when the connection returns, sized to your window again. If the terminal

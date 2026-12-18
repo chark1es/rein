@@ -1151,6 +1151,7 @@ describe("terminal controller query replies", () => {
       historyPart(link.binary, 40, 0, 3);
       expect(term.resets).toBe(0);
       expect(term.written).toEqual([""]);
+      expect(term.options.disableStdin).toBe(true);
       historyPart(link.binary, 40, 3, 7);
       historyPart(link.binary, 40, 0, 7);
       expect(term.resets).toBe(1);
@@ -1163,6 +1164,53 @@ describe("terminal controller query replies", () => {
       );
       pushOutput(link.binary, 41, "next");
       expect(term.written.at(-1)).toBe("next");
+      controller.dispose();
+    });
+
+    it("retrieves interrupted history on a fresh hello before showing the exit", async () => {
+      const { client, link } = linkedClient([]);
+      link.attach = () => ({
+        ...multipart,
+        terminal: { ...TERMINAL_INFO, alive: false, exit: EXIT_NOTICE.exit },
+      });
+      const { controller, term } = await startController([], 0, {
+        client,
+        attachTo: TERMINAL_INFO.terminal_id,
+      });
+      historyPart(link.binary, 40, 0, 3);
+      expect(controller.currentStatus.phase).toBe("opening");
+      expect(term.options.disableStdin).toBe(true);
+      expect(term.written).toEqual([]);
+      link.drop();
+      link.hello();
+      await flush();
+      expect(link.types()).toEqual(["terminal_attach", "terminal_attach"]);
+      historyPart(link.binary, 40, 3, 7); // cannot finish the old transfer
+      expect(term.written).toEqual([]);
+      historyPart(link.binary, 40, 0, 3);
+      historyPart(link.binary, 40, 3, 7);
+      expect(term.written).toEqual(["history", expect.stringContaining("[process exited")]);
+      expect(controller.currentStatus.phase).toBe("exited");
+      expect(term.options.disableStdin).toBe(true);
+      controller.dispose();
+    });
+
+    it("applies parts held before the reply and orders the final output before the exit notice", async () => {
+      const { controller, term, link } = await startLinked([]);
+      link.attach = () => multipart;
+      link.ready();
+      historyPart(link.binary, 40, 0, 3);
+      historyPart(link.binary, 40, 3, 7);
+      pushOutput(link.binary, 41, "last");
+      link.exit();
+      await flush();
+      expect(term.written).toEqual([
+        "",
+        "history",
+        "last",
+        expect.stringContaining("[process exited"),
+      ]);
+      expect(controller.currentStatus.phase).toBe("exited");
       controller.dispose();
     });
 

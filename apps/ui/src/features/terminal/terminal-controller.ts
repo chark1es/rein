@@ -193,8 +193,9 @@ export class TerminalController {
   private streamId = 0;
   private tracker: AckTracker | null = null;
   private readonly snapshotParts = new SnapshotAssembler();
-  /** Only the promised parts may replace the previous viewer's screen. */
-  private expectedSnapshotSeq: number | null = null;
+  /** The reply is in, but the screen and any queued frames must be drawn first. */
+  private pendingAttach: { initial: boolean; shell: string; snapshotSeq: number | null } | null =
+    null;
   /** How the process ended, kept so a later snapshot can show it again. */
   private exit: TerminalExit | null = null;
   private pending: BinaryFrame[] = [];
@@ -620,10 +621,11 @@ export class TerminalController {
         const frame = decodeBinaryFrame(data);
         if (!frame) return;
         if (!this.tracker) {
-          this.hold(frame);
+          if (this.status.phase !== "exited") this.hold(frame);
           return;
         }
         this.applyFrame(frame);
+        if (this.pendingAttach) this.finishAttach();
       }),
     );
   }
@@ -656,7 +658,10 @@ export class TerminalController {
     this.disposers.push(
       this.client.onTerminalEvent((notice) => {
         if (notice.terminal_id !== this.terminalId) return;
-        this.noteExit(notice.exit);
+        // An ordered notice can arrive while its preceding frames are still
+        // held for the attach reply. Draw those before the exit line.
+        if (!this.tracker || this.pendingAttach) this.exit = notice.exit;
+        else this.noteExit(notice.exit);
       }),
     );
   }
@@ -793,6 +798,7 @@ export class TerminalController {
         // Both a socket close and an in-place secure resume report degraded
         // then online. Only a session end invalidates the existing viewer.
         this.attachGeneration++;
+        this.clearViewer();
         this.liveStatus = null;
         if (this.status.phase === "attached" || this.status.phase === "opening") this.pauseInput();
         // The old session may have lost the prefix. Never replay the tail
@@ -838,6 +844,14 @@ export class TerminalController {
     return true;
   }
 
+  private clearViewer(): void {
+    this.tracker = null;
+    this.pendingAttach = null;
+    this.snapshotParts.clear();
+    this.pending = [];
+    if (this.status.phase !== "exited") this.exit = null;
+  }
+
   private async attach(initial: boolean): Promise<void> {
     const client = this.client;
     const term = this.term;
@@ -848,10 +862,7 @@ export class TerminalController {
     if (!initial) {
       if (this.status.phase !== "reconnecting") this.pauseInput();
       // Hold output until the new viewer's snapshot says where it starts.
-      this.tracker = null;
-      this.expectedSnapshotSeq = null;
-      this.snapshotParts.clear();
-      this.pending = [];
+      this.clearViewer();
     }
     try {
       this.consumeResize();
@@ -874,11 +885,16 @@ export class TerminalController {
       this.streamId = attached.terminal.stream_id;
       this.tracker = new AckTracker(attached.start_seq);
       if (this.borrowed) this.onShell?.(attached.terminal.shell);
+      this.pendingAttach = {
+        initial,
+        shell: attached.terminal.shell,
+        snapshotSeq: attached.snapshot_follows ? attached.start_seq : null,
+      };
+      this.exit ??= attached.terminal.exit;
       if (attached.snapshot_follows) {
-        this.expectedSnapshotSeq = attached.start_seq;
+        this.setStdin(false);
       } else if (initial) {
         term.write(attached.snapshot);
-        term.focus();
       } else {
         // Drawn like a resync: the snapshot replaces the screen kept meanwhile.
         const snapshot = new TextEncoder().encode(attached.snapshot);
@@ -892,13 +908,7 @@ export class TerminalController {
       }
       const queued = this.pending.splice(0);
       for (const frame of queued) this.applyFrame(frame);
-      const status = { phase: "attached", message: attached.terminal.shell } as const;
-      if (attached.terminal.exit) this.noteExit(attached.terminal.exit);
-      else if (client.getSnapshot().status === "online") this.resumeViewer(status);
-      else {
-        this.liveStatus = status;
-        if (initial) this.pauseInput();
-      }
+      this.finishAttach();
     } catch (error) {
       if (generation !== this.attachGeneration || this.disposed) return;
       this.pending = [];
@@ -910,6 +920,20 @@ export class TerminalController {
       if (this.input.length) this.dropInput();
       this.failed = true;
       this.fail(error);
+    }
+  }
+
+  private finishAttach(): void {
+    const attach = this.pendingAttach;
+    if (!attach || attach.snapshotSeq !== null) return;
+    this.pendingAttach = null;
+    if (attach.initial) this.term?.focus();
+    const status = { phase: "attached", message: attach.shell } as const;
+    if (this.exit) this.noteExit(this.exit);
+    else if (this.client?.getSnapshot().status === "online") this.resumeViewer(status);
+    else {
+      this.liveStatus = status;
+      if (attach.initial) this.pauseInput();
     }
   }
 
@@ -935,7 +959,7 @@ export class TerminalController {
     const term = this.term;
     if (!term || !this.tracker || received.streamId !== this.streamId) return;
 
-    const expected = this.expectedSnapshotSeq;
+    const expected = this.pendingAttach?.snapshotSeq ?? null;
     // The new viewer sends its parts before any live output. Other frames
     // here were queued by the viewer it replaced on this connection.
     if (
@@ -974,7 +998,7 @@ export class TerminalController {
 
     if (frame.kind === BinaryKind.PtySnapshot) {
       if (expected === null && frame.seq <= this.tracker.position) return;
-      this.expectedSnapshotSeq = null;
+      if (this.pendingAttach) this.pendingAttach.snapshotSeq = null;
       term.reset();
       this.tracker.reset(frame.seq);
       // xterm's reset keeps its parser state and its UTF-8 decoder, so the
@@ -991,9 +1015,7 @@ export class TerminalController {
         this.queryTracker.endChunk();
         this.scheduleAck();
       });
-      // The reset cleared the exit line. A snapshot that lands after the exit
-      // (the last part of an attach to a finished command, or a late resync)
-      // shows it again; xterm parses writes in order, so it follows the screen.
+      // A late resync clears the exit line. Queue it again after the screen.
       if (this.status.phase === "exited" && this.exit) this.writeExitLine(this.exit);
     }
   }
