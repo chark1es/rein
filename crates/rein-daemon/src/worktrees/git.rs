@@ -1110,9 +1110,10 @@ pub(crate) fn network_command(dir: &Path, stall_limit: bool, default_ssh: bool) 
 /// ask it once per operation, not per try.
 pub(crate) fn uses_default_ssh(dir: &Path) -> bool {
     let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
-    if set("GIT_SSH_COMMAND") || set("GIT_SSH") {
-        return false;
-    }
+    !set("GIT_SSH_COMMAND") && !set("GIT_SSH") && ssh_config_is_default(dir)
+}
+
+fn ssh_config_is_default(dir: &Path) -> bool {
     // Exit 1 means unset; any other failure keeps rein's ssh as well.
     run_with_timeout(
         dir,
@@ -1173,8 +1174,17 @@ pub(crate) fn run_network_read(
     args: &[&str],
     limit: Duration,
 ) -> Result<RawOutput, String> {
+    run_network_read_with_ssh(dir, args, limit, uses_default_ssh)
+}
+
+fn run_network_read_with_ssh(
+    dir: &Path,
+    args: &[&str],
+    limit: Duration,
+    choose_ssh: impl FnOnce(&Path) -> bool,
+) -> Result<RawOutput, String> {
     let deadline = Instant::now() + limit;
-    let default_ssh = uses_default_ssh(dir);
+    let default_ssh = choose_ssh(dir);
     let first = run_raw_command(network_command(dir, true, default_ssh).args(args), limit)?;
     let (status, _, stderr) = &first;
     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -3904,27 +3914,23 @@ mod lock_and_network_tests {
     fn network_git_has_a_stall_limit_and_never_prompts_over_ssh() {
         let dir = tempfile::tempdir().expect("dir");
         assert_eq!(run(dir.path(), ["init", "-q"]), Ok(String::new()));
-        let default_ssh = uses_default_ssh(dir.path());
-        let command = network_command(dir.path(), true, default_ssh);
+        let command = network_command(dir.path(), true, true);
         let args: Vec<_> = command.get_args().collect();
         assert!(
             args.windows(4).any(|window| window == STALL_LIMIT),
             "{args:?}"
         );
         let envs: HashMap<_, _> = command.get_envs().collect();
-        if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
-            assert!(default_ssh);
-            assert_eq!(
-                envs.get(OsStr::new("GIT_SSH_COMMAND")),
-                Some(&Some(OsStr::new(BATCH_SSH)))
-            );
-        }
+        assert_eq!(
+            envs.get(OsStr::new("GIT_SSH_COMMAND")),
+            Some(&Some(OsStr::new(BATCH_SSH)))
+        );
         assert_eq!(
             envs.get(OsStr::new("GIT_ASKPASS")),
             Some(&Some(OsStr::new("")))
         );
         // The retry drops the stall limit.
-        let retry = network_command(dir.path(), false, default_ssh);
+        let retry = network_command(dir.path(), false, true);
         assert!(!retry.get_args().any(|arg| arg == "http.lowSpeedLimit=1000"));
 
         // Someone's own ssh wins.
@@ -3935,8 +3941,9 @@ mod lock_and_network_tests {
             ),
             Ok(String::new())
         );
-        assert!(!uses_default_ssh(dir.path()), "core.sshCommand is kept");
-        let own = network_command(dir.path(), true, false);
+        let default_ssh = ssh_config_is_default(dir.path());
+        assert!(!default_ssh, "core.sshCommand is kept");
+        let own = network_command(dir.path(), true, default_ssh);
         assert!(
             !own.get_envs()
                 .any(|(name, _)| name == OsStr::new("GIT_SSH_COMMAND")),
@@ -4049,7 +4056,13 @@ pub(crate) mod network_unix_tests {
     }
 
     fn fetch(dir: &Path) -> RawOutput {
-        run_network_read(dir, &["fetch", "origin"], Duration::from_secs(20)).expect("ran")
+        // Ask only the fake git, regardless of the caller's SSH environment.
+        run_network_read_with_ssh(dir, &["fetch", "origin"], Duration::from_secs(20), |dir| {
+            let default_ssh = ssh_config_is_default(dir);
+            assert!(default_ssh, "the fake git has no core.sshCommand");
+            default_ssh
+        })
+        .expect("ran")
     }
 
     #[test]
