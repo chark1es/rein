@@ -102,7 +102,7 @@ impl OutputBatch {
             let full = std::mem::replace(&mut state.data, rest);
             emit(&full);
             state.last_emit = Some(now);
-            state.since = Some(now);
+            state.since = (!state.data.is_empty()).then_some(now);
         }
         if quiet || state.immediate || contains_cursor_query(read) {
             Self::emit_all(&mut state, now, emit);
@@ -2751,6 +2751,12 @@ mod tests {
             emitted.push(data.to_vec())
         });
         assert_eq!(emitted, vec![b"held ask\x1b[6n".to_vec()]);
+        emitted.clear();
+        batch.push_at(&vec![b'x'; OUTPUT_CHUNK_BYTES], base, &mut |data| {
+            emitted.push(data.to_vec())
+        });
+        assert_eq!(emitted.len(), 1);
+        assert!(lock(&batch.state).since.is_none());
         emitted.clear();
         batch.push_at(&vec![b'x'; OUTPUT_CHUNK_BYTES + 5], base, &mut |data| {
             emitted.push(data.to_vec())
