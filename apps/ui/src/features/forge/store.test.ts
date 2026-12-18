@@ -373,6 +373,15 @@ describe("check actions", () => {
     expect(requiredMark({ ...build, required: false })).toBeNull();
   });
 
+  test("says when a required check has not reported yet", () => {
+    const [build] = gitHubChecks.checks as [ForgeChecks["checks"][number]];
+    const expected = { ...build, status: "queued" as const, required: true, expected: true };
+    expect(requiredMark(expected)).toBe("required, not reported yet");
+    // A daemon that predates the field sends none: a plain required mark.
+    const { expected: _absent, ...older } = expected;
+    expect(requiredMark(older)).toBe("required");
+  });
+
   test("View log picks a failing check that has a link", () => {
     expect(logCheck(gitHubChecks)?.name).toBe("test");
     const passing: ForgeChecks = {

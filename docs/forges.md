@@ -20,8 +20,13 @@ never speaks a forge API directly.
 GitHub uses REST for lists, detail, diffs, comments and checks, and GraphQL only
 for `reviewThreads` because the REST review-comment endpoint does not expose
 resolution state. When GraphQL is unavailable (for example an old GHES without
-it enabled) the client falls back to grouping REST review comments by their
-reply chain and reports every thread as unresolved.
+it enabled, or a token without access, answered with 401, 403 or 404) the
+client falls back to grouping REST review comments by their reply chain and
+reports every thread as unresolved. A rate-limited (GitHub answers the GraphQL
+limit as HTTP 200 with a `RATE_LIMITED` error), failed or unreachable GraphQL
+read is an error instead: the resolved flags are then unknown, and showing
+every thread open would tell an agent to address threads already resolved. A
+thread with more than 100 comments sets the page's `has_more`.
 
 GitLab uses REST v4 throughout. Pipelines and their jobs are mapped onto the
 normalised checks shape; merge-request discussions become threads. The merge
@@ -541,15 +546,51 @@ Each `ForgeCheck` carries `details_url` (the page that shows the log; the UI's
   (`.../protection/required_status_checks`) or a ruleset
   (`/rules/branches/{branch}`) names it. If neither can be read with the token
   the field is `null`, not `false`.
-- **GitLab:** a job is required unless `allow_failure` is set.
-- **Gitea/Forgejo:** from the branch protection rule's status-check contexts
-  (wildcards allowed); reading it needs repository admin, otherwise `null`.
+- **GitLab:** a job is required unless `allow_failure` is set. A job that is
+  allowed to fail and fails or is cancelled, and a manual job that is allowed
+  to fail (the usual manual deploy), read as `neutral`, as GitLab passes the
+  pipeline "with warnings"; they neither fail the PR nor keep it pending. A
+  blocking manual job stays `action_required`. `canceling` reads as cancelled.
+- **Gitea/Forgejo:** from the status-check contexts of the base branch's rule,
+  read from `/branches/{branch}` (read access is enough) and, on a server whose
+  branch answer predates those fields, from `/branch_protections/{branch}`
+  (repository admin); otherwise `null`. Contexts are globs compiled as Gitea
+  compiles them: `*` and `**` match any run of characters, `/` included, `?`
+  one character, `[abc]`, `[a-z]` and `[!…]` one character of a class, `{a,b}`
+  any alternative, and `\` escapes. A rule Gitea would not compile gates
+  nothing; one this matcher cannot evaluate faithfully (nested braces, an
+  empty or `*` alternative) makes every reported check required, so it never
+  lets a PR pass early. The status list is a history (Actions posts `pending`
+  and then `success`), so only the newest row of each context counts.
 - **Bitbucket Cloud:** commit statuses have no required marker, so `required`
   is always `null` (unknown) rather than a guess.
 - **Azure DevOps:** PR statuses are merged with policy evaluations; a blocking
   policy (`configuration.isBlocking`) is `required: true` and a non-blocking one
   `required: false`. When a status and a policy evaluate the same name, the
   policy result wins because it is the branch gate.
+
+A required check that the branch rules name but the forge has not reported for
+the head commit yet (a workflow started by another, a slow external CI, a later
+matrix leg) is listed as a `queued` check with `required: true` and
+`expected: true`, so "every required check passed" cannot be true before it
+has run. The UI marks it "required, not reported yet". A rule that is never
+satisfied keeps the PR pending, as it does on the forge.
+
+A check list is a complete answer or an error. A failed or rate-limited read
+of any source (GitHub check runs or the combined status, every page of them;
+Gitea statuses, every page; GitLab jobs; Bitbucket build statuses; Azure
+statuses and policies) fails the whole request instead of returning the
+remaining rows, which were often a lone green status while CI was still
+running. Only an answer that means "nothing here" is kept: a 404 for the
+combined status or Bitbucket statuses, and GitLab jobs the token may not list
+(403 or 404), where the pipeline's own status stands in.
+
+On GitHub, a cancelled check run that a newer `pull_request` run of the same
+workflow replaced (`concurrency: cancel-in-progress`, where the cancelled jobs
+can carry other names, such as an unexpanded matrix) is dropped, so it does
+not fail the PR. The workflow runs (`/actions/runs?head_sha=`) are read only
+when a cancelled run is present; when they cannot be read, the cancelled checks
+stay. Required checks and runs of other events are never dropped.
 
 `ForgeRerunChecks` re-runs the failed checks and returns the refreshed checks.
 GitHub re-requests each check suite that has a failed run
@@ -717,6 +758,13 @@ archived. A tenth comment-only wake that cannot be delivered is retried like a
 terminal one rather than dropped. A rate limit only pauses the watch until the
 forge's `retry-after` (or two minutes when it does not say); it is not a failed
 read.
+
+A failed check read (see "Checks, logs, re-run and commits") is a failed read:
+the watcher keeps its baseline, so a partial list can neither wake "the
+required checks passed" nor make an old failure look new on the next read. A
+read that lists no checks at all for a commit that had some keeps the known
+checks as the baseline, for the same reason; "the remaining checks finished"
+needs a read that lists checks.
 
 The watch reads the forge through the service's read paths without asking the
 30-second checks poller to take on the PR. That poller belongs to the screens

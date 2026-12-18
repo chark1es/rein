@@ -14427,3 +14427,50 @@ into a WSL computer were not translated.
 - `reind --bind <addr> service install` writes the chosen `REIN_BIND` (and legacy `H4RN_BIND`) into
   the systemd unit and preserves an existing unit's bind when `--bind` is omitted, so `reind update`
   and ADR-095 remote updates probe and restart the right port automatically.
+
+## ADR-226: A PR's check list is complete or an error, and lists required checks that have not reported
+
+**Status:** Accepted (2026-12-18). Extends ADR-112 (PR rows and the watch). Ports t3code #32620,
+#18775, #58854, #30434 and #51043.
+
+**Problem.** A check list was assembled from several reads (GitHub check runs plus the combined
+status, Gitea status pages, GitLab jobs, Bitbucket statuses), and a failed or rate-limited sub-read
+was skipped. The rest, often one green deploy status, came back as a complete answer, so a PR watch
+woke the agent with "the required checks passed" while CI still ran, and the next full read made an
+old failure look new. Required checks that had not started yet were invisible. Gitea's status
+history counted every post, cancelled superseded GitHub runs and GitLab's allowed failures failed a
+PR, and a manual GitLab deploy kept it pending forever. A rate-limited review-thread read showed
+every resolved thread as open.
+
+### Decision
+
+1. **Complete or an error.** Every `list_checks` source is read in full (all pages); a failed page
+   fails the request. Only answers that mean "nothing here" are kept: a 404 combined status or
+   Bitbucket status list, and GitLab jobs the token may not list (the pipeline row stands in). The
+   watch treats the error as a failed read and keeps its baseline. No `partial` flag is added: no
+   consumer can use a partial list safely, and the UI checks poller already keeps the last good
+   answer on a failed poll.
+2. **Expected placeholders.** `ForgeCheck.expected: Option<bool>` (additive, `serde(default)`,
+   optional in TS, omitted when `None`). For each required rule nothing reported matches, the forge
+   layer appends a `queued`, `required: true`, `expected: true` check named after the rule. An older
+   client shows it as a queued check; a newer one marks it "required, not reported yet".
+3. **Gitea rules as Gitea compiles them.** The newest status per context wins (`updated_at`, then
+   id). Rules come from `/branches/{b}` (read access), falling back to `/branch_protections/{b}`.
+   Globs follow gobwas with no separator; a rule Gitea would not compile gates nothing, and one the
+   matcher cannot evaluate faithfully makes every reported check required.
+4. **Superseded and allowed.** A cancelled GitHub check run whose `pull_request` workflow run has a
+   newer run of the same workflow and event is dropped (read only when a cancelled run is present;
+   kept if the runs cannot be read; required checks are never dropped). A GitLab job that is allowed
+   to fail and fails, is cancelled or is manual reads `neutral`; `canceling` reads cancelled.
+5. **An empty read is not news.** A watcher that gets a read listing no checks for a commit that had
+   some keeps its known checks as the baseline; "the remaining checks finished" needs listed checks.
+6. **Review threads.** GraphQL falls back to REST threads only on 401, 403 or 404. A `RATE_LIMITED`
+   GraphQL error, a 5xx or a network failure fails `list_comments`; a thread cut at 100 comments
+   sets `has_more`.
+
+### Consequences
+
+- More watch reads count as failed during a forge outage (eight in a row end a watch), and the PR
+  page's Checks tab shows the error with Retry instead of a misleading partial list.
+- A required check that is configured but never runs keeps the PR pending, as it does on the forge.
+- One extra GitHub request per checks read, only when a cancelled check run is present.

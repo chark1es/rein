@@ -605,8 +605,13 @@ export function logCheck(checks: ForgeChecks): ForgeChecks["checks"][number] | n
   return linked.find((check) => check.status === "failure") ?? linked[0] ?? null;
 }
 
-/** The faint "required" mark after a check name, or `null` when unknown or optional. */
+/**
+ * The faint "required" mark after a check name, or `null` when unknown or
+ * optional. A required check the forge has not reported yet (the daemon lists
+ * it as queued so the PR never reads as passing early) says so.
+ */
 export function requiredMark(check: ForgeChecks["checks"][number]): string | null {
+  if (check.expected === true) return i18n.t("pullRequests:requiredExpected");
   return check.required === true ? i18n.t("pullRequests:required") : null;
 }
 

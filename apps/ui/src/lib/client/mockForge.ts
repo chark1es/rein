@@ -498,7 +498,12 @@ const REVIEWS: Record<number, ForgeReview[]> = {
 function checksFor(repo: ForgeRepoRef, summary: ForgePrSummary): ForgeChecks {
   const failing = summary.number === 482;
   const pending = summary.number === 479;
-  const checks = [
+  const checks: {
+    name: string;
+    status: "success" | "failure" | "in_progress" | "queued";
+    duration: number | null;
+    expected?: boolean;
+  }[] = [
     { name: "build", status: "success" as const, duration: 72_000 },
     { name: "unit", status: "success" as const, duration: 124_000 },
     { name: "lint", status: "success" as const, duration: 18_000 },
@@ -512,6 +517,11 @@ function checksFor(repo: ForgeRepoRef, summary: ForgePrSummary): ForgeChecks {
           : ("success" as const),
       duration: pending ? null : 42_000,
     },
+    // Branch protection names a check the forge has not reported yet: the
+    // daemon lists it as queued and expected until it runs.
+    ...(pending
+      ? [{ name: "deploy-preview", status: "queued" as const, duration: null, expected: true }]
+      : []),
   ];
   const passed = checks.filter((check) => check.status === "success").length;
   return {
@@ -528,13 +538,14 @@ function checksFor(repo: ForgeRepoRef, summary: ForgePrSummary): ForgeChecks {
       status: check.status,
       details_url: `https://github.com/${repo.owner}/${repo.repo}/actions/runs/${summary.number}`,
       description: check.status === "failure" ? "Connection leaked in afterAll" : null,
-      started_at: now(-10 * 60_000),
+      started_at: check.expected ? null : now(-10 * 60_000),
       completed_at: check.duration === null ? null : now(-8 * 60_000),
       // The wire is JSON, so a u64 arrives as a number even though the
       // generated type says bigint. Keep the mock serializable.
       duration_ms: check.duration === null ? null : (check.duration as unknown as bigint),
       // e2e gates the merge in the mock repo; the others are advisory.
-      required: check.name === "e2e" || check.name === "build",
+      required: check.name === "e2e" || check.name === "build" || check.expected === true,
+      ...(check.expected ? { expected: true } : {}),
     })),
     rerun:
       repo.forge === "gitea" || repo.forge === "forgejo"

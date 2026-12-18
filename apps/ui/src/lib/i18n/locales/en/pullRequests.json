@@ -66,6 +66,7 @@
     "nothing": "No checks failed"
   },
   "required": "required",
+  "requiredExpected": "required, not reported yet",
   "open": {
     "button": "Open PR",
     "needsThread": "Open a thread in this repository first; the thread branch becomes the PR head",

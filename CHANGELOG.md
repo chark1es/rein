@@ -74,6 +74,15 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A PR's checks never read as passed while CI is still running.** A check read that fails or
+  is rate limited part-way now fails as a whole instead of showing what was left (often one green
+  deploy status), so a PR watch no longer tells the agent "the required checks passed" early or
+  repeats an old failure. Required checks that have not started yet are listed as "required, not
+  reported yet" and keep the PR pending. Gitea and Forgejo checks count only each status's newest
+  result and match required-check patterns the way Gitea does, a cancelled GitHub run that a newer
+  run replaced no longer fails the PR, GitLab jobs that are allowed to fail (and manual deploy
+  jobs) no longer fail it or keep it pending forever, and a rate-limited GitHub review-thread read
+  is reported instead of showing every resolved thread as open. See [docs/forges.md](docs/forges.md).
 - **The model picker stays open after you choose a model.** You can adjust reasoning or speed
   right away, or try another model. If you choose several in quick succession, rein keeps your
   last choice and waits for the computer to accept it before applying your reasoning or speed

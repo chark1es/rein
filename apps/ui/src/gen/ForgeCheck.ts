@@ -38,4 +38,11 @@ duration_ms: bigint | null,
  * forge or the token cannot say (GitHub without read access to the branch
  * rules, a Gitea token that is not an admin).
  */
-required: boolean | null, };
+required: boolean | null, 
+/**
+ * `Some(true)` for a required check the branch rules name but the forge
+ * has not reported for this commit yet. It is listed as queued so the PR
+ * never reads as passing before it runs; a client words it as "expected".
+ * Absent from a daemon that predates it, and for every reported check.
+ */
+expected?: boolean, };
