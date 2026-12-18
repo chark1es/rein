@@ -4069,3 +4069,48 @@ describe("connect pipelining (ADR-178)", () => {
     client.stop();
   });
 });
+
+describe("listener isolation", () => {
+  it("keeps a healthy socket, delivers replay and live events, and retries despite listener errors", async () => {
+    vi.useFakeTimers();
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { client, transports } = harness();
+    const fail = () => {
+      throw new Error("private data");
+    };
+    const ready = vi.fn();
+    const event = vi.fn();
+    const ended = vi.fn();
+    const stopped = vi.fn();
+    try {
+      client.onReady(fail);
+      client.onReady(ready);
+      client.onEvent(fail);
+      client.onEvent(event);
+      client.onSessionEnd(fail);
+      client.onSessionEnd(ended);
+      client.onStop(fail);
+      client.onStop(stopped);
+      client.start();
+      transports[0]?.emit(1, approvalEvent("a"));
+      await settle();
+      expect(ready).toHaveBeenCalledOnce();
+      expect(transports[0]?.closed).toBe(false);
+      transports[0]?.emit(2, approvalEvent("b"));
+      expect(event).toHaveBeenCalledTimes(2);
+      client.onStatus(fail);
+      transports[0]?.drop();
+      expect(ended).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(2);
+      expect(ready).toHaveBeenCalledTimes(2);
+      client.stop();
+      expect(stopped).toHaveBeenCalledOnce();
+      expect(transports[1]?.closed).toBe(true);
+      expect(log).toHaveBeenCalled();
+      expect(log.mock.calls.flat().join()).not.toContain("private data");
+    } finally {
+      log.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+});

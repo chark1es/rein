@@ -917,6 +917,18 @@ function networkInformation(): EventTarget | null {
     : null;
 }
 
+/** A view's failure must not interrupt the session or silence other views. */
+function emit<T>(listeners: Iterable<(value: T) => void>, value: T): void {
+  for (const listener of listeners) {
+    try {
+      listener(value);
+    } catch {
+      // Errors can include the frame or credentials.
+      console.error("ReinClient listener failed");
+    }
+  }
+}
+
 export class ReinClient {
   private readonly options: Required<
     Pick<ClientOptions, "url" | "transportLabel" | "requestTimeoutMs">
@@ -1227,7 +1239,7 @@ export class ReinClient {
   stop(): void {
     this.stopped = true;
     this.endSession();
-    for (const listener of [...this.stopListeners]) listener();
+    emit([...this.stopListeners], undefined);
     this.handshaken = false;
     this.helloSent = false;
     this.holdingSubscribeFinish = false;
@@ -1370,7 +1382,7 @@ export class ReinClient {
   noteDevicesEnabled(enabled: boolean | null): void {
     if (this.devicesNow === enabled) return;
     this.devicesNow = enabled;
-    for (const listener of [...this.devicesListeners]) listener(enabled);
+    emit([...this.devicesListeners], enabled);
   }
 
   /**
@@ -1397,7 +1409,7 @@ export class ReinClient {
     if (now && next.revision < now.revision) return false;
     this.devicesSwitchesNow = next;
     this.noteDevicesEnabled(next.enabled);
-    for (const listener of [...this.devicesSwitchesListeners]) listener(next);
+    emit([...this.devicesSwitchesListeners], next);
     return true;
   }
 
@@ -1486,7 +1498,7 @@ export class ReinClient {
    */
   replayReady(info: ReadyInfo): void {
     const replay: ReadyInfo = { ...info, reconnected: false, snapshotRequired: false };
-    for (const listener of [...this.readyListeners]) listener(replay);
+    emit([...this.readyListeners], replay);
   }
 
   /**
@@ -1601,7 +1613,7 @@ export class ReinClient {
   private endSession(): void {
     if (!this.sessionLive) return;
     this.sessionLive = false;
-    for (const listener of [...this.sessionEndListeners]) listener();
+    emit([...this.sessionEndListeners], undefined);
   }
 
   /** A preview tunnel this client opened closed (ADR-158). */
@@ -1989,7 +2001,7 @@ export class ReinClient {
       if (this.transport === transport && this.socketOpen) {
         this.helloSent = true;
         this.settleHelloSentWaiters(null);
-        for (const listener of [...this.helloSentListeners]) listener();
+        emit([...this.helloSentListeners], undefined);
       }
 
       const hello = await helloPromise;
@@ -2020,7 +2032,7 @@ export class ReinClient {
       // again) is read afresh.
       if (this.devicesSwitchesNow) {
         this.devicesSwitchesNow = null;
-        for (const listener of [...this.devicesSwitchesListeners]) listener(null);
+        emit([...this.devicesSwitchesListeners], null);
       }
       this.noteDevicesEnabled(hello.devices ?? null);
       this.hostLoadNow = hello.host_load ?? null;
@@ -2218,7 +2230,7 @@ export class ReinClient {
       this.holdingAvailable = false;
       this.heldAvailable = undefined;
       this.heldAppearance = undefined;
-      for (const listener of this.readyListeners) listener(ready);
+      emit([...this.readyListeners], ready);
     } catch (error) {
       this.holdingAvailable = false;
       this.heldAvailable = undefined;
@@ -2304,7 +2316,7 @@ export class ReinClient {
     // never change connection state, so only touch the activity timestamp.
     this.lastInboundAt = Date.now();
     this.patchSnapshot({ lastEventAt: this.lastInboundAt });
-    for (const listener of this.binaryListeners) listener(data);
+    emit(this.binaryListeners, data);
   }
 
   /**
@@ -2390,7 +2402,7 @@ export class ReinClient {
     }
 
     if (frame.kind === "terminal_event") {
-      for (const listener of this.terminalListeners) listener(frame.event);
+      emit(this.terminalListeners, frame.event);
       return;
     }
 
@@ -2416,7 +2428,7 @@ export class ReinClient {
     // Harness update output is a live stream of the running command; a
     // reconnecting view re-reads the versions instead of replaying it.
     if (frame.kind === "harness_event") {
-      for (const listener of this.harnessListeners) listener(frame.event);
+      emit(this.harnessListeners, frame.event);
       emitHarnessFrame(this, frame.event);
       return;
     }
@@ -2424,14 +2436,14 @@ export class ReinClient {
     // A harness install or sign-in moved on (ADR-116); a reconnecting view
     // re-reads the setup state instead of replaying these.
     if (frame.kind === "harness_setup_event") {
-      for (const listener of this.harnessSetupListeners) listener(frame.event);
+      emit(this.harnessSetupListeners, frame.event);
       emitHarnessSetupFrame(this, frame.event);
       return;
     }
 
     // An update of this machine moved on (ADR-095); not replayed.
     if (frame.kind === "host_update_event") {
-      for (const listener of this.hostUpdateListeners) listener(frame.event);
+      emit(this.hostUpdateListeners, frame.event);
       return;
     }
 
@@ -2443,7 +2455,7 @@ export class ReinClient {
         this.heldAvailable = { version: frame.available_version };
         return;
       }
-      for (const listener of this.availableListeners) listener(frame.available_version);
+      emit(this.availableListeners, frame.available_version);
       return;
     }
 
@@ -2451,7 +2463,7 @@ export class ReinClient {
     // says them again, so nothing is replayed.
     if (frame.kind === "host_load_changed") {
       this.hostLoadNow = frame.load;
-      for (const listener of this.hostLoadListeners) listener(frame.load);
+      emit(this.hostLoadListeners, frame.load);
       return;
     }
 
@@ -2466,20 +2478,18 @@ export class ReinClient {
       return;
     }
     if (frame.kind === "device_stream_ended") {
-      for (const listener of [...this.deviceStreamEndListeners]) {
-        listener({ streamId: frame.stream_id, reason: frame.reason });
-      }
+      emit([...this.deviceStreamEndListeners], { streamId: frame.stream_id, reason: frame.reason });
       return;
     }
 
     // Thread groups was turned on or off on this machine (ADR-145); a
     // reconnect's hello says it again, so nothing is replayed.
     if (frame.kind === "thread_groups_changed") {
-      for (const listener of this.threadGroupsListeners) listener(frame.enabled);
+      emit(this.threadGroupsListeners, frame.enabled);
       return;
     }
     if (frame.kind === "thread_moves_changed") {
-      for (const listener of this.threadMovesListeners) listener(frame.enabled);
+      emit(this.threadMovesListeners, frame.enabled);
       return;
     }
 
@@ -2490,7 +2500,7 @@ export class ReinClient {
         this.heldAppearance = frame.appearance;
         return;
       }
-      for (const listener of this.appearanceListeners) listener(frame.appearance);
+      emit(this.appearanceListeners, frame.appearance);
       return;
     }
 
@@ -2537,17 +2547,15 @@ export class ReinClient {
     // An agent's browser call, for this app's hosted tabs (ADR-148).
     if (frame.kind === "browser_call") {
       const call: BrowserCall = { callId: frame.call_id, threadId: frame.thread_id, op: frame.op };
-      for (const listener of [...this.browserCallListeners]) listener(call);
+      emit([...this.browserCallListeners], call);
       return;
     }
     if (frame.kind === "browser_agent_changed") {
-      for (const listener of [...this.browserAgentListeners]) listener(frame.settings);
+      emit([...this.browserAgentListeners], frame.settings);
       return;
     }
     if (frame.kind === "tunnel_closed") {
-      for (const listener of [...this.tunnelClosedListeners]) {
-        listener({ streamId: frame.stream_id, reason: frame.reason });
-      }
+      emit([...this.tunnelClosedListeners], { streamId: frame.stream_id, reason: frame.reason });
       return;
     }
 
@@ -2565,9 +2573,7 @@ export class ReinClient {
       if (isTransientEvent(frame.event)) {
         // File-watch hints and streamed search batches reuse the current
         // watermark; deliver them live without moving `lastSeq`.
-        for (const listener of this.eventListeners) {
-          listener({ seq: frame.seq, event: frame.event });
-        }
+        emit(this.eventListeners, { seq: frame.seq, event: frame.event });
         return;
       }
       if (this.replaying) {
@@ -2578,9 +2584,7 @@ export class ReinClient {
       }
       if (frame.seq <= this.lastSeq) return;
       this.lastSeq = frame.seq;
-      for (const listener of this.eventListeners) {
-        listener({ seq: frame.seq, event: frame.event });
-      }
+      emit(this.eventListeners, { seq: frame.seq, event: frame.event });
     }
   }
 
@@ -2622,9 +2626,7 @@ export class ReinClient {
         event: envelope.event,
         ...(isReplay ? { replayed: true } : {}),
       };
-      for (const listener of this.eventListeners) {
-        listener(replayed);
-      }
+      emit(this.eventListeners, replayed);
     }
     // The acknowledged boundary covers the replay (or the live edge) the
     // daemon served, so a later reconnect asks from the right place. It is
@@ -2686,6 +2688,14 @@ export class ReinClient {
   }
 
   private handleClose(code: number, reason: string, source?: ClientErrorSource): void {
+    try {
+      this.clearSession(code, reason, source);
+    } finally {
+      this.reconnectAfterClose(code, reason, source);
+    }
+  }
+
+  private clearSession(code: number, reason: string, source?: ClientErrorSource): void {
     const wasOnline = this.handshaken;
     this.endSession();
     this.socketOpen = false;
@@ -2739,7 +2749,9 @@ export class ReinClient {
     );
     DISCONNECTED.add(dropped);
     this.rejectPending(dropped);
+  }
 
+  private reconnectAfterClose(code: number, reason: string, source?: ClientErrorSource): void {
     const fatal = FATAL_CLOSE_CODES.get(code);
     if (fatal) {
       this.fatal = true;
@@ -3187,7 +3199,7 @@ export class ReinClient {
 
   private setSnapshot(next: Partial<ConnectionSnapshot>): void {
     this.snapshot = { ...this.snapshot, ...next };
-    for (const listener of this.statusListeners) listener(this.snapshot);
+    emit(this.statusListeners, this.snapshot);
   }
 
   private patchSnapshot(next: Partial<ConnectionSnapshot>): void {
