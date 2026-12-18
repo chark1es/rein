@@ -100,9 +100,8 @@ The old screen stays visible until the new history arrives. If the connection
 ends partway through, the viewer asks for the history again before showing
 the exit message. An older client gets the whole history when it attaches, and
 only the newest lines that fit one frame when it catches up. Local WebSocket
-viewers keep the full
-snapshot. Output after a quiet moment goes out at once; while output keeps
-coming, the daemon groups small reads for up to 2 ms or 64 KiB before
+viewers keep the full snapshot. Output after a quiet moment goes out at once.
+While output keeps coming, the daemon groups small reads for up to 2 ms or 64 KiB before
 assigning an output sequence. Each viewer receives the exit message after its
 final output, even when it had to wait for credit (ADR-192).
 

@@ -14547,7 +14547,9 @@ sent whole and could close the paired session with every thread on it.
   chunks and 64 KiB, so no client change is needed; larger chunks already
   carry far more per round trip than single ConPTY reads did. The end of the
   stream and the exit publication emit what is held first.
-- The exit notice is queued on each viewer with the last output sequence. The
-  viewer task sends it once that output was sent and waits for an outbound
-  slot like any frame, so a full queue cannot drop it and it cannot overtake
-  the last lines.
+- After registering a viewer, the daemon reads the published exit before
+  copying the grid. If the process exits during the render, only the ordered
+  notice reports it. The notice is queued on each viewer with the last output
+  sequence. The viewer sends it after that output and waits for an outbound
+  slot like any frame, so a full queue cannot drop it. The UI waits for all
+  parts of the history before showing the exit line or enabling input.
