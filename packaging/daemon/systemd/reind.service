@@ -24,6 +24,11 @@ Restart=on-failure
 RestartSec=2
 # Agent process groups are killed by the daemon's own supervisor; give it time.
 KillMode=mixed
+# rein caps each agent's memory, and the kernel kills a runaway agent at that
+# cap. systemd's default (OOMPolicy=stop) would then stop the whole unit,
+# taking every session and terminal with it. Only the killed process goes;
+# reind itself dying is still covered by Restart=. Older systemd ignores it.
+OOMPolicy=continue
 TimeoutStopSec=15
 LimitNOFILE=65536
 NoNewPrivileges=yes

@@ -1831,6 +1831,127 @@ pub fn systemd_enable_command() -> CommandSpec {
     CommandSpec::new("systemctl", ["--user", "enable", systemd_unit_name()])
 }
 
+/// The drop-in that gives a unit written by an older release
+/// `OOMPolicy=continue`, under the unit's own `.d` folder.
+pub const OOM_POLICY_DROP_IN: &str = "50-rein-oom-policy.conf";
+const OOM_POLICY_DROP_IN_TEXT: &str = "# Written by reind: an agent killed at its memory cap must not stop reind.\n\
+     # `reind service uninstall` removes this file.\n[Service]\nOOMPolicy=continue\n";
+
+/// What [`heal_systemd_oom_policy`] found or did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OomPolicyHeal {
+    /// This process is not the unit's main process (a terminal or the desktop
+    /// started it), so the unit is not its to change.
+    NotTheService,
+    /// The unit already continues after an OOM kill.
+    AlreadyContinues,
+    /// This systemd has no `OOMPolicy` (before 243).
+    Unsupported,
+    /// The unit's own files set a policy; the person chose it.
+    SetByThePerson(String),
+    /// The drop-in was written and the manager reloaded.
+    Healed,
+}
+
+/// The `systemctl show` read the OOM-policy heal needs.
+pub fn systemd_oom_policy_command() -> CommandSpec {
+    CommandSpec::new(
+        "systemctl",
+        [
+            "--user",
+            "show",
+            systemd_unit_name(),
+            "--property=MainPID,OOMPolicy,FragmentPath,DropInPaths",
+            "--no-pager",
+        ],
+    )
+}
+
+/// Gives the running unit `OOMPolicy=continue` when an older release wrote it
+/// without one (systemd's default `stop` ends the whole unit when the kernel
+/// kills any agent at rein's memory cap).
+///
+/// A unit installed before this setting existed keeps its file until the next
+/// `reind service install`, and an update only replaces the binary, so the
+/// daemon heals its own unit at start: a drop-in leaves every line the person
+/// may have edited alone, and the reload applies it to the running unit
+/// without a restart. Blocking: it runs `systemctl`.
+pub fn heal_systemd_oom_policy() -> Result<OomPolicyHeal> {
+    if ServicePlatform::current() != ServicePlatform::Systemd || !command_available("systemctl") {
+        return Ok(OomPolicyHeal::NotTheService);
+    }
+    let drop_in = systemd_unit_path()?
+        .with_extension("service.d")
+        .join(OOM_POLICY_DROP_IN);
+    heal_systemd_oom_policy_at(&drop_in, std::process::id(), &|spec| {
+        run_capture_allow_failure(spec).map(CommandOutput::from_process)
+    })
+}
+
+/// [`heal_systemd_oom_policy`] for the process `pid`, writing `drop_in`,
+/// through an injected runner.
+fn heal_systemd_oom_policy_at(
+    drop_in: &Path,
+    pid: u32,
+    run: CommandRunner<'_>,
+) -> Result<OomPolicyHeal> {
+    let output = run(&systemd_oom_policy_command())?;
+    if !output.success {
+        return Ok(OomPolicyHeal::NotTheService);
+    }
+    let text = output.text();
+    let value = |name: &str| {
+        text.lines()
+            .find_map(|line| line.trim().strip_prefix(name)?.strip_prefix('='))
+            .map(str::trim)
+            .unwrap_or_default()
+    };
+    if pid == 0 || value("MainPID").parse::<u32>().ok() != Some(pid) {
+        return Ok(OomPolicyHeal::NotTheService);
+    }
+    match value("OOMPolicy") {
+        "" => return Ok(OomPolicyHeal::Unsupported),
+        "continue" => return Ok(OomPolicyHeal::AlreadyContinues),
+        _ => {}
+    }
+    let files = std::iter::once(value("FragmentPath"))
+        .chain(value("DropInPaths").split_whitespace())
+        .filter(|path| !path.is_empty());
+    for file in files {
+        // An unreadable file says nothing; the reload below is harmless.
+        let Ok(unit) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        if let Some(line) = unit
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("OOMPolicy="))
+        {
+            return Ok(OomPolicyHeal::SetByThePerson(line.to_owned()));
+        }
+    }
+    let folder = drop_in
+        .parent()
+        .context("the drop-in path has no folder")?;
+    std::fs::create_dir_all(folder).with_context(|| format!("create {}", folder.display()))?;
+    crate::text_generation::write_atomic(drop_in, OOM_POLICY_DROP_IN_TEXT.as_bytes())
+        .with_context(|| format!("write {}", drop_in.display()))?;
+    run_checked_with(
+        &CommandSpec::new("systemctl", ["--user", "daemon-reload"]),
+        run,
+    )?;
+    Ok(OomPolicyHeal::Healed)
+}
+
+/// Removes the drop-in [`heal_systemd_oom_policy`] wrote beside `unit_path`,
+/// and its folder once nothing else is in it.
+fn remove_oom_policy_drop_in(unit_path: &Path) {
+    let folder = unit_path.with_extension("service.d");
+    let _ = std::fs::remove_file(folder.join(OOM_POLICY_DROP_IN));
+    // Fails while another drop-in (the WSL path one) still lives there.
+    let _ = std::fs::remove_dir(&folder);
+}
+
 fn uninstall_systemd() -> Result<()> {
     let unit_path = systemd_unit_path()?;
     if !unit_path.exists() {
@@ -1843,6 +1964,7 @@ fn uninstall_systemd() -> Result<()> {
         run_checked(&command)?;
     }
     std::fs::remove_file(&unit_path).with_context(|| format!("remove {}", unit_path.display()))?;
+    remove_oom_policy_drop_in(&unit_path);
     run_checked(&CommandSpec::new("systemctl", ["--user", "daemon-reload"]))?;
     println!("Stopped and removed {unit}. The data directory was left untouched.");
     // An h4rn 1.x unit left beside a rein one goes too.
@@ -4285,6 +4407,119 @@ mod tests {
             block,
             "reind service (systemd)\n  installed: yes — /home/a/.config/systemd/user/reind.service\n  active:    yes\n  enabled:   no\n"
         );
+    }
+
+    #[test]
+    fn an_agent_killed_at_its_memory_cap_does_not_stop_the_unit() {
+        let rendered = render_systemd_unit(Path::new("/bin/reind"), Path::new("/data"));
+        let service = rendered.split("[Service]").nth(1).unwrap();
+        let service = service.split("[Install]").next().unwrap();
+        assert!(
+            service.lines().any(|line| line == "OOMPolicy=continue"),
+            "{rendered}"
+        );
+        // A daemon dying itself is still restarted.
+        assert!(service.lines().any(|line| line == "Restart=on-failure"));
+    }
+
+    /// A fake `systemctl` for the OOM-policy heal: `show` answers `show`, and
+    /// every command is recorded.
+    fn oom_runner(
+        show: String,
+        calls: &std::sync::Mutex<Vec<String>>,
+    ) -> impl Fn(&CommandSpec) -> Result<CommandOutput> + '_ {
+        move |spec| {
+            calls.lock().unwrap().push(spec.display());
+            Ok(CommandOutput {
+                success: true,
+                stdout: if spec.args.iter().any(|arg| arg == "show") {
+                    show.clone().into_bytes()
+                } else {
+                    Vec::new()
+                },
+                stderr: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn an_older_unit_gets_oom_policy_continue_from_a_drop_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = dir.path().join("reind.service");
+        // The unit an older release wrote: everything but the OOM policy.
+        let old = render_systemd_unit(Path::new("/bin/reind"), Path::new("/data"))
+            .replace("OOMPolicy=continue\n", "");
+        std::fs::write(&unit, &old).unwrap();
+        let drop_in = unit.with_extension("service.d").join(OOM_POLICY_DROP_IN);
+        let show = |pid: u32, policy: &str, drop_ins: &str| {
+            format!(
+                "MainPID={pid}\nOOMPolicy={policy}\nFragmentPath={}\nDropInPaths={drop_ins}\n",
+                unit.display()
+            )
+        };
+        let calls = std::sync::Mutex::new(Vec::new());
+
+        // A daemon started from a terminal leaves the unit alone.
+        let run = oom_runner(show(17, "stop", ""), &calls);
+        assert_eq!(
+            heal_systemd_oom_policy_at(&drop_in, 4242, &run).unwrap(),
+            OomPolicyHeal::NotTheService
+        );
+        assert!(!drop_in.exists());
+
+        // The unit's own daemon writes the drop-in and reloads the manager.
+        calls.lock().unwrap().clear();
+        let run = oom_runner(show(4242, "stop", ""), &calls);
+        assert_eq!(
+            heal_systemd_oom_policy_at(&drop_in, 4242, &run).unwrap(),
+            OomPolicyHeal::Healed
+        );
+        let written = std::fs::read_to_string(&drop_in).unwrap();
+        assert!(written.contains("[Service]\nOOMPolicy=continue\n"), "{written}");
+        assert_eq!(
+            calls.lock().unwrap().last().unwrap(),
+            "systemctl --user daemon-reload"
+        );
+        // The person's unit is untouched.
+        assert_eq!(std::fs::read_to_string(&unit).unwrap(), old);
+
+        // Once systemd reports `continue`, nothing more happens.
+        calls.lock().unwrap().clear();
+        let run = oom_runner(
+            show(4242, "continue", &drop_in.display().to_string()),
+            &calls,
+        );
+        assert_eq!(
+            heal_systemd_oom_policy_at(&drop_in, 4242, &run).unwrap(),
+            OomPolicyHeal::AlreadyContinues
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1);
+
+        // A systemd too old to know the setting gets no file.
+        let older = dir.path().join("older.conf");
+        let run = oom_runner(
+            format!("MainPID=4242\nFragmentPath={}\n", unit.display()),
+            &calls,
+        );
+        assert_eq!(
+            heal_systemd_oom_policy_at(&older, 4242, &run).unwrap(),
+            OomPolicyHeal::Unsupported
+        );
+        assert!(!older.exists());
+
+        // A policy the person set in the unit is theirs to keep.
+        std::fs::write(&unit, format!("{old}OOMPolicy=kill\n")).unwrap();
+        let run = oom_runner(show(4242, "kill", ""), &calls);
+        assert_eq!(
+            heal_systemd_oom_policy_at(&older, 4242, &run).unwrap(),
+            OomPolicyHeal::SetByThePerson("OOMPolicy=kill".to_owned())
+        );
+        assert!(!older.exists());
+
+        // Uninstalling removes the drop-in and its now-empty folder.
+        remove_oom_policy_drop_in(&unit);
+        assert!(!drop_in.exists());
+        assert!(!drop_in.parent().unwrap().exists());
     }
 
     #[test]
