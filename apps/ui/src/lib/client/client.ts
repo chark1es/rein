@@ -132,6 +132,11 @@ type ResponseOfRest<T extends ClientRequest["type"]> = T extends "thread_move_op
             ? Extract<ResponseBody, { type: "secret_reference_checked" }>
             : ResponseOfOthers<T>;
 
+/** Revert needs a daemon that verifies the turn and refuses redirected paths. */
+function isGuardedRevert(body: ClientRequest): boolean {
+  return (body.type === "fs_write" || body.type === "fs_delete") && body.revert !== undefined;
+}
+
 /** A delete that relies on the daemon checking `base_etag` (a revert's, ADR-222). */
 function isGuardedDelete(body: ClientRequest): boolean {
   return body.type === "fs_delete" && body.base_etag !== undefined;
@@ -1718,11 +1723,7 @@ export class ReinClient {
     }
     // An older daemon ignores `base_etag` and deletes whatever the path holds,
     // so a delete that depends on it is never sent there (ADR-222).
-    if (
-      (body.type === "fs_write" || body.type === "fs_delete") &&
-      body.revert &&
-      !this.guardedRevertSupported
-    ) {
+    if (isGuardedRevert(body) && !this.guardedRevertSupported) {
       throw new ReinRequestError(clientProto("unsupported", "guardedRevertUnsupported"));
     }
     if (isGuardedDelete(body) && !this.guardedDeleteSupported) {
