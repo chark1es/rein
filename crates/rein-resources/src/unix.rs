@@ -113,15 +113,6 @@ fn memory_in(meminfo: &str, cgroup: Option<&Path>, root: &Path) -> (Option<u64>,
     (available, total)
 }
 
-/// The enclosing cgroup whose `cpu.max` quota allows the fewest CPUs, with
-/// that quota in thousandths of a CPU.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn cpu_quota_in(cgroup: &Path, root: &Path) -> Option<(PathBuf, u64)> {
-    ancestors(cgroup, root)
-        .filter_map(|dir| Some((dir.to_path_buf(), cpu_max(dir).ok()??)))
-        .min_by_key(|(_, millicores)| *millicores)
-}
-
 /// Memory rein may use, in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Memory {
@@ -157,21 +148,6 @@ pub struct CpuQuota {
 }
 
 impl CpuQuota {
-    /// The tightest quota around this process (Linux), or `None` without one.
-    pub fn find() -> Option<Self> {
-        #[cfg(target_os = "linux")]
-        {
-            Self::find_in(&current()?, Path::new(CGROUP_ROOT))
-        }
-        #[cfg(not(target_os = "linux"))]
-        None
-    }
-
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    fn find_in(cgroup: &Path, root: &Path) -> Option<Self> {
-        cpu_quota_in(cgroup, root).map(|(path, millicores)| Self { path, millicores })
-    }
-
     /// CPU time the quota's cgroup and everything under it has used, in
     /// microseconds (`cpu.stat`'s `usage_usec`).
     pub fn usage_usec(&self) -> Option<u64> {
@@ -180,6 +156,67 @@ impl CpuQuota {
             .lines()
             .find_map(|line| line.strip_prefix("usage_usec ")?.trim().parse().ok())
     }
+}
+
+/// CPU capacity for both workload budgets and load samples.
+#[derive(Debug)]
+pub struct CpuCapacity {
+    /// Allowed CPUs capped by the tightest quota, in thousandths of a CPU.
+    pub millicores: u64,
+    /// The cgroup whose CPU usage counts against the quota, if any.
+    pub quota: Option<CpuQuota>,
+    complete: bool,
+}
+
+impl CpuCapacity {
+    /// Read affinity and all enclosing quotas once for a load sample.
+    #[cfg(target_os = "linux")]
+    pub fn read() -> Option<Self> {
+        let status = fs::read_to_string("/proc/self/status").ok()?;
+        let cgroup = cgroup_in(&fs::read_to_string("/proc/self/cgroup").ok()?);
+        let cpu = Self::read_in(Some(&status), cgroup.as_deref(), Path::new(CGROUP_ROOT));
+        cpu.complete.then_some(cpu)
+    }
+
+    fn read_in(status: Option<&str>, cgroup: Option<&Path>, root: &Path) -> Self {
+        let allowed = status.and_then(allowed_cpus);
+        let mut complete = allowed.is_some();
+        let mut quota: Option<CpuQuota> = None;
+        for dir in cgroup.into_iter().flat_map(|path| ancestors(path, root)) {
+            match cpu_max(dir) {
+                Ok(Some(millicores))
+                    if quota.as_ref().is_none_or(|q| millicores < q.millicores) =>
+                {
+                    quota = Some(CpuQuota {
+                        path: dir.to_owned(),
+                        millicores,
+                    });
+                }
+                Ok(_) => {}
+                Err(_) => complete = false,
+            }
+        }
+        let affinity = allowed.unwrap_or(1) * 1000;
+        Self {
+            millicores: quota
+                .as_ref()
+                .map_or(affinity, |q| affinity.min(q.millicores)),
+            quota,
+            complete,
+        }
+    }
+}
+
+/// Count the bits in Linux's hexadecimal affinity mask. available_parallelism
+/// already floors the quota to whole CPUs, losing e.g. the half in 1.5.
+fn allowed_cpus(status: &str) -> Option<u64> {
+    let mask = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed:"))?;
+    let count = mask.trim().split(',').try_fold(0u64, |sum, word| {
+        Some(sum + u64::from(u32::from_str_radix(word, 16).ok()?.count_ones()))
+    })?;
+    (count > 0).then_some(count)
 }
 
 /// Memory assumed when the machine's cannot be read.
@@ -205,56 +242,53 @@ impl Probe {
     }
 }
 
-/// [`Probe`] from `/proc/meminfo`'s total and `cpus` (thousandths), narrowed
-/// by every enclosing cgroup's `memory.max` and `cpu.max`. `meminfo` is
-/// `None` when it could not be read.
+/// Apply the cgroup limits to the host memory and process affinity.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn capacity_in(meminfo: Option<&str>, cgroup: Option<&Path>, root: &Path, cpus: u64) -> Probe {
+fn capacity_in(
+    meminfo: Option<&str>,
+    cgroup: Option<&Path>,
+    root: &Path,
+    status: Option<&str>,
+) -> Probe {
+    let cpu = CpuCapacity::read_in(status, cgroup, root);
     let mut bytes = meminfo.and_then(|meminfo| meminfo_field(meminfo, "MemTotal:"));
-    let mut complete = bytes.is_some();
-    let mut cpu = cpus;
+    let mut complete = bytes.is_some() && cpu.complete;
     for dir in cgroup.into_iter().flat_map(|path| ancestors(path, root)) {
         match memory_max(dir) {
             Ok(Some(max)) => bytes = Some(bytes.map_or(max, |bytes| bytes.min(max))),
             Ok(None) => {}
             Err(_) => complete = false,
         }
-        match cpu_max(dir) {
-            Ok(Some(quota)) => cpu = cpu.min(quota),
-            Ok(None) => {}
-            Err(_) => complete = false,
-        }
     }
     Probe {
         limits: Limits {
-            cpu,
+            cpu: cpu.millicores,
             bytes: bytes.unwrap_or(FALLBACK_BYTES),
         },
         complete,
     }
 }
 
+#[cfg(target_os = "linux")]
+fn probe() -> Probe {
+    let meminfo = fs::read_to_string("/proc/meminfo").ok();
+    let status = fs::read_to_string("/proc/self/status").ok();
+    let membership = fs::read_to_string("/proc/self/cgroup").ok();
+    let cgroup = membership.as_deref().and_then(cgroup_in);
+    let mut probe = capacity_in(
+        meminfo.as_deref(),
+        cgroup.as_deref(),
+        Path::new(CGROUP_ROOT),
+        status.as_deref(),
+    );
+    probe.complete &= membership.is_some();
+    probe
+}
+
+#[cfg(not(target_os = "linux"))]
 fn probe() -> Probe {
     let parallelism = std::thread::available_parallelism();
     let cpus = parallelism.as_ref().map_or(1, |cpus| usize::from(*cpus)) as u64 * 1000;
-    #[cfg(target_os = "linux")]
-    let probe = {
-        let meminfo = fs::read_to_string("/proc/meminfo").ok();
-        let (cgroup, read) = match fs::read_to_string("/proc/self/cgroup") {
-            Ok(text) => (cgroup_in(&text), true),
-            Err(_) => (None, false),
-        };
-        let probe = capacity_in(
-            meminfo.as_deref(),
-            cgroup.as_deref(),
-            Path::new(CGROUP_ROOT),
-            cpus,
-        );
-        Probe {
-            complete: probe.complete && read,
-            ..probe
-        }
-    };
     #[cfg(target_os = "macos")]
     let probe = {
         let mut bytes = 0u64;
@@ -278,7 +312,7 @@ fn probe() -> Probe {
             complete: read,
         }
     };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     let probe = Probe {
         limits: Limits {
             cpu: cpus,
@@ -655,6 +689,7 @@ mod tests {
     }
 
     const GIB: u64 = 1024 * super::super::MIB;
+    const STATUS: &str = "Cpus_allowed:\t0000000f,000000f0\nCpus_allowed_list:\t4-7,32-35\n";
     const MEMINFO: &str = "MemTotal:       16777216 kB\nMemAvailable:    8388608 kB\n";
 
     #[test]
@@ -690,7 +725,12 @@ mod tests {
     fn the_tightest_cpu_quota_and_its_usage_are_read() {
         let (dir, unit, control) = fake_tree();
         let root = dir.path();
-        assert_eq!(CpuQuota::find_in(&control, root), None);
+        let read = |status| CpuCapacity::read_in(status, Some(&control), root);
+        assert_eq!(read(Some(STATUS)).quota, None);
+        assert_eq!(read(Some(STATUS)).millicores, 8000);
+        for status in [None, Some("Cpus_allowed: 0"), Some("Cpus_allowed: ???")] {
+            assert!(!read(status).complete);
+        }
         fs::write(root.join("cpu.max"), "400000 100000\n").unwrap();
         fs::write(unit.join("cpu.max"), "150000 100000\n").unwrap();
         fs::write(
@@ -698,7 +738,10 @@ mod tests {
             "usage_usec 5150000\nuser_usec 4100000\n",
         )
         .unwrap();
-        let quota = CpuQuota::find_in(&control, root).unwrap();
+        let cpu = read(Some(STATUS));
+        assert_eq!(cpu.millicores, 1500);
+        assert_eq!(read(Some("Cpus_allowed: 20")).millicores, 1000);
+        let quota = cpu.quota.unwrap();
         assert_eq!(quota.millicores, 1500);
         assert_eq!(quota.usage_usec(), Some(5_150_000));
         fs::write(unit.join("cpu.stat"), "").unwrap();
@@ -861,10 +904,27 @@ mod tests {
     }
 
     #[test]
+    fn limits_follow_a_fractional_quota_increase() {
+        let (dir, unit, control) = fake_tree();
+        let probe =
+            || capacity_in(Some(MEMINFO), Some(&control), dir.path(), Some(STATUS)).checked();
+        fs::write(unit.join("cpu.max"), "100000 100000").unwrap();
+        let host = probe().unwrap();
+        assert_eq!(host.cpu, 1000);
+        let f = Following::new(host);
+        fs::write(unit.join("cpu.max"), "150000 100000").unwrap();
+        f.follow(probe());
+        let grown = Limits { cpu: 1500, ..host };
+        assert_eq!(f.device.budget().host, grown);
+        f.assert_written(grown);
+    }
+
+    #[test]
     fn a_failed_probe_never_shrinks_the_limits() {
         let (dir, unit, control) = fake_tree();
         let root = dir.path();
-        let probe = |meminfo: Option<&str>| capacity_in(meminfo, Some(&control), root, 8000);
+        let probe =
+            |meminfo: Option<&str>| capacity_in(meminfo, Some(&control), root, Some(STATUS));
         // Read in full: the host's memory, and no cgroup limit ("max").
         let host = probe(Some(MEMINFO)).checked().unwrap();
         assert_eq!(

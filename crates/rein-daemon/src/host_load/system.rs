@@ -38,28 +38,39 @@ impl SystemReader {
     /// Memory, disk on `paths`' volumes, and CPU load.
     pub(crate) fn sample(&mut self, paths: &[PathBuf]) -> Sample {
         let (memory_available, memory_total, memory_verdict) = memory();
-        // One reading of the quota for both CPU figures.
         #[cfg(target_os = "linux")]
-        let quota = rein_harness::resources::CpuQuota::find();
-        #[cfg(target_os = "linux")]
-        let quota_cpus = quota.as_ref().map(|quota| quota.millicores as f64 / 1000.0);
-        #[cfg(not(target_os = "linux"))]
-        let quota_cpus = None;
+        let (load_per_core, cpu_idle) = match rein_harness::resources::CpuCapacity::read() {
+            Some(cpu) => {
+                let cpus = cpu.millicores as f64 / 1000.0;
+                (load_per_core(cpus), self.cpu_idle(cpu.quota, cpus))
+            }
+            None => (None, None),
+        };
+        #[cfg(all(unix, not(target_os = "linux")))]
+        let (load_per_core, cpu_idle) = (
+            std::thread::available_parallelism()
+                .ok()
+                .and_then(|n| load_per_core(n.get() as f64)),
+            None,
+        );
+        #[cfg(not(unix))]
+        let (load_per_core, cpu_idle) = (None, None);
         Sample {
             memory_available,
             memory_total,
             memory_verdict,
             volumes: volumes(paths),
-            load_per_core: load_per_core(quota_cpus),
-            #[cfg(target_os = "linux")]
-            cpu_idle: self.cpu_idle(quota),
-            #[cfg(not(target_os = "linux"))]
-            cpu_idle: self.cpu_idle(),
+            load_per_core,
+            cpu_idle,
         }
     }
 
     #[cfg(target_os = "linux")]
-    fn cpu_idle(&mut self, quota: Option<rein_harness::resources::CpuQuota>) -> Option<f64> {
+    fn cpu_idle(
+        &mut self,
+        quota: Option<rein_harness::resources::CpuQuota>,
+        cpus: f64,
+    ) -> Option<f64> {
         let text = std::fs::read_to_string("/proc/stat").ok()?;
         let now = parse_cpu_ticks(&text)?;
         let usage = quota.as_ref().and_then(|quota| {
@@ -74,9 +85,9 @@ impl SystemReader {
             return None;
         }
         let host_idle = idle as f64 / total as f64;
-        let Some(quota) = quota else {
+        if quota.is_none() {
             return Some(host_idle);
-        };
+        }
         let used = match (previous, usage) {
             (Some((was, before, then)), Some((is, now, at))) if was == is => {
                 let wall = at.duration_since(then).as_micros() as f64;
@@ -84,17 +95,7 @@ impl SystemReader {
             }
             _ => None,
         };
-        Some(quota_idle(
-            host_idle,
-            online_cpus(&text),
-            quota.millicores as f64 / 1000.0,
-            used,
-        ))
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn cpu_idle(&mut self) -> Option<f64> {
-        None
+        Some(quota_idle(host_idle, online_cpus(&text), cpus, used))
     }
 }
 
@@ -145,27 +146,15 @@ pub(crate) fn quota_idle(
     if host_cpus <= 0.0 || quota_cpus <= 0.0 {
         return host_idle;
     }
-    let capacity = allotted_cpus(host_cpus, Some(quota_cpus));
+    let capacity = quota_cpus.min(host_cpus);
     let free = used_cpus.map_or(capacity, |used| (capacity - used).max(0.0));
     (free.min(host_idle * host_cpus) / capacity).clamp(0.0, 1.0)
 }
 
-/// The CPUs rein may use: `cpus`, or a smaller quota, fractions included.
-/// The idle gate and the load divisor both use it, so they agree on how much
-/// CPU there is.
+/// The one-minute load average per CPU rein may use, fractions included.
 #[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) fn allotted_cpus(cpus: f64, quota_cpus: Option<f64>) -> f64 {
-    quota_cpus
-        .filter(|quota| *quota > 0.0)
-        .map_or(cpus, |quota| quota.min(cpus))
-}
-
-/// The one-minute load average per CPU rein may use (`cpus` CPUs, or a
-/// smaller quota).
-#[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) fn load_per_cpu(load: f64, cpus: usize, quota_cpus: Option<f64>) -> Option<f64> {
-    let allotted = allotted_cpus(cpus as f64, quota_cpus);
-    (allotted > 0.0).then(|| load / allotted)
+pub(crate) fn load_per_cpu(load: f64, cpus: f64) -> Option<f64> {
+    (cpus > 0.0).then(|| load / cpus)
 }
 
 /// `/proc/meminfo`'s `MemAvailable` and `MemTotal`, in bytes.
@@ -304,20 +293,13 @@ fn volume(_path: &Path) -> Option<(u64, Volume)> {
 }
 
 #[cfg(unix)]
-fn load_per_core(quota_cpus: Option<f64>) -> Option<f64> {
+fn load_per_core(cpus: f64) -> Option<f64> {
     let mut load = [0f64; 3];
     // SAFETY: a buffer of three doubles, as asked for.
     if unsafe { libc::getloadavg(load.as_mut_ptr(), 1) } < 1 {
         return None;
     }
-    // Rounds a fractional quota up, so the quota itself divides.
-    let cores = std::thread::available_parallelism().ok()?.get();
-    load_per_cpu(load[0], cores, quota_cpus)
-}
-
-#[cfg(not(unix))]
-fn load_per_core(_quota_cpus: Option<f64>) -> Option<f64> {
-    None
+    load_per_cpu(load[0], cpus)
 }
 
 /// Every process on the machine, or `None` where it cannot be read.
@@ -435,7 +417,7 @@ mod tests {
         // Half a CPU of quota (`docker --cpus 0.5`), saturated, with one
         // runnable task on an otherwise idle 16-CPU host: Linux reports one
         // CPU of parallelism, but the demand is twice what the quota allows.
-        let load = load_per_cpu(1.0, 1, Some(0.5)).unwrap();
+        let load = load_per_cpu(1.0, 0.5).unwrap();
         assert!((load - 2.0).abs() < 1e-9, "{load}");
         let sample = Sample {
             load_per_core: Some(load),
@@ -446,10 +428,25 @@ mod tests {
             cpu_grade(LoadLevel::None, &sample),
             Some(LoadLevel::Elevated)
         );
-        // A quota above the CPUs there are, or none, divides by the CPUs.
-        assert_eq!(load_per_cpu(6.0, 4, Some(32.0)), Some(1.5));
-        assert_eq!(load_per_cpu(6.0, 4, None), Some(1.5));
-        assert_eq!(load_per_cpu(1.0, 0, None), None);
+        assert_eq!(load_per_cpu(6.0, 4.0), Some(1.5));
+        assert_eq!(load_per_cpu(1.0, 0.0), None);
+    }
+
+    #[test]
+    fn a_saturated_cpu_and_a_half_is_below_the_warning_at_load_two() {
+        use super::super::levels::cpu_grade;
+        use rein_protocol::LoadLevel;
+
+        let load = load_per_cpu(2.0, 1.5).unwrap();
+        let idle = quota_idle(0.8, 8, 1.5, Some(1.5));
+        assert!((load - 4.0 / 3.0).abs() < 1e-9);
+        assert_eq!(idle, 0.0);
+        let sample = Sample {
+            load_per_core: Some(load),
+            cpu_idle: Some(idle),
+            ..Sample::default()
+        };
+        assert_eq!(cpu_grade(LoadLevel::None, &sample), Some(LoadLevel::None));
     }
 
     #[test]

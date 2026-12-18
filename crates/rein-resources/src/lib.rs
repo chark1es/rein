@@ -14,7 +14,7 @@ mod unix;
 #[cfg(unix)]
 use unix as platform;
 #[cfg(unix)]
-pub use unix::{CpuQuota, Memory, memory};
+pub use unix::{CpuCapacity, CpuQuota, Memory, memory};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
