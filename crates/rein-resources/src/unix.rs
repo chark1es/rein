@@ -10,17 +10,21 @@ const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
 #[cfg(target_os = "linux")]
 fn current() -> Option<PathBuf> {
-    cgroup_in(&fs::read_to_string("/proc/self/cgroup").ok()?)
+    cgroup_in(
+        &fs::read_to_string("/proc/self/cgroup").ok()?,
+        Path::new(CGROUP_ROOT),
+    )
 }
 
 /// The cgroup v2 path `/proc/self/cgroup` names, or `None` without one.
-#[cfg(target_os = "linux")]
-fn cgroup_in(text: &str) -> Option<PathBuf> {
-    let relative = text.lines().find_map(|line| line.strip_prefix("0::/"))?;
-    if relative.split('/').any(|part| part == "..") {
-        return None;
-    }
-    Some(PathBuf::from(CGROUP_ROOT).join(relative))
+fn cgroup_in(text: &str, root: &Path) -> Option<PathBuf> {
+    let path = text.lines().find_map(|line| line.strip_prefix("0::"))?;
+    Some(root.join(cgroup_relative(path)?))
+}
+
+fn cgroup_relative(path: &str) -> Option<&str> {
+    let relative = path.strip_prefix('/')?.trim_start_matches('/');
+    (!relative.split('/').any(|part| part == "..")).then_some(relative)
 }
 
 /// A cgroup's `memory.max`: `Ok(None)` when it sets no limit (`max`, or no
@@ -163,7 +167,7 @@ impl CpuQuota {
 pub struct CpuCapacity {
     /// Allowed CPUs capped by the tightest quota, in thousandths of a CPU.
     pub millicores: u64,
-    /// The cgroup whose CPU usage counts against the quota, if any.
+    /// The v2 cgroup whose CPU usage counts against the quota, if any.
     pub quota: Option<CpuQuota>,
     complete: bool,
 }
@@ -173,16 +177,21 @@ impl CpuCapacity {
     #[cfg(target_os = "linux")]
     pub fn read() -> Option<Self> {
         let status = fs::read_to_string("/proc/self/status").ok()?;
-        let cgroup = cgroup_in(&fs::read_to_string("/proc/self/cgroup").ok()?);
-        let cpu = Self::read_in(Some(&status), cgroup.as_deref(), Path::new(CGROUP_ROOT));
+        let membership = fs::read_to_string("/proc/self/cgroup").ok()?;
+        let cpu = Self::read_in(Some(&status), &membership, Path::new(CGROUP_ROOT));
         cpu.complete.then_some(cpu)
     }
 
-    fn read_in(status: Option<&str>, cgroup: Option<&Path>, root: &Path) -> Self {
+    fn read_in(status: Option<&str>, membership: &str, root: &Path) -> Self {
+        let cgroup = cgroup_in(membership, root);
         let allowed = status.and_then(allowed_cpus);
         let mut complete = allowed.is_some();
         let mut quota: Option<CpuQuota> = None;
-        for dir in cgroup.into_iter().flat_map(|path| ancestors(path, root)) {
+        for dir in cgroup
+            .as_deref()
+            .into_iter()
+            .flat_map(|path| ancestors(path, root))
+        {
             match cpu_max(dir) {
                 Ok(Some(millicores))
                     if quota.as_ref().is_none_or(|q| millicores < q.millicores) =>
@@ -196,15 +205,73 @@ impl CpuCapacity {
                 Err(_) => complete = false,
             }
         }
-        let affinity = allowed.unwrap_or(1) * 1000;
+        let mut millicores = allowed.unwrap_or(1) * 1000;
+        if let Some(q) = &quota {
+            millicores = millicores.min(q.millicores);
+        } else if let Some(path) = v1_cpu_path(membership) {
+            match v1_capacity(path, root, millicores) {
+                Ok(capacity) => millicores = capacity,
+                Err(_) => complete = false,
+            }
+        }
         Self {
-            millicores: quota
-                .as_ref()
-                .map_or(affinity, |q| affinity.min(q.millicores)),
+            millicores,
             quota,
             complete,
         }
     }
+}
+
+/// A hybrid hierarchy can have a v2 entry but keep CPU control on v1.
+fn v1_cpu_path(membership: &str) -> Option<&str> {
+    membership.lines().find_map(|line| {
+        let (_, rest) = line.split_once(':')?;
+        let (controllers, path) = rest.split_once(':')?;
+        controllers
+            .split(',')
+            .any(|name| name == "cpu")
+            .then_some(path)
+    })
+}
+
+/// Keep fractional v1 quotas where the controller is mounted conventionally.
+/// For other mounts, let the standard library locate it (whole CPUs only).
+fn v1_capacity(path: &str, root: &Path, affinity: u64) -> io::Result<u64> {
+    let fallback = || Ok(affinity.min(std::thread::available_parallelism()?.get() as u64 * 1000));
+    let Some(relative) = cgroup_relative(path) else {
+        return fallback();
+    };
+    for name in ["cpu", "cpu,cpuacct", "cpuacct,cpu"] {
+        let mount = root.join(name);
+        let leaf = mount.join(relative);
+        let mut found = false;
+        let mut capacity = affinity;
+        for dir in ancestors(&leaf, &mount) {
+            // The hierarchy root may have no CFS bandwidth files.
+            let Some(quota) = limit_file(&dir.join("cpu.cfs_quota_us"))? else {
+                continue;
+            };
+            found = true;
+            if quota.trim() == "-1" {
+                continue;
+            }
+            let quota = quota
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| garbled("cpu.cfs_quota_us"))?;
+            let period = fs::read_to_string(dir.join("cpu.cfs_period_us"))?
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|p| *p > 0)
+                .ok_or_else(|| garbled("cpu.cfs_period_us"))?;
+            capacity = capacity.min(quota.saturating_mul(1000) / period);
+        }
+        if found {
+            return Ok(capacity);
+        }
+    }
+    fallback()
 }
 
 /// Count the bits in Linux's hexadecimal affinity mask. available_parallelism
@@ -246,14 +313,19 @@ impl Probe {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn capacity_in(
     meminfo: Option<&str>,
-    cgroup: Option<&Path>,
+    membership: &str,
     root: &Path,
     status: Option<&str>,
 ) -> Probe {
-    let cpu = CpuCapacity::read_in(status, cgroup, root);
+    let cpu = CpuCapacity::read_in(status, membership, root);
+    let cgroup = cgroup_in(membership, root);
     let mut bytes = meminfo.and_then(|meminfo| meminfo_field(meminfo, "MemTotal:"));
     let mut complete = bytes.is_some() && cpu.complete;
-    for dir in cgroup.into_iter().flat_map(|path| ancestors(path, root)) {
+    for dir in cgroup
+        .as_deref()
+        .into_iter()
+        .flat_map(|path| ancestors(path, root))
+    {
         match memory_max(dir) {
             Ok(Some(max)) => bytes = Some(bytes.map_or(max, |bytes| bytes.min(max))),
             Ok(None) => {}
@@ -274,10 +346,9 @@ fn probe() -> Probe {
     let meminfo = fs::read_to_string("/proc/meminfo").ok();
     let status = fs::read_to_string("/proc/self/status").ok();
     let membership = fs::read_to_string("/proc/self/cgroup").ok();
-    let cgroup = membership.as_deref().and_then(cgroup_in);
     let mut probe = capacity_in(
         meminfo.as_deref(),
-        cgroup.as_deref(),
+        membership.as_deref().unwrap_or_default(),
         Path::new(CGROUP_ROOT),
         status.as_deref(),
     );
@@ -689,6 +760,7 @@ mod tests {
     }
 
     const GIB: u64 = 1024 * super::super::MIB;
+    const MEMBERSHIP: &str = "0::/unit/rein-control\n";
     const STATUS: &str = "Cpus_allowed:\t0000000f,000000f0\nCpus_allowed_list:\t4-7,32-35\n";
     const MEMINFO: &str = "MemTotal:       16777216 kB\nMemAvailable:    8388608 kB\n";
 
@@ -723,9 +795,9 @@ mod tests {
 
     #[test]
     fn the_tightest_cpu_quota_and_its_usage_are_read() {
-        let (dir, unit, control) = fake_tree();
+        let (dir, unit, _) = fake_tree();
         let root = dir.path();
-        let read = |status| CpuCapacity::read_in(status, Some(&control), root);
+        let read = |status| CpuCapacity::read_in(status, MEMBERSHIP, root);
         assert_eq!(read(Some(STATUS)).quota, None);
         assert_eq!(read(Some(STATUS)).millicores, 8000);
         for status in [None, Some("Cpus_allowed: 0"), Some("Cpus_allowed: ???")] {
@@ -746,6 +818,61 @@ mod tests {
         assert_eq!(quota.usage_usec(), Some(5_150_000));
         fs::write(unit.join("cpu.stat"), "").unwrap();
         assert_eq!(quota.usage_usec(), None);
+    }
+
+    #[test]
+    fn v1_cpu_quota_caps_load_and_budget_with_or_without_v2_membership() {
+        let (dir, _, _) = fake_tree();
+        let root = dir.path();
+        let parent = root.join("cpu/unit");
+        let leaf = parent.join("rein-control");
+        fs::create_dir_all(&leaf).unwrap();
+        fs::write(leaf.join("cpu.cfs_quota_us"), "-1\n").unwrap();
+        fs::write(leaf.join("cpu.cfs_period_us"), "100000\n").unwrap();
+        fs::write(parent.join("cpu.cfs_period_us"), "100000\n").unwrap();
+        for (membership, quota, expected) in [
+            ("5:cpu:/unit/rein-control\n", "200000", 2000),
+            (
+                "0::/unit/rein-control\n5:cpuacct,cpu:/unit/rein-control\n",
+                "150000",
+                1500,
+            ),
+        ] {
+            fs::write(parent.join("cpu.cfs_quota_us"), quota).unwrap();
+            let sample = CpuCapacity::read_in(Some(STATUS), membership, root);
+            assert!(sample.complete);
+            assert_eq!(sample.millicores, expected);
+            assert_eq!(sample.quota, None); // No v2 usage counter.
+            let host = capacity_in(Some(MEMINFO), membership, root, Some(STATUS))
+                .checked()
+                .unwrap();
+            assert_eq!(host.cpu, expected);
+        }
+    }
+
+    #[test]
+    fn combined_v1_mount_respects_affinity_and_rejects_a_bad_period() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let unit = root.join("cpu,cpuacct/unit");
+        fs::create_dir_all(&unit).unwrap();
+        let membership = "4:cpu,cpuacct:/unit\n";
+        let read = |status| CpuCapacity::read_in(Some(status), membership, root);
+        fs::write(unit.join("cpu.cfs_quota_us"), "75000").unwrap();
+        fs::write(unit.join("cpu.cfs_period_us"), "50000").unwrap();
+        assert_eq!(read("Cpus_allowed: 01").millicores, 1000);
+        assert_eq!(read(STATUS).millicores, 1500);
+        assert_eq!(
+            CpuCapacity::read_in(Some(STATUS), "4:cpuacct:/unit\n", root).millicores,
+            8000
+        );
+        fs::write(unit.join("cpu.cfs_period_us"), "0").unwrap();
+        assert!(!read(STATUS).complete);
+        assert!(
+            capacity_in(Some(MEMINFO), membership, root, Some(STATUS))
+                .checked()
+                .is_err()
+        );
     }
 
     /// A device and one live family, as cgroup folders under a temporary
@@ -905,9 +1032,8 @@ mod tests {
 
     #[test]
     fn limits_follow_a_fractional_quota_increase() {
-        let (dir, unit, control) = fake_tree();
-        let probe =
-            || capacity_in(Some(MEMINFO), Some(&control), dir.path(), Some(STATUS)).checked();
+        let (dir, unit, _) = fake_tree();
+        let probe = || capacity_in(Some(MEMINFO), MEMBERSHIP, dir.path(), Some(STATUS)).checked();
         fs::write(unit.join("cpu.max"), "100000 100000").unwrap();
         let host = probe().unwrap();
         assert_eq!(host.cpu, 1000);
@@ -923,8 +1049,7 @@ mod tests {
     fn a_failed_probe_never_shrinks_the_limits() {
         let (dir, unit, control) = fake_tree();
         let root = dir.path();
-        let probe =
-            |meminfo: Option<&str>| capacity_in(meminfo, Some(&control), root, Some(STATUS));
+        let probe = |meminfo: Option<&str>| capacity_in(meminfo, MEMBERSHIP, root, Some(STATUS));
         // Read in full: the host's memory, and no cgroup limit ("max").
         let host = probe(Some(MEMINFO)).checked().unwrap();
         assert_eq!(
