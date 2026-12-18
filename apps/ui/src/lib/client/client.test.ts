@@ -4151,3 +4151,328 @@ describe("connect pipelining (ADR-178)", () => {
     client.stop();
   });
 });
+
+describe("listener isolation", () => {
+  it("keeps a healthy socket, delivers replay and live events, and retries despite listener errors", async () => {
+    vi.useFakeTimers();
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { client, transports } = harness();
+    const fail = () => {
+      throw new Error("private data");
+    };
+    const ready = vi.fn();
+    const event = vi.fn();
+    const ended = vi.fn();
+    const stopped = vi.fn();
+    try {
+      client.onReady(fail);
+      client.onReady(ready);
+      client.onEvent(fail);
+      client.onEvent(event);
+      client.onSessionEnd(fail);
+      client.onSessionEnd(ended);
+      client.onStop(fail);
+      client.onStop(stopped);
+      client.start();
+      transports[0]?.emit(1, approvalEvent("a"));
+      await settle();
+      expect(ready).toHaveBeenCalledOnce();
+      expect(transports[0]?.closed).toBe(false);
+      transports[0]?.emit(2, approvalEvent("b"));
+      expect(event).toHaveBeenCalledTimes(2);
+      client.onStatus(fail);
+      transports[0]?.drop();
+      expect(ended).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(2);
+      expect(ready).toHaveBeenCalledTimes(2);
+      client.stop();
+      expect(stopped).toHaveBeenCalledOnce();
+      expect(transports[1]?.closed).toBe(true);
+      expect(log).toHaveBeenCalled();
+      expect(log.mock.calls.flat().join()).not.toContain("private data");
+    } finally {
+      log.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("connection publication budget", () => {
+  it.each([false, true])(
+    "publishes no status for 20 tokens and 100 PTY frames (background %s)",
+    async (background) => {
+      const { client, transports } = harness();
+      client.setBackground(background);
+      client.start();
+      await settle();
+      const socket = transports[0];
+      const status = vi.fn();
+      const binary = vi.fn();
+      const text = vi.fn();
+      client.onStatus(status);
+      client.onBinary(binary);
+      client.onEvent(text);
+      for (let i = 1; i <= 20; i++) {
+        socket?.emit(i, {
+          type: "message_delta",
+          thread_id: "t",
+          item_id: "i",
+          turn_id: "turn",
+          text: "a",
+        });
+      }
+      for (let i = 0; i < 100; i++) socket?.handlers?.onBinary?.(new ArrayBuffer(8));
+      expect(text).toHaveBeenCalledTimes(20);
+      expect(binary).toHaveBeenCalledTimes(100);
+      expect(status).not.toHaveBeenCalled();
+      const report = (rtt_ms: number) =>
+        socket?.handlers?.onTransportStatus?.({
+          session_id: "00",
+          state: "online",
+          active: {
+            kind: "direct",
+            endpoint: "ws://atlas",
+            state: "active",
+            rtt_ms,
+            encrypted: true,
+          },
+          candidates: [],
+          switched: false,
+          detail: null,
+          updated_at: "",
+        });
+      report(12.1);
+      report(12.4);
+      report(12.6);
+      expect(status.mock.calls.map(([snapshot]) => snapshot.latencyMs)).toEqual([12, 13]);
+      client.stop();
+    },
+  );
+});
+
+it("waits for a busy daemon while the active path still receives authenticated packets", async () => {
+  vi.useFakeTimers();
+  let fresh = true;
+  const { client, transports } = harness(() =>
+    Object.assign(new FakeTransport(), {
+      redialNow: vi.fn(),
+      hasFreshPacket: () => fresh,
+    }),
+  );
+  try {
+    client.start();
+    await settle();
+    const first = transports[0];
+    if (first) first.answerAll = false;
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(first?.closed).toBe(false);
+    expect(client.getSnapshot().status).toBe("online");
+    fresh = false;
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(first?.closed).toBe(true);
+  } finally {
+    client.stop();
+    vi.useRealTimers();
+  }
+});
+
+it("replaces a wedged daemon despite fresh control packets without stacking probes", async () => {
+  vi.useFakeTimers();
+  const redialNow = vi.fn();
+  const { client, transports } = harness(() =>
+    Object.assign(new FakeTransport(), { redialNow, hasFreshPacket: () => true }),
+  );
+  try {
+    client.start();
+    await settle();
+    const first = transports[0] as FakeTransport;
+    first.answerAll = false;
+    first.sent.length = 0;
+    await vi.advanceTimersByTimeAsync(44_000);
+    expect(first.closed).toBe(false);
+    expect(first.sent.filter((frame) => frame.body.type === "list_hosts")).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(redialNow).toHaveBeenCalledOnce();
+    expect(first.closed).toBe(true);
+    expect(transports).toHaveLength(2);
+  } finally {
+    client.stop();
+    vi.useRealTimers();
+  }
+});
+
+describe("relay parking", () => {
+  it.each([true, false])(
+    "parks an established relay session with offline push first: %s",
+    async (pushFirst) => {
+      vi.useFakeTimers();
+      const { client, transports } = harness(() =>
+        Object.assign(new FakeTransport(), { relayOnly: true }),
+      );
+      try {
+        client.start();
+        await settle();
+        const first = transports[0] as FakeTransport;
+        if (pushFirst) client.noteRelayOffline();
+        expect(first.closed).toBe(false);
+        first.handlers?.onTransportStatus?.({
+          session_id: "00",
+          state: "degraded",
+          active: null,
+          candidates: [],
+          switched: false,
+          detail: null,
+          updated_at: "",
+        });
+        if (!pushFirst) client.noteRelayOffline();
+        expect(first.closed).toBe(true);
+        expect(client.getSnapshot().nextRetryAt).toBe(Date.now() + 180_000);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(transports).toHaveLength(1);
+        client.wakeForPresence();
+        await settle();
+        expect(transports).toHaveLength(2);
+        expect(client.getSnapshot().status).toBe("online");
+      } finally {
+        client.stop();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("keeps relay restart jitter on an online push", () => {
+    vi.useFakeTimers();
+    const { client, transports } = harness(() =>
+      Object.assign(new PendingTransport(), { relayOnly: true }),
+    );
+    try {
+      client.start();
+      transports[0]?.handlers?.onClose({ code: 1012, wasClean: false, reason: "relay_restarting" });
+      client.wakeForPresence();
+      expect(transports).toHaveLength(1);
+      vi.advanceTimersByTime(3_000);
+      expect(transports).toHaveLength(2);
+    } finally {
+      client.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps normal backoff when a fresh dial beats daemon registration after restart", () => {
+    vi.useFakeTimers();
+    const { client, transports } = harness(
+      () => Object.assign(new PendingTransport(), { relayOnly: true }),
+      { reconnect: { baseMs: 4_000, jitter: 0 } },
+    );
+    try {
+      client.start();
+      transports[0]?.handlers?.onClose({ code: 1012, wasClean: false, reason: "relay_restarting" });
+      vi.advanceTimersByTime(2_200);
+      const refused = {
+        code: 1011,
+        reason: "",
+        wasClean: false,
+        error: { kind: "relayHostOffline" },
+      } as const;
+      transports[1]?.handlers?.onClose(refused);
+      client.wakeForPresence();
+      expect(transports).toHaveLength(2);
+      expect(client.getSnapshot().nextRetryAt).toBe(Date.now() + 25);
+      vi.advanceTimersByTime(25);
+      expect(transports).toHaveLength(3);
+      transports[2]?.handlers?.onClose(refused);
+      vi.advanceTimersByTime(4_000);
+      transports[3]?.handlers?.onClose(refused);
+      vi.advanceTimersByTime(8_000);
+      transports[4]?.handlers?.onClose(refused);
+      expect(client.getSnapshot().nextRetryAt).toBe(Date.now() + 180_000);
+      client.wakeForPresence();
+      client.wakeForPresence();
+      expect(transports).toHaveLength(6);
+    } finally {
+      client.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("extends a pending retry on an offline push without delaying a manual wake", () => {
+    vi.useFakeTimers();
+    const { client, transports } = harness(() =>
+      Object.assign(new PendingTransport(), { relayOnly: true }),
+    );
+    try {
+      client.start();
+      transports[0]?.drop();
+      client.noteRelayOffline();
+      vi.advanceTimersByTime(60_000);
+      expect(transports).toHaveLength(1);
+      client.wake();
+      expect(transports).toHaveLength(2);
+    } finally {
+      client.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it("wakes a computer with direct routes at once once presence says it is back", () => {
+    vi.useFakeTimers();
+    const { client, transports } = harness(() =>
+      Object.assign(new PendingTransport(), { relayOnly: false }),
+    );
+    try {
+      client.start();
+      transports[0]?.handlers?.onClose({
+        code: 1011,
+        reason: "",
+        wasClean: false,
+        error: { kind: "relayHostOffline" },
+      });
+      expect(transports).toHaveLength(1);
+      client.wakeForPresence();
+      expect(transports).toHaveLength(2);
+    } finally {
+      client.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([true, false])(
+    "parks only a relay-only computer (%s) until presence wakes it",
+    async (relayOnly) => {
+      vi.useFakeTimers();
+      const { client, transports } = harness(() =>
+        Object.assign(new PendingTransport(), { relayOnly }),
+      );
+      try {
+        client.start();
+        client.noteRelayOffline();
+        transports[0]?.handlers?.onClose({
+          code: 1011,
+          reason: "",
+          wasClean: false,
+          error: { kind: "relayHostOffline" },
+        });
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(transports).toHaveLength(relayOnly ? 1 : 2);
+        client.wakeForPresence();
+        expect(transports).toHaveLength(2);
+        client.wakeForPresence();
+        expect(transports).toHaveLength(2);
+        if (relayOnly) {
+          client.noteRelayOffline();
+          transports[1]?.handlers?.onClose({
+            code: 1011,
+            reason: "",
+            wasClean: false,
+            error: { kind: "relayHostOffline" },
+          });
+          await vi.advanceTimersByTimeAsync(180_000);
+          expect(transports).toHaveLength(3);
+        }
+      } finally {
+        client.stop();
+        vi.useRealTimers();
+      }
+    },
+  );
+});

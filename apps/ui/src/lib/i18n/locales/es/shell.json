@@ -453,6 +453,7 @@
     "wantsToChange": "Quiere cambiar: {{files}}",
     "wantsToChangeFiles": "Quiere cambiar archivos.",
     "needsApproval": "Necesita una aprobación.",
+    "ended": "El turno terminó.",
     "finished": "Terminado: el turno ha acabado.",
     "failed": "Falló: {{error}}",
     "failedUnknown": "Falló: el turno terminó con un error.",

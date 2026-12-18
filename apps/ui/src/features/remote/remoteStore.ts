@@ -68,6 +68,7 @@ import { listenOnShell } from "@/lib/platform/tauri";
 import { AUTH_CALLBACK_ROUTE, isAuthCallbackPath, safeReturnTo, withBase } from "@/lib/router";
 import {
   bringMachineToFront,
+  clientFor,
   getState as getAppState,
   keepMachine,
   navigate,
@@ -503,7 +504,27 @@ export function getRemoteState(): RemoteState {
 }
 
 function patch(next: Partial<RemoteState>): void {
-  remoteStore.setState({ ...remoteStore.getState(), ...next });
+  const previous = remoteStore.getState();
+  remoteStore.setState({ ...previous, ...next });
+  // A poll can recover a missed push too. Use only the rows accepted after
+  // applying newer pushes, so a late read cannot undo a wake. A client
+  // can have seen repeated refusals while its row still says online.
+  if (next.machines && next.lastSyncAt !== undefined) {
+    for (const machine of next.machines) {
+      if (
+        machine.online ||
+        previous.machines.find((row) => row.id === machine.id)?.online !== false
+      ) {
+        notePresence(machine.id, machine.online);
+      }
+    }
+  }
+}
+
+function notePresence(machineId: string, online: boolean): void {
+  const client = clientFor(machineKeyFor(machineId));
+  if (online) client?.wakeForPresence();
+  else client?.noteRelayOffline();
 }
 
 function describe(error: unknown): RemoteError {
@@ -1565,8 +1586,8 @@ function relayAnswered(error: unknown): boolean {
 export function applyRelayPresence(presence: RelayPresence): void {
   const state = getRemoteState();
   const known =
-    state.machines.some((machine) => machine.id === presence.machineId) ||
-    state.linkedMachines.some((machine) => machine.id === presence.machineId);
+    state.machines.find((machine) => machine.id === presence.machineId) ??
+    state.linkedMachines.find((machine) => machine.id === presence.machineId);
   if (!known) return;
   presencePushes += 1;
   pushedPresence.set(presence.machineId, { seq: presencePushes, presence });
@@ -1580,6 +1601,7 @@ export function applyRelayPresence(presence: RelayPresence): void {
     // A push came over the relay socket, so rein-connect is reachable.
     relayReachable: true,
   });
+  if (presence.online || known.online) notePresence(presence.machineId, presence.online);
 }
 
 /**

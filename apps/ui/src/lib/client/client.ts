@@ -753,6 +753,8 @@ const STABLE_CONNECTION_MS = 30_000;
 const IDLE_PROBE_MS = 10_000;
 /** No frame at all for this long and the socket is treated as dead. */
 const LIVENESS_DEAD_MS = 15_000;
+/** Allow slow daemon work, but control traffic alone cannot sustain a session. */
+const BUSY_LIMIT_MS = 60_000;
 /**
  * The same two checks for a connection kept in the background (ADR-115): a
  * computer whose threads are listed but not open. Its daemon still sends every
@@ -784,6 +786,10 @@ const WAKE_PROBE_MS = 3_000;
 export const LONG_BACKGROUND_MS = 10_000;
 /** A frame this recent proves the link alive; a wake needs no probe then. */
 const WAKE_FRESH_MS = 1_000;
+/** Fallback when the online push is missed and no other relay socket is open. */
+const OFFLINE_HOST_POLL_MS = 180_000;
+/** A relay may accept opens before the daemon has registered after a restart. */
+const RELAY_REGISTRATION_GRACE_MS = 8_000;
 /**
  * A liveness check that runs this much later than it was due means the
  * device slept or the tab was frozen: probe before deciding, since the
@@ -922,6 +928,18 @@ function networkInformation(): EventTarget | null {
     : null;
 }
 
+/** A view's failure must not interrupt the session or silence other views. */
+function emit<T>(listeners: Iterable<(value: T) => void>, value: T): void {
+  for (const listener of listeners) {
+    try {
+      listener(value);
+    } catch {
+      // Errors can include the frame or credentials.
+      console.error("ReinClient listener failed");
+    }
+  }
+}
+
 export class ReinClient {
   private readonly options: Required<
     Pick<ClientOptions, "url" | "transportLabel" | "requestTimeoutMs">
@@ -966,7 +984,9 @@ export class ReinClient {
   /** The server frame being joined from chunks, if any. */
   private receivedChunk: { index: number; text: string } | null = null;
 
-  private transport: Transport | null = null;
+  private transport:
+    | (Transport & { hasFreshPacket?: () => boolean; readonly relayOnly?: boolean })
+    | null = null;
   private frameId = 0;
   /**
    * Highest sequence actually delivered to listeners.
@@ -1009,12 +1029,17 @@ export class ReinClient {
   private attempt = 0;
   /** Mockable wall-clock start of the in-flight connect attempt. */
   private attemptStartedAt = 0;
+  private relayOffline = false;
+  private firstRelayRefusalAt: number | null = null;
+  private relayOnly = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   /** The next idle-liveness check, and when it was due. */
   private livenessTimer: ReturnType<typeof setTimeout> | null = null;
   private livenessDueAt: number | null = null;
   /** Mockable wall-clock time of the last frame of any kind on this socket. */
   private lastInboundAt = 0;
+  /** Last application frame before an unanswered probe on a healthy path. */
+  private busySince: number | null = null;
   /** A liveness or wake probe is waiting for its answer. */
   private probing = false;
   /** When the last `sessionExpired` close came, to tell a one-off from a loop. */
@@ -1234,7 +1259,7 @@ export class ReinClient {
   stop(): void {
     this.stopped = true;
     this.endSession();
-    for (const listener of [...this.stopListeners]) listener();
+    emit([...this.stopListeners], undefined);
     this.handshaken = false;
     this.helloSent = false;
     this.holdingSubscribeFinish = false;
@@ -1377,7 +1402,7 @@ export class ReinClient {
   noteDevicesEnabled(enabled: boolean | null): void {
     if (this.devicesNow === enabled) return;
     this.devicesNow = enabled;
-    for (const listener of [...this.devicesListeners]) listener(enabled);
+    emit([...this.devicesListeners], enabled);
   }
 
   /**
@@ -1404,7 +1429,7 @@ export class ReinClient {
     if (now && next.revision < now.revision) return false;
     this.devicesSwitchesNow = next;
     this.noteDevicesEnabled(next.enabled);
-    for (const listener of [...this.devicesSwitchesListeners]) listener(next);
+    emit([...this.devicesSwitchesListeners], next);
     return true;
   }
 
@@ -1493,7 +1518,7 @@ export class ReinClient {
    */
   replayReady(info: ReadyInfo): void {
     const replay: ReadyInfo = { ...info, reconnected: false, snapshotRequired: false };
-    for (const listener of [...this.readyListeners]) listener(replay);
+    emit([...this.readyListeners], replay);
   }
 
   /**
@@ -1608,7 +1633,7 @@ export class ReinClient {
   private endSession(): void {
     if (!this.sessionLive) return;
     this.sessionLive = false;
-    for (const listener of [...this.sessionEndListeners]) listener();
+    emit([...this.sessionEndListeners], undefined);
   }
 
   /** A preview tunnel this client opened closed (ADR-158). */
@@ -1876,6 +1901,7 @@ export class ReinClient {
     this.deferredSubscribeResult = null;
     this.transportDegraded = false;
     this.transportRtt = false;
+    this.relayOnly = false;
     this.receivedChunk = null;
     this.attemptStartedAt = Date.now();
     if (this.snapshot.nextRetryAt != null) this.patchSnapshot({ nextRetryAt: null });
@@ -1909,6 +1935,16 @@ export class ReinClient {
       },
       onError: (failure) => {
         if (!current()) return;
+        // During resume the engine owns the redials, so a refused open
+        // reports a path error without closing the session.
+        if (
+          failure.kind === "relayHostOffline" &&
+          this.transportDegraded &&
+          this.transport?.relayOnly
+        ) {
+          this.noteRelayRefusal();
+          if (this.relayOffline) return;
+        }
         this.errorSeq = seq;
         this.patchSnapshot({ error: clientProto("internal", failure.kind, failure) });
       },
@@ -2001,7 +2037,7 @@ export class ReinClient {
       if (this.transport === transport && this.socketOpen) {
         this.helloSent = true;
         this.settleHelloSentWaiters(null);
-        for (const listener of [...this.helloSentListeners]) listener();
+        emit([...this.helloSentListeners], undefined);
       }
 
       const hello = await helloPromise;
@@ -2032,7 +2068,7 @@ export class ReinClient {
       // again) is read afresh.
       if (this.devicesSwitchesNow) {
         this.devicesSwitchesNow = null;
-        for (const listener of [...this.devicesSwitchesListeners]) listener(null);
+        emit([...this.devicesSwitchesListeners], null);
       }
       this.noteDevicesEnabled(hello.devices ?? null);
       this.hostLoadNow = hello.host_load ?? null;
@@ -2058,6 +2094,8 @@ export class ReinClient {
       // for a live-edge start, a refused or timed-out subscribe, or a skip.
       let resumedFrom: number | null = null;
       let followedThreads: string[] | null = null;
+      this.relayOffline = false;
+      this.firstRelayRefusalAt = null;
       this.attemptBeforeOnline = this.attempt;
       this.onlineAt = Date.now();
       this.attempt = 0;
@@ -2231,7 +2269,7 @@ export class ReinClient {
       this.holdingAvailable = false;
       this.heldAvailable = undefined;
       this.heldAppearance = undefined;
-      for (const listener of this.readyListeners) listener(ready);
+      emit([...this.readyListeners], ready);
     } catch (error) {
       this.holdingAvailable = false;
       this.heldAvailable = undefined;
@@ -2273,12 +2311,16 @@ export class ReinClient {
     if (this.transportRtt) this.latencyAt = Date.now();
     this.patchSnapshot({
       transport: active?.kind ?? "encrypted",
-      latencyMs: active?.rtt_ms ?? null,
+      latencyMs: active?.rtt_ms == null ? null : Math.round(active.rtt_ms),
     });
     // A transport that keeps its session while every path is down reports
     // `degraded` (ADR-091): the link is down even though the socket is not
     // closed, so say so, and come back online when a path returns.
     const degraded = status.state === "degraded";
+    if (degraded && this.relayOffline && this.transport?.relayOnly) {
+      this.parkDegradedRelay();
+      return;
+    }
     // Why the transport is degraded (e.g. `relay_restarting`, ADR-091), for
     // the status model; it can change while the state stays degraded.
     const detail = degraded ? (status.detail ?? null) : null;
@@ -2298,6 +2340,7 @@ export class ReinClient {
         transportDetail: detail,
       });
     } else if (status.state === "online") {
+      this.firstRelayRefusalAt = null;
       this.lastInboundAt = Date.now();
       this.setSnapshot({
         status: "online",
@@ -2315,9 +2358,9 @@ export class ReinClient {
   private handleBinary(data: ArrayBuffer): void {
     // PTY chunks and blob chunks can arrive thousands of times a second; they
     // never change connection state, so only touch the activity timestamp.
+    this.busySince = null;
     this.lastInboundAt = Date.now();
-    this.patchSnapshot({ lastEventAt: this.lastInboundAt });
-    for (const listener of this.binaryListeners) listener(data);
+    emit(this.binaryListeners, data);
   }
 
   /**
@@ -2364,9 +2407,9 @@ export class ReinClient {
   }
 
   private handleMessage(data: string): void {
+    this.busySince = null;
     this.lastInboundAt = Date.now();
     if (this.receiveChunk(data)) return;
-    this.patchSnapshot({ lastEventAt: this.lastInboundAt });
 
     let frame: ServerFrame;
     try {
@@ -2403,7 +2446,7 @@ export class ReinClient {
     }
 
     if (frame.kind === "terminal_event") {
-      for (const listener of this.terminalListeners) listener(frame.event);
+      emit(this.terminalListeners, frame.event);
       return;
     }
 
@@ -2429,7 +2472,7 @@ export class ReinClient {
     // Harness update output is a live stream of the running command; a
     // reconnecting view re-reads the versions instead of replaying it.
     if (frame.kind === "harness_event") {
-      for (const listener of this.harnessListeners) listener(frame.event);
+      emit(this.harnessListeners, frame.event);
       emitHarnessFrame(this, frame.event);
       return;
     }
@@ -2437,14 +2480,14 @@ export class ReinClient {
     // A harness install or sign-in moved on (ADR-116); a reconnecting view
     // re-reads the setup state instead of replaying these.
     if (frame.kind === "harness_setup_event") {
-      for (const listener of this.harnessSetupListeners) listener(frame.event);
+      emit(this.harnessSetupListeners, frame.event);
       emitHarnessSetupFrame(this, frame.event);
       return;
     }
 
     // An update of this machine moved on (ADR-095); not replayed.
     if (frame.kind === "host_update_event") {
-      for (const listener of this.hostUpdateListeners) listener(frame.event);
+      emit(this.hostUpdateListeners, frame.event);
       return;
     }
 
@@ -2456,7 +2499,7 @@ export class ReinClient {
         this.heldAvailable = { version: frame.available_version };
         return;
       }
-      for (const listener of this.availableListeners) listener(frame.available_version);
+      emit(this.availableListeners, frame.available_version);
       return;
     }
 
@@ -2464,7 +2507,7 @@ export class ReinClient {
     // says them again, so nothing is replayed.
     if (frame.kind === "host_load_changed") {
       this.hostLoadNow = frame.load;
-      for (const listener of this.hostLoadListeners) listener(frame.load);
+      emit(this.hostLoadListeners, frame.load);
       return;
     }
 
@@ -2479,20 +2522,18 @@ export class ReinClient {
       return;
     }
     if (frame.kind === "device_stream_ended") {
-      for (const listener of [...this.deviceStreamEndListeners]) {
-        listener({ streamId: frame.stream_id, reason: frame.reason });
-      }
+      emit([...this.deviceStreamEndListeners], { streamId: frame.stream_id, reason: frame.reason });
       return;
     }
 
     // Thread groups was turned on or off on this machine (ADR-145); a
     // reconnect's hello says it again, so nothing is replayed.
     if (frame.kind === "thread_groups_changed") {
-      for (const listener of this.threadGroupsListeners) listener(frame.enabled);
+      emit(this.threadGroupsListeners, frame.enabled);
       return;
     }
     if (frame.kind === "thread_moves_changed") {
-      for (const listener of this.threadMovesListeners) listener(frame.enabled);
+      emit(this.threadMovesListeners, frame.enabled);
       return;
     }
 
@@ -2503,7 +2544,7 @@ export class ReinClient {
         this.heldAppearance = frame.appearance;
         return;
       }
-      for (const listener of this.appearanceListeners) listener(frame.appearance);
+      emit(this.appearanceListeners, frame.appearance);
       return;
     }
 
@@ -2550,17 +2591,15 @@ export class ReinClient {
     // An agent's browser call, for this app's hosted tabs (ADR-148).
     if (frame.kind === "browser_call") {
       const call: BrowserCall = { callId: frame.call_id, threadId: frame.thread_id, op: frame.op };
-      for (const listener of [...this.browserCallListeners]) listener(call);
+      emit([...this.browserCallListeners], call);
       return;
     }
     if (frame.kind === "browser_agent_changed") {
-      for (const listener of [...this.browserAgentListeners]) listener(frame.settings);
+      emit([...this.browserAgentListeners], frame.settings);
       return;
     }
     if (frame.kind === "tunnel_closed") {
-      for (const listener of [...this.tunnelClosedListeners]) {
-        listener({ streamId: frame.stream_id, reason: frame.reason });
-      }
+      emit([...this.tunnelClosedListeners], { streamId: frame.stream_id, reason: frame.reason });
       return;
     }
 
@@ -2578,9 +2617,7 @@ export class ReinClient {
       if (isTransientEvent(frame.event)) {
         // File-watch hints and streamed search batches reuse the current
         // watermark; deliver them live without moving `lastSeq`.
-        for (const listener of this.eventListeners) {
-          listener({ seq: frame.seq, event: frame.event });
-        }
+        emit(this.eventListeners, { seq: frame.seq, event: frame.event });
         return;
       }
       if (this.replaying) {
@@ -2591,9 +2628,7 @@ export class ReinClient {
       }
       if (frame.seq <= this.lastSeq) return;
       this.lastSeq = frame.seq;
-      for (const listener of this.eventListeners) {
-        listener({ seq: frame.seq, event: frame.event });
-      }
+      emit(this.eventListeners, { seq: frame.seq, event: frame.event });
     }
   }
 
@@ -2635,9 +2670,7 @@ export class ReinClient {
         event: envelope.event,
         ...(isReplay ? { replayed: true } : {}),
       };
-      for (const listener of this.eventListeners) {
-        listener(replayed);
-      }
+      emit(this.eventListeners, replayed);
     }
     // The acknowledged boundary covers the replay (or the live edge) the
     // daemon served, so a later reconnect asks from the right place. It is
@@ -2698,7 +2731,27 @@ export class ReinClient {
     }
   }
 
-  private handleClose(code: number, reason: string, source?: ClientErrorSource): void {
+  private handleClose(
+    code: number,
+    reason: string,
+    source?: ClientErrorSource,
+    relayOnly = this.transport?.relayOnly === true,
+  ): void {
+    this.relayOnly = relayOnly;
+    if (source?.kind === "relayHostOffline" && !this.transportDegraded) {
+      // A fresh dial ends on refusal. Direct routes keep their usual
+      // retries, but can still wake early when the relay returns.
+      if (relayOnly) this.noteRelayRefusal();
+      else this.relayOffline = true;
+    }
+    try {
+      this.clearSession(code, reason, source);
+    } finally {
+      this.reconnectAfterClose(code, reason, source);
+    }
+  }
+
+  private clearSession(code: number, reason: string, source?: ClientErrorSource): void {
     const wasOnline = this.handshaken;
     this.endSession();
     this.socketOpen = false;
@@ -2752,7 +2805,9 @@ export class ReinClient {
     );
     DISCONNECTED.add(dropped);
     this.rejectPending(dropped);
+  }
 
+  private reconnectAfterClose(code: number, reason: string, source?: ClientErrorSource): void {
     const fatal = FATAL_CLOSE_CODES.get(code);
     if (fatal) {
       this.fatal = true;
@@ -2791,6 +2846,7 @@ export class ReinClient {
       code === RELAY_RESTART_CLOSE ||
       reason.includes("relay_restarting") ||
       source?.kind === "relayRestarting";
+    if (relayRestart) this.firstRelayRefusalAt = null;
     // The computer dropped a session the app had already opened (P3's
     // `sessionExpired`, ADR-091): a fresh one is all it takes, so dial again
     // at once, without backoff and without counting a failure. Only the
@@ -2830,6 +2886,42 @@ export class ReinClient {
       return;
     }
     this.retryImmediately();
+  }
+
+  /** Only a retry waiting on a computer known to be offline can skip its
+   * delay, on any route. Preserve relay restart jitter. */
+  wakeForPresence(): void {
+    this.firstRelayRefusalAt = null;
+    const offline = this.relayOffline;
+    this.relayOffline = false;
+    if (offline && this.reconnectTimer) this.retryImmediately();
+  }
+
+  /** Without an offline presence report, keep retrying through the
+   * registration race. A later refusal can confirm a missed offline push. */
+  private noteRelayRefusal(): void {
+    const now = Date.now();
+    this.firstRelayRefusalAt ??= now;
+    if (now - this.firstRelayRefusalAt >= RELAY_REGISTRATION_GRACE_MS) this.noteRelayOffline();
+  }
+
+  /** The engine retries degraded paths inside its resume grace. Once the
+   * only route is known offline, let the client's safety poll take over. */
+  private parkDegradedRelay(): void {
+    this.abandonTransport(this.transport, 1011, "host offline", { kind: "relayHostOffline" });
+  }
+
+  /** An offline push can arrive after a close has already scheduled a retry. */
+  noteRelayOffline(): void {
+    if (this.relayOffline) return;
+    this.relayOffline = true;
+    if (this.transportDegraded && this.transport?.relayOnly) {
+      this.parkDegradedRelay();
+      return;
+    }
+    if (!this.relayOnly || !this.reconnectTimer) return;
+    this.clearReconnect();
+    this.scheduleReconnect();
   }
 
   /** Retries now and resets the backoff after a browser wake signal. */
@@ -2921,7 +3013,9 @@ export class ReinClient {
       : options.relayRestart
         ? RELAY_RESTART_MIN_JITTER_MS +
           Math.round(Math.random() * (RELAY_RESTART_MAX_JITTER_MS - RELAY_RESTART_MIN_JITTER_MS))
-        : this.retryDelay(maxAttempts);
+        : this.relayOnly && this.relayOffline
+          ? OFFLINE_HOST_POLL_MS
+          : this.retryDelay(maxAttempts);
     this.setSnapshot({
       status: "degraded",
       attempt: this.attempt,
@@ -3034,6 +3128,7 @@ export class ReinClient {
       if (slept) {
         this.probeLink(WAKE_PROBE_MS, true);
       } else if (idle >= deadAfter) {
+        if (this.keepFreshPath()) return;
         if (!this.transport?.redialNow) {
           this.dropDeadLink();
           return;
@@ -3064,6 +3159,7 @@ export class ReinClient {
   setBackground(background: boolean): void {
     if (this.background === background) return;
     this.background = background;
+    if (!background && this.relayOnly && this.relayOffline) this.wakeForPresence();
     if (background && this.latencyTimer) {
       clearInterval(this.latencyTimer);
       this.latencyTimer = null;
@@ -3094,7 +3190,14 @@ export class ReinClient {
    * probe measures it otherwise), unless the transport reports its own.
    */
   private refreshLatency(): void {
-    if (this.transportRtt || this.probing || !this.socketOpen || !this.handshaken) return;
+    if (
+      this.busySince !== null ||
+      this.transportRtt ||
+      this.probing ||
+      !this.socketOpen ||
+      !this.handshaken
+    )
+      return;
     // Nobody sees the figure while the page is hidden; liveness has its own
     // checks, so the ping waits until the page is shown again.
     if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
@@ -3108,6 +3211,7 @@ export class ReinClient {
     if (this.latencyTimer) clearInterval(this.latencyTimer);
     this.latencyTimer = null;
     this.livenessDueAt = null;
+    this.busySince = null;
     this.probing = false;
   }
 
@@ -3126,6 +3230,7 @@ export class ReinClient {
    */
   private probeLink(deadlineMs: number, redialBefore = false, afterRedial = false): void {
     if (this.probing || !this.socketOpen || !this.handshaken) return;
+    if (this.busySince !== null && this.keepFreshPath()) return;
     const transport = this.transport;
     if (!transport) return;
     this.probing = true;
@@ -3158,6 +3263,7 @@ export class ReinClient {
           this.probeLink(WAKE_PROBE_MS, true, afterRedial);
           return;
         }
+        if (this.keepFreshPath()) return;
         if (!redialed && transport.redialNow) {
           this.probeLink(WAKE_PROBE_MS, true, true);
           return;
@@ -3165,6 +3271,17 @@ export class ReinClient {
         this.dropDeadLink();
       },
     );
+  }
+
+  /** Authenticated control packets can still arrive while a daemon request
+   * blocks list_hosts. Recheck path freshness without queuing more requests
+   * or moving the deadline forward until an application frame arrives. */
+  private keepFreshPath(): boolean {
+    const since = this.busySince ?? this.lastInboundAt;
+    if (Date.now() - since >= BUSY_LIMIT_MS || !this.transport?.hasFreshPacket?.()) return false;
+    this.busySince = since;
+    this.scheduleLiveness();
+    return true;
   }
 
   /** Replaces a socket that stopped answering, as if it had closed. */
@@ -3185,9 +3302,11 @@ export class ReinClient {
     source?: ClientErrorSource,
   ): void {
     if (!transport || this.transport !== transport) return;
+    const relayOnly = this.transport.relayOnly === true;
     this.transport = null;
+    this.socketSeq += 1;
     transport.close();
-    this.handleClose(code, reason, source);
+    this.handleClose(code, reason, source, relayOnly);
   }
 
   private rejectPending(error: ReinRequestError): void {
@@ -3200,7 +3319,7 @@ export class ReinClient {
 
   private setSnapshot(next: Partial<ConnectionSnapshot>): void {
     this.snapshot = { ...this.snapshot, ...next };
-    for (const listener of this.statusListeners) listener(this.snapshot);
+    emit(this.statusListeners, this.snapshot);
   }
 
   private patchSnapshot(next: Partial<ConnectionSnapshot>): void {

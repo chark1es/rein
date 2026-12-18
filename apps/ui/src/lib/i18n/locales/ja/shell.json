@@ -441,6 +441,7 @@
     "wantsToChange": "変更しようとしています：{{files}}",
     "wantsToChangeFiles": "ファイルを変更しようとしています。",
     "needsApproval": "承認が必要です。",
+    "ended": "ターンが終了しました。",
     "finished": "完了：ターンが終わりました。",
     "failed": "失敗：{{error}}",
     "failedUnknown": "失敗：ターンがエラーで終了しました。",
