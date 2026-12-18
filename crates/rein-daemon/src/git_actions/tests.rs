@@ -2469,6 +2469,32 @@ mod lock_retry_unix {
         }
     }
 
+    /// A branch whose name ends in `index` has a ref lock ending in
+    /// `index.lock`, which git takes after the pre-commit hook ran: a commit
+    /// that finds it held is reported, never rerun, so the hook runs once.
+    #[test]
+    fn a_held_branch_lock_ending_in_index_runs_the_hook_once() {
+        let repo = Repo::new();
+        repo.git(&["checkout", "-q", "-b", "feature/search-index"]);
+        repo.write("a.txt", "changed\n");
+        let before = repo.head();
+        let lock = repo
+            .path()
+            .join(".git/refs/heads/feature/search-index.lock");
+        std::fs::write(&lock, "").expect("hold the branch lock");
+        let runs = repo.path().join("hook-runs");
+        executable(
+            &repo.path().join(".git/hooks/pre-commit"),
+            &format!("#!/bin/sh\necho run >> '{}'\nexit 0\n", runs.display()),
+        );
+        let error = commit_blocking(repo.path(), "Search", true, None).expect_err("ref locked");
+        let ran = std::fs::read_to_string(&runs).expect("ran").lines().count();
+        assert_eq!(ran, 1, "the pre-commit hook ran once");
+        assert!(error.to_string().contains("search-index.lock"), "{error}");
+        assert_eq!(repo.head(), before, "nothing was committed");
+        assert!(lock.exists(), "rein never deletes a lock");
+    }
+
     /// The lock's holder stages a file in another folder and publishes the
     /// index while the commit waits: the rerun checks the index's scope again
     /// and refuses, rather than committing that file too.

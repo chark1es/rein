@@ -920,11 +920,58 @@ pub(crate) fn died_on_lock((status, _, stderr): &RawOutput) -> Option<HeldLock> 
     leading_lock_failure(&String::from_utf8_lossy(stderr))
 }
 
-/// [`died_on_lock`] for the index lock only, the one `git commit` takes
-/// before any hook runs: rerunning such a commit repeats nothing. A ref lock
-/// is taken after the hooks ran, so that failure is reported, not retried.
-pub(crate) fn died_on_index_lock(output: &RawOutput) -> Option<HeldLock> {
-    died_on_lock(output).filter(|lock| !lock.ref_changed && lock.path.ends_with("index.lock"))
+/// [`died_on_lock`] for this worktree's own index lock only, the one
+/// `git commit` takes before any hook runs: rerunning such a commit repeats
+/// nothing. `index` is the worktree's index file
+/// (`rev-parse --path-format=absolute --git-path index`).
+///
+/// Only git's direct `fatal: Unable to create '<index>.lock': File exists`
+/// counts. A ref lock is taken after the hooks ran, and git reports it nested
+/// (`fatal: cannot lock ref 'HEAD': Unable to create '…/refs/heads/feature/
+/// search-index.lock': File exists`): that failure is reported, not retried,
+/// however the branch is named.
+pub(crate) fn died_on_index_lock(output: &RawOutput, index: &Path) -> Option<HeldLock> {
+    let (status, _, stderr) = output;
+    if status.code() != Some(GIT_DIED) {
+        return None;
+    }
+    let stderr = String::from_utf8_lossy(stderr);
+    let line = stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("hint:"))?;
+    let rest = line.strip_prefix("fatal: Unable to create ")?;
+    if !rest.contains("File exists") {
+        return None;
+    }
+    quoted(rest)
+        .filter(|path| is_lock_of(path, index))
+        .map(HeldLock::file)
+}
+
+/// Whether `printed`, a lock path as git printed it, is `<target>.lock`. Git
+/// prints the lock's absolute path without resolving symlinks, while
+/// `rev-parse --path-format=absolute` resolves them, so the folders are also
+/// compared after resolving.
+fn is_lock_of(printed: &str, target: &Path) -> bool {
+    let Some(stem) = printed.strip_suffix(".lock").map(Path::new) else {
+        return false;
+    };
+    if stem == target {
+        return true;
+    }
+    if stem.file_name().is_none() || stem.file_name() != target.file_name() {
+        return false;
+    }
+    match (stem.parent(), target.parent()) {
+        (Some(printed_dir), Some(target_dir)) => {
+            match (printed_dir.canonicalize(), target_dir.canonicalize()) {
+                (Ok(printed_dir), Ok(target_dir)) => printed_dir == target_dir,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 /// How many more times a git write that found a lock held is tried.
@@ -3662,10 +3709,24 @@ mod lock_and_network_tests {
     fn only_git_dying_on_a_lock_counts_not_a_hook_that_printed_one() {
         let index = b"fatal: Unable to create '/r/.git/index.lock': File exists.\n".to_vec();
         let config = b"error: could not lock config file .git/config: File exists\n".to_vec();
+        let index_file = Path::new("/r/.git/index");
+        let died_on_index_lock = |output: &RawOutput| super::died_on_index_lock(output, index_file);
         // git's own refusal: exit 128, the lock first.
         let died = (exited(128), Vec::new(), index.clone());
         assert!(died_on_lock(&died).is_some());
         assert!(died_on_index_lock(&died).is_some());
+        // Another repository's index, or a branch whose name ends in
+        // `index`, is not this worktree's index lock. Git 2.47 reports a held
+        // branch ref lock nested in `cannot lock ref`, after hooks ran.
+        for stderr in [
+            "fatal: Unable to create '/elsewhere/.git/index.lock': File exists.",
+            "fatal: Unable to create '/r/.git/refs/heads/feature/search-index.lock': File exists.",
+            "fatal: cannot lock ref 'HEAD': Unable to create '/r/.git/refs/heads/feature/search-index.lock': File exists.",
+            "fatal: cannot lock ref 'HEAD': Unable to create '/r/.git/index.lock': File exists.",
+        ] {
+            let ref_died = (exited(128), Vec::new(), stderr.as_bytes().to_vec());
+            assert_eq!(died_on_index_lock(&ref_died), None, "{stderr}");
+        }
         // Git 2.56 gives advice about the grafts file first.
         let mut advised =
             b"hint: Support for <GIT_DIR>/info/grafts is deprecated\nhint:\n".to_vec();

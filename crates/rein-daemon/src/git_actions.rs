@@ -670,7 +670,7 @@ fn git_bytes(workspace: &Path, args: &[&str], limit: Duration) -> Result<Vec<u8>
 fn git_write(
     workspace: &Path,
     args: &[&str],
-    retry_on: fn(&git::RawOutput) -> Option<git::HeldLock>,
+    retry_on: impl Fn(&git::RawOutput) -> Option<git::HeldLock>,
     mut recheck: impl FnMut() -> Result<(), GitActionError>,
     limit: Duration,
 ) -> Result<String, GitActionError> {
@@ -1418,10 +1418,18 @@ pub(crate) fn commit_blocking(
         ensure_commit_target(workspace, &target)?;
         refuse_staged_outside(workspace, &prefix)
     };
+    // Only this worktree's own index lock is waited out: a branch named
+    // `…index` has a ref lock ending in `index.lock` too, taken after hooks.
+    let index = git::run_path_with_timeout(
+        workspace,
+        ["rev-parse", "--path-format=absolute", "--git-path", "index"],
+        STATUS_TIMEOUT,
+    )
+    .map_err(GitActionError::Git)?;
     if let Err(error) = git_write(
         workspace,
         &args,
-        git::died_on_index_lock,
+        |output| git::died_on_index_lock(output, &index),
         recheck,
         COMMIT_TIMEOUT,
     ) {
