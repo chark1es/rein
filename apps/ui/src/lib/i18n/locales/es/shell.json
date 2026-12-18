@@ -666,6 +666,7 @@
     "offline": "Este equipo no está conectado."
   },
   "composerToasts": {
+    "steerFallback": "El agente rechazó la indicación. El mensaje quedó primero en la cola.",
     "unrecorded": {
       "title": "Entregado, pero este hilo no pudo registrarlo.",
       "description": "{{host}} tiene tu mensaje; falta su fila en la transcripción.",

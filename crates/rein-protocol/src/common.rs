@@ -910,6 +910,45 @@ pub enum ThreadWait {
     },
 }
 
+/// How the live adapter takes a follow-up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerMode {
+    /// Queue only.
+    #[default]
+    None,
+    /// The provider can take input during a turn.
+    Native,
+    /// Cancel the observed turn and start the message next.
+    Restart,
+}
+
+/// Live controls for the named active turn and its follow-ups (ADR-182).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct TurnControls {
+    /// Stop requested, awaiting a terminal event.
+    #[serde(default)]
+    pub stopping: bool,
+    /// The Stop deadline passed. Pass this target to ForceStopAgent.
+    #[serde(default)]
+    #[ts(optional)]
+    pub force_stop: Option<String>,
+    /// Automatic promotion is paused until the person chooses Send now.
+    #[serde(default)]
+    pub queue_held: bool,
+    /// The first prompt is accepted and this turn still takes input.
+    #[serde(default)]
+    pub steer_ready: bool,
+    /// A session can narrow this based on the executable or handshake.
+    #[serde(default)]
+    #[ts(optional)]
+    pub steer_mode: Option<SteerMode>,
+    /// Row promoted into the active turn, so clients can retire it immediately.
+    #[serde(default)]
+    #[ts(optional)]
+    pub promoted: Option<crate::QueuedMessageId>,
+}
+
 /// A thread as projected for the list pane.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ThreadSummary {
@@ -1158,12 +1197,14 @@ pub struct ThreadSummary {
     #[serde(default)]
     #[ts(optional)]
     pub active_turn_id: Option<crate::ids::TurnId>,
-    /// Whether the running harness can accept a message mid-turn.
-    ///
-    /// Capabilities are advertised per harness; a client offers Steer only when
-    /// this is true and a turn is running.
+    /// Legacy steering capability. New clients also check the active turn
+    /// and its readiness in turn_controls before offering Steer.
     #[serde(default)]
     pub steer: bool,
+    /// Absent on older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub turn_controls: Option<TurnControls>,
     /// What the thread waits on now that its turn ended (ADR-078).
     ///
     /// Non-empty only while background work holds the thread: a client shows
@@ -1930,6 +1971,7 @@ mod tests {
             queue_revision: 0,
             active_turn_id: None,
             steer: false,
+            turn_controls: None,
             lifecycle: Box::default(),
             chat: false,
             start_id: None,

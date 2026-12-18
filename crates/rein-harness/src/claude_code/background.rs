@@ -102,6 +102,16 @@ impl BackgroundTracker {
         }
     }
 
+    /// Records Claude taking up one of rein's steers (ADR-183). A steer read
+    /// after the turn's `result` continues that turn for rein; it is none of
+    /// the prompts waiting behind the turn, so none of them counts as started.
+    pub(crate) fn note_steer_echo(&mut self) {
+        self.echoes = true;
+        if self.turn.is_none() {
+            self.turn = Some(TurnOwner::Rein);
+        }
+    }
+
     /// Records a reply the CLI wrote itself to one of rein's prompts without
     /// echoing the prompt: `/goal` and `/goal clear` answer that way
     /// (ADR-144). With no turn open, it is the oldest waiting prompt's turn,

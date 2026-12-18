@@ -1,7 +1,7 @@
 //! Process-group plumbing for the Claude Code adapter (ADR-021).
 //!
-//! Every agent process is spawned into its own process group so `interrupt`
-//! and `shutdown` reach the tools it started, not just the CLI. On Unix the
+//! Every agent process is spawned into its own process group so `shutdown`
+//! reaches the tools it started, not just the CLI. On Unix the
 //! group is created with `process_group(0)` and signalled with `killpg`. On
 //! Windows the child gets `CREATE_NEW_PROCESS_GROUP` and is terminated with
 //! `taskkill /T`, which walks the descendant tree; a full job object is the
@@ -14,8 +14,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// The signal to deliver to an agent process group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GroupSignal {
-    /// Ask the running turn to stop (Unix `SIGINT`).
-    Interrupt,
     /// Ask the process to exit cleanly (Unix `SIGTERM`).
     Terminate,
     /// Force the process tree down (Unix `SIGKILL`).
@@ -30,7 +28,6 @@ pub fn signal_group(pid: u32, signal: GroupSignal) {
     #[cfg(unix)]
     {
         let signal = match signal {
-            GroupSignal::Interrupt => libc::SIGINT,
             GroupSignal::Terminate => libc::SIGTERM,
             GroupSignal::Kill => libc::SIGKILL,
         };
