@@ -44,6 +44,11 @@ const START_POLL_STEPS_MS: [u64; 4] = [15, 30, 50, 100];
 /// again: a quit or a logout that is ending the daemon first gets to say so.
 const RESTART_DELAY: Duration = Duration::from_millis(500);
 
+/// How long a sidecar start waits for the login shell's environment the
+/// first time. A slower shell is not waited for: that start goes without it,
+/// and every later one (a restart) has it.
+const LOGIN_ENV_WAIT: Duration = Duration::from_millis(1500);
+
 /// The view's event for the local daemon's state (ADR-220).
 pub const EVENT_DAEMON_STATE: &str = "rein://daemon-state";
 
@@ -102,6 +107,94 @@ pub struct DaemonState {
     restarting: AtomicBool,
     /// Why the local daemon cannot run, once an exit said so.
     failure: Mutex<Option<DaemonFailure>>,
+    /// The login shell's variables for the sidecar (ADR-220).
+    login_env: Arc<LoginEnv>,
+}
+
+/// The person's login-shell environment, read once in the background
+/// (`rein_shell_env`), for the sidecar and so for every agent it runs.
+#[derive(Default)]
+struct LoginEnv {
+    started: AtomicBool,
+    /// `Some` once the shell answered or gave up; empty when it gave nothing.
+    vars: Mutex<Option<Vec<(String, String)>>>,
+    done: std::sync::Condvar,
+}
+
+impl LoginEnv {
+    /// Asks the login shell, once, on a thread of its own. Windows has no
+    /// login shell: nothing to ask.
+    fn start(self: &Arc<Self>) {
+        if self.started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if cfg!(windows) {
+            self.finish(Vec::new());
+            return;
+        }
+        let this = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("rein-login-env".to_owned())
+            .spawn(move || {
+                let vars =
+                    match rein_shell_env::login_environment(rein_shell_env::DEFAULT_TIMEOUT) {
+                        Ok(vars) => {
+                            // Names only: values can name private paths.
+                            let names: Vec<&str> =
+                                vars.iter().map(|(name, _)| name.as_str()).collect();
+                            diagnostics::info(&format!(
+                                "login shell environment for reind: {}",
+                                if names.is_empty() {
+                                    "nothing to add".to_owned()
+                                } else {
+                                    names.join(", ")
+                                }
+                            ));
+                            vars
+                        }
+                        Err(error) => {
+                            diagnostics::info(&format!(
+                                "reind runs without the login shell's environment: {error}"
+                            ));
+                            Vec::new()
+                        }
+                    };
+                this.finish(vars);
+            });
+        if let Err(error) = spawned {
+            diagnostics::warn(&format!("could not ask the login shell: {error}"));
+            self.finish(Vec::new());
+        }
+    }
+
+    fn finish(&self, vars: Vec<(String, String)>) {
+        *lock(&self.vars) = Some(vars);
+        self.done.notify_all();
+    }
+
+    /// The variables, waiting up to `bound` for the shell to answer.
+    /// Synchronous: sidecar starts run off the async workers.
+    fn wait(&self, bound: Duration) -> Vec<(String, String)> {
+        let deadline = Instant::now() + bound;
+        let mut vars = lock(&self.vars);
+        loop {
+            if let Some(vars) = vars.as_ref() {
+                return vars.clone();
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                diagnostics::info(
+                    "the login shell is still answering; this reind start goes without it",
+                );
+                return Vec::new();
+            }
+            vars = self
+                .done
+                .wait_timeout(vars, left)
+                .map(|(guard, _)| guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner().0);
+        }
+    }
 }
 
 /// The local daemon's state, as the view's `rein://daemon-state` event and
@@ -483,6 +576,9 @@ pub async fn wsl_endpoints(app: &AppHandle, activate: Option<&str>) -> Vec<Daemo
 /// be reached or has no token yet, the UI still loads so it can show its own
 /// connection state.
 pub async fn bootstrap(app: AppHandle) {
+    // Overlaps with the takeover checks below; the first start waits for it
+    // only briefly (ADR-220).
+    app.state::<DaemonState>().login_env.start();
     let endpoint = local_endpoint(&app).await;
     diagnostics::info(&format!(
         "local daemon {} at {}",
@@ -1109,8 +1205,16 @@ fn spawn_local(app: &AppHandle) -> Result<Sidecar, String> {
     // daemon reads this shell's lines on stdin and writes its own, prefixed,
     // on stdout. A daemon too old to know the variable ignores it.
     let (control_key, control_value) = crate::control::CONTROL_ENV;
+    // PATH, locale, CA and agent-socket variables from the login shell: an
+    // app opened from the Dock or a launcher has none of them (ADR-220).
+    let login_env = {
+        let state = app.state::<DaemonState>();
+        state.login_env.start();
+        state.login_env.wait(LOGIN_ENV_WAIT)
+    };
     let (receiver, mut child) = match sidecar
         .args(["serve"])
+        .envs(login_env.clone())
         .env(control_key, control_value)
         .set_process_group(true)
         .spawn()
@@ -1123,6 +1227,7 @@ fn spawn_local(app: &AppHandle) -> Result<Sidecar, String> {
             shell
                 .command("reind")
                 .args(["serve"])
+                .envs(login_env.clone())
                 .env(control_key, control_value)
                 .set_process_group(true)
                 .spawn()
@@ -1131,6 +1236,7 @@ fn spawn_local(app: &AppHandle) -> Result<Sidecar, String> {
                     shell
                         .command(crate::legacy::LEGACY_DAEMON_BINARY)
                         .args(["serve"])
+                        .envs(login_env)
                         .env(control_key, control_value)
                         .set_process_group(true)
                         .spawn()

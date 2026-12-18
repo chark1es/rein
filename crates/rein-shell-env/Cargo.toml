@@ -1,0 +1,14 @@
+[package]
+name = "rein-shell-env"
+# Spelled out rather than inherited: the desktop shell is not in this
+# workspace and uses this crate by path (like rein-port-forward).
+version = "2.7.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/chark1es/rein"
+description = "The login shell's PATH, locale, CA and agent-socket variables for processes a GUI or a service starts (ADR-220)"
+publish = false
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"

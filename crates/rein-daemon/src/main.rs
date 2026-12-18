@@ -13,14 +13,18 @@ fn main() -> anyhow::Result<()> {
     // themselves through the environment; read them once and keep them from
     // the harnesses (ADR-095). SAFETY: no other thread exists yet.
     unsafe { rein_daemon::host_update::capture_launch_env() };
+    // The launch agent starts reind with launchd's bare environment; add the
+    // login shell's PATH and friends (ADR-220). SAFETY: no other thread
+    // exists yet.
+    let login_env_note = unsafe { rein_daemon::service::apply_login_shell_env() };
     rein_daemon::install_tls_crypto_provider();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(async_main())
+        .block_on(async_main(login_env_note))
 }
 
-async fn async_main() -> anyhow::Result<()> {
+async fn async_main(login_env_note: Option<String>) -> anyhow::Result<()> {
     // Finish an interrupted update before doing anything else: a Windows
     // replace moves the running binary aside and a rollback moves the current
     // one aside, so the install path may be missing. This holds the same
@@ -39,6 +43,9 @@ async fn async_main() -> anyhow::Result<()> {
     // real process does this; tests never move a home folder.
     config.data_dir = rein_daemon::config::resolve_data_dir(explicit_data_dir.as_deref());
     init_tracing(&config.log_level);
+    if let Some(note) = login_env_note {
+        tracing::info!("{note}");
+    }
     rein_daemon::legacy::log_startup_notices();
     let result = rein_daemon::run(config, command).await;
     // A git still waiting leads its own process group or job, out of the
