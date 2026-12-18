@@ -325,6 +325,12 @@ optionally scoped to a model, read from `/v0/management/auth-files` and exposed 
 `ListProxyLimits`. Without a management key the response is `available: false` with a note, not an
 error.
 
+A Claude Code turn that a cooldown refuses (`API Error: Request rejected (429) · All credentials
+for model … are cooling down (reset after 1h2m3s)`) is a usage limit, not a plain error: the thread
+pauses and resumes once the reset passes, like a limit Anthropic reports. Any other 429 is a limit
+too; a `Retry-After` in its text sets the reset, and without one the thread pauses with no
+automatic resume.
+
 `PickProxyFailover` is a pure selection over the current catalogue and cooldown snapshot. When a
 session fails over, the candidates come from the catalogue of the key its harness uses.
 `PickProxyFailover` takes that key as `access_key`; without it (an older client) it reads the
