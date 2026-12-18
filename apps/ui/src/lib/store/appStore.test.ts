@@ -1,3 +1,4 @@
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HostSummary, ThreadSummary } from "@/gen";
 
@@ -1489,7 +1490,10 @@ describe("queued messages", () => {
     seedQueue({ active_turn_id: "turn_running" });
     fake.request.mockRejectedValueOnce(
       new ReinRequestError(
-        protoError("conflict", "The harness declined the steer. The message is first in the queue."),
+        protoError(
+          "conflict",
+          "The harness declined the steer. The message is first in the queue.",
+        ),
         null,
       ),
     );
@@ -2464,9 +2468,17 @@ describe("the send outbox (ADR-093)", () => {
     expect(pending()[0]).toMatchObject({ unsent: false, sending: false });
   });
 
+  const fallbackToasts = () =>
+    toast
+      .getHistory()
+      .filter(
+        (entry) =>
+          "title" in entry && entry.title === "Queued first because the agent declined the steer",
+      );
+
   it("reports a declined steer queued first once and never resends it", async () => {
     vi.useFakeTimers();
-    const before = shownToasts().length;
+    const earlier = fallbackToasts()[0];
     fake.request.mockResolvedValue({ ...accepted, queued_message_id: "declined" });
     const outcome = await sendMessage(threadId, "change direction", [], {
       steer: true,
@@ -2475,9 +2487,12 @@ describe("the send outbox (ADR-093)", () => {
 
     expect(outcome).toBe("sent");
     expect(pending()[0]).toMatchObject({ queuedId: "declined", sending: false });
-    expect(shownToasts().slice(before)).toMatchObject([
-      { variant: "info", title: "Queued first because the agent declined the steer" },
-    ]);
+    // One toast per title: a repeat replaces the earlier entry in place, so
+    // the entry this send raised is a new object, not a second row.
+    const raised = fallbackToasts();
+    expect(raised).toHaveLength(1);
+    expect(raised[0]).not.toBe(earlier);
+    expect(raised[0]).toMatchObject({ type: "info" });
     await vi.advanceTimersByTimeAsync(120_000);
     expect(sends()).toHaveLength(1);
   });
