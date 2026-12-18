@@ -167,7 +167,7 @@ export function ThreadHeader({
   const working = isWorking(summary) || isTurnRunning(summary);
   const pendingStop = useApp((state) => state.pendingActions?.[summary.thread_id] === "interrupt");
   const stopping = pendingStop || summary.turn_controls?.stopping;
-  const stopLabel = stopping ? t("composer:queue.stopping") : t("header.stop");
+  const stopLabel = stopping ? t("header.stopping") : t("header.stop");
   const turns = useApp((state) => state.logs[summary.thread_id]?.turns ?? NO_TURNS);
   const forkTurn = latestForkableTurn(turns);
   const project = useThreadProject(summary);

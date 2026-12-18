@@ -6100,7 +6100,7 @@ async function pumpOutbox(
             entry.observedTurn &&
             sliceFor(machine)?.threads[threadId]?.turn_controls?.steer_mode !== "restart"
           ) {
-            pushToast({ variant: "info", title: i18n.t("composer:queue.fallback") });
+            pushToast({ variant: "info", title: i18n.t("shell:composerToasts.steerFallback") });
           }
           if (attempt.unrecorded) {
             // The agent has the words but the transcript row was not saved.
@@ -6552,7 +6552,7 @@ async function runQueueAction(
     const proto = toProtoError(error);
     const unclear = proto.code === "delivery_unclear";
     if (proto.code === "conflict" && proto.message.includes("The harness declined the steer.")) {
-      pushToast({ variant: "info", title: i18n.t("composer:queue.fallback") });
+      pushToast({ variant: "info", title: i18n.t("shell:composerToasts.steerFallback") });
       return true;
     }
     pushToast(

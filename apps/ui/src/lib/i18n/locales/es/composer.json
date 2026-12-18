@@ -195,12 +195,10 @@
     }
   },
   "queue": {
-    "stopping": "Deteniendo…",
     "unresponsive": "El agente no responde a la solicitud de detenerse",
     "forceStop": "Forzar detención",
     "held": "Cola en pausa",
     "front": "Mover al principio",
-    "fallback": "El agente rechazó la indicación. El mensaje quedó primero en la cola.",
     "restart": "Detener este turno e iniciar otro",
     "restartHint": "Enviar ahora detiene este turno e inicia otro",
     "queued": "En cola",

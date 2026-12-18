@@ -314,7 +314,7 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
     </div>
   ) : isPhone && stopping ? (
     <div className="q-stop-notice" role="status">
-      {t("queue.stopping")}
+      {t("thread:header.stopping")}
     </div>
   ) : null;
   const defaultAction = running && canSteer && writable ? followUp : "queue";
@@ -1336,8 +1336,8 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
         className="q-send q-ph-stop"
         disabled={stopping}
         onClick={() => void interruptThread(summary.thread_id)}
-        aria-label={stopping ? t("queue.stopping") : t("thread:header.stop")}
-        title={stopping ? t("queue.stopping") : t("thread:header.stop")}
+        aria-label={stopping ? t("thread:header.stopping") : t("thread:header.stop")}
+        title={stopping ? t("thread:header.stopping") : t("thread:header.stop")}
         data-action="stop"
       >
         <SquareIcon className="q-icon" strokeWidth={2} aria-hidden />

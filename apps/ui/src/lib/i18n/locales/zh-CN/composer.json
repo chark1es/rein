@@ -191,12 +191,10 @@
     }
   },
   "queue": {
-    "stopping": "正在停止…",
     "unresponsive": "代理未响应停止请求",
     "forceStop": "强制停止",
     "held": "队列已暂停",
     "front": "移至最前",
-    "fallback": "代理拒绝了引导，消息已放在队首",
     "restart": "停止此轮并开始新一轮",
     "restartHint": "立即发送会停止此轮并开始新一轮",
     "queued": "排队中",

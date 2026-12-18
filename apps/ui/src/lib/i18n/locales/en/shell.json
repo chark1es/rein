@@ -653,6 +653,7 @@
     "offline": "This computer is not connected."
   },
   "composerToasts": {
+    "steerFallback": "Queued first because the agent declined the steer",
     "unrecorded": {
       "title": "Delivered, but this thread couldn’t record it.",
       "description": "{{host}} has your message; its transcript row is missing.",

@@ -34,6 +34,7 @@
     "inbox": "Bandeja",
     "panels": "Cambios y subagentes",
     "stop": "Detener",
+    "stopping": "Deteniendo…",
     "menu": {
       "rename": "Cambiar nombre…",
       "fork": "Bifurcar desde el último turno",
