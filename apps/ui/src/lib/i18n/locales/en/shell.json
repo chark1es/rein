@@ -443,6 +443,7 @@
     "wantsToChange": "Wants to change: {{files}}",
     "wantsToChangeFiles": "Wants to change files.",
     "needsApproval": "Needs an approval.",
+    "ended": "The turn ended.",
     "finished": "Finished: the turn is done.",
     "failed": "Failed: {{error}}",
     "failedUnknown": "Failed: the turn ended with an error.",

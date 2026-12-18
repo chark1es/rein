@@ -88,6 +88,15 @@ All notable changes to rein are recorded here. The format follows
 
 - The desktop app's logging no longer crashes the app when its stderr is a closed pipe, a closed
   terminal or a full disk (ADR-220).
+- **Threads keep updating after a bad event or a failed listener.** The app repairs the affected
+  thread and keeps the other updates. If the encrypted link still answers, the app gives a busy
+  computer up to a minute before retrying. Relay-only connections wait for a sleeping computer
+  to come back online and keep retrying through a relay restart.
+- **Desktop and browser alerts catch up after a disconnect.** A finished turn or pending approval
+  you missed can notify once when the computer reconnects, even if the previous turn was also
+  waiting for approval. This includes a subagent still waiting after the parent turn ended.
+  If the app cannot tell why a turn ended, it leaves the reason out.
+  Streaming text and terminal output also leave the sidebar alone.
 - **The IDE never saves the wrong text after Undo.** Each editor tab has its own undo history,
   and opening a file, a reload after an agent's edit, or **Take theirs** is no longer an undo step.
   Before, Undo could put another tab's file, an empty buffer or your older text into the tab, and

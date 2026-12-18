@@ -437,6 +437,7 @@
     "wantsToChange": "想要修改：{{files}}",
     "wantsToChangeFiles": "想要修改文件。",
     "needsApproval": "需要审批。",
+    "ended": "本回合已结束。",
     "finished": "已完成：本回合已结束。",
     "failed": "失败：{{error}}",
     "failedUnknown": "失败：本回合因错误而结束。",
