@@ -96,6 +96,18 @@ All notable changes to rein are recorded here. The format follows
 - **Computer names stick after a refresh or reconnect.** The hosts menu and Settings keep the
   name you saved while rein-connect catches up. You can also clear a computer's name in
   Settings → Devices to use its host name again.
+- **A terminal keeps working after the connection drops.** It used to freeze silently: no output,
+  and typing went nowhere. Now it stays on screen with a quiet "Reconnecting" line and picks up
+  where the shell is when the connection returns, sized to your window again. If the terminal
+  closed while you were away, it says so instead of opening a new shell. A resize the computer
+  missed is sent once more.
+- **Large pastes reach the terminal in one piece.** A paste is sent in pieces of up to 32 KiB, in
+  order and never inside a character, and keys you type meanwhile wait behind it. If the
+  connection stops a paste part way, rein tells you, and a program in paste mode is told the paste
+  ended so it does not treat later keys as pasted text. The phone's Paste key now pastes the way
+  the desktop does.
+- **Mouse clicks reach older terminal programs.** Programs such as htop and mc that use the classic
+  mouse encoding now get every click and wheel turn.
 - **Agents stop when the daemon dies.** If rein crashes, is killed or is force-quit with the
   desktop app on macOS or Linux, the agents it started stop within seconds instead of running on,
   and a restarted rein ends any that are left before it continues their conversations, so two
