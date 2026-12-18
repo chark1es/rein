@@ -233,7 +233,7 @@ pub fn branch_and_linked(workspace: &Path) -> (Option<String>, bool) {
 /// Bounded (ADR-125): git runs as its own process tree with an empty stdin
 /// and no optional locks, and a call that outlives the observation deadline
 /// is ended with everything it started and reads as no answer.
-fn run_git(workspace: &Path, args: &[&str]) -> Option<Vec<u8>> {
+pub(super) fn run_git(workspace: &Path, args: &[&str]) -> Option<Vec<u8>> {
     run_git_within(
         workspace,
         args,

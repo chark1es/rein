@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use super::line_count::count_lines;
 use super::paths::{FsError, ResolveMode, normalize_relative, relative_of, resolve_inside};
-use super::text;
+use super::{checkpoint, text};
 
 /// One captured file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +59,10 @@ pub struct SnapshotEntry {
     /// later than the checkpoint that opened the turn.
     #[serde(default)]
     pub pre_turn: bool,
+    /// Only true for an unambiguous lookup in the complete checkpoint.
+    /// Older first-observation captures are useful for display only.
+    #[serde(default)]
+    pub authoritative: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -80,6 +84,9 @@ struct Manifest {
     /// than restore a partial set. Missing therefore means incomplete.
     #[serde(default)]
     checkpoint_complete: bool,
+    /// Recorded only by daemons that bind the checkpoint to a canonical root.
+    #[serde(default)]
+    checkpoint_prefix: Option<String>,
     /// Repository-relative paths git ignored when the checkpoint was taken.
     ///
     /// The checkpoint tree cannot see them, so their absence from the tree does
@@ -293,7 +300,7 @@ impl SnapshotStore {
     /// Records the current bytes of `paths` for one turn.
     ///
     /// Paths already captured for the turn are left alone: the first
-    /// observation is the pre-turn state. Returns the number of new entries.
+    /// observation selects the path, the checkpoint supplies its base. Returns the number of new entries.
     pub fn capture(
         &self,
         workspace: &Path,
@@ -301,6 +308,10 @@ impl SnapshotStore {
         turn_id: &TurnId,
         paths: &[String],
     ) -> Result<usize, FsError> {
+        let canonical = workspace
+            .canonicalize()
+            .map_err(|error| FsError::Io(error.to_string()))?;
+        let workspace = canonical.as_path();
         let manifest_path = self.manifest_path(thread_id, turn_id)?;
         let mut manifest = self
             .load_manifest(&manifest_path)
@@ -311,6 +322,7 @@ impl SnapshotStore {
                 captured_at: Utc::now(),
                 checkpoint: None,
                 checkpoint_complete: false,
+                checkpoint_prefix: None,
                 ignored: Vec::new(),
                 checkpoint_reason: None,
                 files: BTreeMap::new(),
@@ -328,10 +340,32 @@ impl SnapshotStore {
             if manifest.files.contains_key(&rel) {
                 continue;
             }
-            manifest.files.insert(
-                rel.clone(),
-                self.capture_one(workspace, &rel, turn_started)?,
-            );
+            let mut entry = self.capture_one(workspace, &rel, turn_started)?;
+            if !entry.skipped
+                && let Some(tree) = manifest.checkpoint.as_deref()
+                && let Some(prefix) = manifest.checkpoint_prefix.as_deref()
+                && manifest.checkpoint_complete
+                && Path::new(&manifest.workspace) == workspace
+                && let Some(base) = checkpoint::lookup(
+                    workspace,
+                    tree,
+                    prefix,
+                    &manifest.ignored,
+                    &rel,
+                    MAX_SNAPSHOT_BYTES,
+                )
+            {
+                entry.authoritative = true;
+                entry.pre_turn = true;
+                entry.existed = base.is_some();
+                entry.size_bytes = base.as_ref().map_or(0, |bytes| bytes.len() as u64);
+                entry.blob = base
+                    .as_deref()
+                    .map(|bytes| self.store_blob(bytes))
+                    .transpose()?;
+                entry.etag.clone_from(&entry.blob);
+            }
+            manifest.files.insert(rel, entry);
             added += 1;
         }
         if added > 0 {
@@ -351,22 +385,32 @@ impl SnapshotStore {
         rel: &str,
         turn_started: DateTime<Utc>,
     ) -> Result<SnapshotEntry, FsError> {
-        let absolute = resolve_inside(workspace, rel, ResolveMode::Existing);
-        let Ok(path) = absolute else {
-            // A path that does not exist yet is a file the turn is about to
-            // create; record its absence explicitly so the diff base is "".
-            return Ok(SnapshotEntry {
-                path: rel.to_owned(),
-                existed: false,
-                blob: None,
-                etag: None,
-                size_bytes: 0,
-                skipped: false,
-                mode: None,
-                pre_turn: true,
-            });
+        let unavailable = |missing: bool| SnapshotEntry {
+            path: rel.to_owned(),
+            existed: !missing,
+            blob: None,
+            etag: None,
+            size_bytes: 0,
+            skipped: !missing,
+            mode: None,
+            pre_turn: false,
+            authoritative: false,
         };
-        let metadata = fs::metadata(&path).map_err(|error| FsError::Io(error.to_string()))?;
+        let Ok(None) = super::first_symlink(workspace, rel) else {
+            return Ok(unavailable(false));
+        };
+        let path = workspace.join(normalize_relative(rel)?);
+        let metadata = match fs::symlink_metadata(&path) {
+            Err(error) => return Ok(unavailable(error.kind() == std::io::ErrorKind::NotFound)),
+            Ok(meta) if meta.is_file() => meta,
+            Ok(_) => return Ok(unavailable(false)),
+        };
+        let Ok(path) = resolve_inside(workspace, rel, ResolveMode::Existing) else {
+            return Ok(unavailable(false));
+        };
+        if checkpoint::identity(&relative_of(workspace, &path)) != checkpoint::identity(rel) {
+            return Ok(unavailable(false));
+        }
         let pre_turn = metadata
             .modified()
             .map(DateTime::<Utc>::from)
@@ -382,9 +426,12 @@ impl SnapshotStore {
                 skipped: true,
                 mode,
                 pre_turn,
+                authoritative: false,
             });
         }
-        let bytes = fs::read(&path).map_err(|error| FsError::Io(error.to_string()))?;
+        let Ok(bytes) = fs::read(&path) else {
+            return Ok(unavailable(false));
+        };
         let etag = text::etag(&bytes);
         self.write_blob(&etag, &bytes)?;
         Ok(SnapshotEntry {
@@ -396,6 +443,7 @@ impl SnapshotStore {
             skipped: false,
             mode,
             pre_turn,
+            authoritative: false,
         })
     }
 
@@ -421,25 +469,69 @@ impl SnapshotStore {
             .find(|entry| entry.path == rel)
     }
 
+    // Check the binding again when presenting a list, diff or applying a
+    // mutation. A workspace alias may now lead to a different checkout.
+    pub(super) fn review_entries(
+        &self,
+        root: &Path,
+        thread: &ThreadId,
+        turn: &TurnId,
+    ) -> Vec<SnapshotEntry> {
+        let Some(manifest) = self
+            .manifest_path(thread, turn)
+            .ok()
+            .and_then(|path| self.load_manifest(&path))
+        else {
+            return Vec::new();
+        };
+        let trusted = manifest.checkpoint_complete
+            && manifest.checkpoint.is_some()
+            && manifest.checkpoint_prefix.is_some()
+            && Path::new(&manifest.workspace) == root
+            && manifest.thread_id == thread.as_str()
+            && manifest.turn_id == turn.as_str();
+        let mut seen = HashSet::new();
+        let mut aliases = HashSet::new();
+        for path in manifest.files.keys() {
+            let key = checkpoint::identity(path);
+            if !seen.insert(key.clone()) {
+                aliases.insert(key);
+            }
+        }
+        manifest
+            .files
+            .into_iter()
+            .map(|(key, mut entry)| {
+                entry.authoritative &=
+                    trusted && key == entry.path && !aliases.contains(&checkpoint::identity(&key));
+                entry
+            })
+            .collect()
+    }
+
     /// The files one turn changed, compared with the current working tree.
-    ///
-    /// Uses the first observation of each path as the pre-turn base, so the
-    /// result stays stable across turns that start from a dirty tree. A path
-    /// whose content is unchanged since capture is omitted.
     pub fn turn_changes(
         &self,
         workspace: &Path,
         thread_id: &ThreadId,
         turn_id: &TurnId,
     ) -> FsTurnChanges {
-        let entries = self.entries(thread_id, turn_id);
+        let canonical = workspace.canonicalize().ok();
+        let workspace = canonical.as_deref().unwrap_or(workspace);
+        let entries = canonical
+            .as_deref()
+            .map(|root| self.review_entries(root, thread_id, turn_id))
+            .unwrap_or_default();
         let complete = self.checkpoint(thread_id, turn_id).is_some();
         let mut files = Vec::new();
         for entry in &entries {
             // Reading the current bytes must not follow a symlink out of the
             // workspace. A path that now escapes is skipped, never reported.
             let current = match resolve_inside(workspace, &entry.path, ResolveMode::Existing) {
-                Ok(path) => fs::read(path).ok(),
+                Ok(path) => match fs::read(path) {
+                    Ok(bytes) => Some(bytes),
+                    Err(_) => continue,
+                },
                 Err(FsError::NotFound(_)) => None,
                 Err(_) => continue,
             };
@@ -463,7 +555,9 @@ impl SnapshotStore {
                 after_etag: current.as_deref().map(text::etag),
                 // Only a recorded absence proves the turn created the file;
                 // a file too large to keep, or a blob since lost, is unknown.
-                baseline: Some(if !entry.existed {
+                baseline: Some(if !entry.authoritative {
+                    DiffBaseline::Unavailable
+                } else if !entry.existed {
                     DiffBaseline::Absent
                 } else if before.is_some() {
                     DiffBaseline::Present
@@ -527,9 +621,28 @@ impl SnapshotStore {
                 captured_at: Utc::now(),
                 checkpoint: None,
                 checkpoint_complete: false,
+                checkpoint_prefix: None,
                 ignored: Vec::new(),
                 checkpoint_reason: None,
                 files: BTreeMap::new(),
+            });
+        let root = workspace
+            .canonicalize()
+            .map_err(|error| FsError::Io(error.to_string()))?;
+        manifest.workspace = root
+            .to_str()
+            .ok_or_else(|| FsError::Invalid("workspace is not UTF-8".into()))?
+            .to_owned();
+        manifest.checkpoint_prefix = super::git::repository_root(&root)
+            .and_then(|repo| repo.canonicalize().ok())
+            .and_then(|repo| root.strip_prefix(repo).ok())
+            .and_then(Path::to_str)
+            .map(|prefix| {
+                if prefix.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}/", prefix.replace('\\', "/"))
+                }
             });
         manifest.checkpoint = Some(commit.to_owned());
         // The capture stages the whole worktree in git, untracked files
@@ -567,6 +680,7 @@ impl SnapshotStore {
                 captured_at: Utc::now(),
                 checkpoint: None,
                 checkpoint_complete: false,
+                checkpoint_prefix: None,
                 ignored: Vec::new(),
                 checkpoint_reason: None,
                 files: BTreeMap::new(),

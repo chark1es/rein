@@ -628,6 +628,150 @@ fn a_delete_with_an_etag_refuses_a_directory() {
     assert!(fixture.workspace.join("src/inner/a.rs").exists());
 }
 
+fn checkpoint(fixture: &Fixture, thread: &ThreadId, turn: &TurnId, ignored: &[String]) {
+    git(&fixture.workspace, &["add", "-A"]);
+    let output = Command::new("git")
+        .current_dir(&fixture.workspace)
+        .arg("write-tree")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    fixture
+        .service
+        .snapshots()
+        .record_checkpoint(
+            &fixture.workspace,
+            thread,
+            turn,
+            String::from_utf8_lossy(&output.stdout).trim(),
+            ignored,
+        )
+        .unwrap();
+}
+
+#[test]
+fn checkpoint_beats_mid_turn_absence_case_alias_and_ignored_paths() {
+    let fixture = Fixture::new();
+    fixture.write("foo.ts", "original");
+    fixture.write(".gitignore", "ignored/\n");
+    fixture.write("ignored/keep", "ignored");
+    git_repo(&fixture);
+    let thread = ThreadId::new("th_check");
+    let turn = TurnId::new("turn_check");
+    checkpoint(&fixture, &thread, &turn, &["ignored/".into()]);
+    fs::rename(
+        fixture.workspace.join("foo.ts"),
+        fixture.workspace.join("aside"),
+    )
+    .unwrap();
+    let store = fixture.service.snapshots();
+    store
+        .capture(
+            &fixture.workspace,
+            &thread,
+            &turn,
+            &["foo.ts".into(), "ignored/keep".into()],
+        )
+        .unwrap();
+    fixture.write("foo.ts", "mid");
+    store
+        .capture(&fixture.workspace, &thread, &turn, &["Foo.ts".into()])
+        .unwrap();
+    fixture.write("Foo.ts", "after");
+    fixture.write("ignored/keep", "changed");
+    let changes = fixture
+        .service
+        .turn_changes(fixture.workspace(), &thread, &turn)
+        .unwrap();
+    assert!(
+        changes
+            .files
+            .iter()
+            .all(|f| f.baseline != Some(DiffBaseline::Absent))
+    );
+    let diff = fixture
+        .service
+        .diff(
+            fixture.workspace(),
+            "foo.ts",
+            &DiffAgainst::AgentTurn {
+                thread_id: thread,
+                turn_id: turn,
+            },
+        )
+        .unwrap();
+    assert_eq!(diff.before.as_deref(), Some("original"));
+    assert_eq!(
+        changes
+            .files
+            .iter()
+            .find(|f| f.path == "ignored/keep")
+            .unwrap()
+            .baseline,
+        Some(DiffBaseline::Unavailable)
+    );
+}
+
+#[test]
+fn no_checkpoint_or_failed_resolution_never_proves_creation() {
+    let fixture = Fixture::new();
+    fixture.write("file", "bytes");
+    git_repo(&fixture);
+    let thread = ThreadId::new("th_legacy");
+    let turn = TurnId::new("turn_legacy");
+    let store = fixture.service.snapshots();
+    store
+        .capture(&fixture.workspace, &thread, &turn, &["new".into()])
+        .unwrap();
+    fixture.write("new", "bytes");
+    assert_eq!(
+        store.turn_changes(&fixture.workspace, &thread, &turn).files[0].baseline,
+        Some(DiffBaseline::Unavailable)
+    );
+    let turn = TurnId::new("turn_error");
+    checkpoint(&fixture, &thread, &turn, &[]);
+    store
+        .capture(&fixture.workspace, &thread, &turn, &["file/child".into()])
+        .unwrap();
+    fs::rename(
+        fixture.workspace.join("file"),
+        fixture.workspace.join("elsewhere"),
+    )
+    .unwrap();
+    fixture.write("file/child", "keep");
+    assert_eq!(
+        store.turn_changes(&fixture.workspace, &thread, &turn).files[0].baseline,
+        Some(DiffBaseline::Unavailable)
+    );
+}
+
+#[test]
+fn checkpoint_root_is_canonical_even_for_a_project_alias() {
+    let fixture = Fixture::new();
+    fixture.write("tracked", "original");
+    git_repo(&fixture);
+    let thread = ThreadId::new("th_alias");
+    let turn = TurnId::new("turn_alias");
+    checkpoint(&fixture, &thread, &turn, &[]);
+    #[cfg(unix)]
+    let root = {
+        let link = fixture.dir.path().join("alias");
+        std::os::unix::fs::symlink(&fixture.workspace, &link).unwrap();
+        link
+    };
+    #[cfg(windows)]
+    let root = PathBuf::from(fixture.workspace().trim_start_matches(r"\\?\"));
+    let store = fixture.service.snapshots();
+    store
+        .capture(&root, &thread, &turn, &["tracked".into()])
+        .unwrap();
+    fixture.write("tracked", "edited");
+    assert_eq!(
+        store.turn_changes(&root, &thread, &turn).files[0].baseline,
+        Some(DiffBaseline::Present)
+    );
+}
+
 /// Two turns of one thread: turn 1 creates `foo.ts` (never committed), turn 2
 /// edits it. Returns the thread and both turn ids.
 fn two_turn_fixture(fixture: &Fixture) -> (ThreadId, TurnId, TurnId) {
@@ -637,10 +781,12 @@ fn two_turn_fixture(fixture: &Fixture) -> (ThreadId, TurnId, TurnId) {
     let first = TurnId::new("turn_1");
     let second = TurnId::new("turn_2");
     let snapshots = fixture.service.snapshots();
+    checkpoint(fixture, &thread, &first, &[]);
     snapshots
         .capture(&fixture.workspace, &thread, &first, &["foo.ts".to_owned()])
         .expect("capture turn 1");
     fixture.write("foo.ts", "turn 1\n");
+    checkpoint(fixture, &thread, &second, &[]);
     snapshots
         .capture(&fixture.workspace, &thread, &second, &["foo.ts".to_owned()])
         .expect("capture turn 2");
@@ -756,6 +902,8 @@ fn a_turn_list_only_calls_a_recorded_absence_a_creation() {
     fixture.write("data/big.txt", &big);
     let thread = ThreadId::new("th_oversized");
     let turn = TurnId::new("turn_1");
+    git_repo(&fixture);
+    checkpoint(&fixture, &thread, &turn, &[]);
     fixture
         .service
         .snapshots()
@@ -1196,4 +1344,119 @@ fn saving_a_file_deleted_mid_edit_reports_a_conflict_instead_of_recreating_it() 
         .write(fixture.workspace(), "gone.md", "mine\n", None, Some("test"))
         .expect("retry");
     assert!(retry.conflict.is_none());
+}
+
+#[test]
+fn daemon_rechecks_the_checkpoint_on_revert_writes_and_deletes() {
+    let fixture = Fixture::new();
+    let (thread, first, second) = two_turn_fixture(&fixture);
+    let created = DiffAgainst::AgentTurn {
+        thread_id: thread.clone(),
+        turn_id: first,
+    };
+    let edited = DiffAgainst::AgentTurn {
+        thread_id: thread,
+        turn_id: second,
+    };
+    let path = "foo.ts";
+    let shown = etag_of(&fixture, path);
+    let service = &fixture.service;
+    assert!(
+        service
+            .delete_checked(fixture.workspace(), path, Some(&shown), None, Some(&edited))
+            .is_err()
+    );
+    assert!(
+        service
+            .write_checked(
+                fixture.workspace(),
+                path,
+                "wrong",
+                Some(&shown),
+                None,
+                Some(&edited)
+            )
+            .is_err()
+    );
+    service
+        .write_checked(
+            fixture.workspace(),
+            path,
+            "turn 1\n",
+            Some(&shown),
+            None,
+            Some(&edited),
+        )
+        .unwrap();
+    let current = etag_of(&fixture, path);
+    service
+        .delete_checked(
+            fixture.workspace(),
+            path,
+            Some(&current),
+            None,
+            Some(&created),
+        )
+        .unwrap();
+    service
+        .write_checked(
+            fixture.workspace(),
+            path,
+            "turn 1\n",
+            None,
+            None,
+            Some(&edited),
+        )
+        .unwrap();
+    assert_eq!(etag_of(&fixture, path), current);
+}
+
+#[test]
+fn revert_writes_refuse_linked_files_folders_and_junctions() {
+    let fixture = Fixture::new();
+    fixture.write("keep", "untouched");
+    fixture.write("real/file", "untouched");
+    let root = &fixture.workspace;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("keep"), root.join("link")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("folder")).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        assert!(
+            Command::new("cmd")
+                .current_dir(root)
+                .args(["/C", "mklink", "/J", "folder", "real"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        // File symlinks need Developer Mode or elevation. A junction does not.
+        let _ = std::os::windows::fs::symlink_file(root.join("keep"), root.join("link"));
+    }
+    let against = DiffAgainst::AgentTurn {
+        thread_id: ThreadId::new("th"),
+        turn_id: TurnId::new("turn"),
+    };
+    for path in ["link", "folder/file", "folder/new"] {
+        if path == "link" && !root.join(path).exists() {
+            continue;
+        }
+        let error = fixture
+            .service
+            .write_checked(
+                fixture.workspace(),
+                path,
+                "old",
+                Some(&etag_of(&fixture, "keep")),
+                None,
+                Some(&against),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("is a link"), "{error}");
+    }
+    assert_eq!(fs::read(root.join("keep")).unwrap(), b"untouched");
+    assert_eq!(fs::read(root.join("real/file")).unwrap(), b"untouched");
+    assert!(!root.join("real/new").exists());
 }

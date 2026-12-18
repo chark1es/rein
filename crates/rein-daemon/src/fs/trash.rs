@@ -44,6 +44,15 @@ impl TrashStore {
         workspace: &Path,
         target: &Path,
     ) -> Result<FsDeleteResult, FsError> {
+        self.move_checked(workspace, target, None)
+    }
+
+    pub(super) fn move_checked(
+        &self,
+        workspace: &Path,
+        target: &Path,
+        version: Option<&super::guard::FileVersion>,
+    ) -> Result<FsDeleteResult, FsError> {
         let rel = relative_of(workspace, target);
         if rel.is_empty() {
             return Err(FsError::Forbidden(
@@ -71,7 +80,7 @@ impl TrashStore {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "entry".into());
         let payload = folder.join("payload");
-        fs::rename(target, &payload).map_err(|error| FsError::Io(error.to_string()))?;
+
         let meta = TrashMeta {
             original_path: rel.clone(),
             workspace: workspace.display().to_string(),
@@ -82,6 +91,32 @@ impl TrashStore {
             serde_json::to_vec_pretty(&meta).map_err(|error| FsError::Io(error.to_string()))?;
         fs::write(folder.join("meta.json"), json)
             .map_err(|error| FsError::Io(error.to_string()))?;
+
+        if let Some(version) = version {
+            super::guard::direct(workspace, &rel)?;
+            if !version.matches(target) {
+                return Err(FsError::Conflict(format!(
+                    "{rel:?} changed during review. Reload and try again."
+                )));
+            }
+        }
+        fs::rename(target, &payload).map_err(|error| FsError::Io(error.to_string()))?;
+        // Check the entry actually moved, covering even a swap between the
+        // last metadata check and rename. A hard link never clobbers a save.
+        if version.is_some_and(|version| !version.matches(&payload)) {
+            if super::guard::direct(workspace, &rel).is_ok()
+                && fs::hard_link(&payload, target).is_ok()
+            {
+                let _ = fs::remove_file(&payload);
+                return Err(FsError::Conflict(format!(
+                    "{rel:?} changed during deletion and was restored. Reload and try again."
+                )));
+            }
+            return Err(FsError::Conflict(format!(
+                "{rel:?} changed during deletion. Its contents are preserved at {}.",
+                payload.display()
+            )));
+        }
 
         Ok(FsDeleteResult {
             path: rel,

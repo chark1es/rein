@@ -900,6 +900,11 @@ pub enum ClientRequest {
         content: String,
         /// Etag the edit was based on; `None` writes only when the file is new.
         base_etag: Option<String>,
+        /// The selected turn for a checkpoint-backed Revert (ADR-222).
+        /// Send only with hello.guarded_revert.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        revert: Option<crate::DiffAgainst>,
     },
     /// Create an empty file or a directory.
     FsCreate {
@@ -938,6 +943,11 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         base_etag: Option<String>,
+        /// The selected turn for a checkpoint-backed Revert (ADR-222).
+        /// Send only with hello.guarded_revert.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        revert: Option<crate::DiffAgainst>,
     },
     /// Restore a previously deleted path from the trash directory.
     FsRestore {
@@ -3671,6 +3681,7 @@ mod tests {
                     workspace: "/w".into(),
                     path: "a".into(),
                     base_etag: None,
+                    revert: None,
                 },
                 Files,
             ),
@@ -4552,6 +4563,7 @@ mod tests {
             workspace: "/w".into(),
             path: "a.ts".into(),
             base_etag: Some("etag-1".into()),
+            revert: None,
         };
         let value = serde_json::to_value(&guarded).unwrap();
         assert_eq!(value["base_etag"], "etag-1");
