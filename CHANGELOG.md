@@ -74,6 +74,42 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A computer whose clock drifted still connects.** rein-connect only accepts a request signed
+  within a minute of its own clock, so a WSL distribution after the Windows host slept, or a
+  dual-boot PC keeping local time, could stay offline for good. The daemon now learns
+  rein-connect's time from its answers and signs with it, retrying a refused request once at once
+  instead of again with the same wrong clock. rein-connect's refusal says how far off the clock is.
+- **A token refresh that its caller stopped waiting for still finishes.** rein-connect replaces
+  the refresh token on every refresh; a check that gave up after 8 s, or a daemon stopping, could
+  drop the new one and sign the computer out about 30 s later. The refresh now runs and saves on
+  its own, and a stopping daemon waits up to 2 s for it while it shuts everything else down.
+- **Pairing links skip a proxy's TUN address.** With Clash, Surge or sing-box in TUN mode, the
+  computer's `198.18.x.x` fake-IP address was offered first, so a phone tried a dead address
+  before the real one. It is no longer advertised.
+- **Devices stay listed when a tool fails for a moment.** If `adb` or `xcrun simctl` fails or
+  times out, the Device tab keeps that tool's last devices beside the error, and taps on a running
+  device keep working. An emulator kept this way is first asked which AVD it runs before rein stops
+  it or sends it input, since another emulator may have taken its serial, and an emulator or
+  Simulator you stopped is not shown running again.
+- **Threads keep updating after a bad event or a failed listener.** The app repairs the affected
+  thread and keeps the other updates. If the encrypted link still answers, the app gives a busy
+  computer up to a minute before retrying. Relay-only connections wait for a sleeping computer
+  to come back online and keep retrying through a relay restart.
+- **Desktop and browser alerts catch up after a disconnect.** A finished turn or pending approval
+  you missed can notify once when the computer reconnects, even if the previous turn was also
+  waiting for approval. This includes a subagent still waiting after the parent turn ended.
+  If the app cannot tell why a turn ended, it leaves the reason out.
+  Streaming text and terminal output also leave the sidebar alone.
+- **The IDE never saves the wrong text after Undo.** Each editor tab has its own undo history,
+  and opening a file, a reload after an agent's edit, or **Take theirs** is no longer an undo step.
+  Before, Undo could put another tab's file, an empty buffer or your older text into the tab, and
+  Save then wrote it to disk with no conflict prompt. This also holds when the agent's file has the
+  same text as yours. Opening a search hit in a tab with unsaved edits now keeps the edits instead
+  of reading the file again.
+- **Files keep their line endings in the IDE.** A CRLF file no longer shows as unsaved as soon as
+  it opens, saving it keeps CRLF instead of rewriting every line as LF (even after you save it down
+  to one line and undo that), and an agent's edits to it reload into the open tab again. A file
+  with mixed endings is saved byte for byte until you change it.
 - **Windows CI no longer fails at random on the resource-limit tests.** The CPU cap test
   measured the worker's whole life, including the burst Windows allows a new job before it
   enforces the cap, so it sometimes read 0.34 cores for a 0.25-core cap. It now measures a
