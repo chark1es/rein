@@ -446,7 +446,7 @@ impl DaemonBuilder {
             None => Arc::new(
                 SqliteJournal::connect(self.config.event_db_path())
                     .await
-                    .map_err(|error| anyhow::anyhow!("open event journal: {error}"))?,
+                    .map_err(journal_open_error)?,
             ),
         };
         // Guest links share the journal database, so take its pool before the
@@ -1014,17 +1014,32 @@ impl DaemonBuilder {
             .find(|summary| summary.host_id == hosts.local_id())
             .map(|summary| summary.name)
             .unwrap_or_default();
-        let memory = Arc::new(
-            crate::memory::MemoryService::open(
-                &self.config.data_dir,
-                Arc::clone(&manager),
-                Some(Arc::clone(&projects)),
-                hosts.local_id().clone(),
-                host_label,
-            )
-            .await
-            .map_err(|error| anyhow::anyhow!("open memory: {error}"))?,
-        );
+        let memory = match crate::memory::MemoryService::open(
+            &self.config.data_dir,
+            Arc::clone(&manager),
+            Some(Arc::clone(&projects)),
+            hosts.local_id().clone(),
+            host_label,
+        )
+        .await
+        {
+            Ok(memory) => Arc::new(memory),
+            Err(error) => {
+                // A newer rein's migration is a typed reason the desktop app
+                // shows, not a crash to restart (ADR-220).
+                let path = self.config.data_dir.join(crate::memory::DB_FILE);
+                let known = rein_memory::store::migration_versions();
+                return Err(
+                    match crate::data_compat::newer_applied(&path, &known).await {
+                        Some(version) => anyhow::Error::new(crate::data_compat::NewerData {
+                            store: "Memory (memory.db)",
+                            version,
+                        }),
+                        None => anyhow::anyhow!("open memory: {error}"),
+                    },
+                );
+            }
+        };
         manager
             .set_memory_source(Arc::clone(&memory) as Arc<dyn crate::memory::MemoryContextSource>);
         mcp.hub()
@@ -2616,6 +2631,19 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         std::process::exit(crate::service::RESTART_EXIT_CODE);
     }
     Ok(())
+}
+
+/// The daemon's error for a journal that did not open: typed when a newer
+/// rein wrote it (ADR-220), so `reind` exits with the code the desktop app
+/// does not restart.
+pub(crate) fn journal_open_error(error: crate::journal::JournalError) -> anyhow::Error {
+    match crate::data_compat::missing_migration(&error) {
+        Some(version) => anyhow::Error::new(crate::data_compat::NewerData {
+            store: "The event journal (events.db)",
+            version,
+        }),
+        None => anyhow::anyhow!("open event journal: {error}"),
+    }
 }
 
 /// The stop signal as `serve` follows it, from before the daemon serves.

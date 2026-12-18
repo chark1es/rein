@@ -49,6 +49,7 @@ pub(crate) mod coalesce;
 pub mod computer_name;
 pub mod config;
 pub mod daemon;
+pub mod data_compat;
 pub mod devices;
 pub mod doctor;
 pub mod forge;

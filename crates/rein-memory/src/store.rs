@@ -542,6 +542,12 @@ fn decode_cursor(cursor: &str) -> Result<(i64, String, String), MemoryError> {
     Ok((pinned, updated.to_owned(), id.to_owned()))
 }
 
+/// The versions of every migration this build knows. A store that has one
+/// applied that is not listed was written by a newer rein.
+pub fn migration_versions() -> Vec<i64> {
+    MIGRATOR.iter().map(|migration| migration.version).collect()
+}
+
 impl MemoryStore {
     /// Opens (or creates) `memory.db` and applies migrations.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, MemoryError> {

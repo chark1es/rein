@@ -769,5 +769,9 @@
     "open": "Open Settings → Harnesses",
     "stillOutdated": "{{harness}} still needs an update",
     "lost": "Lost track of {{harness}}"
+  },
+  "localDaemon": {
+    "newerDataTitle": "rein can’t start on this computer",
+    "newerDataBody": "Its data was saved by a newer version of rein. Install that version or a newer one again, then reopen rein."
   }
 }
