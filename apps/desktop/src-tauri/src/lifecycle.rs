@@ -354,12 +354,11 @@ impl SpawnAttempts {
     /// `running`: a sidecar this shell started is still alive (perhaps still
     /// starting up), so another must not start beside it.
     pub fn begin(&mut self, now: Instant, running: bool) -> bool {
-        if running {
+        if running || self.blocked {
             return false;
         }
-        match self.next_at() {
-            Some(at) if at <= now => {}
-            _ => return false,
+        if self.due_at().is_some_and(|at| at > now) {
+            return false;
         }
         self.streak = self.streak.saturating_add(1);
         self.last = Some(now);
@@ -380,9 +379,12 @@ impl SpawnAttempts {
         if self.blocked {
             return None;
         }
-        let Some(last) = self.last else {
-            return Some(Instant::now());
-        };
+        Some(self.due_at().unwrap_or_else(Instant::now))
+    }
+
+    /// When the next start is due after the latest one; `None` before any.
+    fn due_at(&self) -> Option<Instant> {
+        let last = self.last?;
         let backoff = if self.streak == 0 {
             Duration::ZERO
         } else {
