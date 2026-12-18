@@ -639,15 +639,10 @@ impl CodexSession {
     /// `workspace` (project layers included), or `None` when it sets none or
     /// the read fails or is slow.
     async fn read_configured_effort(&mut self, workspace: &Path) -> Option<String> {
-        let read = tokio::time::timeout(
-            CONFIG_READ_TIMEOUT,
-            self.request("config/read", json!({ "cwd": workspace.to_string_lossy() })),
-        )
-        .await;
-        match read {
-            Ok(Ok(result)) => crate::models::codex_config_effort(&result),
-            _ => None,
-        }
+        self.request("config/read", json!({ "cwd": workspace.to_string_lossy() }))
+            .await
+            .ok()
+            .and_then(|result| crate::models::codex_config_effort(&result))
     }
 
     /// Reads `model/list` and records what the current model supports.
@@ -688,38 +683,53 @@ impl CodexSession {
         }
 
         let frame = json!({ "id": id, "method": method, "params": params });
-        if let Err(error) = self.write_frame(frame).await {
-            lock(&self.transport.pending).remove(&key);
-            if self.transport.health.is_closed() {
-                return Err(HarnessError::NotSent {
-                    harness: self.kind,
-                    message: self.transport.detail().await,
-                });
+        let budget = match method {
+            "config/read" => CONFIG_READ_TIMEOUT,
+            "model/list" => MODEL_LIST_TIMEOUT,
+            _ => REQUEST_TIMEOUT,
+        };
+        // Include waiting for space in a stalled writer in the deadline.
+        let reply = tokio::time::timeout(budget, async {
+            if let Err(error) = self.write_frame(frame).await {
+                if self.transport.health.is_closed() {
+                    return Err(HarnessError::NotSent {
+                        harness: self.kind,
+                        message: self.transport.detail().await,
+                    });
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
-
-        match tokio::time::timeout(REQUEST_TIMEOUT, receiver).await {
-            Ok(Ok(Ok(value))) => Ok(value),
-            Ok(Ok(Err((Some(-32601), _)))) if method == "thread/inject_items" => {
-                Err(HarnessError::Unsupported {
+            match receiver.await {
+                Ok(Ok(value)) => Ok(value),
+                Ok(Err((Some(-32601), _))) if method == "thread/inject_items" => {
+                    Err(HarnessError::Unsupported {
+                        harness: self.kind,
+                        feature: method.into(),
+                    })
+                }
+                Ok(Err((_, message))) => Err(HarnessError::Protocol {
                     harness: self.kind,
-                    feature: method.into(),
-                })
+                    message: format!("codex {method} failed: {message}"),
+                }),
+                Err(_) => Err(HarnessError::Transport {
+                    harness: self.kind,
+                    message: format!("codex {method}: {}", self.transport.detail().await),
+                }),
             }
-            Ok(Ok(Err((_, message)))) => Err(HarnessError::Protocol {
-                harness: self.kind,
-                message: format!("codex {method} failed: {message}"),
-            }),
-            Ok(Err(_)) => Err(HarnessError::Transport {
-                harness: self.kind,
-                message: format!("codex {method}: {}", self.transport.detail().await),
-            }),
+        })
+        .await;
+        lock(&self.transport.pending).remove(&key);
+        match reply {
+            Ok(result) => result,
             Err(_) => {
-                lock(&self.transport.pending).remove(&key);
+                let message = format!("codex {method} timed out after {} s", budget.as_secs());
+                if matches!(method, "initialize" | "turn/start") || method.starts_with("thread/") {
+                    self.transport
+                        .close(TransportCloseKind::Read, message.clone());
+                }
                 Err(HarnessError::Transport {
                     harness: self.kind,
-                    message: format!("codex {method} timed out"),
+                    message,
                 })
             }
         }
@@ -1766,6 +1776,7 @@ fn entry_offers_fast(entry: &Value) -> bool {
 }
 
 /// How long the session's best-effort `config/read` may take.
+const MODEL_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const CONFIG_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The level a turn with no level of its own must name, if any.
@@ -2136,6 +2147,41 @@ mod tests {
         assert!(lock(&approvals).is_empty());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_catalogue_is_optional_and_releases_the_pending_entry() {
+        let mut session = closed_session();
+        let (tx, _rx) = mpsc::channel(1);
+        session.stdin_tx = Some(tx);
+        let start = tokio::time::Instant::now();
+        session.refresh_catalog().await;
+        assert!(start.elapsed() <= std::time::Duration::from_secs(11));
+        assert!(!session.is_closed());
+        assert!(lock(&session.transport.pending).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn critical_startup_timeouts_are_terminal() {
+        for method in [
+            "initialize",
+            "thread/start",
+            "thread/resume",
+            "thread/fork",
+            "thread/revert",
+        ] {
+            let mut session = closed_session();
+            let (tx, _rx) = mpsc::channel(1);
+            session.stdin_tx = Some(tx);
+            assert!(matches!(
+                session.request(method, json!({})).await,
+                Err(HarnessError::Transport { .. })
+            ));
+            assert!(session.is_closed(), "{method}");
+            assert!(matches!(
+                session.request(method, json!({})).await,
+                Err(HarnessError::NotSent { .. })
+            ));
+        }
+    }
     /// A session whose writer channel is already gone.
     fn closed_session() -> CodexSession {
         CodexSession {

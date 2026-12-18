@@ -153,3 +153,23 @@ async fn a_closed_stdin_wakes_the_next_request() {
         Some(TransportCloseKind::Write)
     );
 }
+
+#[tokio::test]
+async fn unanswered_turn_retires_the_session() {
+    let mut session = peer(":").await;
+    let mut events = session.events();
+    tokio::time::pause();
+    assert!(matches!(
+        session.send(input()).await,
+        Err(HarnessError::Transport { .. })
+    ));
+    tokio::time::resume();
+    assert!(session.is_closed());
+    assert!(matches!(
+        session.send(input()).await,
+        Err(HarnessError::NotSent { .. })
+    ));
+    assert!(
+        matches!(timeout(BOUND, events.next()).await.unwrap(),Some(HarnessEvent::TransportClosed {kind: TransportCloseKind::Read,message,..}) if message.contains("turn/start"))
+    );
+}
