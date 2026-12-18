@@ -23,6 +23,7 @@ rein-memory = { path = "crates/rein-memory" }
 rein-meter = { path = "crates/rein-meter" }
 rein-protocol = { path = "crates/rein-protocol" }
 rein-resources = { path = "crates/rein-resources" }
+rein-shell-env = { path = "crates/rein-shell-env" }
 rein-proxy = { path = "crates/rein-proxy" }
 rein-skills = { path = "crates/rein-skills" }
 rein-transport = { path = "crates/rein-transport" }
