@@ -88,14 +88,17 @@ use crate::{
 mod background;
 mod goal;
 mod limit;
+mod private_files;
 pub(crate) mod process;
 mod protocol;
+#[cfg(test)]
+mod session_reliability_tests;
 mod subagents;
 
 pub use limit::{LimitSignal, detect_limit, parse_reset_time};
 pub use process::StderrRing;
 pub use protocol::{
-    ClaudeStreamParser, ControlReply, TurnReport, parse_control_response, state_for_tool,
+    ApiRetry, ClaudeStreamParser, ControlReply, TurnReport, parse_control_response, state_for_tool,
     tool_paths, tool_summary,
 };
 
@@ -125,6 +128,37 @@ pub const ENV_ANTHROPIC_MODEL: &str = "ANTHROPIC_MODEL";
 pub const ENV_ANTHROPIC_SMALL_FAST_MODEL: &str = "ANTHROPIC_SMALL_FAST_MODEL";
 /// Enables `/model` discovery from the gateway's `/v1/models`.
 pub const ENV_GATEWAY_MODEL_DISCOVERY: &str = "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY";
+
+/// The CLI's switch for connecting MCP servers in the background.
+const ENV_MCP_NONBLOCKING: &str = "MCP_CONNECTION_NONBLOCKING";
+
+/// How many lines in a row that are not the protocol end a session.
+///
+/// A shim (mise, asdf, an npm wrapper) can print to stdout; such lines are
+/// logged and skipped. This many in a row means the CLI is not speaking the
+/// protocol at all, so the session is closed with one error (the Codex rule,
+/// t3code #52479).
+const STRAY_LINE_LIMIT: u32 = 100;
+
+/// The variable a resumed start sets so the CLI waits for rein's MCP server
+/// before its first request (t3code #34822), unless the person set it
+/// themselves.
+///
+/// Claude Code connects MCP servers in the background. On a resumed
+/// conversation its first request then finds every `rein` tool missing and
+/// tells the model they disconnected, and reconnected a request later. The
+/// wait is bounded by the CLI's own connect timeout; a fresh start keeps the
+/// CLI's default.
+fn resume_env(
+    spec: &SessionSpec,
+    inherited: impl Fn(&str) -> bool,
+) -> Option<(&'static str, &'static str)> {
+    let resuming = spec.resume_id.as_deref().is_some_and(|id| !id.is_empty());
+    (resuming
+        && !spec.env_overrides.contains_key(ENV_MCP_NONBLOCKING)
+        && !inherited(ENV_MCP_NONBLOCKING))
+    .then_some((ENV_MCP_NONBLOCKING, "0"))
+}
 
 const MCP_TIMEOUT_MS: u64 = 65 * 60 * 1000;
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
@@ -329,6 +363,8 @@ impl Harness for ClaudeCodeHarness {
                 "Claude Code was given rein's MCP endpoint without a token; rein's tools will be unavailable"
             );
         }
+        // Configs a crashed daemon left behind hold a live bearer token.
+        private_files::sweep_if_due();
         let mcp_config = spec
             .mcp_endpoint
             .as_deref()
@@ -380,6 +416,9 @@ impl Harness for ClaudeCodeHarness {
             }
         }
         command.env("CLAUDE_CODE_ENTRYPOINT", "rein");
+        if let Some((key, value)) = resume_env(&spec, |name| std::env::var_os(name).is_some()) {
+            command.env(key, value);
+        }
 
         let mut child =
             crate::agent_process::spawn(command).map_err(|error| HarnessError::Spawn {
@@ -414,9 +453,16 @@ impl Harness for ClaudeCodeHarness {
             interrupt_requested.clone(),
             events_tx.clone(),
             stdin_tx.downgrade(),
+            StrayClose {
+                pid,
+                shutting_down: shutting_down.clone(),
+            },
         );
         spawn_stderr_reader(stderr, stderr_ring.clone());
-        let writer = spawn_stdin_writer(stdin, stdin_rx, events_tx.clone());
+        // The writer only reports through the stream; it does not keep it
+        // open. The stream then ends once stdout closes and the process is
+        // reaped, so the daemon settles a turn whose CLI is gone.
+        let writer = spawn_stdin_writer(stdin, stdin_rx, events_tx.downgrade());
         let supervisor =
             spawn_supervisor(child, stderr_ring.clone(), shutting_down.clone(), events_tx);
 
@@ -535,6 +581,8 @@ struct SharedState {
     permission_mode: Option<String>,
     /// The CLI's permission mode as the parser last knew it.
     cli_mode: Option<String>,
+    /// The CLI's last `api_retry` in the running turn.
+    api_retry: Option<ApiRetry>,
 }
 
 impl SharedState {
@@ -555,6 +603,7 @@ impl SharedState {
             answered_permissions: Vec::new(),
             permission_mode: None,
             cli_mode: None,
+            api_retry: None,
         }
     }
 }
@@ -588,6 +637,13 @@ impl ClaudeCodeSession {
     /// Paths touched by `Edit`/`Write`/`MultiEdit` in this session.
     pub fn touched_paths(&self) -> Vec<String> {
         lock(&self.shared).touched_paths.clone()
+    }
+
+    /// The CLI's last `api_retry` in the running turn: it is retrying a
+    /// failed API request. Data for a stall watchdog; `None` once the turn's
+    /// result arrived.
+    pub fn last_api_retry(&self) -> Option<ApiRetry> {
+        lock(&self.shared).api_retry.clone()
     }
 
     /// The tail of the child's stderr, for error surfaces.
@@ -1034,12 +1090,22 @@ impl Drop for ClaudeCodeSession {
     }
 }
 
+/// What the reader needs to end a CLI that stopped speaking the protocol.
+struct StrayClose {
+    /// The CLI's process (group) id.
+    pid: u32,
+    /// Set before the CLI is ended, so its exit is not reported a second
+    /// time as a crash.
+    shutting_down: Arc<AtomicBool>,
+}
+
 fn spawn_stdout_reader(
     mut lines: crate::worker_lines::Lines<tokio::process::ChildStdout>,
     shared: Arc<Mutex<SharedState>>,
     interrupt_requested: Arc<AtomicBool>,
     events_tx: mpsc::Sender<HarnessEvent>,
     stdin: mpsc::WeakSender<Vec<u8>>,
+    stray: StrayClose,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut parser = ClaudeStreamParser::new();
@@ -1084,6 +1150,27 @@ fn spawn_stdout_reader(
             let echoes_before = parser.prompt_turns_started();
             let mut events = answered_events;
             events.extend(parser.push_line(&line));
+            if parser.stray_lines_in_a_row() >= STRAY_LINE_LIMIT {
+                tracing::warn!(
+                    target: "rein_harness::claude",
+                    lines = STRAY_LINE_LIMIT,
+                    "Claude stopped speaking its protocol; ending the session"
+                );
+                for event in events {
+                    let _ = events_tx.send(event).await;
+                }
+                let _ = events_tx
+                    .send(HarnessEvent::Error {
+                        message: format!(
+                            "Claude wrote {STRAY_LINE_LIMIT} lines in a row that are not its protocol, so rein ended the session. Something on this computer may print to Claude's output (a shell wrapper or shim)."
+                        ),
+                        retryable: false,
+                    })
+                    .await;
+                stray.shutting_down.store(true, Ordering::SeqCst);
+                signal_group(stray.pid, GroupSignal::Kill);
+                break 'read;
+            }
             // Answers the parser decided by itself (a file change in plan
             // mode) go straight back to the CLI.
             for answer in parser.take_auto_answers() {
@@ -1144,6 +1231,9 @@ fn spawn_stdout_reader(
                     state.touched_paths = parser.touched_paths().to_vec();
                 }
                 state.last_turn = parser.last_turn().cloned();
+                if state.api_retry.as_ref() != parser.last_api_retry() {
+                    state.api_retry = parser.last_api_retry().cloned();
+                }
                 let assistant = parser.last_assistant_uuid().map(str::to_string);
                 if assistant != state.last_assistant_uuid {
                     state.last_assistant_uuid = assistant.clone();
@@ -1250,26 +1340,31 @@ fn spawn_stderr_reader(
 fn spawn_stdin_writer(
     mut stdin: tokio::process::ChildStdin,
     mut frames: mpsc::Receiver<Vec<u8>>,
-    events_tx: mpsc::Sender<HarnessEvent>,
+    events_tx: mpsc::WeakSender<HarnessEvent>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        // A failure is reported only while the stream is still open: once
+        // it ended, the CLI is gone and the daemon already settled for it.
+        let report = |message: String| {
+            let events_tx = events_tx.upgrade();
+            async move {
+                if let Some(events_tx) = events_tx {
+                    let _ = events_tx
+                        .send(HarnessEvent::Error {
+                            message,
+                            retryable: false,
+                        })
+                        .await;
+                }
+            }
+        };
         while let Some(frame) = frames.recv().await {
             if let Err(error) = stdin.write_all(&frame).await {
-                let _ = events_tx
-                    .send(HarnessEvent::Error {
-                        message: format!("failed writing to claude stdin: {error}"),
-                        retryable: false,
-                    })
-                    .await;
+                report(format!("failed writing to claude stdin: {error}")).await;
                 break;
             }
             if let Err(error) = stdin.flush().await {
-                let _ = events_tx
-                    .send(HarnessEvent::Error {
-                        message: format!("failed flushing claude stdin: {error}"),
-                        retryable: false,
-                    })
-                    .await;
+                report(format!("failed flushing claude stdin: {error}")).await;
                 break;
             }
         }
@@ -1700,10 +1795,12 @@ fn write_mcp_config(
     }
     let body = json!({ "mcpServers": { "rein": server } });
 
+    // In rein's private folder, where a stale copy is swept: a crashed
+    // daemon never removes the file, and it holds a live bearer token.
     let mut file = tempfile::Builder::new()
-        .prefix("rein-claude-mcp-")
+        .prefix(private_files::MCP_PREFIX)
         .suffix(".json")
-        .tempfile()
+        .tempfile_in(private_files::private_dir())
         .map_err(|error| HarnessError::Spawn {
             harness: HarnessKind::ClaudeCode,
             message: format!("failed to create the MCP config temp file: {error}"),

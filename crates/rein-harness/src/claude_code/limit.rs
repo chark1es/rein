@@ -634,7 +634,10 @@ mod tests {
     fn parses_retry_after_seconds() {
         for (text, seconds) in [
             ("429 Too Many Requests; Retry-After: 120", 120),
-            (r#"{"error":{"type":"rate_limit_error"},"retry_after": 30}"#, 30),
+            (
+                r#"{"error":{"type":"rate_limit_error"},"retry_after": 30}"#,
+                30,
+            ),
             ("rate limited, retry after 2m", 120),
             ("retry-after=15", 15),
         ] {

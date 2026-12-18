@@ -1,0 +1,192 @@
+//! Session-level reliability: stray stdout lines, the resumed start's MCP
+//! wait, and where the MCP config with its bearer token lives.
+
+use super::*;
+
+fn spec(workspace: &Path, resume_id: Option<&str>) -> SessionSpec {
+    SessionSpec {
+        session_instructions: None,
+        prompt_suggestions: None,
+        effort_named: false,
+        workspace: workspace.to_path_buf(),
+        model: "claude-sonnet-5-5".into(),
+        runtime_mode: RuntimeMode::FullAccess,
+        reasoning_effort: None,
+        fast: false,
+        resume_id: resume_id.map(str::to_owned),
+        native_fork: false,
+        native_fork_turn: None,
+        mcp_endpoint: None,
+        env_overrides: BTreeMap::new(),
+        attachments: Vec::new(),
+        agent_id: None,
+        rewind: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MCP_CONNECTION_NONBLOCKING on resumed starts (t3code #34822)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_resumed_start_waits_for_rein_s_mcp_server() {
+    let workspace = std::env::temp_dir();
+    assert_eq!(
+        resume_env(&spec(&workspace, Some("sess-1")), |_| false),
+        Some((ENV_MCP_NONBLOCKING, "0"))
+    );
+}
+
+#[test]
+fn a_fresh_start_keeps_the_cli_default() {
+    let workspace = std::env::temp_dir();
+    assert_eq!(resume_env(&spec(&workspace, None), |_| false), None);
+    assert_eq!(resume_env(&spec(&workspace, Some("")), |_| false), None);
+}
+
+#[test]
+fn a_person_s_own_setting_wins() {
+    let workspace = std::env::temp_dir();
+    let mut overridden = spec(&workspace, Some("sess-1"));
+    overridden
+        .env_overrides
+        .insert(ENV_MCP_NONBLOCKING.into(), "1".into());
+    assert_eq!(resume_env(&overridden, |_| false), None);
+    assert_eq!(
+        resume_env(&spec(&workspace, Some("sess-1")), |name| name
+            == ENV_MCP_NONBLOCKING),
+        None,
+        "set in the daemon's own environment"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Stray stdout lines (t3code #52479, mirrored from the Codex rule)
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+fn stray_cli(directory: &Path, body: &str) -> HarnessInstall {
+    let path = directory.join("claude");
+    crate::test_scripts::write_script(&path, &format!("#!/bin/sh\n{body}\n"));
+    HarnessInstall {
+        path,
+        version: "2.1.352".into(),
+    }
+}
+
+/// Every event until the stream ends; panics if it is still open after
+/// 20 seconds.
+#[cfg(unix)]
+async fn drain(session: &mut Box<dyn HarnessSession>) -> Vec<HarnessEvent> {
+    let mut events = session.events();
+    let mut seen = Vec::new();
+    let collect = async {
+        while let Some(event) = events.next().await {
+            seen.push(event);
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), collect)
+        .await
+        .expect("the event stream ends once the CLI is gone");
+    seen
+}
+
+/// A hundred lines in a row that are not the protocol end the session with
+/// one error, instead of a failure row per line or a session that never ends.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hundred_stray_lines_in_a_row_close_the_session() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let install = stray_cli(
+        workspace.path(),
+        r#"i=0
+while [ $i -lt 100 ]; do echo "shim says hello $i"; i=$((i+1)); done
+sleep 30"#,
+    );
+    let harness = ClaudeCodeHarness::with_install(install);
+    let mut session = harness
+        .start_session(spec(workspace.path(), None))
+        .await
+        .expect("start");
+    let started = std::time::Instant::now();
+    let events = drain(&mut session).await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(15),
+        "the session ended instead of waiting out the CLI's 30 s sleep"
+    );
+    let errors: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            HarnessEvent::Error { message, retryable } => Some((message.clone(), *retryable)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors.len(), 1, "{events:?}");
+    assert!(errors[0].0.contains("100 lines"), "{errors:?}");
+    assert!(!errors[0].0.contains("hello"), "no payload in the row");
+    assert!(!errors[0].1);
+    session.shutdown().await.expect("shutdown");
+}
+
+/// Stray lines with protocol frames between them never add up, and never
+/// raise a row.
+#[cfg(unix)]
+#[tokio::test]
+async fn stray_lines_between_frames_are_only_logged() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let install = stray_cli(
+        workspace.path(),
+        r#"for round in 1 2; do
+  i=0
+  while [ $i -lt 99 ]; do echo "shim says hello $i"; i=$((i+1)); done
+  echo '{"type":"system","subtype":"status","status":null}'
+done
+exit 0"#,
+    );
+    let harness = ClaudeCodeHarness::with_install(install);
+    let mut session = harness
+        .start_session(spec(workspace.path(), None))
+        .await
+        .expect("start");
+    let events = drain(&mut session).await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, HarnessEvent::Error { .. })),
+        "{events:?}"
+    );
+    session.shutdown().await.expect("shutdown");
+}
+
+// ---------------------------------------------------------------------------
+// The MCP config (bearer token inside) lives in a private folder
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_mcp_config_is_written_to_rein_s_private_folder() {
+    let token = format!("tok-{}", std::process::id());
+    let file = write_mcp_config("http://127.0.0.1:1/mcp", Some(&token)).expect("config");
+    let folder = file.path().parent().expect("parent").to_path_buf();
+    assert_eq!(folder, private_files::private_dir());
+    assert!(
+        folder
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("rein-claude")),
+        "{folder:?}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&folder)
+            .expect("folder")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "only its owner can list it");
+        let mode = std::fs::metadata(file.path())
+            .expect("file")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}

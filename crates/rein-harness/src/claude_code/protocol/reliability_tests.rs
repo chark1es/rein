@@ -79,7 +79,11 @@ fn empty_or_null_usage_objects_settle_the_turn() {
         let events = parser.push_line(&format!(
             r#"{{"type":"result","subtype":"success","is_error":false,"result":"ok","usage":{usage}}}"#
         ));
-        assert_eq!(statuses(&events), [TurnStatus::Completed], "{usage}: {events:?}");
+        assert_eq!(
+            statuses(&events),
+            [TurnStatus::Completed],
+            "{usage}: {events:?}"
+        );
         assert!(errors(&events).is_empty(), "{events:?}");
     }
 }
@@ -112,7 +116,8 @@ fn null_flags_and_lists_read_as_defaults() {
         r#"{"type":"user","message":{"content":[{"type":"text","text":"hi"}]},"isReplay":null,"isSynthetic":null}"#,
     );
     assert!(errors(&events).is_empty(), "{events:?}");
-    let events = parser.push_line(r#"{"type":"system","subtype":"init","session_id":"s","tools":null}"#);
+    let events =
+        parser.push_line(r#"{"type":"system","subtype":"init","session_id":"s","tools":null}"#);
     assert!(
         matches!(events.as_slice(), [HarnessEvent::SessionStarted { .. }]),
         "{events:?}"
@@ -135,7 +140,10 @@ fn lone_surrogate_escapes_become_replacement_characters() {
             _ => None,
         })
         .unwrap_or_else(|| panic!("text: {events:?}"));
-    assert_eq!(text, "cut \u{fffd}|low \u{fffd}|pair \u{1f600}|kept \\ud83d");
+    assert_eq!(
+        text,
+        "cut \u{fffd}|low \u{fffd}|pair \u{1f600}|kept \\ud83d"
+    );
 }
 
 /// A failed result whose text was cut mid-pair still names its reason and
@@ -162,7 +170,11 @@ fn an_unreadable_result_line_still_settles_the_turn() {
     ] {
         let mut parser = turn_parser();
         let events = parser.push_line(line);
-        assert_eq!(statuses(&events), [TurnStatus::Failed], "{line}: {events:?}");
+        assert_eq!(
+            statuses(&events),
+            [TurnStatus::Failed],
+            "{line}: {events:?}"
+        );
         let reported = errors(&events);
         assert_eq!(reported.len(), 1, "{events:?}");
         assert!(
@@ -181,8 +193,16 @@ fn an_unreadable_result_line_still_settles_the_turn() {
 #[test]
 fn stray_lines_are_counted_not_reported() {
     let mut parser = turn_parser();
-    assert!(parser.push_line("npm WARN config global `--global` is deprecated").is_empty());
-    assert!(parser.push_line("Debugger listening on ws://127.0.0.1").is_empty());
+    assert!(
+        parser
+            .push_line("npm WARN config global `--global` is deprecated")
+            .is_empty()
+    );
+    assert!(
+        parser
+            .push_line("Debugger listening on ws://127.0.0.1")
+            .is_empty()
+    );
     assert_eq!(parser.stray_lines_in_a_row(), 2);
     assert!(parser.push_line("").is_empty(), "blank lines are not stray");
     assert_eq!(parser.stray_lines_in_a_row(), 2);
@@ -308,7 +328,10 @@ fn a_bare_api_error_result_fails_with_a_reason() {
     assert_eq!(statuses(&events), [TurnStatus::Failed], "{events:?}");
     let reported = errors(&events);
     assert_eq!(reported.len(), 1, "{events:?}");
-    assert!(reported[0].0.contains("repeated API errors"), "{reported:?}");
+    assert!(
+        reported[0].0.contains("repeated API errors"),
+        "{reported:?}"
+    );
     assert!(reported[0].1);
 }
 
@@ -374,7 +397,10 @@ fn a_gateway_cooldown_429_is_a_limit_with_its_reset() {
             (None, None) => {}
             other => panic!("{cooldown}: {other:?}"),
         }
-        assert!(errors(&events).is_empty(), "a limit is not an error row: {events:?}");
+        assert!(
+            errors(&events).is_empty(),
+            "a limit is not an error row: {events:?}"
+        );
         assert_eq!(statuses(&events), [TurnStatus::Failed]);
     }
 }

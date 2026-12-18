@@ -96,6 +96,18 @@ All notable changes to rein are recorded here. The format follows
 - **Computer names stick after a refresh or reconnect.** The hosts menu and Settings keep the
   name you saved while rein-connect catches up. You can also clear a computer's name in
   Settings → Devices to use its host name again.
+- **Claude turns no longer stay Working on a frame rein could not read, and Claude's API errors say
+  what happened.** A gateway's `null` or fractional token counts, or a reply cut in the middle of
+  an emoji, no longer lose the line; a turn whose result still cannot be read ends as failed
+  instead of running forever. Text a shell wrapper prints to Claude's output is ignored rather
+  than shown as an error (100 such lines in a row end the session with one message). An MCP
+  server's question rein cannot show is cancelled, so the tool that asked does not wait forever.
+  An expired Claude login says to sign in to Claude on that computer, a failed turn shows the
+  reason Claude gave, and a CLIProxyAPI cooldown ("All credentials … are cooling down (reset
+  after 1h2m3s)") or any other 429 pauses the thread until the reset like a usage limit. A plan
+  window used up while extra usage pays for the turn no longer pauses it. Resumed sessions wait for
+  rein's tools to connect before the first request. The MCP config that holds rein's token now
+  lives in a private folder, and copies a crashed daemon left behind are removed after a day.
 
 ## 2.7.0 — 2026-12-15
 

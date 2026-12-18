@@ -14427,3 +14427,66 @@ into a WSL computer were not translated.
 - `reind --bind <addr> service install` writes the chosen `REIN_BIND` (and legacy `H4RN_BIND`) into
   the systemd unit and preserves an existing unit's bind when `--bind` is omitted, so `reind update`
   and ADR-095 remote updates probe and restart the right port automatically.
+
+## ADR-191: The Claude adapter reads gateway frames leniently and always answers the CLI
+
+**Status:** Accepted (2026-12-17). Extends ADR-023 (malformed vendor frames never panic a
+session), ADR-004 (limits and auto-resume) and ADR-155 (stdio permission prompts).
+
+**Problem.** One frame rein could not read could leave a Claude turn Working forever: serde
+rejected a `null` or fractional counter from an Anthropic-compatible gateway, and a lone UTF-16
+surrogate escape the CLI writes for a string cut mid-pair. A stray stdout line from a shell shim
+became a failure row. A control request other than a permission prompt (an MCP elicitation) was
+never answered, so the CLI waited on it. API failures the CLI marks structurally
+(`authentication_failed`, `api_error_status`, `terminal_reason: api_error`, `errors[]`) were read
+only as text, so an expired login was a generic retry, an `errors[]`-only result failed with no
+reason, and a CLIProxyAPI cooldown 429 was not a limit. A rate-limit event that was rejected while
+extra usage paid for the turn paused a turn that was still running. When the CLI exited, the stdin
+writer still held the event stream open, so the daemon's stream-end settlement never ran. The MCP
+config with the hub's bearer token stayed in the shared temp folder when a daemon crashed.
+
+### Decision
+
+1. **Lenient decoding.** Counters accept integers, floats, numeric strings and `null` (a finite
+   non-negative value, rounded; anything else 0); flags and lists accept `null`. A line that fails
+   is retried once with each lone surrogate escape replaced by `\ufffd`. A `result` line that
+   still fails becomes a failed result with a fixed message, so the turn settles. Logs carry the
+   serde error's category and column, never its text, which can quote the payload.
+2. **Stray lines.** A line that is not JSON is logged and counted, never an event. 100 in a row
+   end the session: one non-retryable error, then the process group is killed (the Codex rule).
+   A JSON line that is not a frame rein knows is logged and dropped, and is not counted.
+3. **Every control request is answered.** `elicitation` gets `{"action":"cancel"}` (the MCP
+   spec's "dismissed"); any other subtype rein does not handle gets an error `control_response`.
+4. **Typed API errors.** An assistant frame with `error` or `api_error_status` is the CLI's
+   report, not model output. `authentication_failed` raises one non-retryable error that says to
+   sign in to Claude on this computer. A result fails on `is_error`, an `error_*` subtype,
+   `terminal_reason: api_error` or status 429/529, and names its reason from `result`, else the
+   first `errors[]` entry that is not `[ede_diagnostic]`, else a fixed message. A 429 (or
+   `error: rate_limit`) is a limit even when the text never says "limit"; its reset is read from
+   `(reset after 1h2m3s)` or a Retry-After value in seconds.
+5. **Overage.** A rejected window with `overageStatus` allowed/allowed_warning, `isUsingOverage`
+   or `overageInUse` is not a limit; only the result can fail that turn.
+6. **`system/api_retry` is data.** The adapter records the last retry of the running turn
+   (`ApiRetry`: attempt, max_retries, retry_delay_ms, HTTP status, error name) on the session and
+   logs it; it raises no event, because a retry that succeeds is not a failure. A stall watchdog
+   reads it later; the turn's result clears it.
+7. **The stream ends when the CLI does.** The stdin writer holds only a weak handle on the event
+   channel, so the stream ends once stdout closes and the process is reaped, and the daemon's
+   existing stream-end branch settles the turn.
+8. **Private MCP config folder.** The config is written to `rein-claude-<uid>` (`0700`, checked to
+   be a real folder this user owns) in the temp folder; another owner falls back to the temp folder
+   itself. At most once an hour a session start removes `rein-claude-mcp-*.json` files older than a
+   day from that folder and from the shared temp folder, regular files this user owns only. The CLI
+   reads `--mcp-config` once at start, so no live session needs a day-old copy.
+9. **Resumed starts wait for MCP.** A start with a resume id sets `MCP_CONNECTION_NONBLOCKING=0`
+   unless the spec or the daemon's environment already names it.
+
+### Consequences
+
+- A turn always settles, even on a frame rein cannot read; a stray line never paints a thread red.
+- A Claude CLI that exits between turns now ends its session's stream, so the next message starts
+  a fresh process (with `--resume`) instead of writing to a dead pipe.
+- The sign-in message is English text from the adapter, like other harness errors; the UI does not
+  yet attach a sign-in action to it.
+- Instructions files (`rein-claude-instructions-*`) are not swept: the CLI may read them again
+  during a long session. They hold memory text, not credentials.

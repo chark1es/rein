@@ -313,8 +313,7 @@ impl RequestUsage {
     /// Reads a stream usage object. A field that is missing or null keeps
     /// `base`'s value: `message_delta` repeats only what changed.
     fn read(value: &Value, base: RequestUsage) -> Self {
-        let field =
-            |key: &str, fallback: u64| value.get(key).and_then(counter).unwrap_or(fallback);
+        let field = |key: &str, fallback: u64| value.get(key).and_then(counter).unwrap_or(fallback);
         Self {
             input: field("input_tokens", base.input),
             cache_read: field("cache_read_input_tokens", base.cache_read),
@@ -1094,7 +1093,8 @@ impl ClaudeStreamParser {
             .and_then(Value::as_str)
             .filter(|error| !error.is_empty())
             .map(str::to_owned);
-        let synthetic = frame.message.model.as_deref() == Some("<synthetic>") || api_error.is_some();
+        let synthetic =
+            frame.message.model.as_deref() == Some("<synthetic>") || api_error.is_some();
         if !synthetic && let Some(uuid) = frame.uuid.as_deref().filter(|uuid| !uuid.is_empty()) {
             self.last_assistant_uuid = Some(uuid.to_string());
         }
@@ -1309,12 +1309,7 @@ impl ClaudeStreamParser {
             .or_else(|| {
                 models
                     .values()
-                    .max_by_key(|entry| {
-                        entry
-                            .get("outputTokens")
-                            .and_then(counter)
-                            .unwrap_or(0)
-                    })
+                    .max_by_key(|entry| entry.get("outputTokens").and_then(counter).unwrap_or(0))
                     .and_then(window)
             })
             .filter(|window| *window > 0)
