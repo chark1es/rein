@@ -196,16 +196,142 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// The git the daemon runs for its own work (ADR-194): the real binary behind
+/// Git for Windows' launcher or the macOS xcrun shim where there is one, else
+/// `git` from `PATH`. Agents and terminals keep their own `PATH` lookup.
 #[cfg(test)]
-fn program() -> std::ffi::OsString {
+pub(crate) fn program() -> std::ffi::OsString {
     GIT_PROGRAM
         .with(|program| program.borrow().clone())
-        .map_or_else(|| "git".into(), PathBuf::into_os_string)
+        .map_or_else(real_program, PathBuf::into_os_string)
 }
 
+/// See the test build's [`program`].
 #[cfg(not(test))]
-fn program() -> &'static str {
-    "git"
+pub(crate) fn program() -> std::ffi::OsString {
+    real_program()
+}
+
+/// The resolved git, looked up once and again only if it disappears (a Git or
+/// Xcode upgrade that moved it).
+fn real_program() -> std::ffi::OsString {
+    static RESOLVED: std::sync::Mutex<Option<Option<PathBuf>>> = std::sync::Mutex::new(None);
+    let mut slot = RESOLVED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match &*slot {
+        // `None` inside: plain `git` from PATH, which needs no check.
+        Some(None) => return "git".into(),
+        Some(Some(path)) if path.is_file() => return path.clone().into_os_string(),
+        _ => {}
+    }
+    let found = resolve_real_git();
+    *slot = Some(found.clone());
+    found.map_or_else(|| "git".into(), PathBuf::into_os_string)
+}
+
+/// Where the real git is, when `PATH`'s git is a known launcher or shim.
+#[cfg(windows)]
+fn resolve_real_git() -> Option<PathBuf> {
+    let found = find_on_path("git.exe")?;
+    let msystem = std::env::var_os("MSYSTEM").is_some_and(|value| !value.is_empty());
+    Some(git_for_windows_binary(&found, msystem, Path::is_file).unwrap_or(found))
+}
+
+/// Where the real git is, when `PATH`'s git is a known launcher or shim.
+#[cfg(target_os = "macos")]
+fn resolve_real_git() -> Option<PathBuf> {
+    macos_real_git(find_on_path("git").as_deref(), xcrun_git, Path::is_file)
+}
+
+/// Where the real git is, when `PATH`'s git is a known launcher or shim.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn resolve_real_git() -> Option<PathBuf> {
+    None
+}
+
+/// The first `name` in a `PATH` directory.
+#[cfg(any(windows, target_os = "macos"))]
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Git for Windows' builds, newest layout first: 2.56 moved x64 from mingw64
+/// to ucrt64; ARM64 lives in clangarm64 and 32-bit in mingw32.
+#[cfg(any(windows, test))]
+const GIT_FOR_WINDOWS_BUILDS: [&str; 4] = ["ucrt64", "clangarm64", "mingw64", "mingw32"];
+
+/// The `git.exe` Git for Windows' launcher would start.
+///
+/// The installer puts only `<Git>\cmd\git.exe` on PATH (a portable build has
+/// `<Git>\bin\git.exe`). Each is a launcher that starts the real
+/// `<Git>\<build>\bin\git.exe`: a second process for every git call, and a
+/// kernel token leaked per launch that slows process creation machine-wide
+/// (t3code #17707). The real binary sets `HOME` itself and adds its own
+/// folders to `PATH` for hooks, `sh`, ssh and credential helpers, but only
+/// when `MSYSTEM` is unset, so with `MSYSTEM` set the launcher stays. `None`
+/// for any other layout (Scoop and Chocolatey shims, a custom build).
+#[cfg(any(windows, test))]
+fn git_for_windows_binary(
+    launcher: &Path,
+    msystem: bool,
+    is_file: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if msystem
+        || !launcher
+            .file_name()?
+            .to_string_lossy()
+            .eq_ignore_ascii_case("git.exe")
+    {
+        return None;
+    }
+    let folder = launcher.parent()?;
+    let folder_name = folder.file_name()?.to_string_lossy();
+    if !folder_name.eq_ignore_ascii_case("cmd") && !folder_name.eq_ignore_ascii_case("bin") {
+        return None;
+    }
+    let root = folder.parent()?;
+    GIT_FOR_WINDOWS_BUILDS
+        .iter()
+        .map(|build| root.join(build).join("bin").join("git.exe"))
+        .find(|candidate| is_file(candidate))
+}
+
+/// macOS's `/usr/bin/git` is an xcrun shim that looks up the developer
+/// directory on every run (~8 ms a spawn against under 3 for the git behind
+/// it; t3code #22759). Only the shim is replaced: a git someone put first on
+/// PATH (Homebrew, Nix) keeps winning.
+#[cfg(any(target_os = "macos", test))]
+fn macos_real_git(
+    path_git: Option<&Path>,
+    locate: impl FnOnce() -> Option<PathBuf>,
+    is_file: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if path_git != Some(Path::new("/usr/bin/git")) {
+        return None;
+    }
+    locate().filter(|located| located.is_absolute() && is_file(located))
+}
+
+/// `xcrun --find git`, which honours `DEVELOPER_DIR` and `xcode-select` as the
+/// shim does. Bounded, so a first-run Xcode prompt cannot hold git up.
+#[cfg(target_os = "macos")]
+fn xcrun_git() -> Option<PathBuf> {
+    let finished = crate::process_tree::run_bounded(
+        Command::new("/usr/bin/xcrun").args(["--find", "git"]),
+        None,
+        Duration::from_secs(5),
+        spawn,
+    )
+    .ok()?;
+    finished
+        .status
+        .success()
+        .then(|| path_output(finished.stdout).ok())
+        .flatten()
 }
 
 #[cfg(test)]
@@ -555,7 +681,7 @@ fn run_bytes_with_index_input(
 }
 
 /// Git's trimmed stderr, or its exit status when stderr is empty.
-fn failure_message(status: ExitStatus, stderr: &[u8]) -> String {
+pub(crate) fn failure_message(status: ExitStatus, stderr: &[u8]) -> String {
     let stderr = String::from_utf8_lossy(stderr);
     let stderr = stderr.trim();
     if stderr.is_empty() {
@@ -643,6 +769,268 @@ fn timeout_message(limit: Duration) -> String {
 /// Whether an error from [`run_with_timeout`] means the child was killed.
 pub fn timed_out(error: &str) -> bool {
     error.starts_with("git timed out after ")
+}
+
+/// What a git failure says another git holds (ADR-194): the lock file, or the
+/// ref whose update lost a race, as git names it.
+///
+/// Recognises `Unable to create '<path>.lock': File exists` (the index,
+/// `packed-refs`, a ref), `could not lock config file <path>: File exists`,
+/// `cannot lock ref '<ref>': is at … but expected …`, and git 2.53's
+/// `fetching ref <ref> failed: incorrect old value provided`. A permission
+/// error or a `refs/a` versus `refs/a/b` clash is not a lock and is not
+/// reported. Lines from the remote (`remote: …`) describe its own locks and are
+/// skipped. Git speaks the C locale here ([`sanitize`]).
+pub(crate) fn lock_failure(stderr: &str) -> Option<String> {
+    stderr.lines().find_map(lock_in_line)
+}
+
+/// [`lock_failure`] for git's first line only.
+///
+/// A command that runs hooks (`commit`, `push`) prints their output before its
+/// own error, and a hook that itself tripped over a lock (often the very lock
+/// its parent git holds) is the hook's failure, not a lock to wait out.
+/// Git's own refusal to start is always the first thing it prints.
+pub(crate) fn leading_lock_failure(stderr: &str) -> Option<String> {
+    stderr
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .and_then(lock_in_line)
+}
+
+fn lock_in_line(line: &str) -> Option<String> {
+    let line = line.trim();
+    if line.starts_with("remote:") {
+        return None;
+    }
+    if let Some(at) = line.find("Unable to create ") {
+        let rest = &line[at + "Unable to create ".len()..];
+        if rest.contains("File exists") {
+            return quoted(rest).filter(|path| path.ends_with(".lock"));
+        }
+    }
+    if let Some(at) = line.find("could not lock config file ") {
+        let rest = &line[at + "could not lock config file ".len()..];
+        if let Some((path, why)) = rest.rsplit_once(": ")
+            && why.starts_with("File exists")
+        {
+            return Some(path.trim().to_owned());
+        }
+    }
+    if let Some(at) = line.find("cannot lock ref ") {
+        let rest = &line[at + "cannot lock ref ".len()..];
+        if rest.contains(" but expected ") {
+            return quoted(rest);
+        }
+    }
+    if let Some(rest) = line.strip_prefix("error: fetching ref ")
+        && (rest.ends_with("failed: incorrect old value provided")
+            || rest.ends_with("failed: reference already exists"))
+    {
+        return rest.split_whitespace().next().map(str::to_owned);
+    }
+    None
+}
+
+/// The text inside the first pair of `'…'` or `"…"` quotes.
+fn quoted(text: &str) -> Option<String> {
+    let open = text.find(['\'', '"'])?;
+    let quote = text[open..].chars().next()?;
+    let rest = &text[open + 1..];
+    let close = rest.find(quote)?;
+    Some(rest[..close].to_owned()).filter(|inner| !inner.is_empty())
+}
+
+/// How many more times a git write that found a lock held is tried.
+const LOCK_RETRIES: u32 = 5;
+
+/// The pause before each of those tries: most locks belong to an agent's own
+/// git, which finishes within a few hundred milliseconds.
+const LOCK_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// What one git run printed and how it ended.
+pub(crate) type RawOutput = (ExitStatus, Vec<u8>, Vec<u8>);
+
+/// Runs a git write, trying again up to [`LOCK_RETRIES`] times while `locked`
+/// finds a lock in its stderr (ADR-194). All the tries together stay inside
+/// `limit`. Returns the last run as it ended; a lock still held is never
+/// removed, only reported.
+pub(crate) fn run_write_command(
+    mut make: impl FnMut() -> Command,
+    locked: fn(&str) -> Option<String>,
+    limit: Duration,
+) -> Result<RawOutput, String> {
+    let deadline = Instant::now() + limit;
+    let mut retries = 0;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let output = run_raw_command(&mut make(), remaining.max(Duration::from_millis(1)))?;
+        let (status, _, stderr) = &output;
+        let held = !status.success() && locked(&String::from_utf8_lossy(stderr)).is_some();
+        if !held
+            || retries >= LOCK_RETRIES
+            || deadline.saturating_duration_since(Instant::now()) <= LOCK_RETRY_DELAY
+        {
+            return Ok(output);
+        }
+        retries += 1;
+        std::thread::sleep(LOCK_RETRY_DELAY);
+    }
+}
+
+/// [`run_write_command`] for `git -C <dir> <args>`.
+pub(crate) fn run_write_with_timeout(
+    dir: &Path,
+    args: &[&str],
+    locked: fn(&str) -> Option<String>,
+    limit: Duration,
+) -> Result<RawOutput, String> {
+    run_write_command(
+        || {
+            let mut command = command(dir);
+            command.args(args);
+            command
+        },
+        locked,
+        limit,
+    )
+}
+
+/// The stall limit for network git: a transfer below 1000 bytes a second for
+/// 30 seconds is abandoned instead of holding its whole deadline on a dead
+/// socket (t3code #57500). A slow but live remote can trip it too, so a fetch
+/// that failed this way is retried once without it.
+const STALL_LIMIT: [&str; 4] = [
+    "-c",
+    "http.lowSpeedLimit=1000",
+    "-c",
+    "http.lowSpeedTime=30",
+];
+
+/// ssh for network git when nobody chose one: never prompts (a passphrase or
+/// an unknown host key fails at once instead of waiting on a terminal nobody
+/// watches) and gives up on an unreachable host after 10 seconds.
+const BATCH_SSH: &str = "ssh -o BatchMode=yes -o ConnectTimeout=10";
+
+/// A `git -C <dir>` for talking to a remote (`ls-remote`, `fetch`, `push`,
+/// `submodule update`) that never waits on a person or a stalled transfer
+/// (ADR-194), as rein-skills' clones already run.
+///
+/// - [`STALL_LIMIT`] when `stall_limit` is set;
+/// - `GIT_ASKPASS` set but empty: git asks a credential helper as usual, but
+///   never falls back to `core.askPass` or `SSH_ASKPASS` (a desktop's GUI
+///   prompt), and with `GIT_TERMINAL_PROMPT=0` it fails with "could not read
+///   Username" instead of waiting;
+/// - [`BATCH_SSH`], unless `GIT_SSH_COMMAND` or `GIT_SSH` is set or the
+///   repository configures `core.sshCommand`: someone's own ssh wins.
+pub(crate) fn network_command(dir: &Path, stall_limit: bool) -> Command {
+    let mut command = command(dir);
+    if stall_limit {
+        command.args(STALL_LIMIT);
+    }
+    command
+        .env("GIT_ASKPASS", "")
+        .env("SSH_ASKPASS_REQUIRE", "never");
+    if uses_default_ssh(dir) {
+        command.env("GIT_SSH_COMMAND", BATCH_SSH);
+    }
+    command
+}
+
+/// Whether network git in `dir` would run plain `ssh`: no `GIT_SSH_COMMAND`
+/// or `GIT_SSH` in the daemon's environment and no `core.sshCommand` in the
+/// repository's config (`GIT_SSH_COMMAND` would override it).
+fn uses_default_ssh(dir: &Path) -> bool {
+    let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    if set("GIT_SSH_COMMAND") || set("GIT_SSH") {
+        return false;
+    }
+    // Exit 1 means unset; any other failure keeps rein's ssh as well.
+    run_with_timeout(
+        dir,
+        ["config", "--get", "core.sshCommand"],
+        observation_timeout(),
+    )
+    .map_or(true, |value| value.is_empty())
+}
+
+/// Whether a failed fetch lost a race for a remote-tracking ref (another
+/// fetch, maybe an agent's, updated it at the same time) or its HTTP(S)
+/// transfer stalled or dropped: both succeed on a rerun (t3code #19411,
+/// #57500). A refused connection or an HTTP status is not retried.
+pub(crate) fn fetch_worth_retrying(stderr: &str) -> bool {
+    lock_failure(stderr).is_some() || http_transfer_failure(stderr)
+}
+
+/// Whether an HTTP(S) transfer stalled (the stall limit fired) or dropped.
+fn http_transfer_failure(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        let line = line.trim();
+        line.starts_with("error: RPC failed; curl ")
+            || (line.starts_with("fatal: unable to access ")
+                && line.contains(": Operation too slow"))
+    })
+}
+
+/// A network write (`push`): [`run_write_command`] over [`network_command`],
+/// and once more without the stall limit when the transfer stalled or
+/// dropped, since a slow but live remote trips the limit too. Both runs stay
+/// inside `limit`.
+pub(crate) fn run_network_write(
+    dir: &Path,
+    args: &[&str],
+    locked: fn(&str) -> Option<String>,
+    limit: Duration,
+) -> Result<RawOutput, String> {
+    let deadline = Instant::now() + limit;
+    let run = |stall_limit: bool, limit: Duration| {
+        run_write_command(
+            || {
+                let mut command = network_command(dir, stall_limit);
+                command.args(args);
+                command
+            },
+            locked,
+            limit,
+        )
+    };
+    let first = run(true, limit)?;
+    let (status, _, stderr) = &first;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if status.success()
+        || remaining.is_zero()
+        || !http_transfer_failure(&String::from_utf8_lossy(stderr))
+    {
+        return Ok(first);
+    }
+    run(false, remaining)
+}
+
+/// A finished run as [`run_with_timeout`] answers it: trimmed stdout on
+/// success, git's message otherwise.
+pub(crate) fn into_text((status, stdout, stderr): RawOutput) -> Result<String, String> {
+    if status.success() {
+        Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
+    } else {
+        Err(failure_message(status, &stderr))
+    }
+}
+
+/// Runs a network git built by [`network_command`] in `dir`, with the stall
+/// limit, and once more without it when [`fetch_worth_retrying`] says a rerun
+/// can succeed. Both runs together stay inside `limit`.
+pub(crate) fn run_fetch(dir: &Path, args: &[&str], limit: Duration) -> Result<RawOutput, String> {
+    let deadline = Instant::now() + limit;
+    let first = run_raw_command(network_command(dir, true).args(args), limit)?;
+    let (status, _, stderr) = &first;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if status.success()
+        || remaining.is_zero()
+        || !fetch_worth_retrying(&String::from_utf8_lossy(stderr))
+    {
+        return Ok(first);
+    }
+    run_raw_command(network_command(dir, false).args(args), remaining)
 }
 
 /// Whether a git command exits successfully.
@@ -2723,29 +3111,6 @@ where
     ))
 }
 
-/// Runs git with a deadline and reports whether it succeeded, with its stdout
-/// and stderr either way.
-///
-/// A porcelain push prints the fate of every ref on stdout and still exits
-/// non-zero when one is rejected, so a caller that must read that record
-/// cannot use the helpers that throw stdout away on failure.
-pub fn run_combined_with_timeout<I, S>(
-    dir: &Path,
-    args: I,
-    limit: Duration,
-) -> Result<(bool, String, String), String>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<OsStr>,
-{
-    let (status, stdout, stderr) = run_raw(dir, args, limit)?;
-    Ok((
-        status.success(),
-        String::from_utf8_lossy(&stdout).trim().to_owned(),
-        String::from_utf8_lossy(&stderr).trim().to_owned(),
-    ))
-}
-
 /// `git status --porcelain` in `worktree`, as clearing's dirty check runs it.
 ///
 /// Untracked files always count, whatever the user's `status.showUntrackedFiles`
@@ -3097,5 +3462,353 @@ mod still_readable_tests {
         assert_eq!(still_readable(dir.path(), "missing.txt"), Ok(false));
         // A folder on the way that is now a file: the path is gone too.
         assert_eq!(still_readable(dir.path(), "a.txt/inner"), Ok(false));
+    }
+}
+
+#[cfg(test)]
+mod lock_and_network_tests {
+    use super::*;
+
+    #[test]
+    fn a_held_lock_is_recognised_and_named() {
+        let index = "fatal: Unable to create '/repo/.git/index.lock': File exists.\n\nAnother git process seems to be running in this repository, e.g.";
+        assert_eq!(
+            lock_failure(index).as_deref(),
+            Some("/repo/.git/index.lock")
+        );
+        assert_eq!(
+            leading_lock_failure(index).as_deref(),
+            Some("/repo/.git/index.lock")
+        );
+        assert_eq!(
+            lock_failure("error: could not lock config file .git/config: File exists").as_deref(),
+            Some(".git/config")
+        );
+        assert_eq!(
+            lock_failure(
+                "error: cannot lock ref 'refs/remotes/origin/main': is at 1111 but expected 2222"
+            )
+            .as_deref(),
+            Some("refs/remotes/origin/main")
+        );
+        assert_eq!(
+            lock_failure(
+                "error: update_ref failed for ref 'HEAD': cannot lock ref 'HEAD': Unable to create '/r/.git/HEAD.lock': File exists."
+            )
+            .as_deref(),
+            Some("/r/.git/HEAD.lock")
+        );
+        assert_eq!(
+            lock_failure(
+                "error: fetching ref refs/remotes/origin/main failed: incorrect old value provided"
+            )
+            .as_deref(),
+            Some("refs/remotes/origin/main")
+        );
+    }
+
+    #[test]
+    fn other_failures_are_not_locks() {
+        for stderr in [
+            "error: could not lock config file .git/config: Permission denied",
+            "error: cannot lock ref 'refs/heads/a/b': 'refs/heads/a' exists; cannot create 'refs/heads/a/b'",
+            "remote: error: cannot lock ref 'refs/heads/main': is at 1 but expected 2",
+            "fatal: Unable to create '/repo/.git/index.lock': Permission denied",
+            "fatal: not a git repository",
+            "",
+        ] {
+            assert_eq!(lock_failure(stderr), None, "{stderr}");
+        }
+    }
+
+    #[test]
+    fn a_hooks_own_lock_trouble_is_not_the_commands() {
+        let hook = "running tests...\nfatal: Unable to create '/repo/.git/index.lock': File exists.\nhusky - pre-commit hook exited with code 128";
+        assert!(lock_failure(hook).is_some());
+        assert_eq!(leading_lock_failure(hook), None);
+    }
+
+    #[test]
+    fn a_stalled_or_raced_fetch_is_worth_one_more_try() {
+        assert!(fetch_worth_retrying(
+            "error: RPC failed; curl 28 Operation too slow. Less than 1000 bytes/sec transferred the last 30 seconds"
+        ));
+        assert!(fetch_worth_retrying(
+            "fatal: unable to access 'https://example.invalid/r.git/': Operation too slow. Less than 1000 bytes/sec transferred the last 30 seconds"
+        ));
+        assert!(fetch_worth_retrying(
+            "error: cannot lock ref 'refs/remotes/origin/main': is at 1 but expected 2"
+        ));
+        assert!(!fetch_worth_retrying(
+            "fatal: unable to access 'https://example.invalid/r.git/': Could not resolve host: example.invalid"
+        ));
+        assert!(!fetch_worth_retrying(
+            "fatal: Authentication failed for 'https://example.invalid/r.git/'"
+        ));
+    }
+
+    #[test]
+    fn git_for_windows_runs_the_real_binary_behind_its_launcher() {
+        let root = Path::new("/c/Program Files/Git");
+        let real = root.join("ucrt64/bin/git.exe");
+        let only_real = |path: &Path| path == real;
+        for launcher in ["cmd/git.exe", "bin/git.exe", "CMD/GIT.EXE"] {
+            assert_eq!(
+                git_for_windows_binary(&root.join(launcher), false, only_real),
+                Some(real.clone()),
+                "{launcher}"
+            );
+        }
+        // An older x64 layout.
+        let mingw = root.join("mingw64/bin/git.exe");
+        assert_eq!(
+            git_for_windows_binary(&root.join("cmd/git.exe"), false, |path: &Path| path
+                == mingw),
+            Some(mingw.clone())
+        );
+        // MSYSTEM set: the real git would not add its folders to PATH, so
+        // hooks could not find `sh`; the launcher stays.
+        assert_eq!(
+            git_for_windows_binary(&root.join("cmd/git.exe"), true, only_real),
+            None
+        );
+        // Unknown layouts are left alone.
+        assert_eq!(
+            git_for_windows_binary(Path::new("/scoop/shims/git.exe"), false, |_: &Path| true),
+            None
+        );
+        assert_eq!(
+            git_for_windows_binary(&root.join("cmd/git.exe"), false, |_: &Path| false),
+            None
+        );
+    }
+
+    #[test]
+    fn macos_skips_only_the_xcrun_shim() {
+        let xcode = PathBuf::from("/Applications/Xcode.app/Contents/Developer/usr/bin/git");
+        let found = || Some(xcode.clone());
+        let exists = |_: &Path| true;
+        assert_eq!(
+            macos_real_git(Some(Path::new("/usr/bin/git")), found, exists),
+            Some(xcode.clone())
+        );
+        // A git someone put first on PATH keeps winning, and xcrun never runs.
+        assert_eq!(
+            macos_real_git(
+                Some(Path::new("/opt/homebrew/bin/git")),
+                || panic!("xcrun ran"),
+                exists
+            ),
+            None
+        );
+        // A failed or relative lookup keeps plain `git`.
+        assert_eq!(
+            macos_real_git(Some(Path::new("/usr/bin/git")), || None, exists),
+            None
+        );
+        assert_eq!(
+            macos_real_git(
+                Some(Path::new("/usr/bin/git")),
+                || Some(PathBuf::from("git")),
+                exists
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn network_git_has_a_stall_limit_and_never_prompts_over_ssh() {
+        let dir = tempfile::tempdir().expect("dir");
+        assert_eq!(run(dir.path(), ["init", "-q"]), Ok(String::new()));
+        let command = network_command(dir.path(), true);
+        let args: Vec<_> = command.get_args().collect();
+        assert!(
+            args.windows(4).any(|window| window == STALL_LIMIT),
+            "{args:?}"
+        );
+        let envs: HashMap<_, _> = command.get_envs().collect();
+        if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
+            assert_eq!(
+                envs.get(OsStr::new("GIT_SSH_COMMAND")),
+                Some(&Some(OsStr::new(BATCH_SSH)))
+            );
+        }
+        assert_eq!(
+            envs.get(OsStr::new("GIT_ASKPASS")),
+            Some(&Some(OsStr::new("")))
+        );
+        // The retry drops the stall limit.
+        let retry = network_command(dir.path(), false);
+        assert!(!retry.get_args().any(|arg| arg == "http.lowSpeedLimit=1000"));
+
+        // Someone's own ssh wins.
+        assert_eq!(
+            run(
+                dir.path(),
+                ["config", "core.sshCommand", "ssh -i ~/.ssh/work"]
+            ),
+            Ok(String::new())
+        );
+        let own = network_command(dir.path(), true);
+        assert!(
+            !own.get_envs()
+                .any(|(name, _)| name == OsStr::new("GIT_SSH_COMMAND")),
+            "core.sshCommand is kept"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod network_unix_tests {
+    use super::*;
+
+    /// A script that records it ran, standing in for an askpass program.
+    fn marker_script(dir: &Path) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let marker = dir.join("asked");
+        let script = dir.join("askpass.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\n: > '{}'\necho secret\n", marker.display()),
+        )
+        .expect("script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        (script, marker)
+    }
+
+    /// Network git never hands a credential question to a desktop's askpass
+    /// program (`SSH_ASKPASS`, `core.askPass`): it fails at once instead.
+    #[test]
+    fn network_git_never_asks_a_person_for_a_credential() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (script, marker) = marker_script(dir.path());
+        let ask = |mut command: Command| {
+            command
+                .env("SSH_ASKPASS", &script)
+                .env_remove("GIT_ASKPASS")
+                .args(["-c", "credential.helper=", "credential", "fill"]);
+            run_raw_command_with_input(
+                &mut command,
+                Some(b"protocol=https\nhost=example.invalid\n\n"),
+                Duration::from_secs(20),
+            )
+            .expect("ran")
+        };
+        // The plain command, as ls-remote and fetch ran before, asks.
+        let (status, _, _) = ask(command(dir.path()));
+        assert!(status.success());
+        assert!(marker.exists(), "the stand-in askpass ran");
+        std::fs::remove_file(&marker).expect("reset");
+
+        let (status, _, stderr) = ask(network_command(dir.path(), true));
+        assert!(!status.success());
+        assert!(
+            String::from_utf8_lossy(&stderr).contains("could not read Username"),
+            "{}",
+            String::from_utf8_lossy(&stderr)
+        );
+        assert!(!marker.exists(), "no askpass ran");
+    }
+
+    /// A fake git: answers `config --get core.sshCommand` as unset, logs every
+    /// other call, and fails the first `fail` of them with `stderr`.
+    fn fake_git(dir: &Path, fail: usize, stderr: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = dir.join("git");
+        let calls = dir.join("calls");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *'config --get core.sshCommand'*) exit 1;; esac\n\
+                 echo \"$*\" >> '{calls}'\n\
+                 if [ $(wc -l < '{calls}') -le {fail} ]; then echo \"{stderr}\" >&2; exit 1; fi\nexit 0\n",
+                calls = calls.display(),
+            ),
+        )
+        .expect("fake git");
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        fake
+    }
+
+    fn calls(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn with_git<T>(fake: PathBuf, work: impl FnOnce() -> T) -> T {
+        GIT_PROGRAM.with(|slot| *slot.borrow_mut() = Some(fake));
+        let result = work();
+        GIT_PROGRAM.with(|slot| *slot.borrow_mut() = None);
+        result
+    }
+
+    #[test]
+    fn a_fetch_that_lost_a_ref_race_runs_once_more_without_the_stall_limit() {
+        let dir = tempfile::tempdir().expect("dir");
+        let fake = fake_git(
+            dir.path(),
+            1,
+            "error: cannot lock ref 'refs/remotes/origin/main': is at 1 but expected 2",
+        );
+        let (status, _, _) = with_git(fake, || {
+            run_fetch(dir.path(), &["fetch", "origin"], Duration::from_secs(20))
+        })
+        .expect("ran");
+        assert!(status.success());
+        let calls = calls(dir.path());
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls[0].contains("http.lowSpeedLimit=1000"), "{calls:?}");
+        assert!(!calls[1].contains("http.lowSpeedLimit"), "{calls:?}");
+    }
+
+    #[test]
+    fn a_fetch_that_failed_for_another_reason_is_not_retried() {
+        let dir = tempfile::tempdir().expect("dir");
+        let fake = fake_git(dir.path(), 1, "fatal: Authentication failed");
+        let (status, _, _) = with_git(fake, || {
+            run_fetch(dir.path(), &["fetch", "origin"], Duration::from_secs(20))
+        })
+        .expect("ran");
+        assert!(!status.success());
+        assert_eq!(calls(dir.path()).len(), 1);
+    }
+
+    #[test]
+    fn a_write_retries_while_config_is_locked_then_reports_it() {
+        let dir = tempfile::tempdir().expect("dir");
+        let locked = "error: could not lock config file .git/config: File exists";
+        let fake = fake_git(dir.path(), 2, locked);
+        let (status, _, _) = with_git(fake, || {
+            run_write_with_timeout(
+                dir.path(),
+                &["submodule", "update", "--init"],
+                lock_failure,
+                Duration::from_secs(20),
+            )
+        })
+        .expect("ran");
+        assert!(status.success(), "the third try got the lock");
+        assert_eq!(calls(dir.path()).len(), 3);
+
+        let held = tempfile::tempdir().expect("dir");
+        let fake = fake_git(held.path(), 100, locked);
+        let (status, _, stderr) = with_git(fake, || {
+            run_write_with_timeout(
+                held.path(),
+                &["submodule", "update", "--init"],
+                lock_failure,
+                Duration::from_secs(20),
+            )
+        })
+        .expect("ran");
+        assert!(!status.success());
+        assert_eq!(
+            lock_failure(&String::from_utf8_lossy(&stderr)).as_deref(),
+            Some(".git/config")
+        );
+        assert_eq!(calls(held.path()).len(), 1 + LOCK_RETRIES as usize);
     }
 }

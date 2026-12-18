@@ -127,6 +127,16 @@ pub enum GitActionError {
     /// A local read, write or thread lookup failed.
     #[error("{0}")]
     Local(String),
+    /// Another git process holds a lock this write needs, and still did after
+    /// a few short retries (ADR-194). rein never deletes the lock itself: it
+    /// is usually an agent's git that is still running.
+    #[error(
+        "Another git process is using this repository: {path} is locked. Wait for it to finish, then try again. If no git is running, the lock was left behind and can be deleted."
+    )]
+    Locked {
+        /// The lock file, or the ref, git named.
+        path: String,
+    },
 }
 
 impl GitActionError {
@@ -152,6 +162,10 @@ impl GitActionError {
             Self::Local(_) => (
                 ProtoErrorCode::Internal,
                 "Check the workspace path and the daemon log.",
+            ),
+            Self::Locked { .. } => (
+                ProtoErrorCode::Conflict,
+                "Wait for the other git process to finish, then try again.",
             ),
         };
         ProtoError::new(code, self.to_string(), hint)
@@ -614,6 +628,35 @@ fn git_opt(workspace: &Path, args: &[&str], limit: Duration) -> Option<String> {
 /// `git` keeping stdout byte-exact, for NUL-delimited paths.
 fn git_bytes(workspace: &Path, args: &[&str], limit: Duration) -> Result<Vec<u8>, GitActionError> {
     git_read(workspace, args, limit).map_err(GitActionError::Git)
+}
+
+/// Runs a git write, retrying briefly while another git holds a lock
+/// ([`git::run_write_with_timeout`]), and reports a lock that stayed held as
+/// [`GitActionError::Locked`].
+///
+/// `locked` is [`git::leading_lock_failure`] for commands that run hooks, so a
+/// hook's own lock trouble is reported as the hook's failure.
+fn git_write(
+    workspace: &Path,
+    args: &[&str],
+    locked: fn(&str) -> Option<String>,
+    limit: Duration,
+) -> Result<String, GitActionError> {
+    let output =
+        git::run_write_with_timeout(workspace, args, locked, limit).map_err(GitActionError::Git)?;
+    locked_error(&output, locked)?;
+    git::into_text(output).map_err(GitActionError::Git)
+}
+
+/// [`GitActionError::Locked`] when a failed run says another git holds a lock.
+fn locked_error(
+    (status, _, stderr): &git::RawOutput,
+    locked: fn(&str) -> Option<String>,
+) -> Result<(), GitActionError> {
+    match locked(&String::from_utf8_lossy(stderr)) {
+        Some(path) if !status.success() => Err(GitActionError::Locked { path }),
+        _ => Ok(()),
+    }
 }
 
 /// Whether `path` names an in-progress git operation, resolved by git itself.
@@ -1226,7 +1269,7 @@ pub(crate) fn commit_blocking(
             Some(paths) => args.extend(paths.iter().map(String::as_str)),
             None => args.push("."),
         }
-        git_text(workspace, &args, COMMIT_TIMEOUT)?;
+        git_write(workspace, &args, git::lock_failure, COMMIT_TIMEOUT)?;
     }
 
     // Without paths, `git commit` records the whole index. Refuse when another
@@ -1292,7 +1335,7 @@ pub(crate) fn commit_blocking(
     if let Some(paths) = &paths {
         args.extend(paths.iter().map(String::as_str));
     }
-    if let Err(error) = git_text(workspace, &args, COMMIT_TIMEOUT) {
+    if let Err(error) = git_write(workspace, &args, git::leading_lock_failure, COMMIT_TIMEOUT) {
         let GitActionError::Git(message) = error else {
             return Err(error);
         };
@@ -1452,8 +1495,8 @@ fn remote_is_up_to_date(
     let args = dry_run_push_args(branch, remote);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-    let (success, stdout, stderr) = match git::run_combined_with_timeout(workspace, &args, limit) {
-        Ok(output) => output,
+    let (success, stdout, stderr) = match git::run_fetch(workspace, &args, limit) {
+        Ok(output) => combined(output),
         Err(error) => return Err(classify_push_error(&error)),
     };
     let flags = push_record_flags(&stdout, &refspec);
@@ -1565,11 +1608,23 @@ fn run_push(workspace: &Path, args: &[String]) -> Result<(), GitActionError> {
 /// [`run_push`] with the time that step is allowed inside a shared budget.
 fn run_push_with(workspace: &Path, args: &[String], limit: Duration) -> Result<(), GitActionError> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    match git::run_combined_with_timeout(workspace, &args, limit) {
-        Ok((true, _stdout, _stderr)) => Ok(()),
-        Ok((false, stdout, stderr)) => Err(classify_push_failure(&stdout, &stderr)),
-        Err(error) => Err(classify_push_error(&error)),
+    let output = git::run_network_write(workspace, &args, git::leading_lock_failure, limit)
+        .map_err(|error| classify_push_error(&error))?;
+    locked_error(&output, git::leading_lock_failure)?;
+    match combined(output) {
+        (true, _stdout, _stderr) => Ok(()),
+        (false, stdout, stderr) => Err(classify_push_failure(&stdout, &stderr)),
     }
+}
+
+/// A run's success and its trimmed stdout and stderr, both kept on failure:
+/// a porcelain push reports each ref on stdout even when it exits non-zero.
+fn combined((status, stdout, stderr): git::RawOutput) -> (bool, String, String) {
+    (
+        status.success(),
+        String::from_utf8_lossy(&stdout).trim().to_owned(),
+        String::from_utf8_lossy(&stderr).trim().to_owned(),
+    )
 }
 
 /// Classifies a push or dry-run push from both of its streams.

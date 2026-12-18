@@ -152,11 +152,12 @@ fn origin_remote(repo: &Path) -> Result<String, String> {
 /// The remote's default branch, asked of the remote itself; when it does not
 /// say (some servers do not), the `refs/remotes/<remote>/HEAD` a clone left.
 fn origin_default_branch(repo: &Path, remote: &str) -> Result<String, String> {
-    let listed = git::run_with_timeout(
+    let listed = git::run_fetch(
         repo,
-        ["ls-remote", "--symref", "--", remote, "HEAD"],
+        &["ls-remote", "--symref", "--", remote, "HEAD"],
         FETCH_TIMEOUT,
     )
+    .and_then(git::into_text)
     .map_err(|error| {
         format!(
             "could not reach the remote `{remote}`: {}",
@@ -216,18 +217,22 @@ pub fn resolve_origin_base_on(repo: &Path, branch: Option<&str>) -> Result<Origi
         ));
     }
     let tracking = format!("refs/remotes/{remote}/{branch}");
-    git::run_with_timeout(
-        repo,
-        [
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--",
-            &remote,
-            &format!("+refs/heads/{branch}:{tracking}"),
-        ],
-        FETCH_TIMEOUT,
-    )
+    fetch_coalesced(repo, &remote, &branch, || {
+        git::run_fetch(
+            repo,
+            &[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--",
+                &remote,
+                &format!("+refs/heads/{branch}:{tracking}"),
+            ],
+            FETCH_TIMEOUT,
+        )
+        .and_then(git::into_text)
+        .map(drop)
+    })
     .map_err(|error| {
         format!(
             "could not fetch `{branch}` from the remote `{remote}`: {}",
@@ -250,6 +255,66 @@ pub fn resolve_origin_base_on(repo: &Path, branch: Option<&str>) -> Result<Origi
         branch,
         commit,
     })
+}
+
+/// One remote branch's fetch, shared by the creates that ask for it at once.
+#[derive(Default)]
+struct FetchSlot {
+    /// When the last successful fetch through this slot finished.
+    fetched: Option<std::time::Instant>,
+}
+
+/// The fetch slots in use, by common git dir, remote and branch.
+type FetchSlots = std::sync::Mutex<
+    std::collections::BTreeMap<(PathBuf, String, String), Arc<std::sync::Mutex<FetchSlot>>>,
+>;
+
+/// Runs `fetch` for `<remote>/<branch>` of `repo`'s repository, one at a time
+/// per repository and branch (ADR-194).
+///
+/// Two creates that start from origin together would otherwise race for the
+/// same remote-tracking ref, and the loser fails with `cannot lock ref`
+/// (t3code #19411). A create that waited while another fetch of the same
+/// branch was in flight uses that fetch instead of starting its own, since
+/// the answer it would get is the same. Failures are never shared: the next
+/// create tries for itself.
+fn fetch_coalesced(
+    repo: &Path,
+    remote: &str,
+    branch: &str,
+    fetch: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    static SLOTS: FetchSlots = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let lock_slots = || {
+        SLOTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    };
+    let arrived = std::time::Instant::now();
+    // Linked worktrees of one repository share its refs, so the key is the
+    // common dir; a repository it cannot name is keyed by its own path.
+    let common =
+        git::common_dir(repo, git::observation_timeout()).unwrap_or_else(|_| git::norm(repo));
+    let key = (common, remote.to_owned(), branch.to_owned());
+    let slot = Arc::clone(lock_slots().entry(key.clone()).or_default());
+    let result = {
+        let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.fetched.is_some_and(|finished| finished >= arrived) {
+            Ok(())
+        } else {
+            let result = fetch();
+            if result.is_ok() {
+                guard.fetched = Some(std::time::Instant::now());
+            }
+            result
+        }
+    };
+    // The last one out forgets the slot: a later create fetches afresh.
+    let mut slots = lock_slots();
+    if Arc::strong_count(&slot) == 2 {
+        slots.remove(&key);
+    }
+    result
 }
 
 /// A worktree created for a thread.
@@ -1848,8 +1913,7 @@ fn create_at(
     if !moving
         && submodules != rein_protocol::WorktreeSubmodules::None
         && dest.join(".gitmodules").is_file()
-        && let Err(error) =
-            git::run_with_timeout(&dest, submodule_args(&dest, submodules), CREATE_TIMEOUT)
+        && let Err(error) = init_submodules(&dest, submodules)
     {
         let created = CreatedWorktree {
             registration,
@@ -1950,6 +2014,25 @@ fn clean_failed_add(
         removed = delete_created_branch(repo, dest, branch, head) && removed;
     }
     removed
+}
+
+/// Checks out `dest`'s submodules as a network git ([`git::network_command`]).
+///
+/// Registering a submodule writes the repository's shared `.git/config`, and
+/// git refuses rather than waits when another create holds `config.lock`
+/// (t3code #25700), so a run that found it held is tried again shortly.
+fn init_submodules(dest: &Path, mode: rein_protocol::WorktreeSubmodules) -> Result<String, String> {
+    let args = submodule_args(dest, mode);
+    git::run_write_command(
+        || {
+            let mut command = git::network_command(dest, true);
+            command.args(&args);
+            command
+        },
+        git::lock_failure,
+        CREATE_TIMEOUT,
+    )
+    .and_then(git::into_text)
 }
 
 /// `git submodule update` with the local-path permission a checkout of a
@@ -6456,5 +6539,76 @@ mod tests {
         assert_eq!(base.remote, "upstream");
         assert_eq!(base.branch, "trunk");
         assert_eq!(base.commit, Upstream::rev(&fixture.upstream, "trunk"));
+    }
+
+    /// Several creates starting from origin at once all get the fresh base
+    /// instead of racing for the remote-tracking ref (ADR-194).
+    #[test]
+    fn concurrent_starts_from_origin_all_succeed() {
+        let fixture = Upstream::new();
+        let expected = Upstream::rev(&fixture.upstream, "trunk");
+        let bases: Vec<_> = std::thread::scope(|scope| {
+            let starts: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| resolve_origin_base(&fixture.project)))
+                .collect();
+            starts
+                .into_iter()
+                .map(|start| start.join().expect("joined"))
+                .collect()
+        });
+        for base in bases {
+            assert_eq!(base.expect("resolve").commit, expected);
+        }
+    }
+
+    /// A create that arrives while the same branch is being fetched uses that
+    /// fetch; a failed fetch is never shared.
+    #[test]
+    fn a_fetch_in_flight_is_shared_and_a_failure_is_not() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let repo = tempfile::tempdir().expect("repo");
+        let runs = AtomicUsize::new(0);
+        let (started, wait_started) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                fetch_coalesced(repo.path(), "origin", "shared", || {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    started.send(()).expect("signal");
+                    std::thread::sleep(Duration::from_millis(300));
+                    Ok(())
+                })
+            });
+            wait_started.recv().expect("first fetch started");
+            let second = fetch_coalesced(repo.path(), "origin", "shared", || {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            });
+            assert_eq!(second, Ok(()));
+            assert_eq!(first.join().expect("joined"), Ok(()));
+        });
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "one fetch served both");
+
+        // Once nobody waits, the next create fetches afresh.
+        fetch_coalesced(repo.path(), "origin", "shared", || {
+            runs.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .expect("fetched");
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+        let (started, wait_started) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                fetch_coalesced(repo.path(), "origin", "failing", || {
+                    started.send(()).expect("signal");
+                    std::thread::sleep(Duration::from_millis(300));
+                    Err("offline".to_owned())
+                })
+            });
+            wait_started.recv().expect("first fetch started");
+            let second = fetch_coalesced(repo.path(), "origin", "failing", || Ok(()));
+            assert_eq!(second, Ok(()), "the second create tried for itself");
+            assert!(first.join().expect("joined").is_err());
+        });
     }
 }

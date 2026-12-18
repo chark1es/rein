@@ -2332,3 +2332,48 @@ async fn a_burst_of_status_requests_shares_its_git_reads() {
         one * 10
     );
 }
+
+/// A commit that finds `index.lock` held by another git tries again for a
+/// short while, then says another git is using the repository. The lock is
+/// never deleted (ADR-194).
+#[test]
+fn a_commit_blocked_by_a_held_index_lock_says_so_and_keeps_the_lock() {
+    let repo = Repo::new();
+    repo.write("a.txt", "changed\n");
+    let lock = repo.path().join(".git/index.lock");
+    std::fs::write(&lock, "").expect("hold the lock");
+    let started = Instant::now();
+    let error = commit_blocking(repo.path(), "Blocked", true, None).expect_err("locked");
+    assert!(
+        error
+            .to_string()
+            .starts_with("Another git process is using this repository"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("index.lock"), "{error}");
+    assert_eq!(error.into_proto().code, ProtoErrorCode::Conflict);
+    assert!(
+        started.elapsed() >= Duration::from_millis(400),
+        "it waited for the lock before giving up"
+    );
+    assert!(lock.exists(), "rein never deletes a lock");
+}
+
+/// A lock released while the commit waits lets it through.
+#[test]
+fn a_commit_waits_out_a_lock_that_is_released() {
+    let repo = Repo::new();
+    repo.write("a.txt", "changed\n");
+    let lock = repo.path().join(".git/index.lock");
+    std::fs::write(&lock, "").expect("hold the lock");
+    let release = {
+        let lock = lock.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            std::fs::remove_file(lock).expect("release the lock");
+        })
+    };
+    let result = commit_blocking(repo.path(), "Waited", true, None).expect("commit");
+    release.join().expect("released");
+    assert_eq!(result.subject, "Waited");
+}

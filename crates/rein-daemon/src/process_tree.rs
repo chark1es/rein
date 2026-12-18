@@ -168,6 +168,7 @@ pub(crate) struct ChildTree {
     id: Option<u64>,
     /// Set once the child is reaped: its id may name another process then,
     /// so it is never signalled again.
+    #[cfg_attr(not(unix), allow(dead_code))]
     reaped: bool,
     #[cfg(windows)]
     job: Option<Arc<Job>>,
