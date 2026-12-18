@@ -654,6 +654,24 @@ async fn github_required_status_on_page_two_replaces_the_placeholder() {
 }
 
 #[tokio::test]
+async fn github_later_status_404_is_not_an_empty_list() {
+    let rows = vec![fixture(GH_STATUS_VERCEL)["statuses"][0].clone(); 100];
+    let server = github_server(ok(GH_RUNS), ResponseTemplate::new(404)).await;
+    Mock::given(path(format!("{GH_BASE}/commits/{GH_SHA}/status")))
+        .and(query_param("page", "1"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"total_count":101,"statuses":rows})),
+        )
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    assert!(matches!(
+        github_checks(&server).await,
+        Err(ForgeError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
 async fn github_rejects_incomplete_check_and_status_pages() {
     for length in [0, 1, 100] {
         let runs = vec![fixture(GH_RUNS)["check_runs"][0].clone(); length];
@@ -692,6 +710,22 @@ async fn gitlab_jobs_with_a_sixth_page_fail_the_read() {
     Mock::given(path_regex(r"/pipelines/77/jobs$"))
         .respond_with(ok(GL_JOBS_WARNINGS).insert_header("link", format!("<{next}>; rel=\"next\"")))
         .with_priority(1)
+        .mount(&server)
+        .await;
+    assert!(gitlab_checks(&server).await.is_err());
+}
+
+#[tokio::test]
+async fn gitlab_losing_access_after_page_one_cannot_fall_back_to_the_pipeline() {
+    let server = gitlab_server(ResponseTemplate::new(403)).await;
+    let next = format!(
+        "{}/api/v4/projects/acme%2Fwidget/pipelines/77/jobs?page=2",
+        server.uri()
+    );
+    Mock::given(path_regex(r"/pipelines/77/jobs$"))
+        .respond_with(ok(GL_JOBS_WARNINGS).insert_header("link", format!("<{next}>; rel=\"next\"")))
+        .with_priority(1)
+        .up_to_n_times(1)
         .mount(&server)
         .await;
     assert!(gitlab_checks(&server).await.is_err());
