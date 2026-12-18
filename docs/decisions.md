@@ -14432,24 +14432,34 @@ into a WSL computer were not translated.
 
 **Status:** Accepted
 
-A terminal snapshot can contain 8 MiB of ANSI, while a paired connection closes
-on an application frame over 512 KiB. On attach and resync, a blocking worker
-copies the grid and its sequence under the screen lock, then renders outside
-the lock. Older paired clients get the newest lines that fit the connection
-budget, allowing for the binary header. Loopback keeps its existing limit.
+A terminal snapshot can hold 8 MiB of ANSI, while a paired connection closes
+on an application frame over 512 KiB. The attach reply was safe, because JSON
+text is split into frames, but the binary resync a lagging viewer gets was
+sent whole and could close the paired session with every thread on it.
 
-A viewer can opt in with `snapshot_parts` on attach. For an oversized snapshot
-the daemon sends binary kind 10 with the same stream and sequence on every
-part. Two little-endian u32 values give the byte offset and total byte count.
-On attach the daemon first answers with the stream id and an empty snapshot at
-sequence zero. The viewer joins contiguous bytes up to the 8 MiB cap, resets
-the terminal once, and acknowledges the completed snapshot. An older daemon
-ignores the opt-in and sends its usual snapshot.
-
-A session batches PTY reads until 2 ms after the first byte or 64 KiB, then
-assigns one sequence for all viewers. This preserves the query identities
-from ADR-007 and keeps the existing eight-chunk, 64 KiB credit window. A
-deadline thread can flush an echo while the reader waits. The Windows startup
-cursor query and the end of the stream force a flush. Process waiters still
-learn of exit at reap time. Each viewer waits for the final output sequence
-and a free outbound slot before it sends the exit message.
+- A resync snapshot never exceeds one binary frame for a viewer that cannot
+  take parts: it keeps the newest lines that fit the connection's frame limit,
+  less the binary header. Loopback viewers keep the 8 MiB limit.
+- A viewer opts in with `snapshot_parts` on `terminal_attach`. A snapshot over
+  one frame then goes as binary kind 10 (`pty_snapshot_part`), every part at
+  the snapshot's stream and sequence, each payload starting with the byte
+  offset and the total size as little-endian u32. The viewer joins contiguous
+  parts (at most 8 MiB), resets the terminal once and acknowledges the
+  sequence. The snapshot holds the whole credit window until that ack, so a
+  viewer that keeps lagging cannot queue one large replay after another. On
+  attach the reply then carries an empty snapshot at sequence zero and the
+  parts follow it, before any live output. Older clients keep the inline
+  attach snapshot; an older daemon ignores the opt-in.
+- Snapshots copy the grid and its sequence under the screen lock and render
+  outside it, on a blocking thread, so the PTY reader is not stalled.
+- A session batches PTY reads until 2 ms after the first byte or 64 KiB, and
+  at once when a read carries a cursor-position query. Batching happens once,
+  at the source, so all viewers share one chunk sequence and the query
+  positions of ADR-007 keep their meaning. The credit window stays eight
+  chunks and 64 KiB, so no client change is needed; larger chunks already
+  carry far more per round trip than single ConPTY reads did. The end of the
+  stream and the exit publication emit what is held first.
+- The exit notice is queued on each viewer with the last output sequence. The
+  viewer task sends it once that output was sent and waits for an outbound
+  slot like any frame, so a full queue cannot drop it and it cannot overtake
+  the last lines.

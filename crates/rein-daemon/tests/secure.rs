@@ -1904,8 +1904,11 @@ async fn large_terminal_snapshot_keeps_the_secure_socket_open() {
             panic!("expected attach")
         };
         if snapshot_parts.is_none() {
-            assert!(snapshot.contains("line 6000 "));
-            assert!(snapshot.len() < rein_transport::DEFAULT_MAX_FRAME_BYTES);
+            // An older client still gets the whole history inline: the reply
+            // is JSON text, which the daemon splits into frames that fit.
+            assert!(snapshot.len() > rein_transport::DEFAULT_MAX_FRAME_BYTES);
+            assert!(snapshot.contains("line 1100 ") && snapshot.contains("line 6000 "));
+            assert!(start_seq > 0);
         } else {
             assert!(snapshot.is_empty());
             assert_eq!(start_seq, 0);

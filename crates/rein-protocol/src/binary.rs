@@ -31,6 +31,10 @@ use thiserror::Error;
 /// Length of every binary frame header.
 pub const BINARY_HEADER_LEN: usize = 16;
 
+/// Bytes before the data in a [`BinaryKind::PtySnapshotPart`] payload: the
+/// slice's offset and the snapshot's total size, both little-endian u32.
+pub const SNAPSHOT_PART_HEADER_LEN: usize = 8;
+
 /// Magic bytes at the start of a binary frame.
 pub const BINARY_MAGIC: [u8; 2] = *b"H4";
 
@@ -149,8 +153,10 @@ pub enum BinaryKind {
     /// One JPEG still of a watched device's screen, daemon to client
     /// (ADR-153); `seq` counts the stills on that stream.
     DeviceFrame = 9,
-    /// One ordered slice of a snapshot at this sequence (ADR-192).
-    /// Payload starts with byte offset and total size as little-endian u32s.
+    /// One ordered slice of a snapshot at this sequence, sent only to a viewer
+    /// that attached with `snapshot_parts` (ADR-192). The payload starts with
+    /// the slice's byte offset and the snapshot's total size as little-endian
+    /// u32s ([`SNAPSHOT_PART_HEADER_LEN`] bytes), then the slice.
     PtySnapshotPart = 10,
 }
 

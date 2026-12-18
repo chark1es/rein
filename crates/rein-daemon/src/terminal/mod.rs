@@ -80,13 +80,20 @@ pub struct Attached {
     pub viewer: Arc<Viewer>,
     /// Session the viewer belongs to.
     pub session: Arc<Session>,
+    /// Whether the snapshot is sent as binary parts after the reply.
+    pub parts: bool,
 }
 
 impl Attached {
-    /// Large negotiated snapshots follow the reply as a resync. Send the
-    /// stream id first so a new viewer can immediately route those parts.
+    /// The attach reply.
+    ///
+    /// A snapshot that needs parts follows the reply as binary parts, so the
+    /// reply carries the stream id with an empty snapshot at sequence zero
+    /// and the viewer can route those parts as soon as they arrive. Every
+    /// other snapshot goes inline as JSON text, which the writer splits into
+    /// frames that fit a paired session (ADR-192).
     pub(crate) fn response(&mut self) -> ResponseBody {
-        let (snapshot, start_seq) = if self.viewer.needs_parts(&self.snapshot) {
+        let (snapshot, start_seq) = if self.parts {
             (String::new(), 0)
         } else {
             (std::mem::take(&mut self.snapshot.ansi), self.snapshot.seq)
@@ -98,8 +105,10 @@ impl Attached {
         }
     }
 
+    /// Sends the snapshot parts, if any, then runs the viewer task. Call it
+    /// only after the reply from [`Attached::response`] was queued.
     pub(crate) async fn run(self, viewer_id: ViewerId) {
-        if self.viewer.needs_parts(&self.snapshot)
+        if self.parts
             && !self
                 .viewer
                 .send_snapshot(self.session.stream_id(), &self.snapshot)
@@ -380,8 +389,13 @@ impl TerminalManager {
             reply_positions_v2,
             Arc::clone(&viewer),
         );
-        let snapshot = session.snapshot_capped(viewer.snapshot_limit());
-        if !viewer.needs_parts(&snapshot) {
+        // The attach snapshot is never capped to one frame: inline it goes as
+        // JSON text, which the writer splits, and a viewer that takes parts
+        // gets it in binary parts.
+        let snapshot = session.snapshot();
+        let parts = viewer.needs_parts(&snapshot);
+        if !parts {
+            // The snapshot replaces everything older, so the window starts empty.
             viewer.reset_credit(snapshot.seq);
         }
 
@@ -391,6 +405,7 @@ impl TerminalManager {
             output,
             viewer,
             session,
+            parts,
         })
     }
 

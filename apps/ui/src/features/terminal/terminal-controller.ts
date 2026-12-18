@@ -13,6 +13,7 @@ import {
   encodeBinaryFrame,
   PTY_INPUT_REPLY,
   ptyInputReplySeq,
+  SnapshotAssembler,
 } from "@/lib/client/binary";
 import type { ReinClient } from "@/lib/client/client";
 import { ReinRequestError } from "@/lib/client/errors";
@@ -118,6 +119,7 @@ export class TerminalController {
   private terminalId = "";
   private streamId = 0;
   private tracker: AckTracker | null = null;
+  private readonly snapshotParts = new SnapshotAssembler();
   private pending: BinaryFrame[] = [];
   private disposers: Array<() => void> = [];
   private resizeObserver: ResizeObserver | null = null;
@@ -250,6 +252,7 @@ export class TerminalController {
         cols: Math.max(term.cols, 2),
         rows: Math.max(term.rows, 1),
         reply_positions_v2: true,
+        snapshot_parts: true,
       });
       if (this.disposed) {
         // The view went away while it attached: its detach may have reached
@@ -438,7 +441,13 @@ export class TerminalController {
    */
   private hold(frame: BinaryFrame): void {
     if (this.disposed || this.failed) return;
-    if (frame.kind !== BinaryKind.PtyOutput && frame.kind !== BinaryKind.PtySnapshot) return;
+    if (
+      frame.kind !== BinaryKind.PtyOutput &&
+      frame.kind !== BinaryKind.PtySnapshot &&
+      frame.kind !== BinaryKind.PtySnapshotPart
+    ) {
+      return;
+    }
     // Before the open answers, the stream id is not known yet.
     if (this.streamId !== 0 && frame.streamId !== this.streamId) return;
     this.pending.push(frame);
@@ -538,9 +547,19 @@ export class TerminalController {
     }, RESIZE_DEBOUNCE_MS);
   }
 
-  private applyFrame(frame: NonNullable<ReturnType<typeof decodeBinaryFrame>>): void {
+  private applyFrame(received: NonNullable<ReturnType<typeof decodeBinaryFrame>>): void {
     const term = this.term;
-    if (!term || !this.tracker || frame.streamId !== this.streamId) return;
+    if (!term || !this.tracker || received.streamId !== this.streamId) return;
+
+    let frame = received;
+    if (received.kind === BinaryKind.PtySnapshotPart) {
+      // A large snapshot comes in parts (ADR-192); it applies exactly like a
+      // one-frame snapshot once the last part is in.
+      if (received.seq <= this.tracker.position) return;
+      const payload = this.snapshotParts.accept(received);
+      if (!payload) return;
+      frame = { ...received, kind: BinaryKind.PtySnapshot, payload };
+    }
 
     if (frame.kind === BinaryKind.PtyOutput) {
       if (frame.seq <= this.tracker.position) return;
