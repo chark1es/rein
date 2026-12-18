@@ -120,6 +120,8 @@ export class TerminalController {
   private streamId = 0;
   private tracker: AckTracker | null = null;
   private readonly snapshotParts = new SnapshotAssembler();
+  /** How the process ended, kept so a later snapshot can show it again. */
+  private exit: TerminalExit | null = null;
   private pending: BinaryFrame[] = [];
   private disposers: Array<() => void> = [];
   private resizeObserver: ResizeObserver | null = null;
@@ -468,8 +470,8 @@ export class TerminalController {
 
   private noteExit(exit: TerminalExit): void {
     if (this.status.phase === "exited") return;
-    const suffix = exit.signal ? `signal ${exit.signal}` : `status ${exit.status}`;
-    this.term?.write(`\r\n\u001b[38;5;244m[process exited with ${suffix}]\u001b[0m\r\n`);
+    this.exit = exit;
+    this.writeExitLine(exit);
     this.emit({
       phase: "exited",
       message: exit.signal
@@ -477,6 +479,11 @@ export class TerminalController {
         : i18n.t("thread:terminal.exitedStatus", { status: exit.status }),
       exit,
     });
+  }
+
+  private writeExitLine(exit: TerminalExit): void {
+    const suffix = exit.signal ? `signal ${exit.signal}` : `status ${exit.status}`;
+    this.term?.write(`\r\n\u001b[38;5;244m[process exited with ${suffix}]\u001b[0m\r\n`);
   }
 
   private bindTheme(): void {
@@ -597,6 +604,10 @@ export class TerminalController {
         this.queryTracker.endChunk();
         this.scheduleAck();
       });
+      // The reset cleared the exit line. A snapshot that lands after the exit
+      // (the last part of an attach to a finished command, or a late resync)
+      // shows it again; xterm parses writes in order, so it follows the screen.
+      if (this.status.phase === "exited" && this.exit) this.writeExitLine(this.exit);
     }
   }
 

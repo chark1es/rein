@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { TerminalExit } from "@/gen";
 import {
   type BinaryFrame,
   BinaryKind,
@@ -128,6 +129,7 @@ function fakeClient(
   binary: BinarySink,
   startSeq = 0,
   requests: Array<Record<string, unknown>> = [],
+  exit: TerminalExit | null = null,
 ) {
   return {
     getSnapshot: () => ({ status: "online" }),
@@ -142,7 +144,7 @@ function fakeClient(
         }
         return {
           type: "terminal_attached",
-          terminal: TERMINAL_INFO,
+          terminal: exit ? { ...TERMINAL_INFO, alive: false, exit } : TERMINAL_INFO,
           snapshot: "",
           start_seq: startSeq,
         };
@@ -172,12 +174,14 @@ async function startController(
     attachTo?: string;
     /** Another view on the same connection. */
     client?: ReinClient;
+    /** The terminal had already exited when it was attached. */
+    exit?: TerminalExit;
   } = {},
 ) {
   const controller = new TerminalController();
   const binary: BinarySink = { handler: null };
   await controller.start({
-    client: extra.client ?? fakeClient(sent, binary, startSeq, extra.requests),
+    client: extra.client ?? fakeClient(sent, binary, startSeq, extra.requests, extra.exit ?? null),
     threadId: null,
     host: "host_test",
     cwd: "/tmp",
@@ -294,6 +298,44 @@ describe("terminal controller query replies", () => {
     pushOutput(binary, 6, "next");
     expect(write).toHaveBeenCalledTimes(2);
     expect(write).toHaveBeenLastCalledWith(new TextEncoder().encode("next"), expect.any(Function));
+    controller.dispose();
+  });
+
+  it("shows the exit line again after a snapshot lands on a finished terminal", async () => {
+    const exit = { status: 3, signal: null } as TerminalExit;
+    const log: string[] = [];
+    const exitLine = "[process exited with status 3]";
+    const { term, controller, binary } = await startController([], 0, { exit });
+    const spyWrite = vi.spyOn(term, "write").mockImplementation((data) => {
+      const text = typeof data === "string" ? data : new TextDecoder().decode(data);
+      log.push(text.includes(exitLine) ? "exit" : `write:${text}`);
+    });
+    vi.spyOn(term, "reset").mockImplementation(() => log.push("reset"));
+
+    // The attach reply came with an empty snapshot; the history follows in parts.
+    const data = new TextEncoder().encode("history");
+    const part = (seq: number, start: number, end: number) => {
+      const payload = new Uint8Array(8 + end - start);
+      const header = new DataView(payload.buffer);
+      header.setUint32(0, start, true);
+      header.setUint32(4, data.length, true);
+      payload.set(data.subarray(start, end), 8);
+      const bytes = encodeBinaryFrame({
+        kind: BinaryKind.PtySnapshotPart,
+        streamId: TERMINAL_INFO.stream_id,
+        seq,
+        payload,
+      });
+      binary.handler?.(bytes.buffer as ArrayBuffer);
+    };
+    part(4, 0, 3);
+    part(4, 3, data.length);
+    expect(log).toEqual(["reset", "write:history", "exit"]);
+
+    // A late resync snapshot keeps it too.
+    pushSnapshot(binary, 9, "screen");
+    expect(log.slice(3)).toEqual(["reset", "write:screen", "exit"]);
+    spyWrite.mockRestore();
     controller.dispose();
   });
 
