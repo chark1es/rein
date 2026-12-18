@@ -4258,6 +4258,24 @@ describe("relay parking", () => {
     },
   );
 
+  it("keeps relay restart jitter on an online push", () => {
+    vi.useFakeTimers();
+    const { client, transports } = harness(() =>
+      Object.assign(new PendingTransport(), { relayOnly: true }),
+    );
+    try {
+      client.start();
+      transports[0]?.handlers?.onClose({ code: 1012, wasClean: false, reason: "relay_restarting" });
+      client.wakeForPresence();
+      expect(transports).toHaveLength(1);
+      vi.advanceTimersByTime(3_000);
+      expect(transports).toHaveLength(2);
+    } finally {
+      client.stop();
+      vi.useRealTimers();
+    }
+  });
+
   it("extends a pending retry on an offline push without delaying a manual wake", () => {
     vi.useFakeTimers();
     const { client, transports } = harness(() =>

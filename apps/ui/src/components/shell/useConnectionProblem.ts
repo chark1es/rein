@@ -145,7 +145,7 @@ export function useConnectionProblem(options: { effects?: boolean } = {}): {
     const before = wasOnline.current;
     wasOnline.current = hostOnline;
     if (effects && before === false && hostOnline === true && snapshot.status !== "online") {
-      getClient().wake();
+      getClient().wakeForPresence();
     }
   }, [effects, hostOnline, snapshot.status]);
 

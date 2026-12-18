@@ -1582,8 +1582,8 @@ function relayAnswered(error: unknown): boolean {
 export function applyRelayPresence(presence: RelayPresence): void {
   const state = getRemoteState();
   const known =
-    state.machines.some((machine) => machine.id === presence.machineId) ||
-    state.linkedMachines.some((machine) => machine.id === presence.machineId);
+    state.machines.find((machine) => machine.id === presence.machineId) ??
+    state.linkedMachines.find((machine) => machine.id === presence.machineId);
   if (!known) return;
   presencePushes += 1;
   pushedPresence.set(presence.machineId, { seq: presencePushes, presence });
@@ -1597,7 +1597,7 @@ export function applyRelayPresence(presence: RelayPresence): void {
     // A push came over the relay socket, so rein-connect is reachable.
     relayReachable: true,
   });
-  notePresence(presence.machineId, presence.online);
+  if (known.online !== presence.online) notePresence(presence.machineId, presence.online);
 }
 
 /**

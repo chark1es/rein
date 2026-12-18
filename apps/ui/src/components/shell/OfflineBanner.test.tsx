@@ -18,13 +18,13 @@ const mock = vi.hoisted(() => ({
     ui: { layout: { sidebarOpen: true } },
   },
   reconnectNow: vi.fn(),
-  wake: vi.fn(),
+  wakeForPresence: vi.fn(),
   navigate: vi.fn(),
 }));
 
 vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
-  getClient: () => ({ reconnectNow: mock.reconnectNow, wake: mock.wake }),
+  getClient: () => ({ reconnectNow: mock.reconnectNow, wakeForPresence: mock.wakeForPresence }),
   navigate: mock.navigate,
 }));
 
@@ -104,7 +104,7 @@ beforeEach(() => {
   mock.state.ui.layout.sidebarOpen = true;
   mock.reconnectNow.mockClear();
   mock.navigate.mockClear();
-  mock.wake.mockClear();
+  mock.wakeForPresence.mockClear();
   onLine = true;
   Object.defineProperty(window.navigator, "onLine", { configurable: true, get: () => onLine });
 });
@@ -358,8 +358,8 @@ describe("connection banner (ADR-092)", () => {
   it("wakes the client the moment rein-connect says the computer is back", () => {
     remote({ machines: [machine(false)] });
     render(<OfflineBanner />);
-    expect(mock.wake).not.toHaveBeenCalled();
+    expect(mock.wakeForPresence).not.toHaveBeenCalled();
     act(() => remote({ machines: [machine(true)] }));
-    expect(mock.wake).toHaveBeenCalledTimes(1);
+    expect(mock.wakeForPresence).toHaveBeenCalledTimes(1);
   });
 });

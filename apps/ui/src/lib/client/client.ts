@@ -2854,10 +2854,11 @@ export class ReinClient {
     this.retryImmediately();
   }
 
-  /** Presence can shorten a backoff, but never restarts an open or opening socket. */
+  /** Only a parked retry can skip its delay. Preserve relay restart jitter. */
   wakeForPresence(): void {
+    const parked = this.relayOnly && this.relayOffline;
     this.relayOffline = false;
-    if (this.reconnectTimer) this.retryImmediately();
+    if (parked && this.reconnectTimer) this.retryImmediately();
   }
 
   /** The engine retries degraded paths inside its resume grace. Once the

@@ -74,6 +74,7 @@ describe("relay presence pushes (ADR-092)", () => {
       .mockReturnValue({ wakeForPresence } as unknown as ReinClient);
     try {
       applyRelayPresence({ machineId: "m1", online: true, lastSeenAt: null, onlineSince: null });
+      applyRelayPresence({ machineId: "m1", online: true, lastSeenAt: null, onlineSince: 123 });
       expect(lookup).toHaveBeenCalledWith("machine:m1");
       expect(wakeForPresence).toHaveBeenCalledOnce();
     } finally {
