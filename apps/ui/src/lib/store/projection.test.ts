@@ -978,7 +978,12 @@ describe("foldEvent", () => {
 
   it("ends a tool call still running when its turn completes", () => {
     let log = createThreadLog();
-    log = foldEvent(log, { type: "tool_call", thread_id: "t1", turn_id: "turn_1", tool_call: TOOL });
+    log = foldEvent(log, {
+      type: "tool_call",
+      thread_id: "t1",
+      turn_id: "turn_1",
+      tool_call: TOOL,
+    });
     log = foldEvent(
       log,
       {
@@ -999,7 +1004,12 @@ describe("foldEvent", () => {
 
   it("does not let a late update reopen a tool call on an ended turn", () => {
     let log = createThreadLog();
-    log = foldEvent(log, { type: "tool_call", thread_id: "t1", turn_id: "turn_1", tool_call: TOOL });
+    log = foldEvent(log, {
+      type: "tool_call",
+      thread_id: "t1",
+      turn_id: "turn_1",
+      tool_call: TOOL,
+    });
     log = foldEvent(log, {
       type: "turn_completed",
       thread_id: "t1",
@@ -1007,7 +1017,12 @@ describe("foldEvent", () => {
       status: "interrupted",
       usage: USAGE,
     });
-    log = foldEvent(log, { type: "tool_call", thread_id: "t1", turn_id: "turn_1", tool_call: TOOL });
+    log = foldEvent(log, {
+      type: "tool_call",
+      thread_id: "t1",
+      turn_id: "turn_1",
+      tool_call: TOOL,
+    });
     expect(log.turns[0]?.items[0]).toMatchObject({ toolCall: { status: "failed" } });
 
     // A late call the turn never showed is not shown running either.
