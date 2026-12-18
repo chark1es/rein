@@ -7,6 +7,18 @@ All notable changes to rein are recorded here. The format follows
 
 ### Added
 
+- **The desktop app restarts this computer's daemon when it stops.** A daemon that crashes, runs
+  out of memory or is stopped from Activity Monitor or Task Manager starts again on its own, backing
+  off when it keeps failing, instead of leaving the app reconnecting until you quit and reopen
+  rein. If its data was saved by a newer rein, the app says so and stops retrying (ADR-220).
+- **Agents get your login shell's environment.** When rein is opened from the Dock, Finder or a
+  launcher, or runs as a launchd service, agents now see the `PATH`, language, certificate bundle
+  and SSH agent variables from your shell's startup files, so nvm or Homebrew tools, corporate CAs
+  and an SSH agent your shell sets up (1Password, Secretive) work; on macOS the shell's agent takes
+  the place of the system's default one. Nothing you set explicitly is replaced; set
+  `REIN_NO_SHELL_ENV=1` to turn it off (ADR-220).
+- **A window whose page crashed comes back by itself** on Windows, Linux and macOS, waiting longer
+  and showing a short note if it keeps crashing (ADR-220).
 - **WSL headless install across distributions and Use WSL only mode on Windows.** On a Windows
   desktop with WSL, Settings → Hosts (and the Welcome page) detect installed user distributions
   (skipping Docker, Rancher and Podman helper distros), offer one-click **Install rein in WSL**
@@ -74,6 +86,8 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- The desktop app's logging no longer crashes the app when its stderr is a closed pipe, a closed
+  terminal or a full disk (ADR-220).
 - **A dead agent no longer leaves cards and spinners behind.** When an agent's process dies, is
   restarted or is detached, its approval and question cards come down on every device instead of
   waiting for an answer that cannot arrive, so the thread can be rewound and its next session ended

@@ -40,8 +40,10 @@ mod main_view;
 mod platform;
 mod port_forward;
 mod preview;
+mod reload_policy;
 mod remote_update;
 mod remote_updates;
+mod renderer;
 mod settings;
 mod shutdown;
 mod ssh;
@@ -157,6 +159,11 @@ pub fn run() {
     // Windows; Linux binds it through the Wayland portal instead (ADR-154).
     #[cfg(any(target_os = "macos", windows))]
     let builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
+    // A dead page reloads with a backoff (ADR-220); Windows and Linux watch
+    // it in setup (`renderer::watch`).
+    #[cfg(target_os = "macos")]
+    let builder =
+        builder.on_web_content_process_terminate(renderer::on_web_content_process_terminate);
     let app = builder
         // A second launch focuses the running app instead of starting another
         // daemon and window. On Linux the AppIndicator can exist without a
@@ -226,6 +233,7 @@ pub fn run() {
         .invoke_handler(main_view::only_main(tauri::generate_handler![
             commands::daemon_endpoints,
             commands::own_daemon,
+            daemon::daemon_state,
             commands::open_external,
             preview::preview_capabilities,
             preview::preview_prepare,
@@ -299,6 +307,9 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             diagnostics::init(&handle);
+            // Before any webview exists: macOS reports a dead page to it
+            // from the main window built below (ADR-220).
+            app.manage(renderer::RendererState::default());
             for note in &carried_over {
                 diagnostics::info(note);
             }
@@ -336,6 +347,8 @@ pub fn run() {
                     }
                 });
             }
+            // A page whose process dies is reloaded (ADR-220).
+            renderer::watch(&handle);
             // Reads the install record, so it needs the app's paths.
             app.manage(UpdateState::new(&handle));
             // Reads persisted WSL settings before daemon::bootstrap decides

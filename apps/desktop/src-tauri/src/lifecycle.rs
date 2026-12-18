@@ -29,7 +29,7 @@
 //! between before it looks for processes. So a spawn can never slip in after
 //! a stop has looked: it is either seen by the stop, or stops itself.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -276,22 +276,138 @@ impl Quitting {
     }
 }
 
-/// How many times the shell starts the sidecar on its own, in all.
-pub const MAX_SPAWN_ATTEMPTS: u32 = 3;
+/// Starts in a row, none of which became ready, that one caller waits
+/// through before it reports the daemon offline. The supervisor keeps
+/// trying after that, more slowly ([`SpawnAttempts::next_at`]).
+pub const INLINE_ATTEMPTS: u32 = 3;
 
-/// The least time between two of those starts.
-pub const SPAWN_BACKOFF: Duration = Duration::from_secs(2);
+/// The wait before the second start of a streak; it doubles with each
+/// start that did not become ready (t3code `calculateRestartDelay`).
+pub const RESTART_BACKOFF_FIRST: Duration = Duration::from_millis(500);
 
-/// The shell's own attempts to start the sidecar.
+/// The longest wait between two starts of a streak.
+pub const RESTART_BACKOFF_MAX: Duration = Duration::from_secs(10);
+
+/// How long a start counts against [`STARTS_PER_WINDOW`].
+pub const CRASH_WINDOW: Duration = Duration::from_secs(5 * 60);
+
+/// The most starts in any [`CRASH_WINDOW`]: a daemon that crashes soon
+/// after each start is started again only as the oldest leaves the window.
+pub const STARTS_PER_WINDOW: usize = 6;
+
+/// The exit code `reind` uses when its data was written by a newer rein
+/// (`rein_daemon::INCOMPATIBLE_DATA_EXIT_CODE`, ADR-220). Starting it again
+/// cannot help.
+pub const INCOMPATIBLE_DATA_EXIT_CODE: i32 = 78;
+
+/// Why the local daemon cannot run until something changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonFailure {
+    /// Its data was written by a newer rein: install that version (or a
+    /// newer one) again.
+    NewerData,
+}
+
+/// What the shell does after its sidecar exited on its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterExit {
+    /// Start it again, when the attempts allow.
+    Restart,
+    /// Do not: report this and wait for the person.
+    Fail(DaemonFailure),
+}
+
+/// What an exit with `code` asks of the shell. Every exit is started again
+/// (a crash, a kill, a stop from Activity Monitor) except the ones the
+/// daemon marks as permanent.
+pub fn after_exit(code: Option<i32>) -> AfterExit {
+    match code {
+        Some(INCOMPATIBLE_DATA_EXIT_CODE) => AfterExit::Fail(DaemonFailure::NewerData),
+        _ => AfterExit::Restart,
+    }
+}
+
+/// Lets one supervisor at a time start the sidecar again (ADR-220).
 ///
-/// Not one attempt for good: a sidecar can exit at once because a daemon
-/// that is still shutting down (a quit just before this launch) holds the
-/// data directory. A later attempt may start it then, but only a few, and
-/// spaced out, so a daemon that cannot run is not restarted in a loop.
+/// An exit that arrives while a supervisor runs is left to it. That supervisor
+/// must then not stop just because the daemon answered: the sidecar that
+/// answered may have exited between the answer and the release. So every
+/// exit of the shell's own sidecar is counted ([`RestartGuard::record_exit`]),
+/// the supervisor notes the count before the check that answered
+/// ([`RestartGuard::mark`]), and [`RestartGuard::finish_after_ready`] goes on
+/// only for an exit after that. An exit the supervisor already saw (a start
+/// that failed before another daemon, a launch agent, answered) is behind
+/// the mark and never makes it poll a healthy daemon again.
+#[derive(Debug, Default)]
+pub struct RestartGuard {
+    held: AtomicBool,
+    exits: AtomicU64,
+}
+
+/// How many of the shell's own sidecars had exited when a supervisor checked
+/// that the daemon answers ([`RestartGuard::mark`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExitMark(u64);
+
+impl RestartGuard {
+    /// Whether the caller is now the one supervisor.
+    pub fn try_begin(&self) -> bool {
+        !self.held.swap(true, Ordering::SeqCst)
+    }
+
+    /// Releases the guard after the supervisor gave up.
+    pub fn end(&self) {
+        self.held.store(false, Ordering::SeqCst);
+    }
+
+    /// Counts an exit of the sidecar the shell runs as its own. Before the
+    /// exit tries [`RestartGuard::try_begin`], so a supervisor releasing at
+    /// the same time sees one or the other.
+    pub fn record_exit(&self) {
+        self.exits.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The exits so far: taken just before the check whose answer ends a
+    /// supervisor run.
+    pub fn mark(&self) -> ExitMark {
+        ExitMark(self.exits.load(Ordering::SeqCst))
+    }
+
+    /// Releases the guard after the daemon answered; `true` when the caller
+    /// must go on: an own sidecar exited after `mark` (its exit found the
+    /// guard held), and no other supervisor took it since.
+    pub fn finish_after_ready(&self, mark: ExitMark) -> bool {
+        self.end();
+        self.mark() != mark && self.try_begin()
+    }
+
+    /// Whether a supervisor is running.
+    #[cfg(test)]
+    fn is_held(&self) -> bool {
+        self.held.load(Ordering::SeqCst)
+    }
+}
+
+/// The shell's own starts of the sidecar: a supervisor's restart policy.
+///
+/// A sidecar can exit at once (a daemon still shutting down holds the data
+/// directory), or crash later. Every start counts in a streak that ends when
+/// the daemon reports ready; within a streak the starts back off from
+/// [`RESTART_BACKOFF_FIRST`] to [`RESTART_BACKOFF_MAX`]. Across streaks, at
+/// most [`STARTS_PER_WINDOW`] starts fit in any [`CRASH_WINDOW`], so a daemon
+/// that crashes on every start is never restarted in a loop, yet is always
+/// tried again later: the budget is per window, not for the shell's life.
 #[derive(Debug, Default)]
 pub struct SpawnAttempts {
-    made: u32,
+    /// Starts since the daemon was last ready.
+    streak: u32,
+    /// When the latest start began.
     last: Option<Instant>,
+    /// When each recent start began, oldest first.
+    recent: std::collections::VecDeque<Instant>,
+    /// The daemon cannot run until the person acts ([`DaemonFailure`]).
+    blocked: bool,
 }
 
 impl SpawnAttempts {
@@ -299,29 +415,58 @@ impl SpawnAttempts {
     /// `running`: a sidecar this shell started is still alive (perhaps still
     /// starting up), so another must not start beside it.
     pub fn begin(&mut self, now: Instant, running: bool) -> bool {
-        if running || self.made >= MAX_SPAWN_ATTEMPTS {
+        if running || self.blocked {
             return false;
         }
-        if self
-            .last
-            .is_some_and(|last| now.saturating_duration_since(last) < SPAWN_BACKOFF)
-        {
+        if self.due_at().is_some_and(|at| at > now) {
             return false;
         }
-        self.made += 1;
+        self.streak = self.streak.saturating_add(1);
         self.last = Some(now);
+        while self
+            .recent
+            .front()
+            .is_some_and(|oldest| now.saturating_duration_since(*oldest) >= CRASH_WINDOW)
+        {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(now);
         true
     }
 
-    /// When the next attempt may begin; `None` when none is left.
+    /// When the next start may begin; `None` while blocked. In the past (or
+    /// now) when one may begin at once.
     pub fn next_at(&self) -> Option<Instant> {
-        if self.made >= MAX_SPAWN_ATTEMPTS {
+        if self.blocked {
             return None;
         }
-        Some(
-            self.last
-                .map_or_else(Instant::now, |last| last + SPAWN_BACKOFF),
-        )
+        Some(self.due_at().unwrap_or_else(Instant::now))
+    }
+
+    /// When the next start is due after the latest one; `None` before any.
+    fn due_at(&self) -> Option<Instant> {
+        let last = self.last?;
+        let backoff = if self.streak == 0 {
+            Duration::ZERO
+        } else {
+            backoff(self.streak)
+        };
+        let mut at = last + backoff;
+        if self.recent.len() >= STARTS_PER_WINDOW {
+            let oldest_counted = self.recent[self.recent.len() - STARTS_PER_WINDOW];
+            at = at.max(oldest_counted + CRASH_WINDOW);
+        }
+        Some(at)
+    }
+
+    /// When a caller waiting for the daemon to answer may try again itself;
+    /// `None` once this streak has used [`INLINE_ATTEMPTS`] (the supervisor
+    /// goes on) or while blocked.
+    pub fn inline_retry_at(&self) -> Option<Instant> {
+        if self.streak >= INLINE_ATTEMPTS {
+            return None;
+        }
+        self.next_at()
     }
 
     /// What a caller does after a launch that started nothing. `own_alive`:
@@ -331,17 +476,42 @@ impl SpawnAttempts {
         if own_alive {
             return NotStarted::Wait;
         }
-        match self.next_at() {
+        match self.inline_retry_at() {
             Some(at) => NotStarted::RetryAt(at),
             None => NotStarted::Offline,
         }
     }
 
+    /// The daemon reported ready: the streak ends, and the next exit is
+    /// restarted without a backoff. Recent starts still count in the window.
+    pub fn on_ready(&mut self) {
+        self.streak = 0;
+    }
+
+    /// The daemon exited in a way starting it again cannot fix.
+    pub fn block(&mut self) {
+        self.blocked = true;
+    }
+
+    /// Whether [`SpawnAttempts::block`] stopped the starts.
+    pub fn is_blocked(&self) -> bool {
+        self.blocked
+    }
+
     /// Starts counting again: after an update install that stopped the
-    /// sidecar on purpose and then failed.
+    /// sidecar on purpose and then failed, or after the shell replaced a
+    /// frozen daemon that made every earlier start exit.
     pub fn reset(&mut self) {
         *self = Self::default();
     }
+}
+
+/// The wait after the `streak`-th start in a row that did not become ready.
+pub fn backoff(streak: u32) -> Duration {
+    let doublings = streak.saturating_sub(1).min(16);
+    RESTART_BACKOFF_FIRST
+        .saturating_mul(1 << doublings)
+        .min(RESTART_BACKOFF_MAX)
 }
 
 /// Starts the sidecar through `gate` when an attempt is due: `running` says
@@ -377,9 +547,10 @@ pub fn launch_if_due<T, R>(
 pub enum NotStarted {
     /// One of ours is running: wait for it to answer.
     Wait,
-    /// Nothing runs and an attempt is left: try again at this time.
+    /// Nothing runs and this caller may try again: at this time.
     RetryAt(Instant),
-    /// Nothing runs and no attempt is left: the daemon is offline, now.
+    /// Nothing runs and this caller's attempts are used up: the daemon is
+    /// offline for now (the supervisor keeps trying later).
     Offline,
 }
 
@@ -947,26 +1118,125 @@ mod tests {
     }
 
     #[test]
-    fn a_sidecar_that_exits_at_once_may_be_started_again_a_few_times() {
+    fn a_sidecar_that_exits_at_once_is_started_again_with_a_growing_backoff() {
         let start = Instant::now();
         let mut attempts = SpawnAttempts::default();
         assert!(attempts.begin(start, false));
         assert!(
-            !attempts.begin(start + SPAWN_BACKOFF * 5, true),
+            !attempts.begin(start + Duration::from_secs(60), true),
             "not beside one that still runs"
         );
         assert!(
             !attempts.begin(start + Duration::from_millis(100), false),
             "not before the backoff"
         );
-        assert_eq!(attempts.next_at(), Some(start + SPAWN_BACKOFF));
-        assert!(attempts.begin(start + SPAWN_BACKOFF, false));
-        assert!(attempts.begin(start + SPAWN_BACKOFF * 2, false));
-        assert_eq!(attempts.next_at(), None, "bounded");
-        assert!(!attempts.begin(start + SPAWN_BACKOFF * 10, false));
+        assert_eq!(attempts.next_at(), Some(start + RESTART_BACKOFF_FIRST));
+        let second = start + RESTART_BACKOFF_FIRST;
+        assert!(attempts.begin(second, false));
+        assert_eq!(attempts.next_at(), Some(second + RESTART_BACKOFF_FIRST * 2));
+        let third = second + RESTART_BACKOFF_FIRST * 2;
+        assert!(attempts.begin(third, false));
+        assert_eq!(
+            attempts.inline_retry_at(),
+            None,
+            "a waiting caller stops after three"
+        );
+        assert_eq!(
+            attempts.next_at(),
+            Some(third + RESTART_BACKOFF_FIRST * 4),
+            "the supervisor goes on"
+        );
 
         attempts.reset();
-        assert!(attempts.begin(start + SPAWN_BACKOFF * 10, false));
+        assert!(attempts.begin(third + Duration::from_millis(1), false));
+    }
+
+    #[test]
+    fn the_backoff_doubles_up_to_its_cap() {
+        assert_eq!(backoff(1), Duration::from_millis(500));
+        assert_eq!(backoff(2), Duration::from_secs(1));
+        assert_eq!(backoff(3), Duration::from_secs(2));
+        assert_eq!(backoff(5), Duration::from_secs(8));
+        assert_eq!(backoff(6), RESTART_BACKOFF_MAX);
+        assert_eq!(backoff(u32::MAX), RESTART_BACKOFF_MAX);
+    }
+
+    #[test]
+    fn the_budget_is_per_window_not_for_the_shells_life() {
+        // A daemon that crashes soon after each ready: restarted at once
+        // until the window is full, then as the oldest start leaves it.
+        let start = Instant::now();
+        let mut attempts = SpawnAttempts::default();
+        let mut now = start;
+        for _ in 0..STARTS_PER_WINDOW {
+            assert!(attempts.begin(now, false));
+            attempts.on_ready();
+            now += Duration::from_secs(1);
+        }
+        assert!(!attempts.begin(now, false), "the window is full");
+        assert_eq!(attempts.next_at(), Some(start + CRASH_WINDOW));
+        assert!(attempts.begin(start + CRASH_WINDOW, false));
+        // Long after, the old starts no longer count.
+        let later = start + CRASH_WINDOW * 10;
+        attempts.on_ready();
+        for step in 0..STARTS_PER_WINDOW as u32 {
+            assert!(attempts.begin(later + Duration::from_secs(step.into()), false));
+            attempts.on_ready();
+        }
+    }
+
+    #[test]
+    fn a_start_after_a_long_ready_run_is_immediate() {
+        let start = Instant::now();
+        let mut attempts = SpawnAttempts::default();
+        assert!(attempts.begin(start, false));
+        assert!(attempts.begin(start + RESTART_BACKOFF_FIRST, false));
+        attempts.on_ready();
+        // Ready ends the streak: the next exit is not held by its backoff.
+        assert_eq!(attempts.next_at(), Some(start + RESTART_BACKOFF_FIRST));
+        assert!(attempts.begin(start + RESTART_BACKOFF_FIRST, false));
+    }
+
+    #[test]
+    fn replacing_a_frozen_daemon_starts_a_fresh_budget() {
+        // Every start exits while a frozen daemon holds the data directory;
+        // once the shell has replaced it, a start is due at once.
+        let start = Instant::now();
+        let mut attempts = SpawnAttempts::default();
+        let mut now = start;
+        for _ in 0..INLINE_ATTEMPTS {
+            assert!(attempts.begin(now, false));
+            now += Duration::from_secs(10);
+        }
+        assert_eq!(attempts.after_skipped(false), NotStarted::Offline);
+        attempts.reset();
+        assert!(attempts.begin(now, false));
+    }
+
+    #[test]
+    fn a_permanent_failure_stops_the_starts_until_reset() {
+        let start = Instant::now();
+        let mut attempts = SpawnAttempts::default();
+        assert!(attempts.begin(start, false));
+        attempts.block();
+        assert!(attempts.is_blocked());
+        assert_eq!(attempts.next_at(), None);
+        assert_eq!(attempts.after_skipped(false), NotStarted::Offline);
+        assert!(!attempts.begin(start + CRASH_WINDOW, false));
+        attempts.reset();
+        assert!(attempts.begin(start + CRASH_WINDOW, false));
+    }
+
+    #[test]
+    fn only_newer_data_is_a_permanent_exit() {
+        assert_eq!(
+            after_exit(Some(INCOMPATIBLE_DATA_EXIT_CODE)),
+            AfterExit::Fail(DaemonFailure::NewerData)
+        );
+        assert_eq!(INCOMPATIBLE_DATA_EXIT_CODE, 78);
+        for code in [None, Some(0), Some(1), Some(75), Some(101), Some(-1)] {
+            assert_eq!(after_exit(code), AfterExit::Restart, "{code:?}");
+        }
     }
 
     #[test]
@@ -1091,12 +1361,12 @@ mod tests {
         assert_eq!(attempts.after_skipped(true), NotStarted::Wait);
         assert_eq!(
             attempts.after_skipped(false),
-            NotStarted::RetryAt(start + SPAWN_BACKOFF)
+            NotStarted::RetryAt(start + RESTART_BACKOFF_FIRST)
         );
-        assert!(attempts.begin(start + SPAWN_BACKOFF, false));
-        assert!(attempts.begin(start + SPAWN_BACKOFF * 2, false));
-        // Every attempt used (or every spawn failed): offline at once, not
-        // after the start timeout.
+        assert!(attempts.begin(start + Duration::from_secs(1), false));
+        assert!(attempts.begin(start + Duration::from_secs(5), false));
+        // This caller's attempts used (or every spawn failed): offline at
+        // once, not after the start timeout.
         assert_eq!(attempts.after_skipped(false), NotStarted::Offline);
         assert_eq!(attempts.after_skipped(true), NotStarted::Wait);
     }
@@ -1117,5 +1387,84 @@ mod tests {
         assert!(unwound.is_err());
         assert!(gate.close(Instant::now()));
         assert_eq!(gate.spawn_if_allowed(&quitting, || 1, |n, _| n), Some(1));
+    }
+
+    #[test]
+    fn one_supervisor_at_a_time() {
+        let guard = RestartGuard::default();
+        assert!(guard.try_begin());
+        assert!(!guard.try_begin(), "an exit during a run is left to it");
+        guard.end();
+        assert!(!guard.is_held());
+        assert!(guard.try_begin(), "a later exit starts a new one");
+    }
+
+    #[test]
+    fn an_exit_between_the_answer_and_the_release_is_not_lost() {
+        let guard = RestartGuard::default();
+        assert!(guard.try_begin());
+        // The sidecar answered and nothing exited: the run ends.
+        let mark = guard.mark();
+        assert!(!guard.finish_after_ready(mark));
+        assert!(!guard.is_held());
+
+        // The sidecar answered, then exited while the guard was still held
+        // (its exit was dropped): the same run goes on and keeps the guard.
+        assert!(guard.try_begin());
+        let mark = guard.mark();
+        guard.record_exit();
+        assert!(!guard.try_begin(), "the exit found the guard held");
+        assert!(guard.finish_after_ready(mark));
+        assert!(guard.is_held());
+    }
+
+    /// The supervisor's loop, as `daemon::schedule_restart` runs it: each
+    /// pass ends when the daemon answers, `pass` returning the mark taken
+    /// before the check that answered. Returns how many passes ran.
+    fn supervise(guard: &RestartGuard, mut pass: impl FnMut(&RestartGuard) -> ExitMark) -> usize {
+        let mut passes = 0;
+        loop {
+            passes += 1;
+            let mark = pass(guard);
+            if !guard.finish_after_ready(mark) || passes >= 10 {
+                return passes;
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_start_then_a_healthy_external_daemon_ends_the_supervisor() {
+        // A launch agent holds the data lock while it starts: the bundled
+        // sidecar this run started exits, then the agent answers. Nothing of
+        // the shell's own is running, so nothing is left to watch.
+        let guard = RestartGuard::default();
+        assert!(guard.try_begin());
+        let passes = supervise(&guard, |guard| {
+            // The start: the sidecar exits before it answers, and its exit
+            // event finds this supervisor holding the guard.
+            guard.record_exit();
+            assert!(!guard.try_begin());
+            // The next check: the external daemon answers.
+            guard.mark()
+        });
+        assert_eq!(passes, 1, "no second look at a healthy daemon");
+        assert!(!guard.is_held());
+    }
+
+    #[test]
+    fn a_sidecar_that_answers_then_exits_gets_one_more_pass() {
+        let guard = RestartGuard::default();
+        assert!(guard.try_begin());
+        let mut first = true;
+        let passes = supervise(&guard, |guard| {
+            let mark = guard.mark();
+            if std::mem::take(&mut first) {
+                // It answered, then crashed before the release.
+                guard.record_exit();
+            }
+            mark
+        });
+        assert_eq!(passes, 2);
+        assert!(!guard.is_held());
     }
 }

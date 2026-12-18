@@ -5,6 +5,13 @@
 //! the access token from that same binary (`reind token`) and never logs it.
 //! WSL distributions are listed as additional hosts; a daemon inside one is
 //! started on demand by `daemon_endpoints(activate: Some(distro))`.
+//!
+//! The sidecar is supervised (ADR-220): when it exits on its own after it
+//! started (a crash, an out-of-memory kill, a stop from Activity Monitor) the
+//! shell starts it again, backing off within a streak of failed starts and
+//! capping starts per window ([`SpawnAttempts`]). An exit that cannot be fixed
+//! by starting again (data written by a newer rein) stops the starts and is
+//! reported to the view instead (`rein://daemon-state`).
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -19,7 +26,10 @@ use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 
 use crate::diagnostics;
 use crate::leftovers;
-use crate::lifecycle::{self, NotStarted, Quitting, Settle, SpawnAttempts, SpawnGate};
+use crate::lifecycle::{
+    self, AfterExit, DaemonFailure, ExitMark, NotStarted, Quitting, RestartGuard, Settle,
+    SpawnAttempts, SpawnGate,
+};
 use crate::platform;
 use crate::shutdown::{self, StopOutcome, StopReport, StopTarget, UpdateStopError};
 use crate::takeover::{self, Takeover};
@@ -30,6 +40,22 @@ pub const LOCAL_PORT: u16 = 47800;
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(800);
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const START_POLL_STEPS_MS: [u64; 4] = [15, 30, 50, 100];
+
+/// How long the supervisor waits after an exit before it starts the daemon
+/// again: a quit or a logout that is ending the daemon first gets to say so.
+const RESTART_DELAY: Duration = Duration::from_millis(500);
+
+/// How long a sidecar start waits for the login shell's environment: the
+/// read's own deadline and a little more, so a slow rc file (oh-my-zsh, nvm,
+/// a cold login) is waited for rather than leaving this daemon without
+/// `PATH`, CA or locale for its whole life. The read starts at bootstrap, so
+/// only a shell slower than the takeover checks adds to the first start; a
+/// later start (a restart) has the result at once.
+const LOGIN_ENV_WAIT: Duration =
+    rein_shell_env::DEFAULT_TIMEOUT.saturating_add(Duration::from_millis(500));
+
+/// The view's event for the local daemon's state (ADR-220).
+pub const EVENT_DAEMON_STATE: &str = "rein://daemon-state";
 
 /// One daemon host the desktop shell can connect to.
 #[derive(Clone, Debug, Serialize)]
@@ -81,6 +107,93 @@ pub struct DaemonState {
     ready_notify: Arc<tokio::sync::Notify>,
     /// Bound port announced by the latest `ToShell::Ready` from our sidecar.
     ready_port: Mutex<Option<u16>>,
+    /// Held while a supervisor task is starting the sidecar again; one at a
+    /// time (ADR-220).
+    restarting: RestartGuard,
+    /// Why the local daemon cannot run, once an exit said so.
+    failure: Mutex<Option<DaemonFailure>>,
+    /// The login shell's variables for the sidecar (ADR-220).
+    login_env: Arc<LoginEnv>,
+}
+
+/// The person's login-shell environment, read once in the background
+/// (`rein_shell_env`), for the sidecar and so for every agent it runs.
+#[derive(Default)]
+struct LoginEnv {
+    started: AtomicBool,
+    /// Finished once the shell answered or gave up; empty when it gave
+    /// nothing.
+    vars: rein_shell_env::Pending,
+}
+
+impl LoginEnv {
+    /// Asks the login shell, once, on a thread of its own. Windows has no
+    /// login shell: nothing to ask.
+    fn start(self: &Arc<Self>) {
+        if self.started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if cfg!(windows) {
+            self.finish(Vec::new());
+            return;
+        }
+        let this = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("rein-login-env".to_owned())
+            .spawn(move || {
+                let vars = match rein_shell_env::login_environment(rein_shell_env::DEFAULT_TIMEOUT)
+                {
+                    Ok(vars) => {
+                        // Names only: values can name private paths.
+                        let names: Vec<&str> = vars.iter().map(|(name, _)| name.as_str()).collect();
+                        diagnostics::info(&format!(
+                            "login shell environment for reind: {}",
+                            if names.is_empty() {
+                                "nothing to add".to_owned()
+                            } else {
+                                names.join(", ")
+                            }
+                        ));
+                        vars
+                    }
+                    Err(error) => {
+                        diagnostics::info(&format!(
+                            "reind runs without the login shell's environment: {error}"
+                        ));
+                        Vec::new()
+                    }
+                };
+                this.finish(vars);
+            });
+        if let Err(error) = spawned {
+            diagnostics::warn(&format!("could not ask the login shell: {error}"));
+            self.finish(Vec::new());
+        }
+    }
+
+    fn finish(&self, vars: Vec<(String, String)>) {
+        self.vars.finish(vars);
+    }
+
+    /// The variables, waiting up to `bound` for the shell to answer.
+    /// Synchronous: call it off the async workers.
+    fn wait(&self, bound: Duration) -> Vec<(String, String)> {
+        self.vars.wait(bound).unwrap_or_else(|| {
+            diagnostics::info(
+                "the login shell is still answering; this reind start goes without it",
+            );
+            Vec::new()
+        })
+    }
+}
+
+/// The local daemon's state, as the view's `rein://daemon-state` event and
+/// `daemon_state` command carry it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonStatePayload {
+    /// Why it cannot run, or `None` while nothing is known to be wrong.
+    pub failure: Option<DaemonFailure>,
 }
 
 /// The daemon process this shell spawned.
@@ -295,6 +408,30 @@ impl DaemonState {
     pub fn allow_respawn(&self) {
         lock(&self.spawn_attempts).reset();
     }
+
+    /// What the view's `daemon_state` command answers.
+    pub fn payload(&self) -> DaemonStatePayload {
+        DaemonStatePayload {
+            failure: *lock(&self.failure),
+        }
+    }
+}
+
+/// The local daemon's state, for a view that loaded after an event (ADR-220).
+#[tauri::command]
+pub fn daemon_state(state: tauri::State<'_, DaemonState>) -> DaemonStatePayload {
+    state.payload()
+}
+
+/// Tells the main view the local daemon's state changed.
+fn publish_state(app: &AppHandle) {
+    use tauri::Emitter;
+    let payload = app.state::<DaemonState>().payload();
+    let _ = app.emit_to(
+        tauri::EventTarget::webview(crate::main_view::MAIN),
+        EVENT_DAEMON_STATE,
+        payload,
+    );
 }
 
 fn log_stop(what: &str, report: StopReport) {
@@ -422,6 +559,9 @@ pub async fn wsl_endpoints(app: &AppHandle, activate: Option<&str>) -> Vec<Daemo
 /// be reached or has no token yet, the UI still loads so it can show its own
 /// connection state.
 pub async fn bootstrap(app: AppHandle) {
+    // Overlaps with the takeover checks below; the first start waits for it
+    // (at most its own deadline, ADR-220).
+    app.state::<DaemonState>().login_env.start();
     let endpoint = local_endpoint(&app).await;
     diagnostics::info(&format!(
         "local daemon {} at {}",
@@ -442,6 +582,10 @@ pub async fn bootstrap(app: AppHandle) {
     };
 
     let url = ui_url(&app, &view, &endpoint);
+    // A page whose process dies is reloaded at this URL (ADR-220).
+    if let Some(renderer) = app.try_state::<crate::renderer::RendererState>() {
+        renderer.set_boot_url(url.clone());
+    }
     if let Err(error) = view.navigate(url) {
         diagnostics::warn(&format!(
             "could not load the UI at the daemon endpoint: {error}"
@@ -458,29 +602,47 @@ pub async fn bootstrap(app: AppHandle) {
 ///
 /// A sidecar that exits before it answers (a daemon that was still shutting
 /// down held the data directory) is started again after a short backoff, a
-/// bounded number of times ([`SpawnAttempts`]).
+/// bounded number of times ([`SpawnAttempts`]); past those this caller
+/// reports offline and the supervisor keeps trying ([`schedule_restart`]).
 async fn ensure_local(app: &AppHandle) -> bool {
+    let online = ensure_local_inline(app).await.is_some();
+    if !online {
+        // This caller stops waiting; the supervisor goes on, more slowly,
+        // unless the daemon said starting it again cannot help.
+        schedule_restart(app);
+    }
+    online
+}
+
+/// [`ensure_local`] for this caller alone: at most [`lifecycle::INLINE_ATTEMPTS`]
+/// starts in a row before it reports offline. `Some` once the daemon
+/// answers, with the own-exit count taken just before the check that said
+/// so: an exit of the shell's sidecar after it is one the supervisor has not
+/// seen ([`RestartGuard::finish_after_ready`]).
+async fn ensure_local_inline(app: &AppHandle) -> Option<ExitMark> {
+    let daemon = app.state::<DaemonState>();
+    let restarting = &daemon.restarting;
+    let mut mark = restarting.mark();
     let mut port_state = take_over_leftovers(app).await;
     loop {
         match port_state {
-            PortState::AlreadyHealthy => return true,
+            PortState::AlreadyHealthy => return Some(mark),
             PortState::NotListening => {
                 // `take_over_leftovers` just saw ECONNREFUSED on the loopback
                 // port; skip a duplicate `/healthz` probe before spawning.
                 port_state = PortState::CheckAgain;
             }
             PortState::CheckAgain => {
+                mark = restarting.mark();
                 let healthy = tauri::async_runtime::spawn_blocking(|| is_healthy(LOCAL_PORT))
                     .await
                     .unwrap_or(false);
                 if healthy {
-                    return true;
+                    return Some(mark);
                 }
             }
         }
-        let Some(launch) = launch_local(app).await else {
-            return false;
-        };
+        let launch = launch_local(app).await?;
         if launch == Launch::Skipped {
             // Nothing was started now. Only a sidecar of ours that is still
             // starting is worth the start timeout; otherwise answer at once
@@ -496,22 +658,102 @@ async fn ensure_local(app: &AppHandle) -> bool {
                     tokio::time::sleep_until(at.into()).await;
                     continue;
                 }
-                NotStarted::Offline => return false,
+                NotStarted::Offline => return None,
             }
         }
+        mark = restarting.mark();
         match wait_for_start(app, launch).await {
-            Start::Healthy => return true,
-            Start::TimedOut => return false,
+            Start::Healthy => return Some(mark),
+            Start::TimedOut => return None,
             Start::Exited => {
-                let next = lock(&app.state::<DaemonState>().spawn_attempts).next_at();
+                let next = lock(&app.state::<DaemonState>().spawn_attempts).inline_retry_at();
                 let Some(next) = next else {
-                    diagnostics::warn("reind exited before it answered; not starting it again");
-                    return false;
+                    diagnostics::warn(
+                        "reind exited before it answered; trying again later in the background",
+                    );
+                    return None;
                 };
                 diagnostics::info("reind exited before it answered; starting it again");
                 tokio::time::sleep_until(next.into()).await;
             }
         }
+    }
+}
+
+/// Starts the sidecar again in the background after it exited on its own, or
+/// after a caller stopped waiting for it (ADR-220). One supervisor at a time;
+/// it waits for [`SpawnAttempts::next_at`] between tries and ends once the
+/// daemon answers, the shell quits or hands off to an installer, the WSL
+/// daemon serves as this computer, or an exit said starting it cannot help.
+fn schedule_restart(app: &AppHandle) {
+    let state = app.state::<DaemonState>();
+    if lock(&state.spawn_attempts).is_blocked() || !app.state::<Quitting>().may_spawn_sidecar() {
+        return;
+    }
+    if !state.restarting.try_begin() {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(RESTART_DELAY).await;
+            let state = app.state::<DaemonState>();
+            if !app.state::<Quitting>().may_spawn_sidecar() || crate::wsl::is_wsl_only_active(&app)
+            {
+                break;
+            }
+            let Some(next) = lock(&state.spawn_attempts).next_at() else {
+                break;
+            };
+            let wait = next.saturating_duration_since(Instant::now());
+            if !wait.is_zero() {
+                diagnostics::info(&format!(
+                    "starting reind again in {} s",
+                    wait.as_secs_f32().ceil()
+                ));
+                tokio::time::sleep(wait).await;
+                if !app.state::<Quitting>().may_spawn_sidecar() {
+                    break;
+                }
+            }
+            if let Some(mark) = ensure_local_inline(&app).await {
+                // An exit of the shell's own sidecar after the check that
+                // answered found the guard still held and left it to this
+                // task: look once more. One it already saw (a start that
+                // failed before a launch agent answered) does not count.
+                if state.restarting.finish_after_ready(mark) {
+                    continue;
+                }
+                return;
+            }
+        }
+        app.state::<DaemonState>().restarting.end();
+    });
+}
+
+/// What the shell does once its sidecar exited on its own with `code`.
+fn on_sidecar_exit(app: &AppHandle, code: Option<i32>, current: bool) {
+    if current {
+        // Before any supervisor may begin below (ADR-220).
+        app.state::<DaemonState>().restarting.record_exit();
+    }
+    match lifecycle::after_exit(code) {
+        AfterExit::Fail(failure) => {
+            let state = app.state::<DaemonState>();
+            lock(&state.spawn_attempts).block();
+            *lock(&state.failure) = Some(failure);
+            diagnostics::warn(match failure {
+                DaemonFailure::NewerData => {
+                    "reind cannot open its data: a newer rein wrote it. Install that \
+                     version (or a newer one) again; not starting reind again"
+                }
+            });
+            publish_state(app);
+        }
+        // Only the sidecar this shell still counts as its own: one a stop
+        // took out, or a launch that a stop told to end, stays gone.
+        AfterExit::Restart if current => schedule_restart(app),
+        AfterExit::Restart => {}
     }
 }
 
@@ -738,6 +980,9 @@ fn replace_when_idle(
         diagnostics::info(
             "the earlier launch's reind is idle or no longer answers; starting this app's own",
         );
+        // The starts the frozen daemon made fail were not this daemon's
+        // fault: they must not leave it offline now (ADR-220).
+        app.state::<DaemonState>().allow_respawn();
         ensure_local(&app).await;
     })
 }
@@ -845,6 +1090,10 @@ async fn launch_local(app: &AppHandle) -> Option<Launch> {
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = handle.state::<DaemonState>();
+        // Before the gate, so a stop never waits behind a slow login shell;
+        // the start below reads the result without waiting (ADR-220).
+        state.login_env.start();
+        let login_env = state.login_env.wait(LOGIN_ENV_WAIT);
         let quitting = handle.state::<Quitting>();
         lifecycle::launch_if_due(
             &state.spawn_gate,
@@ -855,7 +1104,7 @@ async fn launch_local(app: &AppHandle) -> Option<Launch> {
                     .as_ref()
                     .is_some_and(|sidecar| !sidecar.has_exited())
             },
-            || spawn_local(&handle),
+            || spawn_local(&handle, login_env),
             |spawned, settle| settle_local(&state, spawned, settle),
         )
     })
@@ -946,7 +1195,7 @@ fn settle_local(
 ///
 /// Synchronous, and does not register the child: the caller settles it
 /// under the spawn gate.
-fn spawn_local(app: &AppHandle) -> Result<Sidecar, String> {
+fn spawn_local(app: &AppHandle, login_env: Vec<(String, String)>) -> Result<Sidecar, String> {
     *lock(&app.state::<DaemonState>().ready_port) = None;
     let shell = app.shell();
     let sidecar = shell
@@ -957,8 +1206,12 @@ fn spawn_local(app: &AppHandle) -> Result<Sidecar, String> {
     // daemon reads this shell's lines on stdin and writes its own, prefixed,
     // on stdout. A daemon too old to know the variable ignores it.
     let (control_key, control_value) = crate::control::CONTROL_ENV;
+    // `login_env`: PATH, locale, CA and agent-socket variables from the
+    // login shell; an app opened from the Dock or a launcher has none of
+    // them (ADR-220).
     let (receiver, mut child) = match sidecar
         .args(["serve"])
+        .envs(login_env.clone())
         .env(control_key, control_value)
         .set_process_group(true)
         .spawn()
@@ -971,6 +1224,7 @@ fn spawn_local(app: &AppHandle) -> Result<Sidecar, String> {
             shell
                 .command("reind")
                 .args(["serve"])
+                .envs(login_env.clone())
                 .env(control_key, control_value)
                 .set_process_group(true)
                 .spawn()
@@ -979,6 +1233,7 @@ fn spawn_local(app: &AppHandle) -> Result<Sidecar, String> {
                     shell
                         .command(crate::legacy::LEGACY_DAEMON_BINARY)
                         .args(["serve"])
+                        .envs(login_env)
                         .env(control_key, control_value)
                         .set_process_group(true)
                         .spawn()
@@ -1044,7 +1299,12 @@ async fn drain(
                             if let Some(id) = journal_id.as_deref().and_then(parse_journal_id) {
                                 *lock(&state.local_journal) = Some(id);
                             }
+                            lock(&state.spawn_attempts).on_ready();
+                            let cleared = lock(&state.failure).take().is_some();
                             state.ready_notify.notify_waiters();
+                            if cleared {
+                                publish_state(&app);
+                            }
                         }
                         other => crate::remote_updates::receive(&app, other),
                     }
@@ -1060,9 +1320,18 @@ async fn drain(
                 diagnostics::warn(&format!("reind output error: {error}"));
             }
             CommandEvent::Terminated(payload) => {
-                exited.store(true, Ordering::SeqCst);
-                app.state::<DaemonState>().ready_notify.notify_waiters();
                 diagnostics::info(&format!("bundled reind exited (code {:?})", payload.code));
+                let state = app.state::<DaemonState>();
+                let current = lock(&state.sidecar)
+                    .as_ref()
+                    .is_some_and(|sidecar| Arc::ptr_eq(&sidecar.exited, &exited));
+                // Before the wake-up: a caller waiting on the start reads
+                // whether starting again is allowed.
+                if app.state::<Quitting>().may_spawn_sidecar() {
+                    on_sidecar_exit(&app, payload.code, current);
+                }
+                exited.store(true, Ordering::SeqCst);
+                state.ready_notify.notify_waiters();
                 return;
             }
             _ => {}
