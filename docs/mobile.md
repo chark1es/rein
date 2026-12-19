@@ -33,9 +33,24 @@ setup screen in front of it:
   the title, with the one action that helps and **Details** ("Sign in again to reach atlas", "atlas
   no longer accepts this device"; docs/ux.md, ADR-092).
 - When the app comes back to the foreground, the shell's Tauri `Resumed` window event dispatches
-  `rein-app-resumed` into the webview. The client treats it like the network returning: it asks
-  the transport to re-dial, sends a cheap request with a 3 s deadline, and reconnects only if
-  nothing answers.
+  `rein-app-resumed` into the webview. On Android the event says how long the app was away
+  (`detail.pausedMs`, measured from the `Suspended` event). A short trip, under 10 s (the photo
+  picker, the camera, a permission dialog, the sign-in browser), only gets a cheap request with a
+  3 s deadline, the same as a short page switch. A longer one, or a resume that does not say (iOS,
+  which only sends it after a real trip to the background, and the launch's own), asks the
+  transport to re-dial and race a replacement socket beside each path, then sends the same check
+  (ADR-113, ADR-221).
+- On Android the page keeps running after the app is put away. Once it has been hidden for 30 s
+  the app counts as put away: the computer in front probes at the background rate (every 60 s)
+  like every other computer, thread changes wait in a bounded queue instead of being folded every
+  250 ms, and the periodic save of threads to the phone stops (the save on hide already ran).
+  Alerts still arrive through FCM. The page shown again, or the shell's resume event, brings it all
+  back at once (ADR-221).
+- Android also tells the app when the default network changes or when a background block on it
+  (Doze, app standby, Data Saver) lifts. The WebView's own `online` event misses a lifted block,
+  so `MainActivity` registers a network callback and dispatches `rein-network-changed`, which the
+  client handles like `online` and re-dials at once instead of waiting out its backoff. The app
+  declares `ACCESS_NETWORK_STATE` itself rather than relying on Firebase's manifest.
 - A phone with none of them shows **No computer connected** on home, one sentence and **Add a
   computer**. No socket is opened, and nothing calls it offline or an error.
 
@@ -310,6 +325,19 @@ alert for the same thread, tapped after the app was closed, still does. A reload
 process therefore never retries a burned direct-pairing secret or puts back a computer the person
 has since replaced. A link delivered while the app runs (`rein-deep-link`) is a fresh choice: it is
 always acted on, even one seen before, and recorded so the next start does not act on it again.
+
+On Android, `MainActivity` also drops the old intent when Android relaunches a killed app from
+Recents (`FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY`): it swaps in a plain launcher intent before Tauri
+reads it, so reopening the app after an alert opened it shows home rather than that old thread
+(ADR-221). A fresh tap on the same alert still opens it.
+
+A thread link names the computer the thread is on, `rein://thread/<machine>/<thread>` with each
+part percent-encoded, when the alert came from a Connect that knows it (ADR-221). The app opens the
+thread on that computer, bringing it to the front, instead of asking the computer in front for a
+thread it does not have. On a cold start the account's computers may not be connected yet, so the
+tap waits for its computer (up to 20 s, and only until the person opens something else); a
+computer this phone never connects to shows "This thread isn't on this device". The older bare
+`rein://thread/<thread>` link still opens on the computer in front.
 
 A release build refuses a daemon link, cold or warm, and says why: any page or app could open one,
 and a bearer token in a link also leaks through link history and share sheets (ADR-230). Nothing
