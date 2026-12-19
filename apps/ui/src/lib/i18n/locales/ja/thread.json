@@ -110,6 +110,9 @@
     "failed": "ターンが失敗しました。これ以降は実行されていません。",
     "interrupted": "ターンが中断されました。これ以降は実行されていません。",
     "paused": "{{time}} で一時停止 · 再接続すると追いつきます",
+    "retrying": "再試行中 ({{attempt}}/{{max}})",
+    "retryingAttempt": "再試行中 ({{attempt}} 回目)",
+    "retryingPlain": "再試行中",
     "stopped": {
       "token_limit": "停止：エージェントがトークン上限に達しました。",
       "turn_limit": "停止：エージェントがターンのリクエスト上限に達しました。"

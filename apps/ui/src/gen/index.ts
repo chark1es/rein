@@ -376,6 +376,7 @@ export type * from "./ProjectSource";
 export type * from "./ProtoError";
 export type * from "./ProtoErrorCode";
 export type * from "./ProviderInfo";
+export type * from "./ProviderRetry";
 export type * from "./ProxyAccessKey";
 export type * from "./ProxyAccessKeyDraft";
 export type * from "./ProxyAccessKeyUpdate";

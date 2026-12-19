@@ -5,6 +5,7 @@ import type { ForkRef } from "./ForkRef";
 import type { HarnessKind } from "./HarnessKind";
 import type { HostId } from "./HostId";
 import type { LimitBrief } from "./LimitBrief";
+import type { ProviderRetry } from "./ProviderRetry";
 import type { RestartInterruption } from "./RestartInterruption";
 import type { RewindMethod } from "./RewindMethod";
 import type { RuntimeMode } from "./RuntimeMode";
@@ -302,6 +303,11 @@ queue_revision: number,
  * turn running" and `agent_state` alone is not.
  */
 active_turn_id?: TurnId, 
+/**
+ * The running turn's provider is retrying a failed request (ADR-201).
+ * Absent when it is not, and on older daemons.
+ */
+provider_retry?: ProviderRetry, 
 /**
  * Legacy steering capability. New clients also check the active turn
  * and its readiness in turn_controls before offering Steer.

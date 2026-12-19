@@ -1,3 +1,4 @@
+import type { TFunction } from "i18next";
 import {
   CheckIcon,
   CircleAlertIcon,
@@ -22,7 +23,7 @@ import { McpAppSlot } from "@/features/mcpApps/McpAppSlot";
 import { SecretCard } from "@/features/secrets/SecretCard";
 import { placeSubagentLines } from "@/features/subagents/subagentRows";
 import { useRevealedTool } from "@/features/threadFind/store";
-import type { PlanStep, ThreadSummary } from "@/gen";
+import type { PlanStep, ProviderRetry, ThreadSummary } from "@/gen";
 import { useSmoothText } from "@/hooks/use-smooth-text";
 import { agentStateIsActive, glyphForAgentState } from "@/lib/agent";
 import { harnessLabel } from "@/lib/entities";
@@ -436,8 +437,13 @@ function TurnBlockView({
     .find((item) => item.kind === "tool" && item.toolCall.status === "running");
   const toolName = runningTool?.kind === "tool" ? runningTool.toolCall.name : undefined;
   const glyph = glyphForAgentState(summary.agent_state, toolName);
+  // The provider is retrying a failed request by itself (ADR-201): said on
+  // the live line instead of what the agent was doing.
+  const retry = turn.status === "running" && !turn.imported ? summary.provider_retry : undefined;
   const live =
-    turn.status === "running" && !turn.imported && agentStateIsActive(summary.agent_state);
+    turn.status === "running" &&
+    !turn.imported &&
+    (agentStateIsActive(summary.agent_state) || retry !== undefined);
   const stopped = stoppedNotice(turn.status);
   const failed = turn.status === "failed" || turn.status === "interrupted";
   const forkTurnId = forkableTurn(turn, turns);
@@ -492,6 +498,12 @@ function TurnBlockView({
             }
           />
         ))}
+        {retry ? (
+          // Nothing has come back yet, so a retry is the only news (ADR-201).
+          <div className="q-live-line q-live-state" title={retry.message}>
+            <span>{retryLabel(retry, t)}</span>
+          </div>
+        ) : null}
         {stopped !== null ? (
           <div className={cn("q-live-line", "q-warn")}>
             <CircleAlertIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
@@ -606,8 +618,8 @@ function TurnBlockView({
       ) : live ? (
         // Just what the agent is doing ("Thinking"): the composer already
         // shows that the turn is running.
-        <div className="q-live-line q-live-state">
-          <span>{glyph.label}</span>
+        <div className="q-live-line q-live-state" title={retry?.message}>
+          <span>{retry ? retryLabel(retry, t) : glyph.label}</span>
         </div>
       ) : null}
 
@@ -632,6 +644,15 @@ function TurnBlockView({
       ) : null}
     </div>
   );
+}
+
+/** "Retrying (2/5)", with as much of the count as the provider gave. */
+function retryLabel(retry: ProviderRetry, t: TFunction<"thread">): string {
+  if (retry.attempt !== undefined && retry.max_attempts !== undefined) {
+    return t("turn.retrying", { attempt: retry.attempt, max: retry.max_attempts });
+  }
+  if (retry.attempt !== undefined) return t("turn.retryingAttempt", { attempt: retry.attempt });
+  return t("turn.retryingPlain");
 }
 
 type TurnBlockProps = Parameters<typeof TurnBlockView>[0];

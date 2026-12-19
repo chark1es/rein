@@ -1535,6 +1535,7 @@ mod tests {
             "id": "evt", "created": 1_000, "type": "session.retry.scheduled",
             "data": { "sessionID": "ses_1", "attempt": 3, "at": at, "error": { "message": "overloaded" } },
         }));
+        let events = without_session(events);
         let [
             HarnessEvent::ProviderRetry {
                 message,
@@ -1556,6 +1557,7 @@ mod tests {
             "session.status",
             serde_json::json!({ "sessionID": "ses_1", "status": { "type": "retry", "attempt": 2, "message": "upstream 503" } }),
         )]);
+        let events = without_session(events);
         assert!(
             matches!(
                 &events[..],
@@ -1578,7 +1580,16 @@ mod tests {
             ("session.reasoning.delta", delta.clone()),
             ("session.reasoning.delta", delta),
         ]);
-        assert_eq!(events, vec![HarnessEvent::Progress]);
+        assert_eq!(without_session(events), vec![HarnessEvent::Progress]);
+    }
+
+    /// `events` without the `SessionStarted` the first event of a session
+    /// raises.
+    fn without_session(events: Vec<HarnessEvent>) -> Vec<HarnessEvent> {
+        events
+            .into_iter()
+            .filter(|event| !matches!(event, HarnessEvent::SessionStarted { .. }))
+            .collect()
     }
 
     /// Recorded from OpenCode: a Stop fails the running step, then
