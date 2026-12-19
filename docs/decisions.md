@@ -14972,7 +14972,9 @@ with Stop), #51796 (stdio MCP servers in the CLI's own group) and #40728 (DevToo
 ### Consequences
 
 An agent's server keeps its harness process (and its memory) alive until the server stops, the
-thread settles, or a day passes. Each reaper pass with sessions due costs one scan. On sampled
+thread settles, or a day passes. Each reaper pass with sessions due costs one scan, which the
+tick waits for (at most the 10 s a fresh scan may take); a kept session is asked again only after
+another full timeout. On sampled
 platforms each scan also reads the sockets of processes started after the oldest live agent, and
 the environment of those that listen. An MCP server that serves a UI on purpose and was started by
 the harness itself is no longer listed. A Linux server bound only inside another network namespace

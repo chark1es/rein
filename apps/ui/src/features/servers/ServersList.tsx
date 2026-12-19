@@ -155,7 +155,7 @@ function ServerRow({
             disabled={busy}
             onClick={() => void stop()}
           >
-            <SquareIcon className="q-icon" strokeWidth={1.5} aria-hidden />
+            <SquareIcon className="q-icon s12" strokeWidth={1.5} aria-hidden />
           </button>
         </Tip>
       ) : null}

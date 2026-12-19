@@ -242,7 +242,9 @@ fn signal(
     force: bool,
 ) -> Result<bool, StopError> {
     use crate::host_load::kill::{AgentKiller as _, KillOutcome, SystemKiller};
-    let (Target::Process(pid) | Target::Group(pid)) = target;
+    // Windows has no process groups: the target is always the server, and
+    // `/T` takes the tree it started.
+    let _ = target;
     if force {
         return match SystemKiller.end_tree(pid, identity) {
             Ok(KillOutcome::Ended) => Ok(true),
