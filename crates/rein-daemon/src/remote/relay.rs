@@ -3821,7 +3821,9 @@ mod tests {
             let registry = Arc::new(DeviceRegistry::in_memory());
             crate::remote::follow_connect_owner(&client, &registry, Some(Arc::clone(&service)));
             tokio::time::pause();
-            let wall = Arc::new(Mutex::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1 << 30)));
+            let wall = Arc::new(Mutex::new(
+                SystemTime::UNIX_EPOCH + Duration::from_secs(1 << 30),
+            ));
             let read = Arc::clone(&wall);
             Self {
                 context: Arc::new(RelayContext {
@@ -4117,7 +4119,9 @@ mod tests {
     #[tokio::test]
     async fn a_sleep_watch_sees_only_a_wall_clock_jump_past_the_gap() {
         tokio::time::pause();
-        let wall = Arc::new(Mutex::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1 << 30)));
+        let wall = Arc::new(Mutex::new(
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1 << 30),
+        ));
         let read = Arc::clone(&wall);
         let clock: WallClock = Arc::new(move || *read.lock().expect("clock"));
         let mut watch = SleepWatch::new(clock);

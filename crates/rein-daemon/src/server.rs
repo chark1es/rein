@@ -2121,7 +2121,11 @@ impl PingLane {
             return None;
         }
         crate::remote::authorize_scopes(&self.state.devices, &self.origin, &frame.body).ok()?;
-        Some(response_frame(frame.id, ResponseBody::Ack, self.frame_limit))
+        Some(response_frame(
+            frame.id,
+            ResponseBody::Ack,
+            self.frame_limit,
+        ))
     }
 }
 
@@ -4908,14 +4912,20 @@ mod tests {
         type Item = Result<Message, std::io::Error>;
 
         fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            self.get_mut().inbound.poll_recv(cx).map(|message| message.map(Ok))
+            self.get_mut()
+                .inbound
+                .poll_recv(cx)
+                .map(|message| message.map(Ok))
         }
     }
 
     impl Sink<Message> for MemorySocket {
         type Error = std::io::Error;
 
-        fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
             Poll::Ready(Ok(()))
         }
 
@@ -4926,11 +4936,17 @@ mod tests {
                 .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
             Poll::Ready(Ok(()))
         }
 
-        fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
             Poll::Ready(Ok(()))
         }
     }
@@ -5047,8 +5063,9 @@ mod tests {
             },
         );
         socket.send(3, ClientRequest::ListHosts);
+        // Events may arrive meanwhile; no response may.
         assert!(
-            tokio::time::timeout(Duration::from_millis(300), socket.from_daemon.recv())
+            tokio::time::timeout(Duration::from_millis(300), socket.reply(2))
                 .await
                 .is_err(),
             "nothing may overtake the request ahead of it"
@@ -5058,7 +5075,10 @@ mod tests {
             socket.reply(2).await,
             Ok(ResponseBody::Subscribed { .. })
         ));
-        assert!(matches!(socket.reply(3).await, Ok(ResponseBody::Hosts { .. })));
+        assert!(matches!(
+            socket.reply(3).await,
+            Ok(ResponseBody::Hosts { .. })
+        ));
         socket.task.abort();
     }
 
@@ -5082,7 +5102,10 @@ mod tests {
             hello: Arc::new(AtomicBool::new(false)),
             frame_limit: None,
         };
-        assert!(pings.answer(&text).is_none(), "no fast answer before the hello");
+        assert!(
+            pings.answer(&text).is_none(),
+            "no fast answer before the hello"
+        );
         pings.hello.store(true, Ordering::Release);
         assert!(pings.answer(&text).is_some());
     }
@@ -5093,8 +5116,10 @@ mod tests {
     async fn a_thread_list_names_the_journal_head_it_was_read_at() {
         let (_data, state, thread) = replay_fixture().await;
         let (mut connection, _rx) = replay_connection(&state, 8);
-        let head = state.manager.journal_head().await.expect("head");
-        assert!(head > 0, "the fixture journaled its thread");
+        // The fixture's turn may still be appending: the head the list names
+        // lies between the heads read around it.
+        let before = state.manager.journal_head().await.expect("head");
+        assert!(before > 0, "the fixture journaled its thread");
         let text = serde_json::to_string(&ClientFrame {
             id: 5,
             body: ClientRequest::ListThreads {
@@ -5103,12 +5128,17 @@ mod tests {
         })
         .expect("frame");
         let reply = connection.handle_text(&text).await.expect("a reply");
+        let after = state.manager.journal_head().await.expect("head");
         match serde_json::from_str::<ServerFrame>(&reply).expect("frame") {
             ServerFrame::Response {
                 result: Ok(ResponseBody::Threads { threads, head_seq }),
                 ..
             } => {
-                assert_eq!(head_seq, Some(head));
+                let head_seq = head_seq.expect("the list names its head");
+                assert!(
+                    (before..=after).contains(&head_seq),
+                    "{head_seq} outside {before}..={after}"
+                );
                 assert!(threads.iter().any(|summary| summary.thread_id == thread));
             }
             other => panic!("unexpected frame: {other:?}"),
