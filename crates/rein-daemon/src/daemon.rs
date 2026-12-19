@@ -2098,7 +2098,7 @@ impl BoundDaemon {
 /// loopback only, and every handshake still needs a paired key or the one-time
 /// secret from `REIN_PAIRING_PSK`.
 fn secure_from_env(identity: DeviceIdentity) -> anyhow::Result<Arc<SecureService>> {
-    let env_psk = std::env::var("REIN_PAIRING_PSK").ok();
+    let env_psk = pairing_psk_from_env();
     let mut options = SecureOptions::new(identity);
     if let Some(value) = env_psk {
         let value = value.trim();
@@ -2112,6 +2112,60 @@ fn secure_from_env(identity: DeviceIdentity) -> anyhow::Result<Arc<SecureService
         options = options.with_psk(psk);
     }
     Ok(Arc::new(SecureService::new(options)))
+}
+
+/// The variable an operator provisions a one-time pairing secret in.
+pub const PAIRING_PSK_ENV: &str = "REIN_PAIRING_PSK";
+
+/// The pairing secret [`capture_pairing_psk`] took out of the environment.
+static CAPTURED_PAIRING_PSK: std::sync::OnceLock<Option<zeroize::Zeroizing<String>>> =
+    std::sync::OnceLock::new();
+
+/// Takes `REIN_PAIRING_PSK` out of the process environment and keeps it for
+/// [`secure_from_env`].
+///
+/// Anyone holding the secret can pair a device with full control, and every
+/// agent, terminal and dev server inherits the daemon's environment, so a
+/// prompt-injected agent could simply read it (t3code #26652). Removing it
+/// once at startup keeps it from every child at once, rather than relying on
+/// each spawn's blocklist.
+///
+/// # Safety
+///
+/// Changes the environment: call it before any other thread exists.
+pub unsafe fn capture_pairing_psk() {
+    // SAFETY: the caller guarantees no other thread reads the environment.
+    let value = unsafe { take_env_secret(PAIRING_PSK_ENV) };
+    // The 1.x name was promoted to the rein one (ADR-066) but stays set; it
+    // is the same secret, so it goes too.
+    // SAFETY: as above.
+    let _ = unsafe { take_env_secret(LEGACY_PAIRING_PSK_ENV) };
+    let _ = CAPTURED_PAIRING_PSK.set(value.map(zeroize::Zeroizing::new));
+}
+
+/// The 1.x spelling of [`PAIRING_PSK_ENV`].
+const LEGACY_PAIRING_PSK_ENV: &str = "H4RN_PAIRING_PSK";
+
+/// Reads `name` and removes it from the environment, so no child process
+/// started afterwards inherits it.
+///
+/// # Safety
+///
+/// Changes the environment: no other thread may read or write it meanwhile.
+unsafe fn take_env_secret(name: &str) -> Option<String> {
+    let value = std::env::var(name).ok();
+    // SAFETY: the caller guarantees exclusive access to the environment.
+    unsafe { std::env::remove_var(name) };
+    value
+}
+
+/// The operator's pairing secret: the one captured at startup, or (for an
+/// embedder or test that never captured it) the environment's.
+fn pairing_psk_from_env() -> Option<String> {
+    match CAPTURED_PAIRING_PSK.get() {
+        Some(captured) => captured.as_ref().map(|value| value.to_string()),
+        None => std::env::var(PAIRING_PSK_ENV).ok(),
+    }
 }
 
 /// Periodically ingests the fork's per-call performance records.
@@ -2750,6 +2804,31 @@ impl crate::host_load::AgentSource for ManagerAgents {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_taken_secret_reaches_no_child_process() {
+        // A name of its own, so no other test sees the variable come and go.
+        let name = format!("REIN_TEST_TAKEN_SECRET_{}", std::process::id());
+        let secret = format!("s-{}", std::process::id());
+        // SAFETY: the variable is unique to this test; nothing else reads it.
+        unsafe { std::env::set_var(&name, &secret) };
+        // SAFETY: as above.
+        let taken = unsafe { take_env_secret(&name) };
+        assert_eq!(taken.as_deref(), Some(secret.as_str()));
+        assert!(std::env::var_os(&name).is_none());
+        #[cfg(unix)]
+        let output = std::process::Command::new("env").output().unwrap();
+        #[cfg(windows)]
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "set"])
+            .output()
+            .unwrap();
+        let child_env = String::from_utf8_lossy(&output.stdout);
+        assert!(!child_env.contains(&name), "a child inherited {name}");
+        assert!(!child_env.contains(&secret), "a child inherited the secret");
+        // SAFETY: as above.
+        assert_eq!(unsafe { take_env_secret(&name) }, None);
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
