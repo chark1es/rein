@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { optionKey } from "@/components/thread/questionDraft";
 import type { HostSummary, ThreadSummary } from "@/gen";
 import { fakeIndexedDb } from "@/test/indexedDb";
@@ -788,5 +788,69 @@ describe("ThreadCache", () => {
 
   it("never needs IndexedDB to exist", () => {
     expect(indexedDbBackend(undefined)).toBeNull();
+  });
+});
+
+describe("saving a list", () => {
+  /** Summaries `JSON.stringify` was handed, one by one or inside a list. */
+  function summaryEncodes(calls: unknown[][]): number {
+    let count = 0;
+    for (const [value] of calls) {
+      if (value === null || typeof value !== "object") continue;
+      if ("thread_id" in value) count += 1;
+      const threads = (value as { threads?: unknown }).threads;
+      if (Array.isArray(threads)) count += threads.length;
+    }
+    return count;
+  }
+
+  it("encodes each summary once, and then only the summaries that changed", async () => {
+    const threads = Array.from({ length: 100 }, (_, index) =>
+      summary(`t${index}`, `2026-12-01T00:00:${String(index % 60).padStart(2, "0")}.000Z`),
+    );
+    const backend = memoryBackend();
+    const cache = new ThreadCache(backend);
+    const stringify = vi.spyOn(JSON, "stringify");
+    try {
+      await cache.saveHost("local", snapshot("journal:jrn_a", { threads, threadSeqs: {} }));
+      expect(summaryEncodes(stringify.mock.calls)).toBe(100);
+
+      stringify.mockClear();
+      const changed = threads.map((thread, index) =>
+        index === 7 ? { ...thread, title: "renamed" } : thread,
+      );
+      await cache.saveHost(
+        "local",
+        snapshot("journal:jrn_a", { threads: changed, threadSeqs: {} }),
+      );
+      expect(summaryEncodes(stringify.mock.calls)).toBe(1);
+    } finally {
+      stringify.mockRestore();
+    }
+    // The size kept for the budget is still the list's exact size.
+    const row = await backend.get<{ listBytes: number }>("hosts", "journal:jrn_a");
+    const list = await backend.get<unknown>("lists", "journal:jrn_a");
+    expect(row?.listBytes).toBe(jsonBytes(list));
+  });
+
+  it("sizes a list cut to its budget exactly", async () => {
+    const threads = Array.from({ length: 80 }, (_, index) =>
+      summary(`t${index}`, `2026-12-01T00:00:${String(index % 60).padStart(2, "0")}.000Z`),
+    );
+    const backend = memoryBackend();
+    const cache = new ThreadCache(backend, Date.now, {
+      ...CACHE_LIMITS,
+      listBytes: jsonBytes(threads[0]) * 20,
+    });
+    await cache.saveHost(
+      "local",
+      snapshot("journal:jrn_a", { threads, threadSeqs: { t3: 9, t70: 4 } }),
+    );
+    const row = await backend.get<{ listBytes: number }>("hosts", "journal:jrn_a");
+    const list = await backend.get<{ threads: unknown[] }>("lists", "journal:jrn_a");
+    expect(list?.threads.length).toBeGreaterThan(0);
+    expect(list?.threads.length).toBeLessThan(20);
+    expect(row?.listBytes).toBe(jsonBytes(list));
+    expect(row?.listBytes).toBeLessThanOrEqual(jsonBytes(threads[0]) * 20);
   });
 });
