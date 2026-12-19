@@ -33,6 +33,10 @@ use crate::{Forge, ForgeViewer, PrPage};
 /// Pages per check source and commit (100 rows each).
 const CHECK_PAGES: usize = 10;
 
+/// Pages of branch rules or workflow runs read before the list counts as
+/// incomplete (100 rows each).
+const LINKED_PAGES: usize = 10;
+
 enum CheckSource {
     Runs,
     Statuses,
@@ -278,6 +282,53 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
         }
     }
 
+    /// Every row of a list that pages with `Link: next`, read in full.
+    ///
+    /// `None` when the token cannot see the list at all (403 or 404 on the
+    /// first page), which is stable. Anything else that leaves the list
+    /// incomplete is an error: a failed or missing later page, a page that
+    /// is not a list, a `total_count` that changes between pages or does not
+    /// match the rows read, or more pages than [`LINKED_PAGES`].
+    async fn linked_pages(&self, url: &str, key: Option<&str>) -> Result<Option<Vec<Value>>> {
+        let what = key.unwrap_or("rules");
+        let incomplete = || ForgeError::Parse(format!("incomplete GitHub {what} list"));
+        let mut rows = Vec::new();
+        let mut total = None;
+        let mut next = Some(url.to_owned());
+        let mut page = 0;
+        while let Some(current) = next.take() {
+            page += 1;
+            if page > LINKED_PAGES {
+                return Err(incomplete());
+            }
+            let response = self.http.request(Method::GET, &current, None, true).await?;
+            next = next_link(&response.headers);
+            let value = match self.http.json(response) {
+                Ok(value) => value,
+                Err(ForgeError::Forbidden { .. } | ForgeError::NotFound(_)) if page == 1 => {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
+            let batch = match key {
+                Some(key) => &value[key],
+                None => &value,
+            }
+            .as_array()
+            .ok_or_else(|| ForgeError::Parse(format!("GitHub returned no {what} collection")))?;
+            if let Some(count) = key.and_then(|_| value["total_count"].as_u64())
+                && *total.get_or_insert(count) != count
+            {
+                return Err(incomplete());
+            }
+            rows.extend(batch.iter().cloned());
+        }
+        if total.is_some_and(|count| count != rows.len() as u64) {
+            return Err(incomplete());
+        }
+        Ok(Some(rows))
+    }
+
     async fn required_contexts(
         &self,
         repo: &ForgeRepoRef,
@@ -290,8 +341,13 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
                 "{base}/branches/{branch}/protection/required_status_checks"
             ))
             .await?;
+        // Rulesets page like any list (30 rules by default). A
+        // `required_status_checks` rule on a later page is still a rule.
         let rules = self
-            .branch_rules(&format!("{base}/rules/branches/{branch}"))
+            .linked_pages(
+                &format!("{base}/rules/branches/{branch}?per_page=100"),
+                None,
+            )
             .await?;
         if classic.is_none() && rules.is_none() {
             return Ok(None);
@@ -315,7 +371,7 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
             }
         }
         if let Some(value) = rules {
-            for rule in value.as_array().ok_or_else(malformed)? {
+            for rule in &value {
                 if rule["type"].as_str().ok_or_else(malformed)? == "required_status_checks" {
                     let checks = rule["parameters"]["required_status_checks"]
                         .as_array()
@@ -384,37 +440,42 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
     /// events can run one commit in different scopes (a branch and a tag)
     /// that replace nothing. A required check is only replaced by a newer
     /// check of the same name, which GitHub's latest-per-name listing already
-    /// does, so required checks are kept. When the runs cannot be read, the
-    /// cancelled checks stay: a missed replacement reads as a failure, never
-    /// as a pass.
+    /// does, so required checks are kept.
+    ///
+    /// When the token cannot read workflow runs at all (Actions disabled or
+    /// no permission: 403 or 404), the cancelled checks stay: a missed
+    /// replacement reads as a failure, never as a pass, and that answer is
+    /// the same on every poll. Any other failure fails the check read. A
+    /// one-poll outage that brought a dropped cancellation back would
+    /// otherwise look like a new failure to a watch each time it happened.
     async fn drop_superseded_cancelled(
         &self,
         base: &str,
         sha: &str,
         runs: &mut Vec<Value>,
         required: &[String],
-    ) {
+    ) -> Result<()> {
         if !runs
             .iter()
             .any(|run| run["conclusion"] == "cancelled" && run["check_suite"]["id"].is_u64())
         {
-            return;
+            return Ok(());
         }
-        let Ok(value) = self
-            .get_json(&format!("{base}/actions/runs?head_sha={sha}&per_page=100"))
-            .await
+        let Some(workflow_runs) = self
+            .linked_pages(
+                &format!("{base}/actions/runs?head_sha={sha}&per_page=100"),
+                Some("workflow_runs"),
+            )
+            .await?
         else {
-            return;
-        };
-        let Some(workflow_runs) = value["workflow_runs"].as_array() else {
-            return;
+            return Ok(());
         };
         // (workflow id, event) → newest run number, and suite → its run.
         let mut newest: std::collections::HashMap<(u64, String), u64> =
             std::collections::HashMap::new();
         let mut by_suite: std::collections::HashMap<u64, ((u64, String), u64)> =
             std::collections::HashMap::new();
-        for run in workflow_runs {
+        for run in &workflow_runs {
             let event = text(run, "event");
             if !matches!(event.as_str(), "pull_request" | "pull_request_target") {
                 continue;
@@ -448,6 +509,7 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
                 .is_some_and(|id| superseded.contains(&id))
                 || required.iter().any(|name| run["name"] == *name)
         });
+        Ok(())
     }
 
     async fn head_sha(&self, repo: &ForgeRepoRef, number: u32) -> Result<String> {
@@ -671,7 +733,7 @@ impl Forge for GitHubClient {
             &mut runs,
             required.as_deref().unwrap_or_default(),
         )
-        .await;
+        .await?;
         // Check runs and commit statuses are independent even if their
         // names coincide. Either can be a failing branch gate.
         let mut checks: Vec<_> = runs

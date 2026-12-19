@@ -14798,8 +14798,14 @@ every resolved thread as open.
 ### Decision
 
 1. **Complete or an error.** Every `list_checks` source is read in full (all pages); a failed page
-   fails the request. Only answers that mean "nothing here" are kept: a 404 combined status or
-   Bitbucket status list, and GitLab jobs the token may not list (the pipeline row stands in). The
+   fails the request. That covers the sources that only shape the list too: GitHub's branch rules
+   (classic protection and every rulesets page) and workflow runs, and Gitea's branch rule. Only
+   answers that mean "nothing here" or "no access", and so are the same on every poll, are kept: a
+   404 combined status or Bitbucket status list, GitLab jobs the token may not list (the pipeline
+   row stands in), and a 403 or 404 on a rule source or on the workflow runs. A 5xx, a rate limit
+   or a malformed answer from any of them fails the read. A page cap is sized from the stated
+   total where the forge gives one (Gitea's status history: up to 5,000 rows), and reaching any
+   cap while rows remain is an error. The
    watch treats the error as a failed read and keeps its baseline. No `partial` flag is added: no
    consumer can use a partial list safely, and the UI checks poller already keeps the last good
    answer on a failed poll.
@@ -14814,7 +14820,8 @@ every resolved thread as open.
    pending placeholder.
 4. **Superseded and allowed.** A cancelled GitHub check run whose `pull_request` workflow run has a
    newer run of the same workflow and event is dropped (read only when a cancelled run is present;
-   kept if the runs cannot be read; required checks are never dropped). A GitLab job that is allowed
+   kept if the token cannot read the runs, and a failed runs read fails the list; required checks
+   are never dropped). A GitLab job that is allowed
    to fail and fails, is cancelled or is manual reads `neutral`. A `canceling` job stays in progress
    until cleanup finishes.
 5. **An empty read is not news.** When a read has no real reports for a commit that had some, the

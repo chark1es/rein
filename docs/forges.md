@@ -550,8 +550,11 @@ Each `ForgeCheck` carries `details_url` (the page that shows the log; the UI's
 - **GitHub:** a check is `required` when branch protection
   (`.../protection/required_status_checks`) or a ruleset
   (`/rules/branches/{branch}`) names it. If neither can be read with the token
-  the field is `null`. A temporary failure reading either source fails the
-  check list, so a required check cannot disappear during an outage.
+  the field is `null`. Rulesets are read in full (100 rules a page, following
+  `Link: next` for up to ten pages; more is an error). Only a 403 or 404 on
+  the first page of a source means "no access"; any other failure reading
+  either source fails the check list, so a required check cannot disappear
+  during an outage.
 - **GitLab:** a job is required unless `allow_failure` is set. A job that is
   allowed to fail and fails or is cancelled, and a manual job that is allowed
   to fail (the usual manual deploy), read as `neutral`, as GitLab passes the
@@ -561,7 +564,9 @@ Each `ForgeCheck` carries `details_url` (the page that shows the log; the UI's
 - **Gitea/Forgejo:** from the status-check contexts of the base branch's rule,
   read from `/branches/{branch}` (read access is enough) and, on a server whose
   branch answer predates those fields, from `/branch_protections/{branch}`
-  (repository admin); otherwise `null`. Contexts are globs compiled as Gitea
+  (repository admin); otherwise `null`. Only a 403 or 404 on those reads
+  means "no rule"; a 5xx, a rate limit or a malformed rule fails the check
+  list, so a required check cannot disappear during an outage. Contexts are globs compiled as Gitea
   compiles them: `*` and `**` match any run of characters, `/` included, `?`
   one character, `[abc]`, `[a-z]` and `[!…]` one character of a class, `{a,b}`
   any alternative, and `\` escapes. A rule Gitea would not compile gates
@@ -569,7 +574,10 @@ Each `ForgeCheck` carries `details_url` (the page that shows the log; the UI's
   empty or `*` alternative) makes every reported check required and keeps
   its own pending row even when all reported checks pass. The status list
   is a history (Actions posts `pending` and then `success`), so only the
-  newest row of each context counts.
+  newest row of each context counts. The history is read to the total the
+  server states in `x-total-count`, up to 5,000 rows; a longer history, a
+  total that changes between pages, or (without a total) more than six pages
+  of 50 is an error.
 - **Bitbucket Cloud:** commit statuses have no required marker, so `required`
   is always `null` (unknown) rather than a guess.
 - **Azure DevOps:** PR statuses are merged with policy evaluations; a blocking
@@ -585,9 +593,10 @@ has run. The UI marks it "required, not reported yet". A rule that is never
 satisfied keeps the PR pending, as it does on the forge.
 
 A check list is a complete answer or an error. A failed or rate-limited read
-of any source (GitHub check runs or the combined status, every page of them;
-Gitea statuses, every page; GitLab jobs; Bitbucket build statuses; Azure
-statuses and policies) fails the whole request instead of returning the
+of any source (GitHub check runs or the combined status, every page of them,
+the branch rules and the workflow runs; Gitea statuses, every page, and the
+branch rule; GitLab jobs and the pipeline lookup; Bitbucket build statuses;
+Azure statuses and policies) fails the whole request instead of returning the
 remaining rows, which were often a lone green status while CI was still
 running. The read also fails if more rows remain at the page limit or a page
 ends before the advertised total. A first-page 404 for the combined status
@@ -598,8 +607,12 @@ On GitHub, a cancelled check run that a newer `pull_request` run of the same
 workflow replaced (`concurrency: cancel-in-progress`, where the cancelled jobs
 can carry other names, such as an unexpanded matrix) is dropped, so it does
 not fail the PR. The workflow runs (`/actions/runs?head_sha=`) are read only
-when a cancelled run is present; when they cannot be read, the cancelled checks
-stay. Required checks and runs of other events are never dropped.
+when a cancelled run is present, every page of them. When the token cannot
+read them at all (403 or 404: Actions disabled or no permission), the
+cancelled checks stay, which reads as a failure on every poll. Any other
+failure fails the check list: a one-poll outage that brought a dropped
+cancellation back would otherwise look like a new failure to a watch each time
+it happened. Required checks and runs of other events are never dropped.
 
 `ForgeRerunChecks` re-runs the failed checks and returns the refreshed checks.
 GitHub re-requests each check suite that has a failed run

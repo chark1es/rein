@@ -35,8 +35,15 @@ use crate::http::{ForgeHttp, header_u64, next_link};
 use crate::remote::{api_base_url, validate_base_url};
 use crate::{Forge, ForgeViewer, PrPage};
 
-/// Status pages read per commit (50 rows each).
-const STATUS_PAGES: u32 = 6;
+/// Status pages read per commit when the server states no total (50 rows
+/// each). Without a total, more pages than this is an error.
+const STATUS_PAGES_UNCOUNTED: u32 = 6;
+
+/// The longest status history read when the server states its total
+/// (`x-total-count`). The list is every post (pending, then the result, per
+/// job and per attempt), so a large matrix with re-runs passes a few hundred
+/// rows; a longer history is an error rather than a guess.
+const STATUS_ROWS_MAX: u64 = 5_000;
 
 /// Gitea/Forgejo REST v1 client.
 pub struct GiteaClient {
@@ -125,9 +132,12 @@ impl GiteaClient {
     /// Every status posted on a commit, newest pages included, or an error
     /// when any page fails.
     async fn status_history(&self, repo: &ForgeRepoRef, sha: &str) -> Result<Vec<Value>> {
+        let incomplete = || ForgeError::Parse("incomplete Gitea status history".into());
         let mut values = Vec::new();
         let mut total = None;
-        for page in 1..=STATUS_PAGES {
+        let mut max_pages = STATUS_PAGES_UNCOUNTED;
+        let mut page = 1;
+        while page <= max_pages {
             let url = format!(
                 "{}/commits/{sha}/statuses?limit=50&page={page}",
                 self.repo_url(repo)
@@ -142,13 +152,26 @@ impl GiteaClient {
                 .as_array()
                 .ok_or_else(|| ForgeError::Parse("the status list is not an array".into()))?;
             values.extend(rows.iter().cloned());
-            if let Some(count) = header_u64(&headers, "x-total-count")
-                && *total.get_or_insert(count) != count
-            {
-                break;
+            if let Some(count) = header_u64(&headers, "x-total-count") {
+                // A total that changes between pages is a moving list.
+                if *total.get_or_insert(count) != count || values.len() as u64 > count {
+                    return Err(incomplete());
+                }
+                if page == 1 {
+                    if count > STATUS_ROWS_MAX {
+                        return Err(ForgeError::Parse(format!(
+                            "the Gitea status history has {count} rows, more than rein reads"
+                        )));
+                    }
+                    // Gitea may clamp the requested limit, so the page size
+                    // is what page one held.
+                    let per_page = (rows.len() as u64).max(1);
+                    max_pages =
+                        u32::try_from(count.div_ceil(per_page).max(1)).map_err(|_| incomplete())?;
+                }
             }
-            // Gitea may clamp the requested limit. Count actual rows, and
-            // without a total keep going until the first empty page.
+            // Count actual rows, and without a total keep going until the
+            // first empty page.
             if next_link(&headers).is_none()
                 && total.map_or(rows.is_empty(), |count| values.len() as u64 == count)
             {
@@ -157,50 +180,70 @@ impl GiteaClient {
             if rows.is_empty() {
                 break;
             }
+            page += 1;
         }
-        Err(ForgeError::Parse("incomplete Gitea status history".into()))
+        Err(incomplete())
     }
 
-    /// The status-check patterns the base branch requires, or `None` when no
-    /// rule enables status checks or the rule cannot be read. Unknown is
-    /// better than a guess in either direction.
+    /// One rule source. Only a missing branch or rule (404) or a token
+    /// without access to it (403) means "no rule"; any other failure aborts
+    /// the check read so a required check cannot disappear for one poll.
+    async fn rule_read(&self, url: &str) -> Result<Option<Value>> {
+        match self.http.get_json(url).await {
+            Ok(value) => Ok(Some(value)),
+            Err(ForgeError::Forbidden { .. } | ForgeError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The status-check patterns the base branch requires, `None` when no
+    /// rule enables status checks or the token cannot see the rule, or an
+    /// error when a rule source failed or answered something malformed.
+    /// Unknown is better than a guess in either direction, and a temporary
+    /// failure is never "no rule".
     ///
     /// The branch itself carries the rule's contexts and is readable with
     /// read access; the protection rule needs repository admin, so it is only
     /// asked when the branch answer predates those fields.
-    async fn required_contexts(&self, repo: &ForgeRepoRef, base_ref: &str) -> Option<Vec<String>> {
-        let branch = self
-            .http
-            .get_json(&format!(
-                "{}/branches/{}",
-                self.repo_url(repo),
-                urlencode(base_ref)
-            ))
-            .await
-            .ok()
+    async fn required_contexts(
+        &self,
+        repo: &ForgeRepoRef,
+        base_ref: &str,
+    ) -> Result<Option<Vec<String>>> {
+        let base = self.repo_url(repo);
+        let branch = urlencode(base_ref);
+        let from_branch = self
+            .rule_read(&format!("{base}/branches/{branch}"))
+            .await?
             .filter(|value| value.get("enable_status_check").is_some());
-        let value = match branch {
+        let value = match from_branch {
             Some(value) => value,
-            None => self
-                .http
-                .get_json(&format!(
-                    "{}/branch_protections/{}",
-                    self.repo_url(repo),
-                    urlencode(base_ref)
-                ))
-                .await
-                .ok()?,
+            None => match self
+                .rule_read(&format!("{base}/branch_protections/{branch}"))
+                .await?
+            {
+                Some(value) => value,
+                None => return Ok(None),
+            },
         };
-        if value["enable_status_check"].as_bool() != Some(true) {
-            return None;
+        let malformed = || ForgeError::Parse("invalid Gitea required status checks".into());
+        if !value["enable_status_check"]
+            .as_bool()
+            .ok_or_else(malformed)?
+        {
+            return Ok(None);
         }
-        Some(
-            value["status_check_contexts"]
-                .as_array()?
-                .iter()
-                .filter_map(|context| context.as_str().map(str::to_owned))
-                .collect(),
-        )
+        let contexts = match &value["status_check_contexts"] {
+            // A rule with no patterns; see docs/forges.md.
+            Value::Null => return Ok(None),
+            Value::Array(contexts) => contexts,
+            _ => return Err(malformed()),
+        };
+        contexts
+            .iter()
+            .map(|context| context.as_str().map(str::to_owned).ok_or_else(malformed))
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
     }
 }
 
@@ -449,16 +492,28 @@ impl Forge for GiteaClient {
                 Err(ForgeError::NotFound(_)) => Value::Null,
                 Err(error) => return Err(error),
             };
-            if let Some(statuses) = combined["statuses"].as_array() {
-                checks = latest_per_context(statuses.clone())
-                    .iter()
-                    .map(map_status)
-                    .collect();
+            // Gitea sends `"statuses": null` for a commit with none; any
+            // other non-list is half an answer, not an empty one.
+            match &combined["statuses"] {
+                Value::Array(statuses) => {
+                    checks = latest_per_context(statuses.clone())
+                        .iter()
+                        .map(map_status)
+                        .collect();
+                }
+                Value::Null => {}
+                _ => {
+                    return Err(ForgeError::Parse(
+                        "the combined status has no status list".into(),
+                    ));
+                }
             }
         }
-        if let Some(base_ref) = pr["base"]["ref"].as_str()
-            && let Some(required) = self.required_contexts(repo, base_ref).await
-        {
+        let required = match pr["base"]["ref"].as_str() {
+            Some(base_ref) => self.required_contexts(repo, base_ref).await?,
+            None => None,
+        };
+        if let Some(required) = required {
             mark_required(&mut checks, &required, RequiredSyntax::Glob);
         }
         Ok(finish_checks(repo, number, sha, checks))

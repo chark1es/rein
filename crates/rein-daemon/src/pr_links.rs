@@ -4150,6 +4150,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rule_blip_cannot_say_the_other_checks_finished_early_or_twice() {
+        // Gitea: `build` failed and the required `deploy-?` has not
+        // reported. One poll loses the rule read (a 502 on the branch, a 403
+        // on the admin-only fallback); the forge fails that read instead of
+        // dropping the placeholder.
+        let (service, source, sink) = service().await;
+        let build = check("build", ForgeCheckStatus::Failure, Some(true), Some(3));
+        let mut expected = check("deploy-?", ForgeCheckStatus::Queued, Some(true), None);
+        expected.expected = Some(true);
+        let waiting = checks("sha-1", vec![build.clone(), expected]);
+        source.set(|state| state.checks = waiting.clone());
+        watched(&service, &sink, &thread("th_gitea_rule_blip")).await;
+
+        source.set(|state| {
+            state.checks = checks("sha-1", vec![build.clone()]);
+            state.checks_error = Some(PrSourceError::Other("Gitea returned HTTP 502".into()));
+        });
+        service.poll_once().await;
+        source.set(|state| {
+            state.checks_error = None;
+            state.checks = waiting.clone();
+        });
+        service.poll_once().await;
+        assert!(sink.wakes().is_empty(), "{:?}", sink.wakes());
+
+        // `deploy-1` really finishes: that is the one wake.
+        source.set(|state| {
+            let deploy = check("deploy-1", ForgeCheckStatus::Success, Some(true), Some(5));
+            state.checks = checks("sha-1", vec![build.clone(), deploy]);
+        });
+        service.poll_once().await;
+        service.poll_once().await;
+        let wakes = sink.wakes();
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        assert!(wakes[0].1.contains("other checks"), "{wakes:?}");
+    }
+
+    #[tokio::test]
+    async fn a_flapping_workflow_runs_read_never_revives_a_replaced_cancellation() {
+        // GitHub drops a cancelled run a newer run replaced. When the runs
+        // read fails, the check read fails too, so the cancellation never
+        // comes back as a failure the watch has not seen.
+        let (service, source, sink) = service().await;
+        let newer = checks(
+            "sha-1",
+            vec![check(
+                "build",
+                ForgeCheckStatus::InProgress,
+                Some(false),
+                None,
+            )],
+        );
+        source.set(|state| state.checks = newer.clone());
+        watched(&service, &sink, &thread("th_runs_flap")).await;
+        for _ in 0..3 {
+            source.set(|state| {
+                state.checks_error = Some(PrSourceError::Other(
+                    "GitHub returned HTTP 502 for workflow runs".into(),
+                ));
+            });
+            service.poll_once().await;
+            source.set(|state| {
+                state.checks_error = None;
+                state.checks = newer.clone();
+            });
+            service.poll_once().await;
+        }
+        assert!(sink.wakes().is_empty(), "{:?}", sink.wakes());
+    }
+
+    #[tokio::test]
     async fn a_failed_check_read_keeps_the_baseline_and_wakes_nothing() {
         let (service, source, sink) = service().await;
         let thread_id = thread("th_failed_read");

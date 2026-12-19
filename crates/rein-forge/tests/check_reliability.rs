@@ -910,3 +910,385 @@ async fn github_superseded_cancellation_cannot_mask_a_failed_status_or_drop_a_re
         && c.status == ForgeCheckStatus::Cancelled
         && c.required == Some(true)));
 }
+
+/// The rule reads of a Gitea PR whose branch read answers once with the
+/// `deploy-?` rule and then as given, and whose admin-only protection read
+/// answers as given.
+async fn gitea_rule_server(
+    branch_after: ResponseTemplate,
+    protection: ResponseTemplate,
+) -> MockServer {
+    let server = gitea_server(ok(GT_HISTORY).insert_header("x-total-count", "5")).await;
+    let branch = "/api/v1/repos/acme/widget/branches/main";
+    Mock::given(method("GET"))
+        .and(path(branch))
+        .respond_with(ok(GT_BRANCH))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    mount_get(&server, branch.into(), branch_after).await;
+    mount_get(
+        &server,
+        "/api/v1/repos/acme/widget/branch_protections/main".into(),
+        protection,
+    )
+    .await;
+    server
+}
+
+fn forbidden() -> ResponseTemplate {
+    ResponseTemplate::new(403).set_body_json(json!({"message": "user should be an admin"}))
+}
+
+#[tokio::test]
+async fn gitea_losing_the_rule_read_cannot_turn_a_pending_poll_into_a_pass() {
+    // The branch read fails and the token cannot read the protection rule:
+    // before, both were "no rule", the placeholder went away and the PR read
+    // as passing for that poll.
+    let cases = [
+        (bad_gateway(), forbidden()),
+        (
+            ResponseTemplate::new(429).insert_header("retry-after", "30"),
+            forbidden(),
+        ),
+        // An old branch answer without the rule fields falls back to the
+        // protection read, whose own outage is not "no rule" either.
+        (
+            ResponseTemplate::new(200).set_body_json(json!({"name": "main", "protected": true})),
+            bad_gateway(),
+        ),
+    ];
+    for (branch, protection) in cases {
+        let server = gitea_rule_server(branch, protection).await;
+        let first = gitea_checks(&server).await.unwrap();
+        assert_eq!(first.state, ForgeChecksState::Pending);
+        assert!(
+            first
+                .checks
+                .iter()
+                .any(|c| c.name == "deploy-?" && c.expected == Some(true))
+        );
+        let second = gitea_checks(&server).await;
+        assert!(second.is_err(), "{second:?}");
+    }
+}
+
+#[tokio::test]
+async fn gitea_a_rule_the_token_cannot_see_is_no_rule() {
+    // No branch (404) and no admin access to the protection rule (403): that
+    // answer is the same on every poll, so it reads as "required unknown".
+    for branch in [ResponseTemplate::new(404), forbidden()] {
+        let server = gitea_rule_server(branch, forbidden()).await;
+        gitea_checks(&server).await.unwrap();
+        let checks = gitea_checks(&server).await.unwrap();
+        assert_eq!(
+            checks.state,
+            ForgeChecksState::Passing,
+            "{:?}",
+            checks.checks
+        );
+        assert!(checks.checks.iter().all(|c| c.required.is_none()));
+    }
+}
+
+#[tokio::test]
+async fn gitea_malformed_rule_is_an_error() {
+    for body in [
+        json!({"enable_status_check": "yes"}),
+        json!({"enable_status_check": true, "status_check_contexts": "ci"}),
+        json!({"enable_status_check": true, "status_check_contexts": [7]}),
+    ] {
+        let server =
+            gitea_rule_server(ResponseTemplate::new(200).set_body_json(body), forbidden()).await;
+        gitea_checks(&server).await.unwrap();
+        assert!(matches!(
+            gitea_checks(&server).await,
+            Err(ForgeError::Parse(_))
+        ));
+    }
+}
+
+/// A Gitea status history of `total` rows, one context each, served 50 per
+/// page; the oldest row is a failure.
+async fn gitea_long_history(total: usize) -> MockServer {
+    let server = MockServer::start().await;
+    let base = "/api/v1/repos/acme/widget";
+    mount_get(&server, format!("{base}/pulls/5"), ok(GT_PR)).await;
+    let rows: Vec<Value> = (0..total)
+        .map(|index| {
+            let status = if index + 1 == total {
+                "failure"
+            } else {
+                "success"
+            };
+            json!({"id": 100_000 - index, "status": status, "context": format!("job-{index}"),
+                   "description": null, "target_url": null,
+                   "created_at": "2026-11-12T10:00:00Z", "updated_at": "2026-11-12T10:00:00Z"})
+        })
+        .collect();
+    for (index, chunk) in rows.chunks(50).enumerate() {
+        Mock::given(method("GET"))
+            .and(path(format!("{base}/commits/abc123/statuses")))
+            .and(query_param("page", (index + 1).to_string()))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-total-count", total.to_string())
+                    .set_body_json(chunk),
+            )
+            .mount(&server)
+            .await;
+    }
+    server
+}
+
+#[tokio::test]
+async fn gitea_long_status_history_is_read_in_full() {
+    // A matrix with re-runs passes 300 rows; the history is read to its
+    // stated total, and the oldest row on the last page still counts.
+    let server = gitea_long_history(320).await;
+    let checks = gitea_checks(&server).await.unwrap();
+    assert_eq!(checks.total, 320);
+    assert_eq!(checks.failed, 1);
+    assert_eq!(checks.state, ForgeChecksState::Failing);
+}
+
+#[tokio::test]
+async fn gitea_history_longer_than_rein_reads_is_an_error() {
+    let server = MockServer::start().await;
+    let base = "/api/v1/repos/acme/widget";
+    mount_get(&server, format!("{base}/pulls/5"), ok(GT_PR)).await;
+    Mock::given(method("GET"))
+        .and(path(format!("{base}/commits/abc123/statuses")))
+        .respond_with(ok(GT_HISTORY).insert_header("x-total-count", "5001"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(matches!(
+        gitea_checks(&server).await,
+        Err(ForgeError::Parse(_))
+    ));
+}
+
+#[tokio::test]
+async fn gitea_missing_combined_status_list_is_an_error() {
+    let server = gitea_server(ResponseTemplate::new(200).set_body_json(json!([]))).await;
+    mount_get(
+        &server,
+        "/api/v1/repos/acme/widget/commits/abc123/status".into(),
+        ResponseTemplate::new(200).set_body_json(json!({"state": "success", "statuses": {}})),
+    )
+    .await;
+    assert!(matches!(
+        gitea_checks(&server).await,
+        Err(ForgeError::Parse(_))
+    ));
+    // `null` is Gitea's empty list.
+    let server = gitea_server(ResponseTemplate::new(200).set_body_json(json!([]))).await;
+    mount_get(
+        &server,
+        "/api/v1/repos/acme/widget/commits/abc123/status".into(),
+        ResponseTemplate::new(200).set_body_json(json!({"state": "", "statuses": null})),
+    )
+    .await;
+    assert_eq!(gitea_checks(&server).await.unwrap().total, 0);
+}
+
+fn github_rules_page(server: &MockServer, page: u32, rules: Value, more: bool) -> Mock {
+    let mut response = ResponseTemplate::new(200).set_body_json(rules);
+    if more {
+        response = response.insert_header(
+            "link",
+            format!(
+                "<{}{GH_BASE}/rules/branches/main?per_page=100&page={}>; rel=\"next\"",
+                server.uri(),
+                page + 1
+            )
+            .as_str(),
+        );
+    }
+    let mock = Mock::given(method("GET")).and(path(format!("{GH_BASE}/rules/branches/main")));
+    if page == 1 {
+        mock.and(query_param("per_page", "100"))
+            .respond_with(response)
+    } else {
+        mock.and(query_param("page", page.to_string()))
+            .respond_with(response)
+            .with_priority(1)
+    }
+}
+
+#[tokio::test]
+async fn github_required_status_rule_on_a_later_rules_page_still_gates() {
+    let server = github_server(
+        ok(r#"{"total_count":0,"check_runs":[]}"#),
+        ok(GH_STATUS_VERCEL),
+    )
+    .await;
+    let other: Vec<Value> = (0..100)
+        .map(|id| json!({"type": "pull_request", "ruleset_id": id, "parameters": {}}))
+        .collect();
+    github_rules_page(&server, 1, json!(other), true)
+        .mount(&server)
+        .await;
+    github_rules_page(
+        &server,
+        2,
+        json!([{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"test"}]}}]),
+        false,
+    )
+    .mount(&server)
+    .await;
+    let checks = github_checks(&server).await.unwrap();
+    assert_eq!(
+        checks.state,
+        ForgeChecksState::Pending,
+        "{:?}",
+        checks.checks
+    );
+    assert!(
+        checks
+            .checks
+            .iter()
+            .any(|c| c.name == "test" && c.expected == Some(true))
+    );
+}
+
+#[tokio::test]
+async fn github_incomplete_rules_pages_are_an_error() {
+    // A failed or missing later page.
+    for later in [bad_gateway(), ResponseTemplate::new(404), forbidden()] {
+        let server = github_server(
+            ok(r#"{"total_count":0,"check_runs":[]}"#),
+            ok(GH_STATUS_VERCEL),
+        )
+        .await;
+        github_rules_page(&server, 1, json!([]), true)
+            .mount(&server)
+            .await;
+        Mock::given(path(format!("{GH_BASE}/rules/branches/main")))
+            .and(query_param("page", "2"))
+            .respond_with(later)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        assert!(github_checks(&server).await.is_err());
+    }
+    // More pages than rein reads.
+    let server = github_server(
+        ok(r#"{"total_count":0,"check_runs":[]}"#),
+        ok(GH_STATUS_VERCEL),
+    )
+    .await;
+    Mock::given(path(format!("{GH_BASE}/rules/branches/main")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([]))
+                .insert_header(
+                    "link",
+                    format!(
+                        "<{}{GH_BASE}/rules/branches/main?per_page=100&page=2>; rel=\"next\"",
+                        server.uri()
+                    )
+                    .as_str(),
+                ),
+        )
+        .expect(10)
+        .mount(&server)
+        .await;
+    assert!(matches!(
+        github_checks(&server).await,
+        Err(ForgeError::Parse(_))
+    ));
+}
+
+#[tokio::test]
+async fn github_failed_workflow_runs_read_fails_the_list_instead_of_reviving_a_cancellation() {
+    let server = github_server(
+        ok(GH_RUNS_SUPERSEDED),
+        ok(r#"{"total_count": 0, "statuses": []}"#),
+    )
+    .await;
+    Mock::given(method("GET"))
+        .and(path(format!("{GH_BASE}/actions/runs")))
+        .respond_with(ok(GH_WORKFLOW_RUNS))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    mount_get(&server, format!("{GH_BASE}/actions/runs"), bad_gateway()).await;
+    let first = github_checks(&server).await.unwrap();
+    assert!(
+        first
+            .checks
+            .iter()
+            .all(|c| c.name != "build (${{ matrix.os }})")
+    );
+    // The superseded cancellation does not come back as a fresh failure.
+    assert!(matches!(
+        github_checks(&server).await,
+        Err(ForgeError::Network(_))
+    ));
+}
+
+#[tokio::test]
+async fn github_incomplete_or_malformed_workflow_runs_are_an_error() {
+    let mut short = fixture(GH_WORKFLOW_RUNS);
+    short["total_count"] = json!(150);
+    for body in [short, json!({"total_count": 0})] {
+        let server = github_server(
+            ok(GH_RUNS_SUPERSEDED),
+            ok(r#"{"total_count": 0, "statuses": []}"#),
+        )
+        .await;
+        mount_get(
+            &server,
+            format!("{GH_BASE}/actions/runs"),
+            ResponseTemplate::new(200).set_body_json(body),
+        )
+        .await;
+        assert!(matches!(
+            github_checks(&server).await,
+            Err(ForgeError::Parse(_))
+        ));
+    }
+    // No Actions (404) is stable: the cancellation stays a failure.
+    let server = github_server(
+        ok(GH_RUNS_SUPERSEDED),
+        ok(r#"{"total_count": 0, "statuses": []}"#),
+    )
+    .await;
+    mount_get(
+        &server,
+        format!("{GH_BASE}/actions/runs"),
+        ResponseTemplate::new(404),
+    )
+    .await;
+    assert_eq!(
+        github_checks(&server).await.unwrap().state,
+        ForgeChecksState::Failing
+    );
+}
+
+#[tokio::test]
+async fn gitlab_malformed_pipeline_list_is_an_error_not_no_pipeline() {
+    let mut mr = fixture(GL_MR);
+    mr["head_pipeline"] = Value::Null;
+    for (body, ok_empty) in [(json!({"message": "oops"}), false), (json!([]), true)] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/api/v4/projects/[^/]+/merge_requests/7$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(mr.clone()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/api/v4/projects/[^/]+/pipelines$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        let result = gitlab_checks(&server).await;
+        if ok_empty {
+            assert_eq!(result.unwrap().total, 0);
+        } else {
+            assert!(matches!(result, Err(ForgeError::Parse(_))), "{result:?}");
+        }
+    }
+}

@@ -313,9 +313,11 @@ impl Forge for GitLabClient {
         } else {
             let url = format!("{}/pipelines?sha={sha}&per_page=1", self.project_url(repo));
             let value = self.http.get_json(&url).await?;
+            // No pipeline is an empty list; anything else is not an answer.
             value
                 .as_array()
-                .and_then(|pipelines| pipelines.first())
+                .ok_or_else(|| ForgeError::Parse("invalid GitLab pipeline list".into()))?
+                .first()
                 .cloned()
                 .unwrap_or(Value::Null)
         };
