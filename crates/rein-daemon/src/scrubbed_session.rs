@@ -87,6 +87,10 @@ fn scrub_error(error: HarnessError, guard: &LiveGuard) -> HarnessError {
             harness,
             feature: scrub_text(feature, guard),
         },
+        HarnessError::ResumeGone { harness, message } => HarnessError::ResumeGone {
+            harness,
+            message: scrub_text(message, guard),
+        },
         other @ HarnessError::NotDetected { .. } => other,
     }
 }

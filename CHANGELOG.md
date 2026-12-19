@@ -86,6 +86,14 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A thread whose saved agent conversation is gone keeps working.** When Claude Code, Codex,
+  Antigravity or OpenCode no longer has the conversation a thread was resuming (cleaned-up
+  transcripts, a changed config folder, an agy update, a deleted session), rein continues the same
+  message in a fresh session with the thread's history and says so in a quiet line, instead of
+  failing that message and every later one. A Claude transcript that was cut off before it saved a
+  message, and a Codex thread archived outside rein, are recovered too, and a Codex thread whose
+  saved history Codex rejects (`invalid_encrypted_content`) starts fresh on the next message. See
+  [docs/provider-switch.md](docs/provider-switch.md#when-the-saved-conversation-is-gone) (ADR-200).
 - **A big paste into a busy terminal no longer freezes the connection.** Terminal input now waits
   in a queue per terminal, so a program that is not reading (a running install, a hung command) can
   no longer stall every thread and terminal on that connection. Past 1 MiB of waiting input, more

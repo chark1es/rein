@@ -1181,7 +1181,10 @@ async fn handshake(
     let session_id = match spec.resume_id.as_deref().filter(|id| !id.is_empty()) {
         Some(resume_id) => {
             let response = http
-                .get(format!("{base_url}/api/session/{resume_id}"))
+                .get(format!(
+                    "{base_url}/api/session/{}",
+                    path_segment(resume_id)
+                ))
                 .basic_auth("opencode", Some(password))
                 .timeout(REQUEST_TIMEOUT)
                 .send()
@@ -1190,6 +1193,16 @@ async fn handshake(
                     harness: kind,
                     message: format!("opencode session lookup failed: {error}"),
                 })?;
+            // OpenCode answers 404 for a session it no longer has (deleted, or
+            // made under another project or data directory). The daemon then
+            // continues on a fresh session with the history (ADR-200); every
+            // other failure keeps the stored session for the next try.
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                return Err(HarnessError::ResumeGone {
+                    harness: kind,
+                    message: format!("opencode has no session {resume_id}"),
+                });
+            }
             let value = ensure_success(response, "session lookup", kind).await?;
             let value: Value = value.json().await.map_err(|error| HarnessError::Protocol {
                 harness: kind,
@@ -1288,6 +1301,23 @@ async fn handshake(
 /// Reads OpenCode's model catalogue for `directory` and hands the parser
 /// each model's context window. A failed read leaves the windows unknown;
 /// the daemon then falls back to what it learned or the proxy catalogue.
+/// `id` as one URL path segment. A stored id is not ours to trust: a `/`,
+/// `?`, `#` or dot segment in it would name another resource, whose 404 would
+/// then read as the conversation being gone. Only letters, digits, `-`, `_`
+/// and `~` stay as they are; every other byte, the dot included, is
+/// percent-encoded.
+fn path_segment(id: &str) -> String {
+    let mut encoded = String::with_capacity(id.len());
+    for byte in id.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
 async fn read_model_windows(
     http: reqwest::Client,
     base_url: String,
@@ -1809,6 +1839,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    /// A stored id is looked up as one path segment, whatever it holds.
+    #[test]
+    fn a_resume_id_is_one_path_segment() {
+        assert_eq!(super::path_segment("ses_01J-abc~"), "ses_01J-abc~");
+        assert_eq!(super::path_segment("../x?y#z"), "%2E%2E%2Fx%3Fy%23z");
+        assert_eq!(super::path_segment(".."), "%2E%2E");
+        assert_eq!(super::path_segment("é"), "%C3%A9");
+    }
+
     use std::collections::BTreeMap;
 
     use rein_protocol::AttachmentId;
@@ -2279,6 +2318,64 @@ mod tests {
             Err(LaunchError::Other(error)) => panic!("not classified as locked: {error}"),
             Ok(_) => panic!("the script never serves"),
         }
+    }
+
+    /// Runs the handshake for a stored session against a server that answers
+    /// the lookup with `reply`.
+    async fn resume_handshake(reply: &'static [u8]) -> (Result<(), HarnessError>, String) {
+        let (base_url, server) = one_reply_server(reply).await;
+        let parser = Arc::new(Mutex::new(OpenCodeParser::new()));
+        let (events_tx, _events_rx) = mpsc::channel(8);
+        let mut spec = spec();
+        spec.resume_id = Some("ses_gone".into());
+        let http = reqwest::Client::new();
+        let result = handshake(
+            &http,
+            &base_url,
+            "test-password",
+            &spec,
+            &parser,
+            &events_tx,
+        )
+        .await;
+        let request = server.await.expect("the fake server");
+        (result, request.path)
+    }
+
+    /// A session OpenCode answers 404 for is gone: the daemon continues on a
+    /// fresh session with the history (ADR-200).
+    #[tokio::test]
+    async fn a_session_lookup_404_means_the_conversation_is_gone() {
+        let (result, path) = resume_handshake(
+            b"HTTP/1.1 404 Not Found\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+        )
+        .await;
+        assert_eq!(path, "/api/session/ses_gone");
+        match result {
+            Err(HarnessError::ResumeGone { message, .. }) => {
+                assert!(message.contains("ses_gone"), "{message}")
+            }
+            other => panic!("expected ResumeGone, got {other:?}"),
+        }
+    }
+
+    /// Any other failed lookup keeps the stored session: a server error or a
+    /// dropped connection says nothing about the conversation.
+    #[tokio::test]
+    async fn a_failed_session_lookup_keeps_the_conversation() {
+        let (server_error, _) = resume_handshake(
+            b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+        )
+        .await;
+        assert!(
+            !matches!(server_error, Err(HarnessError::ResumeGone { .. }) | Ok(())),
+            "a 500 is an ordinary failure: {server_error:?}"
+        );
+        let (dropped, _) = resume_handshake(b"").await;
+        assert!(
+            !matches!(dropped, Err(HarnessError::ResumeGone { .. }) | Ok(())),
+            "a dropped connection is an ordinary failure: {dropped:?}"
+        );
     }
 
     #[tokio::test]

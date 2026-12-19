@@ -70,7 +70,10 @@ protocol gets:
 - `session/load` resume when the agent advertises `loadSession`/`sessionCapabilities.load`, and
   `session/resume` when it advertises only `sessionCapabilities.resume` (resume reattaches without
   replaying history); when it advertises neither, a restart starts a fresh session and replaces the
-  stored id rather than failing the thread;
+  stored id rather than failing the thread. An agent that answers the load or resume with an error
+  (other than "authentication required") no longer has that conversation: rein continues the same
+  message on a fresh session with the thread's history and says so
+  ([provider-switch.md](provider-switch.md#when-the-saved-conversation-is-gone));
 - the models and modes the agent advertises, whether in `session/new`'s legacy `models`/`modes`
   objects or in the ACP v1 `configOptions`. A generic agent that advertises both uses
   `configOptions` and selects with `session/set_config_option`; the legacy catalogue is used only
@@ -164,8 +167,9 @@ transport, login behaviour and usage-limit parsing; a generic agent gets none of
 ### Antigravity failures
 
 - **A failed start says why.** When `agy acp` cannot start a session (signed out, out of quota,
-  `initialize` timing out, a crash, a stored conversation it cannot load), the thread shows that
-  error in agy's own words. rein no longer swaps in the older stream-json transport, which failed
+  `initialize` timing out, a crash), the thread shows that error in agy's own words. A stored
+  conversation agy refuses to load is the exception: the message continues on a fresh session with
+  the thread's history (ADR-200). rein no longer swaps in the older stream-json transport, which failed
   the same way one launch later and ran an approval thread in plan mode meanwhile.
 - **The fallback is only for an agy without ACP.** rein uses stream-json only when agy rejects the
   `acp` subcommand or its flags with a usage error, or answers `initialize` with "method not found".
