@@ -21,6 +21,7 @@ pub const AGENT_OOM_SCORE_ADJ: i32 = 300;
 /// Makes `command` start as an agent harness: its own process group (Unix)
 /// and, on Linux, the OOM score above.
 pub(crate) fn as_agent(command: &mut std::process::Command) {
+    scrub_inherited_secrets(command);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -43,6 +44,29 @@ pub(crate) fn as_agent(command: &mut std::process::Command) {
     }
     #[cfg(not(unix))]
     let _ = command;
+}
+
+/// Inherited variables no agent gets: the operator's one-time pairing secret
+/// for this daemon, under its rein name and its 1.x name.
+///
+/// Anyone holding it can pair a device with full control, and an agent runs
+/// whatever a prompt tells it to, so it must not be able to read it from its
+/// environment (t3code #26652). The daemon also takes the secret out of its
+/// own environment when it starts; this keeps it out of agents started by an
+/// embedder that did not.
+pub const AGENT_ENV_BLOCKLIST: [&str; 2] = ["REIN_PAIRING_PSK", "H4RN_PAIRING_PSK"];
+
+/// Removes [`AGENT_ENV_BLOCKLIST`] from what `command` inherits. A value the
+/// caller set on `command` itself is kept.
+fn scrub_inherited_secrets(command: &mut std::process::Command) {
+    for key in AGENT_ENV_BLOCKLIST {
+        let explicit = command
+            .get_envs()
+            .any(|(name, value)| name == key && value.is_some());
+        if !explicit {
+            command.env_remove(key);
+        }
+    }
 }
 
 /// Raises the calling process's `oom_score_adj` to [`AGENT_OOM_SCORE_ADJ`]
@@ -470,6 +494,35 @@ fn spawn_with_family(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agents_never_inherit_the_pairing_secret() {
+        let mut command = std::process::Command::new("agent");
+        command.env("KEEP", "1");
+        as_agent(&mut command);
+        for key in AGENT_ENV_BLOCKLIST {
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(name, value)| name == key && value.is_none()),
+                "{key} is removed from what the agent inherits"
+            );
+        }
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == "KEEP" && value.is_some())
+        );
+
+        // A caller that sets one on purpose keeps it.
+        let mut command = std::process::Command::new("agent");
+        let value = format!("explicit-{}", std::process::id());
+        command.env("REIN_PAIRING_PSK", &value);
+        as_agent(&mut command);
+        assert!(command.get_envs().any(|(name, set)| {
+            name == "REIN_PAIRING_PSK" && set == Some(std::ffi::OsStr::new(&value))
+        }));
+    }
 
     #[cfg(unix)]
     #[tokio::test]
