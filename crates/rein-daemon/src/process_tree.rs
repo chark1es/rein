@@ -166,6 +166,10 @@ pub(crate) struct ChildTree {
     child: Child,
     registry: &'static Registry,
     id: Option<u64>,
+    /// Set once the child is reaped: its id may name another process then,
+    /// so it is never signalled again.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    reaped: bool,
     #[cfg(windows)]
     job: Option<Arc<Job>>,
 }
@@ -205,6 +209,7 @@ impl ChildTree {
                 child: spawn(command)?,
                 registry,
                 id: None,
+                reaped: false,
             }
         };
         #[cfg(windows)]
@@ -233,6 +238,7 @@ impl ChildTree {
                 child,
                 registry,
                 id: None,
+                reaped: false,
                 job: job.map(Arc::new),
             }
         };
@@ -241,6 +247,7 @@ impl ChildTree {
             child: spawn(command)?,
             registry,
             id: None,
+            reaped: false,
         };
         tree.register()
     }
@@ -285,6 +292,7 @@ impl ChildTree {
             child,
             registry: &RUNNING,
             id: None,
+            reaped: false,
             #[cfg(windows)]
             job: None,
         }
@@ -337,28 +345,43 @@ impl ChildTree {
         // the reap and the removal. `try_wait` does not block.
         let mut inner = self.registry.lock();
         let status = self.child.try_wait()?;
-        if status.is_some()
-            && let Some(id) = self.id.take()
-        {
-            inner.live.remove(&id);
+        if status.is_some() {
+            self.reaped = true;
+            if let Some(id) = self.id.take() {
+                inner.live.remove(&id);
+            }
         }
         Ok(status)
     }
 
     /// Ends the child and every process it started, then reaps the child.
+    ///
+    /// On Unix the group is asked to stop first (SIGTERM) and given
+    /// [`TERM_GRACE`] to exit, so git can remove its lock files; whatever is
+    /// left after that, the child's own helpers included, is killed (ADR-194).
+    /// Windows has no such signal: the job is ended at once.
     pub(crate) fn kill(&mut self) {
-        // Leave the registry first, while the child is not reaped yet.
+        #[cfg(unix)]
+        let group = libc::pid_t::try_from(self.child.id())
+            .ok()
+            .filter(|pid| *pid > 0 && !self.reaped);
+        #[cfg(unix)]
+        if let Some(group) = group {
+            // Still registered meanwhile, so a daemon that stops during the
+            // grace ends the tree too.
+            terminate_group(group, TERM_GRACE);
+        }
+        // Leave the registry while the child is not reaped yet.
         if let Some(id) = self.id.take() {
             self.registry.remove(id);
         }
         #[cfg(unix)]
-        if let Ok(pid) = libc::pid_t::try_from(self.child.id())
-            && pid > 0
-        {
+        if let Some(group) = group {
             // SAFETY: killpg takes an integer group id. The group is the
             // child's own (`process_group(0)`), and the child is not reaped
-            // yet, so the id cannot name another group.
-            unsafe { libc::killpg(pid, libc::SIGKILL) };
+            // yet (an exited leader is only a zombie until the wait below),
+            // so the id cannot name another group.
+            unsafe { libc::killpg(group, libc::SIGKILL) };
         }
         #[cfg(windows)]
         if let Some(job) = &self.job {
@@ -366,6 +389,67 @@ impl ChildTree {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        self.reaped = true;
+    }
+}
+
+/// Sends SIGTERM to `group` and waits up to `grace` for its leader to exit,
+/// without reaping it.
+///
+/// SIGCONT follows the SIGTERM, so a member stopped on terminal input (an ssh
+/// that wanted a passphrase) handles it instead of waiting for SIGKILL. The
+/// leader is never reaped here: `waitid(WNOWAIT)` only looks, so the group id
+/// stays reserved for the caller's final SIGKILL.
+#[cfg(unix)]
+fn terminate_group(group: libc::pid_t, grace: Duration) {
+    // SAFETY: killpg takes integer ids; the caller's group, not reaped yet.
+    unsafe {
+        libc::killpg(group, libc::SIGTERM);
+        libc::killpg(group, libc::SIGCONT);
+    }
+    let deadline = Instant::now() + grace;
+    let mut polls = 0;
+    while !leader_exited(group) && Instant::now() < deadline {
+        std::thread::sleep(term_poll_delay(polls));
+        polls += 1;
+    }
+}
+
+/// The pause before the `poll`th look at a terminated group's leader: git
+/// usually exits within a millisecond or two of SIGTERM, so the first looks
+/// come quickly and a tree that stops at once (a review's `cat-file`) is not
+/// held up a whole [`POLL_INTERVAL`]; a slower exit is then polled at that
+/// interval.
+#[cfg(unix)]
+fn term_poll_delay(poll: u32) -> Duration {
+    match poll {
+        0 => Duration::from_millis(1),
+        1 => Duration::from_millis(2),
+        2 => Duration::from_millis(5),
+        3 => Duration::from_millis(10),
+        _ => POLL_INTERVAL,
+    }
+}
+
+/// Whether the process `pid` (this process's child) has exited, leaving it
+/// unreaped.
+#[cfg(unix)]
+fn leader_exited(pid: libc::pid_t) -> bool {
+    let Ok(id) = libc::id_t::try_from(pid) else {
+        return true;
+    };
+    // SAFETY: a zeroed siginfo_t is a valid out-parameter; WNOWAIT leaves the
+    // child waitable, WNOHANG returns at once.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let found = libc::waitid(
+            libc::P_PID,
+            id,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        );
+        // An error (no such child) also ends the wait.
+        found != 0 || info.si_pid() != 0
     }
 }
 
@@ -472,6 +556,15 @@ impl Drop for Watchdog {
 
 /// How often a bounded run checks whether its child has exited.
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// How long a tree that is being ended has to exit on SIGTERM before it is
+/// killed (ADR-194).
+///
+/// git removes `index.lock`, `config.lock`, ref locks and temporary packs in
+/// its SIGTERM handler; SIGKILL leaves them behind, and every later git in
+/// that repository fails until someone deletes them by hand.
+#[cfg(unix)]
+const TERM_GRACE: Duration = Duration::from_secs(1);
 
 /// How long output may still be arriving after the child is gone.
 const OUTPUT_GRACE: Duration = Duration::from_secs(1);
@@ -956,6 +1049,95 @@ mod tests {
         );
         assert!(matches!(hung, Err(RunError::TimedOut)), "{hung:?}");
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// A timed-out tree gets SIGTERM first, so git's signal handler can
+    /// remove its lock files before anything is forced (ADR-194).
+    #[test]
+    fn a_timed_out_tree_is_asked_to_stop_before_it_is_killed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let lock = dir.path().join("index.lock");
+        let ready = dir.path().join("ready");
+        // Stands in for git: holds a lock and removes it when terminated.
+        let script = format!(
+            "trap 'rm -f \"$0\"; exit 143' TERM; : > \"$0\"; : > '{}'; while :; do sleep 0.05; done",
+            ready.to_str().expect("utf-8 path"),
+        );
+        let started = Instant::now();
+        let ended = run_bounded(
+            Command::new("sh").args(["-c", &script, lock.to_str().expect("utf-8 path")]),
+            None,
+            Duration::from_millis(500),
+            Command::spawn,
+        );
+        assert!(matches!(ended, Err(RunError::TimedOut)), "{ended:?}");
+        assert!(ready.exists(), "the stand-in started");
+        assert!(!lock.exists(), "the stand-in cleaned up its lock");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// A tree that ignores SIGTERM is still ended after the grace period,
+    /// grandchildren included.
+    #[test]
+    fn a_tree_that_ignores_sigterm_is_killed_after_the_grace() {
+        let dir = tempfile::tempdir().expect("dir");
+        let marker = dir.path().join("grandchild.pid");
+        let script = format!(
+            "trap '' TERM; sh -c 'trap \"\" TERM; while :; do sleep 0.05; done' & echo $! > '{}'; while :; do sleep 0.05; done",
+            marker.to_str().expect("utf-8 path")
+        );
+        let started = Instant::now();
+        let ended = run_bounded(
+            Command::new("sh").args(["-c", &script]),
+            None,
+            Duration::from_millis(300),
+            Command::spawn,
+        );
+        assert!(matches!(ended, Err(RunError::TimedOut)), "{ended:?}");
+        let elapsed = started.elapsed();
+        assert!(elapsed >= TERM_GRACE, "the grace was given: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(8), "{elapsed:?}");
+        wait_gone(wait_for_pid(&marker));
+    }
+
+    /// When the leader exits on SIGTERM but a helper in its group ignores it,
+    /// the helper is still ended: the group is killed before the leader is
+    /// reaped, so its id cannot name another group.
+    #[test]
+    fn a_helper_that_outlives_its_terminated_leader_is_killed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let marker = dir.path().join("helper.pid");
+        let script = format!(
+            "sh -c 'trap \"\" TERM; while :; do sleep 0.05; done' & echo $! > '{}'; while :; do sleep 0.05; done",
+            marker.to_str().expect("utf-8 path")
+        );
+        let mut tree = ChildTree::spawn(
+            Command::new("sh")
+                .args(["-c", &script])
+                .stdin(Stdio::null()),
+            Command::spawn,
+        )
+        .expect("spawn");
+        let helper = wait_for_pid(&marker);
+        let started = Instant::now();
+        tree.kill();
+        assert!(
+            started.elapsed() < TERM_GRACE,
+            "the leader exited on SIGTERM, so no grace was waited out"
+        );
+        wait_gone(helper);
+    }
+
+    /// A tree that stops at once on SIGTERM is looked at again within a
+    /// millisecond, not a whole poll interval later.
+    #[test]
+    fn a_terminated_group_is_polled_quickly_at_first() {
+        assert_eq!(term_poll_delay(0), Duration::from_millis(1));
+        let ramp: Duration = (0..4).map(term_poll_delay).sum();
+        assert!(ramp < POLL_INTERVAL, "{ramp:?}");
+        assert!((0..4).all(|poll| term_poll_delay(poll) <= term_poll_delay(poll + 1)));
+        assert_eq!(term_poll_delay(4), POLL_INTERVAL);
+        assert_eq!(term_poll_delay(1000), POLL_INTERVAL);
     }
 
     #[test]

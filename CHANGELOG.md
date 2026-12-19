@@ -96,6 +96,24 @@ All notable changes to rein are recorded here. The format follows
   jobs) no longer fail it or keep it pending forever. A GitLab cancellation wakes the agent once
   cleanup finishes. Incomplete GitHub review-thread reads show an error so resolved threads stay
   resolved. See [docs/forges.md](docs/forges.md).
+- **Git leaves fewer lock files behind, and says when another git is busy.** On Linux and macOS,
+  when rein has to stop a git command that ran too long (a slow commit hook, a stuck checkout), it
+  now asks git to stop first and gives it a second to clean up, so `index.lock` and similar files
+  are usually removed instead of breaking every later git in that repository. A git that ignores
+  that request is still killed after the second and can leave a lock; on Windows rein still ends
+  the command at once. A commit that finds another git (often an agent's) holding the index lock
+  waits briefly and tries again. It stops if the branch changes or another process stages even
+  one more line in the same file. If the lock stays held, rein says "Another git process is using
+  this repository" and names the lock. rein never deletes a lock itself. Fetching, asking a
+  remote for its default branch, pushing and checking out submodules now give up on a stalled
+  HTTPS transfer and never wait on a password or host-key prompt over ssh (your own
+  `core.sshCommand` or `GIT_SSH_COMMAND` is kept). A fetch retries once when another fetch raced
+  it; a push is never repeated by itself, and one whose connection broke off says it may or may
+  not have arrived. Several new worktrees that start from origin at once share one fetch. If a
+  submodule checkout fails, rein rolls back the worktree so the agent doesn't start with an empty
+  folder. On Windows rein runs Git for Windows' real `git.exe` instead of its launcher, and on
+  macOS it skips the `/usr/bin/git` xcrun shim, so each git call starts one process instead of
+  two (ADR-194).
 - **Stop, Steer and Queue** now show what happens to your follow-ups. Stop holds queued
   messages and offers Force stop if the agent does not respond. Steer waits for the first
   prompt to reach the harness and puts declined messages first. A steer that Claude Code or
