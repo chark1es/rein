@@ -1344,6 +1344,7 @@ mod tests {
             queued_count: 0,
             queue_revision: 0,
             active_turn_id: None,
+            provider_retry: None,
             steer: true,
             turn_controls: None,
             forked_from: None,

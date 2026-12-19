@@ -1507,6 +1507,9 @@ struct AcpShared {
     /// empty stream is not a lost reply (ADR-213).
     log_answered: bool,
     last_turn: Option<TurnReport>,
+    /// Paces the proof of life sent for thoughts, which rein does not show
+    /// (ADR-201).
+    progress: crate::progress::ProgressThrottle,
 }
 
 /// The raw fields of a tool call, merged across its `tool_call` and
@@ -1592,6 +1595,7 @@ impl AcpShared {
             reply_expected: true,
             log_answered: false,
             last_turn: None,
+            progress: crate::progress::ProgressThrottle::default(),
         }
     }
 }
@@ -2161,8 +2165,9 @@ fn map_update(update: &AcpUpdate, shared: &Arc<Mutex<AcpShared>>) -> Vec<Harness
             if let Some(text) = update.text() {
                 remember_turn_text(shared, &text);
             }
-            lock(shared).state = AgentState::Thinking;
-            Vec::new()
+            let mut shared = lock(shared);
+            shared.state = AgentState::Thinking;
+            shared.progress.tick().into_iter().collect()
         }
         AcpUpdate::ToolCall { tool_call } | AcpUpdate::ToolCallUpdate { tool_call } => {
             vec![tool_event(tool_call, shared)]
@@ -2895,6 +2900,24 @@ mod tests {
             ),
             "the UTF-16 body must be embedded, got {content:?}"
         );
+    }
+
+    /// A thought is not shown, but it keeps the turn's request window open
+    /// with a throttled proof of life (ADR-201).
+    #[test]
+    fn a_thought_is_reported_as_progress_at_most_once_per_interval() {
+        let shared = Arc::new(Mutex::new(AcpShared::new()));
+        let update = AcpUpdate::AgentThoughtChunk {
+            content: vec![crate::acp::AcpContentChunk {
+                kind: "text".into(),
+                text: Some("weighing it up".into()),
+                mime_type: None,
+                raw: json!({"type": "text", "text": "weighing it up"}),
+            }],
+        };
+        assert_eq!(map_update(&update, &shared), vec![HarnessEvent::Progress]);
+        assert!(map_update(&update, &shared).is_empty());
+        assert_eq!(lock(&shared).state, AgentState::Thinking);
     }
 
     #[test]

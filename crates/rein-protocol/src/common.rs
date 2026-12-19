@@ -949,6 +949,25 @@ pub struct TurnControls {
     pub promoted: Option<crate::QueuedMessageId>,
 }
 
+/// The running turn's provider is retrying a failed request by itself
+/// (ADR-201).
+///
+/// Not a failure: the provider's next output clears it. A client shows it on
+/// the running turn ("Retrying (2/10)").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ProviderRetry {
+    /// What the provider said about the failed attempt.
+    pub message: String,
+    /// Which retry this is, from 1, when the provider counts them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub attempt: Option<u32>,
+    /// How many retries the provider makes, when it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub max_attempts: Option<u32>,
+}
+
 /// A thread as projected for the list pane.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ThreadSummary {
@@ -1197,6 +1216,11 @@ pub struct ThreadSummary {
     #[serde(default)]
     #[ts(optional)]
     pub active_turn_id: Option<crate::ids::TurnId>,
+    /// The running turn's provider is retrying a failed request (ADR-201).
+    /// Absent when it is not, and on older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub provider_retry: Option<ProviderRetry>,
     /// Legacy steering capability. New clients also check the active turn
     /// and its readiness in turn_controls before offering Steer.
     #[serde(default)]
@@ -1970,6 +1994,7 @@ mod tests {
             queued_count: 0,
             queue_revision: 0,
             active_turn_id: None,
+            provider_retry: None,
             steer: false,
             turn_controls: None,
             lifecycle: Box::default(),
