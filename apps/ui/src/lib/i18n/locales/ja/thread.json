@@ -669,5 +669,9 @@
     "tooMany_other": "1 件のメッセージに添付できるのは {{max}} 件までです。送信前に {{count, number}} 件削除してください。",
     "removeFailed": "添付できなかったファイルを削除してください。",
     "checking": "添付ファイルがまだコンピューター上にあるか確認しています…"
+  },
+  "attachmentsLeftOut": {
+    "title_other": "{{count, number}} 件のファイルを添付できませんでした",
+    "description": "1 つのメッセージに添付できるのは {{max}} 件までです。追加するには 1 件削除してください。"
   }
 }

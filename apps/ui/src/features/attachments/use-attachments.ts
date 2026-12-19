@@ -9,6 +9,7 @@ import {
 } from "@/lib/drafts";
 import { formatNumber, i18n } from "@/lib/i18n";
 import { getClient } from "@/lib/store/appStore";
+import { pushToast } from "@/lib/toast";
 
 import type { Mark } from "./annotation";
 import { MAX_ATTACHMENTS, pastedTextName, TEXT_ATTACHMENT_THRESHOLD } from "./chunker";
@@ -81,7 +82,12 @@ export type AttachmentDrafts = {
   failed: boolean;
   blockedReason: string | null;
   inputRef: RefObject<HTMLInputElement | null>;
-  addFiles: (files: Iterable<File>) => void;
+  /** Adds files; returns how many fit. Files past the limit are named in a toast. */
+  addFiles: (files: Iterable<File>) => number;
+  /**
+   * Attaches a long paste as a text file. False when the box should take the
+   * text instead: a short paste, a full tray, or attachments off.
+   */
   addPastedText: (text: string) => boolean;
   openPicker: () => void;
   onInputChange: (files: FileList | null) => void;
@@ -463,7 +469,7 @@ export function replaceAttachmentFile(
  * or not, as a pick or a paste would. `client` is the computer the files are
  * for, bound when the capture started, never whichever is in front once it
  * ends. Returns the new chips' item keys; files past the tray's limit are
- * left out.
+ * left out, and a toast says how many.
  */
 export function addAttachmentFiles(
   trayKey: string,
@@ -477,6 +483,7 @@ export function addAttachmentFiles(
   const accepted = files
     .slice(0, room)
     .map((file) => uploadTask(file, undefined, undefined, client));
+  tellLeftOut(files.length - accepted.length);
   if (accepted.length === 0) return [];
   for (const task of accepted) {
     if (task.invalid) continue;
@@ -487,6 +494,21 @@ export function addAttachmentFiles(
   schedulePersist(trayKey);
   notifyTrays();
   return accepted.map((task) => task.key);
+}
+
+/**
+ * Says that `count` files were not attached because the tray was full:
+ * nothing the person picked, dropped, pasted or captured disappears unseen.
+ */
+function tellLeftOut(count: number): void {
+  if (count <= 0) return;
+  pushToast({
+    variant: "error",
+    title: i18n.t("thread:attachmentsLeftOut.title", { count }),
+    description: i18n.t("thread:attachmentsLeftOut.description", {
+      max: formatNumber(MAX_ATTACHMENTS),
+    }),
+  });
 }
 
 /** Chips asked to open the drawing editor when they next mount or render. */
@@ -690,14 +712,15 @@ export function useAttachmentDrafts(
   });
 
   const addFiles = useCallback(
-    (files: Iterable<File>) => {
+    (files: Iterable<File>): number => {
       if (!options.enabled) {
-        return;
+        return 0;
       }
       const additions: DraftTask[] = [];
       for (const file of files) additions.push(uploadTask(file));
-      if (additions.length === 0) return;
+      if (additions.length === 0) return 0;
 
+      let added = 0;
       setTasks((current) => {
         const room = Math.max(0, MAX_ATTACHMENTS - current.length);
         const accepted = additions.slice(0, room);
@@ -709,8 +732,11 @@ export function useAttachmentDrafts(
           void task.uploader.start();
           keepBytes(task);
         }
+        added = accepted.length;
         return [...current, ...accepted];
       });
+      tellLeftOut(additions.length - added);
+      return added;
     },
     [options.enabled, setTasks],
   );
@@ -718,11 +744,14 @@ export function useAttachmentDrafts(
   const addPastedText = useCallback(
     (text: string): boolean => {
       if (text.length <= TEXT_ATTACHMENT_THRESHOLD) return false;
+      // With no room for the file (a full tray, or attachments off), the box
+      // takes the text: a long paste is never dropped.
+      if (!options.enabled) return false;
+      if ((draftsByThread.get(threadId) ?? NO_TASKS).length >= MAX_ATTACHMENTS) return false;
       const file = new File([text], pastedTextName(), { type: "text/plain" });
-      addFiles([file]);
-      return true;
+      return addFiles([file]) > 0;
     },
-    [addFiles],
+    [addFiles, options.enabled, threadId],
   );
 
   const openPicker = useCallback(() => {

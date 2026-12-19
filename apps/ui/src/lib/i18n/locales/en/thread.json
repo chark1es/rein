@@ -695,5 +695,10 @@
     "tooMany_other": "A message can carry {{max}} attachments. Remove {{count, number}} before sending.",
     "removeFailed": "Remove the attachment that could not be attached.",
     "checking": "Checking the attachments are still on the computer…"
+  },
+  "attachmentsLeftOut": {
+    "title_one": "{{count, number}} file was not attached",
+    "title_other": "{{count, number}} files were not attached",
+    "description": "A message can carry {{max}} attachments. Remove one to add more."
   }
 }
