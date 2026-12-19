@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
 import type { ComputerMove } from "@/gen";
@@ -316,10 +316,12 @@ describe("ThreadPane phone / commands", () => {
 });
 
 describe("ThreadPane visits", () => {
+  const spies: { mockRestore: () => void }[] = [];
   afterEach(() => {
     mock.state.threads.thread_ui.unread = false;
     mock.state.threads.thread_ui.section = undefined;
     mock.visitThread.mockReset();
+    for (const spy of spies.splice(0)) spy.mockRestore();
   });
 
   it("records a visit while an unread thread is open, as T3 keeps it seen", () => {
@@ -333,6 +335,39 @@ describe("ThreadPane visits", () => {
   it("sends nothing for a thread that is already read", () => {
     render(<ThreadPane threadId="thread_ui" />);
     expect(mock.visitThread).not.toHaveBeenCalled();
+  });
+
+  it("leaves a thread unread while its window is not focused, and visits it on focus", () => {
+    let focused = false;
+    spies.push(vi.spyOn(document, "hasFocus").mockImplementation(() => focused));
+    mock.state.threads.thread_ui.section = "active";
+    mock.state.threads.thread_ui.unread = true;
+    render(<ThreadPane threadId="thread_ui" />);
+    // A turn finished in a window behind another app: every device keeps it unread.
+    expect(mock.visitThread).not.toHaveBeenCalled();
+
+    focused = true;
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    expect(mock.visitThread).toHaveBeenCalledTimes(1);
+    expect(mock.visitThread).toHaveBeenCalledWith("thread_ui");
+  });
+
+  it("leaves a thread unread while its page is hidden, and visits it when shown", () => {
+    let visibility: DocumentVisibilityState = "hidden";
+    spies.push(vi.spyOn(document, "hasFocus").mockReturnValue(true));
+    spies.push(vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility));
+    mock.state.threads.thread_ui.section = "active";
+    mock.state.threads.thread_ui.unread = true;
+    render(<ThreadPane threadId="thread_ui" />);
+    expect(mock.visitThread).not.toHaveBeenCalled();
+
+    visibility = "visible";
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(mock.visitThread).toHaveBeenCalledTimes(1);
   });
 });
 
