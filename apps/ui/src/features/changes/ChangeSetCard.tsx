@@ -21,7 +21,14 @@ function splitPath(path: string): { directory: string; name: string } {
  * only fetches the first file's diff so the first hunk can sit inline without
  * loading every file's patch into the stream.
  */
-export function ChangeSetCard({ turn, summary }: { turn: StreamTurn; summary: ThreadSummary }) {
+export function ChangeSetCard({
+  turn,
+  summary,
+}: {
+  turn: StreamTurn;
+  /** Only what the diff request names: a new summary object refetches nothing. */
+  summary: Pick<ThreadSummary, "thread_id" | "host" | "workspace_path">;
+}) {
   const { t } = useTranslation("thread");
   const changes = turn.changes;
   const first = changes?.files[0];

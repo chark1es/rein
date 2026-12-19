@@ -5,7 +5,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { ThreadSummary } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 import type { StreamTurn } from "@/lib/store/projection";
-import { TurnBlock } from "./TurnBlock";
+import { TurnBlock, turnSummaryProps } from "./TurnBlock";
 
 vi.mock("@/lib/store/appStore", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/store/appStore")>();
@@ -86,7 +86,7 @@ function renderTurn(turn: StreamTurn, turns: StreamTurn[] = [turn]) {
       turn={turn}
       turns={turns}
       threadId="thread_1"
-      summary={summary}
+      {...turnSummaryProps(summary)}
       onReply={() => {}}
     />,
   );

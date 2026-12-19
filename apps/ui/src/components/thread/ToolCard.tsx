@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import {
   Fragment,
+  memo,
   type ReactNode,
   type UIEvent,
   useEffect,
@@ -283,7 +284,7 @@ function ToolDetail({
  * underneath, in place. A running call's words carry a slow sweep; the
  * agent's orb belongs to the agent alone.
  */
-export function ToolCard({
+export const ToolCard = memo(function ToolCard({
   toolCall,
   scope = "",
   reveal = false,
@@ -325,7 +326,7 @@ export function ToolCard({
       {open ? <ToolDetail toolCall={toolCall} id={detailId} labelledBy={rowId} /> : null}
     </div>
   );
-}
+});
 
 /** "Read 5 · Bash 4 · Edit 3 · +2": what a folded run of calls did, most used first. */
 function breakdown(calls: ToolCall[]): string {
@@ -353,6 +354,26 @@ function mostUsed(calls: ToolCall[]): string {
   return [...counts.values()].sort((a, b) => b.count - a.count)[0]?.name ?? "";
 }
 
+type ToolGroupProps = {
+  calls: ToolCall[];
+  /** The thread and turn the calls belong to, so their open state is their own. */
+  scope?: string;
+  /** The call find in thread is showing; its fold opens while it does. */
+  reveal?: string | null;
+};
+
+/**
+ * Equal when the group would draw the same: the same calls, each the same
+ * object (the fold replaces only a call that changed), whatever array holds
+ * them, since each render of a turn gathers its runs afresh.
+ */
+function sameToolGroup(previous: ToolGroupProps, next: ToolGroupProps): boolean {
+  if (previous.scope !== next.scope || previous.reveal !== next.reveal) return false;
+  if (previous.calls === next.calls) return true;
+  if (previous.calls.length !== next.calls.length) return false;
+  return previous.calls.every((call, index) => call === next.calls[index]);
+}
+
 /**
  * A run of tool calls between two things the agent said.
  *
@@ -360,8 +381,9 @@ function mostUsed(calls: ToolCall[]): string {
  * how many ran, which kinds, and which one is running now, so a long turn
  * reads as its messages rather than as a wall of calls. Opening the fold
  * lists the calls; opening a call shows its input and output under it.
+ * Memoised with `sameToolGroup`.
  */
-export function ToolGroup({
+export const ToolGroup = memo(function ToolGroup({
   calls,
   scope = "",
   reveal = null,
@@ -391,7 +413,10 @@ export function ToolGroup({
     );
   }
 
-  const running = [...calls].reverse().find((call) => call.status === "running");
+  let running: ToolCall | undefined;
+  for (let index = calls.length - 1; index >= 0 && !running; index -= 1) {
+    if (calls[index]?.status === "running") running = calls[index];
+  }
   const failed = calls.filter(isFailed).length;
   return (
     <div className="q-tools">
@@ -433,4 +458,4 @@ export function ToolGroup({
       ) : null}
     </div>
   );
-}
+}, sameToolGroup);
