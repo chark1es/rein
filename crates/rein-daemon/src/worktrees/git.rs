@@ -9,7 +9,8 @@ use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
@@ -1786,6 +1787,76 @@ pub struct Checkpoint {
 /// path from one the tree simply never saw, so the checkpoint is refused.
 pub const MAX_CHECKPOINT_IGNORED: usize = 10_000;
 
+/// How long the pre-prompt checkpoint may take before the prompt is sent
+/// without it (ADR-223). t3code bounds its baseline capture the same way
+/// (#34849): a person's message never waits on a slow checkout for long.
+pub const CHECKPOINT_BUDGET: Duration = Duration::from_secs(5);
+
+/// The reason a turn records when its checkpoint ran out of time; the restore
+/// names it.
+pub const CAPTURE_TOO_SLOW: &str = "capturing this checkout's files took longer than a message waits for, so it was sent without a file checkpoint";
+
+/// Why a capture under a deadline gave no checkpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaptureError {
+    /// The checkpoint cannot be complete; the reason names why.
+    Incomplete(String),
+    /// The capture did not finish before its deadline.
+    TooSlow,
+}
+
+/// The time one capture may spend: an optional overall deadline, and the most
+/// any one git call may take.
+#[derive(Clone, Copy, Debug)]
+struct Bound {
+    deadline: Option<Instant>,
+    /// The most one git call may take; [`observation_timeout`] when `None`.
+    step: Option<Duration>,
+}
+
+impl Bound {
+    /// No overall deadline: each git call keeps its own.
+    const NONE: Self = Self {
+        deadline: None,
+        step: None,
+    };
+
+    /// The limit for the next git call, or the too-slow reason once the
+    /// deadline has passed.
+    fn limit(self) -> Result<Duration, String> {
+        let step = self.step.unwrap_or_else(observation_timeout);
+        match self.deadline {
+            None => Ok(step),
+            Some(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    Err(CAPTURE_TOO_SLOW.to_owned())
+                } else {
+                    Ok(left.min(step))
+                }
+            }
+        }
+    }
+
+    /// Whether the overall deadline has passed.
+    fn expired(self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    /// The reason for a git call killed after `limit`.
+    fn too_slow(self, limit: Duration) -> String {
+        if self.deadline.is_some() {
+            CAPTURE_TOO_SLOW.to_owned()
+        } else {
+            format!(
+                "git took longer than {}s to read this checkout's files",
+                limit.as_secs().max(1)
+            )
+        }
+    }
+}
+
 /// The whole worktree at this instant, as a checkpoint.
 ///
 /// The tree is built with plumbing in a fresh scratch index (see
@@ -1801,30 +1872,113 @@ pub const MAX_CHECKPOINT_IGNORED: usize = 10_000;
 /// filter and `core.autocrlf` never run either. `Err` names why a checkpoint
 /// cannot be complete — more ignored paths than [`MAX_CHECKPOINT_IGNORED`], a
 /// file that is there but cannot be read, a folder git could not open (its
-/// untracked files would go unlisted), or a worktree git cannot list — and
-/// the caller records that reason so a restore refuses with it.
+/// untracked files would go unlisted), a worktree git cannot list, or git
+/// taking too long — and the caller records that reason so a restore refuses
+/// with it.
 ///
 /// Ignored files are outside the tree by design (they are build output, not
 /// work), so the checkpoint records which ignored paths were present (see
-/// [`Checkpoint::ignored`]). A restore never touches those paths.
+/// [`Checkpoint::ignored`]). A restore never touches those paths. The daemon
+/// itself always captures under a deadline ([`checkpoint_commit_within`]).
+#[cfg(test)]
 pub fn checkpoint_commit(workspace: &Path) -> Result<Option<Checkpoint>, String> {
-    if run_with_timeout(workspace, ["rev-parse", "HEAD"], OBSERVATION_GIT_TIMEOUT)
+    capture_checkpoint(workspace, Bound::NONE)
+}
+
+/// [`checkpoint_commit`] that gives up at `deadline` (ADR-223).
+///
+/// Every git call it makes is killed at the deadline at the latest, so it
+/// returns soon after it. Any failure once the deadline has passed is
+/// [`CaptureError::TooSlow`]. The files hashed before then are remembered, so
+/// the next capture of the same checkout starts further on.
+pub fn checkpoint_commit_within(
+    workspace: &Path,
+    deadline: Instant,
+) -> Result<Option<Checkpoint>, CaptureError> {
+    let bound = Bound {
+        deadline: Some(deadline),
+        step: None,
+    };
+    match capture_checkpoint(workspace, bound) {
+        Ok(Some(checkpoint)) => Ok(Some(checkpoint)),
+        _ if bound.expired() => Err(CaptureError::TooSlow),
+        Ok(None) => Ok(None),
+        Err(reason) => Err(CaptureError::Incomplete(reason)),
+    }
+}
+
+/// How long a warm-up may hash after a capture ran out of time.
+const WARM_LIMIT: Duration = Duration::from_secs(120);
+
+/// Most warm-ups running at once, machine-wide (one per checkout).
+const WARM_AT_ONCE: usize = 2;
+
+/// The checkouts being warmed up now.
+static WARMING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Hashes the files of a checkout whose capture ran out of time into the
+/// checkpoint cache, without recording a checkpoint (t3code #54601).
+///
+/// A large checkout would otherwise time out on every message: each capture
+/// starts from the same cold cache. One warm-up per checkout and at most
+/// [`WARM_AT_ONCE`] at a time, each bounded by [`WARM_LIMIT`]. Blocking; run it
+/// on the blocking pool after the prompt has gone.
+pub fn warm_checkpoint_cache(workspace: &Path) {
+    let Some(repo) = toplevel(workspace) else {
+        return;
+    };
+    {
+        let mut warming = WARMING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if warming.len() >= WARM_AT_ONCE || warming.contains(&repo) {
+            return;
+        }
+        warming.push(repo.clone());
+    }
+    struct Release(PathBuf);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            WARMING
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .retain(|repo| *repo != self.0);
+        }
+    }
+    let _release = Release(repo.clone());
+    let bound = Bound {
+        deadline: Some(Instant::now() + WARM_LIMIT),
+        step: Some(WARM_LIMIT),
+    };
+    if let Err(error) = worktree_tree(&repo, bound) {
+        tracing::debug!(%error, "the checkpoint warm-up stopped early");
+    }
+}
+
+/// [`checkpoint_commit`] under `bound`.
+fn capture_checkpoint(workspace: &Path, bound: Bound) -> Result<Option<Checkpoint>, String> {
+    if run_with_timeout(workspace, ["rev-parse", "HEAD"], bound.limit()?)
         .ok()
         .filter(|head| !head.is_empty())
         .is_none()
     {
         return Ok(None);
     }
-    let Some(repo) = toplevel(workspace) else {
+    let Some(repo) =
+        run_path_with_timeout(workspace, ["rev-parse", "--show-toplevel"], bound.limit()?)
+            .ok()
+            .filter(|top| !top.as_os_str().is_empty())
+            .map(|top| norm(&top))
+    else {
         return Ok(None);
     };
     // A file that is there but cannot be read, or a folder git could not
     // list, makes the checkpoint incomplete: recording what is inside as
     // absent would let a restore delete it.
-    let Some(tree) = worktree_tree(&repo)? else {
+    let Some(tree) = worktree_tree(&repo, bound)? else {
         return Ok(None);
     };
-    let ignored = ignored_paths(workspace)
+    let ignored = ignored_paths(workspace, bound)
         .map_err(|error| format!("git could not list this checkout's ignored paths: {error}"))?;
     Ok(Some(Checkpoint { tree, ignored }))
 }
@@ -1838,14 +1992,17 @@ pub fn checkpoint_commit(workspace: &Path) -> Result<Option<Checkpoint>, String>
 /// use this one builder, so the plan compares two trees made the same way and
 /// never reads the working tree through git's conversion rules.
 ///
-/// Regular files are hashed in one `--stdin-paths` process; a path that
-/// protocol cannot carry (one with a newline, or starting with a quote) and
-/// every symlink target get their own. `Ok(None)` when the tree could not be
+/// Only files the checkpoint cache cannot vouch for are hashed (see
+/// [`StatKey`]): regular files in `--stdin-paths` batches, symlink targets in
+/// one more batch, and a path that protocol cannot carry (one with a newline,
+/// or starting with a quote) on its own. `Ok(None)` when the tree could not be
 /// written. `Err` when git could not list the whole worktree (a folder it
-/// could not open), or when a path that is still there could not be read:
-/// leaving it out would record it as absent, and a restore would then delete
-/// it. The reason names the path and is the caller's to place in time.
-fn worktree_tree(repo: &Path) -> Result<Option<String>, String> {
+/// could not open), when a path that is still there could not be read
+/// (leaving it out would record it as absent, and a restore would then delete
+/// it), or when git ran out of time. The reason names the path and is the
+/// caller's to place in time.
+fn worktree_tree(repo: &Path, bound: Bound) -> Result<Option<String>, String> {
+    let mut learned = Learned::new(repo);
     let (status, listed, stderr) = run_raw(
         repo,
         [
@@ -1856,7 +2013,7 @@ fn worktree_tree(repo: &Path) -> Result<Option<String>, String> {
             "--exclude-standard",
             "--full-name",
         ],
-        OBSERVATION_GIT_TIMEOUT,
+        bound.limit()?,
     )?;
     if !status.success() {
         return Err(failure_message(status, &stderr));
@@ -1870,16 +2027,17 @@ fn worktree_tree(repo: &Path) -> Result<Option<String>, String> {
     let paths = nul_paths(&listed)?;
     // `core.filemode=false` makes git ignore the executable bit; the tree must
     // record what git would have recorded.
-    let filemode = run_with_timeout(
-        repo,
-        ["config", "--bool", "core.filemode"],
-        OBSERVATION_GIT_TIMEOUT,
-    )
-    .map_or(true, |value| value != "false");
-    let indexed = indexed_gitlinks(repo)?;
+    let filemode = run_with_timeout(repo, ["config", "--bool", "core.filemode"], bound.limit()?)
+        .map_or(true, |value| value != "false");
+    let indexed = indexed_gitlinks(repo, bound.limit()?)?;
+    let known = learned.known();
     let unique: std::collections::BTreeSet<&str> = paths.iter().map(String::as_str).collect();
     let mut entries: Vec<(&str, u32, String)> = Vec::with_capacity(unique.len());
-    let mut files: Vec<(&str, u32)> = Vec::new();
+    // What the cache cannot vouch for, to hash below.
+    let mut files: Vec<(&str, u32, StatKey)> = Vec::new();
+    let mut links: Vec<(&str, Vec<u8>, StatKey)> = Vec::new();
+    // What the cache names, once git confirms it still has the blob.
+    let mut reused: Vec<Reused<'_>> = Vec::new();
     for path in unique {
         // `ls-files` names an untracked nested repository with a trailing
         // slash; the tree entry is the repository itself.
@@ -1899,36 +2057,45 @@ fn worktree_tree(repo: &Path) -> Result<Option<String>, String> {
         };
         if meta.file_type().is_symlink() {
             let target = match std::fs::read_link(&absolute) {
-                Ok(target) => target,
+                Ok(target) => path_to_bytes(&target),
                 Err(error) if is_absent(&error) => continue,
                 Err(error) => return Err(format!("{tree_path} could not be read: {error}")),
             };
-            let object = hash_bytes(repo, &path_to_bytes(&target))
-                .map_err(|error| format!("{tree_path} could not be recorded: {error}"))?;
-            entries.push((tree_path, MODE_SYMLINK, object));
+            let key = StatKey::of(&meta);
+            match known_blob(&known, tree_path, key) {
+                Some(object) => reused.push((tree_path, MODE_SYMLINK, key, object, Some(target))),
+                None => links.push((tree_path, target, key)),
+            }
         } else if meta.is_file() {
             let mode = if filemode && is_executable(&meta) {
                 MODE_EXECUTABLE
             } else {
                 0o100644
             };
-            files.push((tree_path, mode));
+            let key = StatKey::of(&meta);
+            match known_blob(&known, tree_path, key) {
+                Some(object) => reused.push((tree_path, mode, key, object, None)),
+                None => files.push((tree_path, mode, key)),
+            }
         } else if meta.is_dir() {
-            if let Some(object) = gitlink_object(&absolute, tree_path, &indexed) {
+            if let Some(object) = gitlink_object(&absolute, tree_path, &indexed, bound) {
                 entries.push((tree_path, MODE_GITLINK, object));
             }
         }
     }
-    for ((path, mode), object) in files.iter().copied().zip(hash_files(repo, &files)?) {
-        if let Some(object) = object {
+    drop(known);
+    // A remembered blob is reused only while git still has it: once nothing
+    // references it (its turn was pruned), gc may have removed it.
+    let present = present_objects(repo, reused.iter().map(|entry| entry.3.as_str()), bound)?;
+    for (path, mode, key, object, target) in reused {
+        if present.contains(object.as_str()) {
+            learned.learn(path, key, &object);
             entries.push((path, mode, object));
+        } else if let Some(target) = target {
+            links.push((path, target, key));
+        } else {
+            files.push((path, mode, key));
         }
-    }
-    let mut index_info = Vec::new();
-    for (path, mode, object) in &entries {
-        index_info.extend_from_slice(format!("{mode:o} {object}\t").as_bytes());
-        index_info.extend_from_slice(path.as_bytes());
-        index_info.push(0);
     }
     let Ok(scratch) = tempfile::Builder::new()
         .prefix("rein-checkpoint-")
@@ -1936,20 +2103,42 @@ fn worktree_tree(repo: &Path) -> Result<Option<String>, String> {
     else {
         return Ok(None);
     };
+    for ((path, _, key), object) in
+        links
+            .iter()
+            .zip(hash_links(repo, scratch.path(), &links, bound)?)
+    {
+        learned.learn(path, *key, &object);
+        entries.push((path, MODE_SYMLINK, object));
+    }
+    let objects = hash_files(repo, &files, bound, &mut learned)?;
+    for ((path, mode, _), object) in files.iter().zip(objects) {
+        if let Some(object) = object {
+            entries.push((path, *mode, object));
+        }
+    }
+    // Every listed path is now remembered or was left out on purpose, so the
+    // cache can forget paths that are gone.
+    learned.complete = true;
+    let mut index_info = Vec::new();
+    for (path, mode, object) in &entries {
+        index_info.extend_from_slice(format!("{mode:o} {object}\t").as_bytes());
+        index_info.extend_from_slice(path.as_bytes());
+        index_info.push(0);
+    }
     let staged = scratch.path().join("index");
     if run_bytes_with_index_input(
         repo,
         &staged,
         &["update-index", "-z", "--index-info"],
         Some(&index_info),
-        OBSERVATION_GIT_TIMEOUT,
+        bound.limit()?,
     )
     .is_err()
     {
         return Ok(None);
     }
-    let Ok(tree) = run_bytes_with_index(repo, &staged, &["write-tree"], OBSERVATION_GIT_TIMEOUT)
-    else {
+    let Ok(tree) = run_bytes_with_index(repo, &staged, &["write-tree"], bound.limit()?) else {
         return Ok(None);
     };
     let Ok(tree) = String::from_utf8(tree) else {
@@ -1957,6 +2146,438 @@ fn worktree_tree(repo: &Path) -> Result<Option<String>, String> {
     };
     let tree = tree.trim().to_owned();
     Ok((!tree.is_empty()).then_some(tree))
+}
+
+/// A path the cache vouched for: its tree path, mode, stat data, remembered
+/// blob, and a symlink's target (to hash again if git lost the blob).
+type Reused<'a> = (&'a str, u32, StatKey, String, Option<Vec<u8>>);
+
+/// How far a file's timestamps must predate a capture before the checkpoint
+/// cache trusts its stat data: coarse timestamps (FAT keeps two seconds) round
+/// a write made just after a hash down to before it (git's "racy" rule).
+const RACY_MARGIN: Duration = Duration::from_secs(2);
+
+/// Checkouts whose blobs are remembered, least recently used dropped first.
+const CACHED_REPOS: usize = 32;
+
+/// Most paths remembered across all checkouts (about 200 bytes each).
+const CACHED_PATHS: usize = 400_000;
+
+/// The stat data the checkpoint cache keys a blob by.
+///
+/// The checkpoint stores raw bytes (`--no-filters`), so a blob id depends on
+/// the bytes alone: no attribute, filter or config change can make a
+/// remembered id wrong. Only a change to the file can, and that changes its
+/// size, modification time or (on Unix) its inode change time, which the
+/// kernel sets on every write, even one that restores an old mtime. A file
+/// whose timestamps fall within [`RACY_MARGIN`] of the capture that hashed it
+/// is never remembered, so a write in the same timestamp tick cannot hide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StatKey {
+    len: u64,
+    modified: Option<SystemTime>,
+    changed: Option<SystemTime>,
+    inode: u64,
+    device: u64,
+}
+
+impl StatKey {
+    #[cfg(unix)]
+    fn of(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        let changed = u64::try_from(meta.ctime())
+            .ok()
+            .zip(u32::try_from(meta.ctime_nsec()).ok())
+            .and_then(|(seconds, nanos)| {
+                SystemTime::UNIX_EPOCH.checked_add(Duration::new(seconds, nanos))
+            });
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            changed,
+            inode: meta.ino(),
+            device: meta.dev(),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn of(meta: &std::fs::Metadata) -> Self {
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            changed: meta.created().ok(),
+            inode: 0,
+            device: 0,
+        }
+    }
+
+    /// Whether these timestamps are old enough, at `started`, to be trusted
+    /// later: older than the capture by at least [`RACY_MARGIN`].
+    fn settled(&self, started: SystemTime) -> bool {
+        let old = |time: Option<SystemTime>| {
+            time.and_then(|time| time.checked_add(RACY_MARGIN))
+                .is_some_and(|time| time <= started)
+        };
+        old(self.modified) && (cfg!(not(unix)) || old(self.changed))
+    }
+}
+
+/// Blob ids by repository-relative path, with the stat data they were hashed
+/// at.
+type Blobs = HashMap<String, (StatKey, String)>;
+
+/// The checkpoint cache: each checkout's [`Blobs`], kept in memory only (a
+/// restart hashes once more).
+#[derive(Default)]
+struct BlobCache {
+    tick: u64,
+    repos: HashMap<PathBuf, (u64, Arc<Blobs>)>,
+}
+
+static BLOB_CACHE: std::sync::LazyLock<Mutex<BlobCache>> = std::sync::LazyLock::new(Mutex::default);
+
+fn blob_cache() -> std::sync::MutexGuard<'static, BlobCache> {
+    BLOB_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl BlobCache {
+    fn get(&mut self, repo: &Path) -> Arc<Blobs> {
+        self.tick += 1;
+        let tick = self.tick;
+        self.repos
+            .get_mut(repo)
+            .map(|(used, blobs)| {
+                *used = tick;
+                Arc::clone(blobs)
+            })
+            .unwrap_or_default()
+    }
+
+    /// Keeps what one capture learned: all of it in place of the old entry
+    /// when the capture saw every path, else on top of the old entry.
+    fn store(&mut self, repo: &Path, learned: Blobs, complete: bool) {
+        self.tick += 1;
+        let blobs = if complete {
+            learned
+        } else if learned.is_empty() {
+            return;
+        } else {
+            let mut merged = self
+                .repos
+                .get(repo)
+                .map(|(_, blobs)| Blobs::clone(blobs))
+                .unwrap_or_default();
+            merged.extend(learned);
+            merged
+        };
+        if blobs.is_empty() {
+            self.repos.remove(repo);
+            return;
+        }
+        self.repos
+            .insert(repo.to_path_buf(), (self.tick, Arc::new(blobs)));
+        loop {
+            let total: usize = self.repos.values().map(|(_, blobs)| blobs.len()).sum();
+            if self.repos.len() <= CACHED_REPOS && total <= CACHED_PATHS {
+                break;
+            }
+            let Some(oldest) = self
+                .repos
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(repo, _)| repo.clone())
+            else {
+                break;
+            };
+            self.repos.remove(&oldest);
+        }
+    }
+}
+
+/// The blob the cache remembers for `path`, when its stat data is unchanged.
+fn known_blob(known: &Blobs, path: &str, key: StatKey) -> Option<String> {
+    known
+        .get(path)
+        .filter(|(remembered, _)| *remembered == key)
+        .map(|(_, object)| object.clone())
+}
+
+/// What one tree build learned, handed to the cache when the build ends, on
+/// every path out of it: a capture that ran out of time still keeps the files
+/// it hashed, so the next one starts further on (t3code #54601).
+struct Learned<'a> {
+    repo: &'a Path,
+    /// When the build started; see [`StatKey::settled`].
+    started: SystemTime,
+    blobs: Blobs,
+    /// Whether every listed path was seen, so paths not learned are gone.
+    complete: bool,
+}
+
+impl<'a> Learned<'a> {
+    fn new(repo: &'a Path) -> Self {
+        Self {
+            repo,
+            started: SystemTime::now(),
+            blobs: Blobs::new(),
+            complete: false,
+        }
+    }
+
+    fn known(&self) -> Arc<Blobs> {
+        blob_cache().get(self.repo)
+    }
+
+    fn learn(&mut self, path: &str, key: StatKey, object: &str) {
+        if key.settled(self.started) && self.blobs.len() < CACHED_PATHS {
+            self.blobs.insert(path.to_owned(), (key, object.to_owned()));
+        }
+    }
+}
+
+impl Drop for Learned<'_> {
+    fn drop(&mut self) {
+        let blobs = std::mem::take(&mut self.blobs);
+        blob_cache().store(self.repo, blobs, self.complete);
+    }
+}
+
+/// The ids among `objects` that git has as blobs, asked in one
+/// `cat-file --batch-check`. Empty when git could not answer, so every file is
+/// hashed again; `Err` only when the capture ran out of time.
+fn present_objects<'a>(
+    repo: &Path,
+    objects: impl Iterator<Item = &'a str>,
+    bound: Bound,
+) -> Result<HashSet<String>, String> {
+    let unique: std::collections::BTreeSet<&str> = objects.collect();
+    if unique.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut input = Vec::new();
+    for object in unique {
+        input.extend_from_slice(object.as_bytes());
+        input.push(b'\n');
+    }
+    let limit = bound.limit()?;
+    let mut command = command(repo);
+    command.args(["cat-file", "--batch-check"]);
+    match run_raw_command_with_input(&mut command, Some(&input), limit) {
+        Err(error) if timed_out(&error) => Err(bound.too_slow(limit)),
+        Ok((status, stdout, _)) if status.success() => Ok(String::from_utf8_lossy(&stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split(' ');
+                let object = fields.next()?;
+                (fields.next() == Some("blob")).then(|| object.to_owned())
+            })
+            .collect()),
+        _ => Ok(HashSet::new()),
+    }
+}
+
+/// Whether `hash-object --stdin-paths` reads `path` unchanged: not one with a
+/// newline, one starting with a quote (which it would unquote), or one with a
+/// carriage return (git's line reader drops a trailing `\r`, so `a.txt\r`
+/// would be hashed as `a.txt`).
+fn by_line(path: &str) -> bool {
+    !path.contains(['\n', '\r']) && !path.starts_with('"')
+}
+
+/// Most paths one `hash-object --stdin-paths` batch is given: a batch that
+/// runs out of time loses only its own work.
+const HASH_CHUNK_PATHS: usize = 2_000;
+
+/// Most bytes one batch is given, by the listed sizes.
+const HASH_CHUNK_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Most files of a failed batch that are hashed one process each. Past this
+/// the checkpoint is incomplete instead: thousands of processes would hold the
+/// message for minutes.
+const PER_FILE_FALLBACK: usize = 64;
+
+/// One blob id per file, in order, each hashed with no conversion or filter.
+///
+/// Files go to `hash-object --stdin-paths` in batches of at most
+/// [`HASH_CHUNK_PATHS`] paths or [`HASH_CHUNK_BYTES`]; each batch's ids are
+/// learned at once. A path the line protocol would change (see [`by_line`]) is
+/// hashed by itself. A batch that runs out of time ends the capture: it never
+/// falls back to one process per file. A batch that fails is retried without
+/// the files gone since the listing (`git add -A` would record them removed);
+/// one still there but unreadable is an `Err` naming it, so the checkpoint is
+/// incomplete instead of wrong. Only a small failed batch falls back to one
+/// process per file.
+fn hash_files(
+    repo: &Path,
+    files: &[(&str, u32, StatKey)],
+    bound: Bound,
+    learned: &mut Learned<'_>,
+) -> Result<Vec<Option<String>>, String> {
+    let mut objects = vec![None; files.len()];
+    let mut chunk = Vec::new();
+    let mut bytes = 0u64;
+    for (index, (path, _, key)) in files.iter().enumerate() {
+        if !by_line(path) {
+            continue;
+        }
+        if !chunk.is_empty()
+            && (chunk.len() >= HASH_CHUNK_PATHS || bytes.saturating_add(key.len) > HASH_CHUNK_BYTES)
+        {
+            hash_chunk(repo, files, &chunk, bound, learned, &mut objects)?;
+            chunk.clear();
+            bytes = 0;
+        }
+        chunk.push(index);
+        bytes = bytes.saturating_add(key.len);
+    }
+    if !chunk.is_empty() {
+        hash_chunk(repo, files, &chunk, bound, learned, &mut objects)?;
+    }
+    for (index, (path, _, _)) in files.iter().enumerate() {
+        if !by_line(path) {
+            objects[index] = hash_one_file(repo, path, bound)?;
+        }
+    }
+    Ok(objects)
+}
+
+/// Hashes the files at `chunk` (indexes into `files`) into `objects`.
+fn hash_chunk(
+    repo: &Path,
+    files: &[(&str, u32, StatKey)],
+    chunk: &[usize],
+    bound: Bound,
+    learned: &mut Learned<'_>,
+    objects: &mut [Option<String>],
+) -> Result<(), String> {
+    let mut store = |chunk: &[usize], ids: Vec<String>| {
+        for (&index, object) in chunk.iter().zip(ids) {
+            let (path, _, key) = files[index];
+            learned.learn(path, key, &object);
+            objects[index] = Some(object);
+        }
+    };
+    let paths: Vec<&str> = chunk.iter().map(|&index| files[index].0).collect();
+    let failure = match hash_batch(repo, &paths, bound)? {
+        Ok(ids) => {
+            store(chunk, ids);
+            return Ok(());
+        }
+        Err(failure) => failure,
+    };
+    // An unreadable file is the usual reason a batch fails, and a file gone
+    // since the listing the other. Opening each file names the first without
+    // one `hash-object` per file, and leaves the second out.
+    let mut readable = Vec::with_capacity(chunk.len());
+    for &index in chunk {
+        if still_readable(repo, files[index].0)? {
+            readable.push(index);
+        }
+    }
+    if readable.is_empty() {
+        return Ok(());
+    }
+    if readable.len() < chunk.len() {
+        let paths: Vec<&str> = readable.iter().map(|&index| files[index].0).collect();
+        if let Ok(ids) = hash_batch(repo, &paths, bound)? {
+            store(&readable, ids);
+            return Ok(());
+        }
+    }
+    if readable.len() > PER_FILE_FALLBACK {
+        return Err(format!(
+            "git could not read this checkout's files: {failure}"
+        ));
+    }
+    for index in readable {
+        objects[index] = hash_one_file(repo, files[index].0, bound)?;
+    }
+    Ok(())
+}
+
+/// One `hash-object -w --no-filters --stdin-paths` over `paths`: the ids in
+/// order, or why git failed. The outer `Err` is the capture running out of
+/// time, which ends it.
+fn hash_batch(
+    repo: &Path,
+    paths: &[&str],
+    bound: Bound,
+) -> Result<Result<Vec<String>, String>, String> {
+    let mut input = Vec::new();
+    for path in paths {
+        input.extend_from_slice(path.as_bytes());
+        input.push(b'\n');
+    }
+    let limit = bound.limit()?;
+    let mut command = command(repo);
+    command.args(["hash-object", "-w", "--no-filters", "--stdin-paths"]);
+    let (status, stdout, stderr) =
+        match run_raw_command_with_input(&mut command, Some(&input), limit) {
+            Ok(output) => output,
+            Err(error) if timed_out(&error) => return Err(bound.too_slow(limit)),
+            Err(error) => return Ok(Err(error)),
+        };
+    if !status.success() {
+        return Ok(Err(failure_message(status, &stderr)));
+    }
+    let objects: Vec<String> = String::from_utf8_lossy(&stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    if objects.len() == paths.len() && objects.iter().all(|object| is_object_id(object)) {
+        Ok(Ok(objects))
+    } else {
+        Ok(Err("git hash-object gave an unexpected answer".to_owned()))
+    }
+}
+
+/// One blob id per symlink target, in order, hashed in one batch.
+///
+/// `hash-object` reads a path's content and would follow a link, so each
+/// target's bytes are written to a scratch file first. A scratch path the line
+/// protocol cannot carry, or a failed batch, falls back to one process per
+/// target only for a few of them.
+fn hash_links(
+    repo: &Path,
+    scratch: &Path,
+    links: &[(&str, Vec<u8>, StatKey)],
+    bound: Bound,
+) -> Result<Vec<String>, String> {
+    if links.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut staged = Vec::with_capacity(links.len());
+    for (index, (path, target, _)) in links.iter().enumerate() {
+        let file = scratch.join(format!("link-{index}"));
+        std::fs::write(&file, target)
+            .map_err(|error| format!("{path} could not be recorded: {error}"))?;
+        staged.push(file);
+    }
+    let paths: Option<Vec<&str>> = staged
+        .iter()
+        .map(|file| file.to_str().filter(|path| by_line(path)))
+        .collect();
+    let failure = match paths {
+        Some(paths) => match hash_batch(repo, &paths, bound)? {
+            Ok(ids) => return Ok(ids),
+            Err(failure) => failure,
+        },
+        None => "the scratch folder's path cannot be given to git by line".to_owned(),
+    };
+    if links.len() > PER_FILE_FALLBACK {
+        return Err(format!(
+            "git could not record this checkout's symbolic links: {failure}"
+        ));
+    }
+    links
+        .iter()
+        .map(|(path, target, _)| {
+            hash_bytes(repo, target, bound)
+                .map_err(|error| format!("{path} could not be recorded: {error}"))
+        })
+        .collect()
 }
 
 /// Whether an I/O error means the path is simply not there: it was removed, or
@@ -2007,10 +2628,21 @@ fn gitlink_object(
     absolute: &Path,
     tree_path: &str,
     indexed: &HashMap<String, String>,
+    bound: Bound,
 ) -> Option<String> {
-    let own_repository = toplevel(absolute).is_some_and(|top| top == norm(absolute));
+    let own_repository = bound
+        .limit()
+        .ok()
+        .and_then(|limit| {
+            run_path_with_timeout(absolute, ["rev-parse", "--show-toplevel"], limit).ok()
+        })
+        .filter(|top| !top.as_os_str().is_empty())
+        .is_some_and(|top| norm(&top) == norm(absolute));
     if own_repository {
-        if let Ok(head) = run_with_timeout(absolute, ["rev-parse", "HEAD"], OBSERVATION_GIT_TIMEOUT)
+        if let Some(head) = bound
+            .limit()
+            .ok()
+            .and_then(|limit| run_with_timeout(absolute, ["rev-parse", "HEAD"], limit).ok())
         {
             if is_object_id(&head) {
                 return Some(head);
@@ -2020,69 +2652,21 @@ fn gitlink_object(
     indexed.get(tree_path).cloned()
 }
 
-/// One blob id per file, in order, each hashed with no conversion or filter.
-///
-/// One `hash-object --stdin-paths` process hashes every path it can read by
-/// line. A path the line protocol would change is hashed by itself: one with a
-/// newline, one starting with a quote (which it would unquote), and one with a
-/// carriage return (git's line reader drops a trailing `\r`, so `a.txt\r`
-/// would be hashed as `a.txt`). If the batch fails, every path falls back to
-/// its own process. A path that is gone by then is left out, as `git add -A`
-/// would record it removed; one that is still there but cannot be read is an
-/// `Err` naming it, so the checkpoint is incomplete instead of wrong.
-fn hash_files(repo: &Path, files: &[(&str, u32)]) -> Result<Vec<Option<String>>, String> {
-    let by_line = |path: &str| !path.contains(['\n', '\r']) && !path.starts_with('"');
-    let mut input = Vec::new();
-    for (path, _) in files {
-        if by_line(path) {
-            input.extend_from_slice(path.as_bytes());
-            input.push(b'\n');
-        }
-    }
-    let batch = if input.is_empty() {
-        Some(Vec::new())
-    } else {
-        let mut command = command(repo);
-        command.args(["hash-object", "-w", "--no-filters", "--stdin-paths"]);
-        run_raw_command_with_input(&mut command, Some(&input), OBSERVATION_GIT_TIMEOUT)
-            .ok()
-            .filter(|(status, _, _)| status.success())
-            .and_then(|(_, stdout, _)| String::from_utf8(stdout).ok())
-            .map(|stdout| stdout.lines().map(str::to_owned).collect::<Vec<_>>())
-    };
-    let expected = files.iter().filter(|(path, _)| by_line(path)).count();
-    let mut batch = batch
-        .filter(|objects| objects.len() == expected && objects.iter().all(|id| is_object_id(id)))
-        .map(Vec::into_iter);
-    if batch.is_none() {
-        // An unreadable file is the usual reason the batch failed. Opening
-        // every file first names it without one `hash-object` per file.
-        for (path, _) in files {
-            still_readable(repo, path)?;
-        }
-    }
-    files
-        .iter()
-        .map(|(path, _)| match batch.as_mut() {
-            Some(objects) if by_line(path) => Ok(objects.next()),
-            _ => hash_one_file(repo, path),
-        })
-        .collect()
-}
-
 /// One file's blob id, hashed by its own `hash-object` process: `Ok(None)` when
 /// the file is gone, `Err` when it is there but could not be hashed.
-fn hash_one_file(repo: &Path, path: &str) -> Result<Option<String>, String> {
+fn hash_one_file(repo: &Path, path: &str, bound: Bound) -> Result<Option<String>, String> {
     if !still_readable(repo, path)? {
         return Ok(None);
     }
+    let limit = bound.limit()?;
     let error = match run_with_timeout(
         repo,
         ["hash-object", "-w", "--no-filters", "--", path],
-        OBSERVATION_GIT_TIMEOUT,
+        limit,
     ) {
         Ok(object) if is_object_id(&object) => return Ok(Some(object)),
         Ok(object) => format!("git printed {object:?} instead of an object id"),
+        Err(error) if timed_out(&error) => return Err(bound.too_slow(limit)),
         Err(error) => error,
     };
     if still_readable(repo, path)? {
@@ -2127,17 +2711,83 @@ fn still_readable(repo: &Path, path: &str) -> Result<bool, String> {
 }
 
 /// A blob written from `bytes` with no conversion or filter.
-fn hash_bytes(repo: &Path, bytes: &[u8]) -> Result<String, String> {
+fn hash_bytes(repo: &Path, bytes: &[u8], bound: Bound) -> Result<String, String> {
+    let limit = bound.limit()?;
     let mut command = command(repo);
     command.args(["hash-object", "-w", "--no-filters", "--stdin"]);
     let (status, stdout, stderr) =
-        run_raw_command_with_input(&mut command, Some(bytes), OBSERVATION_GIT_TIMEOUT)?;
+        match run_raw_command_with_input(&mut command, Some(bytes), limit) {
+            Ok(output) => output,
+            Err(error) if timed_out(&error) => return Err(bound.too_slow(limit)),
+            Err(error) => return Err(error),
+        };
     if !status.success() {
         return Err(failure_message(status, &stderr));
     }
     String::from_utf8(stdout)
         .map(|object| object.trim().to_owned())
         .map_err(|_| "git printed an object id that is not valid UTF-8".to_owned())
+}
+
+/// Points the ref `name` at a checkpoint tree in `repo`'s repository, so
+/// `git gc` keeps the tree and its blobs (ADR-223). Refs may name a tree;
+/// `git log --all` and the other history views skip one, and the namespace
+/// (`refs/rein/`) is outside branches, tags and remotes, so nothing is fetched
+/// or pushed with it. Linked worktrees share the repository's refs.
+pub(crate) fn keep_checkpoint_ref(repo: &Path, name: &str, tree: &str) -> Result<(), String> {
+    if !is_object_id(tree) {
+        return Err(format!("{tree:?} is not an object id"));
+    }
+    run_bytes_with_timeout(repo, ["update-ref", name, tree], OBSERVATION_GIT_TIMEOUT).map(drop)
+}
+
+/// The checkpoint refs in the repository whose common git directory is
+/// `git_dir`, with the object each names.
+pub(crate) fn checkpoint_refs(git_dir: &Path) -> Result<Vec<(String, String)>, String> {
+    let mut command = git_command();
+    command.arg("--git-dir").arg(git_dir).args([
+        "for-each-ref",
+        "--format=%(refname) %(objectname)",
+        "refs/rein/checkpoints/",
+    ]);
+    let listed = run_command(&mut command, OBSERVATION_GIT_TIMEOUT)?;
+    Ok(String::from_utf8_lossy(&listed)
+        .lines()
+        .filter_map(|line| {
+            let (name, object) = line.rsplit_once(' ')?;
+            Some((name.to_owned(), object.to_owned()))
+        })
+        .collect())
+}
+
+/// Deletes checkpoint refs in one `update-ref --stdin` transaction, each only
+/// while it still names the object it was listed with.
+pub(crate) fn drop_checkpoint_refs(
+    git_dir: &Path,
+    refs: &[(String, String)],
+) -> Result<(), String> {
+    let mut input = Vec::new();
+    for (name, object) in refs {
+        if !name.starts_with("refs/rein/checkpoints/") || name.contains(['\n', ' ']) {
+            continue;
+        }
+        input.extend_from_slice(format!("delete {name} {object}\n").as_bytes());
+    }
+    if input.is_empty() {
+        return Ok(());
+    }
+    let mut command = git_command();
+    command
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["update-ref", "--stdin"]);
+    let (status, _, stderr) =
+        run_raw_command_with_input(&mut command, Some(&input), OBSERVATION_GIT_TIMEOUT)?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(failure_message(status, &stderr))
+    }
 }
 
 /// A path's bytes, as git stores a symlink's target.
@@ -2163,7 +2813,7 @@ fn path_to_bytes(path: &Path) -> Vec<u8> {
 /// could not open a folder: a fully ignored folder is listed without being
 /// opened, but one that also holds tracked files is walked, and the ignored
 /// files inside would go unrecorded (see [`unlisted_folder`]).
-fn ignored_paths(workspace: &Path) -> Result<Vec<String>, String> {
+fn ignored_paths(workspace: &Path, bound: Bound) -> Result<Vec<String>, String> {
     let (status, raw, stderr) = run_raw(
         workspace,
         [
@@ -2175,7 +2825,7 @@ fn ignored_paths(workspace: &Path) -> Result<Vec<String>, String> {
             "--directory",
             "--full-name",
         ],
-        OBSERVATION_GIT_TIMEOUT,
+        bound.limit()?,
     )?;
     if !status.success() {
         return Err(failure_message(status, &stderr));
@@ -2252,7 +2902,7 @@ pub fn checkpoint_changes(
     // a turn that only changed a file's line endings could look unchanged.
     // Two trees built the same way are compared by their raw bytes.
     // A reason from this tree is about the worktree now, not the checkpoint.
-    let now = worktree_tree(&repo)
+    let now = worktree_tree(&repo, Bound::NONE)
         .map_err(|error| format!("the worktree as it is now: {error}"))?
         .ok_or_else(|| "git could not record the worktree as it is now".to_owned())?;
     // Rename detection would report a staged rename as only its new path, and
@@ -2276,7 +2926,7 @@ pub fn checkpoint_changes(
     // index does not have. It is not the person's work and cannot be put back,
     // so it stays out of the plan: a gitlink the real index does name still
     // refuses, because its pointer really did change.
-    let indexed = indexed_gitlinks(&repo)?;
+    let indexed = indexed_gitlinks(&repo, OBSERVATION_GIT_TIMEOUT)?;
     let mut plan: BTreeMap<String, Option<CheckpointValue>> = BTreeMap::new();
     for change in raw_tree_changes(&changed)? {
         let untracked_gitlink =
@@ -2355,12 +3005,8 @@ fn raw_tree_changes(raw: &[u8]) -> Result<Vec<TreeChange>, String> {
 /// turn happens to contain is a gitlink in the trees only, and the restore
 /// leaves it alone instead of refusing. The pointer is also what a checkpoint
 /// records for an uninitialised submodule, whose empty folder has no HEAD.
-fn indexed_gitlinks(repo: &Path) -> Result<HashMap<String, String>, String> {
-    let raw = run_bytes_with_timeout(
-        repo,
-        ["ls-files", "-s", "-z", "--full-name"],
-        OBSERVATION_GIT_TIMEOUT,
-    )?;
+fn indexed_gitlinks(repo: &Path, limit: Duration) -> Result<HashMap<String, String>, String> {
+    let raw = run_bytes_with_timeout(repo, ["ls-files", "-s", "-z", "--full-name"], limit)?;
     let mut links = HashMap::new();
     for record in raw.split(|byte| *byte == 0) {
         if record.is_empty() {
@@ -4193,5 +4839,237 @@ pub(crate) mod network_unix_tests {
             Some(".git/config.lock")
         );
         assert_eq!(calls(held.path()).len(), 1 + LOCK_RETRIES as usize);
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_capture_tests {
+    use super::*;
+
+    fn git(repo: &Path, args: &[&str]) -> String {
+        run(repo, args).unwrap_or_else(|error| panic!("git {args:?}: {error}"))
+    }
+
+    /// A committed repository with `untracked` untracked files spread over a
+    /// few folders.
+    fn repo(untracked: usize) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("dir");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("repo");
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.email", "t@example.invalid"]);
+        git(&repo, &["config", "user.name", "rein test"]);
+        std::fs::write(repo.join("tracked.txt"), "tracked\n").expect("write");
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "fixture"]);
+        for index in 0..untracked {
+            let folder = repo.join(format!("dir{}", index % 4));
+            std::fs::create_dir_all(&folder).expect("folder");
+            std::fs::write(
+                folder.join(format!("file{index}.txt")),
+                format!("{index}\n"),
+            )
+            .expect("write");
+        }
+        (dir, repo)
+    }
+
+    /// How many `hash-object` processes ran in `repo`.
+    fn hash_spawns(repo: &Path) -> usize {
+        let root = repo.to_string_lossy().into_owned();
+        SPAWN_LOG
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter(|line| line.contains(&root) && line.contains("\0hash-object"))
+            .count()
+    }
+
+    /// Lets every file's timestamps fall out of the racy window, as a file
+    /// nobody touched for a while has.
+    fn settle() {
+        std::thread::sleep(Duration::from_millis(2_200));
+    }
+
+    #[test]
+    fn a_second_checkpoint_hashes_no_unchanged_file() {
+        let (_dir, repo) = repo(60);
+        settle();
+        let first = checkpoint_commit(&repo).expect("capture").expect("tree");
+        let before = hash_spawns(&repo);
+        let second = checkpoint_commit(&repo).expect("capture").expect("tree");
+        assert_eq!(first, second);
+        assert_eq!(
+            hash_spawns(&repo) - before,
+            0,
+            "nothing changed, so nothing is hashed again"
+        );
+
+        // A changed file is hashed again and lands in the tree.
+        std::fs::write(repo.join("dir1/file1.txt"), "changed\n").expect("write");
+        let third = checkpoint_commit(&repo).expect("capture").expect("tree");
+        assert_ne!(third.tree, second.tree);
+        assert!(
+            checkpoint_changes(&repo, &third.tree)
+                .expect("plan")
+                .is_empty()
+        );
+        let changes = checkpoint_changes(&repo, &second.tree).expect("plan");
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].path, "dir1/file1.txt");
+    }
+
+    #[test]
+    fn a_blob_git_gc_removed_is_hashed_again() {
+        let (_dir, repo) = repo(3);
+        settle();
+        let first = checkpoint_commit(&repo).expect("capture").expect("tree");
+        // Nothing references the checkpoint, so gc drops its blobs.
+        git(&repo, &["gc", "-q", "--prune=now"]);
+        let second = checkpoint_commit(&repo).expect("capture").expect("tree");
+        assert_eq!(first, second);
+        let blob = git(
+            &repo,
+            &["rev-parse", &format!("{}:dir0/file0.txt", second.tree)],
+        );
+        assert_eq!(git(&repo, &["cat-file", "-t", &blob]), "blob");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_targets_are_hashed_in_one_batch() {
+        let (_dir, repo) = repo(0);
+        for index in 0..12 {
+            std::os::unix::fs::symlink(
+                format!("target-{index}"),
+                repo.join(format!("link{index}")),
+            )
+            .expect("link");
+        }
+        let before = hash_spawns(&repo);
+        let checkpoint = checkpoint_commit(&repo).expect("capture").expect("tree");
+        assert!(
+            hash_spawns(&repo) - before <= 2,
+            "one batch for files and one for link targets, not one per link"
+        );
+        let entry = git(&repo, &["ls-tree", &checkpoint.tree, "link7"]);
+        assert!(entry.starts_with("120000 blob "), "{entry}");
+        let blob = entry.split_whitespace().nth(2).expect("id").to_owned();
+        assert_eq!(git(&repo, &["cat-file", "blob", &blob]), "target-7");
+    }
+
+    /// A git that takes `seconds` over every `--stdin-paths` batch and runs
+    /// the real git for everything else.
+    #[cfg(unix)]
+    fn slow_batch_git(dir: &Path, seconds: u32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let real = std::process::Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .expect("which git");
+        let real = String::from_utf8(real.stdout)
+            .expect("utf8")
+            .trim()
+            .to_owned();
+        let fake = dir.join("slow-git");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *--stdin-paths*) sleep {seconds};; esac\nexec '{real}' \"$@\"\n"
+            ),
+        )
+        .expect("fake git");
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        fake
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hash_batch_that_times_out_never_falls_back_to_one_git_per_file() {
+        let (dir, repo) = repo(40);
+        let fake = slow_batch_git(dir.path(), 12);
+        OBSERVATION_LIMIT.with(|limit| limit.set(Some(Duration::from_secs(1))));
+        let started = Instant::now();
+        let outcome = super::network_unix_tests::with_git(fake, || checkpoint_commit(&repo));
+        OBSERVATION_LIMIT.with(|limit| limit.set(None));
+        let error = outcome.expect_err("a capture that ran out of time is no checkpoint");
+        assert!(error.contains("took longer"), "{error}");
+        assert!(
+            hash_spawns(&repo) <= 2,
+            "no hash-object per file after the batch timed out"
+        );
+        assert!(started.elapsed() < Duration::from_secs(8));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_capture_past_its_deadline_is_too_slow_and_keeps_what_it_hashed() {
+        let (dir, repo) = repo(30);
+        settle();
+        let fake = slow_batch_git(dir.path(), 12);
+        let started = Instant::now();
+        let outcome = super::network_unix_tests::with_git(fake, || {
+            checkpoint_commit_within(&repo, Instant::now() + Duration::from_secs(1))
+        });
+        assert_eq!(outcome, Err(CaptureError::TooSlow));
+        assert!(started.elapsed() < Duration::from_secs(4));
+        // Without the slow git it completes.
+        let checkpoint = checkpoint_commit_within(&repo, Instant::now() + CHECKPOINT_BUDGET)
+            .expect("capture")
+            .expect("tree");
+        assert_eq!(
+            checkpoint_commit(&repo).expect("capture").expect("tree"),
+            checkpoint
+        );
+    }
+
+    #[test]
+    fn an_unfinished_build_adds_what_it_learned_to_the_cache() {
+        let (_dir, repo) = repo(5);
+        settle();
+        let blobs: Vec<String> = (0..5)
+            .map(|index| format!("dir{}/file{index}.txt", index % 4))
+            .collect();
+        let mut learned = Learned::new(&repo);
+        for path in &blobs {
+            let meta = std::fs::symlink_metadata(repo.join(path)).expect("meta");
+            learned.learn(
+                path,
+                StatKey::of(&meta),
+                "0123456789012345678901234567890123456789",
+            );
+        }
+        // Not complete: what it learned is added to what was known.
+        drop(learned);
+        assert_eq!(blob_cache().get(&repo).len(), 5);
+    }
+
+    #[test]
+    fn a_file_written_in_the_racy_window_is_never_remembered() {
+        let (_dir, repo) = repo(1);
+        // Written just now: its timestamps are within the margin.
+        let first = checkpoint_commit(&repo).expect("capture").expect("tree");
+        assert!(blob_cache().get(&repo).get("dir0/file0.txt").is_none());
+        // Same size, same second: only a rehash can see the new bytes.
+        std::fs::write(repo.join("dir0/file0.txt"), "9\n").expect("write");
+        let second = checkpoint_commit(&repo).expect("capture").expect("tree");
+        assert_ne!(first.tree, second.tree);
+    }
+
+    #[test]
+    fn checkpoint_refs_keep_a_tree_and_are_deleted_only_while_unchanged() {
+        let (_dir, repo) = repo(1);
+        let checkpoint = checkpoint_commit(&repo).expect("capture").expect("tree");
+        let name = "refs/rein/checkpoints/th_1/turn_1";
+        keep_checkpoint_ref(&repo, name, &checkpoint.tree).expect("ref");
+        let git_dir = common_dir(&repo, OBSERVATION_GIT_TIMEOUT).expect("git dir");
+        let refs = checkpoint_refs(&git_dir).expect("refs");
+        assert_eq!(refs, [(name.to_owned(), checkpoint.tree.clone())]);
+        // A delete that names another object leaves the ref alone.
+        let other = "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_owned();
+        assert!(drop_checkpoint_refs(&git_dir, &[(name.to_owned(), other)]).is_err());
+        assert_eq!(checkpoint_refs(&git_dir).expect("refs").len(), 1);
+        drop_checkpoint_refs(&git_dir, &refs).expect("delete");
+        assert!(checkpoint_refs(&git_dir).expect("refs").is_empty());
     }
 }
