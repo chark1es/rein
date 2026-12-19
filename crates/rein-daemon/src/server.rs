@@ -5170,7 +5170,7 @@ mod tests {
                             return id;
                         }
                     }
-                    Some(Outbound::Binary(_)) => {}
+                    Some(Outbound::Binary(_) | Outbound::TunnelAck(_)) => {}
                     None => panic!("the connection closed"),
                 }
             }
