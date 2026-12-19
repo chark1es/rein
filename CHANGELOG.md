@@ -86,6 +86,16 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A busy computer no longer looks disconnected.** While a computer was answering a slow request (a
+  forge call, a long search), the app's connection check waited behind it and could drop a healthy
+  connection and reconnect. The computer now answers that check straight away, ahead of other work.
+- **A reloaded thread list never shows an older state.** A thread that finished while the list was
+  on its way could show Working until it changed again. The list now keeps anything newer the app
+  already has, and threads that did not change keep what is on screen, so a reconnect no longer
+  redraws every row.
+- **A laptop is reachable again within seconds of waking.** After sleep, the computer's link to
+  rein-connect could look connected for up to 30 seconds while phones saw it offline. It now checks
+  the link as soon as it wakes and reconnects at once if the link does not answer.
 - **A big paste into a busy terminal no longer freezes the connection.** Terminal input now waits
   in a queue per terminal, so a program that is not reading (a running install, a hung command) can
   no longer stall every thread and terminal on that connection. Past 1 MiB of waiting input, more

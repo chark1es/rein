@@ -143,6 +143,7 @@ import {
   type ThreadLog,
 } from "./projection";
 import { forgetStreamPlaces } from "./streamPlaces";
+import { mergeThreadList } from "./threadList";
 
 export type Theme = "light" | "dark" | "system";
 
@@ -3089,10 +3090,16 @@ async function listBackground(key: MachineKey, app: ReinClient): Promise<void> {
     if (response.type !== "threads") return;
     const entry = background.get(key);
     if (!entry || entry.client !== app) return;
-    const threads: Record<ThreadId, ThreadSummary> = {};
-    for (const thread of response.threads) threads[thread.thread_id] = thread;
-    patchBackground(app, () => ({
-      threads,
+    // As in `loadThreads` (ADR-204): earlier events first, then the list,
+    // keeping newer and unchanged rows.
+    flushEvents();
+    patchBackground(app, (slice) => ({
+      threads: mergeThreadList(
+        slice.threads,
+        slice.threadSeqs,
+        response.threads,
+        response.head_seq,
+      ),
       loadingThreads: false,
       threadsError: null,
       lastSyncAt: Date.now(),
@@ -4276,17 +4283,19 @@ export async function loadThreads(): Promise<void> {
         filter: defaultListThreadsFilter(),
       }));
     if (response.type !== "threads") return;
+    // Events that arrived before the list are folded first: one at or below
+    // its head would otherwise land after it and put an older row back.
+    flushEvents();
     const current = getState();
-    const threads: Record<ThreadId, ThreadSummary> = {
-      ...response.threads.reduce<Record<ThreadId, ThreadSummary>>((acc, thread) => {
-        acc[thread.thread_id] = thread;
-        return acc;
-      }, {}),
-    };
-    for (const pending of current.pendingCreates) {
-      const optimistic = current.threads[pending.tempId];
-      if (optimistic) threads[pending.tempId] = optimistic;
-    }
+    // Rows from events after the daemon read the list stay, and unchanged
+    // rows keep their objects (ADR-204).
+    const threads = mergeThreadList(
+      current.threads,
+      current.threadSeqs,
+      response.threads,
+      response.head_seq,
+      current.pendingCreates.map((pending) => pending.tempId),
+    );
     setState({
       ...current,
       threads,

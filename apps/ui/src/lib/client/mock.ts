@@ -3235,6 +3235,7 @@ class MockDaemon {
       this.holdLists &&
       body.type !== "hello" &&
       body.type !== "list_hosts" &&
+      body.type !== "ping" &&
       body.type !== "subscribe"
     ) {
       return;
@@ -3287,6 +3288,7 @@ class MockDaemon {
           secrets: true,
           guarded_delete: true,
           guarded_revert: true,
+          ping: true,
         });
         return;
       case "force_stop_agent": {
@@ -3353,6 +3355,9 @@ class MockDaemon {
         return;
       case "list_hosts":
         this.ok(frame.id, { type: "hosts", hosts: this.hosts });
+        return;
+      case "ping":
+        this.ok(frame.id, { type: "ack" });
         return;
       case "list_threads": {
         if (this.holdLists) return;
