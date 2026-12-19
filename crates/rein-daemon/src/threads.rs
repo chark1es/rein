@@ -1884,6 +1884,12 @@ struct ThreadRecord {
     /// session's generation, which is what keeps a respawned session from
     /// being exempt; clearing it on detach is only tidiness.
     handoff_satisfied_by: Option<u64>,
+    /// The session generation whose provider rejected this thread's saved
+    /// history (ADR-200). Its turn settles as reported, and then the session
+    /// is retired so the next turn starts fresh with the handoff instead of
+    /// sending another prompt into the same refused history. Daemon memory:
+    /// the stored id is already cleared durably when this is set.
+    history_rejected: Option<u64>,
     pump: Option<JoinHandle<()>>,
     pending_approvals: BTreeMap<String, PendingApproval>,
     /// The turn each of the harness's own subagents started in (ADR-155), so
@@ -2882,6 +2888,30 @@ enum HandoffRetry {
     /// The turn or the thread no longer calls for a handoff.
     Declined,
 }
+
+/// Why a turn is being moved onto a fresh session with the thread's history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandoffReason {
+    /// An imported or forked thread's one native attempt failed, or a native
+    /// rewind was refused. Only applies while one of those is pending.
+    NativeOrigin,
+    /// The resume answered but could not confirm the requested mode.
+    ResumeUnconfirmed,
+    /// The harness said the conversation itself is gone (ADR-200).
+    ResumeGone,
+}
+
+impl HandoffReason {
+    /// Whether this reason recovers the turn on its own, without a pending
+    /// native origin or rewind.
+    fn always_applies(self) -> bool {
+        !matches!(self, Self::NativeOrigin)
+    }
+}
+
+/// The quiet row a thread shows when its native conversation was gone and it
+/// continued on a fresh session with its history (ADR-200).
+const RESUME_GONE_NOTICE: &str = "The agent no longer had this thread's saved conversation, so rein continued in a new session with the conversation so far.";
 
 /// Why a session start produced no session.
 enum StartFailure {
@@ -8972,6 +9002,7 @@ impl ThreadManager {
             skip_native_memory: false,
             started_generation: None,
             handoff_satisfied_by: None,
+            history_rejected: None,
             pump: None,
             pending_approvals: BTreeMap::new(),
             native_subagent_turns: HashMap::new(),
@@ -9326,6 +9357,7 @@ impl ThreadManager {
             skip_native_memory: false,
             started_generation: None,
             handoff_satisfied_by: None,
+            history_rejected: None,
             pump: None,
             pending_approvals: BTreeMap::new(),
             native_subagent_turns: HashMap::new(),
@@ -9906,6 +9938,7 @@ impl ThreadManager {
             skip_native_memory: false,
             started_generation: None,
             handoff_satisfied_by: None,
+            history_rejected: None,
             pump: None,
             pending_approvals: BTreeMap::new(),
             native_subagent_turns: HashMap::new(),
@@ -18101,6 +18134,60 @@ impl Inner {
         }
     }
 
+    /// Tells every client that the thread's native conversation was gone and
+    /// the thread continued on a fresh session with its history (ADR-200).
+    ///
+    /// A quiet row of its own: it describes the session, not a failure, and
+    /// the turn keeps its outcome. Journaled, so a client that reloads still
+    /// shows it.
+    async fn publish_resume_gone(&self, thread_id: &ThreadId) {
+        let wire = vec![Event::Error {
+            thread_id: Some(thread_id.clone()),
+            message: RESUME_GONE_NOTICE.into(),
+            hint: None,
+            retryable: false,
+        }];
+        let _guard = self.emit_lock.lock().await;
+        match self.journal.append_wire(thread_id, &wire).await {
+            Ok(seqs) => self.broadcast(thread_id, &wire, &seqs),
+            Err(error) => {
+                tracing::warn!(%error, "could not record a gone native conversation");
+            }
+        }
+    }
+
+    /// Drops a native id the harness said is gone, when no retry could carry
+    /// the turn that found out (ADR-200).
+    ///
+    /// The next turn then starts a fresh session with the thread's history
+    /// instead of resuming the same dead id and failing the same way. The
+    /// cleared id is written before anything else can start a session.
+    async fn forget_gone_resume(&self, handle: &ThreadHandle) {
+        let (thread_id, switch_generation) = {
+            let mut record = handle.lock().await;
+            if record.meta.resume_id.is_none() {
+                return;
+            }
+            record.meta.resume_id = None;
+            record.meta.agent_fingerprint = None;
+            record.meta.handoff_pending = true;
+            if let Some(imported) = record.meta.imported.as_mut() {
+                imported.native_resume = false;
+            }
+            if let Some(forked) = record.meta.forked_from.as_mut() {
+                forked.native_fork = false;
+            }
+            (record.meta.thread_id.clone(), record.meta.switch_generation)
+        };
+        if let Err(error) = self
+            .journal
+            .fall_back_from_native_resume(&thread_id, switch_generation, false)
+            .await
+        {
+            tracing::warn!(%error, "could not forget a gone native conversation");
+        }
+    }
+
     fn broadcast(&self, thread_id: &ThreadId, wire: &[Event], seqs: &[u64]) {
         // Clients drop any row at or below the last one they saw, so a row
         // published after a later one is lost to them: every publish holds
@@ -18642,6 +18729,7 @@ impl Inner {
                 skip_native_memory: false,
                 started_generation: None,
                 handoff_satisfied_by: None,
+                history_rejected: None,
                 pump: None,
                 pending_approvals: BTreeMap::new(),
                 native_subagent_turns: HashMap::new(),
@@ -19683,7 +19771,7 @@ impl Inner {
             }
         }
         match self
-            .retry_with_handoff(handle, turn, generation, false)
+            .retry_with_handoff(handle, turn, generation, HandoffReason::NativeOrigin)
             .await
         {
             HandoffRetry::Started => {}
@@ -20222,15 +20310,30 @@ impl Inner {
                 // applies to a resume whose reply could not confirm its mode:
                 // a fresh session applies and checks that mode itself, so the
                 // grant still fails closed.
-                let resume_unconfirmed =
-                    matches!(error, rein_harness::HarnessError::ResumeUnconfirmed { .. });
+                //
+                // A harness that says the conversation itself is gone
+                // (ADR-200) gets the same retry on every thread, imported or
+                // not: resuming that id again could only fail the same way.
+                let reason = match &error {
+                    rein_harness::HarnessError::ResumeUnconfirmed { .. } => {
+                        HandoffReason::ResumeUnconfirmed
+                    }
+                    rein_harness::HarnessError::ResumeGone { .. } => HandoffReason::ResumeGone,
+                    _ => HandoffReason::NativeOrigin,
+                };
                 if self
-                    .fall_back_to_handoff(&handle, &turn, generation, resume_unconfirmed)
+                    .fall_back_to_handoff(&handle, &turn, generation, reason)
                     .await
                 {
                     return;
                 }
-                let hint = resume_unconfirmed
+                if reason == HandoffReason::ResumeGone {
+                    // No retry ran for this turn (a Stop took it), but the
+                    // dead id must not fail the next send too.
+                    self.forget_gone_resume(&handle).await;
+                }
+                let hint = reason
+                    .always_applies()
                     .then(|| "Send the message again to start a fresh session".into());
                 self.fail_session(handle, Some(generation), turn, error.to_string(), hint)
                     .await;
@@ -20245,7 +20348,7 @@ impl Inner {
                     "a native fork did not finish copying in time; handing off instead"
                 );
                 if self
-                    .fall_back_to_handoff(&handle, &turn, generation, false)
+                    .fall_back_to_handoff(&handle, &turn, generation, HandoffReason::NativeOrigin)
                     .await
                 {
                     return;
@@ -20663,8 +20766,9 @@ impl Inner {
     ///
     /// The resume id is dropped for good, the turn's prompt becomes a bounded
     /// handoff of the saved messages, and a fresh session is started for the
-    /// same turn. A resume whose reply could not confirm its mode is the same
-    /// shape of refusal: `resume_unconfirmed` lets it fall back too.
+    /// same turn. A resume whose reply could not confirm its mode, or a
+    /// conversation the harness says is gone, is the same shape of refusal:
+    /// `reason` lets those fall back on any thread.
     /// [`HandoffRetry::Declined`] when this turn was not an imported native
     /// resume, or no longer owns the startup slot: the ordinary failure path
     /// then runs. [`HandoffRetry::Stopped`] when a Stop took the turn inside
@@ -20675,7 +20779,7 @@ impl Inner {
         handle: &ThreadHandle,
         turn: &Arc<TurnDispatch>,
         generation: u64,
-        resume_unconfirmed: bool,
+        reason: HandoffReason,
     ) -> bool {
         {
             let record = handle.lock().await;
@@ -20688,7 +20792,7 @@ impl Inner {
             // attempt falls back, and so does a pending native rewind the
             // adapter refused or a resume whose mode could not be confirmed;
             // every other startup failure keeps the ordinary path.
-            let applies = resume_unconfirmed
+            let applies = reason.always_applies()
                 || matches!(
                     record.meta.pending_rewind,
                     Some(rein_protocol::PendingRewind::Native { .. })
@@ -20699,7 +20803,7 @@ impl Inner {
             }
         }
         matches!(
-            self.retry_with_handoff(handle, turn, generation, resume_unconfirmed)
+            self.retry_with_handoff(handle, turn, generation, reason)
                 .await,
             HandoffRetry::Started
         )
@@ -23051,6 +23155,66 @@ impl Inner {
                     confirm.send_replace(true);
                 }
             }
+            // The harness said the conversation this session was started to
+            // continue is gone (ADR-200), before any of the turn reached a
+            // conversation. On any thread, imported or not, the turn moves to a
+            // fresh session with the thread's history instead of failing here
+            // and on every later send that would resume the same id. The
+            // adapter reports this ahead of the failure it explains, so the
+            // failed completion or exit behind it is never applied.
+            if matches!(&event, HarnessEvent::ResumeGone { .. }) {
+                tracing::warn!(
+                    thread_id = %record.meta.thread_id,
+                    generation,
+                    "the harness no longer has this conversation; continuing with its history"
+                );
+                let dispatch = record
+                    .active
+                    .as_ref()
+                    .filter(|active| {
+                        !active.provider
+                            && !matches!(
+                                active.dispatch.state(),
+                                DispatchState::ClaimedStopped
+                                    | DispatchState::Stopped
+                                    | DispatchState::Settled
+                            )
+                    })
+                    .map(|active| Arc::clone(&active.dispatch));
+                let Some(dispatch) = dispatch else {
+                    // No turn of rein's to carry over: the next one starts
+                    // fresh. The session's own end settles whatever is left.
+                    drop(record);
+                    self.forget_gone_resume(&handle).await;
+                    continue;
+                };
+                record.take_transport_report(&dispatch.turn_id);
+                drop(record);
+                match self
+                    .retry_with_handoff(&handle, &dispatch, generation, HandoffReason::ResumeGone)
+                    .await
+                {
+                    HandoffRetry::Started => {
+                        // The refused session is worthless now. Its shutdown
+                        // runs apart from this pump: a write may still hold
+                        // the session's lock.
+                        let session = Arc::clone(&session);
+                        tokio::spawn(async move {
+                            let _ = session.lock().await.shutdown().await;
+                        });
+                        return;
+                    }
+                    HandoffRetry::Stopped => {
+                        self.forget_gone_resume(&handle).await;
+                        self.finish_stopped_retry(&handle, generation).await;
+                        return;
+                    }
+                    HandoffRetry::Declined => {
+                        self.forget_gone_resume(&handle).await;
+                        continue;
+                    }
+                }
+            }
             // A native fork that has not confirmed its copy cannot have
             // produced this failure: it never reported a session and never
             // showed real output. A real Claude CLI answers a missing
@@ -23086,7 +23250,12 @@ impl Inner {
                     record.take_transport_report(&dispatch.turn_id);
                     drop(record);
                     match self
-                        .retry_with_handoff(&handle, &dispatch, generation, false)
+                        .retry_with_handoff(
+                            &handle,
+                            &dispatch,
+                            generation,
+                            HandoffReason::NativeOrigin,
+                        )
                         .await
                     {
                         HandoffRetry::Started => {
@@ -23095,26 +23264,7 @@ impl Inner {
                             let _ = session.lock().await.shutdown().await;
                         }
                         HandoffRetry::Stopped => {
-                            // A Stop owns the turn; settle it the way the
-                            // pump's own stream end would, interrupted and
-                            // with no error row, so it never stays working.
-                            let (dead, settled, advance) = {
-                                let mut record = handle.lock().await;
-                                let dead = record.clear_session(generation);
-                                record.pump = None;
-                                let hint = "Send the message again to resume".to_owned();
-                                let turn = record.stream_end_turn(generation, &hint);
-                                let (settled, advance) = self
-                                    .finish_stream_end(&mut record, turn, None, generation)
-                                    .await;
-                                (dead, settled, advance)
-                            };
-                            if let Some(dead) = dead {
-                                let _ = dead.lock().await.shutdown().await;
-                            }
-                            if settled || advance {
-                                self.spawn_advance(handle.clone());
-                            }
+                            self.finish_stopped_retry(&handle, generation).await;
                         }
                         HandoffRetry::Declined => {}
                     }
@@ -23289,6 +23439,12 @@ impl Inner {
                     .session
                     .generation()
                     .is_some_and(|generation| record.handoff_satisfied_by == Some(generation))
+                // A session whose saved history the provider refused names a
+                // conversation that can never be resumed (ADR-200).
+                && !record
+                    .session
+                    .generation()
+                    .is_some_and(|generation| record.history_rejected == Some(generation))
                 && let Some(session_id) = record
                     .live_session()
                     .and_then(|session| session.try_lock().ok())
@@ -24008,6 +24164,18 @@ impl Inner {
                                 // this turn instead of waiting for a stream
                                 // end.
                                 done = true;
+                            } else if record.history_rejected == Some(generation)
+                                && record.session.is_live(&session)
+                            {
+                                // The provider refused this session's saved
+                                // history (ADR-200). It is retired with its
+                                // turn, so the next turn starts a fresh session
+                                // from the handoff instead of prompting the
+                                // same refused history again.
+                                detached = record.clear_session(generation);
+                                record.history_rejected = None;
+                                record.pump = None;
+                                done = true;
                             }
 
                             // A completed turn clears a stale limit unless this
@@ -24187,6 +24355,34 @@ impl Inner {
                                 computed
                             });
                             settled = self.settle_turn_locked(&mut record, &turn_id, end).await;
+                        }
+                    }
+                }
+                // Handled before this match: it never reaches here.
+                HarnessEvent::ResumeGone { .. } => {}
+                HarnessEvent::NativeHistoryRejected { .. } => {
+                    // The provider refused this conversation's saved history,
+                    // and would refuse it on every later turn (ADR-200). The
+                    // native id is dropped now, durably, so neither a restart
+                    // nor the next send resumes it; this session is retired
+                    // once its turn settles, and the next turn starts fresh
+                    // with the thread's history. The turn itself fails as the
+                    // adapter reports it.
+                    if record.session.is_live(&session) {
+                        record.history_rejected = Some(generation);
+                        record.meta.resume_id = None;
+                        record.meta.agent_fingerprint = None;
+                        record.meta.handoff_pending = true;
+                        let switch_generation = record.meta.switch_generation;
+                        if let Err(error) = self
+                            .journal
+                            .fall_back_from_native_resume(&thread_id, switch_generation, false)
+                            .await
+                        {
+                            tracing::warn!(
+                                %error,
+                                "could not record a rejected native history"
+                            );
                         }
                     }
                 }
@@ -24456,7 +24652,7 @@ impl Inner {
             // The retry arms a fresh session for the same turn; `spawn_session`
             // delivers the handoff-built prompt.
             match self
-                .retry_with_handoff(&handle, &retry, generation, false)
+                .retry_with_handoff(&handle, &retry, generation, HandoffReason::NativeOrigin)
                 .await
             {
                 HandoffRetry::Started => {}
@@ -24568,6 +24764,31 @@ impl Inner {
         (settled, record.active.is_some())
     }
 
+    /// Settles a turn a Stop took inside a handoff retry's recovery window.
+    ///
+    /// It ends the way the pump's own stream end would, interrupted and with no
+    /// error row, so it never stays working; the session that failed is
+    /// detached and shut down.
+    async fn finish_stopped_retry(self: &Arc<Self>, handle: &ThreadHandle, generation: u64) {
+        let (dead, settled, advance) = {
+            let mut record = handle.lock().await;
+            let dead = record.clear_session(generation);
+            record.pump = None;
+            let hint = "Send the message again to resume".to_owned();
+            let turn = record.stream_end_turn(generation, &hint);
+            let (settled, advance) = self
+                .finish_stream_end(&mut record, turn, None, generation)
+                .await;
+            (dead, settled, advance)
+        };
+        if let Some(dead) = dead {
+            let _ = dead.lock().await.shutdown().await;
+        }
+        if settled || advance {
+            self.spawn_advance(handle.clone());
+        }
+    }
+
     /// Clears a dead imported resume and retries its turn with the handoff.
     ///
     /// [`HandoffRetry::Declined`] when the turn is no longer the active one, or
@@ -24576,17 +24797,19 @@ impl Inner {
     /// interrupted instead. The cleared id is persisted before the retry, so a
     /// daemon restart cannot try the dead session again.
     ///
-    /// `resume_unconfirmed` also falls back when the resume itself answered but
-    /// its reply named no mode catalogue. Starting fresh from the handoff is
-    /// what makes that a recoverable refusal rather than a thread that fails
-    /// every later send on the same resume; the new session applies and checks
-    /// the requested mode, so the grant still fails closed.
+    /// [`HandoffReason::ResumeUnconfirmed`] also falls back when the resume
+    /// itself answered but its reply named no mode catalogue. Starting fresh
+    /// from the handoff is what makes that a recoverable refusal rather than a
+    /// thread that fails every later send on the same resume; the new session
+    /// applies and checks the requested mode, so the grant still fails closed.
+    /// [`HandoffReason::ResumeGone`] falls back on any thread whose harness
+    /// said the conversation is gone, and tells the person so (ADR-200).
     async fn retry_with_handoff(
         self: &Arc<Self>,
         handle: &ThreadHandle,
         turn: &Arc<TurnDispatch>,
         generation: u64,
-        resume_unconfirmed: bool,
+        reason: HandoffReason,
     ) -> HandoffRetry {
         let mut fell_back = false;
         let (thread_id, switch_generation) = {
@@ -24604,7 +24827,7 @@ impl Inner {
                 record.meta.pending_rewind,
                 Some(rein_protocol::PendingRewind::Native { .. })
             );
-            let applies = resume_unconfirmed || rewinding || record.native_origin_pending();
+            let applies = reason.always_applies() || rewinding || record.native_origin_pending();
             if !applies {
                 return HandoffRetry::Declined;
             }
@@ -24664,6 +24887,9 @@ impl Inner {
             // boundary. Say so wherever the person is, and keep the news in the
             // journal so a client that reloads still folds it.
             self.publish_rewind_fallback(&thread_id).await;
+        }
+        if reason == HandoffReason::ResumeGone {
+            self.publish_resume_gone(&thread_id).await;
         }
         // The next claim builds the one handoff for this prompt. Doing it here
         // too would wrap a prompt the claim is already wrapping: the delivery
@@ -27235,6 +27461,7 @@ fn steer_failure(error: rein_harness::HarnessError) -> SteerFailure {
         | HarnessError::Protocol { .. }
         | HarnessError::Unsupported { .. }
         | HarnessError::ResumeUnconfirmed { .. }
+        | HarnessError::ResumeGone { .. }
         | HarnessError::Deferred { .. }
         | HarnessError::NotSent { .. } => SteerFailure::Declined,
         HarnessError::Transport { .. } | HarnessError::RateLimited { .. } => {
