@@ -60,19 +60,39 @@ function storageError(kind: string): Error {
 export const THREAD_CACHE_DB = "rein-thread-cache";
 const DB_VERSION = 1;
 
+/** Whether a storage call failed because its connection is closed. */
+function isClosedConnection(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { name?: unknown }).name === "InvalidStateError"
+  );
+}
+
 /**
  * A backend over IndexedDB, or null where there is none (a locked-down
  * webview, a private window that refuses storage). Opening is lazy and
  * shared; a database that fails to open makes every call fail, which the
  * cache treats as "nothing saved".
+ *
+ * The browser can close the connection itself (site data cleared, storage
+ * pressure, a WebView backgrounded on a phone): every later transaction then
+ * throws `InvalidStateError`. The connection is dropped when that happens,
+ * and a call that meets a closed one opens it again, once. If that fails
+ * too, the store carries on in memory for the rest of the page's life
+ * instead of failing every call. A newer version opened by another tab
+ * closes this connection, so it never blocks that tab's upgrade.
  */
 export function indexedDbBackend(
   factory: IDBFactory | undefined = typeof indexedDB === "undefined" ? undefined : indexedDB,
 ): CacheBackend | null {
   if (!factory) return null;
   let opening: Promise<IDBDatabase> | null = null;
+  /** Where calls go once IndexedDB could not be reopened. */
+  let fallback: CacheBackend | null = null;
   const database = (): Promise<IDBDatabase> => {
-    opening ??= new Promise<IDBDatabase>((resolve, reject) => {
+    if (opening) return opening;
+    const attempt: Promise<IDBDatabase> = new Promise<IDBDatabase>((resolve, reject) => {
       try {
         const request = factory.open(THREAD_CACHE_DB, DB_VERSION);
         request.onupgradeneeded = () => {
@@ -83,7 +103,19 @@ export function indexedDbBackend(
             }
           }
         };
-        request.onsuccess = () => resolve(request.result);
+        request.onsuccess = () => {
+          const db = request.result;
+          // Closed by the browser: the next call opens a new connection.
+          db.onclose = () => {
+            if (opening === attempt) opening = null;
+          };
+          // Another tab is upgrading or deleting the database: let it.
+          db.onversionchange = () => {
+            db.close();
+            if (opening === attempt) opening = null;
+          };
+          resolve(db);
+        };
         request.onerror = () => reject(request.error ?? storageError("open"));
         request.onblocked = () => reject(storageError("blocked"));
       } catch (error) {
@@ -91,19 +123,21 @@ export function indexedDbBackend(
       }
     }).catch((error: unknown) => {
       // A later call may try again (another tab may have finished an upgrade).
-      opening = null;
+      if (opening === attempt) opening = null;
       throw error;
     });
-    return opening;
+    opening = attempt;
+    return attempt;
   };
 
-  const run = async <T>(
+  const transact = <T>(
+    db: IDBDatabase,
     store: CacheStoreName,
     mode: IDBTransactionMode,
     work: (objects: IDBObjectStore) => IDBRequest,
-  ): Promise<T> => {
-    const db = await database();
-    return new Promise<T>((resolve, reject) => {
+  ): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      // Throws `InvalidStateError` on a connection the browser closed.
       const transaction = db.transaction(store, mode);
       let result: T;
       const request = work(transaction.objectStore(store));
@@ -115,18 +149,61 @@ export function indexedDbBackend(
       transaction.onerror = () => reject(transaction.error ?? storageError("transaction"));
       transaction.onabort = () => reject(transaction.error ?? storageError("abort"));
     });
+
+  const run = async <T>(
+    store: CacheStoreName,
+    mode: IDBTransactionMode,
+    work: (objects: IDBObjectStore) => IDBRequest,
+    inMemory: (memory: CacheBackend) => Promise<T>,
+  ): Promise<T> => {
+    if (fallback) return inMemory(fallback);
+    const pending = database();
+    const db = await pending;
+    try {
+      return await transact<T>(db, store, mode, work);
+    } catch (error) {
+      if (!isClosedConnection(error)) throw error;
+      // The connection was closed under us: open a new one, once.
+      if (opening === pending) opening = null;
+      try {
+        return await transact<T>(await database(), store, mode, work);
+      } catch {
+        fallback ??= memoryBackend();
+        return inMemory(fallback);
+      }
+    }
   };
 
   return {
     get: <T extends CacheRow>(store: CacheStoreName, key: string) =>
-      run<T | undefined>(store, "readonly", (objects) => objects.get(key)),
+      run<T | undefined>(
+        store,
+        "readonly",
+        (objects) => objects.get(key),
+        (memory) => memory.get<T>(store, key),
+      ),
     getAll: <T extends CacheRow>(store: CacheStoreName) =>
-      run<T[]>(store, "readonly", (objects) => objects.getAll()),
+      run<T[]>(
+        store,
+        "readonly",
+        (objects) => objects.getAll(),
+        (memory) => memory.getAll<T>(store),
+      ),
     put: async <T extends CacheRow>(store: CacheStoreName, row: T) => {
-      await run(store, "readwrite", (objects) => objects.put(row));
+      await run(
+        store,
+        "readwrite",
+        (objects) => objects.put(row),
+        (memory) => memory.put(store, row),
+      );
     },
     delete: async (store, key) => {
-      await run(store, "readwrite", (objects) => objects.delete(key));
+      await run(
+        store,
+        "readwrite",
+        (objects) => objects.delete(key),
+        (memory) => memory.delete(store, key),
+      );
     },
   };
 }
