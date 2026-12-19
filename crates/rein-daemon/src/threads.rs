@@ -31271,6 +31271,74 @@ mod tests {
         assert_eq!(status, TurnStatus::Failed);
     }
 
+    /// A harness notice (Antigravity's stream-json fallback, ADR-199) is its
+    /// own row and never raises a failure on the turn it lands in; an error
+    /// in the same place does. Both are checked so the assertion is known to
+    /// see a raised failure.
+    #[tokio::test]
+    async fn a_harness_notice_is_a_row_that_never_fails_the_turn() {
+        for (event, raises) in [
+            (
+                HarnessEvent::Notice {
+                    message: "running on the limited transport".into(),
+                },
+                false,
+            ),
+            (
+                HarnessEvent::Error {
+                    message: "running on the limited transport".into(),
+                    retryable: false,
+                },
+                true,
+            ),
+        ] {
+            let workspace = tempfile::tempdir().expect("tempdir");
+            let harness = FakeHarness::with_events(vec![
+                event,
+                HarnessEvent::TextDelta {
+                    text: "Done.".into(),
+                },
+                HarnessEvent::TurnCompleted {
+                    status: TurnStatus::Completed,
+                    usage: Usage::default(),
+                },
+            ]);
+            let host = HostId::new("host_test");
+            let manager = open_test_manager(harness, host.clone()).await;
+            let mut events = manager.subscribe();
+            manager
+                .create_thread(new_thread(host, workspace.path(), "first"))
+                .await
+                .expect("create");
+            let mut row = None;
+            let mut failure_shown = false;
+            let status = loop {
+                let wire = next_event(&mut events).await;
+                match wire.event {
+                    Event::Error {
+                        message,
+                        hint,
+                        retryable,
+                        ..
+                    } => row = Some((message, hint, retryable)),
+                    Event::ThreadUpserted(summary) => {
+                        failure_shown |= summary.agent_state == AgentState::Error;
+                    }
+                    Event::TurnCompleted { status, .. } => break status,
+                    _ => {}
+                }
+            };
+            assert_eq!(status, TurnStatus::Completed);
+            let (message, hint, retryable) = row.expect("the row is shown");
+            assert_eq!(message, "running on the limited transport");
+            assert!(!retryable);
+            assert_eq!(failure_shown, raises, "raises a failure: {raises}");
+            if !raises {
+                assert_eq!(hint, None, "a notice asks nothing of the person");
+            }
+        }
+    }
+
     /// A model change supersedes a startup that is still booting the old model.
     #[tokio::test]
     async fn a_model_change_supersedes_a_startup_in_flight() {
