@@ -14981,6 +14981,77 @@ rein does not show OpenCode forms yet.
 - rein's MCP hub already answered any notification, `notifications/roots/list_changed` included,
   with `202`; a test now holds it to that (t3code #36439).
 
+## ADR-200: A saved native conversation that is gone continues on a fresh session
+
+**Status:** Accepted (2026-12-19). Widens ADR-045's handoff fallback from imported and forked threads
+to every thread. Ports t3code #37610, #19637, #6671, #15389, #36643 and #44172.
+
+**Problem.** rein resumes a thread's native conversation whenever its session starts again, and the
+idle reaper makes that routine. When the harness no longer had that conversation (Claude Code's
+transcript cleanup or another `CLAUDE_CONFIG_DIR`, a deleted Codex rollout or another `CODEX_HOME`, an
+agy upgrade or profile reset, a deleted OpenCode session), only an imported or forked thread, a
+pending native rewind or an unconfirmed resume fell back to a handoff. Every other thread kept
+`resume_id`, so the turn failed and so did every later send, on the same dead id, until the person
+found "send fresh". Since ADR-199 this includes an ordinary Antigravity thread whose `session/load`
+fails. A Claude CLI stopped between `system/init` and saving the first prompt (a daemon restart)
+left a metadata-only transcript that can never be resumed. A Codex thread archived outside rein and
+a Codex thread whose encrypted history the provider rejects on every turn were also stuck.
+
+**Decision.**
+
+1. **One typed signal, raised only on the harness's exact word.** `HarnessError::ResumeGone` for a
+   start that fails, `HarnessEvent::ResumeGone` for an adapter that learns it after `start_session`
+   returned (Claude). It is never raised for a timeout, a closed transport or any other failure: the
+   conversation may still be there.
+   - Claude Code: `No conversation found with session ID` on stderr when the CLI exits having written
+     nothing on stdout (the supervisor waits up to 500 ms for stderr to drain), or as the start of a
+     failed result's `errors[]` entry. The event goes out ahead of the exit or the failed
+     completion it explains.
+   - Claude Code, before the spawn: the transcript `<config>/projects/*/<id>.jsonl` exists, in every
+     project folder it is found in, and holds no `user` or `assistant` line. `<config>` is the
+     session's `CLAUDE_CONFIG_DIR`, the daemon's, then `~/.claude`. A missing file is left to the CLI,
+     and an unreadable one is never treated as empty.
+   - Codex: the `thread/resume` (or `thread/fork`) error names "no rollout found". An error that says
+     the session is archived (`session <id> is archived`, `codex unarchive`) gets one
+     `thread/unarchive` and one more open; a failed unarchive returns the original refusal.
+   - ACP (Antigravity and generic agents): a JSON-RPC error answer to `session/load` or
+     `session/resume`, except `-32000` (authentication required).
+   - OpenCode: `404` from `GET /api/session/{id}`.
+2. **The daemon treats it like a spent native origin.** At start, `fall_back_to_handoff` takes a
+   `HandoffReason` (`NativeOrigin`, `ResumeUnconfirmed`, `ResumeGone`); the last two apply on any
+   thread. In the pump, `HarnessEvent::ResumeGone` retries the active turn at once (unless a Stop
+   took it or it is a provider-started turn) and shuts the refused session down, so the failed
+   completion or exit behind it is never applied. Either way `retry_with_handoff` clears
+   `resume_id` and the fingerprint, sets `handoff_pending`, spends any import or fork origin,
+   persists that before the retry, and runs the same turn once on a fresh session whose prompt
+   carries the handoff. When no retry can run (a Stop won the race, no turn of rein's), the dead id
+   is still dropped durably, so the next send starts fresh instead of failing the same way.
+3. **The person is told, quietly.** A successful retry journals one `Event::Error` row with no hint
+   and `retryable: false`, the same shape ADR-199 uses for notices: "The agent no longer had this
+   thread's saved conversation, so rein continued in a new session with the conversation so far."
+   The turn keeps its own outcome. No protocol change.
+4. **A rejected history retires its session.** Codex reports `invalid_encrypted_content` (as the
+   error's code, its error info or details, or inside the provider message) as
+   `HarnessEvent::NativeHistoryRejected` ahead of the failure, whose row now says to send again for
+   a fresh session. The daemon clears `resume_id` durably, sets `handoff_pending`, stops adopting the
+   live session's id, and detaches that session when its turn settles. The turn is not retried:
+   it reached the provider, and t3code also recovers on the next send.
+
+**Consequences.**
+
+- A fresh session costs the prompt cache and any native state the old conversation held (tool
+  history, compaction); the handoff carries the visible conversation within `REIN_HANDOFF_BYTES`.
+- Matching is deliberately narrow. A harness that words its refusal differently still fails the
+  ordinary way, with the stored id kept; widening the match needs the provider's real text.
+- An ACP agent that answers a transient failure of `session/load` with an RPC error loses its
+  native conversation. The ACP spec gives no code for "session not found", and t3code #54810 treats
+  every load failure this way.
+- agy's stream-json transport (`--conversation <id>`, used only without ACP) is not classified; a
+  dead id there still fails the ordinary way.
+- An imported thread whose native resume was already spent and whose CLI now reports the
+  conversation gone also hands off, from the journaled messages, which include the turns made in
+  rein. A death without that evidence keeps the stored id, as before.
+
 ## ADR-202: An agent ledger ends what a crashed daemon left running
 
 **Status:** accepted · 2026-12-18
