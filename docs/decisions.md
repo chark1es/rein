@@ -15072,6 +15072,77 @@ a Codex thread whose encrypted history the provider rejects on every turn were a
   conversation gone also hands off, from the journaled messages, which include the turns made in
   rein. A death without that evidence keeps the stored id, as before.
 
+## ADR-201: A turn whose provider goes silent fails, and provider retries are shown, not failed
+
+**Status:** Accepted (2026-12-19). Ports t3code #33152, #29208, #37728, #41238, #48013, #30377,
+#39395 and #45928. Uses the force stop of ADR-140; leaves Stop, Steer and Queue (ADR-182/183) as
+they are.
+
+**Problem.** Nothing ended a turn whose provider stopped answering. A gateway (CLIProxyAPI in the
+t3code reports) can hold a Claude request open so the CLI's own timeout never fires; Codex reports
+`Reconnecting… 2/5` and can then go silent for good; `agy acp` can leave `session/prompt`
+unanswered after its last output. The thread stayed Working until someone pressed Stop, its queue
+never moved, and a parent thread, schedule or workflow waiting on it waited forever. Retry notices
+were dropped (Claude's `system/api_retry`, Codex's `willRetry`, OpenCode's retry status), so the
+person could not tell a retry from a hang.
+
+**Decision.**
+
+1. **Two new harness events.** `HarnessEvent::ProviderRetry { message, attempt, max_attempts,
+   delay_ms }` for a retry the provider runs by itself: Claude `system/api_retry` (attempt, max
+   retries, delay, HTTP status and error name), Codex `error` with `willRetry: true` (the `n/m` count
+   read from its message; still never a usage limit or a failure row), OpenCode
+   `session.retry.scheduled` (OpenCode counts the first request as attempt 1, so its retry number
+   is one less; the delay is `at` minus now) and the legacy `session.status` of type `retry`.
+   `HarnessEvent::Progress` is proof of life for reasoning, which no adapter shows: Claude
+   `thinking_delta`, Codex reasoning and plan deltas, OpenCode reasoning and compaction deltas and
+   ACP `agent_thought_chunk`, at most one every 5 s per session (`PROGRESS_INTERVAL`).
+2. **One request window per running turn, read by the manager tick.** It is a plain value on the
+   active turn (`RequestWindow`), not a timer task, so nothing outlives the turn (t3code #41238).
+   It opens on the first tick that sees the turn's prompt on the wire and restarts on every event
+   from the provider except those that do not describe the running request: a steer receipt (a
+   steer must not reset it, t3code #45928), advertised commands, a controls change, a predicted
+   prompt and background-work reports. A retry restarts it with the announced delay added and is
+   kept as the failure's text until any other sign of life clears it. The window is held (and
+   restarts when the hold ends) while a tool call runs, an approval or secret card waits, one of
+   the provider's own subagents runs, a Stop or force stop is in flight, a usage limit pauses the
+   thread, or the prompt is not on the wire yet. Holding during tools is what keeps a long build
+   from being killed: t3code scopes its Claude timer to the request window for the same reason.
+3. **Sleep is not silence.** The window uses the manager's monotonic clock. A tick that comes more
+   than 10 s later than the tick interval, by the monotonic or the wall clock, restarts the window:
+   Windows' monotonic clock runs on through suspend, Linux's and macOS's wall clock does (t3code
+   #39395). A daemon too busy to tick for 10 s only delays the watchdog.
+4. **On expiry the turn fails, once.** The tick marks the turn stalled, and a task ends it through
+   `force_stop_agent`: interrupt, wait the force-stop grace, then end the agent's verified process
+   tree; the session is retired and the next queued message runs on a fresh one (the queue is not
+   held, unlike a person's Stop). Settlement reads `Failed` with the stall's message and
+   `retryable: false` whatever the provider reported for the interrupt or the process end (a held
+   transport report is dropped: that end was rein's), so a parent, schedule or workflow hears a
+   failure. When the force stop could not end anything (no process rein may signal), the task
+   settles the turn itself. The message is the retry's words plus "Then nothing came back for 15
+   minutes, so rein stopped the turn", or "<Harness> sent nothing for 15 minutes … The provider or
+   a gateway may not be responding."
+5. **Shown while it lasts.** `ThreadSummary.provider_retry` (optional, absent on older daemons)
+   carries the retry while it is the provider's last word; the turn's live line reads "Retrying
+   (2/5)", "Retrying (attempt 3)" or "Retrying", with the provider's message as its tooltip.
+6. **A setting.** The window is 15 minutes; `REIN_TURN_STALL_MINUTES` changes it and `0` turns the
+   watchdog off.
+
+**Consequences.**
+
+- A provider that legitimately says nothing for 15 minutes with no tool running is stopped. None is
+  known: reasoning counts as speech, and t3code found none in practice.
+- A turn whose tool call never reports its end keeps the window held, so it can still hang; t3code
+  closes such calls elsewhere.
+- OpenCode's 45 s silent-stream reconnect (ADR-198) and ACP's own end-of-turn handling are
+  unchanged and act first; the watchdog only sees what they leave running, and a turn they
+  settled is no longer active, so it is never handled twice.
+- Not ported: t3code #44294 (an Antigravity turn whose reply had finished completes instead of
+  failing). It reads agy's step database, which rein does not open; such a turn now fails after the
+  window with the generic message. A separate boot timeout (t3code's 5 minutes for a Claude CLI
+  that never answers its first prompt) is also not ported: a session still starting has no prompt
+  on the wire, so the window does not open for it.
+
 ## ADR-202: An agent ledger ends what a crashed daemon left running
 
 **Status:** accepted · 2026-12-18

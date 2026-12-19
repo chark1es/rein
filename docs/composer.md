@@ -234,6 +234,16 @@ Cmd/Ctrl+Enter uses the other action. Add Shift when Enter inserts a new line.
 - **Stop** shows **Stopping…** and holds the queue. If the agent still hasn't answered
   after ten seconds, **Force stop** ends its process. You can leave the queue on hold
   and return later.
+- **A silent agent ends on its own.** When the agent says nothing at all for 15 minutes
+  while no tool runs, no approval or question waits for you and none of its subagents
+  works, rein stops the turn as Stop and Force stop would and marks it failed with the
+  reason, so the queue moves on (it is not held) and a parent thread, scheduled task or
+  workflow hears it. Reasoning you don't see counts as the agent talking, and a computer
+  that slept doesn't count as silence. When the provider retries a failed request by
+  itself, the turn shows **Retrying (2/10)**, or just **Retrying** when the provider gives
+  no count, until the agent answers again; a retry followed by 15 minutes of silence
+  fails with the provider's own words. `REIN_TURN_STALL_MINUTES` on the computer changes
+  the wait; `0` turns it off (ADR-201).
 - **Send now** starts the selected message and resumes a held queue when idle. While
   working it steers when possible. If the agent is still starting or the message has
   its own permission limit, **Move to front** makes it next instead.
