@@ -86,6 +86,16 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A big paste into a busy terminal no longer freezes the connection.** Terminal input now waits
+  in a queue per terminal, so a program that is not reading (a running install, a hung command) can
+  no longer stall every thread and terminal on that connection. Past 1 MiB of waiting input, more
+  is refused until the program catches up. Terminals also start clean: they no longer inherit the
+  tmux, screen or zellij session `reind` was started from, or rein's pairing secret (agents don't
+  either), and an AppImage install no longer leaks its bundled libraries into agents and
+  terminals. fish no longer waits 10 seconds at startup, a shell that exits while a background job
+  is still running reports its exit right away, macOS terminals start bash and zsh as login shells
+  with a UTF-8 locale, Windows PowerShell and Command Prompt use UTF-8, and quitting rein closes all
+  terminals at once. See [docs/terminal.md](docs/terminal.md) (ADR-206).
 - **OpenCode turns survive a dropped event stream and no longer end early.** When OpenCode's event
   stream drops, rein reconnects quietly instead of marking the turn failed. It then catches up with
   what it missed: a turn that finished during the gap ends completed, failed or stopped, as OpenCode
