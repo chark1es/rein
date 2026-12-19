@@ -56,6 +56,7 @@ import {
   isHostedWeb,
   otherRelayApp,
 } from "@/lib/platform/hosted";
+import { noteHandOff } from "@/lib/platform/otaSafeApply";
 import {
   type ConnectPairingPayload,
   connectPairingExpired,
@@ -1861,6 +1862,8 @@ export async function signIn(provider: string): Promise<void> {
       // The `rein://callback` deep link finishes the sign-in; until it lands
       // the form stays usable, so an abandoned browser tab never locks it.
       try {
+        // The return from the browser must not switch interfaces (`otaSafeApply.ts`).
+        noteHandOff();
         await tauriInvoke("plugin:opener|open_url", { url: start.authorize_url });
         // Unless the callback already landed or a newer attempt took over.
         const now = remoteStore.getState();

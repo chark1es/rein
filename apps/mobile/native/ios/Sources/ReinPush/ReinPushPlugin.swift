@@ -22,6 +22,8 @@ class ReinPushPlugin: Plugin {
   override public func load(webview: WKWebView) {
     ReinPushCenter.shared.attach(webView: webview)
     ReinPushCenter.shared.install()
+    // Memory warnings and the short-trip grace (`ReinAppLife.swift`).
+    ReinAppLife.shared.attach(webView: webview)
   }
 
   @objc public func pushStatus(_ invoke: Invoke) {

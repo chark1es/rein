@@ -182,6 +182,16 @@ impl rein_harness::agent_process::Ledger for AgentLedger {
     }
 }
 
+impl rein_mcp::upstream::stdio::ProcessLedger for AgentLedger {
+    fn record(&self, pid: u32, marker: &str) -> Option<u64> {
+        rein_harness::agent_process::Ledger::record(self, pid, marker)
+    }
+
+    fn remove(&self, key: u64) {
+        rein_harness::agent_process::Ledger::remove(self, key);
+    }
+}
+
 /// Ends what earlier daemon runs left running, then starts this run's ledger
 /// and hands it to the agent launcher. Call once, holding the data folder's
 /// lock, before any thread is restored.
@@ -199,9 +209,13 @@ pub(crate) fn start(data_dir: &Path) {
             "ended agents a previous daemon left running"
         );
     }
-    let ledger = AgentLedger::new(data_dir, Process { pid: me, start });
-    if !rein_harness::agent_process::set_ledger(std::sync::Arc::new(ledger)) {
+    let ledger = std::sync::Arc::new(AgentLedger::new(data_dir, Process { pid: me, start }));
+    if !rein_harness::agent_process::set_ledger(ledger.clone()) {
         tracing::debug!("an agent ledger was already installed");
+    }
+    // The hub's stdio MCP servers are recorded the same way (ADR-224).
+    if !rein_mcp::upstream::stdio::set_process_ledger(ledger) {
+        tracing::debug!("an MCP server ledger was already installed");
     }
 }
 

@@ -1331,6 +1331,21 @@ mod tests {
             .collect()
     }
 
+    /// The launches once at least `count` fake agy processes have logged
+    /// theirs. A spawned child logs its launch on its own schedule, so a
+    /// test that has only seen the session open must wait for it.
+    #[cfg(unix)]
+    async fn launches_once(dir: &Path, count: usize) -> Vec<String> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let seen = launches(dir);
+            if seen.len() >= count || tokio::time::Instant::now() >= deadline {
+                return seen;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// A signed-out agy answers `initialize` with an error. Auto must show
     /// that error, not hide it behind a weaker stream-json session.
     #[cfg(unix)]
@@ -1404,7 +1419,15 @@ exit 0"#,
             matches!(second, HarnessEvent::ControlsChanged),
             "{second:?}"
         );
-        assert_eq!(launches(dir.path()).len(), 2, "ACP, then stream-json");
+        // The notice and controls are queued in memory when the session
+        // opens, so they can arrive before the stream-json child has run its
+        // first line and logged its launch. Wait for that line, not a race.
+        let launched = launches_once(dir.path(), 2).await;
+        assert_eq!(
+            launched,
+            vec!["acp", "--input-format"],
+            "ACP, then stream-json"
+        );
         session.shutdown().await.expect("shutdown");
     }
 

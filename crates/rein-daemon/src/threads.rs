@@ -125,6 +125,13 @@ pub trait McpSessionProvider: Send + Sync {
         0
     }
 
+    /// Keeps a thread's tool tokens alive: it is starting a turn, so its
+    /// harness process is alive even if it has not used a tool for a while
+    /// (ADR-224). The default does nothing.
+    fn touch_thread(&self, thread_id: &ThreadId) {
+        let _ = thread_id;
+    }
+
     /// The MCP App a finished tool call rendered (ADR-149): the hub ran the
     /// call for this thread and the tool declares a `ui://` view. Each call
     /// is handed out once. The default has no hub and no apps.
@@ -21530,6 +21537,10 @@ impl Inner {
                 self.recover_delivery(&handle, &dispatch).await;
                 return;
             }
+            // The session's tools must outlive a quiet day (ADR-224).
+            if let Some(mcp) = self.mcp.get() {
+                mcp.touch_thread(&record.meta.thread_id);
+            }
             // Memory reads its own store, after this lock is released; the
             // request is built here so it names the session it was read for.
             let memory_request = if self.memory.get().is_none() {
@@ -29441,6 +29452,42 @@ mod tests {
                 token: format!("tok-{}", thread_id.as_str()),
             })
         }
+    }
+
+    /// Like [`FixedMcp`], and records each thread whose tokens a turn kept
+    /// alive.
+    #[derive(Default)]
+    struct TouchMcp(std::sync::Mutex<Vec<ThreadId>>);
+
+    impl McpSessionProvider for TouchMcp {
+        fn prepare(&self, harness: HarnessKind, thread_id: &ThreadId) -> Option<McpSession> {
+            FixedMcp.prepare(harness, thread_id)
+        }
+
+        fn touch_thread(&self, thread_id: &ThreadId) {
+            self.0.lock().unwrap().push(thread_id.clone());
+        }
+    }
+
+    /// ADR-224: a session's MCP token was minted once and expired a day
+    /// later even while its agent kept working. Each turn it is handed now
+    /// keeps it alive.
+    #[tokio::test]
+    async fn a_delivered_turn_keeps_its_threads_mcp_token_alive() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (harness, _injections) = FakeHarness::new().with_mcp_injection();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mcp = Arc::new(TouchMcp::default());
+        manager.set_mcp_provider(Arc::clone(&mcp) as Arc<dyn McpSessionProvider>);
+        let mut events = manager.subscribe();
+
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .expect("create");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        assert_eq!(*mcp.0.lock().unwrap(), vec![created.thread_id.clone()]);
     }
 
     /// Hands out an MCP App for a finished `mcp__rein__chart__show` call and

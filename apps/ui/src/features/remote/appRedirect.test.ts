@@ -77,6 +77,11 @@ vi.mock("./connect", async (original) => ({
 }));
 
 import {
+  OTA_APPLY_AWAY_MS,
+  resetSafeApplyForTests,
+  watchSafeApply,
+} from "@/lib/platform/otaSafeApply";
+import {
   getRemoteState,
   initializeRemote,
   remoteStore,
@@ -216,6 +221,47 @@ describe.each(["phone", "desktop"] as const)("%s sign-in redirect", (kind) => {
     // The form stays usable while the browser is open.
     expect(getRemoteState().phase).toBe("signed_out");
     expect(getRemoteState().busy).toBeNull();
+  });
+
+  it("never switches interfaces on the return from the sign-in browser (WP39)", async () => {
+    relay.allowed = ["rein://callback"];
+    resetSafeApplyForTests();
+    const page = Object.assign(new EventTarget(), {
+      visibilityState: "visible" as DocumentVisibilityState,
+      activeElement: null,
+    });
+    let clock = 0;
+    let applied = 0;
+    const stop = watchSafeApply({
+      document: page as unknown as Document,
+      apply: () => {
+        applied += 1;
+      },
+      now: () => clock,
+      schedule: (run) => {
+        run();
+        return () => undefined;
+      },
+    });
+    const away = () => {
+      page.visibilityState = "hidden";
+      page.dispatchEvent(new Event("visibilitychange"));
+      clock += OTA_APPLY_AWAY_MS;
+      page.visibilityState = "visible";
+      page.dispatchEvent(new Event("visibilitychange"));
+    };
+    try {
+      await signIn("orbit");
+      expect(opened).toEqual(["https://id.example/authorize"]);
+      away();
+      expect(applied).toBe(0);
+      // Only that return: a later one applies.
+      away();
+      expect(applied).toBe(1);
+    } finally {
+      stop();
+      resetSafeApplyForTests();
+    }
   });
 
   it("never falls back to another redirect when the relay refuses it", async () => {
