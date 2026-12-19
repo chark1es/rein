@@ -956,7 +956,10 @@ impl Inner {
                 if scheduled {
                     record.view.state = SubagentState::Scheduled;
                     record.view.agent_state = AgentState::Scheduled;
-                } else if continuation.as_ref().is_some_and(|(_, continues)| *continues) {
+                } else if continuation
+                    .as_ref()
+                    .is_some_and(|(_, continues)| *continues)
+                {
                     // rein continues the child's turn (an update restarted
                     // the daemon, say): the run goes on through it, and its
                     // end reaches the parent as usual (ADR-225).
@@ -2317,7 +2320,9 @@ fn wake_message(views: &[SubagentView]) -> String {
     let mut remaining = WAKE_INLINE_BYTES;
     let head = match views.len() {
         1 => "[rein] A subagent you started finished while this thread was idle.".to_owned(),
-        count => format!("[rein] {count} subagents you started finished while this thread was idle."),
+        count => {
+            format!("[rein] {count} subagents you started finished while this thread was idle.")
+        }
     };
     let mut parts = vec![head];
     for view in views {
@@ -2778,9 +2783,22 @@ mod tests {
 
     #[test]
     fn a_wake_names_each_child_and_inlines_what_fits() {
-        let one = wake_message(&[finished("sa_1", SubagentState::Completed, "all green", None)]);
-        assert!(one.starts_with("[rein] A subagent you started finished"), "{one}");
-        assert!(one.contains("Subagent sa_1 (Review the diff) in child thread th_sa_1 [completed]:\nall green"), "{one}");
+        let one = wake_message(&[finished(
+            "sa_1",
+            SubagentState::Completed,
+            "all green",
+            None,
+        )]);
+        assert!(
+            one.starts_with("[rein] A subagent you started finished"),
+            "{one}"
+        );
+        assert!(
+            one.contains(
+                "Subagent sa_1 (Review the diff) in child thread th_sa_1 [completed]:\nall green"
+            ),
+            "{one}"
+        );
 
         let long = "x".repeat(WAKE_INLINE_BYTES);
         let two = wake_message(&[

@@ -692,7 +692,10 @@ fn views_result(views: &[SubagentView]) -> CallToolResult {
 
 fn result_view(view: &SubagentView, offset: usize) -> CallToolResult {
     // As T3 Code's wait: a timed-out wait says so, and the child keeps going.
-    let page = view.result.as_ref().map(|result| page_of(&result.text, offset));
+    let page = view
+        .result
+        .as_ref()
+        .map(|result| page_of(&result.text, offset));
     let mut paged = view.clone();
     if let (Some(result), Some(page)) = (paged.result.as_mut(), page.as_ref()) {
         result.text = page.text.to_owned();
@@ -892,7 +895,10 @@ mod tests {
         for _ in 0..6 {
             let result = result_view(&view, offset);
             let structured = result.structured_content.clone().expect("structured");
-            let page = structured["result"]["text"].as_str().expect("page").to_owned();
+            let page = structured["result"]["text"]
+                .as_str()
+                .expect("page")
+                .to_owned();
             let size = serde_json::to_vec(&structured).unwrap().len() + result.text_bytes();
             assert!(
                 size <= rein_mcp::hub::PROVIDER_MAX_OUTPUT_BYTES,

@@ -2035,7 +2035,10 @@ async fn wake_messages(daemon: &TestDaemon, parent: &ThreadId) -> Vec<String> {
 async fn until_idle(daemon: &TestDaemon, thread: &ThreadId) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while daemon.manager.turn_in_flight(thread).await {
-        assert!(tokio::time::Instant::now() < deadline, "{thread} never went idle");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{thread} never went idle"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -2076,7 +2079,11 @@ async fn a_finished_subagent_wakes_its_idle_parent_once() {
     // The wake started a parent turn, and nothing wakes it a second time.
     until_idle(&daemon, &parent).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert_eq!(wake_messages(&daemon, &parent).await.len(), 1, "one wake per result");
+    assert_eq!(
+        wake_messages(&daemon, &parent).await.len(),
+        1,
+        "one wake per result"
+    );
     let stored = daemon.subagents.get(&id).await.expect("record");
     assert_eq!(stored.state, SubagentState::Completed);
     daemon.stop().await;
@@ -2093,7 +2100,10 @@ async fn a_result_read_inside_the_parents_turn_does_not_wake_it() {
     catalog.register(Arc::new(FakeHarness::new().with_kind(HarnessKind::Codex)));
     let daemon = boot_with_catalog(Arc::new(catalog)).await;
     let parent = create_parent(&daemon, repo.path()).await;
-    assert!(daemon.manager.turn_in_flight(&parent).await, "the parent works");
+    assert!(
+        daemon.manager.turn_in_flight(&parent).await,
+        "the parent works"
+    );
     let hub = HubClient::new(&daemon, &parent);
     let id = subagent_id(
         &hub.spawn(json!({"task": "reply with pong", "harness": "codex"}))
@@ -2105,7 +2115,10 @@ async fn a_result_read_inside_the_parents_turn_does_not_wake_it() {
             json!({"subagent_id": id, "wait_secs": 10}),
         )
         .await;
-    assert_eq!(read["structuredContent"]["subagent"]["state"], "completed", "{read}");
+    assert_eq!(
+        read["structuredContent"]["subagent"]["state"], "completed",
+        "{read}"
+    );
     // Ticks pass while the parent still works: nothing is sent into it.
     tokio::time::sleep(Duration::from_millis(1200)).await;
     gate.release();
@@ -2143,7 +2156,10 @@ async fn a_restart_continues_a_running_subagent_instead_of_failing_it() {
     let child = ThreadId::new(spawned["child_thread_id"].as_str().expect("child"));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while !first.manager.turn_in_flight(&child).await {
-        assert!(tokio::time::Instant::now() < deadline, "the child never started");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the child never started"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     first.stop().await;
@@ -2162,7 +2178,9 @@ async fn a_restart_continues_a_running_subagent_instead_of_failing_it() {
     let result = view.result.expect("result");
     assert!(result.error.is_none(), "{result:?}");
     assert!(
-        result.text.contains("rein restarted while you were working"),
+        result
+            .text
+            .contains("rein restarted while you were working"),
         "the continuation's answer is the result: {result:?}"
     );
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);

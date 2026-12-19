@@ -3523,7 +3523,9 @@ async fn a_slot_that_came_due_during_a_suspend_fires_on_the_next_slice() {
     for _ in 0..20 {
         tokio::task::yield_now().await;
     }
-    fixture.clock.advance(chrono::Duration::hours(10) + chrono::Duration::seconds(1));
+    fixture
+        .clock
+        .advance(chrono::Duration::hours(10) + chrono::Duration::seconds(1));
     // One slice of awake time later, the slot has fired.
     tokio::time::advance(Duration::from_secs(61)).await;
     tokio::time::resume();
@@ -3572,7 +3574,10 @@ async fn a_clock_stepped_back_after_admission_never_rearms_the_slot_that_fired()
         .await
         .and_then(|task| task.next_run_at)
         .expect("next slot");
-    assert!(next > slot, "the slot that fired was armed again: {next} <= {slot}");
+    assert!(
+        next > slot,
+        "the slot that fired was armed again: {next} <= {slot}"
+    );
     // And the runner, on the stepped-back clock, has nothing due.
     fixture.service.run_due().await;
     assert_eq!(fixture.service.runs(&task.task_id).await.unwrap().len(), 1);

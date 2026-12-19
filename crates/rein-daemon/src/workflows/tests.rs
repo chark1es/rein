@@ -2146,8 +2146,10 @@ async fn a_resumed_agent_step_keeps_its_deadline_across_a_restart() {
         .hold
         .store(true, std::sync::atomic::Ordering::Relaxed);
     let run = h.start("w", &[]).await;
-    h.until(&run, "the turn", |detail| detail.steps[0].thread_id.is_some())
-        .await;
+    h.until(&run, "the turn", |detail| {
+        detail.steps[0].thread_id.is_some()
+    })
+    .await;
     let first_wait = async {
         loop {
             if let Some(first) = h.agents.timeouts.lock().unwrap().first().copied() {
@@ -2168,7 +2170,10 @@ async fn a_resumed_agent_step_keeps_its_deadline_across_a_restart() {
     // ten minutes left, not a fresh thirty.
     let restarted = h
         .service
-        .restarted_with_clock_for_tests(h.dir.path(), Arc::new(Ahead(chrono::Duration::minutes(20))))
+        .restarted_with_clock_for_tests(
+            h.dir.path(),
+            Arc::new(Ahead(chrono::Duration::minutes(20))),
+        )
         .await;
     restarted.start();
     let resumed_wait = async {
