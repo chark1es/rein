@@ -2572,9 +2572,12 @@ mod tests {
                 appearance,
                 guarded_delete,
                 guarded_revert,
+                fs_search_cancel,
                 ..
             } => {
                 assert_eq!(daemon_machine_id, None);
+                // ... and cannot parse `FsSearchCancel` (ADR-209).
+                assert!(!fs_search_cancel);
                 // ... and ignores a delete's `base_etag` (ADR-222).
                 assert!(!guarded_delete);
                 assert!(!guarded_revert);

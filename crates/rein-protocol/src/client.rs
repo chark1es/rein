@@ -3285,6 +3285,25 @@ mod tests {
     use crate::ids::DeviceId;
 
     #[test]
+    fn an_older_clients_watch_asks_for_single_changes() {
+        // ADR-209: only a client that asks gets `fs_changed_batch`.
+        let older = serde_json::json!({
+            "type": "fs_watch", "host": "host_a", "workspace": "/w", "paths": []
+        });
+        match serde_json::from_value::<ClientRequest>(older).unwrap() {
+            ClientRequest::FsWatch { batch, .. } => assert!(!batch),
+            other => panic!("unexpected request: {other:?}"),
+        }
+        let newer = serde_json::json!({
+            "type": "fs_watch", "host": "host_a", "workspace": "/w", "paths": [], "batch": true
+        });
+        match serde_json::from_value::<ClientRequest>(newer).unwrap() {
+            ClientRequest::FsWatch { batch, .. } => assert!(batch),
+            other => panic!("unexpected request: {other:?}"),
+        }
+    }
+
+    #[test]
     fn a_subscribe_that_can_reload_is_still_read_by_an_older_shape() {
         // An older client's subscribe has no `accepts_snapshot`: it is replayed.
         let older = serde_json::json!({"type": "subscribe", "topics": ["all"], "since_seq": 4});
