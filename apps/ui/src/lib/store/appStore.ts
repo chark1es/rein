@@ -3923,6 +3923,20 @@ let savedCursor = -1;
  */
 const savedLogRefs = new Map<ThreadId, ThreadLog>();
 
+/**
+ * When each thread's log was last written, or first held back by a timed save
+ * while its turn ran. A running log is still written once this is older than
+ * `RUNNING_LOG_SAVE_MS`.
+ */
+const savedLogAt = new Map<ThreadId, number>();
+
+/**
+ * How stale the saved copy of a running turn may get. A desktop quit tells
+ * the page nothing and a crash runs no handler, so this bounds what either
+ * loses, as does a turn whose end never arrives.
+ */
+const RUNNING_LOG_SAVE_MS = 60_000;
+
 /** Saved-log marks still held; for tests. */
 export function savedLogRefCountForTests(): number {
   return savedLogRefs.size;
@@ -3956,6 +3970,7 @@ function resetCacheSession(): void {
   savedListParts = [];
   savedCursor = -1;
   savedLogRefs.clear();
+  savedLogAt.clear();
   if (saveTimer !== null) clearTimeout(saveTimer);
   saveTimer = null;
 }
@@ -4215,12 +4230,14 @@ function forgetRefusedHost(app: ReinClient): void {
  * loaded log that moved. Only a reconciled, live view is saved; a list still
  * showing saved data has nothing new to write.
  *
- * A `periodic` save (the timer's) leaves out a log whose turn is still
- * running: that log changes with every flush, and each write would clone the
- * whole transcript (t3code #4006). It is written once the turn ends, or when
- * the app is put away, a computer switched or the connection rebuilt (every
- * other caller). A crash mid-turn loses only that turn from the saved copy;
- * the daemon still has it.
+ * A `periodic` save (the timer's) writes a log whose turn is still running
+ * at most once a minute: that log changes with every flush, and each write
+ * would clone the whole transcript (t3code #4006). It is written in full once
+ * the turn ends, and at once when the page is hidden, a computer switched or
+ * the connection rebuilt (every other caller). A desktop quit or a crash runs
+ * none of those, and a turn may never report its end, so the minute bounds
+ * what the saved copy misses; the daemon still has it, and catch-up reads it
+ * back from the log's own `nextSeq`.
  */
 async function saveToCache({ periodic = false }: { periodic?: boolean } = {}): Promise<void> {
   const cache = frontCache();
@@ -4238,6 +4255,9 @@ async function saveToCache({ periodic = false }: { periodic?: boolean } = {}): P
   // go of their mark here.
   for (const threadId of savedLogRefs.keys()) {
     if (state.logs[threadId] === undefined) savedLogRefs.delete(threadId);
+  }
+  for (const threadId of savedLogAt.keys()) {
+    if (state.logs[threadId] === undefined) savedLogAt.delete(threadId);
   }
   if (state.savedData !== null || state.lastSyncAt === null) return;
   const cursor = app.cursor();
@@ -4292,6 +4312,7 @@ async function saveToCache({ periodic = false }: { periodic?: boolean } = {}): P
     );
   }
   const logs: Array<{ threadId: ThreadId; log: ThreadLog }> = [];
+  const now = Date.now();
   for (const [threadId, log] of Object.entries(state.logs)) {
     if (!log.loaded || log.loading || log.cached || log.saved || pendingIds.has(threadId)) continue;
     // A log left from a computer this app switched away from is not this
@@ -4301,8 +4322,16 @@ async function saveToCache({ periodic = false }: { periodic?: boolean } = {}): P
     // the person did open in the device's bounded copy (ADR-101).
     if (warmOnly.includes(threadId)) continue;
     if (savedLogRefs.get(threadId) === log) continue;
-    if (periodic && log.turns.at(-1)?.status === "running") continue;
+    if (periodic && log.turns.at(-1)?.status === "running") {
+      const at = savedLogAt.get(threadId);
+      if (at === undefined) {
+        savedLogAt.set(threadId, now);
+        continue;
+      }
+      if (now - at < RUNNING_LOG_SAVE_MS) continue;
+    }
     savedLogRefs.set(threadId, log);
+    savedLogAt.set(threadId, now);
     logs.push({ threadId, log });
   }
   if (logs.length > 0) writes.push(cache.saveLogs(hostKey, logs, stillWanted));
@@ -4321,7 +4350,11 @@ function scheduleCacheSave(): void {
   }, CACHE_SAVE_INTERVAL_MS);
 }
 
-/** Saves what changed, at most every few seconds, and at once when the app is put away. */
+/**
+ * Saves what changed, at most every few seconds (a running turn's log at most
+ * once a minute), and at once when the page is hidden. A desktop quit sends
+ * no event, so the timer alone bounds what it loses.
+ */
 function installCacheSaving(): void {
   if (cacheSavingInstalled) return;
   cacheSavingInstalled = true;

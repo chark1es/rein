@@ -3,6 +3,8 @@
 import { act, cleanup, render } from "@testing-library/react";
 import { Profiler } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import type { RowDragActions } from "@/components/inbox/ThreadRow";
+import { type SectionDrag, ThreadRows } from "@/components/inbox/ThreadSections";
 import { Sidebar } from "@/components/shell/Sidebar";
 import type { Event, ThreadSummary } from "@/gen";
 import { ReinClient } from "@/lib/client/client";
@@ -95,6 +97,11 @@ function seed(): void {
     },
     ui: { ...getState().ui, route: { kind: "thread", threadId: "a" } },
   });
+}
+
+function statusOf(id: string): string | null {
+  const row = document.querySelector(`[data-thread-id="${id}"]`)?.closest(".q-row");
+  return row?.querySelector(".q-row-status")?.textContent ?? null;
 }
 
 function rendersOf(id: string): number {
@@ -193,12 +200,60 @@ describe("thread row render budget", () => {
   it("redraws only the row whose thread changed", () => {
     seed();
     render(<Sidebar />);
+    const before = statusOf("c");
+    expect(before).not.toBeNull();
     rowRenders.clear();
     act(() =>
       deliver({ type: "agent_state_changed", thread_id: "c", state: "awaiting_approval" } as Event),
     );
     expect(rendersOf("c")).toBe(1);
     expect(totalRenders()).toBe(1);
+    // And what it draws is the new state, not a stale copy.
+    expect(statusOf("c")).toBe("Needs approval");
+    expect(statusOf("c")).not.toBe(before);
+    expect(statusOf("b")).toBe(before);
+  });
+
+  it("redraws only the row a drag lifts, and only it again when dropped", () => {
+    seed();
+    const threads = THREADS.map((id) => getState().threads[id] as ThreadSummary);
+    const actions = {} as RowDragActions;
+    const drag = (key: string | null): SectionDrag => ({
+      section: "active",
+      actions,
+      view: key === null ? null : { key, verb: null, also: null },
+      swept: null,
+    });
+    const rows = (key: string | null) => (
+      <ThreadRows
+        threads={threads}
+        hosts={{}}
+        selectedId={null}
+        now={0}
+        withProject={false}
+        showHost={false}
+        drag={drag(key)}
+      />
+    );
+    const { rerender } = render(rows(null));
+    expect(document.querySelector(".q-row.lifted")).toBeNull();
+
+    rowRenders.clear();
+    rerender(rows("c"));
+    expect(rendersOf("c")).toBe(1);
+    expect(totalRenders()).toBe(1);
+    expect(document.querySelector('.q-row.lifted [data-thread-id="c"]')).not.toBeNull();
+
+    // A new drag object saying the same draws nothing.
+    rowRenders.clear();
+    rerender(rows("c"));
+    expect(totalRenders()).toBe(0);
+
+    rowRenders.clear();
+    rerender(rows(null));
+    expect(rendersOf("c")).toBe(1);
+    expect(totalRenders()).toBe(1);
+    expect(document.querySelector(".q-row.lifted")).toBeNull();
   });
 
   it("redraws only the rows whose selection changed", () => {

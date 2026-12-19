@@ -636,6 +636,39 @@ describe("saving a live view", () => {
     expect((await cache.loadLog("journal:jrn_a", "t1"))?.nextSeq).toBe(60);
   });
 
+  it("still writes a running turn's log once its last write is a minute old", async () => {
+    // A desktop quit or a crash runs no save handler, and a turn may never
+    // report its end: the minute bounds what the saved copy misses.
+    vi.useFakeTimers();
+    const cache = new ThreadCache(memoryBackend());
+    const saveLogs = vi.spyOn(cache, "saveLogs");
+    const app = await boot(cache);
+    connect(ready());
+    await flush();
+    const running = { ...turn("u2"), status: "running" as const };
+    const stream = async (seq: number, wait: number) => {
+      app.store.setState({
+        ...app.getState(),
+        logs: { t1: savedLog([turn("u1"), { ...running, items: [] }], seq) },
+      });
+      await vi.advanceTimersByTimeAsync(wait);
+      await flush();
+    };
+    // Four timed saves within the minute write nothing.
+    for (let index = 0; index < 4; index += 1) await stream(52 + index, 5_000);
+    expect(saveLogs).not.toHaveBeenCalled();
+
+    // Past the minute, the next timed save writes it once.
+    await vi.advanceTimersByTimeAsync(60_000);
+    await stream(60, 5_000);
+    expect(saveLogs).toHaveBeenCalledTimes(1);
+    expect((await cache.loadLog("journal:jrn_a", "t1"))?.nextSeq).toBe(60);
+
+    // And the minute starts over from that write.
+    await stream(61, 5_000);
+    expect(saveLogs).toHaveBeenCalledTimes(1);
+  });
+
   it("writes a running turn's log when the connection is rebuilt", async () => {
     // Putting the app away, switching computers and rebuilding the
     // connection share this full save; only the timed one waits.
