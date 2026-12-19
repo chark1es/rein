@@ -170,11 +170,12 @@ impl Registry {
         let skills_dir = data_dir.join("skills");
         crate::prepare_private_dir(&skills_dir)?;
         let db_path = skills_dir.join("registry.db");
-        let options = SqliteConnectOptions::new()
-            .filename(&db_path)
-            .create_if_missing(true)
-            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-            .foreign_keys(true);
+        let options = rein_core::wal_store_options(
+            SqliteConnectOptions::new()
+                .filename(&db_path)
+                .create_if_missing(true)
+                .foreign_keys(true),
+        );
         let pool = SqlitePoolOptions::new()
             .max_connections(4)
             .connect_with(options)
@@ -1100,6 +1101,19 @@ impl SkillRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_file_store_bounds_its_log_and_syncs_checkpoints_fully() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Registry::open(dir.path()).await.unwrap();
+        for (name, value) in rein_core::WAL_STORE_PRAGMAS {
+            let found = rein_core::read_pragma(&store.pool, name).await.unwrap();
+            assert_eq!(
+                found, value,
+                "{name}: WAL, NORMAL, full checkpoint syncs, a capped log"
+            );
+        }
+    }
     use crate::model::{SKILL_FILE, read_bundle};
 
     async fn registry() -> (tempfile::TempDir, Registry) {

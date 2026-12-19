@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use rein_protocol::{SubagentView, ThreadId};
 use serde::{Deserialize, Serialize};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Row as _, SqlitePool};
 
 /// One persisted supervisor record.
@@ -76,11 +76,12 @@ impl SubagentStore {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let options = SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .foreign_keys(true);
+        let options = rein_core::wal_store_options(
+            SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true)
+                .foreign_keys(true),
+        );
         let pool = SqlitePoolOptions::new()
             .max_connections(3)
             .connect_with(options)
@@ -179,6 +180,21 @@ impl SubagentStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_file_store_bounds_its_log_and_syncs_checkpoints_fully() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SubagentStore::connect(dir.path().join("subagents.db"))
+            .await
+            .unwrap();
+        for (name, value) in rein_core::WAL_STORE_PRAGMAS {
+            let found = rein_core::read_pragma(&store.pool, name).await.unwrap();
+            assert_eq!(
+                found, value,
+                "{name}: WAL, NORMAL, full checkpoint syncs, a capped log"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn records_round_trip_through_sqlite() {

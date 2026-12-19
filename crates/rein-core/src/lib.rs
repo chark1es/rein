@@ -20,4 +20,8 @@ pub use lifecycle::{
     pull_request_settles, raised_hand_while_snoozed, resolve_auto_settlement_at, section,
     settle_refusal, tab_for, woke_at, working_with_grace,
 };
-pub use store::{EventStore, InMemoryEventStore, SqliteEventStore, StoreError, StoredEvent};
+pub use store::{
+    EventStore, InMemoryEventStore, JOURNAL_SIZE_LIMIT_BYTES, SqliteEventStore, StoreError,
+    StoredEvent, WAL_STORE_PRAGMAS, optimize_sqlite, optimize_sqlite_on_open, read_pragma,
+    wal_store_options,
+};

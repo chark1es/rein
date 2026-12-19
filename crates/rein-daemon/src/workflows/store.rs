@@ -322,13 +322,13 @@ impl Store {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| StoreError(error.to_string()))?;
         }
-        let options = SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(true)
-            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-            .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
-            .busy_timeout(std::time::Duration::from_secs(5))
-            .foreign_keys(true);
+        let options = rein_core::wal_store_options(
+            SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true)
+                .busy_timeout(std::time::Duration::from_secs(5))
+                .foreign_keys(true),
+        );
         let pool = SqlitePoolOptions::new()
             .max_connections(4)
             .connect_with(options.clone())
@@ -1060,6 +1060,21 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_file_store_bounds_its_log_and_syncs_checkpoints_fully() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("workflows.db")).await.unwrap();
+        for pool in [&store.pool, &store.writer] {
+            for (name, value) in rein_core::WAL_STORE_PRAGMAS {
+                let found = rein_core::read_pragma(pool, name).await.unwrap();
+                assert_eq!(
+                    found, value,
+                    "{name}: WAL, NORMAL, full checkpoint syncs, a capped log"
+                );
+            }
+        }
+    }
 
     fn run(id: &str, status: WorkflowRunStatus, at: i64) -> RunRow {
         let created = DateTime::from_timestamp(at, 0).unwrap();

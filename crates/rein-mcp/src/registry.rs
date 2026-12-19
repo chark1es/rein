@@ -481,11 +481,12 @@ pub struct SqliteRegistry {
 impl SqliteRegistry {
     /// Opens (or creates) the registry at `path` and applies the schema.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, RegistryError> {
-        let options = SqliteConnectOptions::new()
-            .filename(path.as_ref())
-            .create_if_missing(true)
-            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-            .busy_timeout(std::time::Duration::from_secs(5));
+        let options = rein_core::wal_store_options(
+            SqliteConnectOptions::new()
+                .filename(path.as_ref())
+                .create_if_missing(true)
+                .busy_timeout(std::time::Duration::from_secs(5)),
+        );
         let pool = SqlitePoolOptions::new()
             .max_connections(4)
             .connect_with(options)
@@ -788,6 +789,21 @@ impl RegistryStore for SqliteRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_file_store_bounds_its_log_and_syncs_checkpoints_fully() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteRegistry::open(dir.path().join("mcp.db"))
+            .await
+            .unwrap();
+        for (name, value) in rein_core::WAL_STORE_PRAGMAS {
+            let found = rein_core::read_pragma(&store.pool, name).await.unwrap();
+            assert_eq!(
+                found, value,
+                "{name}: WAL, NORMAL, full checkpoint syncs, a capped log"
+            );
+        }
+    }
     use rein_protocol::McpServerStatusKind;
 
     fn record(name: &str) -> ServerRecord {

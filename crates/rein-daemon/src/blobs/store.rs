@@ -28,7 +28,7 @@ use rein_protocol::{
     Attachment, AttachmentId, BlobDownload, BlobInfo, BlobRange, ProtoError, ProtoErrorCode,
     ThreadId, UploadState, UploadTicket,
 };
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 
 use super::upload::AppendError;
@@ -261,10 +261,11 @@ impl BlobStore {
         create_private_dir(&root.join("pending"))?;
         create_private_dir(&attachments_root)?;
 
-        let options = SqliteConnectOptions::new()
-            .filename(root.join("meta.db"))
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal);
+        let options = rein_core::wal_store_options(
+            SqliteConnectOptions::new()
+                .filename(root.join("meta.db"))
+                .create_if_missing(true),
+        );
         let pool = SqlitePoolOptions::new()
             .max_connections(4)
             .connect_with(options)
@@ -280,6 +281,7 @@ impl BlobStore {
             next_stream: AtomicU32::new(1),
         };
         store.ensure_schema().await?;
+        rein_core::optimize_sqlite_on_open(&store.pool).await;
         Ok(store)
     }
 
@@ -1429,6 +1431,26 @@ fn create_private_dir(path: &Path) -> Result<(), BlobError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_file_store_bounds_its_log_and_syncs_checkpoints_fully() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlobStore::open(
+            dir.path().join("blobs"),
+            dir.path().join("attachments"),
+            1024,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        for (name, value) in rein_core::WAL_STORE_PRAGMAS {
+            let found = rein_core::read_pragma(&store.pool, name).await.unwrap();
+            assert_eq!(
+                found, value,
+                "{name}: WAL, NORMAL, full checkpoint syncs, a capped log"
+            );
+        }
+    }
 
     #[test]
     fn names_cannot_escape_their_directory() {

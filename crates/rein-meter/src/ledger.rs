@@ -204,11 +204,12 @@ impl MeterStore {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let options = SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(true)
-            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-            .foreign_keys(true);
+        let options = rein_core::wal_store_options(
+            SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true)
+                .foreign_keys(true),
+        );
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
             .connect_with(options)
@@ -1424,6 +1425,21 @@ fn harness_from_slug(slug: &str) -> Option<HarnessKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_file_store_bounds_its_log_and_syncs_checkpoints_fully() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MeterStore::connect(dir.path().join("meter.db"))
+            .await
+            .unwrap();
+        for (name, value) in rein_core::WAL_STORE_PRAGMAS {
+            let found = rein_core::read_pragma(&store.pool, name).await.unwrap();
+            assert_eq!(
+                found, value,
+                "{name}: WAL, NORMAL, full checkpoint syncs, a capped log"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn a_turn_recorded_during_a_merge_save_does_not_lock_it_out() {
