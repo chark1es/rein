@@ -29,6 +29,8 @@ in the [root README](../README.md).
   this device.
 - [wsl.md](wsl.md): WSL on Windows: one-click headless install in every WSL distribution, per-distro
   ports, Use WSL only mode, fallback notice, and Windows-to-WSL path translation.
+- [terminal.md](terminal.md): terminals on any computer: how input, the shell's environment,
+  startup and exit work, and what each platform starts.
 - [load-warnings.md](load-warnings.md): the notice when a computer runs low on memory or disk
   space or is overloaded, stopping the agents using the most, hiding it, and OOM protection.
 - [welcome.md](welcome.md): the Welcome page (install and sign in to agents, get the phone app,

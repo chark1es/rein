@@ -2,6 +2,7 @@ import type { Attachment, BlobInfo } from "@/gen";
 import type { ReinClient } from "@/lib/client/client";
 import { toProtoError } from "@/lib/client/errors";
 import { formatNumber, i18n } from "@/lib/i18n";
+import { holdBusy } from "@/lib/platform/otaSafeApply";
 
 import { chunkBytes, MAX_ATTACHMENT_BYTES } from "./chunker";
 import { BinaryKind, binaryRouterFor, encodeFrame } from "./frames";
@@ -241,6 +242,8 @@ export class AttachmentUploader {
   }
 
   private async run(): Promise<BlobInfo | null> {
+    // A reload (the phone switching to a downloaded interface) would lose it.
+    const release = holdBusy();
     try {
       if (this.cancelled) {
         this.transition({ type: "cancelled" });
@@ -403,6 +406,8 @@ export class AttachmentUploader {
         },
       });
       return null;
+    } finally {
+      release();
     }
   }
 

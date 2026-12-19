@@ -195,6 +195,27 @@ const TERM_GRACE: Duration = Duration::from_millis(150);
 #[cfg_attr(not(windows), allow(dead_code))]
 const CONSOLE_DRAIN_LIMIT: Duration = Duration::from_secs(5);
 
+/// How long the PTY must stay quiet after a Unix shell exits before its exit
+/// is published, so the shell's last output is read first.
+#[cfg_attr(not(unix), allow(dead_code))]
+const EXIT_DRAIN_QUIET: Duration = Duration::from_millis(100);
+
+/// The longest a Unix shell's exit waits for that quiet. A job the shell left
+/// running may keep writing; the exit is published anyway.
+#[cfg_attr(not(unix), allow(dead_code))]
+const EXIT_DRAIN_LIMIT: Duration = Duration::from_millis(500);
+
+/// How many bytes of input may wait for a terminal's writer thread,
+/// including the write in progress. More is refused with
+/// [`ViewerInputError::Backpressure`]; one larger write is still taken while
+/// nothing else waits.
+pub const INPUT_QUEUE_BYTES: usize = 1024 * 1024;
+
+/// What xterm.js answers to a primary device attributes query (`ESC [ c`):
+/// a VT100 with advanced video. The daemon gives the same answer while no
+/// viewer has attached, so a program sees what it will see later.
+const DEVICE_ATTRIBUTES_REPLY: &[u8] = b"\x1b[?1;2c";
+
 /// One viewer of one terminal.
 pub type ViewerId = u64;
 
@@ -589,7 +610,11 @@ pub struct Session {
     output: broadcast::Sender<Arc<OutputChunk>>,
     viewers: Mutex<HashMap<ViewerId, ViewerEntry>>,
     answers: Mutex<AnsweredQueries>,
-    writer: Mutex<Option<Box<dyn Write + Send>>>,
+    /// Input waiting for the writer thread, which owns the PTY writer.
+    input: Arc<InputQueue>,
+    /// The PTY writer until [`Session::start_reader`] hands it to the writer
+    /// thread.
+    pending_writer: Mutex<Option<Box<dyn Write + Send>>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
     /// An independent killer for the shell.
     ///
@@ -665,10 +690,18 @@ pub struct Session {
     /// Keep the terminal after its shell exits as long as a running one
     /// (a failed project action's output stays reachable, ADR-147).
     keep_exited: AtomicBool,
-    /// Finds the cursor-position query a Windows console sends when it
-    /// starts (see [`Session::answer_startup_cursor_query`]).
-    #[cfg(windows)]
-    startup_cursor_query: Mutex<StartupCursorQuery>,
+    /// Finds the queries a program sends before any viewer attached (see
+    /// [`Session::startup_replies`]).
+    startup_queries: Mutex<StartupQueries>,
+    /// Whether a viewer has taken an attach snapshot. Set under the screen
+    /// lock, so every chunk is either in that snapshot (and answered by the
+    /// daemon if it held a query) or sent to the viewer raw.
+    viewed: AtomicBool,
+    /// When the session started, the base of [`Session::last_read_ms`].
+    started: Instant,
+    /// Milliseconds after `started` of the last PTY read.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    last_read_ms: AtomicU64,
 }
 
 struct Screen {
@@ -748,7 +781,8 @@ impl Session {
             output,
             viewers: Mutex::new(HashMap::new()),
             answers: Mutex::new(AnsweredQueries::default()),
-            writer: Mutex::new(Some(writer)),
+            input: Arc::new(InputQueue::default()),
+            pending_writer: Mutex::new(Some(writer)),
             child: Mutex::new(child),
             killer: Mutex::new(Some(killer)),
             pty: Mutex::new(Some(master)),
@@ -765,8 +799,10 @@ impl Session {
             unviewed_since: Mutex::new(Some(Instant::now())),
             exited: watch::Sender::new(None),
             keep_exited: AtomicBool::new(false),
-            #[cfg(windows)]
-            startup_cursor_query: Mutex::new(StartupCursorQuery::default()),
+            startup_queries: Mutex::new(StartupQueries::default()),
+            viewed: AtomicBool::new(false),
+            started: Instant::now(),
+            last_read_ms: AtomicU64::new(0),
         }
     }
 
@@ -803,6 +839,8 @@ impl Session {
     pub(super) fn capture_for_attach(&self) -> (TerminalInfo, CapturedSnapshot) {
         let exit = self.exited.borrow().clone();
         let screen = lock(&self.screen);
+        // From here on a viewer answers: every later chunk reaches it raw.
+        self.viewed.store(true, Ordering::SeqCst);
         (self.info_at(&screen, exit), screen.capture())
     }
 
@@ -840,56 +878,82 @@ impl Session {
 
     /// Receives PTY bytes, updates the grid and fans the chunk out.
     fn push_output(&self, data: &[u8]) {
-        let chunk = {
+        let (chunk, replies) = {
             let mut screen = lock(&self.screen);
-            screen.vt.feed(data);
+            // Decided under the screen lock, like an attach snapshot: a chunk
+            // that no viewer will be sent raw is answered here.
+            let replies = if self.viewed.load(Ordering::SeqCst) {
+                screen.vt.feed(data);
+                Vec::new()
+            } else {
+                self.feed_answering_startup_queries(&mut screen, data)
+            };
             screen.seq += 1;
-            Arc::new(OutputChunk {
+            let chunk = Arc::new(OutputChunk {
                 seq: screen.seq,
                 data: data.to_vec(),
-            })
+            });
+            (chunk, replies)
         };
-        #[cfg(windows)]
-        self.answer_startup_cursor_query(data);
+        for reply in replies {
+            if self
+                .input
+                .push(InputItem {
+                    source: InputSource::Daemon,
+                    data: reply,
+                })
+                .is_err()
+            {
+                tracing::debug!(terminal_id = %self.id, "could not answer a startup query");
+            }
+        }
         // `Err` only means no viewer is attached right now; the grid already
         // has the bytes, so the next attach gets them in a snapshot.
         let _ = self.output.send(chunk);
     }
 
-    /// Answers the cursor-position query a Windows console sends when it
-    /// starts, while no viewer is attached.
+    /// Feeds `data` to the grid and returns the answers to the terminal
+    /// queries in it, for a terminal no viewer has attached to yet.
     ///
+    /// A shell is spawned before its viewer attaches, and a query it sends
+    /// meanwhile reaches the viewer only inside the attach snapshot, as
+    /// rendered state, so no viewer ever answers it. fish 4.1+ waits about
+    /// 10 s for its primary device attributes query (t3code #19685), and a
+    /// Windows console asks for the cursor before it shows anything:
     /// portable-pty opens every ConPTY with `PSEUDOCONSOLE_INHERIT_CURSOR`,
-    /// so the console asks for the cursor (`ESC [ 6 n`) before it shows any
-    /// output and waits for the reply. An attached viewer's terminal answers
-    /// it; a terminal nobody views (a project action started by setup or
-    /// settle, ADR-147) would otherwise wait forever. Only the first query is
-    /// answered here, and only with no viewer attached, under the same writer
-    /// lock viewer input takes, so a viewer and the daemon never both answer.
-    #[cfg(windows)]
-    fn answer_startup_cursor_query(&self, data: &[u8]) {
-        if !lock(&self.startup_cursor_query).feed(data) {
-            return;
-        }
-        let (col, row) = lock(&self.screen).vt.cursor();
-        let mut writer = lock(&self.writer);
-        if !lock(&self.viewers).is_empty() {
-            return;
-        }
-        if let Some(writer) = writer.as_mut() {
-            let reply = cursor_report(col, row);
-            if writer
-                .write_all(reply.as_bytes())
-                .and_then(|()| writer.flush())
-                .is_err()
-            {
-                tracing::debug!(terminal_id = %self.id, "could not answer the console's cursor query");
-            }
-        }
+    /// and a terminal nobody views (a project action started by setup or
+    /// settle, ADR-147) would wait forever. Primary device attributes and the
+    /// cursor position are answered here as xterm.js answers them; the
+    /// caller decides under the screen lock, so a chunk a viewer will be sent
+    /// raw is never answered twice. The grid is fed up to each query's end
+    /// before it is answered, so a cursor report gives the cursor where the
+    /// query was, not after text that followed it in the same chunk.
+    fn feed_answering_startup_queries(&self, screen: &mut Screen, data: &[u8]) -> Vec<Vec<u8>> {
+        let mut queries = Vec::new();
+        lock(&self.startup_queries).feed(data, &mut queries);
+        let mut fed = 0;
+        let replies = queries
+            .into_iter()
+            .map(|(query, end)| {
+                screen.vt.feed(&data[fed..end]);
+                fed = end;
+                match query {
+                    StartupQuery::DeviceAttributes => DEVICE_ATTRIBUTES_REPLY.to_vec(),
+                    StartupQuery::CursorPosition => {
+                        let (col, row) = screen.vt.cursor();
+                        cursor_report(col, row).into_bytes()
+                    }
+                }
+            })
+            .collect();
+        screen.vt.feed(&data[fed..]);
+        replies
     }
 
-    /// Spawns the blocking reader thread for this session.
+    /// Spawns the blocking reader thread for this session, and the writer
+    /// thread that writes its input.
     pub fn start_reader(self: &Arc<Self>, mut reader: Box<dyn Read + Send>) {
+        self.start_writer();
         // Taken before the reader starts: its `finish` may hold the child
         // lock inside `wait()`.
         #[cfg(windows)]
@@ -914,9 +978,12 @@ impl Session {
             loop {
                 match reader.read(&mut buffer) {
                     Ok(0) => break,
-                    Ok(read) => session
-                        .batch
-                        .push(&buffer[..read], &mut |data| session.push_output(data)),
+                    Ok(read) => {
+                        session.note_read();
+                        session
+                            .batch
+                            .push(&buffer[..read], &mut |data| session.push_output(data));
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
@@ -935,8 +1002,157 @@ impl Session {
                     tracing::warn!(terminal_id = %self.id, "no process handle to watch for the shell's exit");
                 }
             },
-            #[cfg(not(windows))]
+            #[cfg(unix)]
+            Ok(_) => self.start_exit_watcher(),
+            #[cfg(not(any(unix, windows)))]
             Ok(_) => {}
+        }
+    }
+
+    /// Starts the thread that writes queued input to the PTY.
+    ///
+    /// A blocking write to a PTY whose program is not reading (a long paste
+    /// into a busy `npm install`) waits until the program reads. Before, that
+    /// write ran on the connection's task under the session's writer lock,
+    /// so it froze every thread, ack and terminal on the connection and every
+    /// other viewer's input (t3code #37103). Now only this thread waits, and
+    /// [`Session::write_viewer_input`] only queues.
+    ///
+    /// The thread is the only writer, so input reaches the shell in the order
+    /// it was queued, and each marked reply is accepted, written and recorded
+    /// in one step here ([`write_input_locked`]). It holds the session only
+    /// weakly while it waits and ends when the input closes.
+    fn start_writer(self: &Arc<Self>) {
+        let Some(writer) = lock(&self.pending_writer).take() else {
+            return;
+        };
+        let session = Arc::downgrade(self);
+        let input = Arc::clone(&self.input);
+        let name = format!("rein-pty-input-{}", self.stream_id);
+        let spawned = std::thread::Builder::new().name(name).spawn(move || {
+            let writer = Mutex::new(Some(writer));
+            while let Some(item) = input.next() {
+                let Some(session) = session.upgrade() else {
+                    break;
+                };
+                let bytes = item.data.len();
+                let written = session.write_queued(&writer, item);
+                input.done(bytes);
+                drop(session);
+                if let Err(error) = written {
+                    input.close(&error.to_string());
+                    break;
+                }
+            }
+            // Dropping the writer here closes the PTY's input pipe.
+        });
+        if let Err(error) = spawned {
+            tracing::warn!(terminal_id = %self.id, %error, "could not start PTY input");
+            self.input.close("terminal input could not start");
+        }
+    }
+
+    /// Writes one queued input on the writer thread.
+    ///
+    /// A viewer that detached while its input waited has it dropped, as if
+    /// it had never been sent. Only a failed write is an error, and it closes
+    /// the input: the PTY no longer takes any.
+    fn write_queued(
+        &self,
+        writer: &Mutex<Option<Box<dyn Write + Send>>>,
+        item: InputItem,
+    ) -> std::io::Result<()> {
+        match item.source {
+            InputSource::Daemon => {
+                let mut writer = lock(writer);
+                let Some(writer) = writer.as_mut() else {
+                    return Ok(());
+                };
+                writer.write_all(&item.data)?;
+                writer.flush()
+            }
+            InputSource::Viewer { id, reply } => match write_input_locked(
+                writer,
+                &self.viewers,
+                &self.answers,
+                id,
+                &item.data,
+                reply,
+            ) {
+                Ok(()) | Err(ViewerInputError::NotAttached | ViewerInputError::Backpressure) => {
+                    Ok(())
+                }
+                Err(ViewerInputError::Io(error)) => Err(error),
+            },
+        }
+    }
+
+    /// Records that the PTY was just read.
+    fn note_read(&self) {
+        let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_read_ms.store(elapsed, Ordering::SeqCst);
+    }
+
+    /// When the PTY was last read.
+    #[cfg(unix)]
+    fn last_read(&self) -> Instant {
+        self.started + Duration::from_millis(self.last_read_ms.load(Ordering::SeqCst))
+    }
+
+    /// Watches the shell's process on Unix, apart from the PTY.
+    ///
+    /// The reader only reaches EOF once every process holding the PTY has
+    /// closed it, so a job the shell left running (`python -m http.server &`,
+    /// then `exit`) hid the exit until the terminal was closed: no exit
+    /// notice, `alive` stayed true, and a project action waiting on its
+    /// command never finished (t3code #54308). This thread waits for the
+    /// shell itself with `waitid(WNOWAIT)`, which keeps it reapable, gives
+    /// the reader a moment to read the shell's last output, then publishes
+    /// the exit through [`Session::finish`]. Publishing the exit ends the
+    /// terminal's workload, which ends the jobs it left, as closing the
+    /// terminal does. Whichever of this thread and the reader gets there
+    /// first publishes; the other finds the exit already published.
+    ///
+    /// On Linux the kernel also hangs up the terminal when the shell, its
+    /// session leader, exits, which usually ends the reader too; this does
+    /// not depend on that.
+    #[cfg(unix)]
+    fn start_exit_watcher(self: &Arc<Self>) {
+        if self.shell_pid.is_none() {
+            return;
+        }
+        let session = Arc::clone(self);
+        let name = format!("rein-pty-exit-{}", session.stream_id);
+        let spawned = std::thread::Builder::new().name(name).spawn(move || {
+            // A failed wait publishes nothing: `finish` would then reap a
+            // shell that may still run, under the reap lock a close needs.
+            // The reader's end of file still publishes the exit.
+            if session.wait_for_shell_without_reaping() {
+                session.drain_after_exit(Instant::now());
+                session.finish();
+            }
+        });
+        if let Err(error) = spawned {
+            tracing::warn!(terminal_id = %self.id, %error, "could not watch the shell's exit");
+        }
+    }
+
+    /// Waits until the reader has finished, or the PTY was quiet for
+    /// [`EXIT_DRAIN_QUIET`] since the shell `exited`, or
+    /// [`EXIT_DRAIN_LIMIT`] passed.
+    #[cfg(unix)]
+    fn drain_after_exit(&self, exited: Instant) {
+        let limit = exited + EXIT_DRAIN_LIMIT;
+        loop {
+            if !self.is_alive() {
+                return;
+            }
+            let now = Instant::now();
+            let quiet_since = self.last_read().max(exited);
+            if now >= limit || now.saturating_duration_since(quiet_since) >= EXIT_DRAIN_QUIET {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -1038,13 +1254,29 @@ impl Session {
     /// so the reap step below sorts out the status.
     #[cfg(unix)]
     fn await_shell_exit_without_reaping(&self) {
+        #[cfg(test)]
+        self.awaiting_shell_exit.store(true, Ordering::SeqCst);
+        let _ = self.wait_for_shell_without_reaping();
+        #[cfg(test)]
+        self.awaiting_shell_exit.store(false, Ordering::SeqCst);
+    }
+
+    /// The wait of [`Session::await_shell_exit_without_reaping`], which the
+    /// exit watcher shares.
+    ///
+    /// Returns whether the shell is known to have exited: `waitid` reported
+    /// it, or another path already reaped or published it. `false` means the
+    /// wait failed (no pid, or an error such as `ECHILD`), and the shell may
+    /// still run.
+    #[cfg(unix)]
+    fn wait_for_shell_without_reaping(&self) -> bool {
         let Some(pid) = self
             .shell_pid
             .and_then(|pid| libc::pid_t::try_from(pid).ok())
         else {
             // A spawned Unix child always reports its pid; only test doubles
             // and the no-pid fallback reach the reap without this wait.
-            return;
+            return false;
         };
         // A close that already reaped and published the shell freed its pid;
         // waiting on that pid could block on an unrelated child that reused
@@ -1052,14 +1284,12 @@ impl Session {
         {
             let _reap = lock(&self.reap);
             if lock(&self.reaped_status).is_some() {
-                return;
+                return true;
             }
             if lock(&self.exit).is_some() {
-                return;
+                return true;
             }
         }
-        #[cfg(all(test, unix))]
-        self.awaiting_shell_exit.store(true, Ordering::SeqCst);
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         loop {
             let result = unsafe {
@@ -1071,15 +1301,13 @@ impl Session {
                 )
             };
             if result == 0 {
-                break;
+                return true;
             }
             if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
-            break;
+            return false;
         }
-        #[cfg(all(test, unix))]
-        self.awaiting_shell_exit.store(false, Ordering::SeqCst);
     }
 
     /// Reaps the shell and publishes its exit under the reap lock.
@@ -1333,24 +1561,28 @@ impl Session {
     /// xterm can complete the query with the snapshot's own bytes and the
     /// shell must still get one answer.
     ///
-    /// The acceptance decision, the PTY write and the record update happen
-    /// under the same writer lock: two connections cannot be accepted in one
-    /// order and have their bytes reach the shell in another, and a write that
-    /// fails records nothing.
+    /// This only queues the input; the writer thread writes it (see
+    /// [`Session::start_writer`]). There the acceptance decision, the PTY
+    /// write and the record update are one step on the only writer: two
+    /// connections cannot be accepted in one order and have their bytes reach
+    /// the shell in another, and a write that fails records nothing. A full
+    /// queue refuses the input with [`ViewerInputError::Backpressure`].
     pub fn write_viewer_input(
         &self,
         viewer_id: ViewerId,
         data: &[u8],
         reply: QueryReply,
     ) -> Result<(), ViewerInputError> {
-        write_input_locked(
-            &self.writer,
-            &self.viewers,
-            &self.answers,
-            viewer_id,
-            data,
-            reply,
-        )
+        if !lock(&self.viewers).contains_key(&viewer_id) {
+            return Err(ViewerInputError::NotAttached);
+        }
+        self.input.push(InputItem {
+            source: InputSource::Viewer {
+                id: viewer_id,
+                reply,
+            },
+            data: data.to_vec(),
+        })
     }
 
     /// Whether a viewer is attached.
@@ -1433,12 +1665,18 @@ impl Session {
         if hung_up {
             self.wait_for_shell_exit(HANGUP_GRACE).await;
         }
+        // Keep the grace period after TERM so a job's cleanup handler can run
+        // before the group is killed, but only while the group still has a
+        // member: a group that already ended has nothing left to clean up,
+        // and a shutdown closes every terminal against one quit budget.
+        // Windows sends no TERM and has no group to wait for.
         if let Some(pgid) = self.process_group {
             self.signals.group(pgid, Signal::Term);
+            let deadline = Instant::now() + TERM_GRACE;
+            while self.signals.group_alive(pgid) && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         }
-        // Keep the grace period after TERM so a job's cleanup handler can run
-        // before the group is killed.
-        tokio::time::sleep(TERM_GRACE).await;
         // The cloned killer holds its own process handle on Windows and its
         // own pid on Unix, so the close never waits for the child lock the
         // reader thread may take inside `finish`'s reap.
@@ -1570,9 +1808,14 @@ impl Session {
     /// no longer needs; both ends must go for the console host to finish and the
     /// blocked read to return, so `finish` can report the exit. On Unix the drop
     /// releases a blocked master read after the kill.
+    ///
+    /// The writer belongs to the writer thread: closing the input wakes it,
+    /// and it drops the writer at once. A write still blocked on a program
+    /// that stopped reading returns as soon as the PTY is gone.
     fn close_pty(&self) {
         drop(lock(&self.pty).take());
-        drop(lock(&self.writer).take());
+        self.input.close("terminal input is closed");
+        drop(lock(&self.pending_writer).take());
     }
 
     /// Waits until the shell exits, or `limit` passes.
@@ -1645,44 +1888,97 @@ fn wait_for_process(
     Some(portable_pty::ExitStatus::with_exit_code(code))
 }
 
-/// Finds the first cursor-position query (`ESC [ 6 n`) in a terminal's
-/// output, even when it is split across chunks.
-#[derive(Default)]
-#[cfg_attr(not(windows), allow(dead_code))]
-struct StartupCursorQuery {
-    /// Whether the query was already seen.
-    seen: bool,
-    /// The end of the previous chunk, for a query split across chunks.
-    tail: Vec<u8>,
+/// A terminal query the daemon answers before any viewer attached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupQuery {
+    /// Primary device attributes: `ESC [ c` or `ESC [ 0 c`.
+    DeviceAttributes,
+    /// Cursor position report: `ESC [ 6 n`.
+    CursorPosition,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
-impl StartupCursorQuery {
-    const QUERY: &'static [u8] = b"\x1b[6n";
+/// Finds [`StartupQuery`]s in a terminal's output, even when one is split
+/// across chunks.
+///
+/// A small control-sequence parser: only a complete CSI with no private
+/// marker or intermediate byte counts, so `ESC [ > c` (secondary attributes),
+/// `ESC [ ? 6 n` and `ESC [ 61 m` are not mistaken for one.
+#[derive(Default)]
+struct StartupQueries {
+    state: QueryScan,
+    /// Parameter bytes of the CSI being read.
+    params: Vec<u8>,
+    /// Whether the CSI being read has an intermediate byte.
+    intermediate: bool,
+}
 
-    /// Returns `true` exactly once: for the chunk that completes the first
-    /// query.
-    fn feed(&mut self, data: &[u8]) -> bool {
-        if self.seen {
-            return false;
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum QueryScan {
+    #[default]
+    Ground,
+    Escape,
+    Csi,
+}
+
+impl StartupQueries {
+    /// Longest parameter string kept; a longer one is no query of ours.
+    const MAX_PARAMS: usize = 16;
+
+    /// Appends every query completed in `data` to `found`, in order, with
+    /// the offset in `data` just past the query's last byte.
+    fn feed(&mut self, data: &[u8], found: &mut Vec<(StartupQuery, usize)>) {
+        for (index, &byte) in data.iter().enumerate() {
+            match self.state {
+                QueryScan::Ground => {
+                    if byte == 0x1b {
+                        self.state = QueryScan::Escape;
+                    }
+                }
+                QueryScan::Escape => match byte {
+                    b'[' => {
+                        self.state = QueryScan::Csi;
+                        self.params.clear();
+                        self.intermediate = false;
+                    }
+                    0x1b => {}
+                    _ => self.state = QueryScan::Ground,
+                },
+                QueryScan::Csi => match byte {
+                    0x30..=0x3f => {
+                        if self.params.len() < Self::MAX_PARAMS {
+                            self.params.push(byte);
+                        } else {
+                            self.intermediate = true;
+                        }
+                    }
+                    0x20..=0x2f => self.intermediate = true,
+                    0x40..=0x7e => {
+                        if !self.intermediate {
+                            match (byte, self.params.as_slice()) {
+                                (b'c', b"" | b"0") => {
+                                    found.push((StartupQuery::DeviceAttributes, index + 1));
+                                }
+                                (b'n', b"6") => {
+                                    found.push((StartupQuery::CursorPosition, index + 1));
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.state = QueryScan::Ground;
+                    }
+                    0x1b => self.state = QueryScan::Escape,
+                    // CAN and SUB cancel the sequence; other C0 controls are
+                    // executed inside it and the sequence goes on.
+                    0x18 | 0x1a => self.state = QueryScan::Ground,
+                    0x00..=0x1f => {}
+                    _ => self.state = QueryScan::Ground,
+                },
+            }
         }
-        let mut joined = std::mem::take(&mut self.tail);
-        joined.extend_from_slice(data);
-        if joined
-            .windows(Self::QUERY.len())
-            .any(|window| window == Self::QUERY)
-        {
-            self.seen = true;
-            return true;
-        }
-        let keep = joined.len().min(Self::QUERY.len() - 1);
-        self.tail = joined.split_off(joined.len() - keep);
-        false
     }
 }
 
 /// The reply to a cursor-position query for a zero-based `(column, row)`.
-#[cfg_attr(not(windows), allow(dead_code))]
 fn cursor_report(col: u16, row: u16) -> String {
     format!("\x1b[{};{}R", u32::from(row) + 1, u32::from(col) + 1)
 }
@@ -2055,8 +2351,119 @@ impl AnsweredQueries {
 pub enum ViewerInputError {
     /// The viewer is not attached to this terminal (any more).
     NotAttached,
+    /// The input queue is full: the program is not reading its input.
+    Backpressure,
     /// The PTY could not be written.
     Io(std::io::Error),
+}
+
+/// Who sent one queued input.
+#[derive(Debug)]
+enum InputSource {
+    /// An attached viewer. A marked reply is arbitrated when it is written.
+    Viewer {
+        /// The viewer.
+        id: ViewerId,
+        /// Which query it answers, if any.
+        reply: QueryReply,
+    },
+    /// The daemon's answer to a query sent before any viewer attached.
+    Daemon,
+}
+
+/// One input waiting for the writer thread.
+#[derive(Debug)]
+struct InputItem {
+    source: InputSource,
+    data: Vec<u8>,
+}
+
+/// A terminal's input, queued for its writer thread.
+#[derive(Default)]
+pub(super) struct InputQueue {
+    state: Mutex<InputState>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct InputState {
+    items: VecDeque<InputItem>,
+    /// Bytes queued or being written.
+    bytes: usize,
+    /// Why input is no longer taken, once it is not.
+    closed: Option<String>,
+}
+
+impl InputQueue {
+    /// Queues `item`, or refuses it when the input is closed or full.
+    fn push(&self, item: InputItem) -> Result<(), ViewerInputError> {
+        let mut state = lock(&self.state);
+        if let Some(reason) = &state.closed {
+            return Err(ViewerInputError::Io(std::io::Error::other(reason.clone())));
+        }
+        let bytes = item.data.len();
+        if state.bytes > 0 && state.bytes.saturating_add(bytes) > INPUT_QUEUE_BYTES {
+            return Err(ViewerInputError::Backpressure);
+        }
+        state.bytes += bytes;
+        state.items.push_back(item);
+        drop(state);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    /// The next input to write, waiting for one; `None` once closed.
+    fn next(&self) -> Option<InputItem> {
+        let mut state = lock(&self.state);
+        loop {
+            if state.closed.is_some() {
+                return None;
+            }
+            if let Some(item) = state.items.pop_front() {
+                return Some(item);
+            }
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Frees the room of an input that was written (or dropped).
+    fn done(&self, bytes: usize) {
+        let mut state = lock(&self.state);
+        state.bytes = state.bytes.saturating_sub(bytes);
+    }
+
+    /// Stops taking input and drops what still waits. The first reason is
+    /// kept.
+    fn close(&self, reason: &str) {
+        let mut state = lock(&self.state);
+        state.closed.get_or_insert_with(|| reason.to_owned());
+        state.items.clear();
+        state.bytes = 0;
+        drop(state);
+        self.ready.notify_all();
+    }
+
+    /// Bytes queued or being written (tests).
+    #[cfg(test)]
+    fn queued_bytes(&self) -> usize {
+        lock(&self.state).bytes
+    }
+
+    /// Whether input is no longer taken (tests).
+    #[cfg(test)]
+    fn is_closed(&self) -> bool {
+        lock(&self.state).closed.is_some()
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Ends the writer thread, which holds the session only weakly.
+        self.input.close("terminal input is closed");
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2083,6 +2490,11 @@ trait CloseSignals: Send + Sync {
     /// Signals one process by pid.
     fn pid(&self, pid: Option<i32>, signal: Signal) {
         signal_pid(pid, signal);
+    }
+
+    /// Whether the process group still has a member.
+    fn group_alive(&self, pgid: i32) -> bool {
+        group_alive(pgid)
     }
 }
 
@@ -2133,6 +2545,26 @@ fn signal_group(pgid: i32, signal: Signal) {
     #[cfg(windows)]
     {
         let _ = (pgid, signal);
+    }
+}
+
+/// Whether any process is left in a process group.
+///
+/// Signal 0 checks without sending anything; `EPERM` still means a member
+/// exists. Windows has no process groups here.
+fn group_alive(pgid: i32) -> bool {
+    #[cfg(unix)]
+    {
+        if pgid <= 0 {
+            return false;
+        }
+        let result = unsafe { libc::kill(-pgid, 0) };
+        result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(windows)]
+    {
+        let _ = pgid;
+        false
     }
 }
 
@@ -2964,6 +3396,97 @@ mod tests {
         );
     }
 
+    /// The Unix exit watcher publishes the shell's exit while the reader is
+    /// still blocked: here the reader is a pipe whose write end the test
+    /// holds, so it never reaches end of file and only the watcher can
+    /// publish (t3code #54308).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_exit_watcher_publishes_while_the_reader_is_blocked() {
+        let pty = portable_pty::native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open pty");
+        let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+        command.args(["-c", "exit 3"]);
+        let child = pty.slave.spawn_command(command).expect("spawn child");
+        drop(pty.slave);
+        let pid = libc::pid_t::try_from(child.process_id().expect("pid")).expect("pid fits");
+        let writer = pty.master.take_writer().expect("pty writer");
+        let session = Arc::new(Session::new(
+            TerminalId::new("term_exit_watcher"),
+            1,
+            None,
+            HostId::new("host_test"),
+            "/tmp".into(),
+            "/bin/sh".into(),
+            80,
+            24,
+            pty.master,
+            child,
+            writer,
+        ));
+
+        // Wait for the shell to exit without reaping it, so the deadline
+        // below counts from its exit.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let waited = loop {
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if result == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break result;
+            }
+        };
+        assert_eq!(waited, 0, "the shell exits");
+
+        let (reader, held_writer) = std::io::pipe().expect("pipe");
+        let mut exits = session.exit_watch();
+        session.start_reader(Box::new(reader));
+        let exit = tokio::time::timeout(Duration::from_secs(1), exits.wait_for(Option::is_some))
+            .await
+            .expect("the watcher publishes the exit within a second")
+            .expect("exit watch")
+            .clone()
+            .expect("exit");
+        assert_eq!(exit.status, 3);
+        assert!(!session.is_alive());
+        assert!(session.running_shell_pid().is_none());
+
+        // Published once: nothing changes the exit again.
+        exits.mark_unchanged();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !exits.has_changed().expect("exit watch"),
+            "the exit is published once"
+        );
+        assert_eq!(session.info().exit.expect("exit").status, 3);
+
+        // The zombie was reaped: the pid is no child of ours any more.
+        let mut status = 0;
+        let reaped = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        assert_eq!(reaped, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD),
+            "the shell was reaped"
+        );
+
+        // The reader ends once its pipe closes, and publishes nothing more.
+        drop(held_writer);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!exits.has_changed().expect("exit watch"));
+    }
+
     /// A child that reaps and then keeps the `try_wait` caller (and the child
     /// lock) busy long enough for the test to start `finish` in between.
     #[derive(Debug)]
@@ -3319,19 +3842,269 @@ mod tests {
         (Mutex::new(map), Mutex::new(AnsweredQueries::default()))
     }
 
-    #[test]
-    fn the_first_cursor_query_is_found_once_even_when_split() {
-        let mut query = StartupCursorQuery::default();
-        assert!(!query.feed(b"hello"));
-        assert!(!query.feed(b"\x1b["));
-        assert!(query.feed(b"6n rest"), "a query split across chunks");
-        assert!(!query.feed(b"\x1b[6n"), "only the first query");
+    fn startup_queries(chunks: &[&[u8]]) -> Vec<StartupQuery> {
+        let mut scanner = StartupQueries::default();
+        let mut found = Vec::new();
+        for chunk in chunks {
+            scanner.feed(chunk, &mut found);
+        }
+        found.into_iter().map(|(query, _)| query).collect()
+    }
 
-        let mut query = StartupCursorQuery::default();
-        assert!(query.feed(b"\x1b[?25l\x1b[6n"));
-        let mut query = StartupCursorQuery::default();
-        assert!(!query.feed(b"\x1b[61m"), "another sequence");
-        assert!(query.tail.len() < StartupCursorQuery::QUERY.len());
+    #[test]
+    fn startup_queries_are_found_even_when_split() {
+        use StartupQuery::{CursorPosition, DeviceAttributes};
+        assert_eq!(startup_queries(&[b"hello"]), []);
+        assert_eq!(
+            startup_queries(&[b"\x1b[", b"6n rest"]),
+            [CursorPosition],
+            "a query split across chunks"
+        );
+        assert_eq!(
+            startup_queries(&[b"\x1b[6n", b"\x1b[c", b"\x1b[0c"]),
+            [CursorPosition, DeviceAttributes, DeviceAttributes],
+            "every query, in order"
+        );
+        assert_eq!(
+            startup_queries(&[b"\x1b[?25l\x1b", b"[6n"]),
+            [CursorPosition]
+        );
+        assert_eq!(
+            startup_queries(&[b"\x1b[61m\x1b[>c\x1b[?6n\x1b[1c\x1b[ c\x1b[16n"]),
+            [],
+            "other sequences, secondary attributes and private reports are no query"
+        );
+        assert_eq!(
+            startup_queries(&[b"\x1b[\x186n\x1b[\rc"]),
+            [DeviceAttributes],
+            "CAN cancels a sequence; a carriage return inside one does not"
+        );
+    }
+
+    /// A writer that records each write and can be told to block.
+    struct BlockingWriter {
+        written: Arc<Mutex<Vec<u8>>>,
+        release: Option<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Write for BlockingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if let Some(release) = self.release.take() {
+                // Stands in for a PTY whose program stopped reading.
+                let _ = release.recv();
+            }
+            lock(&self.written).extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn session_with_writer(writer: Box<dyn Write + Send>) -> Arc<Session> {
+        let pty = portable_pty::native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open pty");
+        let session = Arc::new(Session::new(
+            TerminalId::new("term_input"),
+            1,
+            None,
+            HostId::new("host_test"),
+            "/tmp".into(),
+            "/bin/sh".into(),
+            80,
+            24,
+            pty.master,
+            Box::new(ReapedChild),
+            writer,
+        ));
+        session.start_writer();
+        session
+    }
+
+    async fn wait_for_bytes(written: &Arc<Mutex<Vec<u8>>>, expected: &[u8]) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while lock(written).as_slice() != expected {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected {expected:?}, got {:?}",
+                lock(written)
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[test]
+    fn the_input_queue_refuses_input_past_its_bound() {
+        let queue = InputQueue::default();
+        let item = |bytes: usize| InputItem {
+            source: InputSource::Daemon,
+            data: vec![b'x'; bytes],
+        };
+        queue
+            .push(item(INPUT_QUEUE_BYTES + 10))
+            .expect("one large write is taken while nothing waits");
+        assert!(matches!(
+            queue.push(item(1)),
+            Err(ViewerInputError::Backpressure)
+        ));
+        let next = queue.next().expect("the large write");
+        assert_eq!(
+            queue.queued_bytes(),
+            INPUT_QUEUE_BYTES + 10,
+            "a write in progress still holds its room"
+        );
+        queue.done(next.data.len());
+        queue.push(item(INPUT_QUEUE_BYTES / 2)).expect("room again");
+        queue
+            .push(item(INPUT_QUEUE_BYTES / 2))
+            .expect("up to the bound");
+        assert!(matches!(
+            queue.push(item(1)),
+            Err(ViewerInputError::Backpressure)
+        ));
+        queue.close("closed for the test");
+        assert_eq!(queue.queued_bytes(), 0, "closing drops what waits");
+        assert!(queue.next().is_none());
+        assert!(matches!(queue.push(item(1)), Err(ViewerInputError::Io(_))));
+    }
+
+    #[tokio::test]
+    async fn input_to_a_program_that_stopped_reading_never_blocks_the_caller() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let session = session_with_writer(Box::new(BlockingWriter {
+            written: Arc::clone(&written),
+            release: Some(release_rx),
+        }));
+        let (viewer, _rx) = viewer();
+        session.add_viewer(7, 80, 24, true, viewer);
+
+        // Before, the first write blocked this caller (the connection's task)
+        // until the program read; now every call returns at once, and the
+        // queue refuses input once it holds its bound.
+        let paste = vec![b'p'; 64 * 1024];
+        let started = std::time::Instant::now();
+        let mut refused = false;
+        for _ in 0..(INPUT_QUEUE_BYTES / paste.len() + 4) {
+            match session.write_viewer_input(7, &paste, QueryReply::No) {
+                Ok(()) => {}
+                Err(ViewerInputError::Backpressure) => {
+                    refused = true;
+                    break;
+                }
+                Err(error) => panic!("unexpected input error: {error:?}"),
+            }
+        }
+        let elapsed = started.elapsed();
+        let _ = release_tx.send(());
+        assert!(refused, "a full queue is refused with backpressure");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "queueing must not wait for the PTY (took {elapsed:?})"
+        );
+        let expected = vec![b'p'; INPUT_QUEUE_BYTES];
+        wait_for_bytes(&written, &expected).await;
+        session
+            .write_viewer_input(7, b"after", QueryReply::No)
+            .expect("the queue takes input again once the program reads");
+        let mut expected = expected;
+        expected.extend_from_slice(b"after");
+        wait_for_bytes(&written, &expected).await;
+    }
+
+    #[tokio::test]
+    async fn input_from_a_viewer_that_is_not_attached_is_refused() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let session = session_with_writer(Box::new(RecordingWriter(Arc::clone(&written))));
+        assert!(matches!(
+            session.write_viewer_input(3, b"guess", QueryReply::No),
+            Err(ViewerInputError::NotAttached)
+        ));
+        session.close_pty();
+        let (viewer, _rx) = viewer();
+        session.add_viewer(3, 80, 24, true, viewer);
+        assert!(
+            matches!(
+                session.write_viewer_input(3, b"late", QueryReply::No),
+                Err(ViewerInputError::Io(_))
+            ),
+            "a closed terminal reports that it takes no more input"
+        );
+        assert!(lock(&written).is_empty());
+    }
+
+    #[tokio::test]
+    async fn queued_replies_are_written_once_in_order() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let session = session_with_writer(Box::new(RecordingWriter(Arc::clone(&written))));
+        let (first, _first_rx) = attached_viewer(10);
+        let (second, _second_rx) = attached_viewer(10);
+        session.add_viewer(1, 80, 24, true, first);
+        session.add_viewer(2, 80, 24, true, second);
+        for (viewer, data, reply) in [
+            (2, &b"A"[..], at(3, 0)),
+            (1, b"B", at(3, 0)),
+            (1, b"C", at(4, 0)),
+            (2, b"D", QueryReply::No),
+        ] {
+            session
+                .write_viewer_input(viewer, data, reply)
+                .expect("queued");
+        }
+        wait_for_bytes(&written, b"ACD").await;
+        assert!(lock(&session.answers).is_answered(3, 0));
+        assert!(lock(&session.answers).is_answered(4, 0));
+    }
+
+    #[tokio::test]
+    async fn the_daemon_answers_startup_queries_until_a_viewer_attaches() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let session = session_with_writer(Box::new(RecordingWriter(Arc::clone(&written))));
+        session.push_output(b"fish\x1b[c");
+        session.push_output(b"\r\n> \x1b[6n");
+        // The cursor after "> " on the second row, one-based.
+        let mut expected = b"\x1b[?1;2c\x1b[2;3R".to_vec();
+        wait_for_bytes(&written, &expected).await;
+
+        // From the attach snapshot on, the viewer gets every chunk raw and
+        // answers it itself; the daemon must not answer a second time.
+        let (viewer, _rx) = viewer();
+        session.add_viewer(1, 80, 24, true, viewer);
+        let _ = session.capture_for_attach();
+        session.push_output(b"\x1b[c\x1b[6n");
+        session
+            .write_viewer_input(1, b"END", QueryReply::No)
+            .expect("typed input");
+        expected.extend_from_slice(b"END");
+        wait_for_bytes(&written, &expected).await;
+
+        // Even when that viewer leaves again.
+        session.remove_viewer(1);
+        session.push_output(b"\x1b[c");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(lock(&written).as_slice(), expected.as_slice());
+    }
+
+    #[tokio::test]
+    async fn a_cursor_query_is_answered_where_it_was_asked() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let session = session_with_writer(Box::new(RecordingWriter(Arc::clone(&written))));
+        // One chunk: the query after "ab", then more text and a second query.
+        session.push_output(b"ab\x1b[6ncdef\r\nxy\x1b[6nz");
+        // Row 1 column 3, then row 2 column 3; not the cursor after "z".
+        wait_for_bytes(&written, b"\x1b[1;3R\x1b[2;3R").await;
+        assert_eq!(
+            lock(&session.screen).vt.cursor(),
+            (3, 1),
+            "the whole chunk still reaches the grid"
+        );
     }
 
     #[test]
@@ -4940,6 +5713,207 @@ mod tests {
             &*lock(&signals.pids),
             &[(None, Signal::Kill)],
             "a shell that is still running keeps the pid SIGKILL fallback"
+        );
+    }
+    /// Close signals whose process group is reported gone (or not).
+    #[derive(Debug, Default)]
+    struct GroupStateSignals {
+        alive: bool,
+        groups: Mutex<Vec<(i32, Signal)>>,
+    }
+
+    impl CloseSignals for GroupStateSignals {
+        fn hangup(&self, _pid: i32) -> bool {
+            false
+        }
+
+        fn group(&self, pgid: i32, signal: Signal) {
+            lock(&self.groups).push((pgid, signal));
+        }
+
+        fn pid(&self, _pid: Option<i32>, _signal: Signal) {}
+
+        fn group_alive(&self, _pgid: i32) -> bool {
+            self.alive
+        }
+    }
+
+    fn session_with_group(alive: bool) -> (Session, Arc<GroupStateSignals>) {
+        let pty = portable_pty::native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open pty");
+        let writer = pty.master.take_writer().expect("pty writer");
+        let mut session = Session::new(
+            TerminalId::new("term_group"),
+            1,
+            None,
+            HostId::new("host_test"),
+            "/tmp".into(),
+            "/bin/sh".into(),
+            80,
+            24,
+            pty.master,
+            Box::new(ReapedChild),
+            writer,
+        );
+        let signals = Arc::new(GroupStateSignals {
+            alive,
+            groups: Mutex::new(Vec::new()),
+        });
+        // Never a real group: the recorder receives every signal.
+        session.process_group = Some(0x7fff_fff0);
+        session.signals = signals.clone();
+        (session, signals)
+    }
+
+    #[tokio::test]
+    async fn the_term_grace_is_skipped_once_the_group_is_gone() {
+        let (gone, signals) = session_with_group(false);
+        let started = std::time::Instant::now();
+        gone.kill_with_grace().await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < TERM_GRACE,
+            "a group that already ended is not given a TERM grace (took {elapsed:?})"
+        );
+        assert_eq!(
+            *lock(&signals.groups),
+            [(0x7fff_fff0, Signal::Term), (0x7fff_fff0, Signal::Kill)],
+            "TERM and KILL still go out"
+        );
+
+        let (running, _signals) = session_with_group(true);
+        let started = std::time::Instant::now();
+        running.kill_with_grace().await;
+        assert!(
+            started.elapsed() >= TERM_GRACE,
+            "a group with members still gets its TERM grace"
+        );
+    }
+
+    /// A terminal whose shell hears the hangup but does not exit, so each
+    /// close waits out its whole hangup grace.
+    fn stubborn_session(manager: &super::super::TerminalManager, index: u32) -> Arc<Session> {
+        let pty = portable_pty::native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open pty");
+        let writer = pty.master.take_writer().expect("pty writer");
+        let mut session = Session::new(
+            TerminalId::new(format!("term_stubborn_{index}")),
+            index,
+            None,
+            HostId::new("host_test"),
+            "/tmp".into(),
+            "/bin/sh".into(),
+            80,
+            24,
+            pty.master,
+            Box::new(UnexitingChild {
+                // Never a real pid: the recorder receives every signal.
+                pid: 0x7fff_ff00 + index,
+            }),
+            writer,
+        );
+        session.process_group = None;
+        session.signals = Arc::new(RecordedSignals::default());
+        let session = Arc::new(session);
+        lock(&manager.sessions).insert(session.id().clone(), Arc::clone(&session));
+        session
+    }
+
+    /// A running shell that only exits through its handle kill.
+    #[derive(Debug)]
+    struct UnexitingChild {
+        pid: u32,
+    }
+
+    impl portable_pty::ChildKiller for UnexitingChild {
+        fn kill(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+            Box::new(Self { pid: self.pid })
+        }
+    }
+
+    impl portable_pty::Child for UnexitingChild {
+        fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+            Ok(None)
+        }
+
+        fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+            Err(std::io::Error::other("the test child never exits"))
+        }
+
+        fn process_id(&self) -> Option<u32> {
+            Some(self.pid)
+        }
+
+        #[cfg(windows)]
+        fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
+            None
+        }
+    }
+
+    fn test_manager() -> super::super::TerminalManager {
+        super::super::TerminalManager::new(
+            HostId::new("host_test"),
+            Arc::new(super::super::TracingAudit),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_ends_every_terminal_at_once() {
+        let manager = test_manager();
+        let sessions: Vec<_> = (1..=4)
+            .map(|index| stubborn_session(&manager, index))
+            .collect();
+        let started = std::time::Instant::now();
+        manager.shutdown().await;
+        let elapsed = started.elapsed();
+        // One after another, four hangup graces take over 8 s.
+        assert!(
+            elapsed < HANGUP_GRACE * 2,
+            "terminals must be closed in parallel (took {elapsed:?})"
+        );
+        for session in &sessions {
+            assert!(session.input.is_closed(), "every terminal was closed");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_waits_for_a_close_already_running() {
+        let manager = Arc::new(test_manager());
+        let session = stubborn_session(&manager, 1);
+        let closing = {
+            let manager = Arc::clone(&manager);
+            let id = session.id().clone();
+            tokio::spawn(async move { manager.close(&id).await })
+        };
+        // The close has taken the terminal out of the map and is waiting
+        // out the hangup grace.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while manager.terminal_count() > 0 {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Dropping the caller does not stop the close either.
+        closing.abort();
+        manager.shutdown().await;
+        assert!(
+            session.input.is_closed(),
+            "shutdown returned only after the running close ended the terminal"
         );
     }
 }

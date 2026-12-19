@@ -1,3 +1,5 @@
+import { noteHandOff } from "./otaSafeApply";
+
 /**
  * Opens an absolute web link outside the app.
  *
@@ -8,6 +10,9 @@
 export async function openExternalUrl(url: string): Promise<void> {
   if (!/^https?:\/\//i.test(url)) return;
   if (typeof window === "undefined") return;
+  // The person comes back to this page from the browser (a sign-in): the
+  // phone must not switch interfaces on that return (`otaSafeApply.ts`).
+  noteHandOff();
 
   const internals = (
     window as unknown as {
