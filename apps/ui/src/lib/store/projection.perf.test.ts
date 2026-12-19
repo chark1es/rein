@@ -81,4 +81,52 @@ describe("projection budgets", () => {
     const repeatPrompt = longThreadEvents("t", { turns: 1 })[0]?.event as Event;
     expect(foldEvent(before, repeatPrompt)).toBe(before);
   });
+
+  test("a delta into a long turn's newest reply reads only from the end", () => {
+    let log = createThreadLog();
+    const fold = (event: Event) => {
+      log = foldEvent(log, event);
+    };
+    fold({
+      type: "turn_started",
+      thread_id: "t",
+      turn_id: "live",
+      started_at: "2026-01-01T00:00:00Z",
+    });
+    for (let index = 0; index < 500; index += 1) {
+      fold({
+        type: "item_completed",
+        thread_id: "t",
+        turn_id: "live",
+        item: {
+          kind: "message",
+          item_id: `step_${index}`,
+          role: "assistant",
+          text: "x",
+          attachments: [],
+        },
+      });
+    }
+    fold({ type: "message_delta", thread_id: "t", turn_id: "live", item_id: "reply", text: "a" });
+    // Count reads of every earlier item's kind.
+    let reads = 0;
+    const items = log.turns.at(-1)?.items ?? [];
+    for (let index = 0; index < items.length - 1; index += 1) {
+      const item = items[index] as object;
+      const kind = (item as { kind: string }).kind;
+      items[index] = Object.defineProperty({ ...item }, "kind", {
+        get: () => {
+          reads += 1;
+          return kind;
+        },
+        enumerable: true,
+      }) as (typeof items)[number];
+    }
+    for (let index = 0; index < 20; index += 1) {
+      fold({ type: "message_delta", thread_id: "t", turn_id: "live", item_id: "reply", text: "b" });
+    }
+    const reply = log.turns.at(-1)?.items.at(-1);
+    expect(reply?.kind === "message" ? reply.text : "").toBe(`a${"b".repeat(20)}`);
+    expect(reads).toBe(0);
+  });
 });

@@ -426,8 +426,18 @@ function upsertDelegated(turn: StreamTurn, item: DelegatedItem): void {
   }
 }
 
+/**
+ * Where a message sits in its turn. Read from the end: a streamed delta
+ * almost always lands on the newest item, so a long turn is not scanned from
+ * its first item on every delta (T3 Code "a streaming reply finds its row
+ * without scanning the thread"). Each id is upserted, so it appears once.
+ */
 function messageIndex(turn: StreamTurn, itemId: string): number {
-  return turn.items.findIndex((item) => item.kind === "message" && item.itemId === itemId);
+  for (let index = turn.items.length - 1; index >= 0; index -= 1) {
+    const item = turn.items[index];
+    if (item?.kind === "message" && item.itemId === itemId) return index;
+  }
+  return -1;
 }
 
 /**
