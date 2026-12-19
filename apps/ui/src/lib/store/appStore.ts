@@ -4214,8 +4214,15 @@ function forgetRefusedHost(app: ReinClient): void {
  * Writes what changed since the last save: the list and cursor, and each
  * loaded log that moved. Only a reconciled, live view is saved; a list still
  * showing saved data has nothing new to write.
+ *
+ * A `periodic` save (the timer's) leaves out a log whose turn is still
+ * running: that log changes with every flush, and each write would clone the
+ * whole transcript (t3code #4006). It is written once the turn ends, or when
+ * the app is put away, a computer switched or the connection rebuilt (every
+ * other caller). A crash mid-turn loses only that turn from the saved copy;
+ * the daemon still has it.
  */
-async function saveToCache(): Promise<void> {
+async function saveToCache({ periodic = false }: { periodic?: boolean } = {}): Promise<void> {
   const cache = frontCache();
   const hostKey = liveHostKey;
   const app = client;
@@ -4294,6 +4301,7 @@ async function saveToCache(): Promise<void> {
     // the person did open in the device's bounded copy (ADR-101).
     if (warmOnly.includes(threadId)) continue;
     if (savedLogRefs.get(threadId) === log) continue;
+    if (periodic && log.turns.at(-1)?.status === "running") continue;
     savedLogRefs.set(threadId, log);
     logs.push({ threadId, log });
   }
@@ -4309,7 +4317,7 @@ function scheduleCacheSave(): void {
   if (saveTimer !== null || liveHostKey === null || appAway) return;
   saveTimer = setTimeout(() => {
     saveTimer = null;
-    void saveToCache();
+    void saveToCache({ periodic: true });
   }, CACHE_SAVE_INTERVAL_MS);
 }
 

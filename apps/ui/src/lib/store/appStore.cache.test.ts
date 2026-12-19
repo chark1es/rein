@@ -601,6 +601,62 @@ describe("saving a live view", () => {
     expect(saveHost).toHaveBeenCalledTimes(2);
   });
 
+  it("leaves a running turn's log out of the timed save, and writes it once the turn ends", async () => {
+    vi.useFakeTimers();
+    const cache = new ThreadCache(memoryBackend());
+    const saveLogs = vi.spyOn(cache, "saveLogs");
+    const app = await boot(cache);
+    connect(ready());
+    await flush();
+    const running = { ...turn("u2"), status: "running" as const };
+    app.store.setState({
+      ...app.getState(),
+      logs: { t1: savedLog([turn("u1"), running], 52) },
+    });
+    // A reply streams: the log changes on every flush, for many saves.
+    for (let index = 0; index < 4; index += 1) {
+      app.store.setState({
+        ...app.getState(),
+        logs: { t1: savedLog([turn("u1"), { ...running, items: [] }], 53 + index) },
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      await flush();
+    }
+    expect(saveLogs).not.toHaveBeenCalled();
+    expect(await cache.loadLog("journal:jrn_a", "t1")).toBeNull();
+
+    // The turn ends: the next save writes it.
+    app.store.setState({
+      ...app.getState(),
+      logs: { t1: savedLog([turn("u1"), turn("u2")], 60) },
+    });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flush();
+    expect(saveLogs).toHaveBeenCalledTimes(1);
+    expect((await cache.loadLog("journal:jrn_a", "t1"))?.nextSeq).toBe(60);
+  });
+
+  it("writes a running turn's log when the connection is rebuilt", async () => {
+    // Putting the app away, switching computers and rebuilding the
+    // connection share this full save; only the timed one waits.
+    vi.useFakeTimers();
+    const cache = new ThreadCache(memoryBackend());
+    const app = await boot(cache);
+    connect(ready());
+    await flush();
+    app.store.setState({
+      ...app.getState(),
+      logs: { t1: savedLog([turn("u1"), { ...turn("u2"), status: "running" }], 52) },
+    });
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flush();
+    expect(await cache.loadLog("journal:jrn_a", "t1")).toBeNull();
+
+    app.restartConnection();
+    await flush();
+    expect((await cache.loadLog("journal:jrn_a", "t1"))?.nextSeq).toBe(52);
+  });
+
   it("saves nothing for a daemon without an identity", async () => {
     vi.useFakeTimers();
     const cache = new ThreadCache(memoryBackend());
