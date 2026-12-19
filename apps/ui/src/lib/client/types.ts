@@ -243,6 +243,12 @@ export type ClientOptions = {
   transportFactory?: TransportFactory;
   /** Human label for the status bar. */
   transportLabel?: string;
+  /**
+   * Whether `localhost` here reaches the daemon's own `localhost` (ADR-205).
+   * Defaults to whether the daemon is on this computer; a WSL distro under
+   * NAT networking is on this computer but has a loopback of its own.
+   */
+  sharesLoopback?: boolean;
   requestTimeoutMs?: number;
   /**
    * The event topics every subscribe asks for; every topic by default. A

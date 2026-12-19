@@ -302,7 +302,7 @@ async function target(tab: BrowserTab, shown: string): Promise<Target> {
         : OPEN_POLICY;
     return { load: shown, shown, forwarded: null, policy, lease: null };
   }
-  if (!remote) {
+  const local = async (): Promise<Target> => {
     // On its own computer a person's tab opens any localhost; an agent's
     // only the servers its thread started.
     if (tab.owner === "person") {
@@ -313,9 +313,14 @@ async function target(tab: BrowserTab, shown: string): Promise<Target> {
     ports.add(port);
     agentPorts.set(tab.id, ports);
     return { load: shown, shown, forwarded: null, policy: agentPolicy(tab.id), lease: null };
-  }
+  };
+  // A WSL distro is this computer with a loopback of its own: its localhost
+  // goes through a forward like another computer's (ADR-205).
+  if (client.sharesLoopback) return local();
   // Forwards carry plain HTTP; an HTTPS page is refused, never rewritten.
   if (new URL(shown).protocol !== "http:") {
+    // A WSL distro's HTTPS server keeps loading through the localhost relay.
+    if (client.sameComputer) return local();
     throw new Unreachable({ kind: "unreachable", reason: "https", port });
   }
   const view = await serverList(client, tab.threadId, port);
@@ -323,6 +328,8 @@ async function target(tab: BrowserTab, shown: string): Promise<Target> {
   if (plan.kind === "blocked") {
     throw new Unreachable({ kind: "unreachable", reason: plan.reason, port });
   }
+  // The distro's tunnel is off: this device's localhost relay, as before.
+  if (plan.kind === "local") return local();
   requireListed(view, port);
   const preview = await serverPreview(client, tab.threadId, { port }, plan);
   const forwarded: Forwarded = { port, origin: new URL(preview.url).origin };

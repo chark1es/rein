@@ -85,6 +85,8 @@ export function createWslClient(wsUrl: string, handle: string): ReinClient {
   return new ReinClient({
     url: wsUrl,
     transportLabel: "direct",
+    // Its own loopback: pages go through the tunnel (ADR-205).
+    sharesLoopback: false,
     transportFactory: () => verifiedTransport(distro),
     requestTimeoutMs: 10_000,
     reconnect: { baseMs: 400, maxMs: 8_000, jitter: 0.2, maxAttempts: 10 },
@@ -95,6 +97,7 @@ export function createWslPrimaryClient(distro: string, url: string, _handle: str
   return new ReinClient({
     url,
     transportLabel: "direct",
+    sharesLoopback: false,
     transportFactory: () => verifiedTransport(distro),
   });
 }
