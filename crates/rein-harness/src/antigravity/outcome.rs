@@ -778,7 +778,9 @@ fn go_duration(text: &str) -> Option<Duration> {
         rest = &rest[unit.len()..];
         total += amount * seconds;
     }
-    (total.is_finite() && total >= 0.0 && total < 1e10).then(|| Duration::from_secs_f64(total))
+    (0.0..1e10)
+        .contains(&total)
+        .then(|| Duration::from_secs_f64(total))
 }
 
 #[cfg(test)]
