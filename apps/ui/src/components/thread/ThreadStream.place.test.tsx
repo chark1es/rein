@@ -43,6 +43,8 @@ vi.mock("@tanstack/react-virtual", () => ({
     measureElement: () => undefined,
     scrollToIndex: virtual.scrollToIndex,
     scrollToOffset: virtual.scrollToOffset,
+    scrollToEnd: () => undefined,
+    cancelScroll: () => undefined,
     get scrollOffset() {
       return virtual.offset;
     },
@@ -114,6 +116,10 @@ function scrollUp(container: HTMLElement): void {
   const scroller = container.querySelector(".q-stream") as HTMLElement;
   Object.defineProperty(scroller, "scrollHeight", { value: 5_000, configurable: true });
   Object.defineProperty(scroller, "clientHeight", { value: 500, configurable: true });
+  scroller.scrollTop = 4_500;
+  fireEvent.scroll(scroller);
+  // A wheel moving up leaves the end; the scroll it makes lands 1,200 px down.
+  fireEvent.wheel(scroller, { deltaY: -100 });
   scroller.scrollTop = 1_200;
   fireEvent.scroll(scroller);
 }

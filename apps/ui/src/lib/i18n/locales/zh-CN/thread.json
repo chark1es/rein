@@ -76,6 +76,7 @@
   },
   "stream": {
     "label": "对话内容",
+    "jumpToLatest": "跳到最新",
     "sending": "正在发送…",
     "sent": "已发送",
     "waiting": "等待连接",

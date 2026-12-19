@@ -76,6 +76,7 @@
   },
   "stream": {
     "label": "Thread stream",
+    "jumpToLatest": "Jump to latest",
     "sending": "Sending…",
     "sent": "Sent",
     "waiting": "Waiting for connection",

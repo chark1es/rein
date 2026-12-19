@@ -76,6 +76,7 @@
   },
   "stream": {
     "label": "スレッドの内容",
+    "jumpToLatest": "最新へ移動",
     "sending": "送信中…",
     "sent": "送信済み",
     "waiting": "接続を待っています",

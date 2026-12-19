@@ -76,6 +76,7 @@
   },
   "stream": {
     "label": "Contenido del hilo",
+    "jumpToLatest": "Ir a lo más reciente",
     "sending": "Enviando…",
     "sent": "Enviado",
     "waiting": "Esperando conexión",
