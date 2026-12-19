@@ -63,8 +63,9 @@ and what you can switch off. The decision records are ADR-158 and ADR-203 in
   ends the server's process group (a `npm run dev` is npm, a shell and node): SIGTERM, then
   SIGKILL after 3 seconds if anything is left. When the server shares a group rein keeps (the
   harness's, a terminal shell's), only the server process is signalled. On Windows it runs
-  `taskkill /T`, then `taskkill /T /F`. The row leaves the list when the server is gone. An older
-  computer does not offer Stop.
+  `taskkill /T`, then `taskkill /T /F`. The row leaves the list when the server is gone. When the
+  computer cannot tell which process holds the port (it will not report its start time), nothing
+  is signalled and the row says so. An older computer does not offer Stop.
 
 ## Opening a page
 

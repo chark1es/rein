@@ -78,6 +78,9 @@ pub(crate) enum Target {
 pub(crate) enum StopError {
     /// The listener is the harness or the daemon itself.
     Protected,
+    /// The process still runs but the OS will not say which one it is (its
+    /// start time cannot be read), so it is not signalled.
+    Unidentified,
     /// The OS refused the signal.
     Failed(String),
 }
@@ -89,6 +92,11 @@ impl StopError {
                 ProtoErrorCode::Forbidden,
                 "this port belongs to the agent itself, not a server it started",
                 "Stop the agent's turn instead",
+            ),
+            Self::Unidentified => ProtoError::new(
+                ProtoErrorCode::Forbidden,
+                "this computer could not check which process holds the port, so it was left running",
+                "Stop it from a terminal on that computer",
             ),
             Self::Failed(reason) => ProtoError::new(
                 ProtoErrorCode::Internal,
@@ -121,7 +129,8 @@ pub(crate) fn target(pid: u32, group: Option<u32>, guard: &Guard) -> Result<Targ
 /// Stops the server `pid`, which the scan that listed it saw start at
 /// `scanned`. Already gone counts as stopped, and so does a pid that now
 /// names a later process: nothing is signalled then. With no scanned start
-/// time (the OS would not say), the one read now is held to instead.
+/// time (the OS would not say), the one read now is held to instead. A live
+/// pid the OS will not identify now is refused, never signalled.
 pub(crate) fn stop_server(
     pid: u32,
     scanned: Option<ProcessIdentity>,
@@ -130,7 +139,7 @@ pub(crate) fn stop_server(
     // Checked before anything is read, so a protected pid is refused even
     // when it cannot be identified.
     target(pid, None, guard)?;
-    let Some(identity) = kill::identify(pid) else {
+    let Some(identity) = identified(kill::identify(pid), || exists(pid))? else {
         return Ok(());
     };
     if scanned.is_some_and(|scanned| scanned != identity) {
@@ -152,6 +161,53 @@ pub(crate) fn stop_server(
         signal(target, pid, identity, true)?;
     }
     Ok(())
+}
+
+/// The identity a stop holds to: `None` when the process is gone, and an
+/// error when it still runs but could not be identified, so the person sees
+/// why nothing happened instead of a Stop that did nothing.
+fn identified(
+    now: Option<ProcessIdentity>,
+    exists: impl FnOnce() -> bool,
+) -> Result<Option<ProcessIdentity>, StopError> {
+    match now {
+        Some(identity) => Ok(Some(identity)),
+        None if exists() => Err(StopError::Unidentified),
+        None => Ok(None),
+    }
+}
+
+/// Whether any process has `pid`, including one rein may not inspect.
+#[cfg(unix)]
+fn exists(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal zero to a positive pid only checks it.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(windows)]
+fn exists(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: a plain call; a non-null handle is closed below.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        // SAFETY: reads this thread's last error, set by the call above.
+        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+    }
+    // SAFETY: a handle this function opened.
+    unsafe { CloseHandle(handle) };
+    true
+}
+
+#[cfg(not(any(unix, windows)))]
+fn exists(_pid: u32) -> bool {
+    false
 }
 
 /// `pid`'s process group, where the OS has them.
@@ -401,6 +457,25 @@ mod tests {
     fn a_server_that_is_gone_is_already_stopped() {
         // A pid no process has: nothing to do.
         assert_eq!(stop_server(u32::MAX - 7, None, &guard()), Ok(()));
+        assert!(!exists(u32::MAX - 7));
+    }
+
+    /// A live process the OS will not identify is refused with an error the
+    /// row shows, not answered as stopped.
+    #[test]
+    fn a_live_server_that_cannot_be_identified_is_refused_not_ignored() {
+        let identity = ProcessIdentity(42);
+        assert_eq!(
+            identified(Some(identity), || unreachable!()),
+            Ok(Some(identity))
+        );
+        assert_eq!(identified(None, || false), Ok(None));
+        assert_eq!(identified(None, || true), Err(StopError::Unidentified));
+        let error = StopError::Unidentified.into_proto();
+        assert_eq!(error.code, ProtoErrorCode::Forbidden);
+        assert!(error.message.contains("left running"), "{}", error.message);
+        // The real check sees a live process.
+        assert!(exists(std::process::id()));
     }
 
     /// The pid the scan listed now names a later process: it is left alone.

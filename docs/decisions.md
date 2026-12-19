@@ -15101,9 +15101,12 @@ with Stop), #51796 (stdio MCP servers in the CLI's own group) and #40728 (DevToo
   reaper would keep its session for a day and Stop would kill it mid-thread. Each session reports
   its own ports (`HarnessSession::own_ports`: OpenCode's `base_url` port), left out whichever
   process holds them. And `scan::harnesses` treats the session's process as a launcher when it is
-  `cmd`, `node`, `npx` or another package runner, following its single child (not a shell, and on
-  Unix in the same process group) down to the first real program: `opencode.cmd` → `cmd.exe` →
-  `node` shim → `opencode`. Those processes' ports are left out of the list and the reaper check,
+  `cmd`, `node`, `npx` or another package runner, following its single child (not a shell, on
+  Unix in the same process group, and started within 5 s of the session's process) down to the
+  first real program: `opencode.cmd` → `cmd.exe` → `node` shim → `opencode`. The time limit keeps
+  an agent's later `bash -c "npx vite"` that bash `exec`-ed into `node` from being taken for the
+  harness when it is a Node harness's one child in its group (Windows tables carry no start time;
+  there the shell checks alone apply). Those processes' ports are left out of the list and the reaper check,
   a Stop of one is refused, and the processes are in Stop's never-signal set.
 - **The idle reaper keeps a session whose agent server listens.** `reap_idle_sessions` collects
   the sessions past the timeout, then asks `AgentServers::listening` once for all of them, outside
@@ -15125,7 +15128,9 @@ with Stop), #51796 (stdio MCP servers in the CLI's own group) and #40728 (DevToo
   a 3 s grace polled every 100 ms, then SIGKILL; each pid signal only while its start time is the
   one the listing scan saw (`Found::identities`: the process table's on Linux, the sampler's for a
   sampled member, which also drops a member whose pid was reused, else `host_load::kill::identify`
-  at scan time). Windows: `taskkill /T`, then the verified
+  at scan time). A live pid the OS will not identify (no start time readable) is not signalled
+  and the stop answers an error the row shows, never a silent `Ack`. Windows: `taskkill /T`, then
+  the verified
   `taskkill /T /F` of ADR-140. The view's new `stoppable` (`#[serde(default)]`) says the daemon
   understands Stop and the connection holds `terminal`; an older daemon omits it, so the UI shows
   no Stop. The stop is audited as `local_server.stop`.

@@ -142,13 +142,39 @@ fn is_shell(name: Option<&str>) -> bool {
     })
 }
 
+/// How long after its session's process a launcher's child may start and
+/// still be the harness: a launch takes a moment, an agent's first command
+/// comes later.
+const LAUNCH_WINDOW_SECS: u64 = 5;
+
+/// [`ProcessRow::started`] units in a second: clock ticks on Linux, seconds
+/// on macOS (Windows rows carry no start time).
+fn started_per_second() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: sysconf only reads a configuration value.
+        let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        u64::try_from(ticks)
+            .ok()
+            .filter(|ticks| *ticks > 0)
+            .unwrap_or(100)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        1
+    }
+}
+
 /// Each thread's harness processes: every agent root, and below one that is
 /// only a launcher, each launcher's single child down to the first real
 /// program (`cmd.exe` → `node` shim → `opencode`). A step is taken only to a
-/// single child that is not a shell (an agent's command), and on Unix only
+/// single child that is not a shell (an agent's command), on Unix only
 /// within the root's process group, since an agent runs each command in a
-/// group of its own.
+/// group of its own, and only to a child that started within
+/// [`LAUNCH_WINDOW_SECS`] of the root, since an agent's command (`bash -c
+/// "npx vite"` that bash `exec`-ed into `node`) starts later.
 pub(crate) fn harnesses(processes: &[ProcessRow], roots: &[Root]) -> HashMap<ThreadId, Vec<u32>> {
+    let window = LAUNCH_WINDOW_SECS.saturating_mul(started_per_second());
     let rows: HashMap<u32, &ProcessRow> = processes.iter().map(|row| (row.pid, row)).collect();
     let mut children: HashMap<u32, Vec<&ProcessRow>> = HashMap::new();
     for row in processes {
@@ -163,6 +189,7 @@ pub(crate) fn harnesses(processes: &[ProcessRow], roots: &[Root]) -> HashMap<Thr
     {
         let chain = harnesses.entry(root.thread_id.clone()).or_default();
         chain.push(root.pid);
+        let launched = rows.get(&root.pid).and_then(|row| row.started);
         let mut current = root.pid;
         for _ in 0..MAX_LAUNCHERS {
             let Some(row) = rows.get(&current) else {
@@ -182,7 +209,16 @@ pub(crate) fn harnesses(processes: &[ProcessRow], roots: &[Root]) -> HashMap<Thr
                 (Some(group), Some(child_group)) => group == child_group,
                 _ => true,
             };
-            if is_shell(child.name.as_deref()) || !same_group || chain.contains(&child.pid) {
+            // Unknown start times (Windows) leave only the other checks.
+            let in_launch = match (launched, child.started) {
+                (Some(launched), Some(started)) => started <= launched.saturating_add(window),
+                _ => true,
+            };
+            if is_shell(child.name.as_deref())
+                || !same_group
+                || !in_launch
+                || chain.contains(&child.pid)
+            {
                 break;
             }
             chain.push(child.pid);
@@ -909,6 +945,46 @@ mod tests {
             },
         ];
         assert_eq!(harnesses_of(&shim, &roots), [10, 11]);
+    }
+
+    /// A Node harness whose one child is the agent's own `bash -c "npx
+    /// vite"` in its group, which bash `exec`-ed into `node`: started well
+    /// after the harness, so it is the agent's server, not the harness.
+    #[test]
+    fn a_launcher_s_child_that_started_after_the_launch_is_not_the_harness() {
+        let second = started_per_second();
+        let at = |pid: u32, ppid: u32, name: &str, started: u64| ProcessRow {
+            pgid: Some(10),
+            started: Some(started),
+            ..row(pid, ppid, name)
+        };
+        let roots = [agent("t1", 10)];
+        let launch = 1_000 * second;
+        // The shim's own program starts with it: the harness.
+        let shim = vec![
+            at(10, 1, "node", launch),
+            at(11, 10, "opencode", launch + second),
+        ];
+        assert_eq!(harnesses_of(&shim, &roots), [10, 11]);
+        // Just inside the window still counts as the launch.
+        let slow = vec![
+            at(10, 1, "node", launch),
+            at(11, 10, "opencode", launch + LAUNCH_WINDOW_SECS * second),
+        ];
+        assert_eq!(harnesses_of(&slow, &roots), [10, 11]);
+        // The agent's command a minute in is not.
+        let agent_command = vec![
+            at(10, 1, "node", launch),
+            at(11, 10, "node", launch + 60 * second),
+        ];
+        assert_eq!(harnesses_of(&agent_command, &roots), [10]);
+        // A later launcher step is measured from the root too.
+        let chain = vec![
+            at(10, 1, "npx", launch),
+            at(11, 10, "node", launch + second),
+            at(12, 11, "node", launch + 60 * second),
+        ];
+        assert_eq!(harnesses_of(&chain, &roots), [10, 11]);
     }
 
     fn harnesses_of(table: &[ProcessRow], roots: &[Root]) -> Vec<u32> {

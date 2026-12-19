@@ -849,6 +849,24 @@ mod tests {
         (tree, child, line.trim().parse().unwrap())
     }
 
+    /// Whether `pid` has finished exec-ing `program` (Linux; elsewhere the
+    /// caller polls for what it asserts instead). The new name is set before
+    /// the new stack is, and until then the environment reads back empty.
+    fn exec_done(pid: u32, program: &str) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            fs::read_to_string(format!("/proc/{pid}/comm"))
+                .is_ok_and(|comm| comm.trim_end() == program)
+                && fs::read(format!("/proc/{pid}/environ"))
+                    .is_ok_and(|environment| !environment.is_empty())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (pid, program);
+            false
+        }
+    }
+
     #[test]
     fn cgroup_procs_lists_one_pid_per_line() {
         assert_eq!(parse_pids("12\n345\n\n0\nbad\n"), [12, 345]);
@@ -911,9 +929,29 @@ mod tests {
         let job: u32 = line.trim().parse().unwrap();
         // The shell is gone, so the job was reparented.
         let _ = child.wait();
-        let listed = tree.members().iter().any(|member| member.pid == job);
-        let marked = crate::marked_leader(job) == Some(leader);
-        assert!(listed || marked, "the detached job is not the launch's");
+        let owned = || {
+            tree.members().iter().any(|member| member.pid == job)
+                || crate::marked_leader(job) == Some(leader)
+        };
+        // `$!` is known before the job has exec'd `sleep`, and until then its
+        // environment may not read back yet. The scan only asks about
+        // processes that listen, long after their exec, so wait for it: once
+        // the job runs `sleep`, it must be the launch's at once.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if exec_done(job, "sleep") {
+                assert!(owned(), "the detached job is not the launch's");
+                break;
+            }
+            if owned() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the detached job is not the launch's"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         // A process that never carried the marker is nobody's.
         assert_eq!(crate::marked_leader(std::process::id()), None);
         tree.end();
