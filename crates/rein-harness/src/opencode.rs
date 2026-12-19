@@ -68,7 +68,6 @@ use base64::Engine as _;
 use futures::stream::{BoxStream, StreamExt};
 use rand::RngCore;
 use rein_protocol::{AgentState, ApprovalDecision, HarnessKind, RuntimeMode};
-use reqwest::header::ACCEPT;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -82,6 +81,7 @@ use crate::{
 
 mod limit;
 mod protocol;
+mod stream;
 mod subagents;
 
 pub use protocol::OpenCodeParser;
@@ -114,7 +114,18 @@ pub const MINIMUM_OPENCODE_VERSION: &str = "2.2.6";
 const SERVER_PASSWORD: &str = "OPENCODE_SERVER_PASSWORD";
 const EVENT_CHANNEL_CAPACITY: usize = 512;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
-const READY_TIMEOUT: Duration = Duration::from_secs(20);
+// A cold start (first run, migrations, a slow disk) can take a while; t3code
+// waits 30 s too (#4132).
+const READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// How many times a server that hit OpenCode's shared database lock while
+/// booting is started.
+const STARTUP_ATTEMPTS: u32 = 3;
+/// The wait before restarting a server that hit the database lock, plus up
+/// to as much again in jitter.
+const LOCKED_RETRY: Duration = Duration::from_millis(250);
+/// How long the event stream may take to start before the session is
+/// handed over anyway.
+const SUBSCRIBE_WAIT: Duration = Duration::from_secs(10);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const KILL_GRACE: Duration = Duration::from_secs(2);
 const MCP_SETTLE: Duration = Duration::from_secs(5);
@@ -243,93 +254,55 @@ impl Harness for OpenCodeHarness {
             }
         }
 
-        let port = reserve_port().map_err(|message| HarnessError::Spawn {
-            harness: self.kind(),
-            message,
-        })?;
-        let password = random_password();
-        let base_url = format!("http://127.0.0.1:{port}");
-        let stderr_ring = StderrRing::new();
-
-        // An npm install is `opencode.cmd` on Windows.
-        let mut command = crate::models::command_for(&install.path);
-        command
-            .arg("serve")
-            .arg("--hostname")
-            .arg("127.0.0.1")
-            .arg("--port")
-            .arg(port.to_string())
-            .current_dir(&spec.workspace)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped());
-
-        for key in SCRUBBED_ENV {
-            command.env_remove(key);
-        }
-        for (key, value) in &spec.env_overrides {
-            if !REIN_ONLY_ENV.contains(&key.as_str()) {
-                command.env(key, value);
-            }
-        }
-        command.env(SERVER_PASSWORD, &password);
-        command.env(ENV_OPENCODE_CONFIG, config_content_for(&spec));
-
-        let mut child =
-            crate::agent_process::spawn(command).map_err(|error| HarnessError::Spawn {
-                harness: self.kind(),
-                message: format!("failed to spawn {}: {error}", install.path.display()),
-            })?;
-        let pid = child.id().ok_or_else(|| HarnessError::Spawn {
-            harness: self.kind(),
-            message: "opencode exited before it reported a process id".into(),
-        })?;
-
-        let Some(stderr) = child.stderr.take() else {
-            signal_group(pid, GroupSignal::Kill);
-            return Err(HarnessError::Spawn {
-                harness: self.kind(),
-                message: "opencode was spawned without a stderr pipe".into(),
-            });
-        };
-        let stderr_task = spawn_stderr_reader(stderr, stderr_ring.clone());
-
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|error| HarnessError::Spawn {
-                harness: self.kind(),
-                message: format!("failed to build the OpenCode HTTP client: {error}"),
-            })?;
-
-        if let Err(error) = wait_ready(&http, &base_url, &password, &mut child, &stderr_ring).await
-        {
-            stderr_task.abort();
-            signal_group(pid, GroupSignal::Kill);
-            return Err(error);
-        }
+        let Launched {
+            child,
+            pid,
+            base_url,
+            password,
+            http,
+            stderr: stderr_ring,
+            stderr_task,
+        } = launch_with_retry(|| launch(&install, &spec)).await?;
 
         let parser = Arc::new(Mutex::new(OpenCodeParser::new()));
         let subagents = Arc::new(Mutex::new(subagents::OpenCodeSubagentTracker::default()));
         let shutting_down = Arc::new(AtomicBool::new(false));
         let (events_tx, events_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
-        let sse_task = spawn_sse(
-            child.workload(),
-            http.clone(),
-            base_url.clone(),
-            password.clone(),
-            parser.clone(),
-            subagents.clone(),
-            events_tx.clone(),
-            shutting_down.clone(),
-        );
+        let (subscribed_tx, subscribed_rx) = tokio::sync::oneshot::channel();
+        let sse_task = stream::EventStream {
+            ctx: stream::StreamContext {
+                http: http.clone(),
+                base_url: base_url.clone(),
+                password: password.clone(),
+                parser: parser.clone(),
+                subagents: subagents.clone(),
+                timing: stream::StreamTiming::default(),
+            },
+            workload: child.workload(),
+            events_tx: events_tx.clone(),
+            shutting_down: shutting_down.clone(),
+            subscribed: Some(subscribed_tx),
+        }
+        .spawn();
 
-        if let Err(error) = handshake(&http, &base_url, &password, &spec, &parser, &events_tx).await
-        {
+        // The session is handed over only once the stream is attached, so
+        // the first prompt's early events are not published to nobody.
+        let (handshake, subscribed) = tokio::join!(
+            handshake(&http, &base_url, &password, &spec, &parser, &events_tx),
+            tokio::time::timeout(SUBSCRIBE_WAIT, subscribed_rx),
+        );
+        if let Err(error) = handshake {
             shutting_down.store(true, Ordering::SeqCst);
             sse_task.abort();
+            stderr_task.abort();
             signal_group(pid, GroupSignal::Kill);
             return Err(error);
+        }
+        if !matches!(subscribed, Ok(Ok(()))) {
+            tracing::warn!(
+                target: "rein_harness::opencode",
+                "opencode event stream did not start before the session opened"
+            );
         }
 
         let supervisor = spawn_supervisor(child, shutting_down.clone(), events_tx.clone());
@@ -407,6 +380,33 @@ impl OpenCodeSession {
 
     fn current_session_id(&self) -> Option<String> {
         lock(&self.parser).session_id().map(str::to_string)
+    }
+
+    /// Posts one prompt. A prompt the server refused (4xx) or that never
+    /// reached it is `NotSent`; anything after that is unclear.
+    async fn post_prompt(&self, session_id: &str, body: &Value) -> Result<(), HarnessError> {
+        let response = self
+            .http
+            .post(format!("{}/api/session/{session_id}/prompt", self.base_url))
+            .basic_auth("opencode", Some(&self.password))
+            .timeout(REQUEST_TIMEOUT)
+            .json(body)
+            .send()
+            .await
+            .map_err(|error| prompt_send_error(self.kind, &error))?;
+        if response.status().is_client_error() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(HarnessError::NotSent {
+                harness: self.kind,
+                message: format!(
+                    "opencode refused the prompt ({status}): {}",
+                    truncate(body.trim(), DIAGNOSTIC_CHARS)
+                ),
+            });
+        }
+        ensure_success(response, "prompt", self.kind).await?;
+        Ok(())
     }
 
     fn ensure_open(&self) -> Result<(), HarnessError> {
@@ -585,19 +585,14 @@ impl HarnessSession for OpenCodeSession {
             body["files"] = Value::Array(files);
         }
 
-        let response = self
-            .http
-            .post(format!("{}/api/session/{session_id}/prompt", self.base_url))
-            .basic_auth("opencode", Some(&self.password))
-            .timeout(REQUEST_TIMEOUT)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|error| HarnessError::Transport {
-                harness: self.kind,
-                message: format!("opencode prompt failed: {error}"),
-            })?;
-        ensure_success(response, "prompt", self.kind).await?;
+        // The turn opens before the POST: its events can arrive before the
+        // reply does, and a reconcile must know since when it runs.
+        let generation = lock(&self.parser).begin_send(chrono::Utc::now().timestamp_millis());
+        let result = self.post_prompt(&session_id, &body).await;
+        if result.is_err() {
+            lock(&self.parser).abandon_send(generation);
+        }
+        result?;
         lock(&self.parser).note_thinking();
         Ok(())
     }
@@ -688,6 +683,7 @@ impl HarnessSession for OpenCodeSession {
         // OpenCode confirms with `permission.replied`; until then, remember
         // which request this was, so only it is retired.
         lock(&self.subagents).note_replied(approval_id);
+        lock(&self.parser).note_answered(approval_id);
         Ok(())
     }
 
@@ -1000,6 +996,173 @@ pub fn detect_opencode_install() -> crate::Detection {
     crate::versions::detect_first(candidates, probe_version)
 }
 
+/// A started `opencode serve` that answers on its port.
+struct Launched {
+    child: crate::agent_process::Child,
+    pid: u32,
+    base_url: String,
+    password: String,
+    http: reqwest::Client,
+    stderr: StderrRing,
+    stderr_task: tokio::task::JoinHandle<()>,
+}
+
+/// Why a server did not start.
+enum LaunchError {
+    /// It exited because another server held OpenCode's shared SQLite
+    /// database while it booted; a fresh start usually succeeds.
+    DatabaseLocked(HarnessError),
+    Other(HarnessError),
+}
+
+/// Whether startup stderr names SQLite's busy lock (t3code #17922).
+fn is_database_locked(stderr: &str) -> bool {
+    let stderr = stderr.to_ascii_lowercase();
+    stderr.contains("database is locked") || stderr.contains("sqlite_busy")
+}
+
+/// Starts a server, again on a fresh port when it lost the race for
+/// OpenCode's database lock to another server booting at the same time
+/// (several threads waking together, subagents). Anything else fails at
+/// once.
+async fn launch_with_retry<T, F, Fut>(mut attempt: F) -> Result<T, HarnessError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, LaunchError>>,
+{
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match attempt().await {
+            Ok(launched) => return Ok(launched),
+            Err(LaunchError::Other(error)) => return Err(error),
+            Err(LaunchError::DatabaseLocked(error)) if tries >= STARTUP_ATTEMPTS => {
+                return Err(error);
+            }
+            Err(LaunchError::DatabaseLocked(_)) => {
+                tracing::info!(
+                    target: "rein_harness::opencode",
+                    attempt = tries,
+                    "opencode hit its database lock while starting; retrying"
+                );
+                let jitter = rand::random_range(0..=LOCKED_RETRY.as_millis() as u64);
+                tokio::time::sleep(LOCKED_RETRY + Duration::from_millis(jitter)).await;
+            }
+        }
+    }
+}
+
+/// Spawns one `opencode serve` and waits until it answers.
+async fn launch(install: &HarnessInstall, spec: &SessionSpec) -> Result<Launched, LaunchError> {
+    let kind = HarnessKind::Opencode;
+    let port = reserve_port().map_err(|message| {
+        LaunchError::Other(HarnessError::Spawn {
+            harness: kind,
+            message,
+        })
+    })?;
+    let password = random_password();
+    let base_url = format!("http://127.0.0.1:{port}");
+    let stderr_ring = StderrRing::new();
+
+    // An npm install is `opencode.cmd` on Windows.
+    let mut command = crate::models::command_for(&install.path);
+    command
+        .arg("serve")
+        .arg("--hostname")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg(port.to_string())
+        .current_dir(&spec.workspace)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+
+    for key in SCRUBBED_ENV {
+        command.env_remove(key);
+    }
+    for (key, value) in &spec.env_overrides {
+        if !REIN_ONLY_ENV.contains(&key.as_str()) {
+            command.env(key, value);
+        }
+    }
+    command.env(SERVER_PASSWORD, &password);
+    command.env(ENV_OPENCODE_CONFIG, config_content_for(spec));
+
+    let mut child = crate::agent_process::spawn(command).map_err(|error| {
+        LaunchError::Other(HarnessError::Spawn {
+            harness: kind,
+            message: format!("failed to spawn {}: {error}", install.path.display()),
+        })
+    })?;
+    let pid = child.id().ok_or_else(|| {
+        LaunchError::Other(HarnessError::Spawn {
+            harness: kind,
+            message: "opencode exited before it reported a process id".into(),
+        })
+    })?;
+
+    let Some(stderr) = child.stderr.take() else {
+        signal_group(pid, GroupSignal::Kill);
+        return Err(LaunchError::Other(HarnessError::Spawn {
+            harness: kind,
+            message: "opencode was spawned without a stderr pipe".into(),
+        }));
+    };
+    let mut stderr_task = spawn_stderr_reader(stderr, stderr_ring.clone());
+
+    let http = match reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .build()
+    {
+        Ok(http) => http,
+        Err(error) => {
+            stderr_task.abort();
+            signal_group(pid, GroupSignal::Kill);
+            return Err(LaunchError::Other(HarnessError::Spawn {
+                harness: kind,
+                message: format!("failed to build the OpenCode HTTP client: {error}"),
+            }));
+        }
+    };
+
+    match wait_ready(&http, &base_url, &password, &mut child, &stderr_ring).await {
+        Ok(()) => Ok(Launched {
+            child,
+            pid,
+            base_url,
+            password,
+            http,
+            stderr: stderr_ring,
+            stderr_task,
+        }),
+        Err(ReadyError::Exited(status)) => {
+            // The pipe closes with the process: drain what it said.
+            let _ = tokio::time::timeout(Duration::from_millis(500), &mut stderr_task).await;
+            stderr_task.abort();
+            signal_group(pid, GroupSignal::Kill);
+            let stderr = stderr_ring.snapshot();
+            let error = HarnessError::Spawn {
+                harness: kind,
+                message: format!(
+                    "opencode exited during startup ({status}): {}",
+                    truncate(stderr.trim(), DIAGNOSTIC_CHARS)
+                ),
+            };
+            Err(if is_database_locked(&stderr) {
+                LaunchError::DatabaseLocked(error)
+            } else {
+                LaunchError::Other(error)
+            })
+        }
+        Err(ReadyError::Failed(error)) => {
+            stderr_task.abort();
+            signal_group(pid, GroupSignal::Kill);
+            Err(LaunchError::Other(error))
+        }
+    }
+}
+
 async fn handshake(
     http: &reqwest::Client,
     base_url: &str,
@@ -1199,27 +1362,29 @@ async fn wait_for_mcp(
     }
 }
 
+enum ReadyError {
+    /// The server exited before it answered.
+    Exited(std::process::ExitStatus),
+    Failed(HarnessError),
+}
+
 async fn wait_ready(
     http: &reqwest::Client,
     base_url: &str,
     password: &str,
     child: &mut tokio::process::Child,
     stderr: &StderrRing,
-) -> Result<(), HarnessError> {
+) -> Result<(), ReadyError> {
     let kind = HarnessKind::Opencode;
     let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
     loop {
-        if let Some(status) = child.try_wait().map_err(|error| HarnessError::Spawn {
-            harness: kind,
-            message: format!("failed to inspect the opencode process: {error}"),
-        })? {
-            return Err(HarnessError::Spawn {
+        if let Some(status) = child.try_wait().map_err(|error| {
+            ReadyError::Failed(HarnessError::Spawn {
                 harness: kind,
-                message: format!(
-                    "opencode exited during startup ({status}): {}",
-                    truncate(stderr.snapshot().trim(), DIAGNOSTIC_CHARS)
-                ),
-            });
+                message: format!("failed to inspect the opencode process: {error}"),
+            })
+        })? {
+            return Err(ReadyError::Exited(status));
         }
 
         match http
@@ -1231,25 +1396,43 @@ async fn wait_ready(
         {
             Ok(response) if response.status().is_success() => return Ok(()),
             Ok(response) if response.status() == reqwest::StatusCode::UNAUTHORIZED => {
-                return Err(HarnessError::Protocol {
+                return Err(ReadyError::Failed(HarnessError::Protocol {
                     harness: kind,
                     message: "opencode rejected the generated server password".into(),
-                });
+                }));
             }
             _ => {}
         }
 
         if tokio::time::Instant::now() >= deadline {
-            return Err(HarnessError::Spawn {
+            return Err(ReadyError::Failed(HarnessError::Spawn {
                 harness: kind,
                 message: format!(
                     "opencode did not become ready within {}s: {}",
                     READY_TIMEOUT.as_secs(),
                     truncate(stderr.snapshot().trim(), DIAGNOSTIC_CHARS)
                 ),
-            });
+            }));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A prompt POST that failed in transit. A connection that never opened
+/// cannot have delivered the prompt, so the daemon may put it back; any
+/// later failure (a timeout, a reset after the body was written) leaves the
+/// delivery unclear.
+fn prompt_send_error(kind: HarnessKind, error: &reqwest::Error) -> HarnessError {
+    if error.is_connect() {
+        HarnessError::NotSent {
+            harness: kind,
+            message: format!("opencode prompt was not sent: {error}"),
+        }
+    } else {
+        HarnessError::Transport {
+            harness: kind,
+            message: format!("opencode prompt failed: {error}"),
+        }
     }
 }
 
@@ -1347,10 +1530,19 @@ impl Utf8Stream {
 /// not two replacement characters, and a line split across chunks is joined
 /// before the parser sees it. The unfinished line stays buffered for the next
 /// chunk.
+///
+/// Only the bytes after the last search are scanned for a line end, so one
+/// event of tens of megabytes read in small chunks costs linear time, not a
+/// rescan of the whole buffer per chunk (t3code #46643).
 #[derive(Default)]
 struct SseLines {
     utf8: Utf8Stream,
     buffer: String,
+    /// How much of `buffer` is already known to hold no line end.
+    scanned: usize,
+    /// Bytes searched for a line end so far (tests only).
+    #[cfg(test)]
+    searched: usize,
 }
 
 impl SseLines {
@@ -1371,12 +1563,38 @@ impl SseLines {
     fn split(&mut self, text: &str) -> Vec<String> {
         self.buffer.push_str(text);
         let mut lines = Vec::new();
-        while let Some(position) = self.buffer.find('\n') {
-            let line = self.buffer[..position].to_string();
-            self.buffer.drain(..=position);
-            lines.push(line);
+        let mut start = 0;
+        let mut from = self.scanned;
+        // `\n` is one byte that never occurs inside a multi-byte character,
+        // so every index found is a character boundary.
+        while let Some(offset) = self.buffer.as_bytes()[from..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+        {
+            #[cfg(test)]
+            {
+                self.searched += offset + 1;
+            }
+            let end = from + offset;
+            lines.push(self.buffer[start..end].to_string());
+            start = end + 1;
+            from = start;
         }
+        #[cfg(test)]
+        {
+            self.searched += self.buffer.len() - from;
+        }
+        // One drain per chunk, however many lines it completed.
+        if start > 0 {
+            self.buffer.drain(..start);
+        }
+        self.scanned = self.buffer.len();
         lines
+    }
+
+    /// Bytes held for a line that has not ended yet.
+    fn pending(&self) -> usize {
+        self.buffer.len()
     }
 }
 
@@ -1399,18 +1617,28 @@ fn route_line(
     if !value.is_object() {
         return lock(parser).push_line(line);
     }
+    route_value(parser, subagents, &value)
+}
+
+/// [`route_line`] for an event already parsed, or one a reconcile
+/// synthesised from OpenCode's history.
+fn route_value(
+    parser: &Arc<Mutex<OpenCodeParser>>,
+    subagents: &Arc<Mutex<subagents::OpenCodeSubagentTracker>>,
+    value: &Value,
+) -> Vec<HarnessEvent> {
     let own = lock(parser).session_id().map(str::to_owned);
-    let route = lock(subagents).route(own.as_deref(), &value, chrono::Utc::now());
+    let route = lock(subagents).route(own.as_deref(), value, chrono::Utc::now());
     match route {
         subagents::Route::Parent(views) => {
-            let mut events = lock(parser).push_value(&value);
+            let mut events = lock(parser).push_value(value);
             events.extend(views);
             events
         }
         subagents::Route::Child { mut events, asks } => {
             if asks {
                 let session = value["data"]["sessionID"].as_str().unwrap_or_default();
-                for mut asked in lock(parser).push_value(&value) {
+                for mut asked in lock(parser).push_value(value) {
                     if let HarnessEvent::ApprovalRequested {
                         approval_id,
                         native_subagent,
@@ -1429,120 +1657,6 @@ fn route_line(
             events
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_sse(
-    workload: std::sync::Weak<rein_resources::Tree>,
-    http: reqwest::Client,
-    base_url: String,
-    password: String,
-    parser: Arc<Mutex<OpenCodeParser>>,
-    subagents: Arc<Mutex<subagents::OpenCodeSubagentTracker>>,
-    events_tx: mpsc::Sender<HarnessEvent>,
-    shutting_down: Arc<AtomicBool>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let url = format!("{base_url}/api/event");
-        loop {
-            if shutting_down.load(Ordering::SeqCst) || events_tx.is_closed() {
-                break;
-            }
-
-            match http
-                .get(&url)
-                .basic_auth("opencode", Some(&password))
-                .header(ACCEPT, "text/event-stream")
-                .send()
-                .await
-            {
-                Ok(response) if response.status().is_success() => {
-                    let mut stream = response.bytes_stream();
-                    let mut lines = SseLines::default();
-                    let mut finished = false;
-                    'stream: loop {
-                        let complete = match stream.next().await {
-                            Some(Ok(bytes)) => {
-                                if lines.buffer.len().saturating_add(bytes.len())
-                                    > crate::worker_lines::FRAME_BYTES
-                                {
-                                    if let Some(tree) = workload.upgrade() {
-                                        tree.end_in_background();
-                                    }
-                                    let _ = events_tx
-                                        .send(HarnessEvent::Error {
-                                            message:
-                                                "OpenCode event exceeded Rein's frame memory limit"
-                                                    .into(),
-                                            retryable: false,
-                                        })
-                                        .await;
-                                    return;
-                                }
-                                lines.push(&bytes)
-                            }
-                            Some(Err(error)) => {
-                                if !shutting_down.load(Ordering::SeqCst) {
-                                    let _ = events_tx
-                                        .send(HarnessEvent::Error {
-                                            message: format!(
-                                                "opencode event stream failed: {error}"
-                                            ),
-                                            retryable: true,
-                                        })
-                                        .await;
-                                }
-                                break 'stream;
-                            }
-                            None if !finished => {
-                                finished = true;
-                                lines.finish()
-                            }
-                            None => break 'stream,
-                        };
-                        for line in complete {
-                            let events = route_line(&parser, &subagents, &line);
-                            for event in events {
-                                if events_tx.send(event).await.is_err() {
-                                    break 'stream;
-                                }
-                            }
-                        }
-                    }
-                }
-                Ok(response) => {
-                    let status = response.status();
-                    let body = response.text().await.unwrap_or_default();
-                    if !shutting_down.load(Ordering::SeqCst) {
-                        let _ = events_tx
-                            .send(HarnessEvent::Error {
-                                message: format!(
-                                    "opencode event stream rejected ({status}): {}",
-                                    truncate(body.trim(), DIAGNOSTIC_CHARS)
-                                ),
-                                retryable: true,
-                            })
-                            .await;
-                    }
-                }
-                Err(error) => {
-                    if !shutting_down.load(Ordering::SeqCst) {
-                        let _ = events_tx
-                            .send(HarnessEvent::Error {
-                                message: format!("opencode event stream failed: {error}"),
-                                retryable: true,
-                            })
-                            .await;
-                    }
-                }
-            }
-
-            if shutting_down.load(Ordering::SeqCst) || events_tx.is_closed() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-    })
 }
 
 fn spawn_supervisor(
@@ -2244,6 +2358,48 @@ mod tests {
         assert_eq!(stream.push(b"ok\xE2\x82"), "ok");
         assert_eq!(stream.finish(), "\u{FFFD}");
         assert_eq!(stream.finish(), "", "finish is idempotent");
+    }
+
+    /// One 20 MB event read in 8 KB chunks is searched once, not once per
+    /// chunk: the old splitter rescanned the whole buffer on every chunk
+    /// (about 25 GB of searching for this line).
+    #[test]
+    fn a_huge_event_is_split_in_linear_time() {
+        let text = "x".repeat(20 * 1024 * 1024);
+        let payload = format!("data: {text}\nnext\n");
+        let mut lines = SseLines::default();
+        let mut out = Vec::new();
+        for chunk in payload.as_bytes().chunks(8 * 1024) {
+            out.extend(lines.push(chunk));
+        }
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].len(), "data: ".len() + text.len());
+        assert_eq!(out[1], "next");
+        assert_eq!(lines.pending(), 0);
+        assert!(
+            lines.searched <= payload.len() * 2,
+            "searched {} bytes for a {} byte stream",
+            lines.searched,
+            payload.len()
+        );
+    }
+
+    #[test]
+    fn lines_split_the_same_at_every_chunk_size() {
+        let payload = "data: {\"a\":1}\n: heartbeat\n\ndata: 日本\r\npartial";
+        for size in 1..payload.len() {
+            let mut lines = SseLines::default();
+            let mut out = Vec::new();
+            for chunk in payload.as_bytes().chunks(size) {
+                out.extend(lines.push(chunk));
+            }
+            assert_eq!(
+                out,
+                ["data: {\"a\":1}", ": heartbeat", "", "data: 日本\r"],
+                "chunk size {size}"
+            );
+            assert_eq!(lines.pending(), "partial".len(), "chunk size {size}");
+        }
     }
 
     #[test]

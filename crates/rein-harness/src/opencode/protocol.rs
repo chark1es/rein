@@ -16,6 +16,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde_json::json;
+
 use chrono::{DateTime, Utc};
 use rein_protocol::{
     AgentState, ApprovalDecision, ApprovalKind, ApprovalOption, ToolCall, ToolCallStatus,
@@ -29,6 +31,49 @@ use crate::{HarnessEvent, TurnReport};
 
 const OUTPUT_PREVIEW_CHARS: usize = 2_000;
 const DIAGNOSTIC_CHARS: usize = 320;
+/// The most touched paths one session keeps, as the ACP adapter does.
+const TOUCHED_PATH_LIMIT: usize = 512;
+/// The most approval ids remembered as already shown.
+const SEEN_APPROVAL_LIMIT: usize = 4_096;
+
+/// The open turn, as a reconcile after an event-stream gap sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TurnProbe {
+    /// Changes whenever a new turn opens, so a reconcile never settles a
+    /// turn other than the one it read history for.
+    pub(super) generation: u64,
+    /// When the turn began (epoch ms): an end in history older than this
+    /// belongs to an earlier turn.
+    pub(super) since_ms: i64,
+}
+
+/// How OpenCode's history says an execution ended (`idle` message).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct HistoryEnd {
+    /// `succeeded`, `failed` or `interrupted`.
+    pub(super) outcome: String,
+    pub(super) error: Value,
+    pub(super) created_ms: f64,
+    /// The reply text OpenCode saved for the turn.
+    pub(super) text: String,
+}
+
+impl HistoryEnd {
+    /// The live event this end stands for.
+    pub(super) fn event(&self, session_id: &str) -> Option<Value> {
+        let event_type = match self.outcome.as_str() {
+            "succeeded" => "session.execution.succeeded",
+            "failed" => "session.execution.failed",
+            "interrupted" => "session.execution.interrupted",
+            _ => return None,
+        };
+        Some(json!({
+            "type": event_type,
+            "created": self.created_ms,
+            "data": { "sessionID": session_id, "error": self.error },
+        }))
+    }
+}
 
 /// The normaliser for one OpenCode server event stream.
 #[derive(Debug)]
@@ -47,6 +92,25 @@ pub struct OpenCodeParser {
     turn_started_ms: Option<f64>,
     turn_finish: Option<String>,
     turn_done: bool,
+    /// The error of a failed step or compaction in this execution. Neither
+    /// ends the execution (OpenCode may retry or continue), but a later
+    /// `session.execution.failed` without an error of its own reports it.
+    turn_error: Option<Value>,
+    /// A turn is running: rein sent a prompt or OpenCode started an
+    /// execution, and no end has been applied yet.
+    turn_open: bool,
+    turn_generation: u64,
+    turn_since_ms: i64,
+    /// This turn streamed reply text.
+    turn_text: bool,
+    /// `session.execution.started` was seen for the open turn.
+    execution_seen: bool,
+    /// OpenCode reported the session idle with no execution end seen.
+    wants_reconcile: bool,
+    /// The session's own approvals shown and not yet answered.
+    open_approvals: HashSet<String>,
+    /// Every approval id raised so far, so a reconcile never asks twice.
+    seen_approvals: HashSet<String>,
     limit_seen: bool,
     /// Context windows from OpenCode's model catalogue, by `provider/model`.
     windows: HashMap<String, u64>,
@@ -83,6 +147,15 @@ impl OpenCodeParser {
             turn_started_ms: None,
             turn_finish: None,
             turn_done: false,
+            turn_error: None,
+            turn_open: false,
+            turn_generation: 0,
+            turn_since_ms: 0,
+            turn_text: false,
+            execution_seen: false,
+            wants_reconcile: false,
+            open_approvals: HashSet::new(),
+            seen_approvals: HashSet::new(),
             admission: Default::default(),
             limit_seen: false,
             windows: HashMap::new(),
@@ -203,6 +276,113 @@ impl OpenCodeParser {
         true
     }
 
+    /// Opens a turn for a prompt rein is about to send. Returns the turn's
+    /// generation, for [`Self::abandon_send`].
+    pub(super) fn begin_send(&mut self, now_ms: i64) -> u64 {
+        self.turn_done = false;
+        self.turn_text = false;
+        self.execution_seen = false;
+        self.open_turn(now_ms)
+    }
+
+    /// The prompt that opened turn `generation` was not taken.
+    pub(super) fn abandon_send(&mut self, generation: u64) {
+        if self.turn_open && self.turn_generation == generation && !self.execution_seen {
+            self.turn_open = false;
+            self.turn_done = true;
+        }
+    }
+
+    fn open_turn(&mut self, since_ms: i64) -> u64 {
+        if !self.turn_open {
+            self.turn_open = true;
+            self.turn_generation = self.turn_generation.wrapping_add(1);
+            self.turn_since_ms = since_ms;
+        }
+        self.turn_generation
+    }
+
+    /// The open turn, if any.
+    pub(super) fn turn_probe(&self) -> Option<TurnProbe> {
+        self.turn_open.then_some(TurnProbe {
+            generation: self.turn_generation,
+            since_ms: self.turn_since_ms,
+        })
+    }
+
+    /// Whether the event stream should reconcile with OpenCode: it went idle
+    /// with a started execution and no end seen. Taking it clears it.
+    pub(super) fn take_reconcile_request(&mut self) -> bool {
+        std::mem::take(&mut self.wants_reconcile)
+    }
+
+    /// Settles the open turn `probe` from OpenCode's history: the same end
+    /// the live event would have applied, after the reply text the stream
+    /// lost when it streamed none. A turn that changed meanwhile, or already
+    /// ended, is left alone.
+    pub(super) fn settle_from_history(
+        &mut self,
+        probe: &TurnProbe,
+        end: &HistoryEnd,
+    ) -> Vec<HarnessEvent> {
+        if self.turn_probe().as_ref() != Some(probe) {
+            return Vec::new();
+        }
+        let Some(own) = self.session_id.clone() else {
+            return Vec::new();
+        };
+        let Some(event) = end.event(&own) else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        if !self.turn_text && !end.text.trim().is_empty() {
+            self.turn_text = true;
+            events.push(HarnessEvent::TextDelta {
+                text: end.text.clone(),
+            });
+        }
+        events.extend(self.push_value(&event));
+        events
+    }
+
+    /// The session's own approvals shown and not yet answered.
+    pub(super) fn open_approvals(&self) -> HashSet<String> {
+        self.open_approvals.clone()
+    }
+
+    /// Whether an approval with this id was already raised.
+    pub(super) fn has_seen_approval(&self, approval_id: &str) -> bool {
+        self.seen_approvals.contains(approval_id)
+    }
+
+    /// rein answered an approval: it is no longer open here.
+    pub(super) fn note_answered(&mut self, approval_id: &str) {
+        self.open_approvals.remove(approval_id);
+    }
+
+    /// Withdraws the approvals that were open before a reconcile read
+    /// OpenCode's list (`before`), are still open, and OpenCode no longer
+    /// lists. One raised after the read started is kept.
+    pub(super) fn withdraw_missing(
+        &mut self,
+        before: &HashSet<String>,
+        listed: &HashSet<String>,
+    ) -> Vec<HarnessEvent> {
+        let mut gone: Vec<String> = self
+            .open_approvals
+            .iter()
+            .filter(|id| before.contains(*id) && !listed.contains(*id))
+            .cloned()
+            .collect();
+        gone.sort();
+        gone.into_iter()
+            .map(|approval_id| {
+                self.open_approvals.remove(&approval_id);
+                HarnessEvent::ApprovalWithdrawn { approval_id }
+            })
+            .collect()
+    }
+
     /// Marks the session as working before the first stream event arrives.
     pub fn note_thinking(&mut self) {
         if !matches!(
@@ -248,6 +428,7 @@ impl OpenCodeParser {
             }
             "session.inbox.enqueued" => {
                 self.reset_turn();
+                self.open_turn(event_ms(created));
                 self.state = AgentState::Queued;
                 Vec::new()
             }
@@ -257,6 +438,8 @@ impl OpenCodeParser {
             }
             "session.execution.started" => {
                 self.reset_turn();
+                self.open_turn(event_ms(created));
+                self.execution_seen = true;
                 self.turn_started_ms = created;
                 self.state = AgentState::Thinking;
                 Vec::new()
@@ -275,7 +458,7 @@ impl OpenCodeParser {
                 Vec::new()
             }
             "session.step.ended" => self.on_step_ended(data, created),
-            "session.step.failed" => self.on_execution_failed(data, created),
+            "session.step.failed" => self.on_step_failed(data, created),
             "session.text.started" => {
                 self.state = AgentState::Thinking;
                 Vec::new()
@@ -291,7 +474,18 @@ impl OpenCodeParser {
                 self.state = AgentState::Thinking;
                 Vec::new()
             }
-            "session.compaction.failed" => self.on_execution_failed(data, created),
+            "session.compaction.failed" => {
+                // Not the end of the execution: OpenCode continues or fails
+                // the execution itself, and only `session.execution.*` ends
+                // the turn.
+                tracing::warn!(
+                    target: "rein_harness::opencode",
+                    "opencode compaction failed; waiting for the execution's own end"
+                );
+                self.remember_error(data);
+                self.state = AgentState::Thinking;
+                Vec::new()
+            }
             "session.tool.input.started" => self.on_tool_input_started(data),
             "session.tool.input.ended" => self.on_tool_input_ended(data),
             "session.tool.called" => self.on_tool_called(data),
@@ -303,6 +497,11 @@ impl OpenCodeParser {
             "session.tool.failed" => self.on_tool_finished(data, true),
             "permission.asked" => self.on_permission_asked(data),
             "permission.replied" => {
+                for key in ["requestID", "permissionID", "id"] {
+                    if let Some(id) = data[key].as_str() {
+                        self.open_approvals.remove(id);
+                    }
+                }
                 self.state = AgentState::Thinking;
                 Vec::new()
             }
@@ -316,10 +515,20 @@ impl OpenCodeParser {
             "session.retry.scheduled" => self.on_retry_scheduled(data),
             "session.status" => self.on_status(data),
             "session.idle" => {
-                self.state = AgentState::Idle;
+                self.note_idle();
                 Vec::new()
             }
             _ => Vec::new(),
+        }
+    }
+
+    /// OpenCode went idle. Idle is not an end (it carries no outcome), but
+    /// idle after a started execution whose end never arrived means the end
+    /// was lost: the event stream reconciles with history to settle it.
+    fn note_idle(&mut self) {
+        self.state = AgentState::Idle;
+        if self.turn_open && self.execution_seen && !self.turn_done {
+            self.wants_reconcile = true;
         }
     }
 
@@ -334,6 +543,7 @@ impl OpenCodeParser {
         if delta.is_empty() {
             Vec::new()
         } else {
+            self.turn_text = true;
             vec![HarnessEvent::TextDelta {
                 text: delta.to_string(),
             }]
@@ -350,6 +560,7 @@ impl OpenCodeParser {
         if text.is_empty() {
             Vec::new()
         } else {
+            self.turn_text = true;
             vec![HarnessEvent::TextDelta {
                 text: text.to_string(),
             }]
@@ -507,6 +718,14 @@ impl OpenCodeParser {
             .map(str::to_string)
             .unwrap_or_else(|| permission_prompt(action, &resources));
         self.state = AgentState::AwaitingApproval;
+        if self.seen_approvals.len() >= SEEN_APPROVAL_LIMIT {
+            self.seen_approvals.clear();
+        }
+        self.seen_approvals.insert(id.to_string());
+        let asker = data["sessionID"].as_str();
+        if asker.is_none() || asker == self.session_id.as_deref() {
+            self.open_approvals.insert(id.to_string());
+        }
 
         vec![HarnessEvent::ApprovalRequested {
             approval_id: id.to_string(),
@@ -567,6 +786,28 @@ impl OpenCodeParser {
         events
     }
 
+    /// A failed step is one model request that failed. OpenCode may retry
+    /// it (`session.retry.scheduled`) or carry on, so the turn stays open; the
+    /// step's usage still counts and its error is kept for the end.
+    fn on_step_failed(&mut self, data: &Value, created: Option<f64>) -> Vec<HarnessEvent> {
+        let usage = step_usage(data, self.duration_ms(created));
+        self.merge_turn_usage(&usage);
+        self.remember_error(data);
+        self.state = AgentState::Thinking;
+        if usage.total_tokens() > 0 || usage.cost_micros > 0 {
+            vec![HarnessEvent::Usage { usage }]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn remember_error(&mut self, data: &Value) {
+        let error = &data["error"];
+        if !error.is_null() {
+            self.turn_error = Some(error.clone());
+        }
+    }
+
     fn note_usage(&mut self, data: &Value) {
         // `session.usage.updated` is a cumulative session snapshot. The turn
         // total comes from `session.step.ended`; this snapshot is a fallback
@@ -594,7 +835,11 @@ impl OpenCodeParser {
             return Vec::new();
         }
         self.turn_done = true;
-        let error = &data["error"];
+        let kept = self.turn_error.take();
+        let error = match (&data["error"], &kept) {
+            (Value::Null, Some(kept)) => kept,
+            (error, _) => error,
+        };
         let now = Utc::now();
 
         if let Some(signal) = limit::detect_limit(error, now) {
@@ -689,7 +934,7 @@ impl OpenCodeParser {
                 Vec::new()
             }
             "idle" => {
-                self.state = AgentState::Idle;
+                self.note_idle();
                 Vec::new()
             }
             "retry" => {
@@ -739,7 +984,9 @@ impl OpenCodeParser {
         };
         for key in ["filePath", "file_path", "path"] {
             if let Some(path) = input[key].as_str().filter(|path| !path.is_empty()) {
-                if !self.touched.iter().any(|known| known == path) {
+                if self.touched.len() < TOUCHED_PATH_LIMIT
+                    && !self.touched.iter().any(|known| known == path)
+                {
                     self.touched.push(path.to_string());
                 }
             }
@@ -752,7 +999,9 @@ impl OpenCodeParser {
         self.turn_started_ms = None;
         self.turn_finish = None;
         self.turn_done = false;
+        self.turn_error = None;
         self.limit_seen = false;
+        self.turn_text = false;
         self.text_deltas.clear();
         self.state = AgentState::Thinking;
     }
@@ -789,6 +1038,12 @@ impl OpenCodeParser {
     }
 
     fn finish_turn(&mut self, status: TurnStatus, created: Option<f64>) -> Usage {
+        self.turn_error = None;
+        self.turn_open = false;
+        self.execution_seen = false;
+        self.wants_reconcile = false;
+        // No question outlives the execution that asked it.
+        self.open_approvals.clear();
         let duration_ms = self.duration_ms(created).max(self.turn_usage.duration_ms);
         self.turn_usage.duration_ms = duration_ms;
         let usage = self.turn_usage.clone();
@@ -992,6 +1247,14 @@ fn cost_micros(value: &Value) -> u64 {
     (usd * 1_000_000.0).round() as u64
 }
 
+/// An event's `created` as epoch ms, or now when it has none.
+fn event_ms(created: Option<f64>) -> i64 {
+    created
+        .filter(|ms| ms.is_finite() && *ms > 0.0)
+        .map(|ms| ms as i64)
+        .unwrap_or_else(|| Utc::now().timestamp_millis())
+}
+
 fn created_ms(value: &Value) -> Option<f64> {
     value["created"]
         .as_f64()
@@ -1130,6 +1393,135 @@ mod tests {
                     && tool_call.summary == "/workspace/a.rs"
                     && tool_call.status == ToolCallStatus::Running
         ));
+    }
+
+    fn run(events: &[(&str, Value)]) -> Vec<HarnessEvent> {
+        let mut parser = OpenCodeParser::new();
+        events
+            .iter()
+            .flat_map(|(event_type, data)| {
+                parser.push_value(&serde_json::json!({
+                    "id": "evt", "created": 1_000, "type": event_type, "data": data,
+                }))
+            })
+            .collect()
+    }
+
+    fn ends(events: &[HarnessEvent]) -> Vec<TurnStatus> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::TurnCompleted { status, .. } => Some(*status),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A failed step that OpenCode retries is not the end of the turn; the
+    /// execution's own end is (t3code v2 adapter: only `session.execution.*`).
+    #[test]
+    fn a_retried_failed_step_does_not_end_the_turn() {
+        let s = serde_json::json!({ "sessionID": "ses_1" });
+        let failed = serde_json::json!({
+            "sessionID": "ses_1",
+            "error": { "message": "upstream 502", "status": 502 },
+            "tokens": { "input": 10, "output": 0 },
+        });
+        let events = run(&[
+            ("session.execution.started", s.clone()),
+            ("session.step.started", s.clone()),
+            ("session.step.failed", failed),
+            (
+                "session.retry.scheduled",
+                serde_json::json!({ "sessionID": "ses_1", "error": { "message": "upstream 502" } }),
+            ),
+            ("session.step.started", s.clone()),
+            (
+                "session.step.ended",
+                serde_json::json!({ "sessionID": "ses_1", "tokens": { "input": 20, "output": 5 } }),
+            ),
+            ("session.execution.succeeded", s),
+        ]);
+        assert_eq!(ends(&events), [TurnStatus::Completed]);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, HarnessEvent::Error { .. })),
+            "a retried step raises no failure: {events:?}"
+        );
+        let Some(HarnessEvent::TurnCompleted { usage, .. }) = events.last() else {
+            panic!("the turn ends last");
+        };
+        assert_eq!(usage.input_tokens, 30, "the failed step's usage counts");
+    }
+
+    /// Recorded from OpenCode: a Stop fails the running step, then
+    /// interrupts the execution. The turn is interrupted, not failed.
+    #[test]
+    fn a_step_failed_by_a_stop_ends_as_interrupted() {
+        let s = serde_json::json!({ "sessionID": "ses_1" });
+        let events = run(&[
+            ("session.execution.started", s.clone()),
+            (
+                "session.step.failed",
+                serde_json::json!({ "sessionID": "ses_1", "error": { "message": "aborted" } }),
+            ),
+            ("session.execution.interrupted", s),
+        ]);
+        assert_eq!(ends(&events), [TurnStatus::Interrupted]);
+    }
+
+    #[test]
+    fn a_failed_compaction_does_not_end_the_turn() {
+        let s = serde_json::json!({ "sessionID": "ses_1" });
+        let events = run(&[
+            ("session.execution.started", s.clone()),
+            ("session.compaction.started", s.clone()),
+            (
+                "session.compaction.failed",
+                serde_json::json!({ "sessionID": "ses_1", "reason": "auto", "error": { "message": "too long" } }),
+            ),
+            ("session.step.started", s.clone()),
+            ("session.execution.succeeded", s),
+        ]);
+        assert_eq!(ends(&events), [TurnStatus::Completed]);
+    }
+
+    /// An execution that fails without naming why reports the failed step's
+    /// error.
+    #[test]
+    fn an_execution_failure_without_an_error_names_the_failed_step() {
+        let s = serde_json::json!({ "sessionID": "ses_1" });
+        let events = run(&[
+            ("session.execution.started", s.clone()),
+            (
+                "session.step.failed",
+                serde_json::json!({ "sessionID": "ses_1", "error": { "message": "model refused the request", "status": 400 } }),
+            ),
+            ("session.execution.failed", s),
+        ]);
+        assert_eq!(ends(&events), [TurnStatus::Failed]);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            HarnessEvent::Error { message, retryable: false } if message.contains("model refused")
+        )), "{events:?}");
+    }
+
+    #[test]
+    fn touched_paths_are_capped() {
+        let mut parser = OpenCodeParser::new();
+        for index in 0..(TOUCHED_PATH_LIMIT + 10) {
+            parser.push_value(&serde_json::json!({
+                "type": "session.tool.input.started",
+                "data": { "sessionID": "ses_1", "id": format!("edit_{index}"), "name": "edit" }
+            }));
+            parser.push_value(&serde_json::json!({
+                "type": "session.tool.called",
+                "data": { "sessionID": "ses_1", "id": format!("edit_{index}"),
+                          "input": { "filePath": format!("/w/{index}.rs") } }
+            }));
+        }
+        assert_eq!(parser.touched_paths().len(), TOUCHED_PATH_LIMIT);
     }
 
     #[test]
