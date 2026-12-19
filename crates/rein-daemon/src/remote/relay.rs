@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use futures::{SinkExt as _, StreamExt as _};
@@ -85,6 +85,82 @@ const CLOSE_SERVICE_RESTART: u16 = rein_protocol::RELAY_RESTART_CLOSE_CODE;
 /// The code a restarting relay puts in its close reason and in the body of a
 /// 503 answer to a new upgrade.
 const RELAY_RESTARTING: &[u8] = rein_protocol::RELAY_RESTART_CLOSE_REASON.as_bytes();
+
+/// How often the link compares the wall clock with the monotonic clock.
+///
+/// The monotonic clock behind every timer here stops while the computer is
+/// suspended (Linux and macOS), so after a wake the ping and silence timers
+/// act as though no time passed. The wall clock does not stop (ADR-204).
+const WAKE_CHECK: Duration = Duration::from_secs(2);
+
+/// How much further the wall clock may move than the monotonic clock
+/// between two checks before the computer counts as having slept.
+///
+/// Above any NTP slew, and an NTP step that passes it only costs one ping.
+const SLEEP_GAP: Duration = Duration::from_secs(5);
+
+/// How long the relay has to answer the ping sent after a wake before the
+/// socket is replaced without a backoff.
+const WAKE_PROBE_DEADLINE: Duration = Duration::from_secs(3);
+
+/// The wall clock the link compares against; tests move it by hand.
+type WallClock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
+
+/// Notices that the computer was suspended between two looks (ADR-204).
+struct SleepWatch {
+    clock: WallClock,
+    wall: SystemTime,
+    mono: tokio::time::Instant,
+}
+
+impl SleepWatch {
+    fn new(clock: WallClock) -> Self {
+        let wall = clock();
+        Self {
+            clock,
+            wall,
+            mono: tokio::time::Instant::now(),
+        }
+    }
+
+    /// Whether the wall clock moved more than [`SLEEP_GAP`] further than the
+    /// monotonic clock since the last look. Each look starts the next one
+    /// from now; a wall clock set backwards counts as no sleep.
+    fn slept(&mut self) -> bool {
+        let wall = (self.clock)();
+        let mono = tokio::time::Instant::now();
+        let wall_elapsed = wall.duration_since(self.wall).unwrap_or(Duration::ZERO);
+        let mono_elapsed = mono.duration_since(self.mono);
+        self.wall = wall;
+        self.mono = mono;
+        wall_elapsed.saturating_sub(mono_elapsed) > SLEEP_GAP
+    }
+}
+
+/// Waits out `delay`, or less when the computer wakes from sleep meanwhile:
+/// a backoff planned before a suspend has nothing to do with the network
+/// after it. Returns whether a wake cut the wait short.
+async fn wait_or_wake(delay: Duration, clock: &WallClock) -> bool {
+    if delay <= WAKE_CHECK {
+        tokio::time::sleep(delay).await;
+        return false;
+    }
+    let deadline = tokio::time::sleep(delay);
+    tokio::pin!(deadline);
+    let mut watch = SleepWatch::new(Arc::clone(clock));
+    let mut check = tokio::time::interval_at(tokio::time::Instant::now() + WAKE_CHECK, WAKE_CHECK);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            () = &mut deadline => return false,
+            _ = check.tick() => {
+                if watch.slept() {
+                    return true;
+                }
+            }
+        }
+    }
+}
 
 /// What a relay session's inbound queue carries.
 enum RelayInbound {
@@ -1063,6 +1139,8 @@ struct RelayContext {
     client: Arc<ConnectClient>,
     registry: Arc<DeviceRegistry>,
     dialer: Arc<RelayDialer>,
+    /// The wall clock a wake from sleep is measured against (ADR-204).
+    wall_clock: WallClock,
 }
 
 /// One upgraded relay socket.
@@ -1215,6 +1293,9 @@ enum LinkEnd {
     NotSignedIn,
     /// rein-connect refused the session.
     SignedOut,
+    /// The computer woke from sleep and the relay did not answer a ping in
+    /// time; redial at once (ADR-204).
+    Woke,
     /// Anything else, with its reason.
     Failed(RelayLinkError, Option<u16>),
 }
@@ -1265,9 +1346,10 @@ impl Backoff {
                 self.restarts = self.restarts.saturating_add(1);
                 self.failure_delay(unit).max(RESTART_JITTER.mul_f64(unit))
             }
-            LinkEnd::CredentialsChanged | LinkEnd::NotSignedIn | LinkEnd::SignedOut => {
-                Duration::ZERO
-            }
+            LinkEnd::CredentialsChanged
+            | LinkEnd::NotSignedIn
+            | LinkEnd::SignedOut
+            | LinkEnd::Woke => Duration::ZERO,
             LinkEnd::Failed(RelayLinkError::RefreshFailed, _) => {
                 self.failure_delay(unit).max(REFRESH_RETRY_FLOOR)
             }
@@ -1307,6 +1389,7 @@ pub async fn run_relay(
         client,
         registry,
         dialer,
+        wall_clock: Arc::new(SystemTime::now),
     };
     supervise(&context, &WebSocketDial).await;
 }
@@ -1388,6 +1471,9 @@ async fn supervise(context: &RelayContext, dial: &dyn RelayDial) {
                 tracing::info!("the relay is restarting; reconnecting shortly");
                 last_error = Some((RelayLinkError::Restarting, None));
             }
+            LinkEnd::Woke => {
+                last_error = Some((RelayLinkError::Silent, None));
+            }
             LinkEnd::Failed(reason, status) => {
                 tracing::warn!(?reason, ?status, "relay connection ended; backing off");
                 last_error = Some((reason, status));
@@ -1402,7 +1488,9 @@ async fn supervise(context: &RelayContext, dial: &dyn RelayDial) {
                 .ok()
                 .map(|delay| chrono::Utc::now() + delay),
         ));
-        tokio::time::sleep(delay).await;
+        if wait_or_wake(delay, &context.wall_clock).await {
+            tracing::info!("this computer woke from sleep; reconnecting to the relay now");
+        }
     }
 }
 
@@ -1582,6 +1670,7 @@ async fn serve_socket(
         client,
         registry,
         dialer,
+        wall_clock,
     } = context;
     tracing::info!(machine = ?client.machine_id(), "relay connected");
     let (mut sink, mut stream) = socket.split();
@@ -1622,6 +1711,14 @@ async fn serve_socket(
     credentials.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let silence = tokio::time::sleep_until(start + SILENCE_LIMIT);
     tokio::pin!(silence);
+    // A wake from sleep pings at once and gives the relay a short deadline
+    // (ADR-204); `woke_at` is set while that ping waits for any frame.
+    let mut wake_check = tokio::time::interval_at(start + WAKE_CHECK, WAKE_CHECK);
+    wake_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut sleep_watch = SleepWatch::new(Arc::clone(wall_clock));
+    let wake_deadline = tokio::time::sleep_until(start + WAKE_PROBE_DEADLINE);
+    tokio::pin!(wake_deadline);
+    let mut woke_at: Option<tokio::time::Instant> = None;
     // Track last inbound timestamp and reset `silence` lazily when it fires,
     // avoiding per-frame Tokio timer-wheel churn.
     let mut last_inbound = start;
@@ -1638,6 +1735,7 @@ async fn serve_socket(
                 // Any frame at all, control frames included, proves the relay
                 // is alive.
                 last_inbound = tokio::time::Instant::now();
+                woke_at = None;
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         let event: RelayServerEvent = match serde_json::from_str(&text) {
@@ -1728,6 +1826,24 @@ async fn serve_socket(
                 // A full control queue means the writer is already behind;
                 // the silence and write deadlines decide, not this tick.
                 let _ = control_tx.try_send(WriterControl::Ping);
+            }
+            _ = wake_check.tick() => {
+                if sleep_watch.slept() && woke_at.is_none() {
+                    // The socket may have died while the computer slept; a
+                    // relay that answers keeps it.
+                    tracing::info!("this computer woke from sleep; checking the relay link");
+                    let now = tokio::time::Instant::now();
+                    woke_at = Some(now);
+                    let _ = control_tx.try_send(WriterControl::Ping);
+                    wake_deadline.as_mut().reset(now + WAKE_PROBE_DEADLINE);
+                }
+            }
+            () = &mut wake_deadline, if woke_at.is_some() => {
+                tracing::warn!(
+                    deadline = ?WAKE_PROBE_DEADLINE,
+                    "the relay did not answer after this computer woke; reconnecting now"
+                );
+                break LinkEnd::Woke;
             }
             _ = credentials.tick() => {
                 client.reload_credentials();
@@ -3673,6 +3789,9 @@ mod tests {
         context: Arc<RelayContext>,
         dir: tempfile::TempDir,
         _daemon_dir: tempfile::TempDir,
+        /// The wall clock the connector reads. It stands still unless a test
+        /// moves it, the way a suspended computer's wall clock jumps on wake.
+        wall: Arc<Mutex<SystemTime>>,
     }
 
     impl Harness {
@@ -3702,6 +3821,8 @@ mod tests {
             let registry = Arc::new(DeviceRegistry::in_memory());
             crate::remote::follow_connect_owner(&client, &registry, Some(Arc::clone(&service)));
             tokio::time::pause();
+            let wall = Arc::new(Mutex::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1 << 30)));
+            let read = Arc::clone(&wall);
             Self {
                 context: Arc::new(RelayContext {
                     state,
@@ -3709,10 +3830,24 @@ mod tests {
                     client,
                     registry,
                     dialer: Arc::new(RelayDialer::new()),
+                    wall_clock: Arc::new(move || {
+                        *read.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                    }),
                 }),
                 dir,
                 _daemon_dir: daemon_dir,
+                wall,
             }
+        }
+
+        /// Moves the wall clock on by `by` without the monotonic clock: the
+        /// computer slept that long.
+        fn sleep_computer(&self, by: Duration) {
+            let mut wall = self
+                .wall
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *wall += by;
         }
 
         fn start(&self, dial: Arc<FakeDial>) -> tokio::task::JoinHandle<()> {
@@ -3976,6 +4111,102 @@ mod tests {
         );
         assert_eq!(dial.dials(), 2);
         drop(first);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_sleep_watch_sees_only_a_wall_clock_jump_past_the_gap() {
+        tokio::time::pause();
+        let wall = Arc::new(Mutex::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1 << 30)));
+        let read = Arc::clone(&wall);
+        let clock: WallClock = Arc::new(move || *read.lock().expect("clock"));
+        let mut watch = SleepWatch::new(clock);
+        let jump = |by: Duration| *wall.lock().expect("clock") += by;
+        // Both clocks moving together is no sleep, however far.
+        tokio::time::advance(Duration::from_secs(60)).await;
+        jump(Duration::from_secs(60));
+        assert!(!watch.slept());
+        // A wall clock a little ahead (an NTP slew) is no sleep either.
+        tokio::time::advance(WAKE_CHECK).await;
+        jump(WAKE_CHECK + SLEEP_GAP);
+        assert!(!watch.slept());
+        // A wall clock set back is no sleep.
+        *wall.lock().expect("clock") -= Duration::from_secs(3600);
+        assert!(!watch.slept());
+        // Minutes of wall clock in two seconds of monotonic time: a suspend.
+        tokio::time::advance(WAKE_CHECK).await;
+        jump(Duration::from_secs(600));
+        assert!(watch.slept());
+        // Each look starts the next one from now.
+        assert!(!watch.slept());
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_goes_quiet_while_the_computer_sleeps_is_redialled_soon_after_it_wakes() {
+        let harness = Harness::new(true).await;
+        let (dial, mut servers) = FakeDial::new(Vec::new());
+        let task = harness.start(Arc::clone(&dial));
+        let mut first = next_socket(&mut servers, Duration::from_secs(1)).await;
+        read_hello(&mut first).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // The relay forgot this socket during the suspend and answers nothing.
+        harness.sleep_computer(Duration::from_secs(3600));
+        let woke = tokio::time::Instant::now();
+        let _second = next_socket(&mut servers, SILENCE_LIMIT).await;
+        let waited = woke.elapsed();
+        assert!(
+            waited <= WAKE_CHECK + WAKE_PROBE_DEADLINE + Duration::from_millis(100),
+            "redialled {waited:?} after the wake"
+        );
+        assert_eq!(dial.dials(), 2);
+        drop(first);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_answers_after_a_wake_keeps_the_socket() {
+        let harness = Harness::new(true).await;
+        let (dial, mut servers) = FakeDial::new(Vec::new());
+        let task = harness.start(Arc::clone(&dial));
+        let mut socket = next_socket(&mut servers, Duration::from_secs(1)).await;
+        read_hello(&mut socket).await;
+        let relay = echo_pings(socket);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        harness.sleep_computer(Duration::from_secs(3600));
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert_eq!(dial.dials(), 1, "a relay that answers is never redialled");
+        assert_eq!(harness.status().state, RelayLinkState::Connected);
+        task.abort();
+        relay.abort();
+    }
+
+    #[tokio::test]
+    async fn a_wake_cuts_a_long_backoff_short() {
+        let harness = Harness::new(true).await;
+        let unreachable = || Some(DialFailure::failed(RelayLinkError::Unreachable));
+        let (dial, mut servers) = FakeDial::new(vec![
+            unreachable(),
+            unreachable(),
+            unreachable(),
+            unreachable(),
+        ]);
+        let task = harness.start(Arc::clone(&dial));
+        // Four failures: the fifth attempt waits 4–8 s.
+        loop {
+            if dial.dials() == 4 && harness.status().next_retry_at.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        harness.sleep_computer(Duration::from_secs(3600));
+        let woke = tokio::time::Instant::now();
+        let _socket = next_socket(&mut servers, Duration::from_secs(20)).await;
+        let waited = woke.elapsed();
+        assert!(
+            waited <= WAKE_CHECK + Duration::from_millis(100),
+            "dialled {waited:?} after the wake"
+        );
         task.abort();
     }
 
