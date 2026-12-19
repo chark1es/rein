@@ -362,6 +362,19 @@ All notable changes to rein are recorded here. The format follows
   exited, and never ends a process it cannot read. When a session ends normally, the search spares jobs whose sockets it cannot check. See
   [docs/load-warnings.md](docs/load-warnings.md#agents-stop-when-the-daemon-dies) (ADR-021,
   ADR-202).
+- **File checkpoints never hold up a message for long, and old ones survive `git gc`.** With Labs →
+  Rewind files on, the checkpoint taken before each message now gives up after 5 seconds: the
+  message is sent without one, and **Revert files too** for that message says it took too long.
+  Each checkpoint only reads the files that changed since the last one, so a large checkout is
+  fast from the second message on; one that ran out of time keeps reading in the background so
+  the next message gets its checkpoint. A slow or failing git no longer starts one git process per
+  file. Each checkpoint is kept in its repository under `refs/rein/checkpoints/` until rein's
+  30-day retention removes it, so `git gc` can no longer delete a checkpoint you can still
+  rewind to. These refs are not fetched or pushed by default, but a `git push --mirror` or a
+  `refs/*` refspec sends them, untracked files included. A turn's snapshot record is written
+  whole, so a crash cannot leave half of one, and two captures for one turn no longer drop each
+  other's files. See
+  [docs/rewind.md](docs/rewind.md#checkpoints-stay-quick) (ADR-223).
 - **MCP servers come back after they crash, and Stop stops their tools.** A stdio MCP server
   that crashed or was killed, or a hosted server that forgot its session after a redeploy, used to
   fail every call (while Settings still showed it as running) until you changed it or restarted
