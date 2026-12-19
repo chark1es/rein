@@ -1203,6 +1203,10 @@ struct Inner {
     text_generation: std::sync::OnceLock<Arc<dyn TextGeneration>>,
     /// Memory for turns (ADR-087), installed once by the daemon assembly.
     memory: std::sync::OnceLock<Arc<dyn crate::memory::MemoryContextSource>>,
+    /// The person's instruction layers (ADR-242), installed once by daemon
+    /// assembly. Without them sessions get rein's display rules alone and no
+    /// prompt carries an instruction block.
+    instructions: std::sync::OnceLock<Arc<crate::instructions::InstructionService>>,
     /// Answers approvals a subagent on another computer asked (ADR-157).
     remote_approvals: std::sync::OnceLock<Arc<dyn RemoteApprovalSink>>,
     /// Asks the computer that vouched for a peer grant whether it still
@@ -1930,6 +1934,13 @@ struct ThreadRecord {
     /// went stale before its first prompt, and its prompt carries memory
     /// instead (re-read, under the same checks as every prompt).
     skip_native_memory: bool,
+    /// The live session's own answer to `instruction_channel_applied()`
+    /// (ADR-242): whether its harness took the instruction block through its
+    /// channel. Only meaningful while a session is live.
+    instruction_channel: Option<bool>,
+    /// The fingerprint whose left-out layers the thread was last told about,
+    /// so the notice is said once per block.
+    instruction_notice_fp: Option<String>,
     /// The generation whose session reported `SessionStarted`.
     ///
     /// A death of a generation that never reached that point is an agent that
@@ -4111,6 +4122,98 @@ impl Drop for RestoreReservation {
 }
 
 impl Inner {
+    /// Records a prompt's instruction slot once the harness took it, and
+    /// tells the thread once when a layer had to be left out.
+    async fn instructions_delivered(
+        self: &Arc<Self>,
+        handle: &ThreadHandle,
+        current: &crate::instructions::SessionInstructions,
+        slot_key: Option<&str>,
+        channel_applied: bool,
+    ) {
+        let composed = &current.composed;
+        let notice = crate::instructions::dropped_notice(&composed.dropped);
+        let mut record = handle.lock().await;
+        if let Some(key) = slot_key {
+            record
+                .meta
+                .instructions
+                .delivered(&composed.fp, key, channel_applied);
+            if let Err(error) = self.journal.upsert_thread(&record.meta).await {
+                tracing::warn!(
+                    %error,
+                    thread = %record.meta.thread_id,
+                    "could not record the instructions a prompt carried"
+                );
+            }
+            if let Some(service) = self.instructions.get() {
+                service.remember_sent(composed);
+            }
+        }
+        let Some(message) = notice else {
+            return;
+        };
+        if record.instruction_notice_fp.as_deref() == Some(composed.fp.as_str()) {
+            return;
+        }
+        record.instruction_notice_fp = Some(composed.fp.clone());
+        let thread_id = record.meta.thread_id.clone();
+        drop(record);
+        // Said after the prompt's own bookkeeping, never inside it.
+        let this = Arc::clone(self);
+        let handle = handle.clone();
+        tokio::spawn(async move {
+            let mut record = handle.lock().await;
+            let notice = Event::Error {
+                thread_id: Some(thread_id),
+                message,
+                hint: None,
+                retryable: false,
+            };
+            if let Err(error) = this.emit(&mut record, Vec::new(), vec![notice]).await {
+                tracing::debug!(%error, "could not say that instructions were left out");
+            }
+        });
+    }
+
+    /// Composes the instruction block for a session about to start, and puts
+    /// it in `spec` for the harness's channel when it should go there:
+    /// always for Claude Code (its append carries rein core, as before), and
+    /// for any other harness only when the block has content or the
+    /// conversation already holds one (DL-56). A spec without a resume id
+    /// opens a new conversation, whose delivery record starts over.
+    async fn session_instructions(
+        &self,
+        handle: &ThreadHandle,
+        spec: &mut SessionSpec,
+    ) -> Option<crate::instructions::SessionInstructions> {
+        let service = self.instructions.get()?;
+        let (workspace, window, harness, delivery) = {
+            let mut record = handle.lock().await;
+            if spec.resume_id.is_none() {
+                record.meta.instructions.conversation_replaced();
+            }
+            (
+                record.meta.workspace_path.clone(),
+                record
+                    .meta
+                    .context
+                    .as_ref()
+                    .and_then(|reading| reading.window),
+                record.meta.harness,
+                record.meta.instructions.clone(),
+            )
+        };
+        let session = service.for_workspace(&workspace, window).await;
+        if harness == HarnessKind::ClaudeCode || delivery.wants_channel(&session.composed) {
+            spec.stable_instructions = Some(rein_harness::StableInstructions {
+                text: session.composed.block.clone(),
+                fp: session.composed.fp.clone(),
+            });
+        }
+        Some(session)
+    }
+
     /// The memory session key for a thread's live session generation.
     fn memory_session_key(&self, record: &ThreadRecord, generation: u64) -> String {
         format!(
@@ -7128,6 +7231,7 @@ impl ThreadManager {
             meter: std::sync::OnceLock::new(),
             text_generation: std::sync::OnceLock::new(),
             memory: std::sync::OnceLock::new(),
+            instructions: std::sync::OnceLock::new(),
             remote_approvals: std::sync::OnceLock::new(),
             peer_confirmer: std::sync::OnceLock::new(),
             agent_killer: std::sync::OnceLock::new(),
@@ -7316,6 +7420,39 @@ impl ThreadManager {
     /// exactly as they were sent.
     pub fn set_memory_source(&self, source: Arc<dyn crate::memory::MemoryContextSource>) {
         let _ = self.inner.memory.set(source);
+    }
+
+    /// Attaches the person's instruction layers (ADR-242).
+    ///
+    /// Called once during daemon assembly. Without them sessions get rein's
+    /// display rules alone, as before.
+    pub fn set_instructions(&self, service: Arc<crate::instructions::InstructionService>) {
+        let _ = self.inner.instructions.set(service);
+    }
+
+    /// What a thread's conversation was given of the person's instructions,
+    /// for the effective-prompt view (ADR-242).
+    pub async fn thread_instruction_facts(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<crate::instructions::ThreadInstructionFacts, ManagerError> {
+        let handle = self.inner.handle(thread_id).await?;
+        let record = handle.lock().await;
+        Ok(crate::instructions::ThreadInstructionFacts {
+            harness: record.meta.harness,
+            workspace_path: record.meta.workspace_path.clone(),
+            context_window: record
+                .meta
+                .context
+                .as_ref()
+                .and_then(|reading| reading.window),
+            delivery: record.meta.instructions.clone(),
+            channel_applied: record.session.generation().and(record.instruction_channel),
+            session_key: record
+                .session
+                .generation()
+                .map(|generation| self.inner.memory_session_key(&record, generation)),
+        })
     }
 
     /// Attaches the link that answers approvals a subagent on another
@@ -9320,6 +9457,7 @@ impl ThreadManager {
             group: None,
             goal: None,
             goal_controls: Vec::new(),
+            instructions: Default::default(),
             moves: Default::default(),
         };
         meta.worktree_identity =
@@ -9344,6 +9482,8 @@ impl ThreadManager {
             memory_epoch: 0,
             native_memory: None,
             skip_native_memory: false,
+            instruction_channel: None,
+            instruction_notice_fp: None,
             started_generation: None,
             resumed_with: None,
             handoff_satisfied_by: None,
@@ -9619,6 +9759,7 @@ impl ThreadManager {
             group: None,
             goal: None,
             goal_controls: Vec::new(),
+            instructions: Default::default(),
             moves: Default::default(),
         };
         self.commit_history(
@@ -9718,6 +9859,8 @@ impl ThreadManager {
             memory_epoch: 0,
             native_memory: None,
             skip_native_memory: false,
+            instruction_channel: None,
+            instruction_notice_fp: None,
             started_generation: None,
             resumed_with: None,
             handoff_satisfied_by: None,
@@ -10100,6 +10243,7 @@ impl ThreadManager {
             group: None,
             goal: None,
             goal_controls: Vec::new(),
+            instructions: Default::default(),
             moves: Default::default(),
         };
         let mut state = ThreadState::new(created_at);
@@ -10330,6 +10474,8 @@ impl ThreadManager {
             memory_epoch: 0,
             native_memory: None,
             skip_native_memory: false,
+            instruction_channel: None,
+            instruction_notice_fp: None,
             started_generation: None,
             resumed_with: None,
             handoff_satisfied_by: None,
@@ -13350,6 +13496,9 @@ impl ThreadManager {
             };
             record.meta.resume_id = None;
             record.meta.agent_fingerprint = None;
+            // Start them fresh replaces the provider conversation: nothing it
+            // was given of the person's instructions carries over (ADR-242).
+            record.meta.instructions.conversation_replaced();
             generation.and_then(|generation| record.detach_session(generation))
         };
         if let Some(session) = detached
@@ -15295,6 +15444,8 @@ impl ThreadManager {
             record.meta.resume_id = None;
             record.meta.agent_fingerprint = None;
             record.meta.handoff_pending = true;
+            // The new provider holds none of the old one's instructions.
+            record.meta.instructions.conversation_replaced();
             // A native rewind boundary names a conversation in the old
             // provider's session, which the new harness can neither resume nor
             // apply. The handoff already carries the kept history, so the
@@ -19340,6 +19491,8 @@ impl Inner {
                 memory_epoch: 0,
                 native_memory: None,
                 skip_native_memory: false,
+                instruction_channel: None,
+                instruction_notice_fp: None,
                 started_generation: None,
                 resumed_with: None,
                 handoff_satisfied_by: None,
@@ -20766,6 +20919,7 @@ impl Inner {
             let spec = SessionSpec {
                 prompt_suggestions: self.prompt_suggestion_gate(&record),
                 session_instructions: None,
+                stable_instructions: None,
                 effort_named,
                 workspace,
                 model: record.meta.model.clone(),
@@ -20795,8 +20949,10 @@ impl Inner {
                 source.warm(&record.meta.workspace_path);
             }
             let skip_native_memory = std::mem::take(&mut record.skip_native_memory);
+            // Only Claude Code takes memory beside its instructions; every
+            // other harness gets it with the prompt (ADR-087).
             let session_memory_request = (self.memory.get().is_some()
-                && rein_harness::capabilities(harness_kind).session_instructions
+                && harness_kind == HarnessKind::ClaudeCode
                 && spec.resume_id.is_none()
                 && !spec.native_fork
                 && !skip_native_memory)
@@ -20812,6 +20968,16 @@ impl Inner {
                 session_memory_request,
             )
         };
+
+        // The person's instructions and rein core (ADR-242), composed for
+        // this session's project. A session that opens a new provider
+        // conversation starts its delivery record over.
+        let instructions = self.session_instructions(&handle, &mut spec).await;
+        let instruction_fp = spec
+            .stable_instructions
+            .as_ref()
+            .map(|stable| stable.fp.clone());
+        let fresh_conversation = spec.resume_id.is_none();
 
         // `op://` values in an ACP agent's environment are read now, for this
         // one start, after the command was fingerprinted: the stored
@@ -20932,6 +21098,9 @@ impl Inner {
             .map_err(StartFailure::Failed)
         };
         let mut native_memory = None;
+        let channel_applied = started
+            .as_ref()
+            .is_ok_and(|started| started.instruction_channel_applied());
         let session = match started {
             Ok(started) => {
                 if let (Some(prepared), Some(source)) = (session_memory, self.memory.get()) {
@@ -20942,7 +21111,7 @@ impl Inner {
                     // that took it holds it until the first prompt: nothing
                     // has reached the provider yet, so the block is checked
                     // again right before that write and recorded after it.
-                    if started.session_instructions_applied() {
+                    if channel_applied {
                         native_memory = Some(prepared);
                     } else {
                         source.note_failure("the harness started without its memory instructions");
@@ -21076,6 +21245,22 @@ impl Inner {
                     );
             }
             record.native_memory = native_memory.take();
+            // The live session's own answer decides how instructions reach
+            // it from here on (DL-49).
+            record.instruction_channel = Some(channel_applied);
+            if let Some(composed) = instructions.as_ref() {
+                record.meta.instructions.launched(
+                    instruction_fp.as_deref(),
+                    channel_applied,
+                    fresh_conversation,
+                );
+                if channel_applied
+                    && instruction_fp.is_some()
+                    && let Some(service) = self.instructions.get()
+                {
+                    service.remember_sent(&composed.composed);
+                }
+            }
             // A new session that names a catalogue replaces the last one; a
             // session that names none leaves it alone, because the harness and
             // agent have not changed and the last list still describes them.
@@ -22283,7 +22468,7 @@ impl Inner {
         // and whether its prompt owes the thread's history. The journal is read
         // only when it does, before the session lock and before the claim's
         // record lock: a long thread must not stall either.
-        let (handoff, memory_request) = {
+        let (handoff, memory_request, instruction_request) = {
             let mut record = handle.lock().await;
             if record.force_stop_holds() && record.session.is_live(&session) {
                 // A force stop is retiring this session (ADR-140); it moves
@@ -22300,6 +22485,21 @@ impl Inner {
             if let Some(mcp) = self.mcp.get() {
                 mcp.touch_thread(&record.meta.thread_id);
             }
+            // The instruction block (ADR-242) goes only with a plain prompt:
+            // a `/` command is the harness's, never the model's, and the
+            // block waits for the next plain one.
+            let instruction_request = (self.instructions.get().is_some()
+                && !dispatch.original_text().trim_start().starts_with('/'))
+            .then(|| {
+                (
+                    record.meta.workspace_path.clone(),
+                    record
+                        .meta
+                        .context
+                        .as_ref()
+                        .and_then(|reading| reading.window),
+                )
+            });
             // Memory reads its own store, after this lock is released; the
             // request is built here so it names the session it was read for.
             let memory_request = if self.memory.get().is_none() {
@@ -22323,12 +22523,12 @@ impl Inner {
                 active.model = model;
             }
             if dispatch.handoff_applied() || !record.needs_history_handoff() {
-                (None, memory_request)
+                (None, memory_request, instruction_request)
             } else {
                 let thread_id = record.meta.thread_id.clone();
                 drop(record);
                 match self.journaled_history(&thread_id).await {
-                    Ok(history) => (Some(history), memory_request),
+                    Ok(history) => (Some(history), memory_request, instruction_request),
                     Err(error) => {
                         // The history could not be read, so this turn must not
                         // reach the harness without it. The durable flag stays
@@ -22357,6 +22557,14 @@ impl Inner {
                         }
                     }
                 }
+            }
+            _ => None,
+        };
+        // The block as it stands now, composed outside every lock: the
+        // project lookup may ask git (bounded, and cached).
+        let instruction_session = match (instruction_request, self.instructions.get()) {
+            (Some((workspace, window)), Some(service)) => {
+                Some(service.for_workspace(&workspace, window).await)
             }
             _ => None,
         };
@@ -22529,6 +22737,31 @@ impl Inner {
             return;
         }
         let memory = prompt_memory.filter(|_| prompt_ok);
+        // The instruction slot (ADR-242), decided from this live session's
+        // own answer: a session whose channel took the block gets a full
+        // replacement when its conversation holds another one; a session
+        // without a channel gets the block in the message, and every change
+        // after it, an emptied block included.
+        let channel_applied = guard.instruction_channel_applied();
+        let instruction_slot = match &instruction_session {
+            Some(current) => {
+                let record = handle.lock().await;
+                let key = self.memory_session_key(&record, generation);
+                crate::instructions::decide(
+                    &record.meta.instructions,
+                    channel_applied,
+                    &current.composed,
+                    &key,
+                )
+                .map(|prefix| {
+                    (
+                        crate::instructions::prefix_text(prefix, &current.composed),
+                        key,
+                    )
+                })
+            }
+            None => None,
+        };
         // From here on the adapter may emit this turn's own events, including
         // while the write is still running; before this, the pump treats them
         // as the finished turn's late output. A promoted turn's pump holds them
@@ -22563,6 +22796,10 @@ impl Inner {
             }
             if let Some(prepared) = &memory {
                 input.text = rein_memory::render::with_prompt(&prepared.block, &input.text);
+            }
+            // The instruction slot leads, before memory and the handoff.
+            if let Some((text, _)) = &instruction_slot {
+                input.text = rein_memory::render::with_prompt(text, &input.text);
             }
             let fence = session.cancel.lock().await;
             if dispatch.state() == DispatchState::ClaimedStopped {
@@ -22612,6 +22849,18 @@ impl Inner {
                 }
                 if let (Some(prepared), Some(source)) = (memory, self.memory.get()) {
                     source.delivered(prepared, Some(turn_id.clone()));
+                }
+                // The conversation now holds this block: recorded on the
+                // row, so a restart that resumes it does not send it again
+                // and a later change is sent as a replacement.
+                if let Some(current) = &instruction_session {
+                    self.instructions_delivered(
+                        &handle,
+                        current,
+                        instruction_slot.as_ref().map(|(_, key)| key.as_str()),
+                        channel_applied,
+                    )
+                    .await;
                 }
                 // Record which provider message or turn this prompt really
                 // became, so a rewind names the provider's boundary instead of
@@ -24670,6 +24919,11 @@ impl Inner {
                     // threads on it have one before their first report.
                     if source == rein_harness::ContextSource::Compaction {
                         record.memory_epoch += 1;
+                        // Claude re-records its prompt from this process's
+                        // launch text when it compacts (ADR-242, VT-12).
+                        if record.session.is_live(&session) {
+                            record.meta.instructions.compacted();
+                        }
                     }
                     if used_tokens > 0 || source == rein_harness::ContextSource::Compaction {
                         let model = record.active.as_ref().map_or_else(
@@ -25082,6 +25336,13 @@ impl Inner {
                 HarnessEvent::Progress
                 | HarnessEvent::ProviderRetry { .. }
                 | HarnessEvent::Reasoning { .. } => {}
+                HarnessEvent::InstructionsDelivered { fp, via } => {
+                    // The adapter delivered a block by itself (its channel,
+                    // or a refused turn it re-sent with the block in it).
+                    if record.session.is_live(&session) {
+                        record.meta.instructions.reported(&fp, via);
+                    }
+                }
                 HarnessEvent::Notice { message } => {
                     // A notice describes the session, not a failure: it is its
                     // own row, and the turn keeps its outcome.

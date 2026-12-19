@@ -383,6 +383,10 @@
       "message": "Choose a commit to compare against first.",
       "hint": "Pick a commit from the source picker."
     },
+    "instructionsUnsupported": {
+      "message": "This computer can't keep instructions.",
+      "hint": "Update rein on that computer to give its agents your instructions."
+    },
     "memoryUnsupported": {
       "message": "This daemon has no memory.",
       "hint": "Update rein on that machine to use cross-harness memory."

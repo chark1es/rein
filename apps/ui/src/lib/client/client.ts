@@ -76,6 +76,8 @@ const USAGE_HIDDEN_MODEL_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(
 
 /** Requests only a daemon that reports `hello.memory` understands (ADR-085). */
 const MEMORY_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(["memory"]);
+/** Requests only a daemon that reports `hello.instructions` understands (ADR-242). */
+const INSTRUCTION_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(["instructions"]);
 /** Requests only a daemon that reports `hello.workflows` understands (ADR-152). */
 const WORKFLOW_REQUESTS: ReadonlySet<ClientRequest["type"]> = new Set(["workflow"]);
 /** Requests only a daemon that reports `hello.thread_search` understands (ADR-110). */
@@ -1165,6 +1167,7 @@ export class ReinClient {
   private usageHiddenModelsSupported = false;
   /** Whether the daemon speaks the memory protocol (`hello.memory`). */
   private memorySupported = false;
+  private instructionsSupported = false;
   /** Whether the daemon runs workflows (`hello.workflows`, ADR-152). */
   private workflowsSupported = false;
   /** Whether the daemon merges usage models (`hello.usage_model_merges`). */
@@ -1620,6 +1623,14 @@ export class ReinClient {
   }
 
   /**
+   * Whether the daemon last reached keeps the person's instruction layers
+   * (ADR-242). `false` before the first hello and for an older daemon.
+   */
+  get instructions(): boolean {
+    return this.instructionsSupported;
+  }
+
+  /**
    * Whether the daemon last reached lists a thread's dev servers and opens
    * preview tunnels (ADR-158). `false` before the first hello and for an
    * older daemon.
@@ -1731,6 +1742,9 @@ export class ReinClient {
     }
     if (MEMORY_REQUESTS.has(body.type) && !this.memorySupported) {
       throw new ReinRequestError(clientProto("unsupported", "memoryUnsupported"));
+    }
+    if (INSTRUCTION_REQUESTS.has(body.type) && !this.instructionsSupported) {
+      throw new ReinRequestError(clientProto("unsupported", "instructionsUnsupported"));
     }
     if (WORKFLOW_REQUESTS.has(body.type) && !this.workflowsSupported) {
       throw new ReinRequestError(clientProto("unsupported", "workflowsUnsupported"));
@@ -2116,6 +2130,7 @@ export class ReinClient {
       this.usagePricesSupported = hello.usage_prices ?? false;
       this.usageHiddenModelsSupported = hello.usage_hidden_models ?? false;
       this.memorySupported = hello.memory ?? false;
+      this.instructionsSupported = hello.instructions ?? false;
       this.workflowsSupported = hello.workflows ?? false;
       this.usageModelMergesSupported = hello.usage_model_merges ?? false;
       this.threadSearchSupported = hello.thread_search ?? false;

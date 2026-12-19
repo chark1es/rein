@@ -581,6 +581,7 @@ mod tests {
     pub(super) fn acp_spec(workspace: &Path) -> SessionSpec {
         SessionSpec {
             session_instructions: None,
+            stable_instructions: None,
             prompt_suggestions: None,
             effort_named: false,
             workspace: workspace.to_path_buf(),

@@ -76,6 +76,8 @@ in the [root README](../README.md).
   file references that open in rein.
 - [notifications.md](notifications.md): desktop and browser notifications, and when they stay
   quiet.
+- [instructions.md](instructions.md): your own instructions for every harness, for all projects
+  and per project, and what each harness receives.
 - [memory.md](memory.md): cross-harness memory (Labs, off by default).
 
 ## Phone and connectivity

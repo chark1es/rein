@@ -436,13 +436,20 @@ impl Harness for ClaudeCodeHarness {
             .filter(|endpoint| !endpoint.trim().is_empty())
             .map(|endpoint| write_mcp_config(endpoint, mcp_token))
             .transpose()?;
-        // rein's memory block and its display guidance (ADR-128) ride the
-        // CLI's appended system prompt. It is read from a 0600 file that lives
-        // as long as the session, never from argv, where `ps` could read it.
-        // Both are optional: a file that cannot be written starts Claude
-        // without them, and the session says so.
+        // The person's instruction layers and rein core (ADR-242), then
+        // rein's memory block, ride the CLI's appended system prompt. It is
+        // read from a 0600 file that lives as long as the session, never from
+        // argv, where `ps` could read it. A file that cannot be written starts
+        // Claude without it; the session answers `false` from
+        // `instruction_channel_applied` and the daemon sends the block with
+        // the first message instead.
         let instructions = prepare_session_instructions(
-            &compose_session_instructions(spec.session_instructions.as_deref()),
+            &compose_session_instructions(
+                spec.stable_instructions
+                    .as_ref()
+                    .map(|stable| stable.text.as_str()),
+                spec.session_instructions.as_deref(),
+            ),
             None,
         );
 
@@ -1050,7 +1057,7 @@ impl HarnessSession for ClaudeCodeSession {
         Some(self.pid)
     }
 
-    fn session_instructions_applied(&self) -> bool {
+    fn instruction_channel_applied(&self) -> bool {
         self.instructions.is_some()
     }
 
@@ -2157,12 +2164,19 @@ fn mode_for_runtime(runtime_mode: RuntimeMode) -> &'static str {
     }
 }
 
-/// The appended system prompt: the memory block when there is one, then the
-/// display guidance every session gets. Either stands without the other.
-fn compose_session_instructions(memory: Option<&str>) -> String {
+/// The appended system prompt: the daemon's instruction block (the
+/// person's layers, then rein core, which carries the display guidance),
+/// followed by the memory block when there is one. A session started
+/// without a block (a daemon without layers) gets the display guidance
+/// alone, as before ADR-242.
+fn compose_session_instructions(stable: Option<&str>, memory: Option<&str>) -> String {
+    let stable = stable
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or(rein_protocol::AGENT_DISPLAY_INSTRUCTIONS);
     match memory.map(str::trim).filter(|text| !text.is_empty()) {
-        Some(memory) => format!("{memory}\n\n{}", rein_protocol::AGENT_DISPLAY_INSTRUCTIONS),
-        None => rein_protocol::AGENT_DISPLAY_INSTRUCTIONS.to_owned(),
+        Some(memory) => format!("{stable}\n\n{memory}"),
+        None => stable.to_owned(),
     }
 }
 
@@ -2545,6 +2559,7 @@ mod tests {
     fn spec(workspace: &Path) -> SessionSpec {
         SessionSpec {
             session_instructions: None,
+            stable_instructions: None,
             prompt_suggestions: None,
             effort_named: false,
             workspace: workspace.to_path_buf(),
@@ -2579,12 +2594,31 @@ mod tests {
 
     #[test]
     fn display_guidance_rides_with_or_without_memory() {
-        let alone = compose_session_instructions(None);
+        let alone = compose_session_instructions(None, None);
         assert_eq!(alone, rein_protocol::AGENT_DISPLAY_INSTRUCTIONS);
-        assert_eq!(compose_session_instructions(Some("  ")), alone);
-        let both = compose_session_instructions(Some("<rein_memory>x</rein_memory>"));
-        assert!(both.starts_with("<rein_memory>x</rein_memory>\n\n"));
-        assert!(both.ends_with(rein_protocol::AGENT_DISPLAY_INSTRUCTIONS));
+        assert_eq!(compose_session_instructions(None, Some("  ")), alone);
+        let both = compose_session_instructions(None, Some("<rein_memory>x</rein_memory>"));
+        assert!(both.starts_with(rein_protocol::AGENT_DISPLAY_INSTRUCTIONS));
+        assert!(both.ends_with("\n\n<rein_memory>x</rein_memory>"));
+    }
+
+    #[test]
+    fn the_instruction_block_goes_first_in_the_append_file_then_memory() {
+        let block = "<rein_instructions scope=\"global\">\nAnswer briefly.\n</rein_instructions>\n\
+                     <rein_instructions scope=\"project\" name=\"rein\" inherit_global=\"true\">\n\
+                     Use pnpm.\n</rein_instructions>\n<rein_core>\nrules\n</rein_core>";
+        let text = compose_session_instructions(Some(block), Some("<rein_memory>m</rein_memory>"));
+        let file = write_session_instructions(&text, None).expect("file");
+        let written = std::fs::read_to_string(file.path()).unwrap();
+        let global = written.find("Answer briefly.").unwrap();
+        let project = written.find("Use pnpm.").unwrap();
+        let core = written.find("<rein_core>").unwrap();
+        let memory = written.find("<rein_memory>").unwrap();
+        assert!(
+            global < project && project < core && core < memory,
+            "{written}"
+        );
+        assert!(!written.contains(rein_protocol::AGENT_DISPLAY_INSTRUCTIONS));
     }
 
     #[test]

@@ -1,0 +1,914 @@
+//! The person's instructions for every harness (ADR-242).
+//!
+//! Two layers the person writes (all projects, and one per project that can
+//! turn the first off) and rein core, composed into one block
+//! ([`compose`]) and fingerprinted. Claude Code gets the block appended to
+//! its system prompt; a session whose harness has no such channel gets it
+//! with its first plain message. Whenever the block a conversation holds
+//! differs from the current one, the next plain message carries a full
+//! replacement (`<rein_instructions_update>`). [`decide`] is that rule;
+//! [`InstructionDelivery`] is what each conversation was given.
+//!
+//! The layers live in `memory.db` and are read whether or not memory is on.
+//! Projects are resolved with `rein_memory::project` directly, so they do
+//! not need the memory service either.
+
+pub mod compose;
+pub mod core_text;
+pub mod validate;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use rein_memory::layers::{LayerId, LayerRow, LayerStore, PutOutcome};
+use rein_memory::project::ProjectIdentity;
+use rein_protocol::{
+    EffectiveInstructions, HarnessKind, InstructionChannel, InstructionLayer, InstructionLayerRef,
+    InstructionProject, InstructionPutOutcome, InstructionRefusal, InstructionRevision, ProtoError,
+    ProtoErrorCode, ThreadInstructionStatus, ThreadInstructions,
+};
+use serde::{Deserialize, Serialize};
+
+pub use compose::{ComposeInput, Composed, Dropped, ProjectLayer, compose};
+
+/// How long a workspace's project stays cached before git is asked again.
+const PROJECT_TTL: Duration = Duration::from_secs(60);
+/// How long one project lookup may take before the last known answer (or
+/// none) is used. A slow git never holds a turn.
+const PROJECT_WAIT: Duration = Duration::from_secs(2);
+/// Unused instruction snapshots are kept this long.
+const SNAPSHOT_KEEP_DAYS: i64 = 30;
+
+/// What one provider conversation was given (DL-55, DL-62), kept on the
+/// thread row. Everything here is cleared when the conversation is replaced
+/// (a fresh session, a provider switch, Start them fresh, a handoff).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstructionDelivery {
+    /// What the running process was launched with through its channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_fp: Option<String>,
+    /// What the conversation's own record holds (Claude's snapshot). `None`
+    /// is unknown: a thread from before ADR-242, or a conversation whose
+    /// first request carried no block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_fp: Option<String>,
+    /// The update already sent in this session, so it goes once per
+    /// (session key, fp).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_sent: Option<UpdateSent>,
+    /// The last block delivered through the harness's own channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_sent_fp: Option<String>,
+    /// The last block delivered in a user message to a session without a
+    /// channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_sent_fp: Option<String>,
+    /// The last block delivered by any route, for "View instructions sent".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sent_fp: Option<String>,
+}
+
+/// An update sent within one session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateSent {
+    /// The session key it went out under.
+    pub session_key: String,
+    /// The block's fingerprint.
+    pub fp: String,
+}
+
+/// What a plain message carries in front of the person's text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prefix {
+    /// `<rein_instructions_update>`: the full block replaces the earlier one.
+    Update,
+    /// `<rein_instructions>`: the first block a channel-less session gets.
+    Initial,
+}
+
+/// How a harness reported a delivery
+/// ([`rein_harness::InstructionsVia`]).
+pub use rein_harness::InstructionsVia;
+
+impl InstructionDelivery {
+    /// Whether nothing is recorded.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The provider conversation was replaced: nothing it held carries over.
+    pub fn conversation_replaced(&mut self) {
+        *self = Self::default();
+    }
+
+    /// A session started. `applied` is the live session's own answer;
+    /// `fresh` says it opened a new provider conversation, whose record is
+    /// made from this launch.
+    pub fn launched(&mut self, fp: Option<&str>, applied: bool, fresh: bool) {
+        match fp.filter(|_| applied) {
+            Some(fp) => {
+                self.launch_fp = Some(fp.to_owned());
+                self.channel_sent_fp = Some(fp.to_owned());
+                self.last_sent_fp = Some(fp.to_owned());
+                if fresh {
+                    self.effective_fp = Some(fp.to_owned());
+                }
+            }
+            None => self.launch_fp = None,
+        }
+    }
+
+    /// The harness compacted the conversation: Claude re-records its prompt
+    /// from the running process's launch text (VT-12).
+    pub fn compacted(&mut self) {
+        if let Some(launch) = &self.launch_fp {
+            self.effective_fp = Some(launch.clone());
+        }
+    }
+
+    /// A message carrying `prefix` for `fp` reached the harness.
+    pub fn delivered(&mut self, fp: &str, session_key: &str, applied: bool) {
+        if applied {
+            self.update_sent = Some(UpdateSent {
+                session_key: session_key.to_owned(),
+                fp: fp.to_owned(),
+            });
+        } else {
+            self.fallback_sent_fp = Some(fp.to_owned());
+        }
+        self.last_sent_fp = Some(fp.to_owned());
+    }
+
+    /// An adapter reported a delivery of its own.
+    pub fn reported(&mut self, fp: &str, via: InstructionsVia) {
+        match via {
+            InstructionsVia::Channel => self.channel_sent_fp = Some(fp.to_owned()),
+            InstructionsVia::Inband => self.fallback_sent_fp = Some(fp.to_owned()),
+        }
+        self.last_sent_fp = Some(fp.to_owned());
+    }
+
+    /// Whether a non-Claude session should be handed the block for its
+    /// native channel (DL-56): only when it carries content, or the
+    /// conversation already holds a block that may need replacing.
+    pub fn wants_channel(&self, composed: &Composed) -> bool {
+        composed.meaningful || self.channel_sent_fp.is_some()
+    }
+}
+
+/// The instruction slot of the next plain message (DESIGN §6.4 rules a–c).
+///
+/// `applied` is the live session's own `instruction_channel_applied()`.
+pub fn decide(
+    state: &InstructionDelivery,
+    applied: bool,
+    current: &Composed,
+    session_key: &str,
+) -> Option<Prefix> {
+    if applied {
+        // (a) The conversation's record holds another block (unknown counts
+        // only when there is something to say), once per session key.
+        let differs = match &state.effective_fp {
+            Some(effective) => *effective != current.fp,
+            None => current.meaningful,
+        };
+        let sent = state
+            .update_sent
+            .as_ref()
+            .is_some_and(|sent| sent.session_key == session_key && sent.fp == current.fp);
+        return (differs && !sent).then_some(Prefix::Update);
+    }
+    match &state.fallback_sent_fp {
+        // (b) A changed block replaces the delivered one, even when it is
+        // empty now: that is how a deleted layer is withdrawn.
+        Some(sent) if *sent != current.fp => Some(Prefix::Update),
+        Some(_) => None,
+        // (c) Nothing delivered yet: only a block with content is sent.
+        None => current.meaningful.then_some(Prefix::Initial),
+    }
+}
+
+/// The text of a prefix.
+pub fn prefix_text(prefix: Prefix, composed: &Composed) -> String {
+    match prefix {
+        Prefix::Update => composed.update(),
+        Prefix::Initial => composed.fallback(),
+    }
+}
+
+/// A thread notice for layers left out of a composition.
+pub fn dropped_notice(dropped: &[Dropped]) -> Option<String> {
+    let mut parts = Vec::new();
+    for item in dropped {
+        parts.push(match item {
+            Dropped::GlobalForBudget => {
+                "your all-projects instructions were left out: with your project instructions they take more than 5% of this model's context"
+            }
+            Dropped::ProjectForBudget => {
+                "your project instructions were left out: they take more than 5% of this model's context"
+            }
+            Dropped::GlobalSecret => {
+                "your all-projects instructions were left out: they look like they contain a credential"
+            }
+            Dropped::ProjectSecret => {
+                "your project instructions were left out: they look like they contain a credential"
+            }
+        });
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Instructions: {}. Edit them in Settings → Instructions.",
+        parts.join("; ")
+    ))
+}
+
+/// The block for one session, with the project it was composed for.
+#[derive(Clone, Debug)]
+pub struct SessionInstructions {
+    /// The composed block.
+    pub composed: Composed,
+    /// The project, when one was resolved.
+    pub project: Option<InstructionProject>,
+}
+
+/// What a thread's delivery looks like to the effective-prompt view.
+#[derive(Clone, Debug)]
+pub struct ThreadInstructionFacts {
+    /// The thread's harness.
+    pub harness: HarnessKind,
+    /// Its folder.
+    pub workspace_path: String,
+    /// Its model's context window, when known.
+    pub context_window: Option<u64>,
+    /// What its conversation was given.
+    pub delivery: InstructionDelivery,
+    /// The live session's answer, when one is live.
+    pub channel_applied: Option<bool>,
+    /// The live session's key, when one is live.
+    pub session_key: Option<String>,
+}
+
+/// The layer store and its cache.
+pub struct InstructionService {
+    layers: LayerStore,
+    rows: RwLock<BTreeMap<LayerId, LayerRow>>,
+    host: String,
+    program: Mutex<PathBuf>,
+    projects: Mutex<HashMap<String, (Instant, Arc<ProjectIdentity>)>>,
+}
+
+fn store_error(error: rein_memory::MemoryError) -> ProtoError {
+    ProtoError::plain(ProtoErrorCode::Internal, error.to_string())
+}
+
+fn view(row: Option<&LayerRow>, project: Option<InstructionProject>) -> InstructionLayer {
+    InstructionLayer {
+        project,
+        body: row.map(|row| row.body.clone()).unwrap_or_default(),
+        inherit_global: row.is_none_or(|row| row.inherit_global),
+        revision: row.map_or(0, |row| row.revision),
+        updated_at: row.map(|row| row.updated_at),
+    }
+}
+
+impl InstructionService {
+    /// The service over `layers`, for a computer whose host id is `host`
+    /// (machine-local project keys are derived from it, as memory's are).
+    pub async fn open(layers: LayerStore, host: String) -> Self {
+        let service = Self {
+            layers,
+            rows: RwLock::new(BTreeMap::new()),
+            host,
+            program: Mutex::new(PathBuf::from("git")),
+            projects: Mutex::new(HashMap::new()),
+        };
+        // An unreadable store composes with no layers: a layer never fails
+        // a turn, and the store's own error reaches Settings on the next read.
+        match service.layers.all().await {
+            Ok(rows) => {
+                let mut cache = service.rows.write().unwrap_or_else(|e| e.into_inner());
+                for row in rows {
+                    cache.insert(row.id.clone(), row);
+                }
+            }
+            Err(error) => tracing::warn!(%error, "could not read the instruction layers"),
+        }
+        let before = Utc::now() - chrono::TimeDelta::days(SNAPSHOT_KEEP_DAYS);
+        if let Err(error) = service.layers.prune_snapshots(before).await {
+            tracing::debug!(%error, "could not prune instruction snapshots");
+        }
+        service
+    }
+
+    /// Runs `program` instead of `git` (tests).
+    #[doc(hidden)]
+    pub fn use_git_for_tests(&self, program: PathBuf) {
+        *self.program.lock().unwrap_or_else(|e| e.into_inner()) = program;
+    }
+
+    fn row(&self, id: &LayerId) -> Option<LayerRow> {
+        self.rows
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
+    }
+
+    /// Resolves a folder's project by the same rule memory uses, cached for
+    /// a minute. A git that does not answer in time gives the last known
+    /// answer for the folder, or none.
+    pub async fn project_for(&self, workspace: &str) -> Option<Arc<ProjectIdentity>> {
+        let cached = self
+            .projects
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(workspace)
+            .cloned();
+        if let Some((at, identity)) = &cached
+            && at.elapsed() < PROJECT_TTL
+        {
+            return Some(Arc::clone(identity));
+        }
+        let program = self
+            .program
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let resolved = tokio::time::timeout(
+            PROJECT_WAIT,
+            rein_memory::project::resolve(&program, Path::new(workspace), &self.host),
+        )
+        .await;
+        match resolved {
+            Ok(Ok(identity)) => {
+                let identity = Arc::new(identity);
+                self.projects
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        workspace.to_owned(),
+                        (Instant::now(), Arc::clone(&identity)),
+                    );
+                Some(identity)
+            }
+            Ok(Err(why)) => {
+                tracing::debug!(%why, "instructions could not establish a workspace's project");
+                cached.map(|(_, identity)| identity)
+            }
+            Err(_) => cached.map(|(_, identity)| identity),
+        }
+    }
+
+    /// Composes the block for a session in `workspace`.
+    pub async fn for_workspace(
+        &self,
+        workspace: &str,
+        context_window: Option<u64>,
+    ) -> SessionInstructions {
+        let project = self
+            .project_for(workspace)
+            .await
+            .map(|identity| InstructionProject {
+                project_id: identity.key.clone(),
+                name: identity.display_name.clone(),
+            });
+        self.compose_for(project, context_window)
+    }
+
+    fn compose_for(
+        &self,
+        project: Option<InstructionProject>,
+        context_window: Option<u64>,
+    ) -> SessionInstructions {
+        let global = self.row(&LayerId::Global);
+        let project_row = project
+            .as_ref()
+            .and_then(|project| self.row(&LayerId::Project(project.project_id.clone())));
+        let composed = compose(&ComposeInput {
+            global: global.as_ref(),
+            project: project.as_ref().map(|project| ProjectLayer {
+                name: &project.name,
+                layer: project_row.as_ref(),
+            }),
+            // Memory and recall sections arrive with ADR-243 and later; P1's
+            // memory text stays outside the block and outside the fp.
+            memory_section: None,
+            recall_section: None,
+            context_window,
+        });
+        SessionInstructions { composed, project }
+    }
+
+    /// Keeps the text sent under `fp` for "View instructions sent", in the
+    /// background.
+    pub fn remember_sent(self: &Arc<Self>, composed: &Composed) {
+        let this = Arc::clone(self);
+        let fp = composed.fp.clone();
+        let text = composed.block.clone();
+        tokio::spawn(async move {
+            if let Err(error) = this.layers.put_snapshot(&fp, &text, Utc::now()).await {
+                tracing::debug!(%error, "could not keep the instructions sent");
+            }
+        });
+    }
+
+    async fn resolve_ref(
+        &self,
+        layer: &InstructionLayerRef,
+    ) -> Result<(LayerId, Option<InstructionProject>), InstructionRefusal> {
+        match layer {
+            InstructionLayerRef::Global => Ok((LayerId::Global, None)),
+            InstructionLayerRef::Project { project_id } => {
+                let project_id = project_id.trim();
+                if project_id.is_empty() {
+                    return Err(InstructionRefusal::ProjectUnresolved);
+                }
+                let name = self
+                    .projects
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .values()
+                    .find(|(_, identity)| identity.key == project_id)
+                    .map(|(_, identity)| identity.display_name.clone())
+                    .unwrap_or_else(|| project_id.to_owned());
+                Ok((
+                    LayerId::Project(project_id.to_owned()),
+                    Some(InstructionProject {
+                        project_id: project_id.to_owned(),
+                        name,
+                    }),
+                ))
+            }
+            InstructionLayerRef::Workspace { workspace_path } => {
+                let identity = self
+                    .project_for(workspace_path)
+                    .await
+                    .ok_or(InstructionRefusal::ProjectUnresolved)?;
+                Ok((
+                    LayerId::Project(identity.key.clone()),
+                    Some(InstructionProject {
+                        project_id: identity.key.clone(),
+                        name: identity.display_name.clone(),
+                    }),
+                ))
+            }
+        }
+    }
+
+    fn unresolved() -> ProtoError {
+        ProtoError::new(
+            ProtoErrorCode::NotFound,
+            "rein could not tell which project that folder belongs to",
+            "Check that the folder exists and git can read it, then try again.",
+        )
+    }
+
+    /// One layer (an unsaved one reads as empty, revision 0).
+    pub async fn get(&self, layer: &InstructionLayerRef) -> Result<InstructionLayer, ProtoError> {
+        let (id, project) = self
+            .resolve_ref(layer)
+            .await
+            .map_err(|_| Self::unresolved())?;
+        Ok(view(self.row(&id).as_ref(), project))
+    }
+
+    /// Saves a layer, after cleaning and checking it.
+    pub async fn put(
+        &self,
+        layer: &InstructionLayerRef,
+        body: &str,
+        inherit_global: Option<bool>,
+        base_revision: u64,
+        actor: &str,
+    ) -> Result<InstructionPutOutcome, ProtoError> {
+        let (id, project) = match self.resolve_ref(layer).await {
+            Ok(resolved) => resolved,
+            Err(refusal) => return Ok(InstructionPutOutcome::Refused { refusal }),
+        };
+        let body = validate::clean(body);
+        let current = self.row(&id);
+        let inherit = match &id {
+            LayerId::Global => true,
+            LayerId::Project(_) => inherit_global
+                .unwrap_or_else(|| current.as_ref().is_none_or(|row| row.inherit_global)),
+        };
+        // The layers composed together with this one.
+        let companion = {
+            let rows = self.rows.read().unwrap_or_else(|e| e.into_inner());
+            match &id {
+                LayerId::Global => rows
+                    .values()
+                    .filter(|row| matches!(row.id, LayerId::Project(_)) && row.inherit_global)
+                    .map(|row| row.body.len())
+                    .max()
+                    .unwrap_or(0),
+                LayerId::Project(_) if inherit => {
+                    rows.get(&LayerId::Global).map_or(0, |row| row.body.len())
+                }
+                LayerId::Project(_) => 0,
+            }
+        };
+        if let Err(refusal) = validate::check(&body, companion) {
+            return Ok(InstructionPutOutcome::Refused { refusal });
+        }
+        let outcome = self
+            .layers
+            .put(&id, &body, inherit, base_revision, actor, Utc::now())
+            .await
+            .map_err(store_error)?;
+        Ok(match outcome {
+            PutOutcome::Saved(row) => {
+                let layer = view(Some(&row), project);
+                self.rows
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id, row);
+                InstructionPutOutcome::Saved { layer }
+            }
+            PutOutcome::Stale(current) => {
+                // Another writer's row is the truth now; keep the cache in
+                // step with it.
+                if let Some(row) = &current {
+                    self.rows
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(id, row.clone());
+                }
+                InstructionPutOutcome::Stale {
+                    current: view(current.as_ref(), project),
+                }
+            }
+        })
+    }
+
+    /// A layer's saved versions, newest first.
+    pub async fn history(
+        &self,
+        layer: &InstructionLayerRef,
+    ) -> Result<Vec<InstructionRevision>, ProtoError> {
+        let (id, _) = self
+            .resolve_ref(layer)
+            .await
+            .map_err(|_| Self::unresolved())?;
+        Ok(self
+            .layers
+            .history(&id)
+            .await
+            .map_err(store_error)?
+            .into_iter()
+            .map(|row| InstructionRevision {
+                revision: row.revision,
+                body: row.body,
+                inherit_global: row.inherit_global,
+                at: row.at,
+            })
+            .collect())
+    }
+
+    /// What `harness` receives in a project, and what a thread was sent.
+    pub async fn effective(
+        &self,
+        harness: HarnessKind,
+        workspace_path: Option<&str>,
+        project_id: Option<&str>,
+        context_window: Option<u64>,
+        thread: Option<&ThreadInstructionFacts>,
+    ) -> Result<EffectiveInstructions, ProtoError> {
+        let project = match (workspace_path, project_id) {
+            (Some(path), _) => self
+                .project_for(path)
+                .await
+                .map(|identity| InstructionProject {
+                    project_id: identity.key.clone(),
+                    name: identity.display_name.clone(),
+                }),
+            (None, Some(project_id)) => self
+                .resolve_ref(&InstructionLayerRef::Project {
+                    project_id: project_id.to_owned(),
+                })
+                .await
+                .ok()
+                .and_then(|(_, project)| project),
+            (None, None) => None,
+        };
+        let session = self.compose_for(project, context_window);
+        let composed = &session.composed;
+        let claude = harness == HarnessKind::ClaudeCode;
+        let thread = match thread {
+            Some(facts) => {
+                let applied = facts.channel_applied.unwrap_or(claude);
+                let key = facts.session_key.as_deref().unwrap_or("");
+                let status = match decide(&facts.delivery, applied, composed, key) {
+                    Some(_) => ThreadInstructionStatus::UpdatePending,
+                    None => ThreadInstructionStatus::Current,
+                };
+                let sent_fp = facts.delivery.last_sent_fp.clone();
+                let sent_text = match &sent_fp {
+                    Some(fp) => self.layers.snapshot(fp).await.ok().flatten(),
+                    None => None,
+                };
+                Some(ThreadInstructions {
+                    status,
+                    sent_fp,
+                    sent_text,
+                })
+            }
+            None => None,
+        };
+        let workspace = workspace_path.filter(|path| !path.is_empty());
+        Ok(EffectiveInstructions {
+            harness,
+            project: session.project.clone(),
+            fp: composed.fp.clone(),
+            blocks: composed.blocks.clone(),
+            text: if claude {
+                composed.block.clone()
+            } else {
+                composed.fallback()
+            },
+            channel: if claude {
+                InstructionChannel::SystemPrompt
+            } else {
+                InstructionChannel::FirstMessage
+            },
+            harness_files: workspace
+                .map(|workspace| harness_files(harness, Path::new(workspace)))
+                .unwrap_or_default(),
+            thread,
+        })
+    }
+}
+
+/// Repository instruction files the harness loads by itself.
+fn harness_files(harness: HarnessKind, workspace: &Path) -> Vec<String> {
+    let names: &[&str] = match harness {
+        HarnessKind::ClaudeCode => &["CLAUDE.md", "CLAUDE.local.md"],
+        HarnessKind::Codex | HarnessKind::Opencode => &["AGENTS.md"],
+        HarnessKind::Acp | HarnessKind::Antigravity => &["AGENTS.md", "GEMINI.md"],
+    };
+    names
+        .iter()
+        .map(|name| workspace.join(name))
+        .filter(|path| path.is_file())
+        .map(|path| path.display().to_string())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn composed(global: Option<&str>) -> Composed {
+        let row = global.map(|body| LayerRow {
+            id: LayerId::Global,
+            body: body.into(),
+            inherit_global: true,
+            local_only: false,
+            revision: 1,
+            content_hash: String::new(),
+            updated_at: Utc::now(),
+            updated_by: "p".into(),
+        });
+        compose(&ComposeInput {
+            global: row.as_ref(),
+            ..ComposeInput::default()
+        })
+    }
+
+    #[test]
+    fn a_claude_conversation_gets_one_update_per_session_key_when_its_record_differs() {
+        let first = composed(Some("Use pnpm."));
+        let mut state = InstructionDelivery::default();
+        state.launched(Some(&first.fp), true, true);
+        assert_eq!(decide(&state, true, &first, "k1"), None);
+        let edited = composed(Some("Use npm."));
+        assert_eq!(decide(&state, true, &edited, "k1"), Some(Prefix::Update));
+        state.delivered(&edited.fp, "k1", true);
+        assert_eq!(decide(&state, true, &edited, "k1"), None);
+        // A new session (a restart, a compaction epoch) on the old record
+        // gets it once more.
+        assert_eq!(decide(&state, true, &edited, "k2"), Some(Prefix::Update));
+        // After a compaction the record is the launch text.
+        state.launched(Some(&edited.fp), true, false);
+        state.compacted();
+        assert_eq!(decide(&state, true, &edited, "k3"), None);
+    }
+
+    #[test]
+    fn an_unknown_record_counts_only_for_a_meaningful_block() {
+        let state = InstructionDelivery::default();
+        assert_eq!(decide(&state, true, &composed(None), "k"), None);
+        assert_eq!(
+            decide(&state, true, &composed(Some("Use pnpm.")), "k"),
+            Some(Prefix::Update)
+        );
+    }
+
+    #[test]
+    fn a_channel_less_session_gets_the_block_once_then_every_change_including_an_empty_one() {
+        let mut state = InstructionDelivery::default();
+        assert_eq!(decide(&state, false, &composed(None), "k"), None);
+        let layer = composed(Some("Use pnpm."));
+        assert_eq!(decide(&state, false, &layer, "k"), Some(Prefix::Initial));
+        state.delivered(&layer.fp, "k", false);
+        assert_eq!(decide(&state, false, &layer, "k"), None);
+        let edited = composed(Some("Use npm."));
+        assert_eq!(decide(&state, false, &edited, "k"), Some(Prefix::Update));
+        state.delivered(&edited.fp, "k", false);
+        let empty = composed(None);
+        assert_eq!(decide(&state, false, &empty, "k"), Some(Prefix::Update));
+        state.delivered(&empty.fp, "k", false);
+        assert_eq!(decide(&state, false, &empty, "k2"), None);
+        state.conversation_replaced();
+        assert!(state.is_empty());
+    }
+
+    #[test]
+    fn the_native_channel_is_used_only_for_content_or_a_conversation_that_has_one() {
+        let mut state = InstructionDelivery::default();
+        assert!(!state.wants_channel(&composed(None)));
+        assert!(state.wants_channel(&composed(Some("x"))));
+        state.reported("fp", InstructionsVia::Channel);
+        assert!(state.wants_channel(&composed(None)));
+    }
+
+    #[test]
+    fn the_delivery_record_round_trips_and_an_old_row_reads_as_unknown() {
+        let mut state = InstructionDelivery::default();
+        state.launched(Some("abc"), true, true);
+        state.delivered("def", "k", false);
+        let json = serde_json::to_string(&state).unwrap();
+        assert_eq!(
+            serde_json::from_str::<InstructionDelivery>(&json).unwrap(),
+            state
+        );
+        let old: InstructionDelivery = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.effective_fp, None);
+    }
+
+    #[test]
+    fn a_dropped_layer_is_named_in_one_notice() {
+        assert_eq!(dropped_notice(&[]), None);
+        let notice = dropped_notice(&[Dropped::GlobalForBudget]).unwrap();
+        assert!(notice.contains("5%"), "{notice}");
+    }
+
+    async fn service() -> (tempfile::TempDir, Arc<InstructionService>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = rein_memory::MemoryStore::open(dir.path().join("memory.db"))
+            .await
+            .unwrap();
+        let service = InstructionService::open(LayerStore::new(store), "host".into()).await;
+        (dir, Arc::new(service))
+    }
+
+    #[tokio::test]
+    async fn saves_are_refused_for_size_and_secrets_and_stale_revisions() {
+        let (_dir, service) = service().await;
+        let global = InstructionLayerRef::Global;
+        let saved = service
+            .put(&global, "  Use pnpm.\u{200B}  ", None, 0, "person")
+            .await
+            .unwrap();
+        let InstructionPutOutcome::Saved { layer } = saved else {
+            panic!("{saved:?}");
+        };
+        assert_eq!(layer.body, "Use pnpm.");
+        assert_eq!(layer.revision, 1);
+        let stale = service
+            .put(&global, "Use npm.", None, 0, "person")
+            .await
+            .unwrap();
+        assert!(
+            matches!(&stale, InstructionPutOutcome::Stale { current } if current.body == "Use pnpm."),
+            "{stale:?}"
+        );
+        let big = service
+            .put(&global, &"a".repeat(9_000), None, 1, "person")
+            .await
+            .unwrap();
+        assert!(matches!(
+            big,
+            InstructionPutOutcome::Refused {
+                refusal: InstructionRefusal::LayerTooLarge { .. }
+            }
+        ));
+        let token = format!("glpat-{}{}", "Zx8Cv7Bn6Mq5Wr4T", "y3Ui2Op1As9Df0Gh");
+        let secret = service
+            .put(&global, &format!("token {token}"), None, 1, "person")
+            .await
+            .unwrap();
+        assert!(matches!(
+            secret,
+            InstructionPutOutcome::Refused {
+                refusal: InstructionRefusal::Secret { .. }
+            }
+        ));
+        assert!(!format!("{secret:?}").contains(&token));
+        // A project layer that inherits counts the global one in its total.
+        service
+            .put(&global, &"g".repeat(8_000), None, 1, "person")
+            .await
+            .unwrap();
+        let project = InstructionLayerRef::Project {
+            project_id: "git:abc".into(),
+        };
+        let total = service
+            .put(&project, &"p".repeat(8_500), Some(true), 0, "person")
+            .await
+            .unwrap();
+        assert!(matches!(
+            total,
+            InstructionPutOutcome::Refused {
+                refusal: InstructionRefusal::LayerTooLarge { .. }
+            }
+        ));
+        assert_eq!(service.history(&global).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_project_layer_that_does_not_inherit_composes_without_the_global_one() {
+        let (_dir, service) = service().await;
+        service
+            .put(
+                &InstructionLayerRef::Global,
+                "Answer briefly.",
+                None,
+                0,
+                "p",
+            )
+            .await
+            .unwrap();
+        let project = InstructionLayerRef::Project {
+            project_id: "git:abc".into(),
+        };
+        service
+            .put(&project, "Rust only.", Some(false), 0, "p")
+            .await
+            .unwrap();
+        let view = service
+            .effective(HarnessKind::Codex, None, Some("git:abc"), None, None)
+            .await
+            .unwrap();
+        assert!(!view.text.contains("Answer briefly."), "{}", view.text);
+        assert!(view.text.contains("Rust only."));
+        assert_eq!(view.channel, InstructionChannel::FirstMessage);
+        // The service reopens with its rows.
+        let reopened = InstructionService::open(service.layers.clone(), "host".into()).await;
+        assert_eq!(reopened.get(&project).await.unwrap().body, "Rust only.");
+    }
+
+    /// Titles, commit messages and pull request text are rein's own jobs:
+    /// the person's layers never reach them (DESIGN §6.3).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn text_generation_never_receives_the_layers() {
+        use crate::text_generation::{TextGeneration as _, TextGenerationService};
+        let (dir, service) = service().await;
+        service
+            .put(
+                &InstructionLayerRef::Global,
+                "Always sign off as ZEBRA-INSTRUCTION-7.",
+                None,
+                0,
+                "person",
+            )
+            .await
+            .unwrap();
+        let agent_dir = tempfile::tempdir().unwrap();
+        let script = agent_dir.path().join("fake-title-agent.sh");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-title-agent.sh"),
+            &script,
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let titles = TextGenerationService::open_without_agents(dir.path())
+            .unwrap()
+            .with_file_keys()
+            .unwrap()
+            .with_agent_install(HarnessKind::ClaudeCode, &script);
+        titles
+            .thread_title(
+                "Fix the build",
+                dir.path().to_str().unwrap(),
+                HarnessKind::ClaudeCode,
+            )
+            .await
+            .unwrap();
+        let argv = std::fs::read_to_string(agent_dir.path().join("argv.txt")).unwrap();
+        let stdin = std::fs::read_to_string(agent_dir.path().join("stdin.txt")).unwrap();
+        for seen in [&argv, &stdin] {
+            assert!(!seen.contains("ZEBRA-INSTRUCTION-7"), "{seen}");
+            assert!(!seen.contains("<rein_core>"), "{seen}");
+        }
+    }
+}

@@ -24,6 +24,7 @@ import type { GitTarget } from "./GitTarget";
 import type { GoalCommand } from "./GoalCommand";
 import type { HarnessKind } from "./HarnessKind";
 import type { HostId } from "./HostId";
+import type { InstructionsRequest } from "./InstructionsRequest";
 import type { IssueScope } from "./IssueScope";
 import type { LinearProjectTeam } from "./LinearProjectTeam";
 import type { LocalServersRequest } from "./LocalServersRequest";
@@ -1014,7 +1015,11 @@ request: McpRequest, } | { "type": "memory",
 /**
  * Operation to perform.
  */
-request: MemoryRequest, } | { "type": "workflow", 
+request: MemoryRequest, } | { "type": "instructions", 
+/**
+ * Operation to perform.
+ */
+request: InstructionsRequest, } | { "type": "workflow", 
 /**
  * Operation to perform.
  */

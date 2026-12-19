@@ -32,6 +32,7 @@ export const NAMESPACES = [
   "devices",
   "dialogs",
   "ide",
+  "instructions",
   "issues",
   "library",
   "mcpApps",

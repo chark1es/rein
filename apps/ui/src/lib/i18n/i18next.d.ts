@@ -7,6 +7,7 @@ import type enComposer from "./locales/en/composer.json";
 import type enDevices from "./locales/en/devices.json";
 import type enDialogs from "./locales/en/dialogs.json";
 import type enIde from "./locales/en/ide.json";
+import type enInstructions from "./locales/en/instructions.json";
 import type enIssues from "./locales/en/issues.json";
 import type enLibrary from "./locales/en/library.json";
 import type enMcpApps from "./locales/en/mcpApps.json";
@@ -37,6 +38,7 @@ declare module "i18next" {
       devices: typeof enDevices;
       dialogs: typeof enDialogs;
       ide: typeof enIde;
+      instructions: typeof enInstructions;
       issues: typeof enIssues;
       library: typeof enLibrary;
       mcpApps: typeof enMcpApps;

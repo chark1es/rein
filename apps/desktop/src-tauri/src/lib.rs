@@ -31,6 +31,7 @@ mod daemon;
 mod device_info;
 mod diagnostics;
 mod install_mode;
+mod instructions_edit;
 mod keychain;
 mod leftovers;
 mod legacy;
@@ -284,6 +285,9 @@ pub fn run() {
             commands::keychain_set,
             commands::keychain_delete,
             commands::device_info,
+            instructions_edit::instructions_edit_open,
+            instructions_edit::instructions_edit_read,
+            instructions_edit::instructions_edit_close,
             settings::shell_settings,
             settings::shell_set_keep_in_tray,
             tray::shell_quit,

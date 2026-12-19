@@ -50,6 +50,7 @@ fn spec(workspace: &std::path::Path, resume_id: Option<String>) -> SessionSpec {
 
     SessionSpec {
         session_instructions: None,
+        stable_instructions: None,
         prompt_suggestions: None,
         effort_named: false,
         workspace: workspace.to_path_buf(),
