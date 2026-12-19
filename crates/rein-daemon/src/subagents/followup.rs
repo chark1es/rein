@@ -332,6 +332,7 @@ impl Inner {
             record.wake_owed = false;
             // Its end wakes the parent under the calling turn's authority.
             record.wake_grant = authority.grant.clone();
+            record.grant_recorded = true;
             record.budget_error = None;
             record.last_error = None;
             record.view.state = SubagentState::Running;

@@ -541,6 +541,7 @@ impl Inner {
                     wake_owed: false,
                     continuing_until: None,
                     wake_grant: admission.grant.clone(),
+                    grant_recorded: true,
                 },
             );
         }
@@ -774,6 +775,7 @@ impl Inner {
             record.cancel_requested = false;
             record.sent_family = authority.grant.as_ref().map(|grant| grant.family.clone());
             record.wake_grant = authority.grant.clone();
+            record.grant_recorded = true;
             (record.view.host.clone(), name, previous)
         };
         // As for a spawn: a revoke now is seen here, or when that computer
@@ -1754,6 +1756,7 @@ mod tests {
                 wake_owed: false,
                 continuing_until: None,
                 wake_grant: None,
+                grant_recorded: true,
             },
         );
         id

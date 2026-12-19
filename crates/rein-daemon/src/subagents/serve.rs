@@ -1094,6 +1094,7 @@ impl Inner {
                     wake_owed: false,
                     continuing_until: None,
                     wake_grant: None,
+                    grant_recorded: true,
                 },
             );
         }
@@ -1173,7 +1174,7 @@ impl Inner {
         self.persist_id(subagent_id.as_str()).await;
         self.broadcast(view.clone());
         if cancelled {
-            let _ = self.threads.interrupt(&created.thread_id).await;
+            let _ = self.threads.stop_for_rein(&created.thread_id).await;
         }
         let approvals = self
             .threads
@@ -1583,6 +1584,7 @@ mod tests {
                 wake_owed: false,
                 continuing_until: None,
                 wake_grant: None,
+                grant_recorded: true,
             },
         );
         assert!(manager.inner.state_for_peer(&studio, &id).await.is_ok());

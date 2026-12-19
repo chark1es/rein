@@ -64,6 +64,12 @@ pub struct StoredRecord {
     /// revoked (ADR-225).
     #[serde(default)]
     pub wake_grant: Option<rein_protocol::WorkGrant>,
+    /// `wake_grant` is the current run's own: written `true` from ADR-225 on.
+    /// A record an older daemon saved reads `false`, and its run, if it was
+    /// still going at the upgrade, ends without waking the parent: nothing
+    /// says what authority that wake would have run under.
+    #[serde(default)]
+    pub grant_recorded: bool,
 }
 
 impl StoredRecord {
@@ -240,6 +246,7 @@ mod tests {
                 run_from_seq: None,
                 wake_owed: false,
                 wake_grant: None,
+                grant_recorded: true,
             })
             .await
             .expect("upsert");
@@ -250,5 +257,16 @@ mod tests {
             loaded[0].view.state,
             rein_protocol::SubagentState::Scheduled
         );
+        assert!(loaded[0].grant_recorded);
+
+        // A record an older daemon wrote has no `grant_recorded`: it reads
+        // `false`, so its run's wake is never sent (ADR-225).
+        let mut legacy = serde_json::to_value(&loaded[0]).expect("json");
+        let fields = legacy.as_object_mut().expect("object");
+        fields.remove("grant_recorded");
+        fields.remove("wake_grant");
+        fields.remove("wake_owed");
+        let legacy: StoredRecord = serde_json::from_value(legacy).expect("legacy record");
+        assert!(!legacy.grant_recorded);
     }
 }

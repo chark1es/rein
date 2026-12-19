@@ -125,13 +125,22 @@ Subagent sa_… (Review the diff) in child thread th_… [completed]:
   news, and nothing is sent to a parent that is settled, deleted, or is itself
   a subagent whose own run has already ended.
 - When you press **Stop** on the parent, children that finish afterwards wake
-  nothing until you send the parent a message again. Stop does not stop the
-  children themselves; cancel them from the parent's card.
+  nothing until you write to the parent again: a new message, or **Send now**
+  or **Steer** on a message the Stop held in the queue. A schedule or PR watch
+  firing there does not count. Stop does not stop the children themselves;
+  cancel them from the parent's card.
+- The child's answer sits between rein's two fence lines. A line of the child's
+  own that copies one of them is indented with `> `, so the fence ends only
+  where rein ends it; what is inside can still say anything, so the parent is
+  told to treat it as data.
 - The parent's turn runs with the authority of the turn that started the
   child: an outside agent held to a lower mode stays held to it, and once you
   revoke that agent in **Sharing & access** its children's news starts
   nothing.
-- A child that a restart ends `failed` wakes its parent too.
+- A child that a restart ends `failed` wakes its parent too. One exception, once:
+  a child that was already running when you upgraded to this version ends
+  without a wake, because the older daemon never recorded which authority
+  started it.
 - `get_subagent_result` answers within 45 seconds, below OpenCode's
   60-second tool deadline, so a slow child reads as "still running" rather than
   a transport error. The parent can also end its turn and wait to be told.

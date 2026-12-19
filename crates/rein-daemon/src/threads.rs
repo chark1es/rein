@@ -11156,12 +11156,6 @@ impl ThreadManager {
             rein_core::MessageSource::User
         };
         let handle = self.inner.handle(thread_id).await?;
-        if !automatic {
-            // Someone wrote to the thread: a Stop before this no longer holds
-            // back what rein starts there on its own (ADR-225). Stored with
-            // this message's append.
-            handle.lock().await.meta.restart.stopped_at = None;
-        }
         let resolved_attachments = self
             .inner
             .resolve_attachments(
@@ -12562,6 +12556,9 @@ impl ThreadManager {
                         }
                     }
                     record.note_queue_change();
+                    // The person's Steer reached the provider: they wrote
+                    // again, so their Stop holds nothing back now (ADR-225).
+                    record.meta.restart.stopped_at = None;
                     let (_, seq) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await?;
                     return Ok(queue_update(thread_id, &record, seq));
                 }
@@ -12654,6 +12651,9 @@ impl ThreadManager {
             // may have queued the same row; it is delivered once, not twice.
             record.drop_queued_row(message_id);
             record.note_queue_change();
+            // The person's Steer is in the turn, whoever wrote the row: they
+            // wrote again, so their Stop holds nothing back now (ADR-225).
+            record.meta.restart.stopped_at = None;
             let mut domain = Vec::new();
             let released = self
                 .inner
@@ -12926,6 +12926,11 @@ impl ThreadManager {
         }
         let snapshot = snapshot.expect("an idle start snapshots the whole turn");
         record.meta.restart.queue_held = false;
+        // Send now is the person writing again, whoever wrote the row: a Stop
+        // before it no longer holds back what rein starts here on its own
+        // (ADR-225). Part of this start's append; a failed one restores it
+        // with the snapshot.
+        record.meta.restart.stopped_at = None;
         // The dispatch gate (ADR-144): a command for the harness's own goal
         // still waiting starts first, and this message, now at the front of
         // the queue, runs right after it.
@@ -13479,7 +13484,38 @@ impl ThreadManager {
         let handle = self.inner.handle(thread_id).await?;
         // The person's Stop: nothing rein would start on its own (a
         // subagent's wake) starts here until they write again (ADR-225).
-        handle.lock().await.meta.restart.stopped_at = Some(self.now());
+        // Marked before the stop, so a wake that comes due while it lands
+        // is held back too, and taken back if the Stop is refused.
+        let previous = handle
+            .lock()
+            .await
+            .meta
+            .restart
+            .stopped_at
+            .replace(self.now());
+        if let Err(error) = self.request_stop(handle.clone(), None).await {
+            handle.lock().await.meta.restart.stopped_at = previous;
+            return Err(error);
+        }
+        if previous.is_none() {
+            // Not every Stop writes the thread (one that lands while the
+            // turn is already stopping, say), and a restart must keep the
+            // mark.
+            let mut record = handle.lock().await;
+            if record.meta.restart.stopped_at.is_some()
+                && let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await
+            {
+                tracing::warn!(%thread_id, %error, "a Stop's mark was not saved");
+            }
+        }
+        Ok(())
+    }
+
+    /// Stops the running turn for rein itself (a parent agent cancelling its
+    /// child, a subagent's limit, a spawn rolled back): unlike the person's
+    /// [`Self::interrupt`], it leaves no Stop mark on the thread (ADR-225).
+    pub(crate) async fn stop_for_rein(&self, thread_id: &ThreadId) -> Result<(), ManagerError> {
+        let handle = self.inner.handle(thread_id).await?;
         self.request_stop(handle, None).await
     }
 
@@ -17899,8 +17935,25 @@ impl Inner {
         // A test can hold the write here, after the record changed and before
         // it is durable, to close a socket in that exact window.
         self.pause_append(&domain).await;
+        // A message the person wrote ends their Stop's hold on what rein
+        // starts here on its own (ADR-225), in the append that accepts it:
+        // a send that fails its checks or its write leaves the Stop standing.
+        let stop_mark = if domain.iter().any(|event| {
+            matches!(
+                event,
+                ThreadEvent::MessageReceived {
+                    source: rein_core::MessageSource::User,
+                    ..
+                }
+            )
+        }) {
+            record.meta.restart.stopped_at.take()
+        } else {
+            None
+        };
         let _guard = self.emit_lock.lock().await;
         if let Some(message) = self.take_append_failure() {
+            record.meta.restart.stopped_at = stop_mark.or(record.meta.restart.stopped_at);
             return Err(ManagerError::Internal(message));
         }
         let appended = match (receipt, pending_item, steer_item) {
@@ -17928,8 +17981,17 @@ impl Inner {
             }
             (None, None, None) => self.journal.append(&record.meta, &domain, &wire).await,
         };
-        let seqs = appended.map_err(|error| ManagerError::Internal(error.to_string()))?;
-        commit().await?;
+        let seqs = match appended {
+            Ok(seqs) => seqs,
+            Err(error) => {
+                record.meta.restart.stopped_at = stop_mark.or(record.meta.restart.stopped_at);
+                return Err(ManagerError::Internal(error.to_string()));
+            }
+        };
+        if let Err(error) = commit().await {
+            record.meta.restart.stopped_at = stop_mark.or(record.meta.restart.stopped_at);
+            return Err(error);
+        }
         self.broadcast(&record.meta.thread_id, &wire, &seqs);
         record.dropped_approvals.drain(..flushed_approvals);
         record.last_signature = Some(SummarySignature::of(&summary));

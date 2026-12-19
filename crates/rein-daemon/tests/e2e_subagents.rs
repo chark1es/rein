@@ -2324,6 +2324,62 @@ async fn a_persons_stop_on_the_parent_drops_its_childrens_wakes() {
     daemon.stop().await;
 }
 
+/// ADR-182/183: after a Stop, the person usually resumes with Send now on the
+/// follow-up the Stop held. That is them writing again: the turn it starts
+/// can spawn a child, and that child's news wakes the parent once.
+#[tokio::test]
+async fn send_now_on_a_held_row_after_a_stop_lets_later_wakes_through() {
+    let repo = git_repo();
+    let (claude, parent_gate) = FakeHarness::new().with_completion_gate();
+    let mut catalog = StaticHarnessCatalog::new();
+    catalog.register(Arc::new(claude));
+    catalog.register(Arc::new(FakeHarness::new().with_kind(HarnessKind::Codex)));
+    let daemon = boot_with_catalog(Arc::new(catalog)).await;
+    let parent = create_parent(&daemon, repo.path()).await;
+    assert!(
+        daemon.manager.turn_in_flight(&parent).await,
+        "the parent works"
+    );
+    let queued = daemon
+        .manager
+        .send_message(&parent, "and then this".into(), Vec::new())
+        .await
+        .expect("queue a follow-up")
+        .queued_message_id
+        .expect("the follow-up waits in the queue");
+
+    daemon.manager.interrupt(&parent).await.expect("stop");
+    parent_gate.release();
+    until_idle(&daemon, &parent).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !daemon.manager.turn_in_flight(&parent).await,
+        "the Stop holds the queue"
+    );
+
+    daemon
+        .manager
+        .queue_message(
+            &parent,
+            &queued,
+            rein_protocol::QueueAction::SendNow { turn_id: None },
+        )
+        .await
+        .expect("send now");
+    until_idle(&daemon, &parent).await;
+    let hub = HubClient::new(&daemon, &parent);
+    let id = subagent_id(
+        &hub.spawn(json!({"task": "reply with pong", "harness": "codex"}))
+            .await,
+    );
+    let wakes = until_wakes(&daemon, &parent, 1).await;
+    assert!(wakes[0].contains(id.as_str()), "{}", wakes[0]);
+    until_idle(&daemon, &parent).await;
+    tokio::time::sleep(PAST_THE_SETTLE).await;
+    assert_eq!(wake_messages(&daemon, &parent).await.len(), 1, "one wake");
+    daemon.stop().await;
+}
+
 /// A stop is not news (the parent or the person asked for it), and a parent
 /// the person settled takes no automatic turn.
 #[tokio::test]
