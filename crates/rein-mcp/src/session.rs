@@ -8,7 +8,10 @@
 //! - is stored only as a BLAKE3 digest (`hashToken` in T3's design; the same
 //!   property matters here, a memory dump of the registry is not a token dump);
 //! - expires after a monotonic liveness window, so changing the wall clock
-//!   cannot extend a session;
+//!   cannot extend a session. The window slides: every use, and every turn
+//!   its thread starts ([`McpSessionRegistry::touch_thread`]), starts it
+//!   again, so an agent that runs for days keeps its tools while an unused
+//!   token still lapses (ADR-224, after t3code #19491);
 //! - is revoked with the harness session, and revoking a thread revokes every
 //!   token minted for it;
 //! - carries a scope that filters which servers and tools that session may see,
@@ -221,8 +224,9 @@ impl McpSessionRegistry {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = inner.get(&session_id)?;
-        if Instant::now() >= entry.expires_at {
+        let entry = inner.get_mut(&session_id)?;
+        let now = Instant::now();
+        if now >= entry.expires_at {
             inner.remove(&session_id);
             drop(inner);
             self.token_index
@@ -231,6 +235,8 @@ impl McpSessionRegistry {
                 .remove(&digest);
             return None;
         }
+        // In use: the window starts again.
+        entry.expires_at = now + self.ttl;
         Some(AuthorizedSession {
             session_id,
             scope: entry.scope.clone(),
@@ -264,6 +270,27 @@ impl McpSessionRegistry {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .remove(&session_id);
         }
+    }
+
+    /// Starts the liveness window of every live token minted for
+    /// `thread_id` again: its thread just started a turn, so its harness
+    /// process is alive even if it has not called a tool for a while.
+    /// Returns how many tokens it kept alive. An expired token stays
+    /// expired.
+    pub fn touch_thread(&self, thread_id: &ThreadId) -> usize {
+        let now = Instant::now();
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut touched = 0;
+        for entry in inner.values_mut() {
+            if entry.scope.thread_id.as_ref() == Some(thread_id) && now < entry.expires_at {
+                entry.expires_at = now + self.ttl;
+                touched += 1;
+            }
+        }
+        touched
     }
 
     /// Revokes every token minted for `thread_id`.
@@ -439,6 +466,45 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         assert!(registry.authorize(&issued.token).is_none());
         assert!(registry.is_empty());
+    }
+
+    /// Regression: the window ran from the mint, so an agent that worked
+    /// for over a day lost every rein tool mid-turn although it used them.
+    #[test]
+    fn use_keeps_a_token_alive_past_its_window() {
+        let registry = McpSessionRegistry::with_ttl(Duration::from_millis(400));
+        let issued = registry.issue(scope());
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(
+                registry.authorize(&issued.token).is_some(),
+                "a token in use stays valid"
+            );
+        }
+        // 800 ms after the mint, twice the window; now left idle.
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(registry.authorize(&issued.token).is_none(), "an idle one lapses");
+    }
+
+    #[test]
+    fn a_turn_start_keeps_the_threads_tokens_alive() {
+        let registry = McpSessionRegistry::with_ttl(Duration::from_millis(500));
+        let issued = registry.issue(scope());
+        let other = registry.issue(McpScope::harness(
+            HarnessKind::Codex,
+            HostId::new("host_1"),
+            Some(ThreadId::new("th_2")),
+        ));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(registry.touch_thread(&ThreadId::new("th_1")), 1);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(registry.authorize(&issued.token).is_some(), "touched");
+        assert!(registry.authorize(&other.token).is_none(), "another thread's");
+
+        // Touching never brings an expired token back.
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(registry.touch_thread(&ThreadId::new("th_1")), 0);
+        assert!(registry.authorize(&issued.token).is_none());
     }
 
     #[test]
