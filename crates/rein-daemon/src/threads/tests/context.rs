@@ -192,6 +192,71 @@ async fn context_overflow_respects_capacity_and_background_tasks() {
     }
 }
 
+/// A scheduled job (`/loop`) is not work context recovery waits for
+/// (ADR-228): a full context cannot run it either, and the person cannot ask
+/// the agent to cancel it. Recovery starts the fresh session, and the thread
+/// says the job stopped.
+#[tokio::test]
+async fn context_overflow_recovers_even_while_a_cron_job_keeps_the_session() {
+    let host = HostId::new("host_context_cron");
+    let dir = tempfile::tempdir().unwrap();
+    let (harness, starts) = FakeHarness::with_events(vec![]).with_session_starts();
+    let (harness, injector) = harness.with_event_injector();
+    let (harness, prompts) = harness.with_sent_prompts();
+    let manager = open_test_manager(harness, host.clone()).await;
+    let mut events = manager.subscribe();
+    let created = manager
+        .create_thread(new_thread(host, dir.path(), "my request"))
+        .await
+        .unwrap();
+    assert!(wait_until(|| prompts.get().len() == 1).await);
+    injector.emit(HarnessEvent::BackgroundWork {
+        tasks: Vec::new(),
+        wakeup_at: None,
+        crons: vec![rein_harness::NativeCron {
+            job_id: "j1".into(),
+            fires_at: None,
+        }],
+    });
+    for event in overflow() {
+        injector.emit(event);
+    }
+    assert!(
+        wait_until(|| prompts.get().len() == 2).await,
+        "recovery retried the turn on a fresh session"
+    );
+    assert_eq!(starts.get().len(), 2);
+    injector.emit(completion(TurnStatus::Completed));
+    let mut notice = None;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match next_event(&mut events).await.event {
+                Event::Error { message, .. } => {
+                    assert_ne!(message, recovery::BUSY);
+                    if message.contains("scheduled job") {
+                        notice = Some(message);
+                    }
+                }
+                Event::TurnCompleted { status, .. } => {
+                    assert_eq!(status, TurnStatus::Completed);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the recovered turn completed");
+    let notice = notice.expect("the thread says the scheduled job stopped");
+    assert!(notice.contains("1 scheduled job"), "{notice}");
+    let handle = manager.inner.handle(&created.thread_id).await.unwrap();
+    let record = handle.lock().await;
+    let generation = record.session.generation().unwrap();
+    assert_eq!(record.waits.crons_of(generation), 0);
+    drop(record);
+    manager.shutdown().await;
+}
+
 #[tokio::test]
 async fn context_overflow_on_write_reuses_earlier_turns_and_ignores_transport_text() {
     for protocol in [true, false] {

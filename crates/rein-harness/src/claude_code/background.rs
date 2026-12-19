@@ -14,7 +14,9 @@
 //!   an idle session that still holds one. rein drives the bare CLI, which has
 //!   no Stop hook to report `session_crons`, so the jobs are read from the
 //!   calls themselves: a `CronCreate` result adds one, a `CronDelete` result
-//!   removes it, and a one-time job is spent once it is due;
+//!   removes it, and a one-time job is spent once it is due. A `durable`
+//!   job is written to `.claude/scheduled_tasks.json` and outlives the
+//!   process, so it is not tracked;
 //! - who owns the open turn. rein runs Claude with `--replay-user-messages`,
 //!   so the CLI echoes each prompt of rein's when it starts that prompt's
 //!   turn, after the previous turn's `result`. Every turn opens with a
@@ -365,6 +367,16 @@ impl BackgroundTracker {
                 }
                 Some("CronCreate") if self.cron_calls.len() < MAX_TASKS => {
                     let input = block.get("input");
+                    // A durable job is persisted to `.claude/scheduled_tasks.json`
+                    // and does not die with the process: it needs no hold, and
+                    // a session that ends does not stop it.
+                    if input
+                        .and_then(|input| input.get("durable"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
                     // `recurring` defaults to true in Claude Code.
                     let recurring = input
                         .and_then(|input| input.get("recurring"))
@@ -796,6 +808,43 @@ mod tests {
             serde_json::json!({"id": "3f9a2c1d"}),
         ));
         assert_eq!(crons(&events), Some(Vec::new()), "the deletion releases it");
+    }
+
+    #[test]
+    fn a_durable_cron_job_is_not_held() {
+        // `durable: true` persists the job to `.claude/scheduled_tasks.json`:
+        // it outlives the process, so it neither holds the session nor is
+        // reported as stopped when the session ends.
+        let mut parser = ClaudeStreamParser::new();
+        parser.note_prompt_sent();
+        parser.push_line(&echo("remind me every morning"));
+        parser.push_line(&tool_call(
+            "toolu_c1",
+            "CronCreate",
+            serde_json::json!({"cron": "0 9 * * *", "prompt": "standup", "durable": true}),
+        ));
+        let events = parser.push_line(&tool_result(
+            "toolu_c1",
+            "Scheduled recurring job 7a7a7a7a (every day at 9am). Persisted to .claude/scheduled_tasks.json.",
+            false,
+            serde_json::json!({"id": "7a7a7a7a", "recurring": true, "durable": true}),
+        ));
+        assert!(crons(&events).unwrap_or_default().is_empty());
+
+        parser.push_line(&tool_call(
+            "toolu_c2",
+            "CronCreate",
+            serde_json::json!({"cron": "*/5 * * * *", "prompt": "check", "durable": false}),
+        ));
+        let events = parser.push_line(&tool_result(
+            "toolu_c2",
+            "Scheduled recurring job 5b5b5b5b (every 5 minutes).",
+            false,
+            serde_json::json!({"id": "5b5b5b5b", "recurring": true}),
+        ));
+        let jobs = crons(&events).expect("the session-only job is reported");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].job_id, "5b5b5b5b");
     }
 
     #[test]

@@ -784,6 +784,15 @@ impl ClaudeCodeSession {
         &mut self,
         request: serde_json::Value,
     ) -> Result<(), HarnessError> {
+        self.control_request_body(request).await.map(drop)
+    }
+
+    /// [`Self::send_control_request`], returning the body a success carried
+    /// (`Value::Null` when it had none).
+    async fn control_request_body(
+        &mut self,
+        request: serde_json::Value,
+    ) -> Result<serde_json::Value, HarnessError> {
         if self.closed || self.shutting_down.load(Ordering::SeqCst) {
             return Err(HarnessError::Transport {
                 harness: self.kind,
@@ -842,19 +851,27 @@ impl ClaudeCodeSession {
             }
         };
         match reply.error {
-            None => Ok(()),
+            None => Ok(reply.body.unwrap_or(serde_json::Value::Null)),
             Some(message) => Err(HarnessError::Unsupported {
                 harness: self.kind,
                 feature: message,
             }),
         }
     }
-}
 
-/// Whether Claude Code refused an `apply_flag_settings` effort for the value
-/// itself, which a fresh session would refuse too.
-fn effort_value_refused(message: &str) -> bool {
-    message.contains("unrecognized effortLevel") || message.contains("effortLevel must be")
+    /// The effort the live process runs, as `get_settings` reports it in
+    /// `applied.effort` (Claude Code 2.1.353). `None` when the CLI does not
+    /// answer the request or names no applied effort.
+    async fn applied_effort(&mut self) -> Option<String> {
+        let body = self
+            .control_request_body(json!({ "subtype": "get_settings" }))
+            .await
+            .ok()?;
+        body.get("applied")?
+            .get("effort")?
+            .as_str()
+            .map(str::to_owned)
+    }
 }
 
 impl ClaudeCodeSession {
@@ -1238,11 +1255,16 @@ impl HarnessSession for ClaudeCodeSession {
     /// `apply_flag_settings` control request (`settings.effortLevel`, checked
     /// against 2.1.353), as T3 Code does through the SDK (t3code #19341).
     ///
-    /// Clearing an effort is not sent: the launch flag stays in force on a
-    /// live process, so only a fresh one runs at the default. A CLI that
-    /// refuses the request for any reason but the value itself (an older CLI
-    /// without it, an effort pinned for the session) or does not answer has
-    /// the change applied by the next session instead.
+    /// The CLI answers `success` even for a value it ignores (2.1.353 does so
+    /// for an effort it does not know), so the change counts as applied only
+    /// once `get_settings` reports it in `applied.effort`. Anything else (a
+    /// refusal, no answer, a CLI without the request or without an `applied`
+    /// block, a different effort reported) has the next session apply it.
+    ///
+    /// Clearing the effort is not sent in place either: on 2.1.353
+    /// `effortLevel: null` sets the live process to `medium`, which need not
+    /// be what a session started without `--effort` runs, so a fresh session
+    /// applies it.
     async fn set_reasoning_effort(&mut self, effort: Option<&str>) -> Result<(), HarnessError> {
         let Some(effort) = effort.map(str::trim).filter(|effort| !effort.is_empty()) else {
             return Err(HarnessError::Unsupported {
@@ -1250,30 +1272,34 @@ impl HarnessSession for ClaudeCodeSession {
                 feature: "clearing the reasoning effort on a live session".into(),
             });
         };
-        match self
+        let deferred = HarnessError::Deferred {
+            harness: self.kind,
+            feature: format!("reasoning effort `{effort}`"),
+        };
+        if let Err(error) = self
             .send_control_request(json!({
                 "subtype": "apply_flag_settings",
                 "settings": { "effortLevel": effort },
             }))
             .await
         {
-            Ok(()) => Ok(()),
-            Err(HarnessError::Unsupported { feature, .. }) if effort_value_refused(&feature) => {
-                Err(HarnessError::Unsupported {
-                    harness: self.kind,
-                    feature,
-                })
-            }
-            Err(error) => {
+            tracing::debug!(
+                target: "rein_harness::claude",
+                %error,
+                "the live process did not take the effort; the next session applies it"
+            );
+            return Err(deferred);
+        }
+        match self.applied_effort().await {
+            Some(applied) if applied == effort => Ok(()),
+            applied => {
                 tracing::debug!(
                     target: "rein_harness::claude",
-                    %error,
-                    "the live process did not take the effort; the next session applies it"
+                    ?applied,
+                    wanted = effort,
+                    "the live process does not report the effort; the next session applies it"
                 );
-                Err(HarnessError::Deferred {
-                    harness: self.kind,
-                    feature: format!("reasoning effort `{effort}`"),
-                })
+                Err(deferred)
             }
         }
     }
@@ -2898,6 +2924,18 @@ done
         session.shutdown().await.expect("shutdown");
     }
 
+    /// A fake CLI reply that answers `get_settings` with `settings` and any
+    /// other control request with an empty success.
+    #[cfg(unix)]
+    fn effort_reply(settings: &str) -> String {
+        format!(
+            r#"      case "$line" in
+        *get_settings*) printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{settings}}}}}\n' "$rid" ;;
+        *) printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{}}}}}}\n' "$rid" ;;
+      esac"#
+        )
+    }
+
     /// Starts a session on a fake CLI answering every control request with
     /// `reply`, and returns it with its control log.
     #[cfg(unix)]
@@ -2922,7 +2960,7 @@ done
         let workspace = tempfile::tempdir().expect("tempdir");
         let (mut session, log) = effort_session(
             workspace.path(),
-            "      printf '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"%s\",\"response\":{}}}\\n' \"$rid\"",
+            &effort_reply(r#"{"applied":{"model":"claude-opus-5-5","effort":"xhigh"}}"#),
         )
         .await;
         session
@@ -2930,9 +2968,10 @@ done
             .await
             .expect("the live process takes the effort");
         let requests = control_log(&log);
-        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests.len(), 2, "{requests:?}");
         assert_eq!(requests[0]["request"]["subtype"], "apply_flag_settings");
         assert_eq!(requests[0]["request"]["settings"]["effortLevel"], "xhigh");
+        assert_eq!(requests[1]["request"]["subtype"], "get_settings");
 
         // Clearing the effort needs a fresh process; nothing is sent.
         let error = session
@@ -2943,7 +2982,7 @@ done
             matches!(error, HarnessError::Unsupported { .. }),
             "{error:?}"
         );
-        assert_eq!(control_log(&log).len(), 1);
+        assert_eq!(control_log(&log).len(), 2);
         session.shutdown().await.expect("shutdown");
     }
 
@@ -2968,24 +3007,31 @@ done
         session.shutdown().await.expect("shutdown");
     }
 
+    /// Claude Code 2.1.353 answers `success` to an effort it ignores (an
+    /// unknown value, say), and an older CLI may report no `applied` block:
+    /// either way the change waits for the next session instead of being
+    /// recorded as live.
     #[cfg(unix)]
     #[tokio::test]
-    async fn an_effort_the_cli_does_not_know_is_refused() {
-        let workspace = tempfile::tempdir().expect("tempdir");
-        let (mut session, _log) = effort_session(
-            workspace.path(),
-            "      printf '{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":\"%s\",\"error\":\"apply_flag_settings: unrecognized effortLevel\"}}\\n' \"$rid\"",
-        )
-        .await;
-        let error = session
-            .set_reasoning_effort(Some("ultra"))
-            .await
-            .expect_err("the value itself was refused");
-        assert!(
-            matches!(error, HarnessError::Unsupported { .. }),
-            "{error:?}"
-        );
-        session.shutdown().await.expect("shutdown");
+    async fn an_effort_the_live_process_does_not_report_is_deferred() {
+        for settings in [
+            r#"{"applied":{"model":"claude-opus-5-5","effort":"high"}}"#,
+            "{}",
+        ] {
+            let workspace = tempfile::tempdir().expect("tempdir");
+            let (mut session, log) =
+                effort_session(workspace.path(), &effort_reply(settings)).await;
+            let error = session
+                .set_reasoning_effort(Some("xhigh"))
+                .await
+                .expect_err("the process does not report the effort");
+            assert!(
+                matches!(error, HarnessError::Deferred { .. }),
+                "a fresh session applies it: {error:?}"
+            );
+            assert_eq!(control_log(&log).len(), 2);
+            session.shutdown().await.expect("shutdown");
+        }
     }
 
     /// A CLI that has already exited leaves a closed writer. The send is a

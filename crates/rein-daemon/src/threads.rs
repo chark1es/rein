@@ -2551,7 +2551,9 @@ const ENDED_CRONS_HINT: &str =
 struct EndedCrons {
     /// How many jobs it kept.
     jobs: usize,
-    /// The idle session was ended because the cron hold passed its ceiling.
+    /// The idle reaper or a settle ended the session because the cron hold
+    /// passed its ceiling. Any other end (a settings change, a dead
+    /// transport, a move) leaves this false.
     past_ceiling: bool,
 }
 
@@ -5839,9 +5841,11 @@ impl ThreadRecord {
         }
         let jobs = self.waits.crons_of(generation);
         if jobs > 0 {
+            // Only the idle paths know the ceiling is why the session ended;
+            // they say so in `retire_unused_session`.
             self.ended_crons = Some(EndedCrons {
                 jobs,
-                past_ceiling: self.waits.crons_past_ceiling(generation),
+                past_ceiling: false,
             });
         }
         self.orphan_native_subagents(Utc::now());
@@ -6043,6 +6047,21 @@ impl ThreadRecord {
         let (done, retiring) = tokio::sync::watch::channel(false);
         self.retiring = Some(retiring);
         Some((session, done))
+    }
+
+    /// [`Self::retire_idle_session`] for the idle reaper and a settle. They
+    /// end a session that keeps scheduled jobs only once the cron hold passed
+    /// its ceiling, so the thread's notice says that is why (ADR-228).
+    fn retire_unused_session(
+        &mut self,
+        generation: u64,
+    ) -> Option<(SharedSession, tokio::sync::watch::Sender<bool>)> {
+        let past_ceiling = self.waits.crons_past_ceiling(generation);
+        let retired = self.retire_idle_session(generation)?;
+        if let Some(ended) = self.ended_crons.as_mut() {
+            ended.past_ceiling = past_ceiling;
+        }
+        Some(retired)
     }
 
     /// Whether the live session holds a conversation its harness cannot load
@@ -26653,7 +26672,7 @@ impl Inner {
                         None
                     }
                     Some(generation) => record
-                        .retire_idle_session(generation)
+                        .retire_unused_session(generation)
                         .map(|retired| (record.meta.thread_id.clone(), retired)),
                     None => None,
                 };
@@ -26731,7 +26750,7 @@ impl Inner {
                     tracing::debug!(thread = %thread_id, listening = ?answer, "kept an idle agent session: a server its agent started may still be in use");
                     continue;
                 }
-                let retired = record.retire_idle_session(generation);
+                let retired = record.retire_unused_session(generation);
                 if retired.is_some() {
                     self.flush_ended_crons(&mut record).await;
                 }
@@ -26763,7 +26782,7 @@ impl Inner {
             let working = self.working_children_of(thread_id);
             let retired = record
                 .idle_session(working)
-                .and_then(|generation| record.retire_idle_session(generation));
+                .and_then(|generation| record.retire_unused_session(generation));
             if retired.is_some() {
                 self.flush_ended_crons(&mut record).await;
             }

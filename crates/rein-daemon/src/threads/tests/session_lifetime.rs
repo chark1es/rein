@@ -112,6 +112,56 @@ async fn a_settings_change_keeps_a_session_whose_background_agent_the_thread_wai
     shut_down(shutdowns.wait_for(1)).await;
 }
 
+/// The refusal's other way out: Stop on the Waiting thread releases the
+/// wait (ADR-078), and the next message starts a fresh session with the new
+/// effort, which ends the old work.
+#[tokio::test]
+async fn stop_on_the_waiting_thread_lets_the_next_message_start_a_session_with_the_change() {
+    let (harness, injector) = FakeHarness::new()
+        .with_resumable_sessions()
+        .with_unswitchable_settings()
+        .with_event_injector();
+    let (harness, shutdowns) = harness.with_shutdown_count();
+    let (harness, sessions) = harness.with_session_count();
+    let (manager, _clock, thread_id, _workspace) = idle_session_manager(harness).await;
+    injector.emit(background(vec![agent_task("a1")], Vec::new()));
+    wait_for_waits(&manager, &thread_id, |waits, generation| {
+        waits.runs_waited_work(generation)
+    })
+    .await;
+    manager
+        .set_thread_reasoning_effort(&thread_id, Some("high".into()))
+        .await
+        .expect("the change is recorded");
+    manager
+        .send_message(&thread_id, "next".into(), Vec::new())
+        .await
+        .expect_err("the send is refused while the agent runs");
+
+    // Stop on the Waiting thread ends the wait only; the session stays.
+    manager.interrupt(&thread_id).await.expect("stop waiting");
+    assert!(session_is_live(&manager, &thread_id).await);
+    assert_eq!(shutdowns.get(), 0);
+
+    manager
+        .send_message(&thread_id, "next".into(), Vec::new())
+        .await
+        .expect("after Stop the send starts a fresh session");
+    wait_for_idle(&manager, &thread_id).await;
+    assert!(wait_until(|| sessions.get() == 2).await);
+    shut_down(shutdowns.wait_for(1)).await;
+    let handle = manager.inner.handle(&thread_id).await.expect("handle");
+    let record = handle.lock().await;
+    assert_eq!(
+        record
+            .session_settings
+            .as_ref()
+            .and_then(|settings| settings.reasoning_effort.as_deref()),
+        Some("high"),
+        "the fresh session runs the effort the person picked"
+    );
+}
+
 #[tokio::test]
 async fn a_dev_server_alone_does_not_hold_back_a_settings_change() {
     // A plain background command (as often a dev server) is not something the
@@ -367,4 +417,50 @@ async fn a_cron_hold_ends_at_its_ceiling_and_says_so_in_the_thread() {
             .1
             .is_some_and(|hint| hint.contains("schedule them again"))
     );
+}
+
+#[tokio::test]
+async fn a_session_replaced_after_the_cron_ceiling_does_not_blame_the_ceiling() {
+    // The hold passed its ceiling, but a settings change, not the idle
+    // reaper, ended the session: the notice must not say it was ended after
+    // 24 hours.
+    let (harness, injector) = FakeHarness::new()
+        .with_resumable_sessions()
+        .with_unswitchable_settings()
+        .with_event_injector();
+    let (harness, shutdowns) = harness.with_shutdown_count();
+    let (manager, clock, thread_id, _workspace) = idle_session_manager(harness).await;
+    let mut events = manager.subscribe();
+    injector.emit(background(Vec::new(), vec![cron("j1")]));
+    wait_for_waits(&manager, &thread_id, |waits, generation| {
+        waits.crons_of(generation) == 1
+    })
+    .await;
+    manager.inner.tick().await;
+    clock.advance(crate::thread_waits::CRON_HOLD_CEILING + chrono::Duration::minutes(1));
+    manager.inner.tick().await;
+    wait_for_waits(&manager, &thread_id, |waits, generation| {
+        waits.crons_past_ceiling(generation)
+    })
+    .await;
+    assert!(session_is_live(&manager, &thread_id).await);
+
+    manager
+        .set_thread_reasoning_effort(&thread_id, Some("high".into()))
+        .await
+        .expect("the change is recorded");
+    shut_down(shutdowns.wait_for(1)).await;
+    let notice = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Event::Error { message, .. } = next_event(&mut events).await.event
+                && message.contains("scheduled job")
+            {
+                return message;
+            }
+        }
+    })
+    .await
+    .expect("the thread says its scheduled job stopped");
+    assert!(notice.starts_with("The agent's session ended"), "{notice}");
+    assert!(!notice.contains("hours"), "{notice}");
 }

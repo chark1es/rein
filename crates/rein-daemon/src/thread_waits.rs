@@ -174,6 +174,20 @@ impl ThreadWaits {
             })
     }
 
+    /// Whether work the session `generation` runs still needs it: what
+    /// [`Self::holds_session`] counts except scheduled jobs. Context-full
+    /// recovery asks this (ADR-228): a full context cannot run the jobs
+    /// either, and the person cannot ask the agent to cancel them, so they
+    /// must not block a fresh session. Ending the session says in the thread
+    /// how many jobs stopped.
+    pub fn holds_session_for_work(&self, generation: u64) -> bool {
+        !self.marked.is_empty()
+            || self.native.as_ref().is_some_and(|native| {
+                native.generation == generation
+                    && (!native.tasks.is_empty() || native.wakeup_at.is_some())
+            })
+    }
+
     /// Drops one-time jobs well past due (they fire once and are gone) and
     /// ends the cron hold once its newest job is [`CRON_HOLD_CEILING`] old.
     /// The idle reaper and a settle call it before they judge a session.
