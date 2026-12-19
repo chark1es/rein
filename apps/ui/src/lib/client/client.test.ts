@@ -22,9 +22,11 @@ import { setLocalePreference } from "@/lib/i18n";
 import { BinaryKind, encodeBinaryFrame } from "./binary";
 import {
   APP_RESUMED_EVENT,
+  appPausedMs,
   CREDENTIALS_CHANGED_EVENT,
   chunkText,
   LONG_BACKGROUND_MS,
+  NETWORK_CHANGED_EVENT,
   ReinClient,
 } from "./client";
 import { diagnoseConnection } from "./connectionStatus";
@@ -2934,6 +2936,42 @@ describe("recovery (ADR-092)", () => {
     }
   });
 
+  it("only probes after a short trip out of the Android app, and races a replacement after a long one", async () => {
+    vi.useFakeTimers();
+    const windowStub = stubWindow();
+    const resumed = (pausedMs: number | null) =>
+      windowStub.dispatchEvent(new CustomEvent(APP_RESUMED_EVENT, { detail: { pausedMs } }));
+    try {
+      const { client, transports } = harness(() => new ResumeTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(2_000);
+      const first = transports[0] as ResumeTransport;
+
+      // Two seconds in the photo picker: a probe at most, no replacement
+      // socket and no re-dial of every path.
+      resumed(2_000);
+      expect(first.resume).not.toHaveBeenCalled();
+      expect(first.redialNow).not.toHaveBeenCalled();
+      expect(appPausedMs(new CustomEvent(APP_RESUMED_EVENT, { detail: { pausedMs: 2_000 } }))).toBe(
+        2_000,
+      );
+
+      resumed(LONG_BACKGROUND_MS - 1);
+      expect(first.resume).not.toHaveBeenCalled();
+
+      // Away long enough for the socket to have died quietly.
+      resumed(LONG_BACKGROUND_MS);
+      expect(first.resume).toHaveBeenCalledTimes(1);
+      // A shell that does not say (iOS, the launch) still resumes in full.
+      resumed(null);
+      expect(first.resume).toHaveBeenCalledTimes(2);
+      client.stop();
+    } finally {
+      Reflect.deleteProperty(globalThis, "window");
+      vi.useRealTimers();
+    }
+  });
+
   it("treats a page shown after 10 s hidden as a resume, and a short switch as a probe", async () => {
     vi.useFakeTimers();
     stubWindow();
@@ -2964,6 +3002,25 @@ describe("recovery (ADR-092)", () => {
     } finally {
       Reflect.deleteProperty(globalThis, "window");
       Reflect.deleteProperty(globalThis, "document");
+      vi.useRealTimers();
+    }
+  });
+
+  it("re-dials when the Android shell says a network block lifted (ADR-221)", async () => {
+    vi.useFakeTimers();
+    const windowStub = stubWindow();
+    try {
+      const { client, transports } = harness(() => new RedialTransport());
+      client.start();
+      await vi.advanceTimersByTimeAsync(2_000);
+      const first = transports[0] as RedialTransport;
+      windowStub.dispatchEvent(new Event(NETWORK_CHANGED_EVENT));
+      expect(first.redialNow).toHaveBeenCalledTimes(1);
+      client.stop();
+      windowStub.dispatchEvent(new Event(NETWORK_CHANGED_EVENT));
+      expect(first.redialNow).toHaveBeenCalledTimes(1);
+    } finally {
+      Reflect.deleteProperty(globalThis, "window");
       vi.useRealTimers();
     }
   });

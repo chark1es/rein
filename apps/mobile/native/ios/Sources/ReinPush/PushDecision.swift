@@ -14,6 +14,14 @@ public enum PushDecision {
     return trimmed.isEmpty ? nil : trimmed
   }
 
+  /// The Connect machine the alert's thread is on, or nil from an older
+  /// Connect or for a grouped alert (ADR-221).
+  public static func machineId(from userInfo: [AnyHashable: Any]) -> String? {
+    guard let raw = userInfo["machine_id"] as? String else { return nil }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed
+  }
+
   /// How many threads one alert represents; unknown is one.
   public static func count(from userInfo: [AnyHashable: Any]) -> Int {
     switch userInfo["count"] {
@@ -47,7 +55,24 @@ public enum PushDecision {
   }
 
   /// The deep link a tap follows, the same route the Android app uses.
-  public static func deepLink(threadId: String) -> String {
-    return "rein://thread/\(threadId)"
+  ///
+  /// With the thread's computer it is `rein://thread/<machine>/<thread>`,
+  /// each part percent-encoded, so the app opens the thread on that computer
+  /// rather than on whichever one is in front (ADR-221). Without one (an
+  /// older Connect) it stays the bare `rein://thread/<thread>` link.
+  public static func deepLink(threadId: String, machineId: String? = nil) -> String {
+    guard let machine = machineId, !machine.isEmpty else {
+      return "rein://thread/\(threadId)"
+    }
+    return "rein://thread/\(segment(machine))/\(segment(threadId))"
+  }
+
+  /// RFC 3986's unreserved characters; everything else is percent-encoded.
+  private static let unreserved = CharacterSet(
+    charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+
+  /// One percent-encoded path segment.
+  private static func segment(_ value: String) -> String {
+    return value.addingPercentEncoding(withAllowedCharacters: unreserved) ?? value
   }
 }

@@ -59,6 +59,7 @@ import {
   releaseMachine,
   store,
 } from "@/lib/store/appStore";
+import { noteKeptAccountMachines } from "@/lib/store/keptMachines";
 import {
   LOCAL_MACHINE,
   type MachineKey,
@@ -337,6 +338,20 @@ export function syncMachines(): void {
     overWsl: wslMachineIds(),
     fixtures,
   });
+
+  // What a tapped alert may still wait for (ADR-221): known only once the
+  // account's machines and links were read. The own daemon and SSH/WSL twins
+  // are reached another way, so they count as kept.
+  noteKeptAccountMachines(
+    signedIn && remote.lastSyncAt !== null && remote.linkedSupported !== null
+      ? new Set([
+          ...wanted.map((machine) => machine.id),
+          ...(own === null ? [] : [own]),
+          ...sshMachineIds(),
+          ...wslMachineIds(),
+        ])
+      : null,
+  );
 
   for (const machine of wanted) {
     const key = machineKeyFor(machine.id);

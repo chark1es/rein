@@ -115,6 +115,7 @@ import {
 } from "./cache/instance";
 import { hostKeyFor, type SavedLog, type ThreadCache } from "./cache/threadCache";
 import { type HeldStatus, readAllHeldReplies, removeHeldReply, saveHeldReply } from "./heldReplies";
+import { knownNotKept } from "./keptMachines";
 import {
   defaultNewThreadMachine,
   LOCAL_MACHINE,
@@ -761,6 +762,114 @@ export function openThread(threadId: ThreadId): void {
     return true;
   });
   if (opened) visitThread(own);
+}
+
+/** A thread a tapped phone alert names: its id and, from a newer Connect, its computer. */
+export type ThreadLinkTarget = { threadId: ThreadId; machineId: string | null };
+
+/**
+ * How long a tapped alert waits for its computer to be connected, on a cold
+ * start that has not kept the account's computers yet (ADR-221).
+ */
+export const LINKED_COMPUTER_WAIT_MS = 20_000;
+
+/** The tapped alert waiting for its computer, if any. */
+let waitingLink: { timer: ReturnType<typeof setTimeout>; unsubscribe: () => void } | null = null;
+
+function tellLinkIsElsewhere(): void {
+  pushToast({
+    variant: "info",
+    title: i18n.t("shell:threadLink.otherComputer"),
+    description: i18n.t("shell:threadLink.otherComputerDescription"),
+  });
+}
+
+function stopWaitingForLink(): void {
+  if (!waitingLink) return;
+  clearTimeout(waitingLink.timer);
+  waitingLink.unsubscribe();
+  waitingLink = null;
+}
+
+/**
+ * The connected computer a rein-connect machine id names: its account
+ * connection, or this device's own way in when that daemon is the machine
+ * (a direct pairing to the same computer). Null when none is kept yet.
+ */
+export function connectedKeyOfMachine(
+  machineId: string,
+  state: AppState = getState(),
+): MachineKey | null {
+  const keys = connectedMachines(state);
+  const account = machineKeyFor(machineId);
+  if (keys.includes(account)) return account;
+  for (const key of keys) {
+    const slice = key === state.focus ? state : state.elsewhere[key];
+    if (slice?.daemonMachineId === machineId) return key;
+  }
+  return null;
+}
+
+function openedThreadOf(route: Route): string | null {
+  return route.kind === "thread" ? route.threadId : null;
+}
+
+/** Opens the linked thread on its own computer, if that computer is kept. */
+function openOnItsComputer(target: ThreadLinkTarget & { machineId: string }): boolean {
+  const state = getState();
+  const key = connectedKeyOfMachine(target.machineId, state);
+  if (key === null) return false;
+  openThread(key === state.focus ? target.threadId : scopedThreadId(key, target.threadId));
+  return true;
+}
+
+/**
+ * Opens the thread a tapped phone alert names (ADR-221).
+ *
+ * Thread ids are per daemon, so an alert from a newer Connect also names the
+ * computer: the thread opens there, bringing that computer to the front, and
+ * the computer in front is never asked for a thread it does not have. On a
+ * cold start the account's computers may not be kept yet, so the tap waits
+ * for its computer, up to {@link LINKED_COMPUTER_WAIT_MS}, and gives up if
+ * the person opens something else meanwhile. A computer this device never
+ * connects to says so quietly instead of opening an empty thread: at once
+ * when the account's machine list is already read, else after the wait. An older
+ * alert with no computer opens on the computer in front, as before.
+ */
+export function openLinkedThread(target: ThreadLinkTarget): void {
+  stopWaitingForLink();
+  const { machineId } = target;
+  if (machineId === null) {
+    openThread(target.threadId);
+    return;
+  }
+  const linked = { threadId: target.threadId, machineId };
+  if (openOnItsComputer(linked)) return;
+  // A warm tap: the account's list is read and this device does not keep
+  // that computer (removed here, never compared, or not on the account), so
+  // waiting cannot help. Only a cold start waits for its computer.
+  if (knownNotKept(machineId)) {
+    tellLinkIsElsewhere();
+    return;
+  }
+  const tappedOn = openedThreadOf(getState().ui.route);
+  const unsubscribe = store.subscribe(() => {
+    if (!waitingLink) return;
+    // The person opened a thread themselves: the tap no longer applies.
+    const now = openedThreadOf(getState().ui.route);
+    if (now !== null && now !== tappedOn) {
+      stopWaitingForLink();
+      return;
+    }
+    if (connectedKeyOfMachine(machineId) === null) return;
+    stopWaitingForLink();
+    openOnItsComputer(linked);
+  });
+  const timer = setTimeout(() => {
+    stopWaitingForLink();
+    tellLinkIsElsewhere();
+  }, LINKED_COMPUTER_WAIT_MS);
+  waitingLink = { timer, unsubscribe };
 }
 
 /**
@@ -1737,6 +1846,45 @@ function documentHidden(): boolean {
 }
 
 /**
+ * The phone app is put away (ADR-221): Android keeps the page running in the
+ * background, and nobody sees what it folds or saves. Set by the phone shell
+ * once the page has been hidden a while (`lib/platform/appAway.ts`).
+ */
+let appAway = false;
+
+/**
+ * Puts the store in, or out of, its put-away mode (ADR-221).
+ *
+ * Away, the computer in front probes at the background rate like every other
+ * computer, events wait in the queue (still folded at once past
+ * {@link EVENT_QUEUE_FLUSH_AT}, so it stays bounded) and the periodic cache
+ * save stops: the save on hide already ran. Pushes reach the phone through
+ * FCM whatever the page does. Back, everything resumes at once: the queue
+ * folds, a save is scheduled and the front client returns to the
+ * foreground rate, probing a link that went quiet.
+ */
+export function setAppAway(on: boolean): void {
+  if (appAway === on) return;
+  appAway = on;
+  client?.setBackground(on);
+  if (on) {
+    cancelPendingFlush();
+    if (saveTimer !== null) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    return;
+  }
+  if (eventQueue.length > 0) flushEvents();
+  scheduleCacheSave();
+}
+
+/** Whether the store is in its put-away mode, for tests. */
+export function appAwayForTests(): boolean {
+  return appAway;
+}
+
+/**
  * Subscribes to raw protocol events before projection.
  *
  * Feature stores use this for data that the thread projection summarises away,
@@ -1757,6 +1905,8 @@ export function onAppEvent(listener: (event: EventEnvelope) => void): () => void
 function scheduleFlush(): void {
   const hidden = documentHidden();
   const full = eventQueue.length >= EVENT_QUEUE_FLUSH_AT;
+  // Put away: nothing is folded until the app is back, or the queue is full.
+  if (appAway && !full) return;
   if (hidden && full) {
     // A background window's timers can be held back for a minute; nothing is
     // drawn while it is hidden, so the fold runs now and the queue stays short.
@@ -3144,7 +3294,8 @@ export function focusMachine(
   });
   // Waking a parked client publishes the in-flight retry synchronously.
   // Apply that status to the new front after installing its saved slice.
-  entry.client.setBackground(false);
+  // A phone put away keeps even the front at the background rate (ADR-221).
+  entry.client.setBackground(appAway);
   frontSettled ||= incoming.connection.status === "online";
   adoptKeptSession(key, entry);
   writeFrontRecord(key);
@@ -3865,7 +4016,7 @@ async function saveToCache(): Promise<void> {
 }
 
 function scheduleCacheSave(): void {
-  if (saveTimer !== null || liveHostKey === null) return;
+  if (saveTimer !== null || liveHostKey === null || appAway) return;
   saveTimer = setTimeout(() => {
     saveTimer = null;
     void saveToCache();

@@ -35,6 +35,9 @@ below):
 | Antigravity | `agy acp`, `initialize` + `session/new` (the session is closed after) | `currentModelId` |
 | ACP agent | the configured command, `initialize` + `session/new` | the probe session's `currentModelId` |
 
+OpenCode's two commands write to a temporary file instead of a pipe. The Bun-built CLI writes only
+one 64 KB pipe buffer, which cut long model lists and hid the default model.
+
 Each probe is a short-lived child in its own process group with a hard deadline (20 s; 45 s for
 an ACP session). It is killed when it finishes, fails, times out or is dropped; on Windows it runs
 without a console window and its tree is ended with a detached `taskkill`. A failure carries a line

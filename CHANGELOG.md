@@ -96,6 +96,28 @@ All notable changes to rein are recorded here. The format follows
   any other top-level page that loads. An operator's `REIN_PAIRING_PSK` is removed from the
   daemon's environment at startup, so agents, terminals and dev servers no longer inherit it
   (ADR-231).
+- **Phone alerts open the right computer's thread, and coming back to the app is cheaper.** With
+  more than one computer, tapping an alert from a computer that wasn't in front asked the wrong
+  one and showed an error or an empty thread. Alerts now name their computer and open the thread
+  there; on a cold start the tap waits for that computer, and one this phone never connects to
+  says "This thread isn't on this device". On Android, a short trip to the photo picker, a
+  permission dialog or the sign-in browser only checks the connection instead of re-dialing every
+  computer, and once the app has been put away for 30 s it stops probing, folding and saving at
+  full rate (alerts still arrive). Reopening the app from Recents after Android closed it opens
+  home, not the last alert's thread, and a lifted Data Saver or Doze block reconnects at once. The
+  phone re-registers for alerts only when its token, app version or account changed, and removes
+  itself from Connect when notifications are turned off in the OS settings. See
+  [docs/mobile.md](docs/mobile.md) and [docs/mobile-notifications.md](docs/mobile-notifications.md).
+- **OpenCode turns survive a dropped event stream and no longer end early.** When OpenCode's event
+  stream drops, rein reconnects quietly instead of marking the turn failed. It then catches up with
+  what it missed: a turn that finished during the gap ends completed, failed or stopped, as OpenCode
+  recorded it, with its reply. Permission questions asked during the gap appear, and ones OpenCode
+  dropped are removed. Subagents catch up the same way. A stuck stream (no answer in 10 s, or no
+  heartbeat for 45 s) is reopened. A failed step or compaction that OpenCode retries no longer ends
+  the turn, and a Stop no longer shows as a failure. A prompt that never reached OpenCode is reported
+  as not sent, so it goes back in the queue. Threads that start together no longer fail on OpenCode's
+  "database is locked". Long model lists are no longer cut off at 64 KB, so no models go missing and
+  the default is marked again. See [docs/opencode.md](docs/opencode.md) (ADR-198).
 - **Revert in Changes checks the selected turn and computer, and only offers what it can undo.**
   Even in the HEAD view, Revert puts back the state from before the selected turn.
   - Modified files: it restores a file the turn changed when rein holds a copy from before the

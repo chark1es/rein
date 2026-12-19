@@ -14832,6 +14832,85 @@ with their session) and ADR-157 (remote subagents). Ports t3code #33535, #5127, 
 - The recovery also releases a native fork's copy gate the panicked generation held, so the
   source thread is not held until the copy's deadline.
 
+## ADR-198: OpenCode's event stream reconnects quietly and catches up from OpenCode's state
+
+**Status:** Accepted (2026-12-19). Extends ADR-005 (the OpenCode adapter) and ADR-156 (OpenCode
+subagents). Ports t3code #39134, #30201, #46643, #17922, #9585 and the v2 adapter's rule that
+only `session.execution.*` ends a turn.
+
+**Problem.** OpenCode's `GET /api/event` does not replay, so every event sent while the stream was
+down was gone, and nothing read them back:
+
+1. A `session.execution.*` end sent in the gap left the turn Working until force stop. A
+   `permission.asked` in the gap was never shown, so OpenCode waited forever.
+2. Every reconnect sent `HarnessEvent::Error`, so a harmless resubscribe marked the turn failed,
+   raised a hand and made goals read the turn as failed, even when it then completed.
+3. The subscribe request had no deadline and the open stream no silence bound. A server that
+   accepted the connection and never answered, or a half-open stream, left the session with no
+   events and no reconnect.
+4. `session.step.failed` and `session.compaction.failed` ended the turn, though OpenCode retries a
+   failed step or carries on after a compaction. The real end was then ignored. A Stop, which fails
+   the running step first, showed as a failure.
+5. The SSE splitter rescanned its whole buffer for each chunk, which is quadratic in the size of one
+   event.
+6. Several servers booting at once lost OpenCode's SQLite lock and failed the thread.
+7. A prompt that never reached the server was reported as possibly delivered.
+8. `opencode models` and `opencode debug config` were read through a pipe, which the Bun-built
+   CLI cuts at 64 KB.
+
+**Decision.**
+
+1. **The stream task (`opencode/stream.rs`).** The subscribe request must answer its headers in
+   10 s. An open stream with no bytes for 45 s is stuck (OpenCode 2 sends a heartbeat every
+   10–15 s). Both reconnect, after 0.5 s, doubling to 4 s while subscriptions fail.
+2. **Quiet reconnects.** A failed subscription is logged. An `Error` is sent only for a 4xx other
+   than 408/429 (not retryable) or the fifth failure in a row (retryable), and then once per
+   outage. A server that exits is still reported by the supervisor.
+3. **Catch up after every subscription.** The first one too: a session is handed over after
+   10 s even without a stream, and a turn sent meanwhile can start and end unseen. The stream
+   subscribes first, then reads beside it:
+   `GET /api/session/active`; for an open turn whose session is not running, the newest `idle`
+   message in `GET /api/session/{id}/message?order=desc&limit=50` (`outcome` succeeded, failed or
+   interrupted, with `error`); and `GET /api/session/{id}/permission` for the session and each
+   live subagent (the items have `permission.asked`'s shape). The end is replayed through the
+   parser as the live `session.execution.*` it stands for, so steer admission (ADR-183) and limit
+   handling are the same. If the turn streamed no text, the reply saved after the turn's start comes
+   first. Permissions are routed as `permission.asked`, so a subagent's names it. A subagent no
+   longer running is finished from its own `idle`. Shapes were checked against OpenCode 2.6.4's
+   OpenAPI document, and t3code reads the same endpoints from 2.0.
+4. **Never guess an end.** A turn settles only from an `idle` newer than the turn's start: the
+   prompt's send time, or the `session.execution.started` time. An idle session with no such end is
+   read up to three times, a second apart, then left open. The reads happen outside the locks. What
+   they find is applied under the parser and tracker locks against the turn generation it was read
+   for, so a live end that wins the race makes the catch-up a no-op. Every
+   `session.execution.started` is a new generation, even inside an open turn, so an end read
+   before a new execution started cannot settle it. An approval is raised only if its id was never
+   raised before, on the live stream as in the catch-up. One is withdrawn only if it was open before the list was read,
+   is still open, and is not listed. A failed read changes nothing.
+5. **Idle is a reason to look, not an end.** `session.idle` or `session.status idle` after a
+   started execution whose end never arrived triggers the same catch-up after a short wait. Idle
+   carries no outcome, and it may arrive before the end.
+6. **Only the execution ends a turn.** A failed step adds its usage and keeps its error. A failed
+   compaction keeps its error and is logged. An `execution.failed` without an error reports the
+   kept one.
+7. **Linear splitting.** `SseLines` searches only bytes after its last search and drains once per
+   chunk.
+8. **Startup retry.** A server that exits during startup with `database is locked` or `SQLITE_BUSY`
+   in its drained stderr is started again on a fresh port, up to three times, 250 ms plus up to
+   250 ms jitter apart. `READY_TIMEOUT` is 30 s. The session is handed over only after the stream
+   delivered its first line (bounded at 10 s).
+9. **Send.** A connect error or a 4xx on the prompt POST is `NotSent`. Any other failure is
+   `Transport` (unclear).
+10. **Probe through a file.** The two probe commands write to an anonymous temporary file (capped
+    at 32 MiB) instead of a pipe. Exactly 64 KB of output is logged as suspect.
+
+The touched-path list is capped at 512, as for ACP.
+
+**Not covered.** A steer receipt (`session.inbox.delivered` or `.cancelled`) lost in a gap still
+holds its turn's end until Stop. Stream text lost partway through a reply is not backfilled, because
+only a turn that streamed no text gets the saved reply. A lost `form` (question) is not re-listed:
+rein does not show OpenCode forms yet.
+
 ## ADR-202: An agent ledger ends what a crashed daemon left running
 
 **Status:** accepted · 2026-12-18
@@ -14991,6 +15070,71 @@ made the shell's logging panic.
 - An existing launch agent gets `REIN_LOGIN_SHELL_ENV` the next time `reind service install`
   rewrites its plist. launchd's `KeepAlive` still restarts a service that exits 78; only the
   desktop stops. The systemd unit does not read the login shell yet.
+
+## ADR-221: Phone alerts name their computer, and the Android app stays cheap while away
+
+**Status:** Accepted (2026-12-19). Extends ADR-051/052 (phone alerts), ADR-113 (resume race) and
+ADR-115 (every computer at once). Ports t3code #22084, #43846, #36507, #53329, #10850, #26557,
+#49814 and #28625.
+
+**Problem.** Since ADR-115 a phone is connected to every computer on the account, but an alert's
+push data named only a thread id, which is unique per daemon. A tap for computer B while A was in
+front asked A for B's thread and showed an error or an empty thread. Separately, every Android
+`onResume` (the photo picker, the camera, a permission dialog, the sign-in browser) was a full
+resume: every path re-dialed and, 150 ms later, a replacement socket and Noise handshake per
+computer. A put-away Android app kept probing the front computer every 10 s, folding every 250 ms
+and saving every 5 s for nobody; push re-registered on every return, even with notifications
+turned off in the OS settings; reopening a killed app from Recents replayed the last alert's
+thread; and a lifted Doze or Data Saver block fired no network event.
+
+### Decision
+
+1. **Alerts name their computer.** Connect adds `machine_id` to a single alert's push data (FCM
+   `data`, and an iOS custom key), taken from the sending daemon's authenticated link, never from
+   the record; a grouped alert names no thread and no computer. Grouping treats the same thread id
+   on two computers as two threads. The phone builds `rein://thread/<machine>/<thread>`, each part
+   percent-encoded; the bare `rein://thread/<thread>` from an older Connect keeps opening on the
+   computer in front. `openLinkedThread` opens the thread on the computer that machine id names
+   (its account connection, or this device's own way in when that daemon is the machine), bringing
+   it to the front. If none is kept yet (a cold start), the tap waits for it, up to 20 s and only
+   until the person opens another thread; then a quiet "This thread isn't on this device" toast.
+   Once the account's machines are read, a machine this device does not keep gets that toast at
+   once. Each part of the two-part link is one plain id: a part holding the `@@` scope separator is
+   refused, so a link can never bring a third computer to the front.
+2. **Short trips only probe (Android).** The shell records `Suspended` and sends
+   `rein-app-resumed` with `detail.pausedMs`, measured on `CLOCK_BOOTTIME` so deep sleep counts
+   (`Instant` is CLOCK_MONOTONIC there, which stops while the phone sleeps). Under `LONG_BACKGROUND_MS` (10 s) the client only
+   probes, as for a short page switch; longer, or `null` (iOS, which only resumes after a real
+   background, and the launch's own resume), keeps the full resume.
+3. **Put away (Android).** After 30 s hidden (`lib/platform/appAway.ts`) the store's put-away mode
+   sets the front client to the background probe rate, stops scheduled folding (a queue past
+   `EVENT_QUEUE_FLUSH_AT` still folds at once, so it stays bounded) and stops the periodic cache
+   save. The page shown again, or the resume event, folds, schedules a save and restores the
+   front. The transport tick is left alone: it already sleeps to the engine's deadline (ADR-132),
+   and slowing it more would fail the 1.5 s path liveness. Sockets stay open; closing them is a
+   follow-up.
+4. **Registration follows the OS permission and changes.** `registerDeviceAlerts` registers only
+   with permission `granted`; with `denied` and the switch on it removes this phone from Connect and
+   keeps the switch. That removal is sent until Connect confirms it once (`removedWhileDenied`,
+   cleared by the next accepted registration), because a phone an older build registered has no
+   stored record of it. The automatic sign-in and foreground paths skip a PUT identical to the last
+   accepted one (a SHA-256 of account, device, token, platform and app version; the token is never
+   stored) for 24 h, and never when that record is dated in the future. The switch-on always sends.
+5. **Recents and the network (Android).** `MainActivity` replaces an intent with
+   `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY` by a plain launcher intent before `super.onCreate`, so
+   the deep-link plugin never sees the old alert link. It registers a default-network callback and
+   dispatches `rein-network-changed` on a new default network or a lifted block (not for the
+   callbacks that describe the current network at registration); the client handles it like
+   `online`. The manifest declares `ACCESS_NETWORK_STATE`.
+
+### Consequences
+
+- An older phone ignores `machine_id`; an older Connect sends none and the phone behaves as before.
+  The native link changes need a store build (the OTA fingerprint covers them).
+- A socket that died during a short Android trip costs a 3 s probe instead of a 150 ms race.
+- Thread changes received while put away are folded on return, in one pass of at most a few
+  queue slices; the saved copy can be up to the hide moment behind if Android kills the app.
+- A row Connect lost stays missing for up to a day.
 
 ## ADR-222: Revert targets the turn and checks what was shown; render errors stay in their region
 
