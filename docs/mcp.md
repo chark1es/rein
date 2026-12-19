@@ -477,11 +477,12 @@ agent to ask for less at a time (ADR-224). Images, audio and blobs (a device or 
 are never counted or cut; they have their own limits where they are made.
 
 The thread-scoped PR tools and `thread_status` are the `AgentToolsProvider` in
-`crates/rein-daemon/src/mcp_server/agent_tools.rs`. The memory tools (`rein__memory_search`,
-`_get`, `_list`, `_remember`, `_update`, `_forget`, `_feedback`, `_context`) are the
-`MemoryToolsProvider` in `crates/rein-daemon/src/memory/tools.rs`, listed only while Settings →
-Labs → Memory is on, the harness's rein-tools switch is on and memory is not off for the thread or
-its project ([memory.md](memory.md), ADR-088). The browser tools (`rein__browser_open`,
+`crates/rein-daemon/src/mcp_server/agent_tools.rs`. The five memory tools (`rein__memory_search`,
+`_get`, `_remember`, `_update`, `_forget`) are the `MemoryToolsProvider` in
+`crates/rein-daemon/src/memory/tools.rs`, listed only while Settings → Labs → Memory is on, the
+harness's rein-tools switch is on and memory is not off for the thread or its project
+([memory.md](memory.md), ADR-088, ADR-240). `memory_list`, `memory_context` and
+`memory_feedback` are no longer offered to harnesses. The browser tools (`rein__browser_open`,
 `_navigate`, `_snapshot`, `_screenshot`, `_click`, `_type`, `_close`) are the
 `BrowserToolsProvider` in `crates/rein-daemon/src/browser_agent.rs`, listed only while Settings →
 Labs → Agent browser access is on and the harness's rein-tools switch is on; each call goes to a

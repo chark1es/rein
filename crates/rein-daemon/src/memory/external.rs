@@ -1,0 +1,515 @@
+//! The external-context gate and citation tracking (ADR-240).
+//!
+//! One reader follows the thread manager's event stream. Per thread it keeps
+//! only the current turn: whether a tool in it read the web, a browser or an
+//! MCP server other than rein's (or a tool it cannot classify), and the
+//! `memory_remember` calls the harness reported. It keeps no thread-record
+//! state: everything here is rebuilt from the stream and lost on restart,
+//! which fails closed (an unknown turn counts as external).
+//!
+//! A `memory_remember` request can reach the hub before the reader has seen
+//! the WebFetch that preceded it. So the gate waits, at most
+//! [`EXTERNAL_WAIT`], for the reader to catch up to the request: the harness
+//! reports its own call to the tool before making it, so once the reader has
+//! seen that call it has seen everything before it. A timeout counts as
+//! external (DL-54).
+//!
+//! Citations: a handle that `memory_search` returned to a thread, named in
+//! that thread's completed assistant text, marks the note used today when
+//! the turn completes. A handle that was only injected does not count, so
+//! injection never refreshes its own recency.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rein_memory::MemoryStore;
+use rein_protocol::{Event, Item, MemoryId, MessageRole, ThreadId, ToolCall, TurnId};
+use tokio::sync::{Notify, broadcast};
+
+use crate::journal::WireEvent;
+
+/// The longest a remember waits for the reader to catch up.
+pub const EXTERNAL_WAIT: Duration = Duration::from_millis(250);
+
+/// Most threads tracked at once; the least recently seen go first.
+const MAX_THREADS: usize = 2048;
+/// Most searched handles remembered per thread.
+const MAX_SEARCHED: usize = 256;
+
+/// What a tool call says about where its content came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolOrigin {
+    /// A local tool (files, shell, edits) or one of rein's own.
+    Local,
+    /// The web, a browser, or another MCP server.
+    External,
+    /// Not recognised: counts as external.
+    Unknown,
+}
+
+fn is_rein_namespace(server: &str) -> bool {
+    server == rein_mcp::HUB_SERVER_NAME
+        || server == rein_protocol::legacy::LEGACY_MCP_SERVER_NAME
+}
+
+/// Classifies a tool call by its name (every harness's spelling).
+pub fn classify(tool: &ToolCall) -> ToolOrigin {
+    if tool.is_command == Some(true) {
+        return ToolOrigin::Local;
+    }
+    let name = tool.name.trim();
+    let lower = name.to_ascii_lowercase();
+    // `mcp__server__tool` (Claude, Codex, OpenCode) and `server__tool` (the
+    // hub's own names).
+    let mcp_server = lower
+        .strip_prefix("mcp__")
+        .map(|rest| rest.split("__").next().unwrap_or(""))
+        .or_else(|| lower.split_once("__").map(|(server, _)| server));
+    if let Some(server) = mcp_server {
+        return if is_rein_namespace(server) {
+            ToolOrigin::Local
+        } else {
+            ToolOrigin::External
+        };
+    }
+    // OpenCode names MCP tools `server_tool`.
+    if let Some(rest) = lower.strip_prefix("rein_") {
+        if !rest.is_empty() {
+            return ToolOrigin::Local;
+        }
+    }
+    let compact: String = lower.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    const EXTERNAL: &[&str] = &["websearch", "webfetch", "fetch", "search_web", "browse"];
+    if EXTERNAL.contains(&compact.as_str())
+        || compact.starts_with("web")
+        || compact.starts_with("browser")
+        || compact.starts_with("playwright")
+    {
+        return ToolOrigin::External;
+    }
+    const LOCAL: &[&str] = &[
+        "bash",
+        "shell",
+        "command",
+        "commandexecution",
+        "read",
+        "readfile",
+        "write",
+        "writefile",
+        "edit",
+        "multiedit",
+        "applypatch",
+        "patch",
+        "glob",
+        "grep",
+        "ls",
+        "list",
+        "search",
+        "find",
+        "task",
+        "agent",
+        "todowrite",
+        "todoread",
+        "todo",
+        "notebookread",
+        "notebookedit",
+        "exitplanmode",
+        "imageview",
+        "viewimage",
+        "think",
+        "killshell",
+        "bashoutput",
+        "monitor",
+        "skill",
+        "toolsearch",
+        "askuserquestion",
+    ];
+    if LOCAL.contains(&compact.as_str()) {
+        ToolOrigin::Local
+    } else {
+        ToolOrigin::Unknown
+    }
+}
+
+fn is_remember_call(tool: &ToolCall) -> bool {
+    tool.name.to_ascii_lowercase().ends_with("memory_remember")
+}
+
+#[derive(Default)]
+struct ThreadTrack {
+    /// The turn this track describes.
+    turn: Option<TurnId>,
+    /// The reader saw the turn start, so it saw every tool in it.
+    complete: bool,
+    /// The turn ended.
+    finished: bool,
+    /// A tool in the turn read external content (or could not be classified).
+    external: bool,
+    /// Remember calls the harness reported in this turn, by tool-call id.
+    remember_calls: Vec<String>,
+    /// How many of them a request has already matched.
+    claimed: usize,
+    /// Handles `memory_search` returned to this thread.
+    searched: HashMap<String, MemoryId>,
+    /// Searched notes cited in this turn's assistant text.
+    cited: HashSet<MemoryId>,
+    /// When the reader last touched this thread, for eviction.
+    seen: u64,
+}
+
+#[derive(Default)]
+struct State {
+    threads: HashMap<ThreadId, ThreadTrack>,
+    clock: u64,
+}
+
+impl State {
+    fn track(&mut self, thread: &ThreadId) -> &mut ThreadTrack {
+        self.clock += 1;
+        let clock = self.clock;
+        if !self.threads.contains_key(thread) && self.threads.len() >= MAX_THREADS {
+            if let Some(oldest) = self
+                .threads
+                .iter()
+                .min_by_key(|(_, track)| track.seen)
+                .map(|(id, _)| id.clone())
+            {
+                self.threads.remove(&oldest);
+            }
+        }
+        let track = self.threads.entry(thread.clone()).or_default();
+        track.seen = clock;
+        track
+    }
+}
+
+/// Follows the event stream for the gate and for citations.
+#[derive(Default)]
+pub struct TurnReader {
+    state: Mutex<State>,
+    progressed: Notify,
+}
+
+impl TurnReader {
+    /// A reader that has seen nothing.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Follows `events` until the sender closes. Cited notes are marked used
+    /// in `store` when their turn completes.
+    pub async fn run(self: Arc<Self>, mut events: broadcast::Receiver<WireEvent>, store: MemoryStore) {
+        loop {
+            match events.recv().await {
+                Ok(wire) => {
+                    if let Some(cited) = self.observe(&wire.thread_id, &wire.event) {
+                        let _ = store.touch_used(&cited).await;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => self.lost_events(),
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    }
+
+    /// Events were dropped: no turn in progress is known to be clean.
+    pub fn lost_events(&self) {
+        let mut state = self.lock();
+        for track in state.threads.values_mut() {
+            track.complete = false;
+        }
+        drop(state);
+        self.progressed.notify_waiters();
+    }
+
+    /// Takes one event. Returns the notes cited in a turn that just ended.
+    pub fn observe(&self, thread: &ThreadId, event: &Event) -> Option<Vec<MemoryId>> {
+        let mut state = self.lock();
+        let mut done = None;
+        match event {
+            Event::TurnStarted { turn_id, .. } => {
+                let track = state.track(thread);
+                track.turn = Some(turn_id.clone());
+                track.complete = true;
+                track.finished = false;
+                track.external = false;
+                track.remember_calls.clear();
+                track.claimed = 0;
+                track.cited.clear();
+            }
+            Event::ToolCall {
+                turn_id, tool_call, ..
+            } => {
+                let track = state.track(thread);
+                if track.turn.as_ref() != Some(turn_id) {
+                    // A turn that started before the reader did.
+                    track.turn = Some(turn_id.clone());
+                    track.complete = false;
+                    track.finished = false;
+                    track.external = false;
+                    track.remember_calls.clear();
+                    track.claimed = 0;
+                    track.cited.clear();
+                }
+                if is_remember_call(tool_call) {
+                    if !track.remember_calls.contains(&tool_call.tool_call_id) {
+                        track.remember_calls.push(tool_call.tool_call_id.clone());
+                    }
+                } else if classify(tool_call) != ToolOrigin::Local {
+                    track.external = true;
+                }
+            }
+            Event::ItemCompleted {
+                turn_id,
+                item:
+                    Item::Message {
+                        role: MessageRole::Assistant,
+                        text,
+                        ..
+                    },
+                ..
+            } => {
+                let track = state.track(thread);
+                if track.turn.as_ref() == Some(turn_id) && !track.searched.is_empty() {
+                    let cited = rein_memory::handles::cited(
+                        text,
+                        track.searched.keys().map(String::as_str),
+                    );
+                    for handle in cited {
+                        if let Some(id) = track.searched.get(&handle).cloned() {
+                            track.cited.insert(id);
+                        }
+                    }
+                }
+            }
+            Event::TurnCompleted { turn_id, .. } => {
+                let track = state.track(thread);
+                if track.turn.as_ref() == Some(turn_id) {
+                    track.finished = true;
+                    if !track.cited.is_empty() {
+                        let mut cited: Vec<MemoryId> = track.cited.drain().collect();
+                        cited.sort();
+                        done = Some(cited);
+                    }
+                }
+            }
+            _ => return None,
+        }
+        drop(state);
+        self.progressed.notify_waiters();
+        done
+    }
+
+    /// Remembers the handles `memory_search` returned to `thread`.
+    pub fn note_searched(&self, thread: &ThreadId, handles: impl IntoIterator<Item = (String, MemoryId)>) {
+        let mut state = self.lock();
+        let track = state.track(thread);
+        for (handle, id) in handles {
+            if track.searched.len() >= MAX_SEARCHED && !track.searched.contains_key(&handle) {
+                if let Some(first) = track.searched.keys().next().cloned() {
+                    track.searched.remove(&first);
+                }
+            }
+            track.searched.insert(handle, id);
+        }
+    }
+
+    /// Whether `turn` of `thread` touched external content so far, waiting
+    /// at most `wait` for the reader to catch up to the request (see the
+    /// module docs). `None` is a request outside any turn: nothing to read.
+    pub async fn external(&self, thread: &ThreadId, turn: Option<&TurnId>, wait: Duration) -> bool {
+        let Some(turn) = turn else {
+            return false;
+        };
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let notified = self.progressed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = self.lock();
+                if let Some(track) = state.threads.get_mut(thread)
+                    && track.turn.as_ref() == Some(turn)
+                {
+                    let caught_up = if track.claimed < track.remember_calls.len() {
+                        track.claimed += 1;
+                        true
+                    } else {
+                        track.finished
+                    };
+                    if caught_up {
+                        return !track.complete || track.external;
+                    }
+                }
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                // Fail closed: the reader did not catch up in time.
+                return true;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use rein_protocol::ToolCallStatus;
+
+    fn tool(id: &str, name: &str) -> ToolCall {
+        ToolCall {
+            tool_call_id: id.into(),
+            name: name.into(),
+            status: ToolCallStatus::Running,
+            summary: String::new(),
+            input: None,
+            is_command: None,
+            output: None,
+            started_at: Utc::now(),
+            completed_at: None,
+            stats: None,
+            mcp_app: None,
+        }
+    }
+
+    fn call(thread: &ThreadId, turn: &TurnId, tool: ToolCall) -> Event {
+        Event::ToolCall {
+            thread_id: thread.clone(),
+            turn_id: turn.clone(),
+            tool_call: tool,
+        }
+    }
+
+    fn started(thread: &ThreadId, turn: &TurnId) -> Event {
+        Event::TurnStarted {
+            thread_id: thread.clone(),
+            turn_id: turn.clone(),
+            started_at: Utc::now(),
+            harness: None,
+        }
+    }
+
+    #[test]
+    fn tools_are_classified_across_harness_spellings() {
+        for name in ["WebFetch", "WebSearch", "web_search", "webfetch", "browser_navigate"] {
+            assert_eq!(classify(&tool("t", name)), ToolOrigin::External, "{name}");
+        }
+        for name in ["mcp__github__create_issue", "github__list", "mcp__context7__docs"] {
+            assert_eq!(classify(&tool("t", name)), ToolOrigin::External, "{name}");
+        }
+        for name in [
+            "Bash",
+            "Read",
+            "Edit",
+            "apply_patch",
+            "command",
+            "mcp__rein__memory_search",
+            "rein__thread_list",
+            "rein_memory_get",
+        ] {
+            assert_eq!(classify(&tool("t", name)), ToolOrigin::Local, "{name}");
+        }
+        assert_eq!(classify(&tool("t", "Frobnicate")), ToolOrigin::Unknown);
+    }
+
+    #[tokio::test]
+    async fn a_web_fetch_journaled_after_the_request_arrives_still_counts() {
+        let reader = Arc::new(TurnReader::new());
+        let thread = ThreadId::new("th_a");
+        let turn = TurnId::new("tu_1");
+        reader.observe(&thread, &started(&thread, &turn));
+        let waiting = {
+            let reader = Arc::clone(&reader);
+            let (thread, turn) = (thread.clone(), turn.clone());
+            tokio::spawn(async move { reader.external(&thread, Some(&turn), EXTERNAL_WAIT).await })
+        };
+        tokio::task::yield_now().await;
+        reader.observe(&thread, &call(&thread, &turn, tool("t1", "WebFetch")));
+        reader.observe(
+            &thread,
+            &call(&thread, &turn, tool("t2", "mcp__rein__memory_remember")),
+        );
+        assert!(waiting.await.unwrap(), "the WebFetch before the call counts");
+    }
+
+    #[tokio::test]
+    async fn a_clean_turn_is_not_external_once_the_reader_saw_the_call() {
+        let reader = TurnReader::new();
+        let thread = ThreadId::new("th_b");
+        let turn = TurnId::new("tu_1");
+        reader.observe(&thread, &started(&thread, &turn));
+        reader.observe(&thread, &call(&thread, &turn, tool("t1", "Read")));
+        reader.observe(
+            &thread,
+            &call(&thread, &turn, tool("t2", "mcp__rein__memory_remember")),
+        );
+        assert!(!reader.external(&thread, Some(&turn), EXTERNAL_WAIT).await);
+    }
+
+    #[tokio::test]
+    async fn a_reader_that_never_catches_up_counts_as_external() {
+        let reader = TurnReader::new();
+        let thread = ThreadId::new("th_c");
+        let turn = TurnId::new("tu_1");
+        reader.observe(&thread, &started(&thread, &turn));
+        let started_at = std::time::Instant::now();
+        assert!(reader.external(&thread, Some(&turn), Duration::from_millis(40)).await);
+        assert!(started_at.elapsed() >= Duration::from_millis(40));
+        // A turn the reader never saw start is not known to be clean.
+        let unseen = TurnId::new("tu_unseen");
+        reader.observe(&thread, &call(&thread, &unseen, tool("t9", "Read")));
+        reader.observe(
+            &thread,
+            &call(&thread, &unseen, tool("t10", "rein__memory_remember")),
+        );
+        assert!(reader.external(&thread, Some(&unseen), EXTERNAL_WAIT).await);
+        // Outside any turn there is nothing to read.
+        assert!(!reader.external(&thread, None, EXTERNAL_WAIT).await);
+    }
+
+    #[test]
+    fn only_searched_handles_cited_in_assistant_text_count() {
+        let reader = TurnReader::new();
+        let thread = ThreadId::new("th_d");
+        let turn = TurnId::new("tu_1");
+        let searched = MemoryId::new("mem_searched");
+        let injected = MemoryId::new("mem_injected");
+        let searched_handle = rein_memory::handles::handle(&searched);
+        let injected_handle = rein_memory::handles::handle(&injected);
+        reader.observe(&thread, &started(&thread, &turn));
+        reader.note_searched(&thread, [(searched_handle.clone(), searched.clone())]);
+        reader.observe(
+            &thread,
+            &Event::ItemCompleted {
+                thread_id: thread.clone(),
+                turn_id: turn.clone(),
+                item: Item::Message {
+                    item_id: "i1".into(),
+                    role: MessageRole::Assistant,
+                    text: format!("Per {searched_handle} and {injected_handle}, use make check."),
+                    attachments: Vec::new(),
+                },
+                at: None,
+            },
+        );
+        let done = reader.observe(
+            &thread,
+            &Event::TurnCompleted {
+                thread_id: thread.clone(),
+                turn_id: turn.clone(),
+                usage: Default::default(),
+                status: rein_protocol::TurnStatus::Completed,
+                changes: None,
+                goal_continues: false,
+            },
+        );
+        assert_eq!(done, Some(vec![searched]));
+    }
+}

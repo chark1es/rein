@@ -303,10 +303,7 @@ mod tests {
 
     use rein_memory::store::{Actor, NewMemory};
     use rein_memory::{Access, MemoryStore};
-    use rein_protocol::{
-        MemoryCategory, MemoryFilter, MemoryOrigin, MemoryScopeKind, MemoryStatus,
-        MemoryVerification,
-    };
+    use rein_protocol::{MemoryFilter, MemoryKind, MemoryOrigin, MemoryScopeKind, MemoryStatus};
 
     use super::*;
 
@@ -331,7 +328,7 @@ mod tests {
 
     fn note(key: &str, title: &str) -> NewMemory {
         NewMemory {
-            category: MemoryCategory::Project,
+            kind: Some(MemoryKind::Fact),
             scope_kind: MemoryScopeKind::Project,
             scope_id: key.to_owned(),
             title: title.to_owned(),
@@ -340,10 +337,11 @@ mod tests {
             tags: Vec::new(),
             origin: MemoryOrigin::UserAuthored,
             status: MemoryStatus::Active,
-            verification: MemoryVerification::UserStated,
-            importance: 3,
-            priority: 0,
             pinned: false,
+            accepted: true,
+            local_only: false,
+            external_ctx: false,
+            origin_model: None,
             proposal: None,
             source_harness: None,
             source_thread_id: None,
