@@ -15473,6 +15473,71 @@ against the desktop's 3.5 s quit budget. T3 Code fixed the same classes in #3710
 - Login shells read `.bash_profile`/`.zprofile` on every open, which is slower but matches
   Terminal.app.
 
+## ADR-209: File watches send batches with a rescan flag; searches stop when nobody listens; every store shares bounded SQLite settings
+
+**Status:** Accepted (2026-12-19).
+
+### Context
+
+A watched workspace sent one `fs_changed` frame per change to every watching connection, phone and
+relay included. A branch switch or a build into a folder that is not skipped (`dist/`, `.venv/`)
+produced thousands of frames. When the daemon's 1,024-slot channel overflowed, the connection
+skipped what it missed and never told the client, so an open editor tab could stay stale. On
+Linux, setting up a watch walked the whole tree adding inotify watches while holding the lock every
+other watch and every dropped lease needed. A workspace search had no cancel: it noticed a gone
+listener only when a full batch of 50 was ready, collected every match of a file before checking
+the cap, and read files of any size. Separately, the SQLite stores other than the journal kept
+their write-ahead logs at peak size, waited for the disk on every commit, and none synced
+checkpoints with `F_FULLFSYNC` on macOS, so ADR-124's "a power cut never corrupts the file" did not
+hold there. t3code fixed the same classes (#37060, #24267, #47311, #52888, #13684, #31804, #19304,
+#18471).
+
+### Decision
+
+1. **Batched watches.** `FsWatch` takes `batch: true`. Such a watch's forwarder waits for a change,
+   gathers for 100 ms and sends one `fs_changed_batch { workspace, changes, rescan, at }`: each path
+   once, with its last change (a write after a creation or rename keeps the creation or rename), at
+   most 1,000 paths. A lagged receiver, or a batch past 1,000 paths, sets `rescan`: the client
+   re-reads every open file and the preview reloads. An older daemon ignores `batch` and keeps
+   sending `fs_changed`; the UI reads both (`workspaceChanges`). A watch without `batch` (an older
+   client) gets `fs_changed` as before.
+2. **Watch setup outside the lock.** The first lease for a root inserts a placeholder, adds the
+   watches without the map lock, then attaches the watcher. Another watch of the same root counts a
+   lease on the placeholder and waits, outside the lock, for the setup's outcome; if the setup
+   fails, that watch fails too rather than being acknowledged with no watcher behind it. Leases
+   count on an entry's generation, so a lease taken on a placeholder whose setup failed never
+   releases a later watcher of the same root.
+3. **Ignored folders on Linux.** Directories to watch are chosen with the same ignore rules as the
+   file tree and search (`.gitignore`, `.git/info/exclude`, global excludes) besides the fixed
+   `.git`, `node_modules` and Cargo `target`. A directory that appears later is watched only if its
+   parent's listing, under the same rules, includes it.
+4. **Searches stop.** The search worker checks for a closed receiver before each walk entry. Each
+   connection keeps its searches' forwarding tasks: `FsSearchCancel { search_id }` (sent only when
+   hello reports `fs_search_cancel`) and the connection's close abort them, which drops the
+   receiver. The IDE cancels its search on a new search, a workspace change, closing the search
+   panel and unmount, including a search whose start is still in flight. Files over
+   8 MiB are skipped, the searcher's line buffer is capped at 2 MiB, and a file stops being read one
+   match past the remaining cap.
+5. **One set of store settings.** Every file-backed SQLite store builds its options with
+   `rein_core::wal_store_options`: WAL, `synchronous=NORMAL`, `checkpoint_fullfsync=ON` (macOS
+   syncs checkpoints with `F_FULLFSYNC`; others ignore it; ordinary commits stay cheap, `fullfsync`
+   stays off) and `journal_size_limit` 128 MiB. Each store runs `PRAGMA optimize=0x10002` after
+   opening (`rein_core::optimize_sqlite_on_open`, after its migrations), and the journal runs
+   `PRAGMA optimize` every six hours. File writes outside SQLite keep ADR-223's flush-and-rename
+   without `F_FULLFSYNC`: an attachment's staged copy is flushed before it moves into place and its
+   folder after, and a blob file whose length is wrong counts as missing and is replaced.
+
+### Consequences
+
+- A branch switch costs a phone a few frames instead of thousands; a client that missed changes
+  re-reads what it shows instead of staying stale.
+- On Linux a file inside a git-ignored folder (a build's `dist/index.html` in the HTML preview) is
+  no longer live-reloaded; reload it by hand. macOS and Windows still watch everything below the
+  root.
+- A checkpoint on macOS takes longer (tens of milliseconds); checkpoints are rare.
+- A power cut can still lose the last commits of any store (as ADR-124 says for the journal), never
+  corrupt it.
+
 ## ADR-213: Antigravity turns are checked against agy's own conversation log
 
 **Status:** Accepted (2026-12-19). Completes ADR-199 point 3. Ports t3code #53141 (with #33596,

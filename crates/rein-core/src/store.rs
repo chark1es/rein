@@ -20,7 +20,10 @@ use crate::lifecycle::ThreadEvent;
 
 mod sqlite;
 
-pub use sqlite::SqliteEventStore;
+pub use sqlite::{
+    JOURNAL_SIZE_LIMIT_BYTES, SqliteEventStore, WAL_STORE_PRAGMAS, optimize_sqlite,
+    optimize_sqlite_on_open, read_pragma, wal_store_options,
+};
 
 /// One event as stored, with its assigned sequence and append time.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

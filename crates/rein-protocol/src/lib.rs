@@ -118,10 +118,10 @@ pub use devices::{
 };
 pub use forge::*;
 pub use fs::{
-    DiffAgainst, DiffBaseline, FileEntry, FileEntryKind, FsBranchList, FsChangeKind, FsCreateKind,
-    FsDeleteResult, FsDiff, FsDiffCommit, FsDiffCommitList, FsDiffFile, FsDiffFiles, FsFileContent,
-    FsListing, FsOmitted, FsSearchBatch, FsSearchMatch, FsTurnChanges, FsTurnFile, FsWriteConflict,
-    FsWriteResult, GitFileStatus,
+    DiffAgainst, DiffBaseline, FileEntry, FileEntryKind, FsBranchList, FsChange, FsChangeKind,
+    FsCreateKind, FsDeleteResult, FsDiff, FsDiffCommit, FsDiffCommitList, FsDiffFile, FsDiffFiles,
+    FsFileContent, FsListing, FsOmitted, FsSearchBatch, FsSearchMatch, FsTurnChanges, FsTurnFile,
+    FsWriteConflict, FsWriteResult, GitFileStatus,
 };
 pub use git_actions::{
     GitChangeSet, GitCommitResult, GitOperation, GitPrCandidate, GitPushResult, GitPushTarget,

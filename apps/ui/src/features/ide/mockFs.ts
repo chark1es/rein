@@ -499,6 +499,7 @@ export class MockFs {
         return true;
       }
       case "fs_unwatch":
+      case "fs_search_cancel":
         hooks.ok({ type: "ack" });
         return true;
       case "fs_diff": {

@@ -62,10 +62,14 @@ RUN for dir in crates/*; do \
               target/release/deps/rein_connect* target/release/deps/librein_* \
               target/release/.fingerprint/rein-* \
               target/release/incremental \
-              crates/rein-protocol/src crates/rein-skills/src crates/rein-connect/src
+              crates/rein-protocol/src crates/rein-core/src crates/rein-skills/src \
+              crates/rein-connect/src
 
-# Copy only the workspace crates rein-connect compiles (protocol, skills, connect).
+# Copy only the workspace crates rein-connect compiles (protocol, core, skills,
+# connect). rein-skills uses rein-core's SQLite store settings, so a crate left
+# as a stub here fails the final build with "cannot find function".
 COPY crates/rein-protocol ./crates/rein-protocol
+COPY crates/rein-core ./crates/rein-core
 COPY crates/rein-skills ./crates/rein-skills
 COPY crates/rein-connect ./crates/rein-connect
 

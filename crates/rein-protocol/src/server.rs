@@ -546,6 +546,12 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         guarded_revert: bool,
+        /// Whether the daemon answers `FsSearchCancel` (ADR-209). An older
+        /// daemon omits it: it cannot parse the request, so a client does not
+        /// send it there.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        fs_search_cancel: bool,
         /// The daemon answers [`crate::ClientRequest::Ping`] ahead of
         /// running requests (ADR-204). An older daemon omits it, and a
         /// client keeps probing with `list_hosts`.
@@ -2172,6 +2178,23 @@ pub enum Event {
         /// When the daemon observed it.
         at: DateTime<Utc>,
     },
+    /// Watched paths that changed on disk, gathered over about 100 ms, one
+    /// entry per path (ADR-209). Sent instead of [`Event::FsChanged`] to a
+    /// watch that asked for `batch`.
+    ///
+    /// Transient like [`Event::FsChanged`].
+    FsChangedBatch {
+        /// Canonical workspace root.
+        workspace: String,
+        /// The changed paths, each with its last change.
+        changes: Vec<crate::fs::FsChange>,
+        /// Some changes were lost (the daemon fell behind a burst): the
+        /// client re-reads what it shows from this workspace.
+        #[serde(default)]
+        rescan: bool,
+        /// When the daemon sent the batch.
+        at: DateTime<Utc>,
+    },
     /// One streamed batch of workspace search results.
     ///
     /// Like [`Event::FsChanged`], this is transient and never journaled.
@@ -2563,9 +2586,12 @@ mod tests {
                 appearance,
                 guarded_delete,
                 guarded_revert,
+                fs_search_cancel,
                 ..
             } => {
                 assert_eq!(daemon_machine_id, None);
+                // ... and cannot parse `FsSearchCancel` (ADR-209).
+                assert!(!fs_search_cancel);
                 // ... and ignores a delete's `base_etag` (ADR-222).
                 assert!(!guarded_delete);
                 assert!(!guarded_revert);

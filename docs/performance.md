@@ -108,6 +108,14 @@ otherwise load it lazily (see below).
   and does not wait for the disk on every commit; a thread row and its summary are written only
   when they change; and summaries a newer one replaced are compacted (ADR-124). The tick checks a
   settled, idle thread every 4 seconds instead of four times a second.
+- **Storage and file work stay bounded (ADR-209).** Every SQLite store shares one set of settings
+  (`rein_core::wal_store_options`): write-ahead log, no disk wait per commit, the log cut back to
+  128 MB after a checkpoint, and `checkpoint_fullfsync` so a checkpoint really reaches a Mac's
+  disk; each store refreshes its planner statistics on open, and the journal every six hours.
+  Attachment range reads read only their bytes on the blocking pool. A workspace search stops at
+  the next file once nobody listens (cancelled, replaced, or its connection closed), skips files
+  over 8 MB and stops reading a file at the result cap. File watches send one batch per ~100 ms
+  per connection, each path once, at most 1,000 paths, with `rescan` when changes were lost.
 
 ## Keeping the startup bundle small
 

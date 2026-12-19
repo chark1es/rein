@@ -14,6 +14,11 @@ import type { ReinClient } from "./client";
  * therefore kept here, independent of any client instance, and every held
  * watch is re-sent on the connection that replaces the old one. Live reload
  * keeps working without a manual reload.
+ *
+ * Watches ask for batches (ADR-209): a newer daemon sends `fs_changed_batch`
+ * events, about 100 ms of changes each with every path once, and an older one
+ * ignores the flag and keeps sending `fs_changed`. Read either with
+ * `workspaceChanges` (`./fsChanges`).
  */
 
 type WatchClient = Pick<ReinClient, "request" | "onReady">;
@@ -44,7 +49,13 @@ function keyOf(host: string, workspace: string): string {
 function sendWatch(client: WatchClient, watch: Watch): void {
   sentOnThisClient.add(keyOf(watch.host, watch.workspace));
   void client
-    .request({ type: "fs_watch", host: watch.host, workspace: watch.workspace, paths: [] })
+    .request({
+      type: "fs_watch",
+      host: watch.host,
+      workspace: watch.workspace,
+      paths: [],
+      batch: true,
+    })
     .catch(() => undefined);
 }
 

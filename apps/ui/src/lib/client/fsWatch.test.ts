@@ -66,7 +66,7 @@ describe("workspace watch refcount", () => {
     const ide = retainWorkspaceWatch("host_1", "/work");
     const preview = retainWorkspaceWatch("host_1", "/work");
     expect(client.requests).toEqual([
-      { type: "fs_watch", host: "host_1", workspace: "/work", paths: [] },
+      { type: "fs_watch", host: "host_1", workspace: "/work", paths: [], batch: true },
     ]);
 
     ide();
@@ -108,7 +108,7 @@ describe("workspace watch refcount", () => {
 
     ready(client, true);
     expect(client.requests).toEqual([
-      { type: "fs_watch", host: "host_1", workspace: "/work", paths: [] },
+      { type: "fs_watch", host: "host_1", workspace: "/work", paths: [], batch: true },
     ]);
 
     release();
@@ -126,7 +126,7 @@ describe("workspace watch refcount", () => {
     // notice counts even though the transport reports no reconnect.
     ready(replacement, false);
     expect(replacement.requests).toEqual([
-      { type: "fs_watch", host: "host_1", workspace: "/work", paths: [] },
+      { type: "fs_watch", host: "host_1", workspace: "/work", paths: [], batch: true },
     ]);
 
     // A late notice on the replaced client must not send anything.
@@ -146,13 +146,13 @@ describe("workspace watch refcount", () => {
     // ready notice. Sending it must not count the earlier watch as sent too.
     const second = retainWorkspaceWatch("host_1", "/other");
     expect(replacement.requests).toEqual([
-      { type: "fs_watch", host: "host_1", workspace: "/other", paths: [] },
+      { type: "fs_watch", host: "host_1", workspace: "/other", paths: [], batch: true },
     ]);
 
     ready(replacement, false);
     expect(replacement.requests).toEqual([
-      { type: "fs_watch", host: "host_1", workspace: "/other", paths: [] },
-      { type: "fs_watch", host: "host_1", workspace: "/work", paths: [] },
+      { type: "fs_watch", host: "host_1", workspace: "/other", paths: [], batch: true },
+      { type: "fs_watch", host: "host_1", workspace: "/work", paths: [], batch: true },
     ]);
 
     // Both are now outstanding on this client; a later ready sends nothing.
@@ -171,7 +171,7 @@ describe("workspace watch refcount", () => {
 
     ready(replacement, false);
     expect(replacement.requests).toEqual([
-      { type: "fs_watch", host: "host_1", workspace: "/work", paths: [] },
+      { type: "fs_watch", host: "host_1", workspace: "/work", paths: [], batch: true },
     ]);
 
     ide();

@@ -10,6 +10,7 @@ description = "Cross-harness memory store: SQLite + FTS5, ranking, budgets, rend
 [dependencies]
 blake3.workspace = true
 chrono.workspace = true
+rein-core.workspace = true
 rein-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true

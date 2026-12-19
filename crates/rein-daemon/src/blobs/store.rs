@@ -17,6 +17,7 @@
 //! been committed but not yet attached from being swept between two requests.
 
 use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,7 +29,7 @@ use rein_protocol::{
     Attachment, AttachmentId, BlobDownload, BlobInfo, BlobRange, ProtoError, ProtoErrorCode,
     ThreadId, UploadState, UploadTicket,
 };
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 
 use super::upload::AppendError;
@@ -261,10 +262,11 @@ impl BlobStore {
         create_private_dir(&root.join("pending"))?;
         create_private_dir(&attachments_root)?;
 
-        let options = SqliteConnectOptions::new()
-            .filename(root.join("meta.db"))
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal);
+        let options = rein_core::wal_store_options(
+            SqliteConnectOptions::new()
+                .filename(root.join("meta.db"))
+                .create_if_missing(true),
+        );
         let pool = SqlitePoolOptions::new()
             .max_connections(4)
             .connect_with(options)
@@ -280,6 +282,7 @@ impl BlobStore {
             next_stream: AtomicU32::new(1),
         };
         store.ensure_schema().await?;
+        rein_core::optimize_sqlite_on_open(&store.pool).await;
         Ok(store)
     }
 
@@ -603,27 +606,16 @@ impl BlobStore {
             });
         }
 
-        let bytes = std::fs::read(&snapshot.path)?;
-        let digest = blake3::hash(&bytes).to_hex().to_string();
-        if digest != declared_blake3 {
-            return Err(BlobError::HashMismatch);
-        }
-        let id = AttachmentId::new(digest);
-        let mime = sniff_mime(&bytes, snapshot.mime_hint.as_deref(), &snapshot.name)?;
-
-        let blob_path = self.blob_path(&id);
-        if !blob_path.exists() {
-            if let Some(parent) = blob_path.parent() {
-                create_private_dir(parent)?;
-            }
-            std::fs::write(&blob_path, &bytes)?;
-        }
-
-        let has_thumbnail = if mime.starts_with("image/") {
-            write_thumbnail(&blob_path, &bytes)
-        } else {
-            false
-        };
+        // Hashing, sniffing and copying read the file in pieces on the
+        // blocking pool, so a large upload neither sits whole in memory nor
+        // holds an async worker (t3code #52888).
+        let blob_root = self.root.clone();
+        let declared = declared_blake3.to_owned();
+        let placing = snapshot.clone();
+        let (id, mime, has_thumbnail) =
+            tokio::task::spawn_blocking(move || place_upload(&blob_root, &placing, &declared))
+                .await
+                .map_err(|error| BlobError::Io(std::io::Error::other(error)))??;
 
         let created_at = Utc::now();
         sqlx::query(
@@ -780,20 +772,18 @@ impl BlobStore {
         } else {
             self.blob_path(id)
         };
-        let bytes = std::fs::read(&path)?;
         let offset = range.map(|range| range.offset).unwrap_or(0);
-        if offset > bytes.len() as u64 {
-            return Err(BlobError::NotFound(format!(
-                "byte offset {offset} in {}",
-                id.as_str()
-            )));
-        }
-        let start = offset as usize;
-        let end = match range.and_then(|range| range.length) {
-            Some(length) => start.saturating_add(length as usize).min(bytes.len()),
-            None => bytes.len(),
-        };
-        let slice = bytes[start..end].to_vec();
+        let length = range.and_then(|range| range.length);
+        // Only the asked-for bytes are read, on the blocking pool: the UI's
+        // one-byte existence probe used to read the whole blob (up to the
+        // 50 MB cap) on an async worker.
+        let slice = tokio::task::spawn_blocking(move || {
+            let mut file = std::fs::File::open(&path)?;
+            read_range(&mut file, offset, length)
+        })
+        .await
+        .map_err(|error| BlobError::Io(std::io::Error::other(error)))??
+        .ok_or_else(|| BlobError::NotFound(format!("byte offset {offset} in {}", id.as_str())))?;
         let stream_id = self.next_stream.fetch_add(1, Ordering::SeqCst);
         Ok((
             BlobDownload {
@@ -956,9 +946,7 @@ impl BlobStore {
     }
 
     fn blob_path(&self, id: &AttachmentId) -> PathBuf {
-        let value = id.as_str();
-        let (prefix, rest) = value.split_at(2);
-        self.root.join(prefix).join(rest)
+        blob_path_in(&self.root, id)
     }
 
     fn thumbnail_path(&self, id: &AttachmentId) -> PathBuf {
@@ -1274,6 +1262,7 @@ pub fn spawn_gc(store: &Arc<BlobStore>, interval: Duration) -> tokio::task::Join
     })
 }
 
+#[derive(Clone)]
 struct Snapshot {
     path: PathBuf,
     name: String,
@@ -1298,6 +1287,14 @@ fn row_to_info(row: &sqlx::sqlite::SqliteRow) -> Result<BlobInfo, BlobError> {
         created_at,
         has_thumbnail: has_thumbnail != 0,
     })
+}
+
+/// Where blob `id` lives under the store's `root`: sharded by its first two
+/// hex characters.
+fn blob_path_in(root: &Path, id: &AttachmentId) -> PathBuf {
+    let value = id.as_str();
+    let (prefix, rest) = value.split_at(2);
+    root.join(prefix).join(rest)
 }
 
 fn new_upload_id() -> String {
@@ -1359,6 +1356,108 @@ fn truncate_name(name: &str, max: usize) -> String {
     let stem: String = name.chars().take(keep).collect();
     let stem = stem.trim_end_matches(['.', ' ']);
     format!("{stem}{extension}")
+}
+
+/// How much of an upload's beginning the type sniffer sees. Signatures sit
+/// in the first few hundred bytes; office files are zip archives whose
+/// telling entry names come a little later, so this leaves room.
+const SNIFF_BYTES: u64 = 256 * 1024;
+
+/// Reads `length` bytes (or the rest) from `offset`, reading nothing else.
+/// `None` when `offset` is past the end.
+fn read_range<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    length: Option<u64>,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let size = reader.seek(SeekFrom::End(0))?;
+    if offset > size {
+        return Ok(None);
+    }
+    let available = size - offset;
+    let wanted = length.map_or(available, |length| length.min(available));
+    reader.seek(SeekFrom::Start(offset))?;
+    let mut bytes = Vec::with_capacity(usize::try_from(wanted).unwrap_or(0));
+    reader.take(wanted).read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+/// The BLAKE3 hash of everything `reader` holds, and its first `head` bytes,
+/// read in pieces.
+fn hash_with_head<R: Read>(reader: R, head: u64) -> std::io::Result<(String, Vec<u8>)> {
+    let mut hasher = blake3::Hasher::new();
+    let mut reader = std::io::BufReader::new(reader);
+    let mut start = Vec::new();
+    (&mut reader).take(head).read_to_end(&mut start)?;
+    hasher.update(&start);
+    hasher.update_reader(reader)?;
+    Ok((hasher.finalize().to_hex().to_string(), start))
+}
+
+/// Checks a finished upload against its declared hash and puts its bytes in
+/// the store, returning the blob's id, type and whether it has a thumbnail.
+///
+/// Runs on the blocking pool. The pending file stays until the commit is
+/// recorded, so a commit that fails after this can be retried; the copy is
+/// written in `pending/`, flushed to disk and moved into place, and the move
+/// is flushed too (ADR-223), so a blob file is never half written. A blob
+/// file of the wrong length (left by a crash before that rule) counts as
+/// missing and is replaced, so later uploads of the same bytes repair it
+/// instead of reusing it.
+fn place_upload(
+    root: &Path,
+    snapshot: &Snapshot,
+    declared_blake3: &str,
+) -> Result<(AttachmentId, String, bool), BlobError> {
+    let source = std::fs::File::open(&snapshot.path)?;
+    let length = source.metadata()?.len();
+    let (digest, head) = hash_with_head(source, SNIFF_BYTES)?;
+    if digest != declared_blake3 {
+        return Err(BlobError::HashMismatch);
+    }
+    let id = AttachmentId::new(digest);
+    let mime = sniff_mime(&head, snapshot.mime_hint.as_deref(), &snapshot.name)?;
+
+    let blob_path = blob_path_in(root, &id);
+    let intact = std::fs::metadata(&blob_path).is_ok_and(|meta| meta.len() == length);
+    if !intact {
+        let parent = blob_path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("a blob path has no folder"))?;
+        create_private_dir(parent)?;
+        // Staged in `pending/` (same disk), whose sweep removes what a crash
+        // leaves behind.
+        let staged = root
+            .join("pending")
+            .join(format!("{}.place.part", new_upload_id()));
+        let placed = std::fs::copy(&snapshot.path, &staged)
+            .and_then(|_| std::fs::File::open(&staged)?.sync_all())
+            .and_then(|()| std::fs::rename(&staged, &blob_path));
+        if let Err(error) = placed {
+            let _ = std::fs::remove_file(&staged);
+            return Err(error.into());
+        }
+        sync_dir(parent)?;
+    }
+
+    // An image is decoded whole for its thumbnail anyway.
+    let has_thumbnail = mime.starts_with("image/")
+        && std::fs::read(&blob_path)
+            .map(|bytes| write_thumbnail(&blob_path, &bytes))
+            .unwrap_or(false);
+    Ok((id, mime, has_thumbnail))
+}
+
+/// Makes a folder's own entries durable (a rename into it).
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// Makes a folder's own entries durable where the platform supports it.
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn sniff_mime(bytes: &[u8], hint: Option<&str>, name: &str) -> Result<String, BlobError> {
@@ -1430,6 +1529,26 @@ fn create_private_dir(path: &Path) -> Result<(), BlobError> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn the_file_store_bounds_its_log_and_syncs_checkpoints_fully() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlobStore::open(
+            dir.path().join("blobs"),
+            dir.path().join("attachments"),
+            1024,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        for (name, value) in rein_core::WAL_STORE_PRAGMAS {
+            let found = rein_core::read_pragma(&store.pool, name).await.unwrap();
+            assert_eq!(
+                found, value,
+                "{name}: WAL, NORMAL, full checkpoint syncs, a capped log"
+            );
+        }
+    }
+
     #[test]
     fn names_cannot_escape_their_directory() {
         assert_eq!(sanitize_name("../../etc/passwd").unwrap(), "passwd");
@@ -1471,6 +1590,193 @@ mod tests {
             sniff_mime(b"not an image", None, "x.png"),
             Err(BlobError::InvalidImage)
         ));
+    }
+
+    /// A reader that counts the bytes it hands out.
+    struct Counting<R> {
+        inner: R,
+        read: u64,
+    }
+
+    impl<R: Read> Read for Counting<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let count = self.inner.read(buf)?;
+            self.read += count as u64;
+            Ok(count)
+        }
+    }
+
+    impl<R: Seek> Seek for Counting<R> {
+        fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(position)
+        }
+    }
+
+    #[test]
+    fn a_range_read_reads_only_the_range() {
+        let blob: Vec<u8> = (0..10 * 1024 * 1024u32).map(|i| i as u8).collect();
+        let mut reader = Counting {
+            inner: std::io::Cursor::new(&blob),
+            read: 0,
+        };
+        let probe = read_range(&mut reader, 0, Some(1)).unwrap().unwrap();
+        assert_eq!(probe, vec![0]);
+        assert_eq!(
+            reader.read, 1,
+            "a one-byte probe reads one byte, not the blob"
+        );
+
+        reader.read = 0;
+        let middle = read_range(&mut reader, 1_000, Some(16)).unwrap().unwrap();
+        assert_eq!(middle, blob[1_000..1_016]);
+        assert_eq!(reader.read, 16);
+
+        let tail = read_range(&mut reader, blob.len() as u64 - 3, Some(100))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tail,
+            blob[blob.len() - 3..],
+            "a length past the end stops at the end"
+        );
+        let rest = read_range(&mut reader, blob.len() as u64 - 2, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rest.len(), 2);
+        assert_eq!(
+            read_range(&mut reader, blob.len() as u64, None).unwrap(),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            read_range(&mut reader, blob.len() as u64 + 1, None).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn an_upload_is_hashed_in_pieces_and_only_its_head_is_kept() {
+        let bytes: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i * 7) as u8).collect();
+        let (digest, head) = hash_with_head(bytes.as_slice(), SNIFF_BYTES).unwrap();
+        assert_eq!(digest, blake3::hash(&bytes).to_hex().to_string());
+        assert_eq!(head, bytes[..SNIFF_BYTES as usize]);
+
+        let small = b"tiny";
+        let (digest, head) = hash_with_head(small.as_slice(), SNIFF_BYTES).unwrap();
+        assert_eq!(digest, blake3::hash(small).to_hex().to_string());
+        assert_eq!(head, small);
+    }
+
+    #[tokio::test]
+    async fn a_committed_upload_serves_ranges_and_leaves_no_staging_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlobStore::open(
+            dir.path().join("blobs"),
+            dir.path().join("attachments"),
+            8 << 20,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        let bytes: Vec<u8> = (0..600_000u32).map(|i| (i % 251) as u8).collect();
+        let upload = store
+            .begin_upload(UploadOwner::Local, "data.bin", bytes.len() as u64, None)
+            .unwrap();
+        for (seq, chunk) in bytes.chunks(UPLOAD_CHUNK_SIZE as usize).enumerate() {
+            store
+                .append_chunk(UploadOwner::Local, upload.stream_id, seq as u64, chunk)
+                .unwrap();
+        }
+        let digest = blake3::hash(&bytes).to_hex().to_string();
+        let info = store
+            .commit_upload(UploadOwner::Local, &upload.upload_id, &digest)
+            .await
+            .unwrap();
+        assert_eq!(info.size, bytes.len() as u64);
+        assert_eq!(std::fs::read(store.blob_path(&info.id)).unwrap(), bytes);
+        let pending: Vec<_> = std::fs::read_dir(dir.path().join("blobs").join("pending"))
+            .unwrap()
+            .collect();
+        assert!(
+            pending.is_empty(),
+            "the upload and its staged copy are gone"
+        );
+
+        let range = BlobRange {
+            offset: 500_000,
+            length: Some(10),
+        };
+        let (download, slice) = store.download(&info.id, Some(range), false).await.unwrap();
+        assert_eq!(slice, bytes[500_000..500_010]);
+        assert_eq!(download.size, 10);
+        assert_eq!(download.offset, 500_000);
+        let past = BlobRange {
+            offset: bytes.len() as u64 + 1,
+            length: Some(1),
+        };
+        assert!(matches!(
+            store.download(&info.id, Some(past), false).await,
+            Err(BlobError::NotFound(_))
+        ));
+
+        let wrong = store
+            .begin_upload(UploadOwner::Local, "other.bin", 3, None)
+            .unwrap();
+        store
+            .append_chunk(UploadOwner::Local, wrong.stream_id, 0, b"xyz")
+            .unwrap();
+        assert!(matches!(
+            store
+                .commit_upload(UploadOwner::Local, &wrong.upload_id, &digest)
+                .await,
+            Err(BlobError::HashMismatch)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_blob_file_of_the_wrong_length_is_replaced_on_the_next_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlobStore::open(
+            dir.path().join("blobs"),
+            dir.path().join("attachments"),
+            8 << 20,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 241) as u8).collect();
+        let digest = blake3::hash(&bytes).to_hex().to_string();
+        let upload_once = |name: &'static str| {
+            let upload = store
+                .begin_upload(UploadOwner::Local, name, bytes.len() as u64, None)
+                .unwrap();
+            for (seq, chunk) in bytes.chunks(UPLOAD_CHUNK_SIZE as usize).enumerate() {
+                store
+                    .append_chunk(UploadOwner::Local, upload.stream_id, seq as u64, chunk)
+                    .unwrap();
+            }
+            upload.upload_id
+        };
+
+        let first = upload_once("a.bin");
+        let info = store
+            .commit_upload(UploadOwner::Local, &first, &digest)
+            .await
+            .unwrap();
+        // What a power cut before the flush rule could leave: a short file at
+        // the content's own path.
+        std::fs::write(store.blob_path(&info.id), &bytes[..1000]).unwrap();
+
+        let second = upload_once("b.bin");
+        let again = store
+            .commit_upload(UploadOwner::Local, &second, &digest)
+            .await
+            .unwrap();
+        assert_eq!(again.id, info.id);
+        assert_eq!(
+            std::fs::read(store.blob_path(&info.id)).unwrap(),
+            bytes,
+            "the damaged copy was replaced, not reused"
+        );
     }
 
     #[test]
