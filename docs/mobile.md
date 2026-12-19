@@ -34,12 +34,12 @@ setup screen in front of it:
   no longer accepts this device"; docs/ux.md, ADR-092).
 - When the app comes back to the foreground, the shell's Tauri `Resumed` window event dispatches
   `rein-app-resumed` into the webview. On Android the event says how long the app was away
-  (`detail.pausedMs`, measured from the `Suspended` event). A short trip, under 10 s (the photo
-  picker, the camera, a permission dialog, the sign-in browser), only gets a cheap request with a
-  3 s deadline, the same as a short page switch. A longer one, or a resume that does not say (iOS,
-  which only sends it after a real trip to the background, and the launch's own), asks the
-  transport to re-dial and race a replacement socket beside each path, then sends the same check
-  (ADR-113, ADR-221).
+  (`detail.pausedMs`, measured from the `Suspended` event on the boot clock, so deep sleep
+  counts). A short trip, under 10 s (the photo picker, the camera, a permission dialog, the
+  sign-in browser), only gets a cheap request with a 3 s deadline, the same as a short page
+  switch. A longer one, or a resume that does not say (iOS, which only sends it after a real trip
+  to the background, and the launch's own), asks the transport to re-dial and race a replacement
+  socket beside each path, then sends the same check (ADR-113, ADR-221).
 - On Android the page keeps running after the app is put away. Once it has been hidden for 30 s
   the app counts as put away: the computer in front probes at the background rate (every 60 s)
   like every other computer, thread changes wait in a bounded queue instead of being folded every

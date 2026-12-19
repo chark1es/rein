@@ -1407,6 +1407,43 @@ describe("every computer at once (ADR-115)", () => {
         vi.useRealTimers();
       }
     });
+
+    it("says so at once on a warm tap for a computer this device does not keep", async () => {
+      const { toast } = await import("sonner");
+      // The same words replace the toast an earlier test raised, so count
+      // what is on screen from a clean slate rather than the history.
+      toast.dismiss();
+      const onScreen = () => toast.getToasts().filter((entry) => "type" in entry);
+      vi.useFakeTimers();
+      store.noteKeptAccountMachines(new Set(["m_laptop", "m_desk"]));
+      try {
+        const route = store.getState().ui.route;
+        store.openLinkedThread({ threadId: "t_x", machineId: "m_elsewhere" });
+        const raised = onScreen();
+        expect(raised).toHaveLength(1);
+        expect(raised[0] && "type" in raised[0] ? raised[0].type : null).toBe("info");
+        expect(store.getState().ui.route).toEqual(route);
+        // Nothing keeps waiting behind the toast.
+        toast.dismiss();
+        vi.advanceTimersByTime(store.LINKED_COMPUTER_WAIT_MS);
+        expect(onScreen()).toHaveLength(0);
+      } finally {
+        store.noteKeptAccountMachines(null);
+        vi.useRealTimers();
+      }
+    });
+
+    it("still waits on a warm tap for a computer this device keeps but has not reached", async () => {
+      store.noteKeptAccountMachines(new Set(["m_laptop", "m_desk", "m_studio"]));
+      try {
+        store.openLinkedThread({ threadId: "t_s", machineId: "m_studio" });
+        await keepStudio();
+        expect(store.getState().focus).toBe(STUDIO);
+        expect(store.getState().ui.route).toEqual({ kind: "thread", threadId: "t_s" });
+      } finally {
+        store.noteKeptAccountMachines(null);
+      }
+    });
   });
 
   /** A third computer, kept in the background with one thread. */

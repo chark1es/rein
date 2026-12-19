@@ -62,9 +62,38 @@ fn app_resumed_script(paused_ms: Option<u128>) -> String {
     )
 }
 
-/// When the Android activity last paused, for the next resume's `pausedMs`.
+/// When the Android activity last paused, in [`boot_time_ms`], for the next
+/// resume's `pausedMs`.
 #[cfg(target_os = "android")]
-static PAUSED_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+static PAUSED_AT: std::sync::Mutex<Option<u128>> = std::sync::Mutex::new(None);
+
+/// Milliseconds since boot, deep sleep included.
+///
+/// `std::time::Instant` is CLOCK_MONOTONIC on Android, which stops while the
+/// phone sleeps, so minutes in a pocket would read as a few seconds and get
+/// only the cheap liveness check. CLOCK_BOOTTIME keeps counting, and unlike
+/// wall time it never jumps when the clock is changed.
+#[cfg(target_os = "android")]
+fn boot_time_ms() -> Option<u128> {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid, writable timespec for the whole call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) } != 0 {
+        return None;
+    }
+    let secs = u128::try_from(now.tv_sec).ok()?;
+    let nanos = u128::try_from(now.tv_nsec).ok()?;
+    Some(secs * 1_000 + nanos / 1_000_000)
+}
+
+/// How long the app was away, or None (a full resume) when either reading is
+/// missing or they run backwards.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn paused_ms_between(paused_at: Option<u128>, now: Option<u128>) -> Option<u128> {
+    now?.checked_sub(paused_at?)
+}
 
 /// Upper bound for a logical secret key.
 const MAX_SECRET_KEY: usize = 256;
@@ -889,16 +918,18 @@ pub fn run() {
         if matches!(event, tauri::WindowEvent::Suspended) {
             *PAUSED_AT
                 .lock()
-                .unwrap_or_else(|poison| poison.into_inner()) = Some(std::time::Instant::now());
+                .unwrap_or_else(|poison| poison.into_inner()) = boot_time_ms();
         }
         if matches!(event, tauri::WindowEvent::Resumed) {
             // Only Android says how long it was away; see `app_resumed_script`.
             #[cfg(target_os = "android")]
-            let paused = PAUSED_AT
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .take()
-                .map(|at| at.elapsed().as_millis());
+            let paused = paused_ms_between(
+                PAUSED_AT
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .take(),
+                boot_time_ms(),
+            );
             #[cfg(not(target_os = "android"))]
             let paused = None;
             if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
@@ -918,7 +949,7 @@ pub fn run() {
 mod tests {
     use super::{
         MAX_GLANCE_SNAPSHOT, MAX_SHARE_TEXT, MAX_SHARE_TITLE, PendingPushLink, PushStatusValue,
-        app_resumed_script, encode_glance, validate_share,
+        app_resumed_script, encode_glance, paused_ms_between, validate_share,
     };
 
     /// What `buildGlance` (apps/ui/src/features/notifications/glance.ts) sends.
@@ -951,6 +982,16 @@ mod tests {
             app_resumed_script(None),
             "window.dispatchEvent(new CustomEvent('rein-app-resumed', { detail: { pausedMs: null } }));"
         );
+    }
+
+    #[test]
+    fn the_time_away_needs_both_readings_in_order() {
+        // Boot time keeps counting through deep sleep, so ten minutes in a
+        // pocket read as ten minutes.
+        assert_eq!(paused_ms_between(Some(5_000), Some(605_000)), Some(600_000));
+        assert_eq!(paused_ms_between(None, Some(605_000)), None);
+        assert_eq!(paused_ms_between(Some(5_000), None), None);
+        assert_eq!(paused_ms_between(Some(9_000), Some(5_000)), None);
     }
 
     #[test]

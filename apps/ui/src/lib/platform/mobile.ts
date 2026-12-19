@@ -40,6 +40,7 @@ import {
   setAppAway,
   type ThreadLinkTarget,
 } from "@/lib/store/appStore";
+import { SCOPE_SEPARATOR } from "@/lib/store/machines";
 import { watchAppAway } from "./appAway";
 import { markDelivered, takeUndelivered } from "./deliveredLinks";
 import { hostedPageCannotOpen, isHostedWeb } from "./hosted";
@@ -100,6 +101,8 @@ export function normaliseDaemon(raw: string): string {
  * the bare `rein://thread/<thread>` an older one sends. Each part is one
  * percent-encoded path segment.
  *
+ * The bare form also carries a scoped id from a glance widget row
+ * (`<thread>@@machine:<key>`), as it did before; the two-part form never does.
  * A tapped alert opens exactly one thread; returns null for every other link.
  */
 export function parseThreadUrl(raw: string): ThreadLinkTarget | null {
@@ -114,6 +117,9 @@ export function parseThreadUrl(raw: string): ThreadLinkTarget | null {
     if (parts.some((part) => part.length === 0)) return null;
     if (parts.length === 1) return { threadId: parts[0] as string, machineId: null };
     if (parts.length === 2) {
+      // Each part names one plain id: a scoped thread id (`t@@machine:B`)
+      // would otherwise bring a third computer to the front.
+      if (parts.some((part) => part.includes(SCOPE_SEPARATOR))) return null;
       return { threadId: parts[1] as string, machineId: parts[0] as string };
     }
     return null;

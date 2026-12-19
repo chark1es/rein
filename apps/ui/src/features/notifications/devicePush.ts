@@ -35,6 +35,7 @@ const ENABLED_KEY = "rein.push.deviceAlerts";
 const LIVE_UPDATES_KEY = "rein.push.liveUpdates";
 const DEREGISTER_PENDING_KEY = "rein.push.deregisterPending";
 const LAST_REGISTRATION_KEY = "rein.push.lastRegistration";
+const REMOVED_WHILE_DENIED_KEY = "rein.push.removedWhileDenied";
 const PACKAGE_NAME = "dev.spwnd.rein";
 
 /**
@@ -180,6 +181,32 @@ function rememberDeregistrationPending(pending: boolean): void {
 }
 
 /**
+ * Connect confirmed this phone's removal while the OS denied notifications.
+ *
+ * Until then every automatic visit with the permission denied sends the
+ * removal again: a phone registered by an older build has no stored record of
+ * that registration, so "nothing known" must not read as "nothing on Connect"
+ * (ADR-221). Cleared by the next accepted registration, and whenever this
+ * device's registration state is reset (switch off, sign-out, account gone).
+ */
+function removedWhileDenied(): boolean {
+  try {
+    return window.localStorage.getItem(REMOVED_WHILE_DENIED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function rememberRemovedWhileDenied(removed: boolean): void {
+  try {
+    if (removed) window.localStorage.setItem(REMOVED_WHILE_DENIED_KEY, "1");
+    else window.localStorage.removeItem(REMOVED_WHILE_DENIED_KEY);
+  } catch {
+    // Without storage, each visit while denied sends one more removal.
+  }
+}
+
+/**
  * The last registration Connect accepted, as a digest of everything it
  * carried (account, device, token, platform, app version) and when. The push
  * token itself is never stored here.
@@ -289,7 +316,8 @@ export async function readDeviceAlerts(): Promise<DeviceAlertsState> {
  * Only while the OS allows this app's notifications: FCM and APNs hand out
  * tokens without that permission, and a registered phone whose notifications
  * were turned off in the OS settings would keep being woken for alerts it
- * cannot show. A registration made before that is removed instead (ADR-221).
+ * cannot show. Whatever Connect has for this phone is removed instead, once
+ * per denial, whether or not this install remembers registering (ADR-221).
  *
  * With `onlyIfChanged` (the automatic launch, sign-in and foreground paths),
  * a registration identical to the last one Connect accepted is not sent
@@ -312,9 +340,13 @@ export async function registerDeviceAlerts({
   if (result.status.permission === "denied") {
     // Turned off in the OS settings: the switch keeps the person's choice,
     // but Connect must stop waking this phone until the OS allows it again.
-    if (lastRegistered || readLastRegistration() !== null) {
+    // Not knowing of a registration proves nothing (an older build made it
+    // and stored no record), so the removal is sent until Connect confirms
+    // it once; a failed one stays pending and is retried on the next visit.
+    if (devicePushEnabled() && !removedWhileDenied()) {
       rememberDeregistrationPending(true);
       await reconcileDeviceDeregistration();
+      if (!deregistrationPending()) rememberRemovedWhileDenied(true);
     }
     rememberLastRegistration(null);
     return;
@@ -337,6 +369,9 @@ export async function registerDeviceAlerts({
     onlyIfChanged &&
     fingerprint !== null &&
     last?.fingerprint === fingerprint &&
+    // A clock set back puts `at` in the future: that is no proof of a recent
+    // send, so the registration goes out rather than wait for the clock.
+    Date.now() >= last.at &&
     Date.now() - last.at < REGISTRATION_REFRESH_MS &&
     !deregistrationPending()
   ) {
@@ -360,8 +395,10 @@ export async function registerDeviceAlerts({
     await reconcileDeviceDeregistration();
     return;
   }
-  // A fresh registration supersedes any removal that was still pending.
+  // A fresh registration supersedes any removal that was still pending, and
+  // the next denial must remove it again.
   rememberDeregistrationPending(false);
+  rememberRemovedWhileDenied(false);
   lastRegistered = true;
   rememberLastRegistration(fingerprint === null ? null : { fingerprint, at: Date.now() });
 }
@@ -401,6 +438,7 @@ export async function enableDeviceAlerts(): Promise<DeviceAlertsState> {
 export async function disableDeviceAlerts(): Promise<DeviceAlertsState> {
   rememberEnabled(false);
   rememberLastRegistration(null);
+  rememberRemovedWhileDenied(false);
   const client = currentConnectClient();
   if (client) {
     // Mark the removal before trying it: a failed request must leave a note
@@ -452,6 +490,7 @@ export function forgetDeviceAlertsOfDeletedAccount(): void {
   lastRegistered = false;
   rememberLastRegistration(null);
   rememberDeregistrationPending(false);
+  rememberRemovedWhileDenied(false);
 }
 
 /**
@@ -470,6 +509,7 @@ export function deregisterDeviceAlertsOnSignOut(): void {
   void nativeSetPushEnabled(false);
   lastRegistered = false;
   rememberLastRegistration(null);
+  rememberRemovedWhileDenied(false);
   if (!devicePushEnabled()) return;
   rememberDeregistrationPending(true);
   const client = currentConnectClient();

@@ -58,12 +58,47 @@ function signedIn(): void {
 }
 
 describe("phone alert registration follows the OS permission (ADR-221)", () => {
-  it("registers nothing while notifications are off in the OS settings", async () => {
+  it("removes a phone an older build registered, once, after the update", async () => {
+    // Today's build registered this phone with the OS permission denied and
+    // stored no record of it: nothing here says a row exists on Connect.
     stubShell({ permission: "denied" });
     signedIn();
     const relay = connect();
     await registerDeviceAlerts({ onlyIfChanged: true });
     expect(relay.registerPushDevice).not.toHaveBeenCalled();
+    expect(relay.deregisterPushDevice).toHaveBeenCalledOnce();
+    expect(relay.deregisterPushDevice).toHaveBeenCalledWith("device-1");
+    expect(window.localStorage.getItem("rein.push.deregisterPending")).toBeNull();
+
+    // Later launches and foregrounds while still denied send nothing.
+    await registerDeviceAlerts({ onlyIfChanged: true });
+    await registerDeviceAlerts({ onlyIfChanged: true });
+    expect(relay.deregisterPushDevice).toHaveBeenCalledOnce();
+    expect(relay.registerPushDevice).not.toHaveBeenCalled();
+  });
+
+  it("retries a removal Connect did not confirm on the next visit", async () => {
+    stubShell({ permission: "denied" });
+    signedIn();
+    const relay = connect();
+    relay.deregisterPushDevice.mockRejectedValueOnce(new Error("offline"));
+    await registerDeviceAlerts({ onlyIfChanged: true });
+    expect(relay.deregisterPushDevice).toHaveBeenCalledOnce();
+    expect(window.localStorage.getItem("rein.push.deregisterPending")).toBe("1");
+
+    await registerDeviceAlerts({ onlyIfChanged: true });
+    expect(relay.deregisterPushDevice).toHaveBeenCalledTimes(2);
+    expect(window.localStorage.getItem("rein.push.deregisterPending")).toBeNull();
+
+    await registerDeviceAlerts({ onlyIfChanged: true });
+    expect(relay.deregisterPushDevice).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves Connect alone while denied with the switch off", async () => {
+    stubShell({ permission: "denied" });
+    remoteStore.setState({ ...remoteStore.getState(), phase: "signed_in" });
+    const relay = connect();
+    await registerDeviceAlerts({ onlyIfChanged: true });
     expect(relay.deregisterPushDevice).not.toHaveBeenCalled();
   });
 
@@ -84,6 +119,12 @@ describe("phone alert registration follows the OS permission (ADR-221)", () => {
     shell.permission = "granted";
     await registerDeviceAlerts({ onlyIfChanged: true });
     expect(relay.registerPushDevice).toHaveBeenCalledTimes(2);
+
+    // Turned off again: that new registration is removed too.
+    shell.permission = "denied";
+    await registerDeviceAlerts({ onlyIfChanged: true });
+    await registerDeviceAlerts({ onlyIfChanged: true });
+    expect(relay.deregisterPushDevice).toHaveBeenCalledTimes(2);
   });
 
   it("does not register before the person was asked", async () => {
@@ -106,6 +147,22 @@ describe("phone alert registration is sent only when something changed (ADR-221)
     expect(relay.registerPushDevice).toHaveBeenCalledOnce();
 
     vi.setSystemTime(Date.now() + REGISTRATION_REFRESH_MS);
+    await registerDeviceAlerts({ onlyIfChanged: true });
+    expect(relay.registerPushDevice).toHaveBeenCalledTimes(2);
+  });
+
+  it("sends again when the clock was set back past the last send", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    stubShell();
+    signedIn();
+    const relay = connect();
+    await registerDeviceAlerts({ onlyIfChanged: true });
+    expect(relay.registerPushDevice).toHaveBeenCalledOnce();
+
+    vi.setSystemTime(Date.now() - 60 * 60 * 1000);
+    await registerDeviceAlerts({ onlyIfChanged: true });
+    expect(relay.registerPushDevice).toHaveBeenCalledTimes(2);
+    // The send stored the corrected time, so the skip applies again.
     await registerDeviceAlerts({ onlyIfChanged: true });
     expect(relay.registerPushDevice).toHaveBeenCalledTimes(2);
   });

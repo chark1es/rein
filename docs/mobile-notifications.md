@@ -70,7 +70,8 @@ turned off in the OS settings would otherwise keep being woken for alerts it
 cannot show. When the app finds the permission turned off (at sign-in or on
 coming back to the foreground), it removes this phone's registration from
 Connect, keeping the switch as you left it, and registers again once the OS
-allows notifications (ADR-221).
+allows notifications (ADR-221). The removal is sent until Connect confirms it
+once, so a phone an earlier version registered is removed too.
 On iOS the system, not the app, shows a suspended app's alert, so a signed-out
 iPhone that cannot reach Connect may still show alerts until the pending
 removal succeeds at the next sign-in. That case is listed under iOS limits.
