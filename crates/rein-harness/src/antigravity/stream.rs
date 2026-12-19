@@ -474,9 +474,20 @@ pub(crate) struct StreamJsonSession {
     first_attachments: Vec<AttachmentRef>,
     first_send: bool,
     closed: bool,
+    /// Why this session runs at all, shown before anything else it reports.
+    fallback_notice: Option<String>,
 }
 
 impl StreamJsonSession {
+    /// Marks this session as the fallback for an `agy` without ACP.
+    ///
+    /// Its event stream starts with a [`HarnessEvent::Notice`] naming what the
+    /// person loses, then [`HarnessEvent::ControlsChanged`] so the picker shows
+    /// the reduced controls this transport has.
+    pub(crate) fn announce_fallback(&mut self, notice: String) {
+        self.fallback_notice = Some(notice);
+    }
+
     fn session_id(&self) -> Option<String> {
         lock(&self.shared).session_id.clone()
     }
@@ -572,9 +583,20 @@ impl HarnessSession for StreamJsonSession {
     }
 
     fn events(&mut self) -> BoxStream<'static, HarnessEvent> {
+        let announced: Vec<HarnessEvent> = self
+            .fallback_notice
+            .take()
+            .map(|message| {
+                vec![
+                    HarnessEvent::Notice { message },
+                    HarnessEvent::ControlsChanged,
+                ]
+            })
+            .unwrap_or_default();
+        let announced = futures::stream::iter(announced);
         match self.events_rx.take() {
-            Some(receiver) => ReceiverStream::new(receiver).boxed(),
-            None => futures::stream::empty().boxed(),
+            Some(receiver) => announced.chain(ReceiverStream::new(receiver)).boxed(),
+            None => announced.boxed(),
         }
     }
 
@@ -742,6 +764,7 @@ pub(crate) fn spawn(
         first_attachments: spec.attachments.clone(),
         first_send: true,
         closed: false,
+        fallback_notice: None,
     })
 }
 
