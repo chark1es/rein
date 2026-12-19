@@ -306,6 +306,29 @@ whitespace inside its quoted field is replaced whole: no real URL contains raw
 whitespace, and splitting at it would leave the rest of the token in the
 message.
 
+### When another git is busy
+
+Agents run git in the same repository, so a commit can find the index lock
+another git holds. rein tries again up to five times, 100 ms apart, then
+answers "Another git process is using this repository" with the lock file git
+named (a `conflict` error). When another git changed a ref the command was
+updating, the answer says so instead ("changed <ref> at the same time"). rein
+never deletes a lock. Before each new try it checks that the branch and its
+commit are unchanged and that no rebase, merge or cherry-pick started. For a
+commit of the whole index, rein also checks that nothing is staged outside
+the workspace and that the staged changes are identical. If another process
+stages even one more line in the same file, rein stops so you can review it.
+Only git's own refusal before any hook ran is tried again. A hook
+that fails, even with a lock message, runs once and is reported with its
+output.
+
+A push is never tried again by itself, because a second try would push
+whatever the branch names by then and run the pre-push hook again. If the
+connection breaks off during a push, rein says the push may or may not have
+reached the remote, so you can check before pushing again. A push never waits
+on a password or an ssh prompt and gives up on a stalled HTTPS transfer (see
+[worktrees.md](worktrees.md#network-git)).
+
 ## Pull request
 
 **Create pull request…** detects the forge remote from the workspace, then
