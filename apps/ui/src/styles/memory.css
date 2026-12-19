@@ -482,7 +482,7 @@
   padding: 0;
   list-style: none;
 }
-.q-mem-pair-sides > li {
+.q-mem-pair .q-mem-pair-side {
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -493,19 +493,19 @@
   font-size: 13px;
   line-height: 19px;
 }
-.q-mem-pair-sides .k {
+.q-mem-pair .q-mem-pair-side .k {
   color: var(--fg-3);
   font-size: 12px;
 }
-.q-mem-pair-sides .stl {
+.q-mem-pair .q-mem-pair-side .stl {
   font-weight: 500;
 }
-.q-mem-pair-sides .sbd {
+.q-mem-pair .q-mem-pair-side .sbd {
   color: var(--fg-2);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.q-mem-pair-sides button {
+.q-mem-pair .q-mem-pair-side .keep {
   align-self: flex-start;
   margin-top: 6px;
 }

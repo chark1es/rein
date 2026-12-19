@@ -333,7 +333,7 @@ function ConflictPair({ memory, otherId }: { memory: Memory; otherId: string }) 
       {canWrite ? null : <p className="rsn">{t("detail.readOnly")}</p>}
       <ul className="q-mem-pair-sides">
         {sides.map((side) => (
-          <li key={side.id}>
+          <li key={side.id} className="q-mem-pair-side">
             <span className="k">
               {side.id === memory.id ? t("conflict.thisVersion") : t("conflict.otherVersion")}
               {" · "}
@@ -345,6 +345,7 @@ function ConflictPair({ memory, otherId }: { memory: Memory; otherId: string }) 
             {side.body ? <span className="sbd">{side.body}</span> : null}
             <Button
               variant="secondary"
+              className="keep"
               hidden={!canWrite}
               disabled={pending || !other}
               onClick={() => keep(side.id, side.id === memory.id ? otherId : memory.id)}
