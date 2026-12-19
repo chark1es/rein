@@ -454,7 +454,10 @@ describe("Connect by URL in a browser tab", () => {
     await adoptDaemon("ws://192.168.1.5:47800/ws", FROM_LINK);
     const there = await boot("/");
     expect(there.secrets.peekSecret("rein.token")).toBe(SAVED);
-    expect(there.config).toMatchObject({ daemonUrl: "ws://192.168.1.5:47800/ws", token: FROM_LINK });
+    expect(there.config).toMatchObject({
+      daemonUrl: "ws://192.168.1.5:47800/ws",
+      token: FROM_LINK,
+    });
 
     const back = await boot(`/?daemon=${enc("ws://127.0.0.1:47800/ws")}`);
     const offer = back.offers.currentLinkOffer();
@@ -478,7 +481,9 @@ describe("a yes to a daemon link", () => {
   });
 
   it("dials the consented daemon in plain text even if the link said `?secure=1`", async () => {
-    const page = await boot(`/?secure=1&daemon=${enc("ws://127.0.0.1:47801/ws")}&token=${FROM_LINK}`);
+    const page = await boot(
+      `/?secure=1&daemon=${enc("ws://127.0.0.1:47801/ws")}&token=${FROM_LINK}`,
+    );
     const offer = page.offers.currentLinkOffer();
     await page.daemonLink.acceptDaemonLink(
       page.offers.takeLinkOffer(offer as NonNullable<typeof offer>) as never,
@@ -513,7 +518,9 @@ describe("a yes to a daemon link", () => {
     const taken = page.offers.takeLinkOffer(offer as NonNullable<typeof offer>);
     const setSecret = vi.spyOn(page.secrets, "setSecret").mockRejectedValue(new Error("locked"));
     const reload = vi.fn();
-    await expect(page.daemonLink.acceptDaemonLink(taken as never, reload)).rejects.toThrow("locked");
+    await expect(page.daemonLink.acceptDaemonLink(taken as never, reload)).rejects.toThrow(
+      "locked",
+    );
     setSecret.mockRestore();
     expect(reload).not.toHaveBeenCalled();
     expect(page.secrets.peekSecret("rein.secure.pairing-uri")).toBe(DIRECT_LINK);
