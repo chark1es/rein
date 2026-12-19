@@ -34,7 +34,9 @@ pub use protocol::{
     AgentCapabilities, ENV_MCP_STDIO_BRIDGE, JSONRPC_VERSION, PlanEntry, PromptContent,
     ToolCallContent, parse_session_update,
 };
-pub(crate) use session::{AcpSessionPolicy, StartedAcpSession, default_mode, map_acp_error};
+pub(crate) use session::{
+    AcpSessionPolicy, HandshakeError, StartedAcpSession, default_mode, handshake, map_acp_error,
+};
 
 /// Opens the shared ACP session runtime over a spawned client.
 pub(crate) async fn session_start(

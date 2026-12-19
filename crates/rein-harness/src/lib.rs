@@ -456,6 +456,14 @@ pub enum HarnessEvent {
         /// What changed.
         report: NativeGoalReport,
     },
+    /// Something the person should know about the session that is not a
+    /// failure, such as running on a reduced fallback transport.
+    ///
+    /// The daemon shows it as its own row but never marks the turn failed.
+    Notice {
+        /// What to tell the person.
+        message: String,
+    },
     /// A transport, protocol or harness failure.
     ///
     /// This is the ordinary diagnostic row: it is always published as its own

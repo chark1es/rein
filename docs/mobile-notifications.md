@@ -63,6 +63,15 @@ time this phone signs in, because the relay row belongs to the account that
 signed out. After the credentials are gone the app cannot retry on its own, and
 signing out through `POST /v1/auth/logout` also deletes the token-scoped row on
 the relay. Turning the switch on again after signing in re-registers the phone.
+
+The phone registers only while the OS allows rein's notifications. FCM and APNs
+hand out tokens without that permission, so a phone whose notifications were
+turned off in the OS settings would otherwise keep being woken for alerts it
+cannot show. When the app finds the permission turned off (at sign-in or on
+coming back to the foreground), it removes this phone's registration from
+Connect, keeping the switch as you left it, and registers again once the OS
+allows notifications (ADR-221). The removal is sent until Connect confirms it
+once, so a phone an earlier version registered is removed too.
 On iOS the system, not the app, shows a suspended app's alert, so a signed-out
 iPhone that cannot reach Connect may still show alerts until the pending
 removal succeeds at the next sign-in. That case is listed under iOS limits.
@@ -79,6 +88,12 @@ Each alert carries exactly this record:
 | state | `working`, `completed`, `failed`, `approval`, `input`, `limit` | `working` is Android's ongoing update; the rest alert |
 | transition id | `0192f0a1-…` | Identity of this transition; only used to tell a replay from a new event |
 | timestamp | RFC 3339 | When the daemon observed it |
+
+Connect adds one field it already knows to a single alert: `machine_id`, the
+rein-connect machine of the daemon that sent the record, taken from that
+daemon's own authenticated link (never from the record). The tap uses it to open
+the thread on that computer (ADR-221). A grouped alert names no thread, so no
+computer either.
 
 There is no field for a prompt, a reply, reasoning, tool output, a diff, a file
 path, a terminal byte or a credential. The record is sent over the daemon's
@@ -200,7 +215,8 @@ phone the shape its OS needs. Both shapes are built from the same record and are
 sent to one phone at a time.
 
 **Android** receives an FCM data message under `data`: `rein_alert`,
-`state`, `thread_id`, `project`, `count`, `thread_title` (the raw title, empty
+`state`, `thread_id`, `machine_id` (single alerts from a daemon with a machine),
+`project`, `count`, `thread_title` (the raw title, empty
 when the thread has none) and, for a grouped alert, `thread_titles` (one title
 per line, an empty line for an untitled thread), plus `title` and `body` in
 English. The app composes the notification itself, which is what lets a
@@ -223,7 +239,8 @@ The words live in Android string resources (`push_strings.xml`), described in
 
 **iOS** receives an APNs alert. The `aps` block carries Connect's English
 title and body, `sound`, and `mutable-content: 1`. The custom keys are the
-fixed record's `rein_alert`, `state`, `thread_id` and `count`, plus the
+fixed record's `rein_alert`, `state`, `thread_id`, `count` and, for a single
+alert, `machine_id`, plus the
 `project`, `thread_title` and `thread_titles` Android words its alerts from.
 The title and body are not repeated as custom data. A grouped alert has an
 empty `thread_id`, so a tap opens rein. `apns-expiration` gives the alert the
@@ -354,8 +371,11 @@ Android (`push_status`, `push_request_permission`, `push_token`,
 asks APNs for a fresh token when permission is granted and waits for that
 answer; the cached token is only a fallback after a few seconds. That is what
 replaces a token Apple retired, for example after a phone was restored from a
-backup. The app puts the current token on Connect when it signs in and whenever
-it returns to the foreground, so a changed token reaches the relay.
+backup. The app checks the current token when it signs in and whenever it
+returns to the foreground, and puts it on Connect when something changed: the
+token, the app version, the device or the account. An unchanged registration is
+sent again at most once a day, so a row Connect lost comes back. The token
+itself is never stored; only a SHA-256 digest of the registration is (ADR-221).
 
 What the build still needs from the owner is Apple's usual signing material:
 

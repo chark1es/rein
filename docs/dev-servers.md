@@ -21,11 +21,15 @@ and what you can switch off. The decision records are ADR-158 and ADR-203 in
   tree, the agent's process group, or (on macOS and Linux without cgroups) the launch marker
   `REIN_AGENT_LAUNCH` every agent process inherits. A terminal's server is found the same way
   through the terminal's workload.
-- **Not listed:** the harness process's own ports (OpenCode's server, for example), which belong
-  to the harness, not to the work; a browser's DevTools endpoint (a command line with
-  `--remote-debugging-port=`, such as the headless Chrome a browser MCP drives); and an MCP server
-  the agent CLI started itself (in the CLI's own process group, or its direct child, with an MCP
-  server's command line such as `mcp-remote`, `@playwright/mcp` or `mcp-server-…`). Agents run
+- **Not listed:** the harness's own ports (OpenCode's server, for example), which belong to the
+  harness, not to the work. That holds when the harness runs behind a launcher too: a port the
+  session reports as its own is left out whichever process holds it, and so is any port of the
+  launchers below the session's process down to the first real program (`opencode.cmd` on Windows
+  runs `cmd.exe`, then a `node` shim, then `opencode`). Also not listed: a browser's DevTools
+  endpoint (a command line with `--remote-debugging-port=`, such as the headless Chrome a browser
+  MCP drives); and an MCP server the agent CLI started itself (in the CLI's own process group, its
+  direct child, or on Windows under only `cmd`/`npx`/`node` launchers, with an MCP server's
+  command line such as `mcp-remote`, `@playwright/mcp` or `mcp-server-…`). Agents run
   each command in a process group of its own, so an MCP server the agent's shell started on
   purpose is still listed. A server bound to one LAN address only is left out too, because it is
   not reachable as `localhost`.

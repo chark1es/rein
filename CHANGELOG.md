@@ -90,6 +90,35 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Credentials stay on their own server, and opening a project never runs its commands.** An MCP
+  server's configured headers (an API key, a bearer token) are no longer sent to another host when
+  the server redirects, and a legacy SSE server that names a message endpoint on another host is
+  refused with a clear error instead of receiving them. Opening a folder whose `.git/config` sets
+  `core.fsmonitor` no longer runs that command from any of rein's git reads (file badges, the Git
+  panel's status, commit messages, the review pane). Preview and MCP App pages carry their sandbox
+  in the page itself, and the desktop window refuses to navigate away from the app and replaces
+  any other top-level page that loads. An operator's `REIN_PAIRING_PSK` is removed from the
+  daemon's environment at startup, so agents, terminals and dev servers no longer inherit it
+  (ADR-231).
+- **Antigravity shows why it failed instead of hiding it.** A signed-out, out-of-quota, timed-out or
+  crashed `agy acp` start now shows agy's own error instead of quietly switching to the older
+  stream-json mode, which failed the same way a launch later and ran approval threads in plan mode.
+  That mode is now used only for an agy without ACP, and the thread says so and what is missing. A
+  stray log line on agy's output no longer marks a good turn failed, and a turn that ends with no
+  reply at all (how agy reports a mid-turn network drop) is a retryable failure, not an empty
+  "completed" turn. See [docs/acp.md](docs/acp.md#antigravity-failures).
+- **Phone alerts open the right computer's thread, and coming back to the app is cheaper.** With
+  more than one computer, tapping an alert from a computer that wasn't in front asked the wrong
+  one and showed an error or an empty thread. Alerts now name their computer and open the thread
+  there; on a cold start the tap waits for that computer, and one this phone never connects to
+  says "This thread isn't on this device". On Android, a short trip to the photo picker, a
+  permission dialog or the sign-in browser only checks the connection instead of re-dialing every
+  computer, and once the app has been put away for 30 s it stops probing, folding and saving at
+  full rate (alerts still arrive). Reopening the app from Recents after Android closed it opens
+  home, not the last alert's thread, and a lifted Data Saver or Doze block reconnects at once. The
+  phone re-registers for alerts only when its token, app version or account changed, and removes
+  itself from Connect when notifications are turned off in the OS settings. See
+  [docs/mobile.md](docs/mobile.md) and [docs/mobile-notifications.md](docs/mobile-notifications.md).
 - **A dev server you are previewing no longer dies ten minutes into a review.** Ending an idle
   agent session ended everything its agent started, so `npm run dev &` went down while the page was
   open. The idle session now stays while a server its agent started is listening (up to a day), and
@@ -323,6 +352,15 @@ All notable changes to rein are recorded here. The format follows
   exited, and never ends a process it cannot read. When a session ends normally, the search spares jobs whose sockets it cannot check. See
   [docs/load-warnings.md](docs/load-warnings.md#agents-stop-when-the-daemon-dies) (ADR-021,
   ADR-202).
+- **MCP servers come back after they crash, and Stop stops their tools.** A stdio MCP server
+  that crashed or was killed, or a hosted server that forgot its session after a redeploy, used to
+  fail every call (while Settings still showed it as running) until you changed it or restarted
+  rein; now rein starts it again on the next call or health check. Stopping a turn now tells the
+  MCP server to stop the tool too, a server that answers but keeps its stream open no longer holds
+  the call for five minutes, and stopping or restarting an `npx`, `uvx` or `docker run` server
+  ends the real server instead of leaving it running. Long results from rein's own tools are cut
+  with a note instead of being refused by Claude Code, and an agent that works for more than a day
+  keeps its rein tools. See [docs/mcp.md](docs/mcp.md) (ADR-224).
 
 ## 2.7.0 — 2026-12-15
 

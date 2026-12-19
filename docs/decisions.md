@@ -14911,6 +14911,76 @@ holds its turn's end until Stop. Stream text lost partway through a reply is not
 only a turn that streamed no text gets the saved reply. A lost `form` (question) is not re-listed:
 rein does not show OpenCode forms yet.
 
+## ADR-199: Antigravity reports real ACP failures and falls back only without ACP
+
+**Status:** Accepted (2026-12-19). Narrows ADR-026's stream-json fallback. Ports t3code #24939,
+#9919, #20015, #36439 and the cheap first stage of #53141.
+
+**Problem.**
+
+1. With the default `auto` transport, any `agy acp` startup error except `Unsupported` (a spawn
+   failure, sign-in or quota errors, `initialize` timing out, a stored session the agent could not
+   load, a resumed session whose mode could not be confirmed) was logged and replaced by a
+   stream-json session. The person never saw the error, waited for two launches, and the stream-json
+   session then failed on the same cause at the first send. Meanwhile an approval thread ran in plan
+   mode with approvals `Unsupported`.
+2. Every stdout line that was not a JSON-RPC frame became a non-retryable `HarnessEvent::Error`. The
+   daemon turns those into a failure row and marks the turn failed, so one stray log line made a
+   good turn read as failed (goals included).
+3. agy 1.5 settles `session/prompt` with `end_turn` even when the turn died on a network drop, a
+   502 or a quota error; the error only reaches its own conversation log. Such a turn showed as
+   Completed with an empty reply, so neither retry nor failure alerts fired.
+
+**Decision.**
+
+1. **Classify the handshake.** `acp::handshake` runs `initialize` before `AcpSession::start`
+   (which now reuses a reply it finds). The failure is `Unavailable` only when the agent answered
+   `-32601` (method not found), or when the transport closed before a reply and the agent's stderr
+   (from the exit report, waited for up to 2 s) is a command-line usage error: the
+   unknown-subcommand/flag wording of the common parsers, or a usage synopsis with a parser's shape
+   (`usage: <program> …` or `usage: <word> [`/`<`/`{`/`-…`), so account wording such as "Usage:
+   100% of your daily quota used" is not one. An agent that prints its usage only on stdout leaves
+   an empty stderr and is `Failed`: the reader never keeps stdout lines. Everything else is
+   `Failed` and carries the agent's words (the error, plus the exit status and stderr when the
+   process left). `auto` falls back to stream-json only on `Unavailable`; a forced `acp` transport
+   never falls back; every other error, including a failed `session/new` or `session/load` and
+   `ResumeUnconfirmed` (whose handoff the daemon already runs), is returned as is.
+2. **A fallback says so.** The stream-json session's event stream starts with a new
+   `HarnessEvent::Notice` naming what is missing, agy's own usage line (redacted, at most 200
+   characters), and the fix: update agy when its version is below 1.5 or unreadable, otherwise
+   "rein's launch flags were rejected by agy". Then `ControlsChanged`. The daemon publishes a notice
+   as an `Event::Error` row with no hint and `retryable: false`, and never marks the turn failed or
+   raises `FailureRaised`. No protocol change: the row reuses the existing event.
+3. **Skip what is not a frame.** The ACP reader skips a line that is not JSON, or JSON with neither
+   `method` nor `id`, without publishing anything. It warns once per shape per reader (the line's
+   byte count, never its text), then logs at debug. A real frame resets a streak counter; 64 skipped
+   lines in a row publish one `unparseable ACP output` error per streak. Invalid UTF-8 was already
+   decoded lossily (`worker_lines`).
+4. **An empty Antigravity turn is suspect.** `AcpSessionPolicy::empty_reply_failure` names the
+   failure for a completed turn that showed nothing. The bridge decides at the turn's settlement,
+   which the prompt task queues behind every frame the reader read, so it never races the turn's
+   own updates. A turn showed something when it streamed non-blank reply text, a tool call or a plan,
+   or raised a permission request. A turn that reported a usage limit (from its text or a
+   notification) keeps its limit and is not empty. Any other empty completed turn becomes `Failed`, preceded by a
+   retryable `Error` "Antigravity ended the turn without a reply"; `last_turn.is_error` and the agent
+   state follow. A prompt starting with `/` is a slash command and may end silently. Only
+   Antigravity sets the policy; generic ACP agents keep "completed".
+
+**Consequences.**
+
+- A signed-out or out-of-quota agy fails the thread at once with its own message instead of after
+  a second launch, and an approval thread never quietly drops to plan mode.
+- A real but empty answer from agy now reads as a retryable failure. That is the cost of catching
+  the far more common hidden network failure; reading agy's conversation log to tell the two apart
+  is a follow-up (the full stage of #53141).
+- An agent whose output is broken for 64 lines still raises a failure row, so a dead or confused
+  agent does not go unreported.
+- t3code #12008 (a private `TEMP` per agy process to reclaim PyInstaller `_MEI*` folders) is not
+  ported: t3code removed it again in #45979, because agy 1.5.20 is a single binary with no
+  PyInstaller payload and the per-session temp folder broke apps that outlive the session.
+- rein's MCP hub already answered any notification, `notifications/roots/list_changed` included,
+  with `202`; a test now holds it to that (t3code #36439).
+
 ## ADR-202: An agent ledger ends what a crashed daemon left running
 
 **Status:** accepted · 2026-12-18
@@ -15022,9 +15092,19 @@ with Stop), #51796 (stdio MCP servers in the CLI's own group) and #40728 (DevToo
   `ps -ww -o args=`, `NtQueryInformationProcess(ProcessCommandLineInformation)`). A listener with
   `--remote-debugging-port=` is left out. So is one in an agent root's own process group or its
   direct child whose command line names an MCP server (`mcp`, `mcp-…`, `…-mcp`, `…mcp-server…` as
-  a program, package or package folder, or `@modelcontextprotocol/`). Requiring both the harness's
-  group or parenthood and the MCP name keeps a dev server listed even under a harness that left it
-  in its own group, and an MCP server the agent's shell started on purpose.
+  a program, package or package folder, or `@modelcontextprotocol/`); on Windows, with no groups,
+  one started through `cmd`/`npx`/`node` launchers only (Claude's `cmd /c npx …`) counts as the
+  harness's child. Requiring both the harness's group or parenthood and the MCP name keeps a dev
+  server listed even under a harness that left it in its own group, and an MCP server the agent's
+  shell started on purpose.
+- **The harness, behind a launcher too.** A harness's own server is never an agent server, or the
+  reaper would keep its session for a day and Stop would kill it mid-thread. Each session reports
+  its own ports (`HarnessSession::own_ports`: OpenCode's `base_url` port), left out whichever
+  process holds them. And `scan::harnesses` treats the session's process as a launcher when it is
+  `cmd`, `node`, `npx` or another package runner, following its single child (not a shell, and on
+  Unix in the same process group) down to the first real program: `opencode.cmd` → `cmd.exe` →
+  `node` shim → `opencode`. Those processes' ports are left out of the list and the reaper check,
+  a Stop of one is refused, and the processes are in Stop's never-signal set.
 - **The idle reaper keeps a session whose agent server listens.** `reap_idle_sessions` collects
   the sessions past the timeout, then asks `AgentServers::listening` once for all of them, outside
   every record lock (the scan reads each session's process through `session_processes`). The
@@ -15042,8 +15122,10 @@ with Stop), #51796 (stdio MCP servers in the CLI's own group) and #40728 (DevToo
   thread's server on that port (none: already stopped, `Ack`), and on a blocking thread: never a
   harness, the daemon, pid 0 or 1; the server's process group unless it is the daemon's, a
   harness's or a terminal shell's that the server does not lead (then the process alone); SIGTERM,
-  a 3 s grace polled every 100 ms, then SIGKILL; each pid signal only while its start time is
-  unchanged (`host_load::kill::identify`). Windows: `taskkill /T`, then the verified
+  a 3 s grace polled every 100 ms, then SIGKILL; each pid signal only while its start time is the
+  one the listing scan saw (`Found::identities`: the process table's on Linux, the sampler's for a
+  sampled member, which also drops a member whose pid was reused, else `host_load::kill::identify`
+  at scan time). Windows: `taskkill /T`, then the verified
   `taskkill /T /F` of ADR-140. The view's new `stoppable` (`#[serde(default)]`) says the daemon
   understands Stop and the connection holds `terminal`; an older daemon omits it, so the UI shows
   no Stop. The stop is audited as `local_server.stop`.
@@ -15051,9 +15133,9 @@ with Stop), #51796 (stdio MCP servers in the CLI's own group) and #40728 (DevToo
 ### Consequences
 
 An agent's server keeps its harness process (and its memory) alive until the server stops, the
-thread settles, or a day passes. Each reaper pass with sessions due costs one scan, which the
-tick waits for (at most the 10 s a fresh scan may take); a kept session is asked again only after
-another full timeout. On sampled
+thread settles, or a day passes. Each reaper pass with sessions due costs one scan, run off the
+tick (one at a time; sessions due while one runs wait for the next look), so goals, waits and
+settlement never wait for it; a kept session is asked again only after another full timeout. On sampled
 platforms each scan also reads the sockets of processes started after the oldest live agent, and
 the environment of those that listen. An MCP server that serves a UI on purpose and was started by
 the harness itself is no longer listed. A Linux server bound only inside another network namespace
@@ -15143,6 +15225,71 @@ made the shell's logging panic.
 - An existing launch agent gets `REIN_LOGIN_SHELL_ENV` the next time `reind service install`
   rewrites its plist. launchd's `KeepAlive` still restarts a service that exits 78; only the
   desktop stops. The systemd unit does not read the login shell yet.
+
+## ADR-221: Phone alerts name their computer, and the Android app stays cheap while away
+
+**Status:** Accepted (2026-12-19). Extends ADR-051/052 (phone alerts), ADR-113 (resume race) and
+ADR-115 (every computer at once). Ports t3code #22084, #43846, #36507, #53329, #10850, #26557,
+#49814 and #28625.
+
+**Problem.** Since ADR-115 a phone is connected to every computer on the account, but an alert's
+push data named only a thread id, which is unique per daemon. A tap for computer B while A was in
+front asked A for B's thread and showed an error or an empty thread. Separately, every Android
+`onResume` (the photo picker, the camera, a permission dialog, the sign-in browser) was a full
+resume: every path re-dialed and, 150 ms later, a replacement socket and Noise handshake per
+computer. A put-away Android app kept probing the front computer every 10 s, folding every 250 ms
+and saving every 5 s for nobody; push re-registered on every return, even with notifications
+turned off in the OS settings; reopening a killed app from Recents replayed the last alert's
+thread; and a lifted Doze or Data Saver block fired no network event.
+
+### Decision
+
+1. **Alerts name their computer.** Connect adds `machine_id` to a single alert's push data (FCM
+   `data`, and an iOS custom key), taken from the sending daemon's authenticated link, never from
+   the record; a grouped alert names no thread and no computer. Grouping treats the same thread id
+   on two computers as two threads. The phone builds `rein://thread/<machine>/<thread>`, each part
+   percent-encoded; the bare `rein://thread/<thread>` from an older Connect keeps opening on the
+   computer in front. `openLinkedThread` opens the thread on the computer that machine id names
+   (its account connection, or this device's own way in when that daemon is the machine), bringing
+   it to the front. If none is kept yet (a cold start), the tap waits for it, up to 20 s and only
+   until the person opens another thread; then a quiet "This thread isn't on this device" toast.
+   Once the account's machines are read, a machine this device does not keep gets that toast at
+   once. Each part of the two-part link is one plain id: a part holding the `@@` scope separator is
+   refused, so a link can never bring a third computer to the front.
+2. **Short trips only probe (Android).** The shell records `Suspended` and sends
+   `rein-app-resumed` with `detail.pausedMs`, measured on `CLOCK_BOOTTIME` so deep sleep counts
+   (`Instant` is CLOCK_MONOTONIC there, which stops while the phone sleeps). Under `LONG_BACKGROUND_MS` (10 s) the client only
+   probes, as for a short page switch; longer, or `null` (iOS, which only resumes after a real
+   background, and the launch's own resume), keeps the full resume.
+3. **Put away (Android).** After 30 s hidden (`lib/platform/appAway.ts`) the store's put-away mode
+   sets the front client to the background probe rate, stops scheduled folding (a queue past
+   `EVENT_QUEUE_FLUSH_AT` still folds at once, so it stays bounded) and stops the periodic cache
+   save. The page shown again, or the resume event, folds, schedules a save and restores the
+   front. The transport tick is left alone: it already sleeps to the engine's deadline (ADR-132),
+   and slowing it more would fail the 1.5 s path liveness. Sockets stay open; closing them is a
+   follow-up.
+4. **Registration follows the OS permission and changes.** `registerDeviceAlerts` registers only
+   with permission `granted`; with `denied` and the switch on it removes this phone from Connect and
+   keeps the switch. That removal is sent until Connect confirms it once (`removedWhileDenied`,
+   cleared by the next accepted registration), because a phone an older build registered has no
+   stored record of it. The automatic sign-in and foreground paths skip a PUT identical to the last
+   accepted one (a SHA-256 of account, device, token, platform and app version; the token is never
+   stored) for 24 h, and never when that record is dated in the future. The switch-on always sends.
+5. **Recents and the network (Android).** `MainActivity` replaces an intent with
+   `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY` by a plain launcher intent before `super.onCreate`, so
+   the deep-link plugin never sees the old alert link. It registers a default-network callback and
+   dispatches `rein-network-changed` on a new default network or a lifted block (not for the
+   callbacks that describe the current network at registration); the client handles it like
+   `online`. The manifest declares `ACCESS_NETWORK_STATE`.
+
+### Consequences
+
+- An older phone ignores `machine_id`; an older Connect sends none and the phone behaves as before.
+  The native link changes need a store build (the OTA fingerprint covers them).
+- A socket that died during a short Android trip costs a 3 s probe instead of a 150 ms race.
+- Thread changes received while put away are folded on return, in one pass of at most a few
+  queue slices; the saved copy can be up to the hide moment behind if Android kills the app.
+- A row Connect lost stays missing for up to a day.
 
 ## ADR-222: Revert targets the turn and checks what was shown; render errors stay in their region
 
@@ -15237,6 +15384,84 @@ t3code fixed the same classes of problem (#19775, #49179, #20522, #25345, #46084
   Revert protections.
 - The in-app "use the built-in interface" action on the phone needs a shell command and is left
   as a follow-up (a restart already rolls back a bundle on probation).
+
+## ADR-224: The MCP hub recovers crashed and forgetful servers, stops tools for real, and keeps a working agent's token
+
+**Status:** Accepted (2026-12-18). Extends ADR-006 (the hub), ADR-046 (session tokens), ADR-125
+(restart give-up) and ADR-202 (the agent ledger). Ports t3code #19322, #33767, #37872, #38025,
+#38249, #33455, #19491 and #18552, and the MCP spec's session rule for HTTP 404.
+
+**Problem.** A stdio MCP server that crashed stayed "Ready": its health ping failed at once with a
+broken pipe, which counted as an answer, and nothing else took a failed connection out of service,
+so every call failed until the person changed its settings or restarted the daemon. A hosted
+streamable-HTTP server that forgot its session after a redeploy answered 404 forever the same way.
+A Stop dropped the hub's wait but never told the server, so a long tool kept running, and its
+waiter stayed in the pending map. An event-stream answer was read to the end of the stream, so a
+server that answered and kept the stream open (allowed) held each call for the 300 s deadline.
+Stopping an `npx`, `uvx` or `docker run` server killed only the wrapper; the real server kept
+running after every stop, restart and settings change, and after a daemon crash. A built-in tool
+result had no size cap, so a long subagent report became an error Claude Code refused. The legacy
+SSE decoder rescanned its whole buffer on each chunk. And a session's token expired 24 hours after
+it was minted even while its agent kept using it.
+
+### Decision
+
+1. **A dead connection is replaced.** A transport reports `is_closed` once it can never answer (a
+   stdio child's output ended, a legacy event stream ended). `ensure` drops a closed connection and
+   starts a new one at once if that connection had proved itself: it answered a health ping or a
+   call, or stayed up 60 s. Only then is the failed-start count reset; a handshake alone does not
+   reset it. A connection that closes before it proves itself counts as a failed start, on the
+   health tick and in `ensure` alike, so a server that exits right after `initialize` backs off
+   and is given up on after five starts like one that never starts (ADR-125). A tool call that fails because its connection closed (the child exited mid-call, a
+   write to it failed) marks the server failed (normal backoff), but only if that connection is
+   still the current one; a server that answered with an error, or an HTTP error status, stays up. The health tick counts a closed
+   connection, a transport error and a timed-out ping as unhealthy; a JSON-RPC error is still an
+   answer, since some servers do not implement `ping`.
+2. **A forgotten HTTP session is started again.** A 404 to a request that carried an
+   `Mcp-Session-Id` sends `initialize` without the id and `notifications/initialized` again (the
+   stale id stays stored until the new one arrives, so a restart dropped half way is answered 404
+   and started again by the next call),
+   invalidates the cached tools, resources and prompts, and sends the request again once (the
+   server never ran it, so this is safe for a tool call). Calls that hit the same stale session
+   start one new session between them, and a call that starts meanwhile waits for it.
+3. **A dropped call is cancelled.** Every transport holds a guard while it waits: dropped before
+   the answer (a Stop, the hub's deadline, a timeout), it removes the waiter and sends
+   `notifications/cancelled` (never for `initialize`). An event-stream answer is read event by
+   event and returns at the response for its id; named events other than `message` are skipped,
+   and the content type is matched in any case.
+4. **A stdio server's tree is stopped as one.** Only processes in the tree are stopped: a
+   `docker run` CLI gets the SIGTERM and stops its container only if the container exits within
+   the grace; otherwise the CLI is killed and the container keeps running under `dockerd`. On Unix the child leads a new process group, gets
+   a random `REIN_AGENT_LAUNCH` marker and is recorded in the agent ledger (the daemon installs it
+   with `set_process_ledger`). A stop sends the group SIGTERM and SIGCONT, waits up to 2 s for the
+   child without reaping it, then sends the group SIGKILL; a connection dropped without a stop
+   kills the group. A daemon that starts after a crash ends recorded servers and their marked
+   processes as it does agents. On Windows the child starts suspended inside a kill-on-close job
+   object (without a console window), so a stop and the daemon's exit both end the whole tree. The
+   group stop happens outside the entry's state lock, so status reads never wait for it, and a
+   reload or shutdown stops its servers together, not one grace after another.
+5. **Built-in results fit a client.** Only text counts: a `rein__` tool result whose text and
+   structured copy pass 80 KiB loses its structured copy first, then its text is cut on a UTF-8
+   boundary with one note that says to ask for less at a time. Image, audio and blob blocks (a
+   device or browser screenshot) are never counted or cut: they have their own limits where they
+   are made, and a base64 image cut short is a corrupt file the model API refuses.
+6. **A working agent's token stays valid.** The 24-hour window slides: each authorized use and
+   each turn delivered to the thread's session start it again. An unused token still lapses, an
+   expired one is never revived, and revocation when the session ends is unchanged.
+7. **Linear SSE decoding.** The decoder remembers how far it searched and resumes 3 bytes before
+   that, so a large event that arrives in small chunks is scanned once.
+
+### Consequences
+
+- A server that crashes on every call restarts once per call; a server that never starts, or
+  exits before it proves itself, stops being retried in the background after five failed starts
+  (ADR-125).
+- A token leaked while its agent is busy lives as long as it is used; it stays loopback-only and
+  thread-bound.
+- A server that ignores SIGTERM takes up to 2 s longer to stop.
+- A turn that runs for more than a day without calling any rein tool can still lose its token; a
+  timer that re-touches during a long turn is a follow-up.
+
 
 ## ADR-226: A PR's check list is complete or an error, and lists required checks that have not reported
 
@@ -15351,3 +15576,68 @@ Not covered: a browser page opened with `?pair=` (the daemon-served page stores 
 hosted app stores it after decoding, ADR-098) has the same shape and is a follow-up. An offer is
 not kept across a restart, and a launch link already delivered is not offered again
 (`deliveredLinks.ts`), so a person whose app was killed before answering opens the link again.
+
+## ADR-231: Credentials stay on their host, reads never run repository commands, and preview pages are sandboxed by their response
+
+**Status:** Accepted. Amends ADR-099 (read-only git forces no config) and ADR-149 (MCP App
+documents).
+
+Four small gaps from the t3code security round (findings-r4 §3, §6, §7, §8), each a place where a
+secret or a command could reach something the person never chose.
+
+- **MCP HTTP headers stay on the server's origin.** Every request to an HTTP upstream carries the
+  server's configured headers, and reqwest strips only `Authorization`, `Cookie` and their proxy
+  kin on a cross-host redirect, so `X-API-Key` and friends followed any redirect. Both transports
+  now build their client with a policy that follows a redirect only on the same scheme, host and
+  port (up to 10) and stops otherwise; `refuse_redirect` turns the stopped 3xx into an error that
+  names only the target's origin. A legacy SSE `endpoint` event is resolved against the stream URL
+  and refused unless it is on the same origin, as the official MCP TypeScript SDK does: every
+  later `POST` goes there with all headers, `Authorization` included, and an explicit request
+  strips nothing. A server that deliberately posts elsewhere stops working; the SDK refuses it
+  too.
+- **Daemon git never runs `core.fsmonitor`.** Every daemon git passes
+  `-c core.fsmonitor=false -c core.untrackedCache=false` from its constructor (`NO_MONITOR_CONFIG`
+  in `git_command`, which the tracker, Git actions, thread move and subagent worktrees all build on,
+  and in `read_command` for the editor's badges, status, `ls-files` and the review pane's
+  `diff --name-status`/`--numstat`; the memory crate's project probe passes it too), so neither the
+  thread Git status (read on every focus), a commit-message input read nor the review pane can run
+  `x.sh` when a folder unpacked from an archive sets `core.fsmonitor = ./x.sh` in its `.git/config`
+  and rein merely shows it (t3code #1873). Neither setting changes what git reports, so ADR-099's
+  "agree with the terminal" holds; very large repositories lose fsmonitor's speed-up in rein's
+  badges, within the existing 30 s limit; the tracker's safety reads (`SAFETY_CONFIG`) already
+  forced it. Checked on git 2.47: `--numstat` and `--name-status` run neither `diff.external` nor
+  textconv, and output goes to a pipe, so `core.pager` is not involved; reads run no hooks. Clean
+  and smudge filters (`filter.<x>.clean` with a `.gitattributes` entry) can still run during a
+  status that re-reads a racily clean file: a follow-up.
+- **Preview documents carry their sandbox.** Tauri counts every registered scheme as a local
+  origin that may call app commands, and only the iframe's `sandbox` attribute kept agent HTML on
+  `rein-preview` from them. Both shells now serve a preview with `sandbox allow-scripts` and an MCP
+  App with `sandbox allow-scripts allow-forms` at the head of the response CSP (t3code #42999), the
+  same flags as the frames (`PREVIEW_SANDBOX`, `APP_SANDBOX`; a shell test reads both from the UI
+  source), so the document has an opaque origin however it is opened.
+- **The desktop's main view stays on the app.** A small plugin (`navigation_guard.rs`) refuses main
+  view navigations to anything but the packaged origin (`tauri://localhost`,
+  `http(s)://tauri.localhost`), the dev server in a debug build and `about:blank`. WebView2 asks
+  only about top-level navigations, so Windows refuses everything else. WKWebView and WebKitGTK ask
+  about every frame without saying which, so there the guard also lets through what the view's own
+  frames load (`rein-preview:`, `http(s):` for dev servers and MCP App frames, `blob:`, `data:`,
+  `about:srcdoc`) and refuses every other scheme. Tauri reports page loads only for the top-level
+  page, so a top-level page that is not the app is replaced by the URL bootstrap loaded (with its
+  daemon endpoint and WSL query; the origin before bootstrap). On macOS and Linux this is
+  best-effort: wry reports the load when the page *commits*, so the foreign document is already
+  live and its scripts run until the replacement commits. It fails closed: a second foreign page
+  within 2 s of a return is replaced by `about:blank` at once, and the return to the app is
+  scheduled for when the 2 s end, so no foreign page is ever left in the view (the decision is the
+  pure, tested `on_started`). The structural fix, a follow-up, is binding app commands to the app's
+  origin (Tauri capability / AppManifest scopes) so a foreign top-level page gets no commands even
+  while it runs. Browser tabs keep their own policy (ADR-148).
+- **`REIN_PAIRING_PSK` leaves the environment at startup.** `main` calls `capture_pairing_psk`
+  before the runtime starts any thread: the secret (and the 1.x `H4RN_PAIRING_PSK`, which legacy
+  promotion leaves set) is read once, kept in memory for `secure_from_env`, and removed, so agents,
+  terminals and dev servers started by the daemon no longer inherit it. This stops inheritance, not
+  reading: the process's initial environment block (`/proc/<pid>/environ`, `ps eww`) still shows it
+  to a process of the same user, and the copy in memory lives for the process's lifetime. An
+  in-place restart after a remote update (ADR-161) hands it back to the restarted `reind` (and its
+  watcher) alone, as it already does the Windows launcher variable, so an operator's secret survives
+  an update. An embedder that never calls it keeps reading the variable as before. The terminal
+  blocklist (WP17) stays as a second layer.

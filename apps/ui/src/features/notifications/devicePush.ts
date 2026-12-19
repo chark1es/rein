@@ -34,7 +34,15 @@ import { store } from "@/lib/store/appStore";
 const ENABLED_KEY = "rein.push.deviceAlerts";
 const LIVE_UPDATES_KEY = "rein.push.liveUpdates";
 const DEREGISTER_PENDING_KEY = "rein.push.deregisterPending";
+const LAST_REGISTRATION_KEY = "rein.push.lastRegistration";
+const REMOVED_WHILE_DENIED_KEY = "rein.push.removedWhileDenied";
 const PACKAGE_NAME = "dev.spwnd.rein";
+
+/**
+ * An unchanged registration is still sent again this often, so a row
+ * Connect lost comes back within a day (ADR-221).
+ */
+export const REGISTRATION_REFRESH_MS = 24 * 60 * 60 * 1000;
 
 export type DeviceAlertsState = {
   /** This is a phone shell, so the row belongs on Settings. */
@@ -172,6 +180,75 @@ function rememberDeregistrationPending(pending: boolean): void {
   }
 }
 
+/**
+ * Connect confirmed this phone's removal while the OS denied notifications.
+ *
+ * Until then every automatic visit with the permission denied sends the
+ * removal again: a phone registered by an older build has no stored record of
+ * that registration, so "nothing known" must not read as "nothing on Connect"
+ * (ADR-221). Cleared by the next accepted registration, and whenever this
+ * device's registration state is reset (switch off, sign-out, account gone).
+ */
+function removedWhileDenied(): boolean {
+  try {
+    return window.localStorage.getItem(REMOVED_WHILE_DENIED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function rememberRemovedWhileDenied(removed: boolean): void {
+  try {
+    if (removed) window.localStorage.setItem(REMOVED_WHILE_DENIED_KEY, "1");
+    else window.localStorage.removeItem(REMOVED_WHILE_DENIED_KEY);
+  } catch {
+    // Without storage, each visit while denied sends one more removal.
+  }
+}
+
+/**
+ * The last registration Connect accepted, as a digest of everything it
+ * carried (account, device, token, platform, app version) and when. The push
+ * token itself is never stored here.
+ */
+type LastRegistration = { fingerprint: string; at: number };
+
+function readLastRegistration(): LastRegistration | null {
+  try {
+    const raw = window.localStorage.getItem(LAST_REGISTRATION_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const { fingerprint, at } = parsed as Record<string, unknown>;
+    return typeof fingerprint === "string" && typeof at === "number" ? { fingerprint, at } : null;
+  } catch {
+    return null;
+  }
+}
+
+function rememberLastRegistration(record: LastRegistration | null): void {
+  try {
+    if (record) window.localStorage.setItem(LAST_REGISTRATION_KEY, JSON.stringify(record));
+    else window.localStorage.removeItem(LAST_REGISTRATION_KEY);
+  } catch {
+    // Without storage every visit registers again, as before.
+  }
+}
+
+/** A SHA-256 digest of the registration's parts, or null without Web Crypto. */
+async function registrationFingerprint(parts: readonly string[]): Promise<string | null> {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) return null;
+  try {
+    const digest = await subtle.digest("SHA-256", new TextEncoder().encode(parts.join("\n")));
+    return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join(
+      "",
+    );
+  } catch {
+    return null;
+  }
+}
+
 function describe(error: unknown): string {
   if (error instanceof Error) return error.message;
   if (typeof error === "object" && error !== null && "message" in error) {
@@ -233,8 +310,25 @@ export async function readDeviceAlerts(): Promise<DeviceAlertsState> {
   };
 }
 
-/** Registers this install with Connect, rotating any old token. */
-export async function registerDeviceAlerts(): Promise<void> {
+/**
+ * Registers this install with Connect, rotating any old token.
+ *
+ * Only while the OS allows this app's notifications: FCM and APNs hand out
+ * tokens without that permission, and a registered phone whose notifications
+ * were turned off in the OS settings would keep being woken for alerts it
+ * cannot show. Whatever Connect has for this phone is removed instead, once
+ * per denial, whether or not this install remembers registering (ADR-221).
+ *
+ * With `onlyIfChanged` (the automatic launch, sign-in and foreground paths),
+ * a registration identical to the last one Connect accepted is not sent
+ * again until {@link REGISTRATION_REFRESH_MS} has passed: a new token, app
+ * version, device or account always is.
+ */
+export async function registerDeviceAlerts({
+  onlyIfChanged = false,
+}: {
+  onlyIfChanged?: boolean;
+} = {}): Promise<void> {
   if (isDemoMode()) throw new Error(i18n.t("shell:demo.unavailable"));
   const client = currentConnectClient();
   if (!client) throw new Error(await translateNamespace("settings", "notifications.device.signIn"));
@@ -243,12 +337,50 @@ export async function registerDeviceAlerts(): Promise<void> {
   if (result.kind !== "checked" || !result.status.available) {
     throw new Error(await translateNamespace("settings", "notifications.buildCannotReceive"));
   }
+  if (result.status.permission === "denied") {
+    // Turned off in the OS settings: the switch keeps the person's choice,
+    // but Connect must stop waking this phone until the OS allows it again.
+    // Not knowing of a registration proves nothing (an older build made it
+    // and stored no record), so the removal is sent until Connect confirms
+    // it once; a failed one stays pending and is retried on the next visit.
+    if (devicePushEnabled() && !removedWhileDenied()) {
+      rememberDeregistrationPending(true);
+      await reconcileDeviceDeregistration();
+      if (!deregistrationPending()) rememberRemovedWhileDenied(true);
+    }
+    rememberLastRegistration(null);
+    return;
+  }
+  // Not asked yet, or a shell that cannot tell: nothing to register until
+  // the OS allows it (the switch-on asks first).
+  if (result.status.permission !== "granted") return;
   const token = await nativePushToken();
-  const platform = deviceAlertsPlatform();
+  const platform = deviceAlertsPlatform() ?? "android";
+  const fingerprint = await registrationFingerprint([
+    remoteStore.getState().user?.id ?? "",
+    client.device.id,
+    token,
+    platform,
+    result.status.appVersion,
+    PACKAGE_NAME,
+  ]);
+  const last = readLastRegistration();
+  if (
+    onlyIfChanged &&
+    fingerprint !== null &&
+    last?.fingerprint === fingerprint &&
+    // A clock set back puts `at` in the future: that is no proof of a recent
+    // send, so the registration goes out rather than wait for the clock.
+    Date.now() >= last.at &&
+    Date.now() - last.at < REGISTRATION_REFRESH_MS &&
+    !deregistrationPending()
+  ) {
+    return;
+  }
   await client.registerPushDevice({
     deviceId: client.device.id,
     token,
-    platform: platform ?? "android",
+    platform,
     appVersion: result.status.appVersion,
     // Android's package name, or the iPhone's bundle id: the relay sends an
     // iPhone's alerts under its bundle id as the APNs topic, so one relay
@@ -263,9 +395,12 @@ export async function registerDeviceAlerts(): Promise<void> {
     await reconcileDeviceDeregistration();
     return;
   }
-  // A fresh registration supersedes any removal that was still pending.
+  // A fresh registration supersedes any removal that was still pending, and
+  // the next denial must remove it again.
   rememberDeregistrationPending(false);
+  rememberRemovedWhileDenied(false);
   lastRegistered = true;
+  rememberLastRegistration(fingerprint === null ? null : { fingerprint, at: Date.now() });
 }
 
 /** Turns the switch on, asking for permission and registering. */
@@ -302,6 +437,8 @@ export async function enableDeviceAlerts(): Promise<DeviceAlertsState> {
 /** Turns the switch off and removes the relay registration. */
 export async function disableDeviceAlerts(): Promise<DeviceAlertsState> {
   rememberEnabled(false);
+  rememberLastRegistration(null);
+  rememberRemovedWhileDenied(false);
   const client = currentConnectClient();
   if (client) {
     // Mark the removal before trying it: a failed request must leave a note
@@ -328,6 +465,8 @@ export async function disableDeviceAlerts(): Promise<DeviceAlertsState> {
  */
 export async function reconcileDeviceDeregistration(): Promise<void> {
   if (!deregistrationPending()) return;
+  // Whatever Connect still has is being removed: the next registration is sent.
+  rememberLastRegistration(null);
   const client = currentConnectClient();
   if (!client) return;
   try {
@@ -349,7 +488,9 @@ export async function reconcileDeviceDeregistration(): Promise<void> {
 export function forgetDeviceAlertsOfDeletedAccount(): void {
   void nativeSetPushEnabled(false);
   lastRegistered = false;
+  rememberLastRegistration(null);
   rememberDeregistrationPending(false);
+  rememberRemovedWhileDenied(false);
 }
 
 /**
@@ -367,6 +508,8 @@ export function deregisterDeviceAlertsOnSignOut(): void {
   // native flag is "signed in and switched on", so it can never stay on here.
   void nativeSetPushEnabled(false);
   lastRegistered = false;
+  rememberLastRegistration(null);
+  rememberRemovedWhileDenied(false);
   if (!devicePushEnabled()) return;
   rememberDeregistrationPending(true);
   const client = currentConnectClient();
@@ -481,9 +624,9 @@ export function startDevicePush(): void {
     void (async () => {
       await reconcileDeviceDeregistration();
       if (!devicePushEnabled()) return;
-      const result = await nativePushStatus();
-      if (result.kind !== "checked" || result.status.permission !== "granted") return;
-      await registerDeviceAlerts();
+      // Registers only while the OS allows notifications, and only when
+      // something changed since Connect last accepted this phone.
+      await registerDeviceAlerts({ onlyIfChanged: true });
     })().catch(() => undefined);
   };
   syncAccount();
@@ -503,7 +646,9 @@ export function startDevicePush(): void {
     void (async () => {
       await reconcileDeviceDeregistration();
       if (!devicePushEnabled()) return;
-      await registerDeviceAlerts();
+      // A rotated token, a new app version or a permission turned off in the
+      // OS settings since the last visit; an unchanged phone sends nothing.
+      await registerDeviceAlerts({ onlyIfChanged: true });
     })().catch(() => undefined);
   });
 
