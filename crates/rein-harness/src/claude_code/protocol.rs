@@ -256,6 +256,10 @@ pub struct ClaudeStreamParser {
     goal_objective: Option<String>,
     /// Background work and the open-turn gate (ADR-078).
     background: super::background::BackgroundTracker,
+    /// Set by the reader for the next line when it echoes one of rein's
+    /// steers (ADR-183): `true` while the steer can still be read into the
+    /// turn, `false` once it was declined.
+    steer_echo: Option<bool>,
     /// The counters of the model request streaming now, as last reported.
     request_usage: Option<RequestUsage>,
     /// The provider's id for that request's message, when it named one: an
@@ -398,6 +402,7 @@ impl ClaudeStreamParser {
     /// Creates a parser with no session state.
     pub fn new() -> Self {
         Self {
+            steer_echo: None,
             session_id: None,
             model: None,
             tools: Vec::new(),
@@ -491,6 +496,25 @@ impl ClaudeStreamParser {
         self.background.note_prompt_sent();
     }
 
+    /// Says the next line echoes one of rein's steers, so it is never taken
+    /// for a prompt waiting behind the turn (ADR-183). A live steer continues
+    /// rein's turn; a declined one opens nothing, so whatever Claude does
+    /// with it reads as a turn of its own.
+    pub fn mark_steer_echo(&mut self, live: bool) {
+        self.steer_echo = Some(live);
+    }
+
+    /// Whether a turn (rein's or Claude's own) is open now.
+    pub fn turn_open(&self) -> bool {
+        self.background.turn_open()
+    }
+
+    /// Claude started a steer after the turn's `result` was held: the turn
+    /// goes on for rein.
+    pub fn continue_for_steer(&mut self) {
+        self.background.note_steer_echo();
+    }
+
     /// How many prompts rein wrote that Claude has not taken up yet.
     pub fn queued_prompts(&self) -> u32 {
         self.background.queued_prompts()
@@ -548,12 +572,17 @@ impl ClaudeStreamParser {
         // rein's own prompt, echoed as Claude takes it up: that prompt's turn
         // starts here (`--replay-user-messages`). A control request's local
         // command echo is not a prompt.
+        let steer_echo = self.steer_echo.take();
         if let Frame::User(user) = &frame
             && user.is_replay
             && user.parent_tool_use_id.is_none()
             && !is_local_command_echo(&user.message.content)
         {
-            self.background.note_prompt_echo();
+            match steer_echo {
+                Some(true) => self.background.note_steer_echo(),
+                Some(false) => {}
+                None => self.background.note_prompt_echo(),
+            }
         }
         // `/goal` answers rein's prompt with a reply of its own and no echo of
         // the prompt, so that reply opens the prompt's turn (ADR-144).

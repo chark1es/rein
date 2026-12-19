@@ -181,6 +181,8 @@ export type StreamTurn = {
 };
 
 export type PendingMessage = {
+  /** Accepted by the daemon, awaiting the page containing this durable row. */
+  queuedId?: string;
   id: string;
   text: string;
   attachments: Attachment[];

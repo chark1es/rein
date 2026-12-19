@@ -344,6 +344,9 @@ impl Harness for OpenCodeHarness {
         ));
 
         Ok(Box::new(OpenCodeSession {
+            native_steer: parse_semver(&install.version)
+                .is_some_and(|version| version >= (2, 3, 1)),
+            completion: Some(events_tx.downgrade()),
             kind: self.kind(),
             http,
             base_url,
@@ -365,6 +368,8 @@ impl Harness for OpenCodeHarness {
 
 /// The session returned by [`OpenCodeHarness`].
 pub struct OpenCodeSession {
+    native_steer: bool,
+    completion: Option<mpsc::WeakSender<HarnessEvent>>,
     kind: HarnessKind,
     http: reqwest::Client,
     base_url: String,
@@ -417,6 +422,87 @@ impl OpenCodeSession {
 
 #[async_trait]
 impl HarnessSession for OpenCodeSession {
+    fn steer_mode(&self) -> rein_protocol::SteerMode {
+        if self.native_steer {
+            rein_protocol::SteerMode::Native
+        } else {
+            rein_protocol::SteerMode::Restart
+        }
+    }
+
+    async fn steer(&mut self, input: UserInput) -> Result<(), HarnessError> {
+        let tag = rein_protocol::QueuedMessageId::new_uuid_v7();
+        self.steer_tagged(input, tag.as_str()).await.map(|_| ())
+    }
+
+    // OpenCode delivers an inbox steer at its next step boundary, which can
+    // be a long tool call away. The POST returning is the transport's
+    // answer; `session.inbox.delivered` or `.cancelled` answers the steer
+    // later as a `SteerReceipt` (ADR-183).
+    async fn steer_tagged(
+        &mut self,
+        input: UserInput,
+        steer_id: &str,
+    ) -> Result<crate::SteerWrite, HarnessError> {
+        if !self.native_steer {
+            return Err(HarnessError::Unsupported {
+                harness: self.kind,
+                feature: "steering a running turn".into(),
+            });
+        }
+        let session_id = self
+            .current_session_id()
+            .ok_or_else(|| HarnessError::NotSent {
+                harness: self.kind,
+                message: "OpenCode session ended".into(),
+            })?;
+        let id = format!("msg_rein_{}", rein_protocol::QueuedMessageId::new_uuid_v7());
+        let (text, files) = build_prompt(&input.text, &input.attachments);
+        let mut body = json!({"text":text,"delivery":"steer","id":id});
+        if !files.is_empty() {
+            body["files"] = Value::Array(files);
+        }
+        // Registered before the POST: the SSE receipt can precede its reply.
+        lock(&self.parser)
+            .admission
+            .begin(id.clone(), steer_id.to_owned());
+        let response = self
+            .http
+            .post(format!("{}/api/session/{session_id}/prompt", self.base_url))
+            .basic_auth("opencode", Some(&self.password))
+            .timeout(Duration::from_secs(8))
+            .json(&body)
+            .send()
+            .await;
+        let kind = self.kind;
+        let error = match response {
+            Ok(response) if response.status().is_success() => {
+                return Ok(crate::SteerWrite::Pending);
+            }
+            Ok(response) if response.status().is_client_error() => HarnessError::NotSent {
+                harness: kind,
+                message: format!("OpenCode declined the steer ({})", response.status()),
+            },
+            // A server error or a lost reply cannot prove the prompt was
+            // refused, so the daemon shows it as maybe delivered. It is
+            // withdrawn from the pending steers all the same: holding the
+            // turn's end for a receipt that may never come would leave the
+            // thread working after the agent finished. The id stays known,
+            // so a late echo of it is still never taken for rein's prompt.
+            _ => HarnessError::Transport {
+                harness: kind,
+                message: "OpenCode did not confirm the steer".into(),
+            },
+        };
+        let held = lock(&self.parser).admission.withdraw(&id);
+        if let Some(event) = held
+            && let Some(tx) = self.completion.as_ref().and_then(|tx| tx.upgrade())
+        {
+            let _ = tx.send(event).await;
+        }
+        Err(error)
+    }
+
     fn process_id(&self) -> Option<u32> {
         Some(self.pid)
     }
@@ -516,27 +602,52 @@ impl HarnessSession for OpenCodeSession {
         Ok(())
     }
 
-    async fn interrupt(&mut self) -> Result<(), HarnessError> {
-        self.ensure_open()?;
-        let Some(session_id) = self.current_session_id() else {
-            return Ok(());
-        };
-        let response = self
-            .http
-            .post(format!(
-                "{}/api/session/{session_id}/interrupt",
-                self.base_url
-            ))
-            .basic_auth("opencode", Some(&self.password))
-            .timeout(REQUEST_TIMEOUT)
-            .send()
-            .await
-            .map_err(|error| HarnessError::Transport {
-                harness: self.kind,
-                message: format!("opencode interrupt failed: {error}"),
-            })?;
-        ensure_success(response, "interrupt", self.kind).await?;
-        Ok(())
+    fn interrupt_handle(&self) -> Option<crate::InterruptHandle> {
+        let kind = self.kind;
+        let http = self.http.clone();
+        let password = self.password.clone();
+        let base_url = self.base_url.clone();
+        let parser = self.parser.clone();
+        let completion = self.completion.clone();
+        Some(crate::InterruptHandle::new(move || {
+            let http = http.clone();
+            let password = password.clone();
+            let base_url = base_url.clone();
+            let parser = parser.clone();
+            let completion = completion.as_ref().and_then(|tx| tx.upgrade());
+            async move {
+                // The execution already ended and only an unread steer held
+                // its end: a Stop declines the steer and settles the turn.
+                let released = {
+                    let mut parser = lock(&parser);
+                    if parser.admission.holds() {
+                        parser.admission.close()
+                    } else {
+                        Vec::new()
+                    }
+                };
+                if let Some(tx) = completion {
+                    for event in released {
+                        let _ = tx.send(event).await;
+                    }
+                }
+                let Some(id) = lock(&parser).session_id().map(str::to_owned) else {
+                    return Ok(());
+                };
+                let response = http
+                    .post(format!("{base_url}/api/session/{id}/interrupt"))
+                    .basic_auth("opencode", Some(password))
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+                    .map_err(|error| HarnessError::Transport {
+                        harness: kind,
+                        message: format!("opencode interrupt failed: {error}"),
+                    })?;
+                ensure_success(response, "interrupt", kind).await?;
+                Ok(())
+            }
+        }))
     }
 
     async fn respond_approval(
@@ -1729,6 +1840,8 @@ mod tests {
         let parser = Arc::new(Mutex::new(OpenCodeParser::new()));
         assert!(lock(&parser).adopt_session("ses_test"));
         OpenCodeSession {
+            native_steer: true,
+            completion: None,
             kind: HarnessKind::Opencode,
             http: reqwest::Client::new(),
             base_url,
@@ -1745,6 +1858,148 @@ mod tests {
             first_send: true,
             closed: false,
         }
+    }
+
+    fn completes(events: &[HarnessEvent]) -> bool {
+        events
+            .iter()
+            .any(|event| matches!(event, HarnessEvent::TurnCompleted { .. }))
+    }
+
+    /// Writes one steer and returns its inbox id. The steer returns once the
+    /// POST is answered; nothing on the event stream has said anything yet.
+    async fn pending_steer(session: &mut OpenCodeSession) -> String {
+        let (url, server) = one_request_server().await;
+        session.base_url = url;
+        let written = tokio::time::timeout(
+            Duration::from_secs(3),
+            session.steer_tagged(
+                UserInput {
+                    text: "left".into(),
+                    attachments: vec![],
+                },
+                "qm_steer",
+            ),
+        )
+        .await
+        .expect("the steer returns without waiting for its delivery")
+        .unwrap();
+        assert_eq!(written, crate::SteerWrite::Pending);
+        let request = server.await.unwrap();
+        assert_eq!(request.path, "/api/session/ses_test/prompt");
+        assert_eq!(request.body["delivery"], "steer");
+        request.body["id"].as_str().unwrap().to_owned()
+    }
+
+    fn receipt(accepted: bool) -> HarnessEvent {
+        HarnessEvent::SteerReceipt {
+            steer_id: "qm_steer".into(),
+            accepted,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_inbox_delivery_continues_the_turn_and_its_end_waits_for_it() {
+        let mut session = test_session("http://127.0.0.1:9".into());
+        let id = pending_steer(&mut session).await;
+        assert!(id.starts_with("msg_"));
+        // Well past any fixed wait: the steer is still pending, not unclear.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::time::resume();
+        let mut parser = lock(&session.parser);
+        let held = parser.push_value(
+            &json!({"type":"session.execution.succeeded","data":{"sessionID":"ses_test"}}),
+        );
+        assert!(!completes(&held), "the execution's end waits for the steer");
+        let delivered = parser.push_value(
+            &json!({"type":"session.inbox.delivered","data":{"sessionID":"ses_test","inboxID":id}}),
+        );
+        assert_eq!(delivered, vec![receipt(true)]);
+        let end = parser.push_value(
+            &json!({"type":"session.execution.succeeded","data":{"sessionID":"ses_test"}}),
+        );
+        assert!(completes(&end), "the steer's own execution ends the turn");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_inbox_steer_is_declined_and_releases_the_end() {
+        let mut session = test_session("http://127.0.0.1:9".into());
+        let id = pending_steer(&mut session).await;
+        let mut parser = lock(&session.parser);
+        parser.push_value(
+            &json!({"type":"session.execution.succeeded","data":{"sessionID":"ses_test"}}),
+        );
+        let cancelled = parser.push_value(
+            &json!({"type":"session.inbox.cancelled","data":{"sessionID":"ses_test","inboxID":id}}),
+        );
+        assert_eq!(cancelled[0], receipt(false));
+        assert!(completes(&cancelled), "the held end settles the turn");
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_execution_declines_an_unread_steer() {
+        let mut session = test_session("http://127.0.0.1:9".into());
+        pending_steer(&mut session).await;
+        let mut parser = lock(&session.parser);
+        let stopped = parser.push_value(
+            &json!({"type":"session.execution.interrupted","data":{"sessionID":"ses_test"}}),
+        );
+        assert_eq!(
+            stopped[0],
+            receipt(false),
+            "a Stop declines the unread steer"
+        );
+        assert!(completes(&stopped));
+    }
+
+    #[tokio::test]
+    async fn a_steer_the_server_never_confirms_does_not_hold_the_turns_end() {
+        // Nothing listens on port 9: the POST's answer is lost, which cannot
+        // prove OpenCode refused the steer, so it is reported as unclear.
+        let mut session = test_session("http://127.0.0.1:9".into());
+        let written = tokio::time::timeout(
+            Duration::from_secs(10),
+            session.steer_tagged(
+                UserInput {
+                    text: "left".into(),
+                    attachments: vec![],
+                },
+                "qm_steer",
+            ),
+        )
+        .await
+        .expect("the steer returns");
+        assert!(
+            matches!(written, Err(HarnessError::Transport { .. })),
+            "{written:?}"
+        );
+        // No receipt may ever come, so the agent's end is not held for one.
+        let end = lock(&session.parser).push_value(
+            &json!({"type":"session.execution.succeeded","data":{"sessionID":"ses_test"}}),
+        );
+        assert!(completes(&end), "the turn settles when the agent finishes");
+    }
+
+    #[tokio::test]
+    async fn a_stop_after_the_held_end_declines_the_steer_and_settles() {
+        let mut session = test_session("http://127.0.0.1:9".into());
+        let (tx, mut rx) = mpsc::channel(8);
+        session.completion = Some(tx.downgrade());
+        let id = pending_steer(&mut session).await;
+        let _ = id;
+        lock(&session.parser).push_value(
+            &json!({"type":"session.execution.succeeded","data":{"sessionID":"ses_test"}}),
+        );
+        let (url, _server) = one_request_server().await;
+        session.base_url = url;
+        let handle = session.interrupt_handle().unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(3), handle.interrupt()).await;
+        assert_eq!(rx.recv().await, Some(receipt(false)));
+        assert!(matches!(
+            rx.recv().await,
+            Some(HarnessEvent::TurnCompleted { .. })
+        ));
     }
 
     #[tokio::test]

@@ -141,6 +141,10 @@ pub(crate) struct AcpSession {
     events_rx: Option<mpsc::Receiver<HarnessEvent>>,
     bridge: tokio::task::JoinHandle<()>,
     prompt_task: Option<tokio::task::JoinHandle<()>>,
+    native_steer: bool,
+    // Serialize a second prompt's admission with the previous reply. A
+    // single task consumes the replies in wire order under one generation.
+    following: Arc<tokio::sync::Mutex<std::collections::VecDeque<crate::acp::PendingPrompt>>>,
     shared: Arc<Mutex<AcpShared>>,
     prompt_running: Arc<AtomicBool>,
     interrupt_requested: Arc<AtomicBool>,
@@ -161,6 +165,19 @@ pub(crate) struct StartedAcpSession {
 }
 
 impl StartedAcpSession {
+    /// agy can omit agentInfo on initialize. Use its probed CLI version then.
+    pub(crate) fn enable_prompt_steering(&mut self, version: &str) {
+        if self
+            .session
+            .client
+            .server_info()
+            .is_none_or(|info| info.agent_version.is_empty())
+        {
+            self.session.native_steer =
+                crate::opencode::parse_semver(version).is_some_and(|v| v >= (1, 5, 0));
+        }
+    }
+
     /// The live session.
     pub(crate) fn into_session(self) -> Box<dyn HarnessSession> {
         Box::new(self.session)
@@ -187,6 +204,8 @@ impl AcpSession {
                 message: "initialize reply did not carry a protocolVersion".into(),
             });
         }
+        let native_steer = policy.harness == HarnessKind::Antigravity
+            && crate::opencode::parse_semver(&info.agent_version).is_some_and(|v| v >= (1, 5, 0));
         let capabilities = info.capabilities.clone();
         let servers = mcp_servers(spec, &capabilities);
 
@@ -441,6 +460,8 @@ impl AcpSession {
                 events_rx: Some(events_rx),
                 bridge,
                 prompt_task: None,
+                native_steer,
+                following: Default::default(),
                 shared,
                 prompt_running,
                 interrupt_requested,
@@ -571,6 +592,37 @@ pub(crate) fn map_acp_error(error: AcpError, harness: HarnessKind) -> HarnessErr
 
 #[async_trait]
 impl HarnessSession for AcpSession {
+    fn steer_mode(&self) -> rein_protocol::SteerMode {
+        if self.native_steer {
+            rein_protocol::SteerMode::Native
+        } else {
+            rein_protocol::SteerMode::Restart
+        }
+    }
+
+    async fn steer(&mut self, input: UserInput) -> Result<(), HarnessError> {
+        let harness = self.policy.harness;
+        let content = build_prompt(&input.text, &input.attachments, &self.capabilities, harness)?;
+        let mut following = self.following.lock().await;
+        if !self.native_steer
+            || !self.prompt_running.load(Ordering::SeqCst)
+            || self.interrupt_requested.load(Ordering::SeqCst)
+            || !lock(&self.shared).pending.is_empty()
+        {
+            return Err(HarnessError::NotSent {
+                harness,
+                message: "the agent cannot read another prompt now".into(),
+            });
+        }
+        let next = self
+            .client
+            .start_prompt(&self.session_id, &content)
+            .await
+            .map_err(|e| map_acp_error(e, harness))?;
+        following.push_back(next);
+        Ok(())
+    }
+
     fn process_id(&self) -> Option<u32> {
         self.client.pid()
     }
@@ -899,9 +951,22 @@ impl HarnessSession for AcpSession {
         };
 
         let task_policy = policy.clone();
+        let following = self.following.clone();
         self.prompt_task = Some(tokio::spawn(async move {
             let policy = task_policy;
-            let result = pending.wait().await;
+            let mut reply = pending;
+            let mut previous = Usage::default();
+            let (result, boundary) = loop {
+                let result = reply.wait().await;
+                let mut boundary = following.lock().await;
+                let Some(next) = boundary.pop_front() else {
+                    break (result, boundary);
+                };
+                if let Ok(prompt) = result {
+                    previous.merge(&usage_from_acp(&prompt.usage, 0));
+                }
+                reply = next;
+            };
             let duration_ms = millis(started.elapsed());
             // Read the stop flag before releasing the prompt slot: a new send
             // clears the flag for its own turn, so this turn must classify
@@ -909,9 +974,11 @@ impl HarnessSession for AcpSession {
             let interrupted = interrupt_requested.swap(false, Ordering::SeqCst)
                 || result.as_ref().is_ok_and(|prompt| prompt.cancelled());
             prompt_running.store(false, Ordering::SeqCst);
+            drop(boundary);
             match result {
                 Ok(prompt) => {
-                    let usage = usage_from_acp(&prompt.usage, duration_ms);
+                    let mut usage = usage_from_acp(&prompt.usage, duration_ms);
+                    usage.merge(&previous);
                     let turn_text = lock(&shared).turn_text.clone();
                     let limit = policy.limit(&turn_text);
                     let status = if interrupted {
@@ -1103,27 +1170,28 @@ impl HarnessSession for AcpSession {
         Ok(())
     }
 
-    async fn interrupt(&mut self) -> Result<(), HarnessError> {
+    fn interrupt_handle(&self) -> Option<crate::InterruptHandle> {
         let harness = self.policy.harness;
-        if self.closed || self.shutting_down.load(Ordering::SeqCst) {
-            return Err(HarnessError::Transport {
-                harness,
-                message: "session is shut down".into(),
-            });
-        }
-        // `send` only returns once `session/prompt` was flushed, so a running
-        // prompt is always on the wire by the time a cancel can reach here.
-        // That holds because the daemon serializes `send` and `interrupt` on
-        // this session's lock: a cancel can only run after the send that took
-        // the prompt slot has returned.
-        if self.prompt_running.load(Ordering::SeqCst) {
-            self.interrupt_requested.store(true, Ordering::SeqCst);
-            self.client
-                .cancel(&self.session_id)
-                .await
-                .map_err(|error| map_acp_error(error, harness))?;
-        }
-        Ok(())
+        let client = self.client.clone();
+        let session_id = self.session_id.clone();
+        let prompt_running = self.prompt_running.clone();
+        let interrupt_requested = self.interrupt_requested.clone();
+        Some(crate::InterruptHandle::new(move || {
+            let client = client.clone();
+            let session_id = session_id.clone();
+            let prompt_running = prompt_running.clone();
+            let interrupt_requested = interrupt_requested.clone();
+            async move {
+                if prompt_running.load(Ordering::SeqCst) {
+                    interrupt_requested.store(true, Ordering::SeqCst);
+                    client
+                        .cancel(&session_id)
+                        .await
+                        .map_err(|error| map_acp_error(error, harness))?;
+                }
+                Ok(())
+            }
+        }))
     }
 
     async fn respond_approval(

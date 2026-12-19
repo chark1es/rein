@@ -24,8 +24,12 @@ import { moveQueuedMessage, removeQueuedMessage, sendQueuedNow } from "@/lib/sto
 export function sendNowHint(summary: ThreadSummary, message: QueuedMessage): string {
   if (message.delivery_unknown) return i18n.t("composer:queue.hint.maybeDelivered");
   if (isTurnRunning(summary)) {
-    return message.steerable
-      ? i18n.t("composer:queue.hint.steers")
+    return message.steerable && summary.turn_controls?.steer_ready !== false
+      ? i18n.t(
+          summary.turn_controls?.steer_mode === "restart"
+            ? "composer:queue.restartHint"
+            : "composer:queue.hint.steers",
+        )
       : i18n.t("composer:queue.hint.waits");
   }
   return i18n.t("composer:queue.hint.next");
@@ -54,12 +58,17 @@ export function QueuedTurn({
   editing: boolean;
 }) {
   const { t } = useTranslation(["composer", "common"]);
-  const steers = isTurnRunning(summary) && message.steerable;
+  const steers =
+    isTurnRunning(summary) && message.steerable && summary.turn_controls?.steer_ready !== false;
   return (
     <div className="q-queued" data-editing={editing || undefined}>
       <div className="q-queued-h">
         <span className="q-queued-label">
-          {message.delivery_unknown ? t("queue.maybeDelivered") : t("queue.queued")}
+          {message.delivery_unknown
+            ? t("queue.maybeDelivered")
+            : summary.turn_controls?.queue_held
+              ? t("queue.held")
+              : t("queue.queued")}
         </span>
         <span className="q-faint">{sendNowHint(summary, message)}</span>
       </div>
@@ -76,12 +85,22 @@ export function QueuedTurn({
             message.delivery_unknown
               ? t("queue.sendAgainTitle")
               : steers
-                ? t("queue.steerTitle")
-                : t("queue.frontTitle")
+                ? t(
+                    summary.turn_controls?.steer_mode === "restart"
+                      ? "queue.restart"
+                      : "queue.steerTitle",
+                  )
+                : isTurnRunning(summary)
+                  ? t("queue.frontTitle")
+                  : t("queue.sendNow")
           }
         >
           <CornerDownRightIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
-          {message.delivery_unknown ? t("queue.sendAgain") : t("queue.sendNow")}
+          {message.delivery_unknown
+            ? t("queue.sendAgain")
+            : isTurnRunning(summary) && !steers
+              ? t("queue.front")
+              : t("queue.sendNow")}
         </button>
         <button
           type="button"

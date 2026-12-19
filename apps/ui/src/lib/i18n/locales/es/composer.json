@@ -195,6 +195,12 @@
     }
   },
   "queue": {
+    "unresponsive": "El agente no responde a la solicitud de detenerse",
+    "forceStop": "Forzar detención",
+    "held": "Cola en pausa",
+    "front": "Mover al principio",
+    "restart": "Detener este turno e iniciar otro",
+    "restartHint": "Enviar ahora detiene este turno e inicia otro",
     "queued": "En cola",
     "maybeDelivered": "Puede que se haya entregado",
     "hint": {
