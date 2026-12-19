@@ -1963,7 +1963,6 @@ struct PendingWrite {
     due_at: DateTime<Utc>,
 }
 
-/// The wait before retrying a run whose recording failed.
 /// How long the runner sleeps before its next pass: until the next slot, but
 /// never longer than [`MAX_RUNNER_SLEEP`] while one is armed, so a suspend
 /// cannot push a slot back by its own length.
@@ -1978,6 +1977,7 @@ fn runner_wait(now: DateTime<Utc>, next: Option<DateTime<Utc>>) -> Duration {
     .max(Duration::from_millis(1))
 }
 
+/// The wait before retrying a run whose recording failed.
 fn backoff_for(failures: u32) -> chrono::Duration {
     let factor = 1i64 << failures.saturating_sub(1).min(16);
     chrono::Duration::seconds(RETRY_BASE_SECS.saturating_mul(factor).min(RETRY_CAP_SECS))

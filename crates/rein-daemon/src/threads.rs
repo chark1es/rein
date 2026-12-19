@@ -34316,6 +34316,50 @@ mod tests {
         manager.shutdown().await;
     }
 
+    /// ADR-225: the person's message ends their Stop's hold only in the append
+    /// that accepts it. A send whose write fails leaves the Stop standing; the
+    /// next send that lands clears it.
+    #[tokio::test]
+    async fn a_failed_send_keeps_the_stop_mark_and_a_landed_one_clears_it() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(FakeHarness::new(), host.clone()).await;
+        let mut events = manager.subscribe();
+        let thread_id = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .expect("create")
+            .thread_id;
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+
+        manager.interrupt(&thread_id).await.expect("stop");
+        assert!(manager.stopped_by_person(&thread_id).await);
+
+        manager.fail_next_append("disk full");
+        assert!(
+            manager
+                .send_message(&thread_id, "carry on".into(), Vec::new())
+                .await
+                .is_err(),
+            "the send's write fails"
+        );
+        assert!(
+            manager.stopped_by_person(&thread_id).await,
+            "a send that never landed leaves the Stop standing"
+        );
+
+        manager
+            .send_message(&thread_id, "carry on".into(), Vec::new())
+            .await
+            .expect("send");
+        assert!(
+            !manager.stopped_by_person(&thread_id).await,
+            "a landed send ends the hold"
+        );
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Completed);
+        manager.shutdown().await;
+    }
+
     /// The same for an import that lost its claim to an earlier run.
     #[tokio::test]
     async fn a_tick_waiting_on_a_lost_import_claim_publishes_nothing() {

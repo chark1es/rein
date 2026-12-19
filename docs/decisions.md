@@ -16043,7 +16043,11 @@ stepped back between a slot's admission and its run (WSL2 after host sleep) re-a
    `MessageReceived { source: User }` (a send that is queued, steered or starts a turn) and puts
    it back if that append fails; Send now (`move_queued_to_front` starting a turn) and a queued
    row's Steer clear it themselves, whoever wrote the row, because pressing them is the person
-   writing. While it is set, owed wakes are dropped, not deferred, so a Stop on a delegating
+   writing. Any send that is not automatic takes the same path, so a `send_thread_message` from an
+   outside agent with a grant, or a parent agent's follow-up to its child
+   (`send_message_for_work` / `send_message_for_peer_run`, `automatic: false`), also ends the hold:
+   the thread is running again by someone's choice. Only rein's automatic sends (schedules, PR
+   watches, goal continuations, wakes) leave it. While it is set, owed wakes are dropped, not deferred, so a Stop on a delegating
    thread holds (ADR-182). The wake runs under
    the authority of the turn that started the child's run: its grant (family and ceiling) is
    stored on the record (`wake_grant`, `#[serde(default)]`, replaced by each follow-up), and at

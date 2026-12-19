@@ -126,8 +126,10 @@ Subagent sa_… (Review the diff) in child thread th_… [completed]:
   a subagent whose own run has already ended.
 - When you press **Stop** on the parent, children that finish afterwards wake
   nothing until you write to the parent again: a new message, or **Send now**
-  or **Steer** on a message the Stop held in the queue. A schedule or PR watch
-  firing there does not count. Stop does not stop the children themselves;
+  or **Steer** on a message the Stop held in the queue. Any send that is not
+  automatic ends the hold, so a message from an outside agent with a grant, or
+  the parent agent's own follow-up when the parent is itself a subagent, counts
+  too. A schedule or PR watch firing there does not count. Stop does not stop the children themselves;
   cancel them from the parent's card.
 - The child's answer sits between rein's two fence lines. A line of the child's
   own that copies one of them is indented with `> `, so the fence ends only

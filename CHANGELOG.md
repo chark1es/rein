@@ -93,8 +93,9 @@ All notable changes to rein are recorded here. The format follows
 - **A subagent's result reaches its parent agent even after the parent stopped waiting.** When a
   child finishes while its parent thread is idle, rein sends the parent one message with the
   result, which starts its next turn, as T3 Code does; a result the parent already read is not
-  sent again. Pressing Stop on the parent holds these messages until you write to it again (a new
-  message, or Send now or Steer on a queued one), and the parent's turn keeps the permission
+  sent again. After you press Stop on the parent, children that finish don't wake it until you
+  write to it again (a new message, or Send now or Steer on a queued one); those results are not
+  sent later. The parent's turn keeps the permission
   limit of the agent that started the child (ADR-225).
 - **Updating rein no longer fails running subagents.** A daemon restart continues a running
   subagent's child like any other thread, and the subagent finishes normally (ADR-225).
