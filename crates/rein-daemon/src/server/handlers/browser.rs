@@ -69,10 +69,7 @@ pub(super) async fn handle(
             Ok(ResponseBody::Ack)
         }
         BrowserRequest::Reply { call_id, result } => {
-            // A reply nobody waits for (it timed out, or another connection's
-            // call) is dropped; the client has nothing to do about it.
-            service.reply(conn.browser_connection, call_id, result);
-            Ok(ResponseBody::Ack)
+            reply_answer(service.reply(conn.browser_connection, call_id, result))
         }
         BrowserRequest::TabClosed { tab } => {
             service.tab_closed(conn.browser_connection, &tab);
@@ -81,7 +78,35 @@ pub(super) async fn handle(
     }
 }
 
+/// The answer to a reply. One nobody waits for any more (the call timed out,
+/// or it was another connection's) is dropped, and the app hears so: a tab
+/// it opened for that call is one the agent never got, so the app closes it
+/// with its forward (ADR-205). Older apps ignore the error.
+fn reply_answer(accepted: bool) -> Result<ResponseBody, ProtoError> {
+    if accepted {
+        Ok(ResponseBody::Ack)
+    } else {
+        Err(ProtoError::new(
+            rein_protocol::ProtoErrorCode::NotFound,
+            "no agent call is waiting for this reply",
+            "The agent's call timed out; it can try again",
+        ))
+    }
+}
+
 /// Nothing to forward per connection: calls go out from the tool provider.
 pub(super) fn spawn(_conn: &Connection) -> JoinHandle<()> {
     tokio::spawn(async {})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reply_nobody_waits_for_is_answered_not_found() {
+        assert!(matches!(reply_answer(true), Ok(ResponseBody::Ack)));
+        let error = reply_answer(false).unwrap_err();
+        assert_eq!(error.code, rein_protocol::ProtoErrorCode::NotFound);
+    }
 }
