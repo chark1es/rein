@@ -32,7 +32,6 @@ pub(super) fn spec(workspace: &Path, resume_id: Option<&str>) -> SessionSpec {
 
 /// A CLI of `version` that reports `session` and one result per running
 /// total, then exits.
-#[cfg(unix)]
 fn cli(
     directory: &Path,
     name: &str,
@@ -59,7 +58,6 @@ fn cli(
 
 /// Runs one process to its end and returns the cost of each turn it
 /// completed.
-#[cfg(unix)]
 async fn turn_costs(harness: &ClaudeCodeHarness, spec: SessionSpec) -> Vec<u64> {
     let mut session = harness.start_session(spec).await.expect("start");
     let mut events = session.events();
@@ -81,7 +79,6 @@ async fn turn_costs(harness: &ClaudeCodeHarness, spec: SessionSpec) -> Vec<u64> 
 
 /// A harness whose processes share one anchor store, each run by its own
 /// fake CLI.
-#[cfg(unix)]
 fn harness_for(install: HarnessInstall, anchors: &cost::CostAnchors) -> ClaudeCodeHarness {
     ClaudeCodeHarness {
         install: Some(install),
@@ -89,7 +86,6 @@ fn harness_for(install: HarnessInstall, anchors: &cost::CostAnchors) -> ClaudeCo
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_thread_costs_what_the_cli_spent_across_turns_and_resumes() {
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -124,7 +120,6 @@ async fn a_thread_costs_what_the_cli_spent_across_turns_and_resumes() {
     assert_eq!(costs, vec![10_853], "only the resumed turn's own spend");
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_resume_rein_has_no_anchor_for_leaves_the_turn_to_the_price_table() {
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -145,7 +140,6 @@ async fn a_resume_rein_has_no_anchor_for_leaves_the_turn_to_the_price_table() {
     assert_eq!(costs, vec![0, 50_000]);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn an_older_cli_restarts_its_total_on_resume() {
     let workspace = tempfile::tempdir().expect("tempdir");
@@ -160,7 +154,6 @@ async fn an_older_cli_restarts_its_total_on_resume() {
     assert_eq!(costs, vec![20_000]);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_fork_does_not_borrow_its_sources_anchor() {
     let workspace = tempfile::tempdir().expect("tempdir");

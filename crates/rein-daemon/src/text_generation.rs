@@ -1298,8 +1298,8 @@ fn claude_projects_dir() -> Option<PathBuf> {
         .map(|dir| dir.join("projects"))
 }
 
-/// Removes the projects Claude Code made for one-off `rein-title-*` run
-/// folders (`-tmp-rein-title-XXXX/` holding an empty `memory/`), returning
+/// Removes the projects Claude Code made for one-off `rein-title-XXXXXX` run
+/// folders (`-tmp-rein-title-XXXXXX/` holding an empty `memory/`), returning
 /// how many went. Only empty folders are removed, one level at a time and
 /// never through a link, so anything with content stays.
 fn sweep_title_projects(projects: &Path) -> usize {
@@ -1308,7 +1308,7 @@ fn sweep_title_projects(projects: &Path) -> usize {
     };
     let mut removed = 0;
     for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().contains("rein-title-")
+        if !is_title_project(&entry.file_name().to_string_lossy())
             || !entry.file_type().is_ok_and(|kind| kind.is_dir())
         {
             continue;
@@ -1320,6 +1320,25 @@ fn sweep_title_projects(projects: &Path) -> usize {
         }
     }
     removed
+}
+
+/// Whether a project folder name is Claude Code's encoding of a one-off
+/// `rein-title-XXXXXX` run folder: the name ends in `rein-title-` and the
+/// six-character suffix `tempfile` adds, right after an encoded path separator.
+/// A real project such as `~/code/rein-title-gen` does not match.
+fn is_title_project(name: &str) -> bool {
+    const PREFIX: &str = "-rein-title-";
+    const SUFFIX_LEN: usize = 6;
+    let Some(start) = name.len().checked_sub(PREFIX.len() + SUFFIX_LEN) else {
+        return false;
+    };
+    let Some((prefix, suffix)) = name
+        .get(start..)
+        .and_then(|tail| tail.split_at_checked(PREFIX.len()))
+    else {
+        return false;
+    };
+    prefix == PREFIX && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
 /// The shared run folder's path. The system temp directory is shared by every
@@ -3035,12 +3054,15 @@ mod tests {
         std::fs::create_dir_all(root.join("-tmp-rein-title-a1B2c3/memory")).expect("mkdir");
         std::fs::create_dir_all(root.join("-tmp-rein-title-d4E5f6")).expect("mkdir");
         // One that holds a session is Claude's history, and stays.
-        std::fs::create_dir_all(root.join("-tmp-rein-title-kept")).expect("mkdir");
-        std::fs::write(root.join("-tmp-rein-title-kept/session.jsonl"), "{}").expect("write");
-        std::fs::create_dir_all(root.join("-tmp-rein-title-notes/memory")).expect("mkdir");
-        std::fs::write(root.join("-tmp-rein-title-notes/memory/MEMORY.md"), "x").expect("write");
-        // Someone's own project is never looked at.
+        std::fs::create_dir_all(root.join("-tmp-rein-title-Kp7q9z")).expect("mkdir");
+        std::fs::write(root.join("-tmp-rein-title-Kp7q9z/session.jsonl"), "{}").expect("write");
+        std::fs::create_dir_all(root.join("-tmp-rein-title-Nt0e5s/memory")).expect("mkdir");
+        std::fs::write(root.join("-tmp-rein-title-Nt0e5s/memory/MEMORY.md"), "x").expect("write");
+        // Someone's own projects are never looked at, even one whose path
+        // has `rein-title-` in it.
         std::fs::create_dir_all(root.join("-home-me-code/memory")).expect("mkdir");
+        std::fs::create_dir_all(root.join("-home-me-code-rein-title-gen/memory")).expect("mkdir");
+        std::fs::create_dir_all(root.join("-home-me-rein-title-a1B2c3-app/memory")).expect("mkdir");
 
         assert_eq!(sweep_title_projects(root), 2);
         let mut left: Vec<String> = std::fs::read_dir(root)
@@ -3058,16 +3080,39 @@ mod tests {
             left,
             [
                 "-home-me-code",
-                "-tmp-rein-title-kept",
-                "-tmp-rein-title-notes"
+                "-home-me-code-rein-title-gen",
+                "-home-me-rein-title-a1B2c3-app",
+                "-tmp-rein-title-Kp7q9z",
+                "-tmp-rein-title-Nt0e5s"
             ]
         );
         assert!(
-            root.join("-tmp-rein-title-notes/memory/MEMORY.md")
+            root.join("-tmp-rein-title-Nt0e5s/memory/MEMORY.md")
                 .is_file()
         );
         assert!(root.join("-home-me-code/memory").is_dir());
+        assert!(root.join("-home-me-code-rein-title-gen/memory").is_dir());
+        assert!(root.join("-home-me-rein-title-a1B2c3-app/memory").is_dir());
         assert_eq!(sweep_title_projects(&root.join("missing")), 0);
+    }
+
+    #[test]
+    fn only_a_one_off_run_folders_encoded_name_counts_as_a_title_project() {
+        assert!(is_title_project("-tmp-rein-title-a1B2c3"));
+        assert!(is_title_project(
+            "C--Users-me-AppData-Local-Temp-rein-title-Zz09aB"
+        ));
+        // A real project whose path mentions the prefix.
+        assert!(!is_title_project("-home-me-code-rein-title-gen"));
+        assert!(!is_title_project("-home-me-code-rein-title-generator"));
+        assert!(!is_title_project("-home-me-rein-title-a1B2c3-app"));
+        // The suffix is exactly six letters or digits after a separator.
+        assert!(!is_title_project("-tmp-rein-title-a1B2c"));
+        assert!(!is_title_project("-tmp-rein-title-a1-2c3"));
+        assert!(!is_title_project("-tmp-xrein-title-a1B2c3"));
+        assert!(!is_title_project("rein-title-a1B2c3"));
+        assert!(!is_title_project("-tmp-rein-title-a1B2cé"));
+        assert!(!is_title_project(""));
     }
 
     #[test]

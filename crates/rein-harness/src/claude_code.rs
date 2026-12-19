@@ -87,7 +87,8 @@ use crate::{
 
 mod background;
 mod cost;
-#[cfg(test)]
+// Every test here drives a fake `sh` CLI.
+#[cfg(all(test, unix))]
 mod cost_session_tests;
 #[cfg(test)]
 mod env_tests;

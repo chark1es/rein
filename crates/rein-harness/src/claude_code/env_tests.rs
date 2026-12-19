@@ -41,11 +41,55 @@ fn acp_children_drop_them_too() {
     }
 }
 
-/// The variables rein itself names for a session still reach it: the scrub
-/// only removes what was inherited.
+/// Set in the copy of the test binary that
+/// `a_launching_session_does_not_reach_the_child_but_what_rein_names_does`
+/// starts, which runs the real check.
+#[cfg(unix)]
+const CHILD_MARKER: &str = "REIN_TEST_PARENT_SESSION_CHILD";
+
+/// rein started from inside a Claude Code session: its variables are in rein's
+/// own environment. None reaches the Claude child, and the variables rein
+/// itself names for the session still apply.
+///
+/// The test process cannot set its own environment safely while other tests
+/// run, so it starts a copy of the test binary with that environment, running
+/// only this test, and the copy does the check.
 #[cfg(unix)]
 #[tokio::test]
-async fn a_variable_the_session_names_itself_still_applies() {
+async fn a_launching_session_does_not_reach_the_child_but_what_rein_names_does() {
+    if std::env::var_os(CHILD_MARKER).is_some() {
+        check_the_child_environment().await;
+        return;
+    }
+    let name = "claude_code::env_tests::\
+                a_launching_session_does_not_reach_the_child_but_what_rein_names_does";
+    let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+    command
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env(CHILD_MARKER, "1");
+    for variable in PARENT_SESSION {
+        command.env(variable, "from-the-parent-session");
+    }
+    let output = tokio::task::spawn_blocking(move || command.output())
+        .await
+        .expect("join")
+        .expect("run the test binary");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    // The copy ran the check rather than filtering every test out.
+    assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+}
+
+#[cfg(unix)]
+async fn check_the_child_environment() {
+    for variable in PARENT_SESSION {
+        assert_eq!(
+            std::env::var(variable).as_deref(),
+            Ok("from-the-parent-session"),
+            "the parent session's {variable} is in rein's environment"
+        );
+    }
     let workspace = tempfile::tempdir().expect("tempdir");
     let path = workspace.path().join("claude");
     let dump = workspace.path().join("env.txt");
@@ -70,6 +114,7 @@ async fn a_variable_the_session_names_itself_still_applies() {
     drop(events);
     session.shutdown().await.expect("shutdown");
     let env = std::fs::read_to_string(&dump).expect("env dump");
+    // What the session names wins over what was inherited.
     assert!(env.lines().any(|line| line == "CLAUDE_EFFORT=low"), "{env}");
     assert!(
         env.lines()
@@ -85,4 +130,5 @@ async fn a_variable_the_session_names_itself_still_applies() {
             "{name} reached the child"
         );
     }
+    assert!(!env.contains("from-the-parent-session"), "{env}");
 }

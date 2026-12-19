@@ -111,7 +111,7 @@ restores the session's earlier total too. rein records only what the total grew
 by since the previous result (t3code #44311). The adapter remembers each
 session's last total while the daemon runs, so a session resumed after its idle
 process ended still counts only the new turn. When the growth is unknown (the
-first turn after a daemon restart, a fork, a rewind, or a total that went down),
+first turn of a session resumed after a daemon restart, a fork, a rewind, or a total that went down),
 the turn reports no cost and is priced from its tokens with the price table, so
 spend is never counted twice. Claude Code turns recorded before this fix (rein
 2.7.0 and earlier) show more than they cost after the first turn of each
