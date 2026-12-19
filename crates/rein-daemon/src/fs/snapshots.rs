@@ -1055,6 +1055,42 @@ mod tests {
     }
 
     #[test]
+    fn empty_dispatch_markers_take_no_retention_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+        let store = SnapshotStore::new(dir.path()).unwrap();
+        let thread = ThreadId::new("th_1");
+        for turn in 0..2 {
+            let turn = TurnId::new(format!("turn_{turn:03}"));
+            store.open_turn(&workspace, &thread, &turn).unwrap();
+            fs::write(workspace.join("own.txt"), format!("{turn}")).unwrap();
+            store
+                .capture(&workspace, &thread, &turn, &["own.txt".into()])
+                .unwrap();
+        }
+        // Newer chat-only turns: each opened a manifest, no tool named a file.
+        for turn in 2..6 {
+            store
+                .open_turn(&workspace, &thread, &TurnId::new(format!("turn_{turn:03}")))
+                .unwrap();
+        }
+        let retention = Retention {
+            turns_per_thread: 2,
+            max_age: MAX_SNAPSHOT_AGE,
+            blob_grace: std::time::Duration::ZERO,
+        };
+        assert_eq!(store.prune(SystemTime::now(), retention).turns, 0);
+        for turn in 0..2 {
+            assert!(
+                !store
+                    .entries(&thread, &TurnId::new(format!("turn_{turn:03}")))
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
     fn prune_drops_old_turns_but_keeps_fresh_blobs_and_waits_for_restores() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("ws");
