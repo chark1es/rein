@@ -95,9 +95,9 @@ All notable changes to rein are recorded here. The format follows
   request open, a retry that never comes back, an Antigravity prompt left unanswered), rein stops
   the turn after 15 minutes of silence and marks it failed with a plain reason, so the next queued
   message runs and a parent thread, scheduled task or workflow waiting on it hears that it failed.
-  Time a tool runs, an approval waits or a subagent works never counts, and neither does a computer
-  that was asleep. While a provider retries a failed request by itself the turn says
-  **Retrying (2/10)** instead of failing. Set `REIN_TURN_STALL_MINUTES` to change the wait, or `0`
+  Time a tool runs, an approval waits, a subagent works or the model thinks (even when its thinking
+  is hidden) never counts, and neither does a computer that was asleep. While a provider retries a failed request by itself the turn says
+  **Retrying (2/10)** instead of failing; tap it to read the provider's words. Set `REIN_TURN_STALL_MINUTES` to change the wait, or `0`
   to turn it off (ADR-201).
 - **A thread whose saved agent conversation is gone keeps working.** When Claude Code, Codex,
   Antigravity or OpenCode no longer has the conversation a thread was resuming (cleaned-up

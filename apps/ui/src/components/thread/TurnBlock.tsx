@@ -500,9 +500,7 @@ function TurnBlockView({
         ))}
         {retry ? (
           // Nothing has come back yet, so a retry is the only news (ADR-201).
-          <div className="q-live-line q-live-state" title={retry.message}>
-            <span>{retryLabel(retry, t)}</span>
-          </div>
+          <RetryLine retry={retry} />
         ) : null}
         {stopped !== null ? (
           <div className={cn("q-live-line", "q-warn")}>
@@ -618,9 +616,13 @@ function TurnBlockView({
       ) : live ? (
         // Just what the agent is doing ("Thinking"): the composer already
         // shows that the turn is running.
-        <div className="q-live-line q-live-state" title={retry?.message}>
-          <span>{retry ? retryLabel(retry, t) : glyph.label}</span>
-        </div>
+        retry ? (
+          <RetryLine retry={retry} />
+        ) : (
+          <div className="q-live-line q-live-state">
+            <span>{glyph.label}</span>
+          </div>
+        )
       ) : null}
 
       {stopped !== null ? (
@@ -642,6 +644,28 @@ function TurnBlockView({
           </button>
         </div>
       ) : null}
+    </div>
+  );
+}
+
+/**
+ * The live line while the provider retries (ADR-201). Its words are behind a
+ * tap as well as a hover, since a phone has no hover.
+ */
+function RetryLine({ retry }: { retry: ProviderRetry }) {
+  const { t } = useTranslation("thread");
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="q-live-line q-live-state q-retry-line" title={retry.message}>
+      <button
+        type="button"
+        className="q-retry-toggle"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+      >
+        {retryLabel(retry, t)}
+      </button>
+      {open ? <span className="q-retry-words">{retry.message}</span> : null}
     </div>
   );
 }

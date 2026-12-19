@@ -61,6 +61,9 @@ pub struct CodexParser {
     /// Paces the proof of life sent for reasoning, which rein does not show
     /// (ADR-201).
     progress: crate::progress::ProgressThrottle,
+    /// Reasoning and compaction items started and not yet completed, which
+    /// may stream nothing for a long time (ADR-201).
+    reasoning: crate::progress::ReasoningGate,
 }
 
 #[derive(Clone, Debug)]
@@ -173,6 +176,7 @@ impl CodexParser {
             limit_seen: false,
             error_seen: false,
             progress: crate::progress::ProgressThrottle::default(),
+            reasoning: crate::progress::ReasoningGate::default(),
         }
     }
 
@@ -289,6 +293,7 @@ impl CodexParser {
                 self.limit_seen = false;
                 self.error_seen = false;
                 self.agent_deltas.clear();
+                let _ = self.reasoning.close_all();
                 self.state = AgentState::Thinking;
                 // The provider's own turn id is what a later `thread/fork`
                 // names as `lastTurnId`, so the daemon records it with the
@@ -529,13 +534,26 @@ impl CodexParser {
                     }]
                 }
             }
-            "reasoning" | "plan" | "userMessage" | "hookPrompt" | "functionCallOutput"
-            | "contextCompaction" => {
-                if item["type"].as_str() == Some("reasoning") {
+            // Reasoning (with or without summaries, which an API-key account
+            // may not get) and a compaction can run for a long time with
+            // nothing on the wire: the turn's request window is held from the
+            // item's start to its completion (ADR-201).
+            kind @ ("reasoning" | "contextCompaction") => {
+                if kind == "reasoning" {
                     self.state = AgentState::Thinking;
                 }
-                Vec::new()
+                let key = format!("{kind}:{id}");
+                let edge = if completed {
+                    self.reasoning.close(&key)
+                } else {
+                    self.reasoning.open(key)
+                };
+                match edge {
+                    Some(event) => vec![event],
+                    None => self.progress.tick().into_iter().collect(),
+                }
             }
+            "plan" | "userMessage" | "hookPrompt" | "functionCallOutput" => Vec::new(),
             "commandExecution" => self.on_command(item, completed),
             "fileChange" => self.on_file_change(item, completed),
             "mcpToolCall" => self.on_mcp_tool(item, completed),
@@ -746,6 +764,9 @@ impl CodexParser {
     }
 
     fn on_turn_completed(&mut self, params: &Value) -> Vec<HarnessEvent> {
+        // The turn's end closes whatever reasoning was open; the daemon's
+        // window ends with the turn, so nothing needs to be sent for it.
+        let _ = self.reasoning.close_all();
         let turn = &params["turn"];
         let status_text = turn["status"].as_str().unwrap_or("failed");
         let error_message = turn
@@ -1843,6 +1864,51 @@ mod session_tests {
         let delta = json!({"method":"item/reasoning/textDelta","params":{"delta":"thinking"}});
         assert_eq!(parser.push_value(&delta), vec![HarnessEvent::Progress]);
         assert!(parser.push_value(&delta).is_empty());
+    }
+
+    /// Reasoning without summaries (an API-key account may get none) and a
+    /// compaction stream nothing while they run: each holds the turn's
+    /// request window from its item's start to its completion (ADR-201).
+    #[test]
+    fn a_reasoning_or_compaction_item_holds_the_window_until_it_completes() {
+        let mut parser = CodexParser::new();
+        let item = |method: &str, item: Value| json!({"method":method,"params":{"threadId":"thread-1","turnId":"turn-1","item":item}});
+        let reasoning = |id: &str| json!({"type":"reasoning","id":id,"summary":[],"content":[]});
+        let compaction = json!({"type":"contextCompaction","id":"cc_1"});
+        assert_eq!(
+            parser.push_value(&item("item/started", reasoning("rs_1"))),
+            vec![HarnessEvent::Reasoning { open: true }]
+        );
+        assert_eq!(
+            parser.push_value(&item("item/completed", reasoning("rs_1"))),
+            vec![HarnessEvent::Reasoning { open: false }]
+        );
+        assert_eq!(
+            parser.push_value(&item("item/started", compaction.clone())),
+            vec![HarnessEvent::Reasoning { open: true }]
+        );
+        // Another item starting while one is open is proof of life only.
+        assert_eq!(
+            parser.push_value(&item("item/started", reasoning("rs_2"))),
+            vec![HarnessEvent::Progress]
+        );
+        assert!(
+            !parser
+                .push_value(&item("item/completed", compaction))
+                .contains(&HarnessEvent::Reasoning { open: false }),
+            "rs_2 is still open"
+        );
+        assert_eq!(
+            parser.push_value(&item("item/completed", reasoning("rs_2"))),
+            vec![HarnessEvent::Reasoning { open: false }]
+        );
+        // A turn's end clears an item that never completed, without a word.
+        parser.push_value(&item("item/started", reasoning("rs_3")));
+        parser.push_value(&json!({"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}}));
+        assert_eq!(
+            parser.push_value(&item("item/started", reasoning("rs_4"))),
+            vec![HarnessEvent::Reasoning { open: true }]
+        );
     }
 
     #[test]

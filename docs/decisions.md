@@ -15094,9 +15094,19 @@ person could not tell a retry from a hang.
    read from its message; still never a usage limit or a failure row), OpenCode
    `session.retry.scheduled` (OpenCode counts the first request as attempt 1, so its retry number
    is one less; the delay is `at` minus now) and the legacy `session.status` of type `retry`.
-   `HarnessEvent::Progress` is proof of life for reasoning, which no adapter shows: Claude
-   `thinking_delta`, Codex reasoning and plan deltas, OpenCode reasoning and compaction deltas and
-   ACP `agent_thought_chunk`, at most one every 5 s per session (`PROGRESS_INTERVAL`).
+   `HarnessEvent::Progress` is proof of life for every root, request-scoped frame an adapter
+   consumes without raising an event, at most one every 5 s per session (`PROGRESS_INTERVAL`):
+   any root Claude `stream_event` (thinking and signature deltas, block stops, tool input) and the
+   `system` frames `status`, `thinking_tokens` and `compact_boundary` (not `task_*`, which are a
+   subagent's, as t3code reads them); Codex reasoning and plan deltas and the start or completion
+   of a `reasoning` or `contextCompaction` item; OpenCode reasoning and compaction deltas; ACP
+   `agent_thought_chunk`; every ACTIVE Antigravity stream-json `step_update`.
+   `HarnessEvent::Reasoning { open }` reports work that may stream nothing at all while it lasts:
+   a Claude `thinking` or `redacted_thinking` block from its `content_block_start` to its
+   `content_block_stop` (omitted and redacted thinking send only a signature at the end), a Claude
+   compaction (`status: "compacting"` until the status moves on), and a Codex `reasoning` or
+   `contextCompaction` item from `item/started` to `item/completed` (an API-key account may get no
+   reasoning summaries, so no deltas). A new request or the turn's end closes it.
 2. **One request window per running turn, read by the manager tick.** It is a plain value on the
    active turn (`RequestWindow`), not a timer task, so nothing outlives the turn (t3code #41238).
    It opens on the first tick that sees the turn's prompt on the wire and restarts on every event
@@ -15104,7 +15114,8 @@ person could not tell a retry from a hang.
    steer must not reset it, t3code #45928), advertised commands, a controls change, a predicted
    prompt and background-work reports. A retry restarts it with the announced delay added and is
    kept as the failure's text until any other sign of life clears it. The window is held (and
-   restarts when the hold ends) while a tool call runs, an approval or secret card waits, one of
+   restarts when the hold ends) while a tool call runs, while `Reasoning` is open, an approval or
+   secret card waits, one of
    the provider's own subagents runs, a Stop or force stop is in flight, a usage limit pauses the
    thread, or the prompt is not on the wire yet. Holding during tools is what keeps a long build
    from being killed: t3code scopes its Claude timer to the request window for the same reason.
@@ -15113,27 +15124,49 @@ person could not tell a retry from a hang.
    Windows' monotonic clock runs on through suspend, Linux's and macOS's wall clock does (t3code
    #39395). A daemon too busy to tick for 10 s only delays the watchdog.
 4. **On expiry the turn fails, once.** The tick marks the turn stalled, and a task ends it through
-   `force_stop_agent`: interrupt, wait the force-stop grace, then end the agent's verified process
-   tree; the session is retired and the next queued message runs on a fresh one (the queue is not
-   held, unlike a person's Stop). Settlement reads `Failed` with the stall's message and
+   `force_stop_agent` with a `stall:<turn>` target, which acts only if that turn is still the
+   running one and still stalled, checked under the lock that starts the stop: a queued turn that
+   replaced it (its real end landed between the tick and the task) is never stopped for it. The
+   stop interrupts, waits the force-stop grace, then ends the agent's verified process tree; the
+   session is retired and the next queued message runs on a fresh one (the queue is not held,
+   unlike a person's Stop). Settlement reads `Failed` with the stall's message and
    `retryable: false` whatever the provider reported for the interrupt or the process end (a held
    transport report is dropped: that end was rein's), so a parent, schedule or workflow hears a
    failure. When the force stop could not end anything (no process rein may signal), the task
-   settles the turn itself. The message is the retry's words plus "Then nothing came back for 15
+   settles the turn itself and lets the session go the way an idle one is retired (its adapter's
+   own shutdown, never a signal to a process rein could not verify), so the next turn starts on a
+   fresh session instead of going to the agent that stopped answering.
+
+   The failure is **not retryable**. In rein `retryable` means trying the same prompt again is
+   safe (the guest projection words it so) and nothing retries on it by itself; a stall can come
+   after the turn already ran tools and changed files, so whether to send again is the person's
+   call, which the message invites ("Send the message again to retry"). A retryable failure would
+   also tell a guest that a resend is safe when it may not be. The message is the retry's words plus "Then nothing came back for 15
    minutes, so rein stopped the turn", or "<Harness> sent nothing for 15 minutes … The provider or
    a gateway may not be responding."
 5. **Shown while it lasts.** `ThreadSummary.provider_retry` (optional, absent on older daemons)
    carries the retry while it is the provider's last word; the turn's live line reads "Retrying
-   (2/5)", "Retrying (attempt 3)" or "Retrying", with the provider's message as its tooltip.
+   (2/5)", "Retrying (attempt 3)" or "Retrying"; a hover or a tap (a phone has no hover) shows the
+   provider's message. The retry is part of the summary signature, so a retry cleared by any sign
+   of life leaves the row on the next tick even when that event published nothing.
 6. **A setting.** The window is 15 minutes; `REIN_TURN_STALL_MINUTES` changes it and `0` turns the
    watchdog off.
 
 **Consequences.**
 
-- A provider that legitimately says nothing for 15 minutes with no tool running is stopped. None is
-  known: reasoning counts as speech, and t3code found none in practice.
+- The window is stricter than t3code's: t3code arms its Claude watch on a request's start and
+  clears it on the first root frame until the next request, and arms its Codex watch only on
+  `willRetry`, so it never runs a silence-anywhere window on either. rein does, to catch a stream
+  that stops mid-request, and makes that safe by counting every request frame as life and holding
+  the window while reasoning or a compaction is open. What is left to stop is a provider that,
+  outside a tool, a reasoning block and a compaction, sends no frame of any kind for 15 minutes.
+- A stream that stops inside an open reasoning block holds the window, as t3code's cleared watch
+  does: only the provider's own request timeout ends it then, which a gateway that holds the
+  request open defeats. That gap is accepted over killing a long hidden think.
 - A turn whose tool call never reports its end keeps the window held, so it can still hang; t3code
-  closes such calls elsewhere.
+  closes such calls elsewhere. Antigravity's stream-json fallback never reports a tool's end
+  (pre-existing), so on that transport any turn that used a tool is never caught; a follow-up
+  closes its calls.
 - OpenCode's 45 s silent-stream reconnect (ADR-198) and ACP's own end-of-turn handling are
   unchanged and act first; the watchdog only sees what they leave running, and a turn they
   settled is no longer active, so it is never handled twice.

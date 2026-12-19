@@ -365,9 +365,11 @@ async fn an_agent_that_ignores_the_interrupt_is_ended() {
 }
 
 /// When rein may not end the agent (no process it can verify), the turn is
-/// still settled, so nothing waits on it forever.
+/// still settled, so nothing waits on it forever, and the session is let go:
+/// the message queued behind it runs on a fresh session instead of going to
+/// the agent that stopped answering (where it would stall again).
 #[tokio::test]
-async fn a_stall_rein_cannot_kill_still_settles() {
+async fn a_stall_rein_cannot_kill_still_settles_and_lets_the_session_go() {
     let run = Stalling::start_with(FakeHarness::new().with_ignored_interrupt(), |manager| {
         assert!(
             manager
@@ -379,10 +381,265 @@ async fn a_stall_rein_cannot_kill_still_settles() {
     })
     .await;
     let mut events = run.manager.subscribe();
+    run.manager
+        .send_message(&run.thread_id, "queued-b".into(), Vec::new())
+        .await
+        .expect("queue B");
     run.after(WINDOW).await;
     let seen = until_completed(&mut events, &run.turn_id).await;
     assert_eq!(completion(&seen), TurnStatus::Failed);
     assert_eq!(errors(&seen).len(), 1);
+    // B's first send on a fresh session completes at once; on the stalled
+    // session it would wait on the gate for ever.
+    let (_, b) = tokio::time::timeout(Duration::from_secs(10), next_turn_completion(&mut events))
+        .await
+        .expect("B runs");
+    assert_eq!(b, TurnStatus::Completed);
+    assert_eq!(run.sessions.get(), 2, "B ran on a fresh session");
+    run.gate.release();
+}
+
+/// The watchdog's stop names the turn it found silent. A turn that is not
+/// that turn, or no longer stalled (its real end landed and a queued message
+/// took its place), is never stopped for it.
+#[tokio::test]
+async fn the_stall_stop_never_stops_another_turn() {
+    let (harness, interrupts) = FakeHarness::new().with_interrupt_count();
+    let run = Stalling::start(harness).await;
+    let target = |turn: &TurnId| format!("stall:{turn}");
+    // The named turn runs but is not stalled.
+    run.manager
+        .force_stop_agent(&run.thread_id, Some(&target(&run.turn_id)))
+        .await
+        .expect("a no-op");
+    // A stalled turn runs, but the stop names the one before it.
+    let earlier = TurnId::new("turn_stalled_before");
+    run.handle
+        .lock()
+        .await
+        .active
+        .as_mut()
+        .expect("A runs")
+        .stalled = Some("silent".into());
+    run.manager
+        .force_stop_agent(&run.thread_id, Some(&target(&earlier)))
+        .await
+        .expect("a no-op");
+    run.manager
+        .inner
+        .end_stalled_turn(run.thread_id.clone(), earlier);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    {
+        let mut record = run.handle.lock().await;
+        assert_eq!(interrupts.get(), 0, "nothing was interrupted");
+        assert_eq!(record.force_stopping, None);
+        assert!(record.live_generation().is_some(), "the session stays");
+        let active = record.active.as_mut().expect("A still runs");
+        assert_eq!(active.turn_id, run.turn_id);
+        active.stalled = None;
+    }
+    assert_eq!(run.sessions.get(), 1);
+    run.gate.release();
+}
+
+/// Each reason silence is expected holds the window on its own, and lets it
+/// go once it ends.
+#[tokio::test]
+async fn every_hold_condition_holds_the_window_and_lets_it_go() {
+    type Toggle = fn(&mut ThreadRecord, bool);
+    fn active(record: &mut ThreadRecord) -> &mut ActiveTurn {
+        record.active.as_mut().expect("A runs")
+    }
+    let cases: [(&str, Toggle); 9] = [
+        ("a running tool", |record, on| {
+            let tools = &mut active(record).tools;
+            if on {
+                tools.insert(
+                    "build".into(),
+                    super::session_cleanup::running_tool("build", Utc::now()),
+                );
+            } else {
+                tools.clear();
+            }
+        }),
+        ("hidden reasoning", |record, on| {
+            active(record)
+                .window
+                .observe(&HarnessEvent::Reasoning { open: on }, Instant::now());
+        }),
+        ("an approval", |record, on| {
+            if on {
+                record.pending_approvals.insert(
+                    "apr_1".into(),
+                    PendingApproval {
+                        kind: ApprovalKind::Command,
+                        owner: WaitOwner::Turn(None),
+                        forward: None,
+                        mirror: false,
+                        also: Vec::new(),
+                        provider_id: "7".into(),
+                        generation: 0,
+                        remote: None,
+                        options: Vec::new(),
+                        native_subagent: None,
+                        shown: ShownHand::default(),
+                        subagent_id: None,
+                    },
+                );
+            } else {
+                record.pending_approvals.clear();
+            }
+        }),
+        ("a secret card", |record, on| {
+            if on {
+                record.pending_secrets.insert(
+                    "sec_1".into(),
+                    PendingSecretCard {
+                        owner: WaitOwner::Turn(None),
+                    },
+                );
+            } else {
+                record.pending_secrets.clear();
+            }
+        }),
+        ("a native subagent", |record, on| {
+            if on {
+                let turn_id = active(record).turn_id.clone();
+                let subagent = rein_protocol::NativeSubagent {
+                    task_id: "agent_1".into(),
+                    tool_call_id: None,
+                    title: "Explore".into(),
+                    prompt: None,
+                    agent_type: None,
+                    model: None,
+                    status: rein_protocol::NativeSubagentStatus::Running,
+                    background: false,
+                    depth: 1,
+                    parent_task_id: None,
+                    started_at: Utc::now(),
+                    finished_at: None,
+                    activity: None,
+                    tool_uses: 0,
+                    tokens: 0,
+                    summary: None,
+                    harness: Some(HarnessKind::ClaudeCode),
+                    session_id: None,
+                };
+                record
+                    .native_live
+                    .insert("agent_1".into(), (turn_id, subagent));
+            } else {
+                record.native_live.clear();
+            }
+        }),
+        ("a force stop", |record, on| {
+            record.force_stopping = on.then_some(1);
+        }),
+        ("a usage limit", |record, on| {
+            record.scheduled_limit = on.then_some(ScheduledLimit {
+                reset_at: None,
+                auto_resume: true,
+                generation: None,
+                schedule_id: None,
+                parked_turn: None,
+                ceiling: None,
+                grant: None,
+            });
+        }),
+        ("a Stop in flight", |record, on| {
+            active(record).dispatch.stopping.store(on, Ordering::SeqCst);
+        }),
+        ("a stall being ended", |record, on| {
+            active(record).stalled = on.then(|| "silent".to_owned());
+        }),
+    ];
+    let run = Stalling::start(FakeHarness::new()).await;
+    {
+        let mut record = run.handle.lock().await;
+        assert!(
+            !record.request_window_held(),
+            "a running turn with nothing pending is not held"
+        );
+        for (name, toggle) in cases {
+            toggle(&mut record, true);
+            assert!(record.request_window_held(), "{name} holds the window");
+            toggle(&mut record, false);
+            assert!(!record.request_window_held(), "{name} lets it go");
+        }
+    }
+    run.gate.release();
+}
+
+/// Hidden reasoning can last many minutes with nothing on the wire: an open
+/// reasoning block holds the window, and once it closes the window counts
+/// from then.
+#[tokio::test]
+async fn a_long_hidden_think_is_not_killed() {
+    let mut run = Stalling::start(FakeHarness::new()).await;
+    run.emit(HarnessEvent::Reasoning { open: true }, |record| {
+        record
+            .active
+            .as_ref()
+            .is_some_and(|active| active.window.reasoning())
+    })
+    .await;
+    for _ in 0..3 {
+        run.after(WINDOW).await;
+        assert!(run.still_running().await, "an open think holds the window");
+    }
+    run.emit(HarnessEvent::Reasoning { open: false }, |record| {
+        record
+            .active
+            .as_ref()
+            .is_some_and(|active| !active.window.reasoning())
+    })
+    .await;
+    run.after(WINDOW - chrono::Duration::minutes(1)).await;
+    assert!(
+        run.still_running().await,
+        "the window starts when it closes"
+    );
+    run.after(chrono::Duration::minutes(1)).await;
+    let turn_id = run.turn_id.clone();
+    let seen = until_completed(&mut run.events, &turn_id).await;
+    assert_eq!(completion(&seen), TurnStatus::Failed);
+    run.gate.release();
+}
+
+/// A retry the provider moved on from leaves the row, whichever event ended
+/// it: the tick publishes the change even when that event published nothing.
+#[tokio::test]
+async fn a_cleared_retry_is_published_by_the_tick() {
+    let mut run = Stalling::start(FakeHarness::new()).await;
+    run.emit(retry(), |record| {
+        record
+            .active
+            .as_ref()
+            .is_some_and(|active| active.window.retry_view().is_some())
+    })
+    .await;
+    run.manager.tick_now().await;
+    while run.events.try_recv().is_ok() {}
+    // Life that publishes nothing by itself.
+    {
+        let mut record = run.handle.lock().await;
+        let active = record.active.as_mut().expect("A runs");
+        assert!(
+            active
+                .window
+                .observe(&HarnessEvent::Progress, Instant::now())
+        );
+    }
+    run.manager.tick_now().await;
+    let mut cleared = false;
+    while let Ok(wire) = run.events.try_recv() {
+        if let Event::ThreadUpserted(summary) = &wire.event
+            && summary.thread_id == run.thread_id
+        {
+            cleared = summary.provider_retry.is_none();
+        }
+    }
+    assert!(cleared, "the row no longer shows the retry");
     run.gate.release();
 }
 

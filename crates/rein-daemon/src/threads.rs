@@ -3868,6 +3868,9 @@ struct SummarySignature {
     /// What the thread waits on (ADR-078): a wait that starts or ends while
     /// the thread stays Working changes nothing else, and must still publish.
     waits: Vec<rein_protocol::ThreadWait>,
+    /// The provider retry the running turn shows (ADR-201): any sign of life
+    /// clears it, through whichever event, and the row must drop it then.
+    provider_retry: Option<rein_protocol::ProviderRetry>,
 }
 
 impl SummarySignature {
@@ -3886,6 +3889,7 @@ impl SummarySignature {
             rewind: summary.rewind,
             file_rewind: summary.file_rewind,
             waits: summary.waits.clone(),
+            provider_retry: summary.provider_retry.clone(),
         }
     }
 }
@@ -4669,6 +4673,10 @@ impl ThreadRecord {
             rewind: self.rewind_method(),
             file_rewind: self.offers_file_rewind(),
             waits: self.waits.current().to_vec(),
+            provider_retry: self
+                .active
+                .as_ref()
+                .and_then(|active| active.window.retry_view()),
         };
         // Every test checks the shortcut against the summary it stands for.
         #[cfg(test)]
@@ -13282,7 +13290,9 @@ impl ThreadManager {
     /// `agent_id`, when given, names the one agent the person chose (from a
     /// load warning's sample). When another agent has replaced it on the
     /// thread since, nothing is stopped and the request is refused: a stop
-    /// chosen for one agent never ends the next.
+    /// chosen for one agent never ends the next. A `stop:` or `stall:` id
+    /// instead names a turn (an unresponsive Stop's, a silent turn's), and
+    /// nothing is stopped unless that turn is still running in that state.
     ///
     /// A harness that cannot resume its conversation starts the next session
     /// blank, so retiring it owes the thread's history to the next turn,
@@ -13312,6 +13322,15 @@ impl ThreadManager {
                 if !record.active.as_ref().is_some_and(|active| {
                     active.turn_id.as_str() == stopped
                         && active.dispatch.stop_unresponsive.load(Ordering::SeqCst)
+                }) {
+                    return Ok(());
+                }
+            } else if let Some(stalled) = agent_id.and_then(watchdog::stalled_turn_of) {
+                // The watchdog's stop is scoped to the turn it found silent,
+                // checked under the lock that starts the stop: a turn that
+                // replaced it is never stopped for it (ADR-201).
+                if !record.active.as_ref().is_some_and(|active| {
+                    active.turn_id.as_str() == stalled && active.stalled.is_some()
                 }) {
                     return Ok(());
                 }
@@ -23244,7 +23263,9 @@ impl Inner {
             let retry_shown = self.observe_request_window(&mut record, &event);
             if matches!(
                 event,
-                HarnessEvent::Progress | HarnessEvent::ProviderRetry { .. }
+                HarnessEvent::Progress
+                    | HarnessEvent::ProviderRetry { .. }
+                    | HarnessEvent::Reasoning { .. }
             ) {
                 if retry_shown
                     && let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await
@@ -24626,7 +24647,9 @@ impl Inner {
                     }
                 }
                 // Taken by the request window above (ADR-201).
-                HarnessEvent::Progress | HarnessEvent::ProviderRetry { .. } => {}
+                HarnessEvent::Progress
+                | HarnessEvent::ProviderRetry { .. }
+                | HarnessEvent::Reasoning { .. } => {}
                 HarnessEvent::Notice { message } => {
                     // A notice describes the session, not a failure: it is its
                     // own row, and the turn keeps its outcome.

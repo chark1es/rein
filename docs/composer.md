@@ -238,10 +238,10 @@ Cmd/Ctrl+Enter uses the other action. Add Shift when Enter inserts a new line.
   while no tool runs, no approval or question waits for you and none of its subagents
   works, rein stops the turn as Stop and Force stop would and marks it failed with the
   reason, so the queue moves on (it is not held) and a parent thread, scheduled task or
-  workflow hears it. Reasoning you don't see counts as the agent talking, and a computer
-  that slept doesn't count as silence. When the provider retries a failed request by
+  workflow hears it. Reasoning you don't see counts as the agent talking, a long think
+  whose text is hidden never counts as silence, and neither does a computer that slept. When the provider retries a failed request by
   itself, the turn shows **Retrying (2/10)**, or just **Retrying** when the provider gives
-  no count, until the agent answers again; a retry followed by 15 minutes of silence
+  no count (tap it for the provider's words), until the agent answers again; a retry followed by 15 minutes of silence
   fails with the provider's own words. `REIN_TURN_STALL_MINUTES` on the computer changes
   the wait; `0` turns it off (ADR-201).
 - **Send now** starts the selected message and resumes a held queue when idle. While

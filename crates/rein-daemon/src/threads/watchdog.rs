@@ -14,10 +14,14 @@
 //! - opens once the turn's prompt is on the wire;
 //! - restarts on any sign of life from the provider (output, a tool call, a
 //!   plan, usage, or the adapters' throttled [`HarnessEvent::Progress`] for
-//!   reasoning nobody sees);
+//!   every frame of the request they show nothing for: reasoning, a
+//!   signature, a status or thinking-token report, a compaction);
 //! - restarts on a provider retry notice with the announced delay added, and
 //!   keeps the notice to fail with;
-//! - is held open while a tool runs, an approval or a secret card waits for
+//! - is held open while a tool runs, while the provider reasons or compacts
+//!   with nothing on the wire ([`HarnessEvent::Reasoning`] open: hidden,
+//!   omitted or redacted thinking can last many minutes), an approval or a
+//!   secret card waits for
 //!   the person, a subagent of the provider runs, a Stop or force stop is in
 //!   flight, or a usage limit pauses the thread, because then silence is
 //!   expected;
@@ -27,9 +31,12 @@
 //!
 //! When a window expires, the turn is marked stalled and ended through the
 //! force-stop path (interrupt, then end the agent's processes if it ignores
-//! that), and its settlement reads `Failed` with the stall's own message, not
-//! retryable, whatever the provider reported for the interrupt. A message
-//! queued behind it then runs on a fresh session.
+//! that), scoped to the stalled turn so a turn that replaced it is never
+//! stopped for it. Its settlement reads `Failed` with the stall's own message,
+//! not retryable, whatever the provider reported for the interrupt. A message
+//! queued behind it then runs on a fresh session; when rein may not end the
+//! agent's processes, the session is let go without them, so the next turn
+//! still starts fresh instead of going to the process that stopped answering.
 
 use super::*;
 
@@ -53,6 +60,8 @@ pub(super) struct RequestWindow {
     retry: Option<rein_protocol::ProviderRetry>,
     /// The readings of the last check, to tell host sleep from silence.
     checked: Option<(Instant, DateTime<Utc>)>,
+    /// The provider reasons or compacts with nothing on the wire.
+    reasoning: bool,
 }
 
 /// What an event from the provider does to the request window.
@@ -61,6 +70,8 @@ enum Touch {
     Life,
     /// A retry notice: the window restarts with the delay added.
     Retry,
+    /// A sign of life that also opens or closes a reasoning hold.
+    Reasoning(bool),
     /// Says nothing about the running request.
     Nothing,
 }
@@ -70,6 +81,7 @@ enum Touch {
 fn touch_of(event: &HarnessEvent) -> Touch {
     match event {
         HarnessEvent::ProviderRetry { .. } => Touch::Retry,
+        HarnessEvent::Reasoning { open } => Touch::Reasoning(*open),
         // A steer is the person's, not the provider's (t3code #45928). The
         // others describe the session or the harness's background work, not
         // the request the turn waits on.
@@ -106,9 +118,13 @@ impl RequestWindow {
     /// Applies one event from the turn's provider, read at `now`. Returns
     /// whether the retry shown on the turn changed.
     pub(super) fn observe(&mut self, event: &HarnessEvent, now: Instant) -> bool {
-        match touch_of(event) {
+        let touch = touch_of(event);
+        if let Touch::Reasoning(open) = touch {
+            self.reasoning = open;
+        }
+        match touch {
             Touch::Nothing => false,
-            Touch::Life => {
+            Touch::Life | Touch::Reasoning(_) => {
                 if self.since.is_some() {
                     self.since = Some(now);
                 }
@@ -137,6 +153,11 @@ impl RequestWindow {
                 changed
             }
         }
+    }
+
+    /// Whether the provider reasons or compacts with nothing on the wire.
+    pub(super) fn reasoning(&self) -> bool {
+        self.reasoning
     }
 
     /// The retry the turn shows, while one is the provider's last word.
@@ -207,7 +228,7 @@ fn sentence(text: &str) -> String {
 
 impl ThreadRecord {
     /// Whether silence from the running turn's provider is expected now.
-    fn request_window_held(&self) -> bool {
+    pub(super) fn request_window_held(&self) -> bool {
         let Some(active) = self.active.as_ref() else {
             return true;
         };
@@ -215,6 +236,7 @@ impl ThreadRecord {
             || active.dispatch.stopping.load(Ordering::SeqCst)
             || active.stalled.is_some()
             || !active.tools.is_empty()
+            || active.window.reasoning()
             || !self.pending_approvals.is_empty()
             || !self.pending_secrets.is_empty()
             || !self.native_live.is_empty()
@@ -264,28 +286,63 @@ impl Inner {
 
     /// Ends a turn whose request window expired, on its own task.
     ///
-    /// The force stop interrupts the turn and, when the agent ignores that,
-    /// ends its processes; either way the settlement reads the stall. When it
-    /// could not end anything (no process rein may signal), the turn is
-    /// settled here, so the thread still stops waiting on it.
+    /// The force stop is scoped to `turn_id`: under the lock that starts it,
+    /// it checks that the stalled turn is still the running one, so a turn
+    /// that replaced it in the meantime (its real end landed and a queued
+    /// message was claimed) is never stopped for it. The stop interrupts the
+    /// turn and, when the agent ignores that, ends its processes; either way
+    /// the settlement reads the stall.
+    ///
+    /// When it could not end anything (no process rein may signal), the turn
+    /// is settled here, so the thread still stops waiting on it, and the
+    /// session is let go the way an idle one is, through its adapter's own
+    /// shutdown and never by signalling a process rein could not verify: the
+    /// next turn then starts on a fresh session instead of going to the agent
+    /// that stopped answering.
     pub(super) fn end_stalled_turn(self: &Arc<Self>, thread_id: ThreadId, turn_id: TurnId) {
         let manager = ThreadManager {
             inner: Arc::clone(self),
         };
         tokio::spawn(async move {
-            if let Err(error) = manager.force_stop_agent(&thread_id, None).await {
-                tracing::warn!(%thread_id, %error, "a stalled turn's agent could not be stopped");
-            }
+            let target = format!("{STALL_TARGET}{turn_id}");
+            let refused = match manager.force_stop_agent(&thread_id, Some(&target)).await {
+                Ok(()) => false,
+                Err(error) => {
+                    tracing::warn!(%thread_id, %error, "a stalled turn's agent could not be stopped");
+                    true
+                }
+            };
             let Ok(handle) = manager.inner.handle(&thread_id).await else {
                 return;
             };
-            let message = {
-                let record = handle.lock().await;
-                match record.active.as_ref() {
+            let (message, retired, owed) = {
+                let mut record = handle.lock().await;
+                let message = match record.active.as_ref() {
                     Some(active) if active.turn_id == turn_id => active.stalled.clone(),
                     _ => None,
+                };
+                let mut retired = None;
+                let mut owed = None;
+                if refused
+                    && message.is_some()
+                    && let Some(generation) = record.live_generation()
+                {
+                    owed = record
+                        .owe_history_after_retiring()
+                        .then(|| record.meta.clone());
+                    retired = record.retire_idle_session(generation);
                 }
+                (message, retired, owed)
             };
+            if let Some(meta) = owed {
+                manager.inner.save_history_handoff(&meta).await;
+            }
+            if let Some((session, done)) = retired {
+                tracing::warn!(%thread_id, "letting go of a stalled session rein could not stop");
+                manager
+                    .inner
+                    .retire_in_background(thread_id.clone(), session, done);
+            }
             if let Some(message) = message {
                 manager
                     .inner
@@ -294,6 +351,14 @@ impl Inner {
             }
         });
     }
+}
+
+/// The prefix of the force-stop target that names a stalled turn.
+const STALL_TARGET: &str = "stall:";
+
+/// The turn a force-stop target names as stalled, when it names one.
+pub(super) fn stalled_turn_of(agent_id: &str) -> Option<&str> {
+    agent_id.strip_prefix(STALL_TARGET)
 }
 
 #[cfg(test)]

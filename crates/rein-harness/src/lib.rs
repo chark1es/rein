@@ -494,6 +494,18 @@ pub enum HarnessEvent {
     /// nothing for it. An adapter sends it at most every
     /// [`PROGRESS_INTERVAL`], for frames that otherwise raise no event.
     Progress,
+    /// The provider started (`open`) or finished work it reports no progress
+    /// on while it lasts: a reasoning block or item whose text is hidden,
+    /// omitted or redacted, or a context compaction (ADR-201).
+    ///
+    /// Proof of life, like [`HarnessEvent::Progress`]; while it is open the
+    /// daemon also holds the turn's request window, as it does while a tool
+    /// runs, because the model can think for a long time with nothing on the
+    /// wire. A turn's end closes it.
+    Reasoning {
+        /// Whether such work is now in progress.
+        open: bool,
+    },
     /// The native conversation this session was started to continue is gone
     /// (ADR-200), and nothing of the current prompt reached a conversation.
     ///
