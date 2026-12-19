@@ -460,3 +460,136 @@ async fn a_limit_reported_before_the_claim_ends_the_turn_unwritten() {
     remove_pause(&manager);
     manager.shutdown().await;
 }
+
+/// Waits until the active turn's dispatch has held at least `count` events.
+async fn wait_for_holds(handle: &ThreadHandle, count: usize) {
+    assert!(
+        wait_until(|| handle.try_lock().is_ok_and(|record| {
+            record
+                .active
+                .as_ref()
+                .is_some_and(|active| active.dispatch.held_holds() >= count)
+        }))
+        .await,
+        "the pump never held {count} events for the pending write"
+    );
+}
+
+/// A finished turn's late output held before a promoted turn's write on the
+/// same session is dropped, and the promoted turn's own first output, read
+/// after its write began, is published under it.
+///
+/// The late words are held for the write attempt current at the claim. Once
+/// the write begins, that attempt is no longer held. The hold used to keep its
+/// stale owner when the turn's own first event arrived, so that event joined
+/// the stale output and was dropped with it: the reply lost its opening, and a
+/// limit or completion arriving first was lost the same way. Before that, the
+/// stale output was re-tagged and published under the new turn.
+#[tokio::test]
+async fn a_promoted_turns_own_output_survives_a_late_update_held_before_its_write() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_test");
+    let (harness, injector) = FakeHarness::with_events(Vec::new()).with_event_injector();
+    let (harness, sends) = harness.with_send_count();
+    let (harness, sessions) = harness.with_session_count();
+    // The first prompt runs; the promoted one waits in its write.
+    let (harness, write) = harness.with_send_gate_after(1);
+    let manager = open_test_manager(harness, host.clone()).await;
+    let mut events = manager.subscribe();
+
+    let created = manager
+        .create_thread(new_thread(host, workspace.path(), "first"))
+        .await
+        .expect("create thread");
+    tokio::time::timeout(Duration::from_secs(10), sends.wait_for(1))
+        .await
+        .expect("the first prompt was never written");
+    manager
+        .send_message(&created.thread_id, "queued".into(), Vec::new())
+        .await
+        .expect("queue");
+    let handle = manager
+        .inner
+        .handle(&created.thread_id)
+        .await
+        .expect("thread handle");
+    assert_eq!(handle.lock().await.meta.queued.len(), 1, "it waits");
+
+    // The first turn ends on a live session, which takes the queued message.
+    let pause = install_pause(&manager);
+    injector.emit(HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        usage: Usage::default(),
+    });
+    let promoted = next_started_turn(&mut events, &[&created.turn_id]).await;
+    reached(&pause.checked, "the promoted claim").await;
+    pause.resume.notify_one();
+    reached(&pause.claimed, "the promoted write").await;
+    {
+        let record = handle.lock().await;
+        let active = record.active.as_ref().expect("the promoted turn");
+        assert_eq!(active.turn_id, promoted);
+        assert!(active.promoted, "the queue's message is a promoted turn");
+        assert!(
+            active.dispatch.started_generation().is_none(),
+            "it runs on the session the first turn used"
+        );
+    }
+
+    // The finished turn's last words arrive after the claim, before the write.
+    injector.emit(HarnessEvent::TextDelta {
+        text: "late words".into(),
+    });
+    wait_for_holds(&handle, 1).await;
+
+    // The write begins and waits in the adapter.
+    remove_pause(&manager);
+    pause.write.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), sends.wait_for(2))
+        .await
+        .expect("the promoted write never began");
+
+    // The promoted turn's own reply arrives while its write is pending.
+    injector.emit(HarnessEvent::TextDelta {
+        text: "own words".into(),
+    });
+    injector.emit(HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        usage: Usage::default(),
+    });
+    wait_for_holds(&handle, 2).await;
+    write.release();
+
+    let (mut late, mut own) = (0, 0);
+    let status = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let wire = next_event(&mut events).await;
+            match wire.event {
+                Event::MessageDelta { turn_id, text, .. } => {
+                    if text.contains("late words") {
+                        late += 1;
+                    }
+                    if text.contains("own words") {
+                        assert_eq!(turn_id, promoted, "its own words are the promoted turn's");
+                        own += 1;
+                    }
+                }
+                Event::TurnCompleted {
+                    turn_id, status, ..
+                } if turn_id == promoted => return status,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the promoted turn never completed");
+    assert_eq!(status, TurnStatus::Completed);
+    assert_eq!(late, 0, "the finished turn's late words were published");
+    assert_eq!(own, 1, "the promoted turn's own words were published");
+    assert_eq!(sessions.get(), 1, "the session was reused");
+    let record = handle.lock().await;
+    assert!(record.active.is_none(), "no turn is left running");
+    drop(record);
+
+    manager.shutdown().await;
+}

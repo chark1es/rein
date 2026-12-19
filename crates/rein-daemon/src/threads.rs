@@ -2937,24 +2937,37 @@ fn is_held_lifecycle(event: &HarnessEvent) -> bool {
     )
 }
 
-/// Tags the pump's held output with the dispatch and write attempt it waits on.
+/// Tags the pump's held output with the dispatch and write attempt it waits on,
+/// before the next event is held.
 ///
-/// An owner already set for the same dispatch is kept: the first event held
-/// decides the attempt. A session started for this turn holds its first report
-/// for the write about to begin; an event read after its completion (when the
-/// session has finished a turn) would otherwise re-tag the whole hold to the
-/// current attempt, which that write leaves behind, and drop the report.
-fn keep_held_owner(
+/// An owner for the same dispatch whose attempt is still held is kept: the
+/// first event held decides the attempt. A session started for this turn holds
+/// its first report for the write about to begin; an event read after its
+/// completion (when the session has finished a turn) would otherwise re-tag the
+/// whole hold to the current attempt, which that write leaves behind, and drop
+/// the report.
+///
+/// Any other owner is stale: a finished turn's late output held before this
+/// turn's write began, or another dispatch's. What it holds can no longer be
+/// released, so it is dropped here, exactly as the top of the pump's loop would
+/// drop it, before the new event joins the hold. Keeping the stale owner would
+/// put this turn's own first event behind it and drop both; re-tagging the
+/// stale output would publish the finished turn's words under this one.
+fn claim_held_owner(
     owner: &mut Option<(Arc<TurnDispatch>, u64)>,
+    held: &mut VecDeque<HarnessEvent>,
+    held_counted: &mut usize,
     dispatch: Arc<TurnDispatch>,
     attempt: u64,
 ) {
-    if owner
-        .as_ref()
-        .is_some_and(|(held, _)| Arc::ptr_eq(held, &dispatch))
+    if let Some((existing, existing_attempt)) = owner.as_ref()
+        && Arc::ptr_eq(existing, &dispatch)
+        && dispatch.holds_attempt(*existing_attempt)
     {
         return;
     }
+    held.clear();
+    *held_counted = 0;
     *owner = Some((dispatch, attempt));
 }
 
@@ -24046,6 +24059,15 @@ impl Inner {
                         )
                     };
                     drop(record);
+                    #[cfg(test)]
+                    dispatch.note_held_event();
+                    claim_held_owner(
+                        &mut held_owner,
+                        &mut held,
+                        &mut held_counted,
+                        dispatch,
+                        attempt,
+                    );
                     let mut coalesced = false;
                     if let HarnessEvent::TextDelta { text } = &event
                         && let Some(HarnessEvent::TextDelta { text: last }) = held.back_mut()
@@ -24070,9 +24092,6 @@ impl Inner {
                             );
                         }
                     }
-                    #[cfg(test)]
-                    dispatch.note_held_event();
-                    keep_held_owner(&mut held_owner, dispatch, attempt);
                     continue;
                 }
             }
@@ -24108,10 +24127,16 @@ impl Inner {
             };
             if let Some((dispatch, attempt)) = held_completion {
                 drop(record);
-                held.push_back(event);
                 #[cfg(test)]
                 dispatch.note_held_event();
-                keep_held_owner(&mut held_owner, dispatch, attempt);
+                claim_held_owner(
+                    &mut held_owner,
+                    &mut held,
+                    &mut held_counted,
+                    dispatch,
+                    attempt,
+                );
+                held.push_back(event);
                 continue;
             }
             // A turn whose prompt is not on the wire yet cannot own this
