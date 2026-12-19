@@ -6,8 +6,9 @@ import { type FakeIndexedDb, fakeIndexedDb } from "@/test/indexedDb";
 /**
  * The hosted web app opened with a `?pair=` (ADR-098): it goes through the
  * same full decode and endpoint check as Add a computer (`readDirectLink`)
- * before anything is stored. One that fails is stripped and not stored, the
- * computer in use stays selected, and the shell says why once.
+ * before it is offered (ADR-230, `webPairOffer.test.ts`). One that fails is
+ * stripped and not offered, the computer in use stays selected, and the
+ * shell says why once.
  */
 
 vi.mock("@/lib/client/wasm", () => ({ loadTransportWasm: async () => undefined }));
@@ -134,12 +135,14 @@ describe("a hosted tab opened with a direct pairing it can't use", () => {
     expect(again.toasts).toHaveLength(0);
   });
 
-  it("stores one that decodes, for the client to pair with", async () => {
+  it("offers one that decodes, and stores nothing before a yes (ADR-230)", async () => {
     const good = pairing("wss://atlas.example.ts.net");
     const { secrets, config, toasts } = await boot(`/app/?pair=${encodeURIComponent(good)}`);
     expect(window.location.search).toBe("");
-    expect(secrets.peekSecret("rein.secure.pairing-uri")).toBe(good);
-    expect(config).toMatchObject({ pairing: good, secure: true });
+    expect(secrets.peekSecret("rein.secure.pairing-uri")).toBeNull();
+    expect(config).toMatchObject({ pairing: null, secure: false });
+    const { currentLinkOffer } = await import("./linkOffer");
+    expect(currentLinkOffer()).toMatchObject({ kind: "direct", raw: good });
     expect(toasts).toHaveLength(0);
   });
 

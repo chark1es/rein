@@ -53,6 +53,7 @@ import { noteLinkArrived } from "./otaSafeApply";
 import {
   parsePairingUrl as classifyPairingUrl,
   connectPairingExpired,
+  isDirectPairingUrl,
   LinkError,
   linkErrorText,
   parseConnectPairing,
@@ -266,6 +267,21 @@ function isDurableLink(raw: string): boolean {
 }
 
 /**
+ * Whether a link is a direct or rein-connect pairing, which only makes an
+ * offer (ADR-230). It is recorded as delivered when the person answers the
+ * offer (`linkOffer.ts`), or when it turns out unusable, not when it is read:
+ * an app killed before the answer offers it again on its next start.
+ */
+function isOfferLink(raw: string): boolean {
+  try {
+    const kind = classifyPairingUrl(raw)?.kind;
+    return kind === "direct" || kind === "connect";
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Stores the daemon a `rein://connect?daemon=&token=` link names. Only a debug
  * build gets here (the emulator script's launch, `DEV_CONNECT`;
  * `readPairingLink` refuses the link in a release build, ADR-230). It is the
@@ -297,6 +313,7 @@ async function launchLinks(): Promise<string[]> {
     return takeUndelivered(
       urls.filter((url): url is string => typeof url === "string"),
       isDurableLink,
+      isOfferLink,
     );
   } catch {
     // Older shells may not expose the command; taps and Add a computer still work.
@@ -363,6 +380,10 @@ export type DirectLink = {
  * {@link directLinkError}. Nothing is stored or replaced before it returns.
  */
 export async function readDirectLink(raw: string): Promise<DirectLink> {
+  // Its shape first, so the gate never rests on the decoder alone: an app
+  // link to `pair` with an endpoint, a daemon key and a secret. A web page
+  // that carries the same fields is not a pairing link.
+  if (!isDirectPairingUrl(raw)) throw directLinkError();
   let pairing: DirectPairing;
   try {
     pairing = await decodeDirectPairing(raw);
@@ -411,25 +432,29 @@ async function offerLink(action: { kind: "direct" | "connect"; raw: string }): P
 }
 
 /**
- * Takes on the `?pair=` the hosted web app was opened with (ADR-098), through
- * {@link readDirectLink} like every other direct link: one that fails the
- * decoder or the endpoint check is not stored, the computer in use stays
- * selected, and the shell says why once ({@link reportLaunchLinkFailures}).
- * The link is already off the address bar. One that passes is stored for the
- * client bootstrap, as `?pair=` always was; a rein-connect machine in use
- * keeps precedence over it, as before.
+ * Offers the `?pair=` a browser page was opened with: the page `reind` serves
+ * and the hosted web app (ADR-098) alike. Any web page, chat or email can
+ * link to either with a pairing for its own computer, so it is a link from
+ * outside like any other (ADR-230): it goes through {@link readDirectLink}
+ * and is only offered on Add a computer. Nothing is stored and the computer
+ * in use stays selected until the person's yes. A link that fails the decoder
+ * or the endpoint check (or is not a direct pairing at all) makes no offer,
+ * and the shell says why once ({@link reportLaunchLinkFailures}). The link
+ * is already off the address bar.
  */
-async function adoptBootPairing(): Promise<void> {
+async function offerBootPairing(): Promise<void> {
   const raw = takeBootPairing();
   if (raw === null) return;
-  let link: DirectLink;
+  // Demo mode (ADR-069) keeps no pairing, and leaving it is the way to pair.
+  if (isDemoMode()) return;
   try {
-    link = await readDirectLink(raw);
+    const link = await readDirectLink(raw);
+    offerPairingLink(
+      directLinkOffer({ raw: link.raw, ...link.pairing }, await directComputerInUse()),
+    );
   } catch (error) {
     launchFailures.push(error);
-    return;
   }
-  await setSecret(DIRECT_PAIRING_KEY, link.raw);
 }
 
 /**
@@ -446,7 +471,9 @@ async function coldStartPairing(links: readonly string[]): Promise<Pairing | nul
         return null;
       }
     } catch (error) {
-      // Keep looking: one malformed URL should not hide a good one.
+      // Keep looking: one malformed URL should not hide a good one. An
+      // unusable pairing link has nothing to offer again: said once is enough.
+      if (isOfferLink(raw)) markDelivered([raw], isDurableLink);
       launchFailures.push(error);
     }
   }
@@ -557,7 +584,7 @@ async function boot(): Promise<void> {
  */
 export async function preparePlatform(): Promise<void> {
   await prepareSecrets();
-  await adoptBootPairing();
+  await offerBootPairing();
   if (!isMobileShell) return;
   watchDeepLinks();
   // Android keeps the page running once the app is put away; iOS suspends it.
@@ -596,9 +623,11 @@ function watchDeepLinks(): void {
     noteLinkArrived();
     // A warm link is a delivery the person just made, so it is always acted
     // on, even one seen before. The plugin now answers `getCurrent` with it
-    // too; recorded here, the next start does not act on it again.
+    // too; recorded here, the next start does not act on it again. A pairing
+    // link is recorded once its offer is answered instead, so an app killed
+    // before the answer offers it again (ADR-230).
     markDelivered(
-      detail.filter((raw): raw is string => typeof raw === "string"),
+      detail.filter((raw): raw is string => typeof raw === "string" && !isOfferLink(raw)),
       isDurableLink,
     );
     for (const raw of detail) {
@@ -621,7 +650,10 @@ function watchDeepLinks(): void {
           return;
         }
         if (action) {
-          void offerLink(action).catch(linkFailed);
+          void offerLink(action).catch((error: unknown) => {
+            markDelivered([raw], isDurableLink);
+            linkFailed(error);
+          });
           return;
         }
       } catch (error) {

@@ -12,6 +12,7 @@ import {
   setLegacyDatabaseTimeoutForTests,
   setSaveRetryForTests,
   setSecret,
+  takeBootPairing,
 } from "./secrets";
 
 function memoryStorage(): Storage {
@@ -97,7 +98,11 @@ describe("platform secret store", () => {
     await prepareSecrets();
 
     expect(peekSecret("rein.token")).toBe("boot-token");
-    expect(peekSecret("rein.secure.pairing-uri")).toBe("rein://pair?c=1");
+    // A `?pair=` is never stored at boot: it is handed over once, to be
+    // offered on Add a computer (ADR-230).
+    expect(peekSecret("rein.secure.pairing-uri")).toBeNull();
+    expect(takeBootPairing()).toBe("rein://pair?c=1");
+    expect(takeBootPairing()).toBeNull();
     expect(replaceState).toHaveBeenCalledOnce();
     const [, , url] = replaceState.mock.calls[0] as [unknown, unknown, string];
     expect(url).not.toContain("token=");

@@ -371,10 +371,12 @@ describe("cold-start links on the phone", () => {
 
 describe("a launch link is acted on once, across reloads and restarts", () => {
   it("keeps the pairing chosen after a cold-start direct link", async () => {
-    // Opened by link A; then the person pairs with B from Add a computer.
+    // Opened by link A; then the person pairs with B from Add a computer,
+    // which stores B and drops A's offer (`adoptDirectPairing`).
     const first = await bootPhone([DIRECT_LINK]);
     const chosen = DIRECT_LINK.replace("one-time", "chosen-later");
     first.writes.set("rein.secure.pairing-uri", chosen);
+    (await import("./linkOffer")).dismissLinkOffer();
 
     // Leaving the demo (or any reload) restarts the page; Android still
     // answers `getCurrent` with link A.
@@ -435,6 +437,8 @@ describe("a launch link is acted on once, across reloads and restarts", () => {
 
   it("keeps fingerprints of links, never the links", async () => {
     await bootPhone([DIRECT_LINK]);
+    // A pairing link is recorded once its offer is answered.
+    (await import("./linkOffer")).dismissLinkOffer();
     const kept = window.localStorage.getItem("rein.deep-links.delivered") ?? "";
     expect(kept).not.toBe("");
     expect(kept).not.toContain("one-time");
@@ -456,6 +460,78 @@ describe("a launch link is acted on once, across reloads and restarts", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("a pairing link the person has not answered (ADR-230)", () => {
+  it("is offered again when the app was killed before the answer", async () => {
+    const first = await bootPhone([DIRECT_LINK]);
+    expect(await linkOffer()).toMatchObject({ kind: "direct", raw: DIRECT_LINK });
+
+    // Killed with the card still up; reopened with the same link.
+    restoreFromRecents();
+    const second = await bootPhone([DIRECT_LINK], first.writes);
+    expect(await linkOffer()).toMatchObject({ kind: "direct", raw: DIRECT_LINK });
+    const { getState } = await import("@/lib/store/appStore");
+    expect(getState().ui.route).toEqual(ADD_ROUTE);
+    // Still only an offer: nothing stored on either start.
+    expect(second.writes.has("rein.secure.pairing-uri")).toBe(false);
+  });
+
+  it("offers a rein-connect link again after a reload before the answer", async () => {
+    await bootPhone([CONNECT_LINK], new Map(), { appLoaded: true });
+    reload();
+    await bootPhone([CONNECT_LINK], new Map(), { appLoaded: true });
+    expect(await linkOffer()).toMatchObject({ kind: "connect", raw: CONNECT_LINK });
+    const { pendingPairing } = await import("@/features/remote/remoteStore");
+    expect(pendingPairing()).toBeNull();
+  });
+
+  it("offers a link opened while the app ran again, cold, if it was never answered", async () => {
+    const first = await bootPhone();
+    window.dispatchEvent(new CustomEvent("rein-deep-link", { detail: [DIRECT_LINK] }));
+    await vi.waitFor(async () => expect(await linkOffer()).toMatchObject({ kind: "direct" }));
+
+    restoreFromRecents();
+    await bootPhone([DIRECT_LINK], first.writes);
+    expect(await linkOffer()).toMatchObject({ kind: "direct", raw: DIRECT_LINK });
+  });
+
+  it("is not offered again once the person said no", async () => {
+    const first = await bootPhone([DIRECT_LINK]);
+    (await import("./linkOffer")).dismissLinkOffer();
+
+    restoreFromRecents();
+    const second = await bootPhone([DIRECT_LINK], first.writes);
+    expect(await linkOffer()).toBeNull();
+    expect(second.writes.has("rein.secure.pairing-uri")).toBe(false);
+  });
+
+  it("is not offered again once the person said yes", async () => {
+    const first = await bootPhone([DIRECT_LINK]);
+    const offers = await import("./linkOffer");
+    const offer = offers.currentLinkOffer();
+    expect(offer).not.toBeNull();
+    expect(offers.takeLinkOffer(offer as NonNullable<typeof offer>)).toBe(offer);
+
+    restoreFromRecents();
+    await bootPhone([DIRECT_LINK], first.writes);
+    expect(await linkOffer()).toBeNull();
+  });
+
+  it("says once, not on every start, why a broken one was not offered", async () => {
+    const first = await bootPhone([TRUNCATED_DIRECT_LINK]);
+    first.mobile.reportLaunchLinkFailures();
+    const toasts = await import("@/test/toasts");
+    expect(toasts.lastToast()).toMatchObject({ title: "Couldn't use that link" });
+
+    restoreFromRecents();
+    const second = await bootPhone([TRUNCATED_DIRECT_LINK], first.writes);
+    const again = await import("@/test/toasts");
+    const before = again.shownToasts().length;
+    second.mobile.reportLaunchLinkFailures();
+    expect(again.shownToasts()).toHaveLength(before);
+    expect(await linkOffer()).toBeNull();
   });
 });
 

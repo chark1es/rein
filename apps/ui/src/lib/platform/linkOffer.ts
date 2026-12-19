@@ -14,11 +14,17 @@
  * the one the person just opened.
  *
  * Nothing here is stored. An offer lives in memory for this page, so a link
- * dropped by a restart is simply opened again.
+ * dropped by a restart is simply opened again: the phone records a launch
+ * link as handled only once the person answers its offer (yes or no), so an
+ * app killed before the answer offers the same link again on its next cold
+ * start (`deliveredLinks.ts`). A browser page opened with `?pair=` offers it
+ * the same way; boot took the link off the address bar, so a reload before
+ * the answer drops it, and the person opens the link again.
  */
 
 import { ADD_COMPUTER_ROUTE } from "@/lib/router";
 import { navigate } from "@/lib/store/appStore";
+import { markDelivered } from "./deliveredLinks";
 
 /** The directly paired computer a direct offer would take the place of. */
 export type ReplacedComputer = { endpoint: string; label: string | null };
@@ -84,6 +90,15 @@ function emit(): void {
   for (const listener of listeners) listener();
 }
 
+/**
+ * The person answered the offer for `raw` (or another pairing took its
+ * place): the launch link that made it is handled, so no later start offers
+ * it again. Only a fingerprint is kept, never the link.
+ */
+function answered(raw: string): void {
+  markDelivered([raw], () => true);
+}
+
 function looking(): boolean {
   return typeof document === "undefined" || document.visibilityState !== "hidden";
 }
@@ -136,6 +151,7 @@ export function subscribeLinkOffer(listener: () => void): () => void {
 export function takeLinkOffer(expected: LinkOffer): LinkOffer | null {
   if (shown !== expected) return null;
   shown = null;
+  answered(expected.raw);
   emit();
   return expected;
 }
@@ -155,6 +171,7 @@ export function replaceLinkOffer(expected: LinkOffer, next: LinkOffer): boolean 
 /** The person said no: the link is forgotten and nothing changed. */
 export function dismissLinkOffer(): void {
   if (shown === null && waiting === null) return;
+  for (const offer of [shown, waiting]) if (offer !== null) answered(offer.raw);
   shown = null;
   waiting = null;
   emit();
