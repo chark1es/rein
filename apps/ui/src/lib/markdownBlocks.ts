@@ -25,23 +25,136 @@ const BLANK = /^[ \t]*$/;
 const CONTINUES = /^(?:[ \t]|(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$))/;
 
 /**
+ * Where a scan stood after the last complete line of a text it cut. Each line
+ * is read once, in order, and what it does depends only on the lines before
+ * it, so a longer text that starts with `prefix` resumes from here and gets
+ * exactly the blocks a full scan would (T3 Code #55625).
+ */
+type Checkpoint = {
+  /** The text up to and including its last newline. */
+  prefix: string;
+  /** Blocks finished before `blockStart`. */
+  blocks: string[];
+  blockStart: number;
+  fence: string | null;
+  fenceIndent: number;
+  afterBlank: boolean;
+  /** A line left of an indented fence ended cutting: the rest is one block. */
+  stopped: boolean;
+};
+
+/** Streams remembered at once, and the characters their prefixes may hold. */
+const CHECKPOINTS_MAX = 8;
+const CHECKPOINT_CHARS_MAX = 512_000;
+const checkpoints: Checkpoint[] = [];
+let checkpointChars = 0;
+/** Lines read since the last reset, so tests can see a resumed scan's cost. */
+let linesRead = 0;
+
+function remember(checkpoint: Checkpoint): void {
+  if (checkpoint.prefix.length === 0 || checkpoint.prefix.length > CHECKPOINT_CHARS_MAX) return;
+  while (
+    checkpoints.length >= CHECKPOINTS_MAX ||
+    checkpointChars + checkpoint.prefix.length > CHECKPOINT_CHARS_MAX
+  ) {
+    checkpointChars -= checkpoints.shift()?.prefix.length ?? 0;
+  }
+  checkpoints.push(checkpoint);
+  checkpointChars += checkpoint.prefix.length;
+}
+
+/** The longest remembered prefix of `text`, taken out of the list. */
+function takeCheckpoint(text: string): Checkpoint | null {
+  let best = -1;
+  for (let index = checkpoints.length - 1; index >= 0; index -= 1) {
+    const { prefix } = checkpoints[index] as Checkpoint;
+    if (
+      prefix.length <= text.length &&
+      (best < 0 || prefix.length > (checkpoints[best] as Checkpoint).prefix.length) &&
+      text.startsWith(prefix)
+    ) {
+      best = index;
+    }
+  }
+  if (best < 0) return null;
+  const [found] = checkpoints.splice(best, 1);
+  checkpointChars -= found?.prefix.length ?? 0;
+  return found ?? null;
+}
+
+/** Forget every checkpoint. For tests. */
+export function resetMarkdownBlockCheckpoints(): void {
+  checkpoints.length = 0;
+  checkpointChars = 0;
+  linesRead = 0;
+}
+
+/** Lines read since the last reset. For tests. */
+export function markdownLinesRead(): number {
+  return linesRead;
+}
+
+/**
  * The text cut into blocks that join back to it exactly, or `null` when it
  * must be rendered whole.
+ *
+ * A streamed reply calls this with a longer text each time. It resumes from
+ * the last complete line it saw, so a delta costs the new lines rather than
+ * the whole reply.
  */
 export function splitMarkdownBlocks(text: string): string[] | null {
-  if (text.includes("\r") || text.startsWith("﻿") || DOCUMENT_WIDE.test(text)) return null;
-  const blocks: string[] = [];
-  let blockStart = 0;
-  let lineStart = 0;
-  let fence: string | null = null;
-  let fenceIndent = 0;
-  let afterBlank = false;
-  for (const line of text.split("\n")) {
+  return scan(text, takeCheckpoint(text));
+}
+
+/** The same cut, always from the start. For tests. */
+export function splitMarkdownBlocksFresh(text: string): string[] | null {
+  return scan(text, null);
+}
+
+function scan(text: string, base: Checkpoint | null): string[] | null {
+  const from = base?.prefix.length ?? 0;
+  // Every rule below reads one line at a time, and the checkpoint ends on a
+  // line break, so testing the new lines alone matches testing all of them.
+  const tail = from === 0 ? text : text.slice(from);
+  if (
+    tail.includes("\r") ||
+    (from === 0 && text.startsWith("\uFEFF")) ||
+    DOCUMENT_WIDE.test(tail)
+  ) {
+    return null;
+  }
+  const blocks = base ? base.blocks.slice() : [];
+  let blockStart = base?.blockStart ?? 0;
+  let fence = base?.fence ?? null;
+  let fenceIndent = base?.fenceIndent ?? 0;
+  let afterBlank = base?.afterBlank ?? false;
+  let stopped = base?.stopped ?? false;
+  let lineStart = from;
+  let checkpoint: Checkpoint | null = null;
+  while (!stopped) {
+    const newline = text.indexOf("\n", lineStart);
+    if (newline < 0) {
+      // The last line may still grow, so it is not part of the checkpoint.
+      checkpoint = {
+        prefix: text.slice(0, lineStart),
+        blocks: blocks.slice(),
+        blockStart,
+        fence,
+        fenceIndent,
+        afterBlank,
+        stopped,
+      };
+    }
+    const line = text.slice(lineStart, newline < 0 ? text.length : newline);
+    linesRead += 1;
     const opener = FENCE.exec(line)?.[1];
     if (fence !== null) {
       // A line left of an indented fence may close the list item holding it,
       // which this does not follow: leave the rest whole.
-      if (/\S/.test(line.slice(0, fenceIndent))) break;
+      if (/\S/.test(line.slice(0, fenceIndent))) {
+        stopped = true;
+        break;
+      }
       if (
         opener &&
         opener[0] === fence[0] &&
@@ -61,8 +174,22 @@ export function splitMarkdownBlocks(text: string): string[] | null {
       fence = opener ?? null;
       if (opener) fenceIndent = line.indexOf(opener);
     }
-    lineStart += line.length + 1;
+    if (newline < 0) break;
+    lineStart = newline + 1;
   }
+  if (stopped) {
+    // Nothing more is cut, whatever comes later.
+    checkpoint = {
+      prefix: text.slice(0, text.lastIndexOf("\n") + 1),
+      blocks: blocks.slice(),
+      blockStart,
+      fence,
+      fenceIndent,
+      afterBlank,
+      stopped,
+    };
+  }
+  if (checkpoint) remember(checkpoint);
   blocks.push(text.slice(blockStart));
   return blocks;
 }
