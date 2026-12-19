@@ -86,6 +86,18 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Previews no longer drop the connection, keep their localhost address, and WSL pages reach the
+  right server.** A page loading through the preview tunnel now waits behind thread events instead
+  of in front of them, and several pages loading at once no longer drop the connection (which
+  reloaded every preview). A forwarded page opens at `localhost` on the server's own port when
+  nothing on this device uses it, and keeps the same port for the rest of the session, so its
+  cookies, storage and OAuth callbacks keep working. A WSL distro's dev servers go through the
+  tunnel, so a Windows server on the same port no longer answers in their place. A forward recovers
+  when the phone or the OS takes its listener away, the phone moves page bytes as base64 instead of
+  long number lists, and the scanner slows to every 30 s while the app's window is hidden. On Linux,
+  another user's process can no longer reach a forwarded server, and an agent browser tab that
+  finished opening after its call timed out now closes (ADR-205).
+
 - **A big paste into a busy terminal no longer freezes the connection.** Terminal input now waits
   in a queue per terminal, so a program that is not reading (a running install, a hung command) can
   no longer stall every thread and terminal on that connection. Past 1 MiB of waiting input, more
