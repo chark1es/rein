@@ -9,6 +9,14 @@
 //!   `task_notification` and `background_tasks_changed` system frames, plus
 //!   the launching tool to tell a Monitor from a plain background command),
 //!   and when a `ScheduleWakeup` will fire (its tool result's `scheduledFor`);
+//! - which `CronCreate` jobs (and `/loop`, built on them) the process keeps
+//!   (ADR-228). They live only in the CLI process, so the daemon must not end
+//!   an idle session that still holds one. rein drives the bare CLI, which has
+//!   no Stop hook to report `session_crons`, so the jobs are read from the
+//!   calls themselves: a `CronCreate` result adds one, a `CronDelete` result
+//!   removes it, and a one-time job is spent once it is due. A `durable`
+//!   job is written to `.claude/scheduled_tasks.json` and outlives the
+//!   process, so it is not tracked;
 //! - who owns the open turn. rein runs Claude with `--replay-user-messages`,
 //!   so the CLI echoes each prompt of rein's when it starts that prompt's
 //!   turn, after the previous turn's `result`. Every turn opens with a
@@ -22,13 +30,13 @@
 //! must: lines that cannot carry a background fact are skipped by a substring
 //! check before any JSON is parsed again.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Local, TimeZone, Utc};
 use rein_protocol::WaitTaskKind;
 use serde_json::Value;
 
-use crate::{HarnessEvent, NativeBackgroundTask};
+use crate::{HarnessEvent, NativeBackgroundTask, NativeCron};
 
 /// Claude Code's task types for background agents and workflows.
 const AGENT_TASK_TYPES: &[&str] = &[
@@ -45,6 +53,17 @@ const COMMAND_TASK_TYPE: &str = "local_bash";
 /// bound.
 const MAX_TASKS: usize = 64;
 
+/// How early Claude Code may fire a scheduled prompt: a one-time job (or a
+/// wake-up) this close to due is spent when Claude starts a turn by itself.
+const EARLY_FIRE: chrono::Duration = chrono::Duration::minutes(2);
+
+/// A `CronCreate` call still waiting for its result.
+#[derive(Debug)]
+struct CronCall {
+    /// When the job fires, for a one-time job whose time could be read.
+    fires_at: Option<DateTime<Utc>>,
+}
+
 /// What the tracker knows about one session's background work.
 #[derive(Debug, Default)]
 pub(crate) struct BackgroundTracker {
@@ -54,6 +73,12 @@ pub(crate) struct BackgroundTracker {
     /// Tool-use ids of `ScheduleWakeup` calls still waiting for their result.
     wakeup_calls: HashSet<String>,
     wakeup_at: Option<DateTime<Utc>>,
+    /// `CronCreate` calls waiting for their result, by tool-use id.
+    cron_calls: HashMap<String, CronCall>,
+    /// `CronDelete` calls waiting for their result: tool-use id to job id.
+    cron_delete_calls: HashMap<String, String>,
+    /// Jobs the process keeps, by job id.
+    crons: BTreeMap<String, NativeCron>,
     /// Who owns the open turn, until its `result` arrives.
     turn: Option<TurnOwner>,
     /// Whether this CLI echoes rein's prompts. Every rein turn starts with an
@@ -168,11 +193,20 @@ impl BackgroundTracker {
         // A wake-up that is due (Claude fires it up to a minute early) is the
         // likely cause of this turn. It is spent either way, and holding the
         // thread for it any longer would outlive it.
-        if self
-            .wakeup_at
-            .is_some_and(|at| now >= at - chrono::Duration::minutes(2))
-        {
+        let mut spent = false;
+        if self.wakeup_at.is_some_and(|at| now >= at - EARLY_FIRE) {
             self.wakeup_at = None;
+            spent = true;
+        }
+        // A one-time job that is due is the other likely cause, and Claude
+        // deletes it once it fires.
+        let jobs = self.crons.len();
+        self.crons.retain(|_, cron| {
+            cron.fires_at
+                .is_none_or(|fires_at| now < fires_at - EARLY_FIRE)
+        });
+        spent |= self.crons.len() != jobs;
+        if spent {
             events.push(self.snapshot());
         }
         events
@@ -219,6 +253,7 @@ impl BackgroundTracker {
         HarnessEvent::BackgroundWork {
             tasks: self.tasks.values().cloned().collect(),
             wakeup_at: self.wakeup_at,
+            crons: self.crons.values().cloned().collect(),
         }
     }
 
@@ -229,7 +264,16 @@ impl BackgroundTracker {
             || line.contains("\"background_tasks_changed\"")
             || line.contains("\"ScheduleWakeup\"")
             || line.contains("\"Monitor\"")
-            || (!self.wakeup_calls.is_empty() && line.contains("\"tool_result\""))
+            || line.contains("\"CronCreate\"")
+            || line.contains("\"CronDelete\"")
+            || (self.awaits_results() && line.contains("\"tool_result\""))
+    }
+
+    /// Whether a call whose result the tracker reads is still open.
+    fn awaits_results(&self) -> bool {
+        !self.wakeup_calls.is_empty()
+            || !self.cron_calls.is_empty()
+            || !self.cron_delete_calls.is_empty()
     }
 
     fn on_system(&mut self, frame: &Value) -> bool {
@@ -321,18 +365,57 @@ impl BackgroundTracker {
                 Some("ScheduleWakeup") if self.wakeup_calls.len() < MAX_TASKS => {
                     self.wakeup_calls.insert(id);
                 }
+                Some("CronCreate") if self.cron_calls.len() < MAX_TASKS => {
+                    let input = block.get("input");
+                    // A durable job is persisted to `.claude/scheduled_tasks.json`
+                    // and does not die with the process: it needs no hold, and
+                    // a session that ends does not stop it.
+                    if input
+                        .and_then(|input| input.get("durable"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    // `recurring` defaults to true in Claude Code.
+                    let recurring = input
+                        .and_then(|input| input.get("recurring"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    let fires_at = (!recurring)
+                        .then(|| {
+                            input
+                                .and_then(|input| input.get("cron"))
+                                .and_then(Value::as_str)
+                                .and_then(|cron| one_time_fire(cron, Local::now()))
+                        })
+                        .flatten();
+                    self.cron_calls.insert(id, CronCall { fires_at });
+                }
+                Some("CronDelete") if self.cron_delete_calls.len() < MAX_TASKS => {
+                    if let Some(job_id) = block
+                        .get("input")
+                        .and_then(|input| string_field(input, "id"))
+                    {
+                        self.cron_delete_calls.insert(id, job_id);
+                    }
+                }
                 _ => {}
             }
         }
     }
 
     fn on_user(&mut self, frame: &Value) -> bool {
-        if self.wakeup_calls.is_empty() {
+        if !self.awaits_results() {
             return false;
         }
         let Some(blocks) = frame.pointer("/message/content").and_then(Value::as_array) else {
             return false;
         };
+        let crons_changed = self.on_cron_results(frame, blocks);
+        if self.wakeup_calls.is_empty() {
+            return crons_changed;
+        }
         let returned = blocks
             .iter()
             .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
@@ -340,7 +423,7 @@ impl BackgroundTracker {
             .filter(|id| self.wakeup_calls.remove(id))
             .count();
         if returned == 0 {
-            return false;
+            return crons_changed;
         }
         // `stop: true` reports `scheduledFor: 0`, and a failed call reports
         // nothing: both clear the wake-up. Losing the hold early is
@@ -353,8 +436,101 @@ impl BackgroundTracker {
             .and_then(|millis| Utc.timestamp_millis_opt(millis).single());
         let changed = self.wakeup_at != scheduled_for;
         self.wakeup_at = scheduled_for;
+        changed || crons_changed
+    }
+
+    /// Applies the results of `CronCreate` and `CronDelete` calls. Returns
+    /// whether the jobs changed.
+    ///
+    /// A refused call (`is_error`) changes nothing. A created job is keyed by
+    /// the id Claude returns (`tool_use_result.id`, else the first id-shaped
+    /// word of the text), or by the call's own id when there is none; a
+    /// deletion removes the job it names.
+    fn on_cron_results(&mut self, frame: &Value, blocks: &[Value]) -> bool {
+        let mut changed = false;
+        let results: Vec<&Value> = blocks
+            .iter()
+            .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
+            .collect();
+        // A structured result describes the frame's only tool result.
+        let structured = (results.len() == 1)
+            .then(|| frame.get("tool_use_result"))
+            .flatten();
+        for block in results {
+            let Some(call_id) = string_field(block, "tool_use_id") else {
+                continue;
+            };
+            let refused = block.get("is_error").and_then(Value::as_bool) == Some(true);
+            if let Some(call) = self.cron_calls.remove(&call_id) {
+                if refused || self.crons.len() >= MAX_TASKS {
+                    continue;
+                }
+                let job_id = structured
+                    .and_then(|result| string_field(result, "id"))
+                    .or_else(|| job_id_in_text(block))
+                    .unwrap_or(call_id);
+                self.crons.insert(
+                    job_id.clone(),
+                    NativeCron {
+                        job_id,
+                        fires_at: call.fires_at,
+                    },
+                );
+                changed = true;
+            } else if let Some(job_id) = self.cron_delete_calls.remove(&call_id)
+                && !refused
+            {
+                changed |= self.crons.remove(&job_id).is_some();
+            }
+        }
         changed
     }
+}
+
+/// The job id in a `CronCreate` result's text ("Scheduled recurring job
+/// 3f9a2c1d (every 15 minutes)…"): the word after "job" or "task".
+fn job_id_in_text(block: &Value) -> Option<String> {
+    let text = match block.get("content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => return None,
+    };
+    let mut words = text.split_whitespace();
+    while let Some(word) = words.next() {
+        if !matches!(word, "job" | "task") {
+            continue;
+        }
+        let id = words
+            .next()?
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
+        if !id.is_empty() && id.chars().any(|c| c.is_ascii_digit()) {
+            return Some(id.to_owned());
+        }
+    }
+    None
+}
+
+/// When a one-time cron (`M H DoM Mon *`, the CLI's local time) next fires
+/// after `now`. `None` when the expression is not one fixed time.
+fn one_time_fire(cron: &str, now: DateTime<Local>) -> Option<DateTime<Utc>> {
+    let fields: Vec<&str> = cron.split_whitespace().collect();
+    let [minute, hour, day, month, _] = fields.as_slice() else {
+        return None;
+    };
+    let minute: u32 = minute.parse().ok()?;
+    let hour: u32 = hour.parse().ok()?;
+    let day: u32 = day.parse().ok()?;
+    let month: u32 = month.parse().ok()?;
+    [now.year(), now.year() + 1].into_iter().find_map(|year| {
+        let at = Local
+            .with_ymd_and_hms(year, month, day, hour, minute, 0)
+            .earliest()?;
+        (at > now).then(|| at.with_timezone(&Utc))
+    })
 }
 
 fn task_kind(task_type: Option<&str>, started_by_monitor: bool) -> WaitTaskKind {
@@ -380,12 +556,15 @@ fn string_field(value: &Value, key: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::claude_code::protocol::ClaudeStreamParser;
+    use chrono::Timelike;
 
     fn background(
         events: &[HarnessEvent],
     ) -> Option<(Vec<NativeBackgroundTask>, Option<DateTime<Utc>>)> {
         events.iter().rev().find_map(|event| match event {
-            HarnessEvent::BackgroundWork { tasks, wakeup_at } => Some((tasks.clone(), *wakeup_at)),
+            HarnessEvent::BackgroundWork {
+                tasks, wakeup_at, ..
+            } => Some((tasks.clone(), *wakeup_at)),
             _ => None,
         })
     }
@@ -562,6 +741,217 @@ mod tests {
         })
         .to_string();
         assert!(parser.push_line(&line).is_empty());
+    }
+
+    fn crons(events: &[HarnessEvent]) -> Option<Vec<NativeCron>> {
+        events.iter().rev().find_map(|event| match event {
+            HarnessEvent::BackgroundWork { crons, .. } => Some(crons.clone()),
+            _ => None,
+        })
+    }
+
+    fn tool_call(id: &str, name: &str, input: serde_json::Value) -> String {
+        serde_json::json!({
+            "type": "assistant",
+            "message": {"content": [{"type": "tool_use", "id": id, "name": name, "input": input}]},
+            "parent_tool_use_id": null
+        })
+        .to_string()
+    }
+
+    fn tool_result(id: &str, text: &str, is_error: bool, structured: serde_json::Value) -> String {
+        serde_json::json!({
+            "type": "user",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": id, "content": text, "is_error": is_error}
+            ]},
+            "parent_tool_use_id": null,
+            "tool_use_result": structured
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_cron_job_is_held_from_its_result_until_it_is_deleted() {
+        let mut parser = ClaudeStreamParser::new();
+        parser.note_prompt_sent();
+        parser.push_line(&echo("/loop 15m check the deploy"));
+        parser.push_line(&tool_call(
+            "toolu_c1",
+            "CronCreate",
+            serde_json::json!({"cron": "*/15 * * * *", "prompt": "check the deploy", "recurring": true}),
+        ));
+        let events = parser.push_line(&tool_result(
+            "toolu_c1",
+            "Scheduled recurring job 3f9a2c1d (every 15 minutes).",
+            false,
+            serde_json::json!({"id": "3f9a2c1d", "humanSchedule": "every 15 minutes", "recurring": true}),
+        ));
+        let jobs = crons(&events).expect("the job is reported");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].job_id, "3f9a2c1d");
+        assert_eq!(jobs[0].fires_at, None, "a recurring job has no last fire");
+        // The turn's result does not end the job: it lives in the process.
+        parser.push_line(RESULT);
+
+        parser.note_prompt_sent();
+        parser.push_line(&echo("stop the loop"));
+        parser.push_line(&tool_call(
+            "toolu_d1",
+            "CronDelete",
+            serde_json::json!({"id": "3f9a2c1d"}),
+        ));
+        let events = parser.push_line(&tool_result(
+            "toolu_d1",
+            "Cancelled job 3f9a2c1d.",
+            false,
+            serde_json::json!({"id": "3f9a2c1d"}),
+        ));
+        assert_eq!(crons(&events), Some(Vec::new()), "the deletion releases it");
+    }
+
+    #[test]
+    fn a_durable_cron_job_is_not_held() {
+        // `durable: true` persists the job to `.claude/scheduled_tasks.json`:
+        // it outlives the process, so it neither holds the session nor is
+        // reported as stopped when the session ends.
+        let mut parser = ClaudeStreamParser::new();
+        parser.note_prompt_sent();
+        parser.push_line(&echo("remind me every morning"));
+        parser.push_line(&tool_call(
+            "toolu_c1",
+            "CronCreate",
+            serde_json::json!({"cron": "0 9 * * *", "prompt": "standup", "durable": true}),
+        ));
+        let events = parser.push_line(&tool_result(
+            "toolu_c1",
+            "Scheduled recurring job 7a7a7a7a (every day at 9am). Persisted to .claude/scheduled_tasks.json.",
+            false,
+            serde_json::json!({"id": "7a7a7a7a", "recurring": true, "durable": true}),
+        ));
+        assert!(crons(&events).unwrap_or_default().is_empty());
+
+        parser.push_line(&tool_call(
+            "toolu_c2",
+            "CronCreate",
+            serde_json::json!({"cron": "*/5 * * * *", "prompt": "check", "durable": false}),
+        ));
+        let events = parser.push_line(&tool_result(
+            "toolu_c2",
+            "Scheduled recurring job 5b5b5b5b (every 5 minutes).",
+            false,
+            serde_json::json!({"id": "5b5b5b5b", "recurring": true}),
+        ));
+        let jobs = crons(&events).expect("the session-only job is reported");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].job_id, "5b5b5b5b");
+    }
+
+    #[test]
+    fn a_refused_cron_call_holds_nothing_and_a_text_result_still_names_the_job() {
+        let mut parser = ClaudeStreamParser::new();
+        parser.note_prompt_sent();
+        parser.push_line(&echo("schedule it"));
+        parser.push_line(&tool_call(
+            "toolu_bad",
+            "CronCreate",
+            serde_json::json!({"cron": "61 * * * *", "prompt": "x"}),
+        ));
+        let events = parser.push_line(&tool_result(
+            "toolu_bad",
+            "Invalid cron expression '61 * * * *'.",
+            true,
+            serde_json::Value::Null,
+        ));
+        assert_eq!(crons(&events), None, "nothing changed");
+
+        // A CLI that returns only text: the id is read from it.
+        parser.push_line(&tool_call(
+            "toolu_c2",
+            "CronCreate",
+            serde_json::json!({"cron": "0 9 * * 1-5", "prompt": "standup"}),
+        ));
+        let events = parser.push_line(&tool_result(
+            "toolu_c2",
+            "Scheduled recurring job a1b2c3d4 (weekdays at 9:00).",
+            false,
+            serde_json::Value::Null,
+        ));
+        assert_eq!(crons(&events).expect("held")[0].job_id, "a1b2c3d4");
+        parser.push_line(&tool_call(
+            "toolu_d2",
+            "CronDelete",
+            serde_json::json!({"id": "a1b2c3d4"}),
+        ));
+        // A refused deletion keeps the job.
+        let events = parser.push_line(&tool_result(
+            "toolu_d2",
+            "No scheduled job with id a1b2c3d4",
+            true,
+            serde_json::Value::Null,
+        ));
+        assert_eq!(crons(&events), None);
+    }
+
+    #[test]
+    fn a_one_time_job_is_spent_when_claude_starts_its_turn() {
+        let mut parser = ClaudeStreamParser::new();
+        parser.note_prompt_sent();
+        parser.push_line(&echo("remind me in a minute"));
+        // A one-time job a minute from now, in the CLI's local time.
+        let at = Local::now() + chrono::Duration::minutes(1);
+        let cron = format!(
+            "{} {} {} {} *",
+            at.minute(),
+            at.hour(),
+            at.day(),
+            at.month()
+        );
+        parser.push_line(&tool_call(
+            "toolu_o1",
+            "CronCreate",
+            serde_json::json!({"cron": cron, "prompt": "remind", "recurring": false}),
+        ));
+        let events = parser.push_line(&tool_result(
+            "toolu_o1",
+            "Scheduled one-shot task 77aa11bb.",
+            false,
+            serde_json::json!({"id": "77aa11bb", "recurring": false}),
+        ));
+        let jobs = crons(&events).expect("held");
+        assert!(
+            jobs[0].fires_at.is_some(),
+            "its fire time is known: {jobs:?}"
+        );
+        parser.push_line(RESULT);
+
+        // Claude fires it by itself: the job deletes itself, and the hold ends.
+        let events = parser.push_line(&assistant_text("here is your reminder"));
+        assert!(matches!(
+            events.first(),
+            Some(HarnessEvent::ProviderTurnStarted)
+        ));
+        assert_eq!(crons(&events), Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_one_time_cron_reads_its_next_fire_time() {
+        let now = Local.with_ymd_and_hms(2026, 12, 19, 10, 0, 0).unwrap();
+        let later = one_time_fire("30 14 19 12 *", now).expect("today");
+        assert_eq!(
+            later,
+            Local
+                .with_ymd_and_hms(2026, 12, 19, 14, 30, 0)
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+        // A time already past this year is next year's.
+        let next_year = one_time_fire("0 9 1 1 *", now).expect("next year");
+        assert_eq!(next_year.with_timezone(&Local).year(), 2027);
+        // Anything that is not one fixed time is not a one-time fire.
+        assert_eq!(one_time_fire("*/5 * * * *", now), None);
+        assert_eq!(one_time_fire("0 9 * * 1-5", now), None);
+        assert_eq!(one_time_fire("garbage", now), None);
     }
 
     #[test]

@@ -1967,6 +1967,15 @@ struct ThreadRecord {
     native_scrubs: native_scrub::NativeScrubs,
     /// Their final `stopped` records, written with the record's next append.
     native_orphans: Vec<(TurnId, rein_protocol::NativeSubagent)>,
+    /// Scheduled jobs (Claude Code's `CronCreate` and `/loop`) that ended
+    /// with a session that left the slot (ADR-228), and whether the cron
+    /// hold had passed its ceiling. Said in the thread by the record's next
+    /// append, so a job never stops silently.
+    ended_crons: Option<EndedCrons>,
+    /// The person's Stop reached the last turn and no turn has started since
+    /// (ADR-228). A usage limit reported now is about the work they stopped,
+    /// so it never arms an automatic resume.
+    stopped_since_turn: bool,
     /// Approvals and questions whose session left the slot or whose turn
     /// settled (ADR-196): nothing can answer them any more. Each is resolved
     /// on every client by the record's next append, and stays here until an
@@ -2535,6 +2544,59 @@ const RESTART_CONTINUE_SUPERSEDED: &str =
 
 /// A held goal's next turn when another turn already drives it (ADR-144).
 const GOAL_ALREADY_ON: &str = "the goal already went on; nothing was sent";
+
+/// The refusal of a Send whose settings need a fresh session while the live
+/// one runs work the thread waits on (ADR-228). The wording follows T3 Code's
+/// (#14726). Stop releases the wait (ADR-078), after which the message starts
+/// the fresh session.
+const BACKGROUND_WORK_BLOCKS_CHANGE: &str =
+    "this settings change would end the agent's background work";
+const BACKGROUND_WORK_BLOCKS_CHANGE_HINT: &str = "The agent is still running background agents or other work this thread waits on, and your model or setting change needs a new session, which would end them. Wait for them to finish, or press Stop, then send the message again.";
+
+/// The advice under a notice that scheduled jobs ended (ADR-228).
+const ENDED_CRONS_HINT: &str =
+    "They lived only in that session. Ask the agent to schedule them again if you still need them.";
+
+/// Scheduled jobs a session took with it when it ended (ADR-228).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EndedCrons {
+    /// How many jobs it kept.
+    jobs: usize,
+    /// The idle reaper or a settle ended the session because the cron hold
+    /// passed its ceiling. Any other end (a settings change, a dead
+    /// transport, a move) leaves this false.
+    past_ceiling: bool,
+}
+
+impl EndedCrons {
+    fn message(self) -> String {
+        let jobs = if self.jobs == 1 {
+            "1 scheduled job (CronCreate or /loop)".to_owned()
+        } else {
+            format!("{} scheduled jobs (CronCreate or /loop)", self.jobs)
+        };
+        if self.past_ceiling {
+            let hours = crate::thread_waits::CRON_HOLD_CEILING.num_hours();
+            format!(
+                "The agent's idle session was ended after {hours} hours, and the {jobs} it kept stopped with it"
+            )
+        } else {
+            format!("The agent's session ended, and the {jobs} it kept stopped with it")
+        }
+    }
+}
+
+/// Whether a live session still fits the thread's settings (ADR-228).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StaleSession {
+    /// It does, or it cannot be replaced now (a turn is already on it).
+    Current,
+    /// It runs settings the thread no longer has: replace this generation.
+    Replace(u64),
+    /// It runs settings the thread no longer has, but also work the thread
+    /// waits on, which replacing it would end: it stays.
+    KeptForWork,
+}
 
 /// Whether a held goal's next turn is still due: the thread is idle with
 /// nothing queued and still pursues the same goal (ADR-144).
@@ -5006,6 +5068,8 @@ impl ThreadRecord {
         // and the ceiling the paused turn carried no longer describe the thread.
         self.resume_at = None;
         self.limit = None;
+        // A limit from here on is this turn's, not the stopped one's.
+        self.stopped_since_turn = false;
         // Whatever this turn is (the continuation, the person's own message,
         // a promoted queue row), the turn a restart cut short is no longer
         // waiting: it is cleared in the append that records this one, so no
@@ -5799,6 +5863,15 @@ impl ThreadRecord {
                 return None;
             }
         }
+        let jobs = self.waits.crons_of(generation);
+        if jobs > 0 {
+            // Only the idle paths know the ceiling is why the session ended;
+            // they say so in `retire_unused_session`.
+            self.ended_crons = Some(EndedCrons {
+                jobs,
+                past_ceiling: false,
+            });
+        }
         self.orphan_native_subagents(Utc::now());
         self.advertised_efforts = None;
         self.controls_version = 0;
@@ -6000,6 +6073,21 @@ impl ThreadRecord {
         Some((session, done))
     }
 
+    /// [`Self::retire_idle_session`] for the idle reaper and a settle. They
+    /// end a session that keeps scheduled jobs only once the cron hold passed
+    /// its ceiling, so the thread's notice says that is why (ADR-228).
+    fn retire_unused_session(
+        &mut self,
+        generation: u64,
+    ) -> Option<(SharedSession, tokio::sync::watch::Sender<bool>)> {
+        let past_ceiling = self.waits.crons_past_ceiling(generation);
+        let retired = self.retire_idle_session(generation)?;
+        if let Some(ended) = self.ended_crons.as_mut() {
+            ended.past_ceiling = past_ceiling;
+        }
+        Some(retired)
+    }
+
     /// Whether the live session holds a conversation its harness cannot load
     /// again, so ending it would start the next session blank. Sets the
     /// durable handoff flag when so, as a harness switch does, and returns
@@ -6015,6 +6103,22 @@ impl ThreadRecord {
     /// Whether a force stop holds turns off the session in the slot now.
     fn force_stop_holds(&self) -> bool {
         self.force_stopping.is_some() && self.force_stopping == self.live_generation()
+    }
+
+    /// Whether a usage limit reported now follows the person's Stop: the
+    /// running turn is being stopped, or the last turn was and nothing
+    /// started since (ADR-228).
+    fn limit_follows_stop(&self) -> bool {
+        match self.active.as_ref() {
+            Some(active) => {
+                active.dispatch.stopping.load(Ordering::SeqCst)
+                    || matches!(
+                        active.dispatch.state(),
+                        DispatchState::Stopped | DispatchState::ClaimedStopped
+                    )
+            }
+            None => self.stopped_since_turn,
+        }
     }
 
     /// The live session's generation; `None` while starting or empty.
@@ -6064,40 +6168,66 @@ impl ThreadRecord {
     /// outside it. It must not be the pump itself (a turn start, not a turn
     /// end), because detaching stops the pump.
     fn detach_stale_session(&mut self) -> Option<SharedSession> {
+        let ceiling = self
+            .active
+            .as_ref()
+            .and_then(|active| active.dispatch.ceiling());
+        match self.stale_session(ceiling) {
+            StaleSession::Replace(generation) => {
+                self.mcp_token_revoked = false;
+                self.detach_session(generation)
+            }
+            StaleSession::Current | StaleSession::KeptForWork => None,
+        }
+    }
+
+    /// Whether the live session still fits the thread, for a turn capped at
+    /// `ceiling`. See [`Self::detach_stale_session`].
+    ///
+    /// A session whose settings differ is kept while it runs work the thread
+    /// waits on (a background agent, a marked task, a wake-up): ending it
+    /// would kill that work and lose its result (ADR-228, T3 Code #14726).
+    /// Two cases still replace it, because keeping it would be unsafe: a
+    /// revoked tool token, and a capped turn that would otherwise run on a
+    /// session more permissive than its cap.
+    fn stale_session(&self, ceiling: Option<RuntimeMode>) -> StaleSession {
         if self
             .active
             .as_ref()
             .is_some_and(|active| active.dispatch.state() != DispatchState::Pending)
         {
-            return None;
+            return StaleSession::Current;
         }
         let generation = match &self.session {
             SessionSlot::Live { generation, .. } => *generation,
-            SessionSlot::None | SessionSlot::Starting(_) => return None,
+            SessionSlot::None | SessionSlot::Starting(_) => return StaleSession::Current,
         };
         // A revoke took this session's tool token, and a harness session cannot
         // be handed another one. The next turn starts a fresh session, which
         // mints a fresh token, instead of running without rein's tools.
         if self.mcp_token_revoked {
-            self.mcp_token_revoked = false;
-            return self.detach_session(generation);
+            return StaleSession::Replace(generation);
         }
-        let started = self.session_settings.as_ref()?;
+        let Some(started) = self.session_settings.as_ref() else {
+            return StaleSession::Current;
+        };
         let mut wanted = ThreadSettings::of(&self.meta);
         // A turn whose sender capped its autonomy must not run on a session
         // that is more permissive than the cap: keep the person's own mode in
         // the thread, and start (or keep) a session at the stricter of the two.
-        if let Some(ceiling) = self
-            .active
-            .as_ref()
-            .and_then(|active| active.dispatch.ceiling())
-        {
+        if let Some(ceiling) = ceiling {
             wanted.runtime_mode = wanted.runtime_mode.clamped_to(ceiling);
         }
         if started == &wanted {
-            return None;
+            return StaleSession::Current;
         }
-        self.detach_session(generation)
+        let above_cap = ceiling.is_some_and(|ceiling| {
+            started.runtime_mode.clamped_to(ceiling) != started.runtime_mode
+        });
+        if self.waits.runs_waited_work(generation) && !above_cap {
+            return StaleSession::KeptForWork;
+        }
+        StaleSession::Replace(generation)
     }
 
     /// Marks `turn_id` as the turn whose dead transport already has one row.
@@ -9189,6 +9319,8 @@ impl ThreadManager {
             native_live: HashMap::new(),
             native_scrubs: Default::default(),
             native_orphans: Vec::new(),
+            ended_crons: None,
+            stopped_since_turn: false,
             dropped_approvals: Vec::new(),
             closed_tools: HashSet::new(),
             peer_bound: None,
@@ -9561,6 +9693,8 @@ impl ThreadManager {
             native_live: HashMap::new(),
             native_scrubs: Default::default(),
             native_orphans: Vec::new(),
+            ended_crons: None,
+            stopped_since_turn: false,
             dropped_approvals: Vec::new(),
             closed_tools: HashSet::new(),
             peer_bound: None,
@@ -10171,6 +10305,8 @@ impl ThreadManager {
             native_live: HashMap::new(),
             native_scrubs: Default::default(),
             native_orphans: Vec::new(),
+            ended_crons: None,
+            stopped_since_turn: false,
             dropped_approvals: Vec::new(),
             closed_tools: HashSet::new(),
             peer_bound: None,
@@ -11967,6 +12103,18 @@ impl ThreadManager {
                 },
             ))
             .await;
+        }
+        // A setting the live session could not take needs a fresh session,
+        // and this one runs work the thread waits on: replacing it would end
+        // that work. The person's own message is refused rather than run on a
+        // setting they did not pick (ADR-228, T3 Code #14726). Automatic
+        // sends run on the session as it is, and the change applies once the
+        // work is done.
+        if !automatic && matches!(record.stale_session(ceiling), StaleSession::KeptForWork) {
+            return Err(ManagerError::Refused {
+                message: BACKGROUND_WORK_BLOCKS_CHANGE.into(),
+                hint: Some(BACKGROUND_WORK_BLOCKS_CHANGE_HINT.into()),
+            });
         }
         if let Some(dispatch) = goal.as_ref()
             && dispatch.only_when_idle
@@ -17881,6 +18029,19 @@ impl Inner {
                 .collect();
             wire.splice(0..0, orphans);
         }
+        // Scheduled jobs that stopped with their session are said in the
+        // thread (ADR-228), with this append.
+        if let Some(ended) = record.ended_crons.take() {
+            wire.insert(
+                0,
+                Event::Error {
+                    thread_id: Some(record.meta.thread_id.clone()),
+                    message: ended.message(),
+                    hint: Some(ENDED_CRONS_HINT.into()),
+                    retryable: false,
+                },
+            );
+        }
         // Approvals no session can answer any more are resolved first, so
         // the hand comes down with this append (ADR-196). They are cleared
         // only once it is durable: a refused write leaves them for the next.
@@ -18058,6 +18219,18 @@ impl Inner {
     ) -> Result<(ThreadSummary, u64), ManagerError> {
         self.commit_emit(record, domain, wire, None, None, || async { Ok(()) })
             .await
+    }
+
+    /// Says in the thread that scheduled jobs ended with a session the idle
+    /// reaper or a settle retired (ADR-228). Like the stopped subagents
+    /// beside it, the notice is taken into this append whether or not it
+    /// lands; a refused write is logged.
+    async fn flush_ended_crons(&self, record: &mut ThreadRecord) {
+        if record.ended_crons.is_some()
+            && let Err(error) = self.emit(record, Vec::new(), Vec::new()).await
+        {
+            tracing::warn!(%error, "could not record scheduled jobs that ended with their session");
+        }
     }
 
     /// A detach without a settlement or another append must still take
@@ -19034,6 +19207,8 @@ impl Inner {
                 native_live: HashMap::new(),
                 native_scrubs: Default::default(),
                 native_orphans: Vec::new(),
+                ended_crons: None,
+                stopped_since_turn: false,
                 dropped_approvals: Vec::new(),
                 closed_tools: HashSet::new(),
                 peer_bound: None,
@@ -19404,9 +19579,16 @@ impl Inner {
             // Someone else settled this turn (or a later one is running).
             return false;
         }
+        // Read before the settle: whether the person's Stop reached this turn.
+        let stopped = active.dispatch.stopping.load(Ordering::SeqCst)
+            || matches!(
+                active.dispatch.state(),
+                DispatchState::Stopped | DispatchState::ClaimedStopped
+            );
         if !active.dispatch.settle() {
             return false;
         }
+        record.stopped_since_turn = stopped;
         // The turn is over, so no known delivery is left to recover. A promoted
         // claim the adapter may have taken (`sending`, and the prompt waited in
         // the queue) becomes the visible "may have been delivered" row now,
@@ -21240,6 +21422,11 @@ impl Inner {
         now: DateTime<Utc>,
     ) -> Option<Event> {
         let thread_id = record.meta.thread_id.clone();
+        // A limit that lands after the person pressed Stop is about the work
+        // they stopped: it is recorded, and Resume at reset stays theirs to
+        // press, but nothing resumes the thread by itself (ADR-228, T3 Code
+        // #24634).
+        let auto_resume = auto_resume && !record.limit_follows_stop();
         if auto_resume
             && generation.is_some_and(|reporting| record.newer_generation_armed_schedule(reporting))
         {
@@ -23925,12 +24112,18 @@ impl Inner {
                 // Turned into a completion of the provider's own turn, or
                 // dropped, before this match.
                 HarnessEvent::ProviderTurnCompleted { .. } => {}
-                HarnessEvent::BackgroundWork { tasks, wakeup_at } => {
+                HarnessEvent::BackgroundWork {
+                    tasks,
+                    wakeup_at,
+                    crons,
+                } => {
                     // The harness's own background work, for this session only
                     // (ADR-078). The tick works out the waits from it; doing it
                     // here as well keeps a turn that ends right now from
                     // reading as finished.
-                    record.waits.set_native(generation, tasks, wakeup_at);
+                    record
+                        .waits
+                        .set_native(generation, tasks, wakeup_at, crons, now);
                     if self.compose_waits(&mut record, now) {
                         self.request_settlement_sweep();
                     }
@@ -26597,14 +26790,18 @@ impl Inner {
         let checked = self.agent_servers.get().cloned();
         let servers = checked.clone().filter(|_| !self.reaper_check_running());
         let mut due: Vec<(ThreadHandle, ThreadId, u64)> = Vec::new();
+        let wall = self.now();
         for handle in handles {
             if self.closed.load(Ordering::Relaxed) {
                 return;
             }
             let retired = {
                 let mut record = handle.lock().await;
+                // Scheduled jobs keep a session only up to their ceiling
+                // (ADR-228).
+                record.waits.expire_crons(wall);
                 let working = self.working_children_of(&record.meta.thread_id);
-                match record.observe_idle(working, now, timeout) {
+                let retired = match record.observe_idle(working, now, timeout) {
                     Some(generation) if checked.is_some() && !record.idle_past_ceiling(now) => {
                         if servers.is_some() {
                             due.push((
@@ -26616,10 +26813,14 @@ impl Inner {
                         None
                     }
                     Some(generation) => record
-                        .retire_idle_session(generation)
+                        .retire_unused_session(generation)
                         .map(|retired| (record.meta.thread_id.clone(), retired)),
                     None => None,
+                };
+                if retired.is_some() {
+                    self.flush_ended_crons(&mut record).await;
                 }
+                retired
             };
             if let Some((thread_id, (session, done))) = retired {
                 tracing::info!(thread = %thread_id, "ended an idle agent session; the next message resumes it");
@@ -26690,7 +26891,11 @@ impl Inner {
                     tracing::debug!(thread = %thread_id, listening = ?answer, "kept an idle agent session: a server its agent started may still be in use");
                     continue;
                 }
-                record.retire_idle_session(generation)
+                let retired = record.retire_unused_session(generation);
+                if retired.is_some() {
+                    self.flush_ended_crons(&mut record).await;
+                }
+                retired
             };
             if let Some((session, done)) = retired {
                 tracing::info!(thread = %thread_id, "ended an idle agent session; the next message resumes it");
@@ -26714,10 +26919,15 @@ impl Inner {
             if !record.state.is_settled() {
                 return;
             }
+            record.waits.expire_crons(self.now());
             let working = self.working_children_of(thread_id);
-            record
+            let retired = record
                 .idle_session(working)
-                .and_then(|generation| record.retire_idle_session(generation))
+                .and_then(|generation| record.retire_unused_session(generation));
+            if retired.is_some() {
+                self.flush_ended_crons(&mut record).await;
+            }
+            retired
         };
         if let Some((session, done)) = retired {
             self.retire_in_background(thread_id.clone(), session, done);
@@ -28157,6 +28367,7 @@ mod tests {
     mod restart_resume;
     mod secrets;
     mod session_cleanup;
+    mod session_lifetime;
     mod suggestions;
     mod write_path;
 
