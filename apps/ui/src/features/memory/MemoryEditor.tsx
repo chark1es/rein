@@ -15,26 +15,23 @@ import {
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
-import type { Memory, MemoryCategory, MemoryScopeInput, ProtoError } from "@/gen";
+import type { Memory, MemoryKind, MemoryScopeInput, ProtoError } from "@/gen";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { formatNumber } from "@/lib/i18n";
-import { categoryLabel, scopeLabel } from "./labels";
+import { KINDS, kindLabel, scopeLabel } from "./labels";
 import { createMemory, reviewMemory, updateMemory, useMemoryProjects } from "./store";
 
 const TITLE_MAX = 120;
 const BODY_MAX_BYTES = 4096;
 
-/** Which categories a place can hold (the daemon checks the same rule). */
-function categoriesFor(where: string): MemoryCategory[] {
-  if (where === "global" || where === "machine") return ["personal", "experiential"];
-  if (where.startsWith("project:")) return ["project", "experiential"];
-  return ["working"];
-}
-
 function scopeInput(where: string): MemoryScopeInput {
   if (where === "global") return { kind: "global" };
-  if (where === "machine") return { kind: "machine" };
   return { kind: "project", key: where.slice("project:".length) };
+}
+
+/** A new note's first kind: about the person globally, a fact in a project. */
+function defaultKind(where: string): MemoryKind {
+  return where === "global" ? "preference" : "fact";
 }
 
 /**
@@ -62,8 +59,9 @@ export function MemoryEditor({
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
   const [where, setWhere] = useState("global");
-  const [category, setCategory] = useState<MemoryCategory>("personal");
+  const [kind, setKind] = useState<MemoryKind>("preference");
   const [pinned, setPinned] = useState(false);
+  const [localOnly, setLocalOnly] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ProtoError | null>(null);
 
@@ -72,8 +70,9 @@ export function MemoryEditor({
     setTitle(memory?.title ?? "");
     setBody(memory?.body ?? "");
     setWhere("global");
-    setCategory(memory?.category ?? "personal");
+    setKind(memory?.kind ?? "preference");
     setPinned(false);
+    setLocalOnly(false);
     setError(null);
     setBusy(false);
   }, [open, memory]);
@@ -88,19 +87,9 @@ export function MemoryEditor({
           label: project.display_name,
           hint: project.last_path,
         })),
-      { value: "machine", label: t("editor.where.machine"), hint: t("editor.where.machineHint") },
     ],
     [projects, t],
   );
-  const allowed = memory
-    ? categoriesFor(
-        memory.scope.kind === "project"
-          ? `project:${memory.scope.id}`
-          : memory.scope.kind === "thread"
-            ? "thread"
-            : memory.scope.kind,
-      )
-    : categoriesFor(where);
   const bytes = new TextEncoder().encode(body).length;
   const tooLong = bytes > BODY_MAX_BYTES;
   const valid = title.trim().length > 0 && !tooLong;
@@ -116,11 +105,11 @@ export function MemoryEditor({
         saved = await createMemory({
           title,
           body,
-          category: allowed.includes(category) ? category : (allowed[0] ?? "personal"),
+          kind,
           scope: scopeInput(where),
+          local_only: localOnly,
           tags: [],
           pinned,
-          importance: null,
         });
       } else if (review) {
         saved = await reviewMemory(memory.id, {
@@ -128,11 +117,9 @@ export function MemoryEditor({
           patch: {
             title: proposesChange && title === memory.title ? null : title,
             body: proposesChange && body === memory.body ? null : body,
-            category: proposesChange || category === memory.category ? null : category,
+            kind: proposesChange || kind === memory.kind ? null : kind,
             tags: null,
-            importance: null,
-            priority: null,
-            verification: null,
+            local_only: null,
           },
         });
       } else {
@@ -141,11 +128,9 @@ export function MemoryEditor({
           {
             title: title === memory.title ? null : title,
             body: body === memory.body ? null : body,
-            category: category === memory.category ? null : category,
+            kind: kind === memory.kind ? null : kind,
             tags: null,
-            importance: null,
-            priority: null,
-            verification: null,
+            local_only: null,
           },
           memory.revision,
         );
@@ -227,8 +212,7 @@ export function MemoryEditor({
                     options={places}
                     onChange={(next) => {
                       setWhere(next);
-                      const kinds = categoriesFor(next);
-                      if (!kinds.includes(category)) setCategory(kinds[0] ?? "personal");
+                      setKind(defaultKind(next));
                     }}
                   />
                 </div>
@@ -236,12 +220,16 @@ export function MemoryEditor({
               {proposesChange ? null : (
                 <div className="flex flex-col gap-1">
                   <span className="q-mem-label">{t("editor.kind")}</span>
-                  <ChipSelect<MemoryCategory>
+                  <ChipSelect<MemoryKind>
                     block
                     label={t("editor.kind")}
-                    value={allowed.includes(category) ? category : (allowed[0] ?? "personal")}
-                    options={allowed.map((value) => ({ value, label: categoryLabel(t, value) }))}
-                    onChange={setCategory}
+                    value={kind}
+                    options={KINDS.map((value) => ({
+                      value,
+                      label: kindLabel(t, value),
+                      hint: t(`kindHint.${value}`),
+                    }))}
+                    onChange={setKind}
                   />
                 </div>
               )}
@@ -256,6 +244,19 @@ export function MemoryEditor({
                   checked={pinned}
                   aria-label={t("editor.pin")}
                   onCheckedChange={() => setPinned(!pinned)}
+                />
+              </div>
+            )}
+            {memory ? null : (
+              <div className="q-mem-pin">
+                <span className="txt">
+                  <span className="pt">{t("editor.localOnly")}</span>
+                  <span className="ps">{t("editor.localOnlyHint")}</span>
+                </span>
+                <Switch
+                  checked={localOnly}
+                  aria-label={t("editor.localOnly")}
+                  onCheckedChange={() => setLocalOnly(!localOnly)}
                 />
               </div>
             )}

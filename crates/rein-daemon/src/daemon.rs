@@ -1053,6 +1053,9 @@ impl DaemonBuilder {
                 hosts.local_id().clone(),
             )));
         outside.set_memory(Arc::clone(&memory));
+        // Live secret values refuse memory writes and hold notes back
+        // (ADR-240).
+        memory.set_live_secrets(Arc::clone(&redactor) as Arc<dyn rein_core::secrets::LiveSecrets>);
         memory.start();
 
         // Agents using a desktop app's built-in browser (ADR-148): the tools

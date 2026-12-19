@@ -88,7 +88,15 @@ id: MemoryId,
 /**
  * The answer.
  */
-decision: MemoryReviewDecision, } | { "type": "thread", 
+decision: MemoryReviewDecision, } | { "type": "accept", 
+/**
+ * The memory.
+ */
+id: MemoryId, } | { "type": "resolve_conflict", 
+/**
+ * The side to keep.
+ */
+keep: MemoryId, } | { "type": "thread", 
 /**
  * The thread.
  */

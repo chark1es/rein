@@ -5368,11 +5368,11 @@ async fn outside_agents_read_personal_memory_and_only_suggest_new_memories() {
         .create(rein_protocol::MemoryDraft {
             title: "Prefers pnpm over npm".into(),
             body: String::new(),
-            category: rein_protocol::MemoryCategory::Personal,
+            kind: rein_protocol::MemoryKind::Preference,
             scope: rein_protocol::MemoryScopeInput::Global,
+            local_only: false,
             tags: Vec::new(),
             pinned: false,
-            importance: None,
         })
         .await
         .expect("a personal memory");
@@ -5396,7 +5396,7 @@ async fn outside_agents_read_personal_memory_and_only_suggest_new_memories() {
     )
     .await;
     assert_eq!(
-        found["result"]["structuredContent"]["memories"][0]["title"], "Prefers pnpm over npm",
+        found["result"]["structuredContent"]["results"][0]["title"], "Prefers pnpm over npm",
         "{found}"
     );
     let refused = call_tool(
@@ -5433,7 +5433,11 @@ async fn outside_agents_read_personal_memory_and_only_suggest_new_memories() {
     )
     .await;
     assert_eq!(
-        suggested["result"]["structuredContent"]["outcome"], "suggested",
+        suggested["result"]["structuredContent"]["outcome"], "created",
+        "{suggested}"
+    );
+    assert_eq!(
+        suggested["result"]["structuredContent"]["status"], "suggested",
         "{suggested}"
     );
     // A suggestion is never handed to agents until the person accepts it.
@@ -5446,7 +5450,7 @@ async fn outside_agents_read_personal_memory_and_only_suggest_new_memories() {
     )
     .await;
     assert_eq!(
-        searched["result"]["structuredContent"]["memories"],
+        searched["result"]["structuredContent"]["results"],
         json!([])
     );
     daemon.stop().await;

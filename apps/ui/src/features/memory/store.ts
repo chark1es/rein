@@ -1,5 +1,5 @@
 /**
- * Memory (ADR-085): the person's view of what rein remembers.
+ * Memory (ADR-085, model v2 ADR-240): the person's view of what rein remembers.
  *
  * The daemon owns every memory and decides who may see it; this store only
  * mirrors what the Memory page, the thread indicator and Settings → Memory
@@ -13,12 +13,13 @@ import type { ScopedResource } from "@/features/settingsScope/resource";
 import type {
   Event,
   Memory,
-  MemoryCategory,
+  MemoryAuthor,
   MemoryDeleteScope,
   MemoryDraft,
   MemoryExport,
   MemoryFilter,
   MemoryId,
+  MemoryKind,
   MemoryPatch,
   MemoryProject,
   MemoryRequest,
@@ -59,7 +60,13 @@ export type MemoryState = {
   listLoaded: boolean;
   view: MemoryView;
   query: string;
-  filter: { scopes: MemoryScopeKind[]; categories: MemoryCategory[] };
+  filter: {
+    scopes: MemoryScopeKind[];
+    kinds: MemoryKind[];
+    authors: MemoryAuthor[];
+    /** Only notes that name a path found missing. */
+    outOfDate: boolean;
+  };
   /** Memories read one by one (the detail pane), by id. */
   items: Record<string, Memory>;
   /** Ids the daemon no longer has. */
@@ -88,7 +95,7 @@ const initialState: MemoryState = {
   listLoaded: false,
   view: "active",
   query: "",
-  filter: { scopes: [], categories: [] },
+  filter: { scopes: [], kinds: [], authors: [], outOfDate: false },
   items: {},
   missing: {},
   revisions: {},
@@ -316,7 +323,9 @@ function currentFilter(): MemoryFilter {
   return {
     scopes: state.filter.scopes,
     project_key: null,
-    categories: state.filter.categories,
+    kinds: state.filter.kinds,
+    authors: state.filter.authors,
+    out_of_date: state.filter.outOfDate,
     statuses: [...statuses],
     needs_review: state.view === "review",
     source_thread_id: null,
@@ -486,6 +495,26 @@ export async function deleteMemory(id: MemoryId): Promise<void> {
   } finally {
     setPending(`${id}:delete`, false);
   }
+}
+
+/** Stands behind an agent's note: it may be core memory, and agents ask before changing it. */
+export async function acceptMemory(id: MemoryId): Promise<void> {
+  await change(id, "accept", { type: "accept", id });
+  void loadMemories();
+}
+
+/** "Keep this one" on a conflict pair: the other side is replaced by it. */
+export async function keepConflictSide(keep: MemoryId, other: MemoryId): Promise<Memory | null> {
+  const kept = await change(keep, "keep", { type: "resolve_conflict", keep });
+  void loadMemory(other).catch(() => undefined);
+  void loadMemories();
+  return kept;
+}
+
+/** Undo of an agent's save from the thread: archives the note. */
+export async function undoMemorySave(id: MemoryId): Promise<void> {
+  await change(id, "archive", { type: "archive", id });
+  if (state.listLoaded) void loadMemories();
 }
 
 /** Accepts, rejects or edits a suggestion. Returns the memory it became, if any. */

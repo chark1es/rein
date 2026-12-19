@@ -7,6 +7,7 @@
 #![deny(missing_docs)]
 
 pub mod lifecycle;
+pub mod secrets;
 pub mod store;
 
 pub use lifecycle::{

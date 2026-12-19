@@ -111,6 +111,14 @@ pub(super) async fn handle(
                     None => ResponseBody::MemoryDeleted { count: 1 },
                 })
         }
+        MemoryRequest::Accept { id } => memory
+            .accept(&id)
+            .await
+            .map(|memory| ResponseBody::MemoryItem { memory }),
+        MemoryRequest::ResolveConflict { keep } => memory
+            .resolve_conflict(&keep)
+            .await
+            .map(|memory| ResponseBody::MemoryItem { memory }),
         MemoryRequest::Thread { thread_id } => memory
             .thread_view(&thread_id)
             .await

@@ -71,7 +71,7 @@ export const DIALOG_NAMESPACES = {
   appUpdateRestartDialog: [],
   harnessSwitchSheet: ["dialogs", "composer"],
   mcpApprovalCard: ["library"],
-  phonePanelSheet: ["ide", "preview", "dialogs"],
+  phonePanelSheet: ["ide", "preview", "dialogs", "memory"],
   phoneApprovalSheet: [],
   rewindDialog: ["dialogs"],
   renameThreadDialog: ["dialogs"],

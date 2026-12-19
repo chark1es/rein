@@ -38,15 +38,18 @@
     "both": "{{suggestions}} and {{reviews}} wait for you.",
     "suggestionsWait_one": "{{count, number}} suggestion from an agent waits for you.",
     "suggestionsWait_other": "{{count, number}} suggestions from agents wait for you.",
-    "reviewsWait_one": "An agent reported {{count, number}} memory as wrong or outdated.",
-    "reviewsWait_other": "Agents reported {{count, number}} memories as wrong or outdated.",
-    "review": "Review"
+    "review": "Review",
+    "reviewsWait_one": "{{count, number}} note needs you: a proposed change, or two versions to pick from.",
+    "reviewsWait_other": "{{count, number}} notes need you: proposed changes, or two versions to pick from."
   },
   "filters": {
     "scope": "Scope",
     "allScopes": "All scopes",
-    "category": "Kind",
-    "allCategories": "All kinds"
+    "kind": "Kind",
+    "allKinds": "All kinds",
+    "author": "From",
+    "allAuthors": "Anyone",
+    "outOfDate": "May be out of date"
   },
   "errors": {
     "list": "Memories could not load",
@@ -64,7 +67,7 @@
     },
     "review": {
       "title": "Nothing to review",
-      "body": "A memory an agent reports as wrong or outdated waits here until you check it."
+      "body": "Changes agents propose to notes you stand behind, and notes two threads disagree about, wait here."
     },
     "archived": {
       "title": "Nothing archived",
@@ -78,35 +81,26 @@
     "suggestedBy": "Suggested by {{agent}}",
     "suggestedOutside": "Suggested by an outside agent",
     "yours": "Written by you",
-    "disputed": "Reported wrong"
-  },
-  "category": {
-    "personal": "Personal",
-    "project": "Project",
-    "experiential": "Experience",
-    "working": "Thread note"
+    "outside": "From an outside agent",
+    "accepted": "Accepted",
+    "notAccepted": "Not accepted yet",
+    "conflict": "Two versions",
+    "outOfDate": "May be out of date",
+    "localOnly": "This computer only"
   },
   "scope": {
-    "global": "Everywhere",
+    "global": "About you",
     "project": "Project",
     "thread": "Thread",
     "machine": "This machine",
     "threadNamed": "Thread: {{title}}"
   },
-  "verification": {
-    "user_stated": "Stated by you",
-    "verified": "Verified",
-    "unverified": "Unverified",
-    "disputed": "Reported wrong or outdated"
-  },
   "origin": {
     "user_authored": "Written by you",
     "user_requested": "Asked for by you",
-    "consolidated": "Merged from other memories",
-    "inferredBy": "Inferred from {{agent}}'s work",
-    "inferred": "Inferred from a thread",
     "savedBy": "Saved by {{agent}}",
-    "outside": "Suggested by an outside agent"
+    "outside": "Suggested by an outside agent",
+    "agent": "Saved by an agent"
   },
   "status": {
     "active": "In use",
@@ -123,7 +117,7 @@
     "yours": "Written by you",
     "keyword": "Keywords: {{terms}}",
     "scope": {
-      "global": "Everywhere",
+      "global": "About you",
       "project": "This project",
       "thread": "This thread",
       "machine": "This machine"
@@ -142,9 +136,7 @@
     "whereLabel": "Visible in",
     "where": {
       "global": "Everywhere",
-      "globalHint": "Every thread, every project",
-      "machine": "This machine",
-      "machineHint": "Threads that run on this machine"
+      "globalHint": "Every thread, every project"
     },
     "kind": "Kind",
     "pin": "Pin",
@@ -152,7 +144,9 @@
     "secretsNote": "rein refuses notes that hold keys, tokens or passwords.",
     "reviewUpdateNote": "Accepting changes only the title and body of the memory it is about.",
     "create": "Save memory",
-    "acceptEdited": "Accept"
+    "acceptEdited": "Accept",
+    "localOnly": "This computer only",
+    "localOnlyHint": "Never synced to your other computers"
   },
   "detail": {
     "gone": "This memory is gone",
@@ -162,9 +156,10 @@
     "superseded": "Replaced by a newer memory. Agents no longer get it.",
     "noBody": "No note, only the title.",
     "tags": "Tags",
-    "disputed": "An agent reported this memory as wrong or outdated. It is still sent, ranked lower.",
-    "markVerified": "Mark as verified",
-    "readOnly": "This device can read memory but not change it."
+    "readOnly": "This device can read memory but not change it.",
+    "outOfDate": "A file this note names is gone, so it may be out of date. It is still shown, with a warning.",
+    "notAccepted": "An agent saved this note. Accept it to send it at the start of every session; agents then ask before changing it.",
+    "accept": "Accept"
   },
   "actions": {
     "pin": "Pin",
@@ -191,20 +186,23 @@
     "acceptForget": "Forget it"
   },
   "facts": {
-    "category": "Kind",
     "scope": "Visible in",
     "origin": "From",
     "source": "Thread",
     "sourceThread": "Open the thread",
-    "verification": "Trust",
     "created": "Saved",
     "updated": "Changed",
     "used": "Sent to agents",
     "usedCount_one": "{{count, number}} time",
     "usedCount_other": "{{count, number}} times",
     "neverUsed": "Not yet",
-    "feedback": "Agent feedback",
-    "feedbackCounts": "{{useful}} useful · {{notUseful}} not useful"
+    "kind": "Kind",
+    "accepted": "Accepted",
+    "yes": "Yes",
+    "no": "Not yet",
+    "sync": "Sync",
+    "localOnly": "This computer only",
+    "lastUsed": "Last relied on"
   },
   "history": {
     "title": "History",
@@ -222,7 +220,9 @@
       "editedBeforeAccepting": "Edited before accepting",
       "remembered": "Saved by an agent",
       "outside": "Suggested by an outside agent",
-      "unused": "Archived after going unused"
+      "unused": "Archived after going unused",
+      "kept": "Kept over another version",
+      "replacedInConflict": "Replaced by the version you kept"
     }
   },
   "thread": {
@@ -287,7 +287,7 @@
     "days_one": "{{count, number}} day",
     "days_other": "{{count, number}} days",
     "archive": "Unused agent notes",
-    "archiveHint": "Archived when no one found them useful and they did not change",
+    "archiveHint": "Archived when no one accepted or relied on them for this long",
     "never": "Keep",
     "after_one": "Archive after {{count, number}} day",
     "after_other": "Archive after {{count, number}} days",
@@ -309,5 +309,36 @@
     "deleted_other": "Deleted {{count, number}} memories.",
     "lastError": "Last problem: {{error}} ({{when}})",
     "openHintOn": "Read, edit and review the memories of {{computer}}, the computer in use"
+  },
+  "kind": {
+    "preference": "Preference",
+    "convention": "Convention",
+    "fact": "Fact",
+    "lesson": "Lesson",
+    "legacy": "Thread note"
+  },
+  "kindHint": {
+    "preference": "How you like to work",
+    "convention": "A project rule or a command that works",
+    "fact": "Where things are, how they work, a decision and why",
+    "lesson": "What went wrong and the fix"
+  },
+  "author": {
+    "person": "You",
+    "agent": "Agents",
+    "outside": "Outside agents"
+  },
+  "conflict": {
+    "label": "Two versions",
+    "lead": "Two threads wrote different versions of this note this week. Agents get the newer one until you keep one.",
+    "thisVersion": "This version",
+    "otherVersion": "Other version",
+    "keep": "Keep this one"
+  },
+  "toolRow": {
+    "saved": "Saved to memory:",
+    "suggested": "Sent to memory for your review:",
+    "undo": "Undo",
+    "undone": "Removed from memory:"
   }
 }
