@@ -56,6 +56,8 @@
     "openLabel": "{{server}} をプレビューで開く",
     "openInBrowser": "ブラウザで開く",
     "openInBrowserLabel": "{{server}} をブラウザで開く",
+    "stop": "サーバーを停止",
+    "stopLabel": "{{server}} を停止",
     "browserFailed": "{{server}} をブラウザで開けませんでした",
     "viaTunnel": "プレビュートンネル経由",
     "frameTitle": "{{server}} で配信されているページ",

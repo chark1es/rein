@@ -83,7 +83,8 @@ same fresh-session handoff ([thread-extras.md](thread-extras.md#move-to-project)
 ## What the next session receives
 
 A portable handoff uses the same history after a switch, an import that cannot
-resume, a fork that cannot copy the session, a rewind, or a full context window.
+resume, a fork that cannot copy the session, a rewind, a full context window, or
+a saved conversation the harness no longer has.
 Short conversations fit intact. In a long one, rein gives priority to the most
 recent question and reply, the original request, and recent tool outcomes.
 It keeps the selected entries in order, including partial replies from interrupted
@@ -99,6 +100,32 @@ new message. Codex receives the history as individual messages when supported.
 Other harnesses and older Codex versions get a block of text with the authors
 identified. If Codex might have received the history but failed to start the
 turn, the next attempt uses a fresh session to avoid sending it twice.
+
+## When the saved conversation is gone
+
+Each harness keeps its own copy of a conversation, and rein resumes it when a thread's session has
+to start again (after a restart, or after an idle session was closed). That copy can disappear:
+Claude Code cleans up old transcripts or runs with another `CLAUDE_CONFIG_DIR`, Codex's rollout
+file was deleted or `CODEX_HOME` changed, agy was updated or its profile reset, or an OpenCode
+session was deleted. When the harness says so, rein starts a fresh session for the same message
+with the thread's history in front of it, once, and adds a quiet line to the thread saying it
+continued in a new session. The next messages use that new session normally.
+
+rein only does this on the harness's own word, never on a timeout or a crash:
+
+- Claude Code: "No conversation found with session ID", on its error output before it said
+  anything else or in its failed result. A transcript that exists but holds no message (the CLI was
+  stopped before it saved the first prompt) is caught before Claude starts at all; a transcript
+  rein cannot read is left to Claude.
+- Codex: "no rollout found for thread id". A thread archived with `codex archive` is unarchived and
+  resumed instead, with its history intact.
+- Antigravity and other ACP agents: an error answer to loading or resuming the session (except
+  "authentication required").
+- OpenCode: a 404 for the stored session.
+
+Codex can also keep a thread whose saved history it no longer accepts (`invalid_encrypted_content`
+on every turn). That turn fails with a short explanation, and the next message starts a fresh
+session with the history.
 
 ## When the context is full
 
