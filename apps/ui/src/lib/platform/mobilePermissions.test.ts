@@ -30,6 +30,8 @@ describe("the Android app's permissions", () => {
   it("asks for nothing a feature does not use", () => {
     expect([...permissions()].sort()).toEqual(
       [
+        // Network changes and lifted background blocks (ADR-221).
+        "android.permission.ACCESS_NETWORK_STATE",
         "android.permission.INTERNET",
         "android.permission.MODIFY_AUDIO_SETTINGS",
         "android.permission.POST_NOTIFICATIONS",

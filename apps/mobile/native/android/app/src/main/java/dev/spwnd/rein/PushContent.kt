@@ -62,6 +62,11 @@ data class PushContent(
   val threadTitle: String? = null,
   /** A group's raw titles in order, empty for an untitled thread; null when not sent. */
   val threadTitles: List<String>? = null,
+  /**
+   * The Connect machine the thread is on, so the tap opens it on that
+   * computer (ADR-221); null from an older Connect or for a group.
+   */
+  val machineId: String? = null,
 ) {
   /**
    * Whether this transition belongs in the ongoing Live Update (ADR-053).
@@ -161,6 +166,7 @@ data class PushContent(
       val threadTitle = data["thread_title"]?.trim()
       // One title per line; an empty line is an untitled thread.
       val threadTitles = data["thread_titles"]?.split('\n')?.map { it.trim() }
+      val machine = data["machine_id"].orEmpty().trim().ifEmpty { null }
       return PushContent(
         title = title,
         body = body,
@@ -170,6 +176,7 @@ data class PushContent(
         count = count,
         threadTitle = threadTitle,
         threadTitles = threadTitles,
+        machineId = machine,
       )
     }
 
@@ -222,8 +229,24 @@ data class PushContent(
     fun turnStartClearsEntry(threadId: String?, tracked: Set<String>): Boolean =
       threadId != null && threadId in tracked
 
-    /** The deep link a tap opens. */
-    fun deepLink(threadId: String): String = "rein://thread/$threadId"
+    /**
+     * The deep link a tap opens.
+     *
+     * With the thread's computer it is `rein://thread/<machine>/<thread>`,
+     * each part percent-encoded, so the app opens the thread on that computer
+     * rather than on whichever one is in front (ADR-221). Without one (an
+     * older Connect) it stays the bare `rein://thread/<thread>` link.
+     */
+    fun deepLink(threadId: String, machineId: String? = null): String =
+      if (machineId.isNullOrEmpty()) {
+        "rein://thread/$threadId"
+      } else {
+        "rein://thread/${segment(machineId)}/${segment(threadId)}"
+      }
+
+    /** One percent-encoded path segment (a space is `%20`, not `+`). */
+    private fun segment(value: String): String =
+      java.net.URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
     /**
      * The notification id for one thread's turn.

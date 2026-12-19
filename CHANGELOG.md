@@ -86,6 +86,18 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Phone alerts open the right computer's thread, and coming back to the app is cheaper.** With
+  more than one computer, tapping an alert from a computer that wasn't in front asked the wrong
+  one and showed an error or an empty thread. Alerts now name their computer and open the thread
+  there; on a cold start the tap waits for that computer, and one this phone never connects to
+  says "This thread isn't on this device". On Android, a short trip to the photo picker, a
+  permission dialog or the sign-in browser only checks the connection instead of re-dialing every
+  computer, and once the app has been put away for 30 s it stops probing, folding and saving at
+  full rate (alerts still arrive). Reopening the app from Recents after Android closed it opens
+  home, not the last alert's thread, and a lifted Data Saver or Doze block reconnects at once. The
+  phone re-registers for alerts only when its token, app version or account changed, and removes
+  itself from Connect when notifications are turned off in the OS settings. See
+  [docs/mobile.md](docs/mobile.md) and [docs/mobile-notifications.md](docs/mobile-notifications.md).
 - **OpenCode turns survive a dropped event stream and no longer end early.** When OpenCode's event
   stream drops, rein reconnects quietly instead of marking the turn failed. It then catches up with
   what it missed: a turn that finished during the gap ends completed, failed or stopped, as OpenCode
