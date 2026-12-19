@@ -96,6 +96,19 @@ All notable changes to rein are recorded here. The format follows
   jobs) no longer fail it or keep it pending forever. A GitLab cancellation wakes the agent once
   cleanup finishes. Incomplete GitHub review-thread reads show an error so resolved threads stay
   resolved. See [docs/forges.md](docs/forges.md).
+- **One agent killed for using too much memory no longer takes every session down with it.**
+  On Linux and WSL, the kernel kills an agent that hits rein's memory budget. Where the service's
+  OOM policy was `stop` (an older systemd, or a `DefaultOOMPolicy=` set that way), systemd
+  stopped all of `reind` with it: every thread, terminal and the link to your other devices. The
+  service now keeps running (`OOMPolicy=continue`), and the thread shows that a process was
+  killed under memory pressure. A service installed by an older release whose policy is not
+  already `continue` picks this up when the updated daemon starts.
+- **Load warnings respect container and service limits.** Memory warnings and the decision to
+  start new work use the same cgroup memory reading, with different thresholds. The load notice
+  can warn when a container exhausts its CPU quota even if the host has idle CPUs.
+- **Agent limits follow a computer whose memory or CPUs change while rein runs.** After a live
+  resize of a VM or container, rein updates its workload budgets. On Linux without cgroup
+  delegation, running builds keep their original CPU affinity.
 - **Git leaves fewer lock files behind, and says when another git is busy.** On Linux and macOS,
   when rein has to stop a git command that ran too long (a slow commit hook, a stuck checkout), it
   now asks git to stop first and gives it a second to clean up, so `index.lock` and similar files
