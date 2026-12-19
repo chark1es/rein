@@ -14911,6 +14911,76 @@ holds its turn's end until Stop. Stream text lost partway through a reply is not
 only a turn that streamed no text gets the saved reply. A lost `form` (question) is not re-listed:
 rein does not show OpenCode forms yet.
 
+## ADR-199: Antigravity reports real ACP failures and falls back only without ACP
+
+**Status:** Accepted (2026-12-19). Narrows ADR-026's stream-json fallback. Ports t3code #24939,
+#9919, #20015, #36439 and the cheap first stage of #53141.
+
+**Problem.**
+
+1. With the default `auto` transport, any `agy acp` startup error except `Unsupported` (a spawn
+   failure, sign-in or quota errors, `initialize` timing out, a stored session the agent could not
+   load, a resumed session whose mode could not be confirmed) was logged and replaced by a
+   stream-json session. The person never saw the error, waited for two launches, and the stream-json
+   session then failed on the same cause at the first send. Meanwhile an approval thread ran in plan
+   mode with approvals `Unsupported`.
+2. Every stdout line that was not a JSON-RPC frame became a non-retryable `HarnessEvent::Error`. The
+   daemon turns those into a failure row and marks the turn failed, so one stray log line made a
+   good turn read as failed (goals included).
+3. agy 1.5 settles `session/prompt` with `end_turn` even when the turn died on a network drop, a
+   502 or a quota error; the error only reaches its own conversation log. Such a turn showed as
+   Completed with an empty reply, so neither retry nor failure alerts fired.
+
+**Decision.**
+
+1. **Classify the handshake.** `acp::handshake` runs `initialize` before `AcpSession::start`
+   (which now reuses a reply it finds). The failure is `Unavailable` only when the agent answered
+   `-32601` (method not found), or when the transport closed before a reply and the agent's stderr
+   (from the exit report, waited for up to 2 s) is a command-line usage error: the
+   unknown-subcommand/flag wording of the common parsers, or a usage synopsis with a parser's shape
+   (`usage: <program> …` or `usage: <word> [`/`<`/`{`/`-…`), so account wording such as "Usage:
+   100% of your daily quota used" is not one. An agent that prints its usage only on stdout leaves
+   an empty stderr and is `Failed`: the reader never keeps stdout lines. Everything else is
+   `Failed` and carries the agent's words (the error, plus the exit status and stderr when the
+   process left). `auto` falls back to stream-json only on `Unavailable`; a forced `acp` transport
+   never falls back; every other error, including a failed `session/new` or `session/load` and
+   `ResumeUnconfirmed` (whose handoff the daemon already runs), is returned as is.
+2. **A fallback says so.** The stream-json session's event stream starts with a new
+   `HarnessEvent::Notice` naming what is missing, agy's own usage line (redacted, at most 200
+   characters), and the fix: update agy when its version is below 1.5 or unreadable, otherwise
+   "rein's launch flags were rejected by agy". Then `ControlsChanged`. The daemon publishes a notice
+   as an `Event::Error` row with no hint and `retryable: false`, and never marks the turn failed or
+   raises `FailureRaised`. No protocol change: the row reuses the existing event.
+3. **Skip what is not a frame.** The ACP reader skips a line that is not JSON, or JSON with neither
+   `method` nor `id`, without publishing anything. It warns once per shape per reader (the line's
+   byte count, never its text), then logs at debug. A real frame resets a streak counter; 64 skipped
+   lines in a row publish one `unparseable ACP output` error per streak. Invalid UTF-8 was already
+   decoded lossily (`worker_lines`).
+4. **An empty Antigravity turn is suspect.** `AcpSessionPolicy::empty_reply_failure` names the
+   failure for a completed turn that showed nothing. The bridge decides at the turn's settlement,
+   which the prompt task queues behind every frame the reader read, so it never races the turn's
+   own updates. A turn showed something when it streamed non-blank reply text, a tool call or a plan,
+   or raised a permission request. A turn that reported a usage limit (from its text or a
+   notification) keeps its limit and is not empty. Any other empty completed turn becomes `Failed`, preceded by a
+   retryable `Error` "Antigravity ended the turn without a reply"; `last_turn.is_error` and the agent
+   state follow. A prompt starting with `/` is a slash command and may end silently. Only
+   Antigravity sets the policy; generic ACP agents keep "completed".
+
+**Consequences.**
+
+- A signed-out or out-of-quota agy fails the thread at once with its own message instead of after
+  a second launch, and an approval thread never quietly drops to plan mode.
+- A real but empty answer from agy now reads as a retryable failure. That is the cost of catching
+  the far more common hidden network failure; reading agy's conversation log to tell the two apart
+  is a follow-up (the full stage of #53141).
+- An agent whose output is broken for 64 lines still raises a failure row, so a dead or confused
+  agent does not go unreported.
+- t3code #12008 (a private `TEMP` per agy process to reclaim PyInstaller `_MEI*` folders) is not
+  ported: t3code removed it again in #45979, because agy 1.5.20 is a single binary with no
+  PyInstaller payload and the per-session temp folder broke apps that outlive the session.
+- rein's MCP hub already answered any notification, `notifications/roots/list_changed` included,
+  with `202`; a test now holds it to that (t3code #36439).
+
 ## ADR-202: An agent ledger ends what a crashed daemon left running
 
 **Status:** accepted · 2026-12-18
