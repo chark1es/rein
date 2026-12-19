@@ -693,6 +693,8 @@ pub fn start_detached(
         if let Some(launcher) = super::launch_env().windows_launcher {
             command.env(crate::service::WINDOWS_LAUNCHER_ENV, launcher);
         }
+        // Taken out of this process's environment at startup (ADR-231).
+        command.envs(crate::daemon::pairing_psk_for_restart());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt as _;
@@ -872,6 +874,7 @@ pub fn restart(handoff: &Handoff, signal: &super::RestartSignal) -> ! {
                 let error = std::process::Command::new(&handoff.current)
                     .args(&args)
                     .env(READY_ENV, &handoff.ready)
+                    .envs(crate::daemon::pairing_psk_for_restart())
                     .exec();
                 tracing::error!(%error, "the previous reind did not start either");
             }
@@ -901,6 +904,7 @@ pub fn restart(handoff: &Handoff, signal: &super::RestartSignal) -> ! {
         let error = std::process::Command::new(&handoff.current)
             .args(&args)
             .env(READY_ENV, &handoff.ready)
+            .envs(crate::daemon::pairing_psk_for_restart())
             .exec();
         previous(&format!("the updated reind did not start: {error}"));
     }
@@ -1087,6 +1091,7 @@ fn start_watcher_within(
     let previous = crate::update::previous_binary_path(&handoff.current);
     let mut launcher = std::process::Command::new(&previous)
         .args(watch.to_args(true))
+        .envs(crate::daemon::pairing_psk_for_restart())
         .stdin(std::process::Stdio::null())
         .spawn()
         .with_context(|| format!("could not run {}", previous.display()))?;
@@ -1229,6 +1234,7 @@ fn launch_watcher(args: &WatchArgs) -> anyhow::Result<()> {
     let program = std::env::current_exe().context("could not find the watcher's binary")?;
     let mut child = std::process::Command::new(program)
         .args(args.to_args(false))
+        .envs(crate::daemon::pairing_psk_for_restart())
         .stdin(std::process::Stdio::null())
         .spawn()
         .context("could not start the watcher")?;

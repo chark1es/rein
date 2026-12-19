@@ -222,6 +222,52 @@ fn status_counts_staged_unstaged_and_untracked_paths() {
     assert_eq!(status.push_target, None, "a repository without a remote");
 }
 
+/// A repository's own `core.fsmonitor` names a command git would run on each
+/// status, diff and untracked listing. Neither the thread status (read on
+/// every thread focus, with no agent turn) nor a commit-message input read may
+/// run it (t3code #1873).
+#[cfg(unix)]
+#[test]
+fn status_and_commit_input_never_run_the_repositorys_fsmonitor_command() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repo::new();
+    let scratch = tempfile::tempdir().expect("scratch");
+    let marker = scratch.path().join("ran");
+    let hook = scratch.path().join("monitor.sh");
+    std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).expect("hook");
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    repo.git(&["config", "core.fsmonitor", &hook.display().to_string()]);
+    repo.write("a.txt", "staged\n");
+    repo.git(&["add", "a.txt"]);
+    repo.write("b.txt", "unstaged\n");
+    repo.write("new.txt", "untracked\n");
+    // The plain git above may have run it while staging; only rein's reads
+    // count.
+    let _ = std::fs::remove_file(&marker);
+
+    let status = status_blocking(repo.path()).expect("status");
+    assert_eq!(status.staged.count, 1);
+    assert_eq!(status.unstaged.count, 1);
+    assert_eq!(status.untracked.count, 1);
+    assert!(
+        !marker.exists(),
+        "the thread status ran the repository's core.fsmonitor command"
+    );
+
+    let input = commit_input_blocking(repo.path(), true, None).expect("commit input");
+    assert!(input.diff.contains("unstaged"), "{}", input.diff);
+    let changes = commit_changes_blocking(repo.path(), true, None).expect("changes");
+    assert!(!changes.is_empty());
+    assert!(
+        !marker.exists(),
+        "a commit input read ran the repository's core.fsmonitor command"
+    );
+
+    // Proof the hook is live: a plain `git status` does run it.
+    repo.git(&["status", "--porcelain"]);
+    assert!(marker.exists(), "the fsmonitor hook never ran at all");
+}
+
 /// The ahead-of-default count of a status's push target.
 fn ahead_of_default(repo: &Repo) -> Option<u32> {
     status_blocking(repo.path())

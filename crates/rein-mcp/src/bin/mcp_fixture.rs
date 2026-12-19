@@ -13,6 +13,15 @@
 //! app-only tool and the view itself. Like a real server that checks for the
 //! extension, it declares the view only to a client whose `initialize`
 //! advertised `io.modelcontextprotocol/ui`.
+//!
+//! Lifecycle tools, not listed (ADR-224): `hang` never answers, `cancelled`
+//! returns the request ids the client cancelled so far, `crash` exits
+//! without answering, `exit_after_reply` answers and then exits, and
+//! `spawn_grandchild` starts a long `sleep` in the fixture's process group
+//! and returns its pid (Unix), as `npx` leaves a `node` behind. With
+//! `--exit-after-discovery` it exits right after it answers `prompts/list`,
+//! the last request of the hub's discovery, like a server whose async
+//! API-key check fails just after the handshake.
 
 use std::io::{BufRead, Write};
 
@@ -23,7 +32,9 @@ fn main() {
         eprintln!("fixture starting with credential {secret}");
     }
     let apps = std::env::args().any(|arg| arg == "--apps");
+    let exit_after_discovery = std::env::args().any(|arg| arg == "--exit-after-discovery");
     let mut ui_client = false;
+    let mut cancelled: Vec<Value> = Vec::new();
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -42,14 +53,61 @@ fn main() {
                 .as_array()
                 .is_some_and(|types| types.iter().any(|t| t == "text/html;profile=mcp-app"));
         }
-        let response = if apps {
-            handle_app(&message, ui_client).or_else(|| handle(&message))
-        } else {
-            handle(&message)
+        let method = message.get("method").and_then(Value::as_str);
+        if method == Some("notifications/cancelled") {
+            cancelled.push(message["params"]["requestId"].clone());
+            continue;
+        }
+        let tool = (method == Some("tools/call"))
+            .then(|| message["params"]["name"].as_str())
+            .flatten();
+        let response = match (tool, message.get("id").cloned()) {
+            (Some("hang"), _) => None,
+            (Some("crash"), _) => std::process::exit(3),
+            (Some("cancelled"), Some(id)) => Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{"type": "text", "text": "cancelled ids"}],
+                    "structuredContent": {"ids": cancelled.clone()},
+                    "isError": false
+                }
+            })),
+            (Some("spawn_grandchild"), Some(id)) => {
+                let child = std::process::Command::new("sleep")
+                    .arg("1000")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+                let pid = child.map(|child| child.id()).unwrap_or(0);
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{"type": "text", "text": pid.to_string()}],
+                        "isError": false
+                    }
+                }))
+            }
+            (Some("exit_after_reply"), Some(id)) => {
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    json!({"jsonrpc": "2.0", "id": id, "result": {"content": [], "isError": false}})
+                );
+                let _ = stdout.flush();
+                std::process::exit(0);
+            }
+            _ if apps => handle_app(&message, ui_client).or_else(|| handle(&message)),
+            _ => handle(&message),
         };
         if let Some(response) = response {
             let _ = writeln!(stdout, "{response}");
             let _ = stdout.flush();
+        }
+        if exit_after_discovery && method == Some("prompts/list") {
+            std::process::exit(0);
         }
     }
 }

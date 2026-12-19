@@ -12,7 +12,9 @@
 
 import { useSyncExternalStore } from "react";
 
+import { flushDrafts } from "@/lib/drafts";
 import { i18n } from "@/lib/i18n";
+import { watchSafeApply } from "@/lib/platform/otaSafeApply";
 import {
   OTA_STAGED_EVENT,
   type OtaBridge,
@@ -39,6 +41,7 @@ const initialView: PhoneOtaView = { status: null, pending: null, outcome: null }
 let view = initialView;
 let bridge: OtaBridge | null = null;
 let started = false;
+let stopSafeApply: (() => void) | null = null;
 /** Staged ids announced in this page, for when storage is unavailable. */
 const announcedHere = new Set<string>();
 const listeners = new Set<() => void>();
@@ -139,6 +142,33 @@ export async function startPhoneOta(
   // The app shell and core thread view are ready: this interface works, keep it.
   await api.markHealthy().catch(() => undefined);
   await refresh();
+  // From now on a staged interface also arrives at a safe return to the app,
+  // not only at a cold start or a tap on Restart.
+  stopSafeApply = watchSafeApply({ document, apply: () => void applyAtSafeReturn() });
+}
+
+/**
+ * Switches to a staged interface on its own, at a return to the app nobody is
+ * in the middle of (`lib/platform/otaSafeApply.ts`). Drafts are written
+ * first. Says nothing: a staged update that is still cooling down after a
+ * failed start, or none at all, leaves everything as it is.
+ */
+async function applyAtSafeReturn(): Promise<void> {
+  if (!bridge || view.pending) return;
+  let status: OtaStatus;
+  try {
+    status = await bridge.status();
+  } catch {
+    return;
+  }
+  patch({ status });
+  if (!status.enabled || !status.pending || view.pending) return;
+  flushDrafts();
+  try {
+    await bridge.applyNow({ automatic: true });
+  } catch {
+    // Not ready after all; the next safe return or start tries again.
+  }
 }
 
 function onStaged(): void {
@@ -176,6 +206,8 @@ export async function applyPhoneOta(): Promise<void> {
 
 export function resetPhoneOtaForTests(): void {
   window.removeEventListener(OTA_STAGED_EVENT, onStaged);
+  stopSafeApply?.();
+  stopSafeApply = null;
   announcedHere.clear();
   view = initialView;
   bridge = null;

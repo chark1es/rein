@@ -420,7 +420,7 @@ Configuration:
 | Variable | Meaning |
 | --- | --- |
 | `REIN_SECURE=1` | Accepted for compatibility; every daemon now runs the Noise service. |
-| `REIN_PAIRING_PSK=<64 hex chars>` | Enable one-time `IKpsk2` pairing with this PSK. |
+| `REIN_PAIRING_PSK=<64 hex chars>` | Enable one-time `IKpsk2` pairing with this PSK. `reind` reads it once at startup and removes it (and `H4RN_PAIRING_PSK`) from its environment, so no agent, terminal or dev server inherits it (ADR-231). |
 | `REIN_TAILSCALE=auto\|off` | Detect Tailscale and bind/advertise the tailnet address (default `auto`). |
 | `REIN_NETWORK_ACCESS=on\|off` | Persist and apply the direct network listener at startup (`--network-access`). |
 | `REIN_NETWORK_PORT=<port>` | Dedicated wildcard port for the network listener (default `47810`). |
