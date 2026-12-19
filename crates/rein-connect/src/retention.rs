@@ -10,7 +10,8 @@
 //! by default (ADR-127, zero keeps them for good). Rotated refresh-token rows
 //! are slimmed to a tombstone after the refresh grace and go, like every
 //! session row, a day after their own token expires; push de-duplication rows
-//! go after a month untouched.
+//! go after a month untouched, and vault edit decisions after 30 days
+//! (ADR-248).
 
 use std::time::Duration;
 
@@ -38,6 +39,8 @@ pub struct Cutoffs {
     /// Rotated sessions rotated before this are slimmed to a tombstone.
     pub tombstone_before: DateTime<Utc>,
     pub push_states_before: DateTime<Utc>,
+    /// Vault edit decisions made before this are deleted.
+    pub vault_edits_before: DateTime<Utc>,
 }
 
 impl Cutoffs {
@@ -53,6 +56,7 @@ impl Cutoffs {
             usage_before: window(config.usage_retention_days),
             tombstone_before: now - chrono::Duration::seconds(config.refresh_grace_secs.max(0)),
             push_states_before: now - PUSH_STATE_RETENTION,
+            vault_edits_before: now - crate::vault_sync::EDIT_DECISIONS_KEPT,
         }
     }
 }
@@ -83,6 +87,7 @@ pub async fn sweep(store: &Store, config: &Config, now: DateTime<Utc>) -> Result
     counts.push_thread_states = store
         .sweep_push_thread_states(cut.push_states_before)
         .await?;
+    counts.vault_edits = crate::vault_sync::sweep_edits(store, cut.vault_edits_before).await?;
     Ok(counts)
 }
 
@@ -163,6 +168,7 @@ mod tests {
         let cut = Cutoffs::at(now, &Config::default());
         assert_eq!(cut.tombstone_before, now - chrono::Duration::seconds(30));
         assert_eq!(cut.push_states_before, now - chrono::Duration::days(30));
+        assert_eq!(cut.vault_edits_before, now - chrono::Duration::days(30));
     }
 
     #[test]

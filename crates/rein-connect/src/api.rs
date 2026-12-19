@@ -196,6 +196,24 @@ pub fn router(state: AppState) -> Router {
                 // room for a large reference tree while bounding a bad client.
                 .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
+        .merge(
+            // The vault (ADR-248). A push holds at most 4 MiB of ciphertext,
+            // base64url in JSON: 6 MiB bounds the body with room to spare.
+            Router::new()
+                .route("/v1/vault/genesis", post(crate::vault_sync::genesis))
+                .route("/v1/vault/epoch", post(crate::vault_sync::epoch))
+                .route(
+                    "/v1/vault/wraps",
+                    get(crate::vault_sync::get_wraps).put(crate::vault_sync::put_wraps),
+                )
+                .route("/v1/vault/push", post(crate::vault_sync::push))
+                .route("/v1/vault/pull", post(crate::vault_sync::pull))
+                .route(
+                    "/v1/vault/switch",
+                    get(crate::vault_sync::get_switch).put(crate::vault_sync::put_switch),
+                )
+                .layer(DefaultBodyLimit::max(6 * 1024 * 1024)),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             api_rate_limit,

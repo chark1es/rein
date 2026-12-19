@@ -141,6 +141,44 @@ pub fn seal(
     context: &SealContext<'_>,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, SealError> {
+    seal_with(
+        sender_secret,
+        recipient_public,
+        INFO_V1,
+        &context.aad(),
+        plaintext,
+    )
+}
+
+/// Opens a packet sealed by `sender_public` to `recipient_secret` for
+/// exactly `context`.
+pub fn open(
+    recipient_secret: &[u8; KEY_LEN],
+    sender_public: &[u8; KEY_LEN],
+    context: &SealContext<'_>,
+    sealed: &[u8],
+) -> Result<Vec<u8>, SealError> {
+    open_with(
+        recipient_secret,
+        sender_public,
+        INFO_V1,
+        &context.aad(),
+        sealed,
+    )
+}
+
+/// The same construction for another purpose, which names its own HKDF
+/// `info` and associated data (ADR-248: the account vault key wrap). A
+/// different `info` gives different keys for the same pair of machines, so
+/// a packet of one purpose never opens as another; the caller's associated
+/// data binds it to its context the way [`SealContext`] does for MCP.
+pub fn seal_with(
+    sender_secret: &[u8; KEY_LEN],
+    recipient_public: &[u8; KEY_LEN],
+    info: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, SealError> {
     if plaintext.len() > MAX_PLAINTEXT {
         return Err(SealError::TooLarge);
     }
@@ -159,6 +197,7 @@ pub fn seal(
         return Err(SealError::BadKey);
     }
     let (mut key, nonce) = derive(
+        info,
         first.as_bytes(),
         second.as_bytes(),
         ephemeral_public.as_bytes(),
@@ -167,13 +206,12 @@ pub fn seal(
     );
     let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
     key.zeroize();
-    let aad = context.aad();
     let ciphertext = cipher
         .encrypt(
             Nonce::from_slice(&nonce),
             Payload {
                 msg: plaintext,
-                aad: &aad,
+                aad,
             },
         )
         .map_err(|_| SealError::TooLarge)?;
@@ -184,12 +222,12 @@ pub fn seal(
     Ok(out)
 }
 
-/// Opens a packet sealed by `sender_public` to `recipient_secret` for
-/// exactly `context`.
-pub fn open(
+/// Opens a packet made by [`seal_with`] under the same `info` and `aad`.
+pub fn open_with(
     recipient_secret: &[u8; KEY_LEN],
     sender_public: &[u8; KEY_LEN],
-    context: &SealContext<'_>,
+    info: &[u8],
+    aad: &[u8],
     sealed: &[u8],
 ) -> Result<Vec<u8>, SealError> {
     if sealed.len() < 1 + KEY_LEN + 16 || sealed[0] != SEAL_V1 {
@@ -206,6 +244,7 @@ pub fn open(
         return Err(SealError::Open);
     }
     let (mut key, nonce) = derive(
+        info,
         first.as_bytes(),
         second.as_bytes(),
         &ephemeral_public,
@@ -214,13 +253,12 @@ pub fn open(
     );
     let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
     key.zeroize();
-    let aad = context.aad();
     cipher
         .decrypt(
             Nonce::from_slice(&nonce),
             Payload {
                 msg: &sealed[1 + KEY_LEN..],
-                aad: &aad,
+                aad,
             },
         )
         .map_err(|_| SealError::Open)
@@ -232,6 +270,7 @@ pub fn public_key(secret: &[u8; KEY_LEN]) -> [u8; KEY_LEN] {
 }
 
 fn derive(
+    info: &[u8],
     first: &[u8; KEY_LEN],
     second: &[u8; KEY_LEN],
     ephemeral_public: &[u8; KEY_LEN],
@@ -248,7 +287,7 @@ fn derive(
     let hkdf = Hkdf::<Sha256>::new(Some(&salt), &ikm);
     ikm.zeroize();
     let mut okm = [0u8; 44];
-    hkdf.expand(INFO_V1, &mut okm)
+    hkdf.expand(info, &mut okm)
         .expect("44 bytes is a valid HKDF-SHA256 output length");
     let mut key = [0u8; 32];
     let mut nonce = [0u8; 12];
@@ -400,6 +439,30 @@ mod tests {
         let mut format = sealed;
         format[0] = 9;
         assert!(open(&recipient, &sender_public, &context("dev-b", 3), &format).is_err());
+    }
+
+    #[test]
+    fn another_purpose_never_opens_as_mcp() {
+        // The vault key wrap (ADR-248) uses the same construction under its
+        // own info: a packet of one never opens as the other.
+        let (sender, recipient) = (secret(), secret());
+        let ctx = context("dev-b", 3);
+        let sealed = seal(&sender, &public_key(&recipient), &ctx, &value()).unwrap();
+        let sender_public = public_key(&sender);
+        assert!(open_with(&recipient, &sender_public, b"other v1", &ctx.aad(), &sealed).is_err());
+        let other = seal_with(
+            &sender,
+            &public_key(&recipient),
+            b"other v1",
+            &ctx.aad(),
+            &value(),
+        )
+        .unwrap();
+        assert!(open(&recipient, &sender_public, &ctx, &other).is_err());
+        assert_eq!(
+            open_with(&recipient, &sender_public, b"other v1", &ctx.aad(), &other).unwrap(),
+            value()
+        );
     }
 
     #[test]
