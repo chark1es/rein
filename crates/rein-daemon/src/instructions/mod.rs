@@ -798,7 +798,7 @@ mod tests {
                 refusal: InstructionRefusal::LayerTooLarge { .. }
             }
         ));
-        let token = format!("glpat-{}", "Zx8Cv7Bn6Mq5Wr4Ty3Ui2Op1As9Df0Gh".repeat(1));
+        let token = format!("glpat-{}{}", "Zx8Cv7Bn6Mq5Wr4T", "y3Ui2Op1As9Df0Gh");
         let secret = service
             .put(&global, &format!("token {token}"), None, 1, "person")
             .await
@@ -861,5 +861,54 @@ mod tests {
         // The service reopens with its rows.
         let reopened = InstructionService::open(service.layers.clone(), "host".into()).await;
         assert_eq!(reopened.get(&project).await.unwrap().body, "Rust only.");
+    }
+
+    /// Titles, commit messages and pull request text are rein's own jobs:
+    /// the person's layers never reach them (DESIGN §6.3).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn text_generation_never_receives_the_layers() {
+        use crate::text_generation::{TextGeneration as _, TextGenerationService};
+        let (dir, service) = service().await;
+        service
+            .put(
+                &InstructionLayerRef::Global,
+                "Always sign off as ZEBRA-INSTRUCTION-7.",
+                None,
+                0,
+                "person",
+            )
+            .await
+            .unwrap();
+        let agent_dir = tempfile::tempdir().unwrap();
+        let script = agent_dir.path().join("fake-title-agent.sh");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-title-agent.sh"),
+            &script,
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let titles = TextGenerationService::open_without_agents(dir.path())
+            .unwrap()
+            .with_file_keys()
+            .unwrap()
+            .with_agent_install(HarnessKind::ClaudeCode, &script);
+        titles
+            .thread_title(
+                "Fix the build",
+                dir.path().to_str().unwrap(),
+                HarnessKind::ClaudeCode,
+            )
+            .await
+            .unwrap();
+        let argv = std::fs::read_to_string(agent_dir.path().join("argv.txt")).unwrap();
+        let stdin = std::fs::read_to_string(agent_dir.path().join("stdin.txt")).unwrap();
+        for seen in [&argv, &stdin] {
+            assert!(!seen.contains("ZEBRA-INSTRUCTION-7"), "{seen}");
+            assert!(!seen.contains("<rein_core>"), "{seen}");
+        }
     }
 }

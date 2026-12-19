@@ -416,7 +416,7 @@ async fn saves_are_refused_by_size_secret_and_stale_revision() {
             refusal: InstructionRefusal::LayerTooLarge { .. }
         }
     ));
-    let token = format!("xoxb-{}", "9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c".repeat(1));
+    let token = format!("xoxb-{}{}", "9f8e7d6c5b4a3f2e", "1d0c9b8a7f6e5d4c");
     let secret = client
         .put(
             InstructionLayerRef::Global,

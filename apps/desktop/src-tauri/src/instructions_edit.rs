@@ -61,24 +61,23 @@ fn ours(path: &str) -> Result<PathBuf, String> {
 pub fn instructions_edit_open(app: AppHandle, text: String) -> Result<String, String> {
     use std::io::Write as _;
     let dir = ensure_folder()?;
-    let mut file = tempfile::Builder::new()
-        .prefix(PREFIX)
-        .suffix(".md")
-        .tempfile_in(&dir)
-        .map_err(|error| format!("could not make the file: {error}"))?;
+    let mut bytes = [0u8; 12];
+    getrandom::fill(&mut bytes).map_err(|error| format!("no random source: {error}"))?;
+    let name: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let path = dir.join(format!("{PREFIX}{name}.md"));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        file.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|error| format!("could not restrict the file: {error}"))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
+    let mut file = options
+        .open(&path)
+        .map_err(|error| format!("could not make the file: {error}"))?;
     file.write_all(text.as_bytes())
         .and_then(|()| file.flush())
         .map_err(|error| format!("could not write the file: {error}"))?;
-    let (_, path) = file
-        .keep()
-        .map_err(|error| format!("could not keep the file: {error}"))?;
     let shown = path.display().to_string();
     app.opener()
         .open_path(shown.clone(), None::<&str>)

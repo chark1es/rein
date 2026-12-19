@@ -69,7 +69,12 @@ function answer(request: InstructionsRequest): ResponseBody {
       return {
         type: "instruction_history",
         revisions: [
-          { revision: 2, body: "Answer briefly.", inherit_global: true, at: "2026-12-19T10:00:00Z" },
+          {
+            revision: 2,
+            body: "Answer briefly.",
+            inherit_global: true,
+            at: "2026-12-19T10:00:00Z",
+          },
           { revision: 1, body: "Use npm.", inherit_global: true, at: "2026-12-18T10:00:00Z" },
         ],
       };
@@ -92,7 +97,13 @@ function effectiveView(overrides: Partial<EffectiveInstructions> = {}): Effectiv
         tokens: 18,
       },
       { source: "project", state: "not_inherited", text: "", bytes: 0, tokens: 0 },
-      { source: "core", state: "included", text: "<rein_core>\nrules\n</rein_core>", bytes: 30, tokens: 8 },
+      {
+        source: "core",
+        state: "included",
+        text: "<rein_core>\nrules\n</rein_core>",
+        bytes: 30,
+        tokens: 8,
+      },
     ],
     text: "",
     channel: "system_prompt",
@@ -176,7 +187,9 @@ describe("the layer editor", () => {
     // Saving over it names the revision the daemon reported.
     nextPut = null;
     stored = layer("Saved elsewhere.", 5);
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save mine instead" })));
+    await act(async () =>
+      fireEvent.click(screen.getByRole("button", { name: "Save mine instead" })),
+    );
     const puts = requests.filter((request) => request.type === "put");
     expect(puts.at(-1)).toMatchObject({ body: "Mine.", base_revision: 5 });
     await waitFor(() => expect(screen.queryByText("Changed somewhere else")).toBeNull());
@@ -229,7 +242,9 @@ describe("the layer editor", () => {
     });
     editor();
     const box = await textbox();
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Open in my editor" })));
+    await act(async () =>
+      fireEvent.click(screen.getByRole("button", { name: "Open in my editor" })),
+    );
     await act(async () => fireEvent.click(await screen.findByRole("button", { name: "Apply" })));
     expect(box.value).toBe("Answer briefly.\nEdited outside.");
     fireEvent.click(screen.getByRole("button", { name: "Stop editing" }));
@@ -298,7 +313,11 @@ describe("the thread's instructions chip", () => {
       surface: "settings",
       path: "/settings/instructions",
     });
-    expect(requests.at(-1)).toMatchObject({ type: "effective", thread_id: "thr_a", harness: "codex" });
+    expect(requests.at(-1)).toMatchObject({
+      type: "effective",
+      thread_id: "thr_a",
+      harness: "codex",
+    });
   });
 
   it("is quiet for a thread with no instructions in force and nothing pending", async () => {

@@ -142,7 +142,13 @@ export function LayerEditor({
     setEditingPath(null);
   };
 
-  if (loadError) return <p className="q-ins-note err">{loadError}</p>;
+  if (loadError) {
+    return (
+      <p className="q-ins-note err" role="alert">
+        {t("editor.loadFailed")} {loadError}
+      </p>
+    );
+  }
   const disabled = !editable || stored === null || saving;
 
   return (
