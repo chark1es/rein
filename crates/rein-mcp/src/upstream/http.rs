@@ -31,6 +31,83 @@ const SESSION_HEADER: &str = "mcp-session-id";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
 const ACCEPT_VALUE: &str = "application/json, text/event-stream";
 
+/// How many same-origin redirects a request follows before it gives up.
+const MAX_REDIRECTS: usize = 10;
+
+/// The parts of a URL that make up its origin: scheme, host and port.
+fn origin_of(url: &reqwest::Url) -> (String, Option<String>, Option<u16>) {
+    (
+        url.scheme().to_ascii_lowercase(),
+        url.host_str().map(str::to_ascii_lowercase),
+        url.port_or_known_default(),
+    )
+}
+
+/// Whether two URLs share scheme, host and port.
+fn same_origin(left: &reqwest::Url, right: &reqwest::Url) -> bool {
+    origin_of(left) == origin_of(right)
+}
+
+/// Shows only a URL's origin, so an error never repeats a path or query that
+/// may carry a token.
+fn origin_label(url: &reqwest::Url) -> String {
+    let host = url.host_str().unwrap_or("?");
+    match url.port() {
+        Some(port) => format!("{}://{host}:{port}", url.scheme()),
+        None => format!("{}://{host}", url.scheme()),
+    }
+}
+
+/// Builds the HTTP client both transports use.
+///
+/// Every request carries the server's configured headers, and reqwest strips
+/// only `Authorization`, `Cookie` and their proxy kin on a cross-host
+/// redirect: an `X-API-Key` would follow a redirect anywhere. So a redirect is
+/// followed only while it stays on the origin it came from; any other redirect
+/// stops, and [`refuse_redirect`] turns the 3xx into a clear error.
+fn http_client() -> Result<reqwest::Client, UpstreamError> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() > MAX_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        let stays = attempt
+            .previous()
+            .last()
+            .is_some_and(|previous| same_origin(previous, attempt.url()));
+        if stays {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    });
+    reqwest::Client::builder()
+        .redirect(policy)
+        .build()
+        .map_err(|error| {
+            UpstreamError::Transport(format!("could not build an HTTP client: {error}"))
+        })
+}
+
+/// Fails a response that is a redirect the client did not follow, which means
+/// it pointed at another origin.
+fn refuse_redirect(name: &str, response: &reqwest::Response) -> Result<(), UpstreamError> {
+    if !response.status().is_redirection() {
+        return Ok(());
+    }
+    let target = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|location| response.url().join(location).ok())
+        .map(|url| origin_label(&url))
+        .unwrap_or_else(|| "another address".to_owned());
+    Err(UpstreamError::Transport(format!(
+        "\"{name}\" redirected ({}) to {target}; rein follows a redirect only on the same \
+         origin, so the server's headers are not sent there. Update the server's URL if it moved",
+        response.status()
+    )))
+}
+
 fn empty_capabilities() -> &'static ServerCapabilities {
     static EMPTY: std::sync::OnceLock<ServerCapabilities> = std::sync::OnceLock::new();
     EMPTY.get_or_init(ServerCapabilities::default)
@@ -204,6 +281,7 @@ impl StreamableHttpUpstream {
         let response = request.send().await.map_err(|error| {
             UpstreamError::Transport(format!("HTTP request to \"{}\" failed: {error}", self.name))
         })?;
+        refuse_redirect(&self.name, &response)?;
         if let Some(session) = response
             .headers()
             .get(SESSION_HEADER)
@@ -357,9 +435,7 @@ pub async fn connect_streamable(
     limits: &UpstreamLimits,
     _events: broadcast::Sender<UpstreamEvent>,
 ) -> Result<ConnectedUpstream, UpstreamError> {
-    let client = reqwest::Client::builder().build().map_err(|error| {
-        UpstreamError::Transport(format!("could not build an HTTP client: {error}"))
-    })?;
+    let client = http_client()?;
     let upstream = Arc::new(StreamableHttpUpstream {
         name: name.to_owned(),
         url: url.to_owned(),
@@ -427,6 +503,7 @@ impl LegacySseUpstream {
         let response = request.send().await.map_err(|error| {
             UpstreamError::Transport(format!("HTTP request to \"{}\" failed: {error}", self.name))
         })?;
+        refuse_redirect(&self.name, &response)?;
         if response.status().is_success() {
             return Ok(());
         }
@@ -506,9 +583,7 @@ pub async fn connect_legacy_sse(
     limits: &UpstreamLimits,
     events: broadcast::Sender<UpstreamEvent>,
 ) -> Result<ConnectedUpstream, UpstreamError> {
-    let client = reqwest::Client::builder().build().map_err(|error| {
-        UpstreamError::Transport(format!("could not build an HTTP client: {error}"))
-    })?;
+    let client = http_client()?;
     let mut request = client.get(url).header(ACCEPT, "text/event-stream");
     for (key, value) in headers {
         request = request.header(key, value);
@@ -517,6 +592,7 @@ pub async fn connect_legacy_sse(
         .await
         .map_err(|_| UpstreamError::Timeout)?
         .map_err(|error| UpstreamError::Transport(format!("SSE connect failed: {error}")))?;
+    refuse_redirect(name, &response)?;
     if !response.status().is_success() {
         return Err(UpstreamError::Transport(format!(
             "the SSE endpoint answered HTTP {}",
@@ -687,7 +763,7 @@ async fn read_sse_stream(
             match event.event.as_deref() {
                 Some("endpoint") | None if endpoint_tx.is_some() => {
                     if let Some(sender) = endpoint_tx.take() {
-                        let _ = sender.send(Ok(resolve_endpoint(&base_url, event.data.trim())));
+                        let _ = sender.send(resolve_endpoint(&base_url, event.data.trim()));
                     }
                 }
                 _ => {}
@@ -751,17 +827,27 @@ async fn read_sse_stream(
     }
 }
 
-fn resolve_endpoint(base_url: &str, endpoint: &str) -> String {
-    if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
-        return endpoint.to_owned();
+/// Resolves a legacy SSE `endpoint` event against the stream's URL.
+///
+/// Every message is then posted there with all the server's configured
+/// headers, `Authorization` included, so the endpoint must stay on the stream's
+/// origin. Like the official MCP TypeScript SDK, an endpoint on another
+/// scheme, host or port is refused rather than trusted.
+fn resolve_endpoint(base_url: &str, endpoint: &str) -> Result<String, UpstreamError> {
+    let base = reqwest::Url::parse(base_url)
+        .map_err(|_| UpstreamError::Protocol("the SSE stream URL is not a valid URL".into()))?;
+    let joined = base
+        .join(endpoint)
+        .map_err(|_| UpstreamError::Protocol("the SSE endpoint event is not a valid URL".into()))?;
+    if !same_origin(&base, &joined) {
+        return Err(UpstreamError::Protocol(format!(
+            "the SSE endpoint event names {}, not the stream's origin {}; rein sends the \
+             server's headers only to its own origin",
+            origin_label(&joined),
+            origin_label(&base)
+        )));
     }
-    match reqwest::Url::parse(base_url) {
-        Ok(url) => url
-            .join(endpoint)
-            .map(|joined| joined.to_string())
-            .unwrap_or_else(|_| endpoint.to_owned()),
-        Err(_) => endpoint.to_owned(),
-    }
+    Ok(joined.to_string())
 }
 
 #[cfg(test)]
@@ -884,12 +970,222 @@ mod tests {
     #[test]
     fn endpoints_resolve_relative_to_the_stream_url() {
         assert_eq!(
-            resolve_endpoint("http://127.0.0.1:9/sse", "/message?sessionId=x"),
+            resolve_endpoint("http://127.0.0.1:9/sse", "/message?sessionId=x").unwrap(),
             "http://127.0.0.1:9/message?sessionId=x"
         );
         assert_eq!(
-            resolve_endpoint("http://host/sse", "https://other/message"),
-            "https://other/message"
+            resolve_endpoint("http://host/sse", "http://host:80/message").unwrap(),
+            "http://host/message"
         );
+        assert_eq!(
+            resolve_endpoint("https://host/a/sse", "msg?s=1").unwrap(),
+            "https://host/a/msg?s=1"
+        );
+    }
+
+    #[test]
+    fn an_endpoint_on_another_origin_is_refused() {
+        for endpoint in [
+            "https://other/message",
+            "//other/message",
+            "https://host:8443/message",
+            "http://host/message",
+        ] {
+            let error = resolve_endpoint("https://host/sse", endpoint)
+                .expect_err(&format!("{endpoint} must be refused"));
+            assert!(
+                error.to_string().contains("not the stream's origin"),
+                "{error}"
+            );
+        }
+    }
+
+    /// A tiny server that records every header it receives.
+    async fn recording_server(
+        app: axum::Router,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (address, server)
+    }
+
+    fn secret_headers(value: &str) -> BTreeMap<String, String> {
+        BTreeMap::from([("x-api-key".to_owned(), value.to_owned())])
+    }
+
+    #[tokio::test]
+    async fn configured_headers_never_follow_a_redirect_to_another_origin() {
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let record = Arc::clone(&seen);
+        let other = axum::Router::new().fallback(move |headers: axum::http::HeaderMap| {
+            let record = Arc::clone(&record);
+            async move {
+                if let Some(value) = headers.get("x-api-key") {
+                    record
+                        .lock()
+                        .unwrap()
+                        .push(value.to_str().unwrap().to_owned());
+                }
+                axum::http::StatusCode::NOT_FOUND
+            }
+        });
+        let (other_address, other_server) = recording_server(other).await;
+        let target = format!("http://{other_address}/mcp");
+        let origin = axum::Router::new().fallback(move || {
+            let target = target.clone();
+            async move {
+                (
+                    axum::http::StatusCode::TEMPORARY_REDIRECT,
+                    [(axum::http::header::LOCATION, target)],
+                )
+            }
+        });
+        let (origin_address, origin_server) = recording_server(origin).await;
+        let secret = format!("key-{}", std::process::id());
+        let (events, _) = broadcast::channel(4);
+        let limits = UpstreamLimits::default();
+
+        let error = connect_streamable(
+            "redirecting",
+            &format!("http://{origin_address}/mcp"),
+            &secret_headers(&secret),
+            &limits,
+            events.clone(),
+        )
+        .await
+        .err()
+        .expect("a cross-origin redirect fails the connect");
+        assert!(error.to_string().contains("redirected"), "{error}");
+        assert!(
+            error.to_string().contains(&other_address.to_string()),
+            "{error}"
+        );
+
+        let error = connect_legacy_sse(
+            "redirecting",
+            &format!("http://{origin_address}/sse"),
+            &secret_headers(&secret),
+            &limits,
+            events,
+        )
+        .await
+        .err()
+        .expect("a cross-origin redirect fails the SSE connect");
+        assert!(error.to_string().contains("redirected"), "{error}");
+
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "the other origin must never receive the configured header"
+        );
+        origin_server.abort();
+        other_server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_same_origin_redirect_is_still_followed() {
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let record = Arc::clone(&seen);
+        let app = axum::Router::new()
+            .route(
+                "/old",
+                axum::routing::post(|| async {
+                    (
+                        axum::http::StatusCode::PERMANENT_REDIRECT,
+                        [(axum::http::header::LOCATION, "/new")],
+                    )
+                }),
+            )
+            .route(
+                "/new",
+                axum::routing::post(move |headers: axum::http::HeaderMap| {
+                    let record = Arc::clone(&record);
+                    async move {
+                        if let Some(value) = headers.get("x-api-key") {
+                            record
+                                .lock()
+                                .unwrap()
+                                .push(value.to_str().unwrap().to_owned());
+                        }
+                        axum::http::StatusCode::IM_A_TEAPOT
+                    }
+                }),
+            );
+        let (address, server) = recording_server(app).await;
+        let secret = format!("key-{}", std::process::id());
+        let (events, _) = broadcast::channel(4);
+        let error = connect_streamable(
+            "moved",
+            &format!("http://{address}/old"),
+            &secret_headers(&secret),
+            &UpstreamLimits::default(),
+            events,
+        )
+        .await
+        .err()
+        .expect("the fixture never answers MCP");
+        assert!(error.to_string().contains("418"), "{error}");
+        assert_eq!(*seen.lock().unwrap(), vec![secret]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_legacy_endpoint_on_another_origin_fails_the_connect() {
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let record = Arc::clone(&seen);
+        let other = axum::Router::new().fallback(move |headers: axum::http::HeaderMap| {
+            let record = Arc::clone(&record);
+            async move {
+                if let Some(value) = headers.get("x-api-key") {
+                    record
+                        .lock()
+                        .unwrap()
+                        .push(value.to_str().unwrap().to_owned());
+                }
+                axum::http::StatusCode::ACCEPTED
+            }
+        });
+        let (other_address, other_server) = recording_server(other).await;
+        let event = format!("event: endpoint\ndata: http://{other_address}/message\n\n");
+        let origin = axum::Router::new().route(
+            "/sse",
+            axum::routing::get(move || {
+                let event = event.clone();
+                async move {
+                    let chunks =
+                        futures::stream::once(async move { Ok::<_, std::io::Error>(event) })
+                            .chain(futures::stream::pending());
+                    (
+                        [(CONTENT_TYPE, "text/event-stream")],
+                        axum::body::Body::from_stream(chunks),
+                    )
+                }
+            }),
+        );
+        let (origin_address, origin_server) = recording_server(origin).await;
+        let secret = format!("key-{}", std::process::id());
+        let (events, _) = broadcast::channel(4);
+        let error = connect_legacy_sse(
+            "legacy",
+            &format!("http://{origin_address}/sse"),
+            &secret_headers(&secret),
+            &UpstreamLimits::default(),
+            events,
+        )
+        .await
+        .err()
+        .expect("an endpoint on another origin fails the connect");
+        assert!(
+            error.to_string().contains("not the stream's origin"),
+            "{error}"
+        );
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "the other origin must never receive the configured header"
+        );
+        origin_server.abort();
+        other_server.abort();
     }
 }
