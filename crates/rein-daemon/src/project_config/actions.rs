@@ -2093,7 +2093,7 @@ mod tests {
                 .attach(
                     &terminal,
                     fixture.actions.terminals.next_viewer_id(),
-                    tx,
+                    crate::terminal::Viewer::new(tx),
                     None,
                     None,
                     true,

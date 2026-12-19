@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ClientFrame, ResponseBody, TerminalExitNotice } from "@/gen";
+import type { ClientFrame, ResponseBody, TerminalExit, TerminalExitNotice } from "@/gen";
 import {
   type BinaryFrame,
   BinaryKind,
@@ -171,6 +171,7 @@ function fakeClient(
   binary: BinarySink,
   startSeq = 0,
   requests: Array<Record<string, unknown>> = [],
+  exit: TerminalExit | null = null,
 ) {
   return {
     getSnapshot: () => ({ status: "online" }),
@@ -185,7 +186,7 @@ function fakeClient(
         }
         return {
           type: "terminal_attached",
-          terminal: TERMINAL_INFO,
+          terminal: exit ? { ...TERMINAL_INFO, alive: false, exit } : TERMINAL_INFO,
           snapshot: "",
           start_seq: startSeq,
         };
@@ -218,12 +219,14 @@ async function startController(
     attachTo?: string;
     /** Another view on the same connection. */
     client?: ReinClient;
+    /** The terminal had already exited when it was attached. */
+    exit?: TerminalExit;
   } = {},
 ) {
   const controller = new TerminalController();
   const binary: BinarySink = { handler: null };
   await controller.start({
-    client: extra.client ?? fakeClient(sent, binary, startSeq, extra.requests),
+    client: extra.client ?? fakeClient(sent, binary, startSeq, extra.requests, extra.exit ?? null),
     threadId: null,
     host: "host_test",
     cwd: "/tmp",
@@ -248,6 +251,23 @@ function pushOutput(binary: BinarySink, seq: number, text: string): void {
 /** Delivers a snapshot frame the way a resync does. */
 function pushSnapshot(binary: BinarySink, seq: number, text = ""): void {
   pushFrame(binary, BinaryKind.PtySnapshot, seq, text);
+}
+
+function historyPart(binary: BinarySink, seq: number, start: number, end: number): void {
+  const data = new TextEncoder().encode("history");
+
+  const payload = new Uint8Array(8 + end - start);
+  const header = new DataView(payload.buffer);
+  header.setUint32(0, start, true);
+  header.setUint32(4, data.length, true);
+  payload.set(data.subarray(start, end), 8);
+  const bytes = encodeBinaryFrame({
+    kind: BinaryKind.PtySnapshotPart,
+    streamId: TERMINAL_INFO.stream_id,
+    seq,
+    payload,
+  });
+  binary.handler?.(bytes.buffer as ArrayBuffer);
 }
 
 function pushFrame(binary: BinarySink, kind: BinaryFrame["kind"], seq: number, text: string): void {
@@ -296,6 +316,74 @@ describe("terminal controller query replies", () => {
     Reflect.deleteProperty(globalThis, "window");
     Reflect.deleteProperty(globalThis, "document");
     Reflect.deleteProperty(globalThis, "MutationObserver");
+  });
+
+  it("applies a multipart snapshot once, including a split UTF-8 character", async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    const { term, controller, binary } = await startController([], 0, { requests });
+    expect(requests.find((body) => body.type === "terminal_attach")?.snapshot_parts).toBe(true);
+    const write = vi.spyOn(term, "write");
+    const reset = vi.spyOn(term, "reset");
+    const data = new TextEncoder().encode("日本語");
+    const part = (seq: number, start: number, end: number, total = data.length) => {
+      const payload = new Uint8Array(8 + end - start);
+      const header = new DataView(payload.buffer);
+      header.setUint32(0, start, true);
+      header.setUint32(4, total, true);
+      payload.set(data.subarray(start, end), 8);
+      const bytes = encodeBinaryFrame({
+        kind: BinaryKind.PtySnapshotPart,
+        streamId: TERMINAL_INFO.stream_id,
+        seq,
+        payload,
+      });
+      binary.handler?.(bytes.buffer as ArrayBuffer);
+    };
+    part(1, 0, 2, 0xffff_ffff);
+    part(2, 0, 2);
+    part(2, 3, data.length); // gap
+    part(3, 0, 2);
+    part(4, 2, data.length); // wrong sequence
+    part(5, 0, 2);
+    expect(reset).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    part(5, 2, data.length);
+    expect(reset).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledWith(data, expect.any(Function));
+    term.finishWrite();
+    // The daemon holds the credit window until the whole snapshot is acked.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(requests).toContainEqual(
+      expect.objectContaining({ type: "terminal_ack", up_to_chunk: 5 }),
+    );
+    pushOutput(binary, 5, "covered");
+    pushOutput(binary, 6, "next");
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(write).toHaveBeenLastCalledWith(new TextEncoder().encode("next"), expect.any(Function));
+    controller.dispose();
+  });
+
+  it("shows the exit line again after a snapshot lands on a finished terminal", async () => {
+    const exit = { status: 3, signal: null } as TerminalExit;
+    const log: string[] = [];
+    const exitLine = "[process exited with status 3]";
+    const { term, controller, binary } = await startController([], 0, { exit });
+    const spyWrite = vi.spyOn(term, "write").mockImplementation((data) => {
+      const text = typeof data === "string" ? data : new TextDecoder().decode(data);
+      log.push(text.includes(exitLine) ? "exit" : `write:${text}`);
+    });
+    vi.spyOn(term, "reset").mockImplementation(() => log.push("reset"));
+
+    // The attach reply came with an empty snapshot; the history follows in parts.
+    historyPart(binary, 4, 0, 3);
+    historyPart(binary, 4, 3, 7);
+    expect(log).toEqual(["reset", "write:history", "exit"]);
+
+    // A late resync snapshot keeps it too.
+    pushSnapshot(binary, 9, "screen");
+    expect(log.slice(3)).toEqual(["reset", "write:screen", "exit"]);
+    spyWrite.mockRestore();
+    controller.dispose();
   });
 
   it("attaches without opening a shell, and leaves the terminal running when the view goes", async () => {
@@ -744,6 +832,10 @@ describe("terminal controller query replies", () => {
     const sessionEndListeners = new Set<() => void>();
     const readyListeners = new Set<() => void>();
     const terminalListeners = new Set<(notice: TerminalExitNotice) => void>();
+    const binaryListeners = new Set<(data: ArrayBuffer) => void>();
+    binary.handler = (data) => {
+      for (const listener of binaryListeners) listener(data);
+    };
     const link = {
       binary,
       requests,
@@ -778,6 +870,10 @@ describe("terminal controller query replies", () => {
     const client = {
       ...base,
       getSnapshot: () => snapshot,
+      onBinary: (listener: (data: ArrayBuffer) => void) => {
+        binaryListeners.add(listener);
+        return () => binaryListeners.delete(listener);
+      },
       onTerminalEvent: (listener: (notice: TerminalExitNotice) => void) => {
         terminalListeners.add(listener);
         return () => terminalListeners.delete(listener);
@@ -1037,6 +1133,135 @@ describe("terminal controller query replies", () => {
       });
       expect(controller.currentStatus.phase).toBe("attached");
       expect(term.options.disableStdin).toBe(false);
+      controller.dispose();
+    });
+
+    const multipart = {
+      type: "terminal_attached",
+      terminal: TERMINAL_INFO,
+      snapshot: "",
+      start_seq: 40,
+      snapshot_follows: true,
+    };
+
+    it("keeps the old screen until the promised snapshot replaces queued viewer output", async () => {
+      const { controller, term, link } = await startLinked([], {
+        attachTo: TERMINAL_INFO.terminal_id,
+      });
+      link.attach = () => multipart;
+      link.ready();
+      pushOutput(link.binary, 40, "stale");
+      await flush();
+      term.finishWrite();
+      term.finishWrite();
+      pushSnapshot(link.binary, 40, "covered");
+      historyPart(link.binary, 39, 0, 7);
+      historyPart(link.binary, 40, 0, 3);
+      expect(term.resets).toBe(0);
+      expect(term.written).toEqual([""]);
+      expect(term.options.disableStdin).toBe(true);
+      historyPart(link.binary, 40, 3, 7);
+      historyPart(link.binary, 40, 0, 7);
+      expect(term.resets).toBe(1);
+      expect(term.written).toEqual(["", "history"]);
+      expect(term.options.disableStdin).toBe(false);
+      term.finishWrite();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(link.requests).toContainEqual(
+        expect.objectContaining({ type: "terminal_ack", up_to_chunk: 40 }),
+      );
+      pushOutput(link.binary, 41, "next");
+      expect(term.written.at(-1)).toBe("next");
+      controller.dispose();
+    });
+
+    it.each([
+      { seq: 41, exits: true },
+      { seq: 45, exits: false },
+    ])("shares replacement history at $seq across overlapping attaches", async ({ seq, exits }) => {
+      const { client, link } = linkedClient([]);
+      const view = () => startController([], 0, { client, attachTo: TERMINAL_INFO.terminal_id });
+      link.attach = () => multipart;
+      const first = await view();
+      historyPart(link.binary, 40, 0, 3);
+      link.attach = () => ({ ...multipart, start_seq: seq });
+      const second = await view();
+
+      historyPart(link.binary, seq, 0, 3);
+      if (seq === 45) historyPart(link.binary, 40, 3, 7); // late tail from the replaced viewer
+      pushOutput(link.binary, seq, "covered");
+      for (const { controller, term } of [first, second]) {
+        expect(controller.currentStatus.phase).toBe("opening");
+        expect(term.options.disableStdin).toBe(true);
+        expect(term.written).toEqual([]);
+      }
+      historyPart(link.binary, seq, 3, 7);
+      pushOutput(link.binary, seq + 1, "last");
+      for (const { controller, term } of [first, second]) {
+        expect(controller.currentStatus.phase).toBe("attached");
+        expect(term.options.disableStdin).toBe(false);
+        expect(term.resets).toBe(1);
+        expect(term.written).toEqual(["history", "last"]);
+      }
+      if (exits) {
+        link.exit();
+        for (const { controller, term } of [first, second]) {
+          expect(controller.currentStatus.phase).toBe("exited");
+          expect(term.written).toEqual([
+            "history",
+            "last",
+            expect.stringContaining("[process exited"),
+          ]);
+        }
+      }
+      first.controller.dispose();
+      second.controller.dispose();
+    });
+
+    it("retrieves interrupted history on a fresh hello before showing the exit", async () => {
+      const { client, link } = linkedClient([]);
+      link.attach = () => ({
+        ...multipart,
+        terminal: { ...TERMINAL_INFO, alive: false, exit: EXIT_NOTICE.exit },
+      });
+      const { controller, term } = await startController([], 0, {
+        client,
+        attachTo: TERMINAL_INFO.terminal_id,
+      });
+      historyPart(link.binary, 40, 0, 3);
+      expect(controller.currentStatus.phase).toBe("opening");
+      expect(term.options.disableStdin).toBe(true);
+      expect(term.written).toEqual([]);
+      link.drop();
+      link.hello();
+      await flush();
+      expect(link.types()).toEqual(["terminal_attach", "terminal_attach"]);
+      historyPart(link.binary, 40, 3, 7); // cannot finish the old transfer
+      expect(term.written).toEqual([]);
+      historyPart(link.binary, 40, 0, 3);
+      historyPart(link.binary, 40, 3, 7);
+      expect(term.written).toEqual(["history", expect.stringContaining("[process exited")]);
+      expect(controller.currentStatus.phase).toBe("exited");
+      expect(term.options.disableStdin).toBe(true);
+      controller.dispose();
+    });
+
+    it("applies parts held before the reply and orders the final output before the exit notice", async () => {
+      const { controller, term, link } = await startLinked([]);
+      link.attach = () => multipart;
+      link.ready();
+      historyPart(link.binary, 40, 0, 3);
+      historyPart(link.binary, 40, 3, 7);
+      pushOutput(link.binary, 41, "last");
+      link.exit();
+      await flush();
+      expect(term.written).toEqual([
+        "",
+        "history",
+        "last",
+        expect.stringContaining("[process exited"),
+      ]);
+      expect(controller.currentStatus.phase).toBe("exited");
       controller.dispose();
     });
 

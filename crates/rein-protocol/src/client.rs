@@ -809,6 +809,10 @@ pub enum ClientRequest {
         /// attached the terminal keeps that legacy rule.
         #[serde(default)]
         reply_positions_v2: bool,
+        /// Accept binary snapshot parts for large attaches and resyncs (ADR-192).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        snapshot_parts: Option<bool>,
     },
     /// List the shells installed on `host`, default first.
     TerminalShells {
@@ -4203,7 +4207,9 @@ mod tests {
         }))
         .expect("an older client's attach still parses");
         let ClientRequest::TerminalAttach {
-            reply_positions_v2, ..
+            reply_positions_v2,
+            snapshot_parts: None,
+            ..
         } = request
         else {
             panic!("expected terminal_attach");

@@ -260,8 +260,10 @@ resuming their conversations.
   earlier run left running, and any process of yours that started after one of them and carries
   its marker. It goes by the recorded start time, so a process that only reuses an old pid is
   never touched, and it leaves a still-running daemon's agents alone. If rein cannot read the
-  record, confirm ownership, finish searching for marked jobs or end a process, it keeps
-  the record for the next start.
+  record, confirm ownership, list processes or end a process, it keeps the record for the next
+  start. A process whose environment cannot be read is never ended. Some never become readable
+  while they run (browser and Electron renderers, `ssh-agent`), so once the agent is gone and
+  only such processes are left, the record is dropped after three starts.
 - **Windows** needs neither: an agent's Job Object is closed with the daemon, which ends every
   process in it.
 - When a session ends normally, the marker search leaves a process that serves on a port alone

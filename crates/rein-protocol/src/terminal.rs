@@ -12,7 +12,10 @@
 //!   applies everything newer;
 //! - a resync snapshot (sent as [`crate::BinaryKind::PtySnapshot`]) carries the
 //!   sequence it replaces in its binary header, so it composes with the same
-//!   rule.
+//!   rule. A viewer advertising `snapshot_parts` can also receive a large
+//!   snapshot as consecutive [`crate::BinaryKind::PtySnapshotPart`]
+//!   frames. Apply them together once complete. On attach `snapshot_follows`
+//!   announces parts at `start_seq`, before any live output.
 //!
 //! Backpressure is per viewer: at most [`CREDIT_MAX_CHUNKS`] chunks and
 //! [`CREDIT_MAX_BYTES`] bytes may be outstanding between the daemon and one

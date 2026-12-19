@@ -11,14 +11,14 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use portable_pty::{Child, ChildKiller, MasterPty, PtySize};
 use rein_protocol::{
-    BinaryFrame, BinaryKind, CREDIT_MAX_BYTES, CREDIT_MAX_CHUNKS, HostId, TerminalExit,
-    TerminalExitNotice, TerminalId, TerminalInfo, ThreadId,
+    BINARY_HEADER_LEN, BinaryFrame, BinaryKind, CREDIT_MAX_BYTES, CREDIT_MAX_CHUNKS, HostId,
+    SNAPSHOT_PART_HEADER_LEN, TerminalExit, TerminalExitNotice, TerminalId, TerminalInfo, ThreadId,
 };
 use rein_vt::{AlacrittyVt, TerminalModel};
 use tokio::sync::{Notify, broadcast, mpsc, watch};
@@ -33,7 +33,153 @@ use crate::server::Outbound;
 pub const OUTPUT_RING_CAPACITY: usize = 256;
 
 /// Largest output chunk emitted to a viewer.
+///
+/// It matches the per-viewer byte window, so one chunk always fits it.
 pub const OUTPUT_CHUNK_BYTES: usize = 64 * 1024;
+
+/// How long the first byte of an output batch waits for more (ADR-192).
+///
+/// A console delivers a burst as many small reads (ConPTY's are a few hundred
+/// bytes). Each would otherwise be its own chunk, frame and ack, and the
+/// eight-chunk credit window would then carry only a few KiB per round trip.
+pub const OUTPUT_BATCH_DELAY: Duration = Duration::from_millis(2);
+
+/// Collects PTY reads into output chunks of up to [`OUTPUT_CHUNK_BYTES`].
+///
+/// A read that arrives after a quiet spell (nothing held, and nothing emitted
+/// for [`OUTPUT_BATCH_DELAY`]) is emitted at once, so a keystroke echo or a
+/// prompt redraw never waits; only output that keeps coming is batched. This
+/// matters on Windows, where a condvar timeout rounds up to the ~16 ms timer
+/// tick. A held batch is emitted [`OUTPUT_BATCH_DELAY`] after its first byte,
+/// as soon as it holds a full chunk, or at once when a read carries a
+/// cursor-position query (a program waits for that answer, so holding it only
+/// adds delay).
+/// Batching happens once, at the source, so every viewer sees the same chunk
+/// sequence and query positions stay shared (ADR-007).
+///
+/// Emitting runs under the batch lock, so the reader and the deadline thread
+/// can never reorder two batches. Lock order: batch -> screen.
+#[derive(Default)]
+struct OutputBatch {
+    state: Mutex<BatchState>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct BatchState {
+    data: Vec<u8>,
+    /// When the first byte of `data` arrived.
+    since: Option<Instant>,
+    /// When output was last emitted.
+    last_emit: Option<Instant>,
+    /// Emit every read at once: the stream ended, or no deadline thread runs.
+    immediate: bool,
+}
+
+impl OutputBatch {
+    /// Adds one read, emitting what is due.
+    fn push(&self, read: &[u8], emit: &mut dyn FnMut(&[u8])) {
+        self.push_at(read, Instant::now(), emit);
+    }
+
+    fn push_at(&self, read: &[u8], now: Instant, emit: &mut dyn FnMut(&[u8])) {
+        if read.is_empty() {
+            return;
+        }
+        let mut state = lock(&self.state);
+        // After a quiet spell the read goes out at once (the leading edge).
+        let quiet = state.data.is_empty()
+            && state
+                .last_emit
+                .is_none_or(|last| now.saturating_duration_since(last) >= OUTPUT_BATCH_DELAY);
+        if state.data.is_empty() && !quiet {
+            state.since = Some(now);
+            self.wake.notify_one();
+        }
+        state.data.extend_from_slice(read);
+        while state.data.len() >= OUTPUT_CHUNK_BYTES {
+            let rest = state.data.split_off(OUTPUT_CHUNK_BYTES);
+            let full = std::mem::replace(&mut state.data, rest);
+            emit(&full);
+            state.last_emit = Some(now);
+            state.since = (!state.data.is_empty()).then_some(now);
+        }
+        if quiet || state.immediate || contains_cursor_query(read) {
+            Self::emit_all(&mut state, now, emit);
+        }
+    }
+
+    /// Emits whatever is held.
+    fn flush(&self, emit: &mut dyn FnMut(&[u8])) {
+        Self::emit_all(&mut lock(&self.state), Instant::now(), emit);
+    }
+
+    /// Emits whatever is held, and every later read at once.
+    fn finish(&self, emit: &mut dyn FnMut(&[u8])) {
+        let mut state = lock(&self.state);
+        state.immediate = true;
+        Self::emit_all(&mut state, Instant::now(), emit);
+        self.wake.notify_one();
+    }
+
+    fn emit_all(state: &mut BatchState, now: Instant, emit: &mut dyn FnMut(&[u8])) {
+        state.since = None;
+        if !state.data.is_empty() {
+            let data = std::mem::take(&mut state.data);
+            emit(&data);
+            state.last_emit = Some(now);
+        }
+    }
+
+    /// Emits the held batch if its deadline has passed at `now`; otherwise
+    /// returns how long is left. `None` means nothing is held.
+    fn emit_due(
+        state: &mut BatchState,
+        now: Instant,
+        emit: &mut dyn FnMut(&[u8]),
+    ) -> Option<Duration> {
+        let due = state.since? + OUTPUT_BATCH_DELAY;
+        if now >= due {
+            Self::emit_all(state, now, emit);
+            Some(Duration::ZERO)
+        } else {
+            Some(due - now)
+        }
+    }
+
+    /// Emits each batch when its deadline passes, until [`OutputBatch::finish`].
+    fn run_deadlines(&self, emit: &mut dyn FnMut(&[u8])) {
+        let mut state = lock(&self.state);
+        loop {
+            if state.immediate {
+                return;
+            }
+            match Self::emit_due(&mut state, Instant::now(), emit) {
+                None => {
+                    state = self
+                        .wake
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                Some(Duration::ZERO) => {}
+                Some(left) => {
+                    state = self
+                        .wake
+                        .wait_timeout(state, left)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
+                }
+            }
+        }
+    }
+}
+
+/// Whether a read carries a cursor-position query (`ESC [ 6 n`).
+///
+/// A query split across reads is still emitted by the batch deadline.
+fn contains_cursor_query(data: &[u8]) -> bool {
+    data.windows(4).any(|window| window == b"\x1b[6n")
+}
 
 /// How long the shell is given to act on the closing hangup.
 ///
@@ -77,23 +223,119 @@ pub struct Snapshot {
 pub struct Viewer {
     /// Connection outbound queue.
     pub tx: mpsc::Sender<Outbound>,
+    /// Maximum binary payload, excluding the frame header.
+    payload_limit: usize,
+    snapshot_parts: bool,
     /// Outstanding credit.
     pub credit: Mutex<Credit>,
     /// Wakes the viewer when an ack frees credit or the viewer is detached.
     pub notify: Notify,
     /// Set when the viewer is detached.
     pub closed: AtomicBool,
+    /// The exit notice, held until this viewer was sent the output position
+    /// it follows.
+    exit: Mutex<Option<(u64, String)>>,
 }
 
 impl Viewer {
     /// Creates a viewer with a full credit window.
     pub fn new(tx: mpsc::Sender<Outbound>) -> Self {
+        Self::for_connection(tx, Some(rein_transport::DEFAULT_MAX_FRAME_BYTES), false)
+    }
+
+    pub(crate) fn for_connection(
+        tx: mpsc::Sender<Outbound>,
+        frame_limit: Option<usize>,
+        snapshot_parts: bool,
+    ) -> Self {
         Self {
+            payload_limit: frame_limit.map_or(rein_vt::MAX_SNAPSHOT_BYTES, |limit| {
+                limit - BINARY_HEADER_LEN
+            }),
+            snapshot_parts,
             tx,
             credit: Mutex::new(Credit::default()),
             notify: Notify::new(),
             closed: AtomicBool::new(false),
+            exit: Mutex::new(None),
         }
+    }
+
+    /// Hands the viewer task the exit notice that follows output `seq`.
+    fn queue_exit(&self, seq: u64, frame: String) {
+        *lock(&self.exit) = Some((seq, frame));
+        self.notify.notify_waiters();
+    }
+
+    /// Takes the exit notice once output through `sent` reached the viewer.
+    fn take_exit(&self, sent: u64) -> Option<String> {
+        let mut exit = lock(&self.exit);
+        if exit.as_ref().is_some_and(|(seq, _)| *seq <= sent) {
+            return exit.take().map(|(_, frame)| frame);
+        }
+        None
+    }
+
+    /// The largest resync snapshot this viewer is sent.
+    ///
+    /// A viewer that takes parts gets the full snapshot; any other viewer gets
+    /// the newest lines that fit one binary frame, because a paired session
+    /// closes on a larger frame (ADR-192).
+    pub(super) fn snapshot_limit(&self) -> usize {
+        if self.snapshot_parts {
+            rein_vt::MAX_SNAPSHOT_BYTES
+        } else {
+            self.payload_limit
+        }
+    }
+
+    /// Whether `snapshot` goes to this viewer as binary parts.
+    pub(super) fn needs_parts(&self, snapshot: &Snapshot) -> bool {
+        self.snapshot_parts && snapshot.ansi.len() > self.payload_limit
+    }
+
+    /// Hands a snapshot to the connection, in parts when it needs them.
+    ///
+    /// Only the last part records the snapshot as sent, and a detached viewer
+    /// stops even if it was waiting for an outbound slot. Returns `false` when
+    /// the viewer or its connection is gone.
+    pub(super) async fn send_snapshot(&self, stream_id: u32, snapshot: &Snapshot) -> bool {
+        if !self.needs_parts(snapshot) {
+            debug_assert!(snapshot.ansi.len() <= self.payload_limit);
+            let Ok(permit) = self.tx.reserve().await else {
+                return false;
+            };
+            if self.closed.load(Ordering::SeqCst) {
+                return false;
+            }
+            // The viewer can only answer queries from raw output it receives
+            // after this snapshot.
+            self.record_snapshot_sent(snapshot.seq);
+            permit.send(Outbound::Binary(snapshot_frame(stream_id, snapshot)));
+            return true;
+        }
+        let data = snapshot.ansi.as_bytes();
+        let size = self.payload_limit - SNAPSHOT_PART_HEADER_LEN;
+        for (index, slice) in data.chunks(size).enumerate() {
+            let Ok(permit) = self.tx.reserve().await else {
+                return false;
+            };
+            if self.closed.load(Ordering::SeqCst) {
+                return false;
+            }
+            let offset = index * size;
+            if offset + slice.len() == data.len() {
+                self.record_snapshot_sent(snapshot.seq);
+                // The whole snapshot holds the window until the viewer acks
+                // it, so a viewer that keeps lagging cannot queue one large
+                // replay after another.
+                self.record_sent(snapshot.seq, CREDIT_MAX_BYTES as usize);
+            }
+            permit.send(Outbound::Binary(snapshot_part_frame(
+                stream_id, snapshot, offset, slice,
+            )));
+        }
+        true
     }
 
     /// Marks the viewer closed and wakes its task.
@@ -342,6 +584,8 @@ pub struct Session {
     cwd: String,
     shell: String,
     screen: Mutex<Screen>,
+    /// PTY reads waiting to become one output chunk.
+    batch: OutputBatch,
     output: broadcast::Sender<Arc<OutputChunk>>,
     viewers: Mutex<HashMap<ViewerId, ViewerEntry>>,
     answers: Mutex<AnsweredQueries>,
@@ -432,6 +676,35 @@ struct Screen {
     seq: u64,
 }
 
+pub(super) struct CapturedSnapshot {
+    grid: rein_vt::SnapshotGrid,
+    seq: u64,
+    cols: u16,
+    rows: u16,
+}
+
+impl Screen {
+    fn capture(&self) -> CapturedSnapshot {
+        CapturedSnapshot {
+            grid: self.vt.capture(),
+            seq: self.seq,
+            cols: self.vt.cols(),
+            rows: self.vt.rows(),
+        }
+    }
+}
+
+impl CapturedSnapshot {
+    pub(super) fn render(self, max_bytes: usize) -> Snapshot {
+        Snapshot {
+            ansi: self.grid.render_capped(max_bytes),
+            seq: self.seq,
+            cols: self.cols,
+            rows: self.rows,
+        }
+    }
+}
+
 impl Session {
     /// Builds a session around a spawned PTY.
     #[allow(clippy::too_many_arguments)]
@@ -471,6 +744,7 @@ impl Session {
                 vt: AlacrittyVt::new(cols, rows),
                 seq: 0,
             }),
+            batch: OutputBatch::default(),
             output,
             viewers: Mutex::new(HashMap::new()),
             answers: Mutex::new(AnsweredQueries::default()),
@@ -513,13 +787,23 @@ impl Session {
 
     /// A consistent ANSI snapshot and the sequence it replaces.
     pub fn snapshot(&self) -> Snapshot {
+        self.snapshot_capped(rein_vt::MAX_SNAPSHOT_BYTES)
+    }
+
+    /// Capture the sequence with the grid, then release the reader's lock
+    /// before rendering or searching for the largest suffix that fits.
+    pub fn snapshot_capped(&self, max_bytes: usize) -> Snapshot {
+        let captured = lock(&self.screen).capture();
+        captured.render(max_bytes)
+    }
+
+    /// The viewer is registered before capture, so later exits will arrive
+    /// through its ordered notice. Only include an exit whose output has
+    /// already been flushed, even if a close has reaped the process earlier.
+    pub(super) fn capture_for_attach(&self) -> (TerminalInfo, CapturedSnapshot) {
+        let exit = self.exited.borrow().clone();
         let screen = lock(&self.screen);
-        Snapshot {
-            ansi: screen.vt.snapshot(),
-            seq: screen.seq,
-            cols: screen.vt.cols(),
-            rows: screen.vt.rows(),
-        }
+        (self.info_at(&screen, exit), screen.capture())
     }
 
     /// The shell's pid while it has not exited (ADR-158).
@@ -533,6 +817,11 @@ impl Session {
     /// Current metadata.
     pub fn info(&self) -> TerminalInfo {
         let screen = lock(&self.screen);
+        let exit = lock(&self.exit).clone();
+        self.info_at(&screen, exit)
+    }
+
+    fn info_at(&self, screen: &Screen, exit: Option<TerminalExit>) -> TerminalInfo {
         let viewers = lock(&self.viewers).len() as u32;
         TerminalInfo {
             terminal_id: self.id.clone(),
@@ -545,7 +834,7 @@ impl Session {
             rows: screen.vt.rows(),
             alive: self.alive.load(Ordering::SeqCst),
             viewers,
-            exit: lock(&self.exit).clone(),
+            exit,
         }
     }
 
@@ -605,6 +894,19 @@ impl Session {
         // lock inside `wait()`.
         #[cfg(windows)]
         let process = self.process_handle();
+        // The deadline thread emits a batch while the reader is blocked in
+        // `read`. It ends when `finish` ends batching.
+        let session = Arc::clone(self);
+        let name = format!("rein-pty-batch-{}", session.stream_id);
+        let deadlines = std::thread::Builder::new().name(name).spawn(move || {
+            session
+                .batch
+                .run_deadlines(&mut |data| session.push_output(data));
+        });
+        if let Err(error) = deadlines {
+            tracing::warn!(terminal_id = %self.id, %error, "could not start PTY output batching");
+            lock(&self.batch.state).immediate = true;
+        }
         let session = Arc::clone(self);
         let name = format!("rein-pty-{}", session.stream_id);
         let spawned = std::thread::Builder::new().name(name).spawn(move || {
@@ -612,7 +914,9 @@ impl Session {
             loop {
                 match reader.read(&mut buffer) {
                     Ok(0) => break,
-                    Ok(read) => session.push_output(&buffer[..read]),
+                    Ok(read) => session
+                        .batch
+                        .push(&buffer[..read], &mut |data| session.push_output(data)),
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
@@ -697,6 +1001,9 @@ impl Session {
 
     /// Reaps the child, records the exit status and tells attached viewers.
     fn finish(&self) {
+        // The last output gets its sequence before the exit is published, and
+        // any read after this (a console still draining) goes out at once.
+        self.batch.finish(&mut |data| self.push_output(data));
         if !self.alive.swap(false, Ordering::SeqCst) {
             return;
         }
@@ -828,6 +1135,9 @@ impl Session {
             return;
         }
         lock(&self.workload).take();
+        // A close can publish the exit while the reader still holds a batch;
+        // emit it first so the notice follows every byte the shell wrote.
+        self.batch.flush(&mut |data| self.push_output(data));
         self.exited.send_replace(Some(exit.clone()));
         let notice = TerminalExitNotice {
             terminal_id: self.id.clone(),
@@ -837,11 +1147,13 @@ impl Session {
         let frame =
             serde_json::to_string(&rein_protocol::ServerFrame::TerminalEvent { event: notice })
                 .unwrap_or_default();
+        let last = lock(&self.screen).seq;
+        // Each viewer task sends the notice after the last output it is sent,
+        // waiting for credit and a free outbound slot like any chunk: a full
+        // queue cannot drop it, and it cannot overtake output (ADR-192).
         let viewers = lock(&self.viewers);
         for entry in viewers.values() {
-            // The viewer task may have ended; a failed send only means no one is
-            // listening, not that the session failed.
-            let _ = entry.viewer.tx.try_send(Outbound::Text(frame.clone()));
+            entry.viewer.queue_exit(last, frame.clone());
         }
     }
 
@@ -1901,6 +2213,26 @@ pub fn snapshot_frame(stream_id: u32, snapshot: &Snapshot) -> Vec<u8> {
     .encode()
 }
 
+/// Encodes one part of a snapshot: offset and total size, then the bytes.
+fn snapshot_part_frame(
+    stream_id: u32,
+    snapshot: &Snapshot,
+    offset: usize,
+    slice: &[u8],
+) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(SNAPSHOT_PART_HEADER_LEN + slice.len());
+    payload.extend_from_slice(&(offset as u32).to_le_bytes());
+    payload.extend_from_slice(&(snapshot.ansi.len() as u32).to_le_bytes());
+    payload.extend_from_slice(slice);
+    BinaryFrame {
+        kind: BinaryKind::PtySnapshotPart,
+        stream_id,
+        seq: snapshot.seq,
+        payload,
+    }
+    .encode()
+}
+
 /// Sends one numbered chunk to a viewer and records its credit.
 ///
 /// The outbound slot is reserved first, so the sent bound advances only once
@@ -1946,6 +2278,13 @@ pub async fn run_viewer(
         if viewer.closed.load(Ordering::SeqCst) {
             break;
         }
+        if let Some(frame) = viewer.take_exit(last_seq) {
+            let Ok(permit) = viewer.tx.reserve().await else {
+                break;
+            };
+            permit.send(Outbound::Text(frame));
+            continue;
+        }
         tokio::select! {
             _ = &mut notified => {
                 if viewer.closed.load(Ordering::SeqCst) {
@@ -1972,18 +2311,24 @@ pub async fn run_viewer(
                             missed,
                             "terminal viewer fell behind; sending a snapshot"
                         );
-                        while let Ok(chunk) = output.try_recv() {
-                            last_seq = last_seq.max(chunk.seq);
-                        }
-                        let snapshot = session.snapshot();
-                        viewer.begin_resync();
-                        let frame = snapshot_frame(stream_id, &snapshot);
-                        if viewer.tx.send(Outbound::Binary(frame)).await.is_err() {
+                        if viewer.snapshot_parts && !viewer.wait_for_credit(1).await {
                             break;
                         }
-                        // The viewer can only answer queries from raw output
-                        // it receives after this snapshot.
-                        viewer.record_snapshot_sent(snapshot.seq);
+                        output = session.subscribe();
+                        let source = Arc::clone(&session);
+                        let limit = viewer.snapshot_limit();
+                        // Rendering a large grid takes a while; keep it off
+                        // the async workers.
+                        let Ok(snapshot) =
+                            tokio::task::spawn_blocking(move || source.snapshot_capped(limit))
+                                .await
+                        else {
+                            break;
+                        };
+                        viewer.begin_resync();
+                        if !viewer.send_snapshot(stream_id, &snapshot).await {
+                            break;
+                        }
                         last_seq = snapshot.seq;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -2202,6 +2547,385 @@ mod tests {
         fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
             None
         }
+    }
+
+    fn output_session() -> Arc<Session> {
+        let pty = portable_pty::native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 160,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open pty");
+        let writer = pty.master.take_writer().expect("pty writer");
+        Arc::new(Session::new(
+            TerminalId::new("term_output"),
+            1,
+            None,
+            HostId::new("host_test"),
+            "/tmp".into(),
+            "/bin/sh".into(),
+            160,
+            24,
+            pty.master,
+            Box::new(ReapedChild),
+            writer,
+        ))
+    }
+
+    #[tokio::test]
+    async fn lagged_viewer_fits_the_paired_frame_limit() {
+        let session = output_session();
+        let output = session.subscribe();
+        let parts_output = session.subscribe();
+        let line = format!("\x1b[32m{}\x1b[0m\r\n", "x".repeat(130));
+        for _ in 0..6000 {
+            session.push_output(line.as_bytes());
+        }
+        let full = session.snapshot();
+        assert!(full.ansi.len() > rein_transport::DEFAULT_MAX_FRAME_BYTES);
+        let limit = crate::fs::MAX_RESPONSE_BYTES;
+        for (parts, output) in [(false, output), (true, parts_output)] {
+            let (tx, mut rx) = mpsc::channel(1);
+            let viewer = Arc::new(Viewer::for_connection(tx, Some(limit), parts));
+            let task = tokio::spawn(run_viewer(session.clone(), 1, viewer.clone(), output, 0));
+            let mut joined = Vec::new();
+            loop {
+                let Some(Outbound::Binary(bytes)) = rx.recv().await else {
+                    panic!("expected snapshot")
+                };
+                assert!(
+                    bytes.len() <= limit && bytes.len() <= rein_transport::DEFAULT_MAX_FRAME_BYTES
+                );
+                let frame = BinaryFrame::decode(&bytes).unwrap();
+                assert_eq!(frame.seq, full.seq);
+                if !parts {
+                    assert_eq!(frame.kind, BinaryKind::PtySnapshot);
+                    assert!(frame.payload.len() > limit - 256);
+                    break;
+                }
+                assert_eq!(frame.kind, BinaryKind::PtySnapshotPart);
+                assert_eq!(frame.payload[..4], (joined.len() as u32).to_le_bytes());
+                assert_eq!(frame.payload[4..8], (full.ansi.len() as u32).to_le_bytes());
+                joined.extend_from_slice(&frame.payload[8..]);
+                if joined.len() >= full.ansi.len() {
+                    assert_eq!(joined, full.ansi.as_bytes());
+                    break;
+                }
+            }
+            assert_eq!(viewer.snapshot_through(), full.seq);
+            if parts {
+                assert!(futures::poll!(Box::pin(viewer.wait_for_credit(1))).is_pending());
+                assert!(!viewer.raw_contains(full.seq));
+                viewer.ack(full.seq);
+            }
+            assert!(viewer.wait_for_credit(1).await);
+            viewer.close();
+            task.await.unwrap();
+        }
+    }
+
+    /// A PTY stand-in: hands out queued reads, blocking until one is sent;
+    /// a dropped sender is end of file.
+    struct QueuedReads(std::sync::mpsc::Receiver<Vec<u8>>);
+
+    impl Read for QueuedReads {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.recv() {
+                Ok(data) => {
+                    buf[..data.len()].copy_from_slice(&data);
+                    Ok(data.len())
+                }
+                Err(_) => Ok(0),
+            }
+        }
+    }
+
+    async fn next_chunk(output: &mut broadcast::Receiver<Arc<OutputChunk>>) -> Arc<OutputChunk> {
+        tokio::time::timeout(Duration::from_secs(10), output.recv())
+            .await
+            .expect("output in time")
+            .expect("output chunk")
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_small_reads_becomes_a_few_chunks() {
+        let session = output_session();
+        let mut output = session.subscribe();
+        let (reads, queue) = std::sync::mpsc::channel();
+        let mut expected = Vec::new();
+        for index in 0..1000u32 {
+            let read = vec![b'a' + (index % 26) as u8; 300];
+            expected.extend_from_slice(&read);
+            reads.send(read).unwrap();
+        }
+        drop(reads);
+        session.start_reader(Box::new(QueuedReads(queue)));
+        let mut joined = Vec::new();
+        let mut chunks = 0;
+        while joined.len() < expected.len() {
+            let chunk = next_chunk(&mut output).await;
+            assert!(chunk.data.len() <= OUTPUT_CHUNK_BYTES);
+            joined.extend_from_slice(&chunk.data);
+            chunks += 1;
+        }
+        assert_eq!(joined, expected);
+        // 300 000 bytes fill five 64 KiB chunks; a scheduler hiccup may add a
+        // few more, but never one chunk per read.
+        assert!(chunks <= 20, "{chunks} chunks for 1000 reads");
+        assert_eq!(session.last_seq(), chunks);
+    }
+
+    #[tokio::test]
+    async fn the_deadline_emits_a_held_echo_while_the_reader_is_blocked() {
+        let session = output_session();
+        let mut output = session.subscribe();
+        let (reads, queue) = std::sync::mpsc::channel();
+        session.start_reader(Box::new(QueuedReads(queue)));
+        // Give both reads the same timestamp so scheduling cannot turn
+        // the second one into another leading edge. Leave the reader
+        // blocked on its empty queue until the deadline thread emits it.
+        let now = Instant::now();
+        session
+            .batch
+            .push_at(b"lead", now, &mut |data| session.push_output(data));
+        session
+            .batch
+            .push_at(b"a", now, &mut |_| panic!("echo was not held"));
+        assert_eq!(next_chunk(&mut output).await.data, b"lead");
+        assert_eq!(next_chunk(&mut output).await.data, b"a");
+        reads.send(b"\x1b[6n".to_vec()).unwrap();
+        assert_eq!(next_chunk(&mut output).await.data, b"\x1b[6n");
+        reads.send(b"b".to_vec()).unwrap();
+        drop(reads);
+        // The end of the stream emits what is left before the exit.
+        assert_eq!(next_chunk(&mut output).await.data, b"b");
+        assert_eq!(session.last_seq(), 4);
+    }
+
+    #[test]
+    fn output_after_a_quiet_spell_is_emitted_at_once_and_a_stream_is_batched() {
+        let batch = OutputBatch::default();
+        let base = Instant::now();
+        let at = |ms: u64| base + Duration::from_millis(ms);
+        let mut emitted: Vec<Vec<u8>> = Vec::new();
+        let take = |emitted: &mut Vec<Vec<u8>>| std::mem::take(emitted);
+        // A lone echo waits for no deadline (Windows rounds it to ~16 ms).
+        batch.push_at(b"a", at(0), &mut |data| emitted.push(data.to_vec()));
+        assert_eq!(take(&mut emitted), vec![b"a".to_vec()]);
+        // Output that keeps coming is held for the batch deadline.
+        batch.push_at(b"b", at(1), &mut |data| emitted.push(data.to_vec()));
+        batch.push_at(b"c", at(2), &mut |data| emitted.push(data.to_vec()));
+        assert!(emitted.is_empty());
+        let mut state = lock(&batch.state);
+        let left =
+            OutputBatch::emit_due(&mut state, at(2), &mut |data| emitted.push(data.to_vec()));
+        assert_eq!(left, Some(Duration::from_millis(1)));
+        assert!(emitted.is_empty());
+        OutputBatch::emit_due(&mut state, at(3), &mut |data| emitted.push(data.to_vec()));
+        assert_eq!(take(&mut emitted), vec![b"bc".to_vec()]);
+        assert_eq!(
+            OutputBatch::emit_due(&mut state, at(3), &mut |_| unreachable!()),
+            None
+        );
+        drop(state);
+        // Still streaming: the next read is batched again.
+        batch.push_at(b"d", at(4), &mut |data| emitted.push(data.to_vec()));
+        assert!(emitted.is_empty());
+        OutputBatch::emit_due(&mut lock(&batch.state), at(6), &mut |data| {
+            emitted.push(data.to_vec())
+        });
+        assert_eq!(take(&mut emitted), vec![b"d".to_vec()]);
+        // Quiet again: the next prompt goes out at once.
+        batch.push_at(b"$ ", at(20), &mut |data| emitted.push(data.to_vec()));
+        assert_eq!(take(&mut emitted), vec![b"$ ".to_vec()]);
+    }
+
+    #[test]
+    fn a_cursor_query_or_a_full_chunk_is_emitted_at_once() {
+        let batch = OutputBatch::default();
+        let base = Instant::now();
+        let mut emitted = Vec::new();
+        batch.push_at(b"lead", base, &mut |data| emitted.push(data.to_vec()));
+        assert_eq!(emitted, vec![b"lead".to_vec()]);
+        emitted.clear();
+        batch.push_at(b"held", base, &mut |data| emitted.push(data.to_vec()));
+        assert!(emitted.is_empty());
+        batch.push_at(b" ask\x1b[6n", base, &mut |data| {
+            emitted.push(data.to_vec())
+        });
+        assert_eq!(emitted, vec![b"held ask\x1b[6n".to_vec()]);
+        emitted.clear();
+        batch.push_at(&vec![b'x'; OUTPUT_CHUNK_BYTES], base, &mut |data| {
+            emitted.push(data.to_vec())
+        });
+        assert_eq!(emitted.len(), 1);
+        assert!(lock(&batch.state).since.is_none());
+        emitted.clear();
+        batch.push_at(&vec![b'x'; OUTPUT_CHUNK_BYTES + 5], base, &mut |data| {
+            emitted.push(data.to_vec())
+        });
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].len(), OUTPUT_CHUNK_BYTES);
+        emitted.clear();
+        batch.finish(&mut |data| emitted.push(data.to_vec()));
+        assert_eq!(emitted, vec![vec![b'x'; 5]]);
+        emitted.clear();
+        batch.push(b"late", &mut |data| emitted.push(data.to_vec()));
+        assert_eq!(emitted, vec![b"late".to_vec()]);
+    }
+
+    fn attach_for_exit(
+        session: &Arc<Session>,
+        capacity: usize,
+    ) -> (
+        Arc<Viewer>,
+        mpsc::Receiver<Outbound>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (tx, rx) = mpsc::channel(capacity);
+        let viewer = Arc::new(Viewer::new(tx));
+        session.add_viewer(1, 160, 24, true, Arc::clone(&viewer));
+        let task = tokio::spawn(run_viewer(
+            Arc::clone(session),
+            1,
+            Arc::clone(&viewer),
+            session.subscribe(),
+            session.last_seq(),
+        ));
+        (viewer, rx, task)
+    }
+
+    async fn next_outbound(rx: &mut mpsc::Receiver<Outbound>) -> Outbound {
+        tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("frame in time")
+            .expect("frame")
+    }
+
+    fn is_exit_notice(frame: &Outbound) -> bool {
+        matches!(frame, Outbound::Text(text) if text.contains("terminal_event"))
+    }
+
+    #[tokio::test]
+    async fn a_second_attach_cannot_cancel_promised_parts() {
+        let session = output_session();
+        session.push_output(b"history");
+        let snapshot = session.snapshot();
+        let limit = BINARY_HEADER_LEN + SNAPSHOT_PART_HEADER_LEN + snapshot.ansi.len() / 2;
+        let (tx, mut rx) = mpsc::channel(3);
+        let first = Arc::new(Viewer::for_connection(tx.clone(), Some(limit), true));
+        session.add_viewer(1, 160, 24, true, first.clone());
+        let expected = snapshot.ansi.clone();
+        let mut attached = crate::terminal::Attached {
+            terminal: session.info(),
+            parts: first.needs_parts(&snapshot),
+            snapshot,
+            output: session.subscribe(),
+            viewer: first,
+            session: session.clone(),
+        };
+        assert!(matches!(
+            attached.response(),
+            rein_protocol::ResponseBody::TerminalAttached {
+                snapshot_follows: true,
+                ..
+            }
+        ));
+        attached.start(1).await;
+
+        // The next request can replace the viewer before its live task runs.
+        session.push_output(b"more");
+        session.add_viewer(1, 160, 24, true, Arc::new(Viewer::new(tx)));
+        let mut history = Vec::new();
+        while let Ok(Outbound::Binary(bytes)) = rx.try_recv() {
+            let frame = BinaryFrame::decode(&bytes).unwrap();
+            assert_eq!(frame.kind, BinaryKind::PtySnapshotPart);
+            assert_eq!(frame.seq, 1);
+            history.extend_from_slice(&frame.payload[SNAPSHOT_PART_HEADER_LEN..]);
+        }
+        assert_eq!(history, expected.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn an_exit_during_attach_render_follows_the_last_output() {
+        let session = output_session();
+        session.push_output(b"history");
+        let output = session.subscribe();
+        let (viewer, mut rx) = viewer();
+        session.add_viewer(1, 160, 24, true, viewer.clone());
+        let (terminal, captured) = session.capture_for_attach();
+
+        // The PTY reader can finish while the captured grid is rendered.
+        let exit = terminal_exit(None);
+        *lock(&session.exit) = Some(exit.clone());
+        // A close can reap the process before the last batch is published.
+        assert!(session.capture_for_attach().0.exit.is_none());
+        session.push_output(b"last");
+        session.notify_exit_once(exit);
+        let snapshot = captured.render(rein_vt::MAX_SNAPSHOT_BYTES);
+        assert!(terminal.exit.is_none());
+        assert!(session.capture_for_attach().0.exit.is_some());
+        assert_eq!(snapshot.seq, 1);
+        assert!(snapshot.ansi.contains("history"));
+        assert!(!snapshot.ansi.contains("last"));
+
+        viewer.reset_credit(snapshot.seq);
+        let task = tokio::spawn(run_viewer(session, 1, viewer.clone(), output, snapshot.seq));
+        let Outbound::Binary(bytes) = next_outbound(&mut rx).await else {
+            panic!("expected final output before exit");
+        };
+        let frame = BinaryFrame::decode(&bytes).unwrap();
+        assert_eq!(frame.seq, 2);
+        assert_eq!(frame.payload, b"last");
+        assert!(is_exit_notice(&next_outbound(&mut rx).await));
+        viewer.close();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_exit_notice_waits_for_output_held_by_credit() {
+        let session = output_session();
+        let (viewer, mut rx, task) = attach_for_exit(&session, 64);
+        let window = CREDIT_MAX_CHUNKS as u64;
+        for _ in 0..=window {
+            session.push_output(b"0123456789");
+        }
+        for seq in 1..=window {
+            let Outbound::Binary(bytes) = next_outbound(&mut rx).await else {
+                panic!("expected output");
+            };
+            assert_eq!(BinaryFrame::decode(&bytes).unwrap().seq, seq);
+        }
+        session.notify_exit_once(terminal_exit(None));
+        // The last chunk waits for credit, and so must the notice.
+        let early = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
+        assert!(early.is_err(), "nothing may pass the blocked chunk");
+        viewer.ack(window);
+        let Outbound::Binary(bytes) = next_outbound(&mut rx).await else {
+            panic!("expected the last output before the notice");
+        };
+        assert_eq!(BinaryFrame::decode(&bytes).unwrap().seq, window + 1);
+        assert!(is_exit_notice(&next_outbound(&mut rx).await));
+        viewer.close();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_full_outbound_queue_does_not_drop_the_exit_notice() {
+        let session = output_session();
+        let (viewer, mut rx, task) = attach_for_exit(&session, 1);
+        session.push_output(b"last words");
+        // Wait for the chunk to fill the one-slot queue.
+        while rx.capacity() > 0 {
+            tokio::task::yield_now().await;
+        }
+        session.notify_exit_once(terminal_exit(None));
+        assert!(matches!(next_outbound(&mut rx).await, Outbound::Binary(_)));
+        assert!(is_exit_notice(&next_outbound(&mut rx).await));
+        viewer.close();
+        task.await.unwrap();
     }
 
     #[tokio::test]

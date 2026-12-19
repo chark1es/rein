@@ -14621,6 +14621,57 @@ config with the hub's bearer token stayed in the shared temp folder when a daemo
 - Instructions files (`rein-claude-instructions-*`) are not swept: the CLI may read them again
   during a long session. They hold memory text, not credentials.
 
+## ADR-192: Bound terminal snapshots and order output per viewer
+
+**Status:** Accepted
+
+A terminal snapshot can hold 8 MiB of ANSI, while a paired connection closes
+on an application frame over 512 KiB. The attach reply was safe, because JSON
+text is split into frames, but the binary resync a lagging viewer gets was
+sent whole and could close the paired session with every thread on it.
+
+- A resync snapshot never exceeds one binary frame for a viewer that cannot
+  take parts: it keeps the newest lines that fit the connection's frame limit,
+  less the binary header. Loopback viewers keep the 8 MiB limit.
+- A viewer opts in with `snapshot_parts` on `terminal_attach`. A snapshot over
+  one frame then goes as binary kind 10 (`pty_snapshot_part`), every part at
+  the snapshot's stream and sequence, each payload starting with the byte
+  offset and the total size as little-endian u32. The viewer joins contiguous
+  parts (at most 8 MiB), resets the terminal once and acknowledges the
+  sequence. The snapshot holds the whole credit window until that ack, so a
+  viewer that keeps lagging cannot queue one large replay after another. On
+  attach the reply sets `snapshot_follows` and keeps the captured `start_seq`.
+  The daemon queues all promised parts before handling another request on
+  that connection. Otherwise a second view could replace the first viewer
+  mid-transfer, even with an inline reply only the second view receives.
+  While waiting, the client ignores queued output and older snapshots. It
+  can also finish with a newer multipart snapshot starting at offset zero
+  if another view replaces the transfer on a daemon that allows overlap.
+  Older clients keep the inline snapshot. Older daemons ignore the opt-in.
+- Snapshots copy the grid and its sequence under the screen lock and render
+  outside it, on a blocking thread, so the PTY reader is not stalled. The
+  tradeoff is memory: each copy is the whole grid, about 5,000 lines × columns
+  × ~24 bytes a cell, so roughly 19 MB at 160 columns and over 100 MB at the
+  1,000-column maximum, for each attach or resync in flight. One copy under
+  the lock is still far cheaper than rendering there. If that peak matters,
+  a later change can copy only the rows the byte budget can use.
+- A session emits a read at once when nothing is held and nothing was emitted
+  for 2 ms, so a keystroke echo or a prompt never waits (on Windows a timed
+  wait rounds up to the ~16 ms timer tick). Output that keeps coming is
+  batched until 2 ms after the first held byte or 64 KiB, and emitted at once
+  when a read carries a cursor-position query. Batching happens once,
+  at the source, so all viewers share one chunk sequence and the query
+  positions of ADR-007 keep their meaning. The credit window stays eight
+  chunks and 64 KiB, so no client change is needed; larger chunks already
+  carry far more per round trip than single ConPTY reads did. The end of the
+  stream and the exit publication emit what is held first.
+- After registering a viewer, the daemon reads the published exit before
+  copying the grid. If the process exits during the render, only the ordered
+  notice reports it. The notice is queued on each viewer with the last output
+  sequence. The viewer sends it after that output and waits for an outbound
+  slot like any frame, so a full queue cannot drop it. The UI waits for all
+  parts of the history before showing the exit line or enabling input.
+
 ## ADR-194: Git that stops cleanly, explains locks, and talks to remotes safely
 
 **Status:** Accepted (2026-12-17). Extends ADR-099 (child process trees), ADR-125 (bounded helper
@@ -14706,6 +14757,81 @@ xcrun shim.
   retry `git worktree add`/checkout on locks (owned by the worktree-removal work); a global cap on
   concurrent git processes (t3code's permits) now that SIGTERM-first makes one safe.
 
+## ADR-196: A dead session leaves nothing open, and a panic cannot leave a turn running
+
+**Status:** Accepted (2026-12-17). Extends ADR-151 (open waits), ADR-156 (native subagents stopped
+with their session) and ADR-157 (remote subagents). Ports t3code #33535, #5127, #54073, #37325,
+#39734, #15048 and #6538.
+
+**Problem.** Four things could outlive the session or turn that owned them:
+
+1. An approval or question whose session died, was detached or was retired stayed in
+   `pending_approvals`. It could never be answered, yet the idle reaper counted the thread as busy,
+   rewind refused with "an approval is waiting", auto-settle saw a raised hand and a harness switch
+   counted it. Only a cooperative `ApprovalWithdrawn` or a harness switch removed it.
+2. A tool call still running when its turn ended (the agent was killed mid-command, a transport
+   died, the daemon restarted) stayed `running` in the journal, on every client and in MCP
+   `thread_read` for good.
+3. A panic in a pump, a startup, a delivery or the queue's advance ended only that task. The turn
+   stayed active and the slot stayed live: the thread read Working, sends queued behind it, and Stop
+   wrote an interrupt nothing read. The panic itself went to stderr, outside the log.
+4. The two rewind-fallback notices (and the import's publish) broadcast outside `emit_lock`. Clients
+   keep one global watermark, so a row published ahead of an earlier one made every client drop the
+   earlier one, which could be a `TurnCompleted`.
+
+**Decision.**
+
+1. **Approvals leave with their session.** When a generation leaves the slot (`clear_session`,
+   which `detach_session` and `retire_injected_session` use, and `mark_session_dying`), every
+   approval no current session can answer is dropped. `settle_turn_locked` drops the main agent's
+   approvals owned by `WaitOwner::Turn(settled turn)` and, for those the live session raised, sends
+   a refusal from a task (like t3code #54073). ACP and Antigravity cancel only that request,
+   since a rejection may select `reject_always`. Claude, Codex and OpenCode get Deny because a
+   cancellation can abandon the session's next turn. A harness subagent's request
+   (`native_subagent` set, ADR-155) stays up until its session leaves the slot. A Claude background
+   subagent can keep running and waiting for its answer after the main turn completes.
+   Dropped ids wait in `ThreadRecord::dropped_approvals`,
+   and `commit_emit` writes them as the same `ApprovalResolved` / `QuestionAnswered { automatic }`
+   rows the harness switch builds (now one helper, `approval_resolutions`), at the front of the next
+   append. When no settlement follows, an idle restart, stream end or panic publishes the
+   resolutions immediately. A failed append keeps the ids for the next tick or event to retry.
+   A failed answer rechecks the session and owning turn under the record lock before restoring
+   the card. Mirrored and remote approvals (`forward` or `remote` set) keep their own lifecycle.
+2. **Tool calls end with their turn.** `ActiveTurn::tools` keeps each running call's last
+   scrubbed wire report. Settlement scrubs it again so both old and new masks apply.
+   `settle_turn_locked` closes the ones still open as `Failed`, `completed_at` now, with the output
+   so far followed by "Stopped when the turn ended.", in the settlement's own append before
+   `TurnCompleted`. The restart path rebuilds the interrupted turn's open calls from the journal and
+   closes them the same way. A closed call's id is remembered with the session generation that ran
+   it (bounded, memory only), and the pump drops that session's later updates for it, so nothing
+   reopens a call or starts a stray card on the next turn. The UI's `turn_completed` fold shows a
+   call still running as failed (an older daemon's rows), and a late `running` row on an ended turn
+   never brings back a spinner. No protocol change: `Failed` already exists.
+3. **Guarded tasks.** `Inner::spawn_guarded(handle, scope, label, future)` runs the pump, the
+   startup, a delivery and the queue's advance under `catch_unwind`. On a panic it logs the task, then
+   under the record lock detaches the session the task owned (the pump's generation, the delivery's
+   session, the generation the startup claimed, recorded through a task-local, or the live session
+   for the advance) and, when nothing is left to finish the turn, settles it `Failed` with "rein hit
+   an internal error; send again to retry" (retryable). A pump reading a dead session's exit report
+   never fails the turn a fresh session runs. `reind` installs a process-wide panic hook that writes
+   the panic through `tracing` with its location and a short summary of its text: the first line,
+   at most 120 characters, and for std's string slicing panics only the part before the quoted
+   string, so a panic cannot copy a payload into the log. With `RUST_BACKTRACE` set it logs the
+   backtrace the replaced default hook would have printed.
+4. **One publish lane.** Both rewind fallbacks go through `Inner::publish_rewind_fallback`, which
+   holds `emit_lock` across its append and broadcast; the import holds it through its publish. In
+   debug builds `broadcast` asserts that sequence numbers only increase.
+
+**Consequences.**
+
+- A session that dies no longer keeps a thread from being idle-reaped, rewound or auto-settled.
+- A late, real result for a call rein already closed is dropped. The turn has ended; the transcript
+  says the call stopped when it did.
+- A panic in one of these tasks costs the turn it carried, not the thread. A panic elsewhere (a
+  request handler, the tick) is logged but not recovered here.
+- The recovery also releases a native fork's copy gate the panicked generation held, so the
+  source thread is not held until the copy's deadline.
+
 ## ADR-202: An agent ledger ends what a crashed daemon left running
 
 **Status:** accepted · 2026-12-18
@@ -14777,10 +14903,9 @@ sampled launch end adds a marker scan on a blocking thread (a thread of its own 
 frame-limit error). Two paths still scan where they run: the memory-limit stop on the
 resource monitor's own OS thread, which only delays its next sample, and `shutdown()`, whose
 scans must finish before an exec restart replaces the process. A job hidden behind a
-non-dumpable process can outlive the third start after a crash; it is never signalled
-without a readable marker. A pid can be reused between reading its start
-time and signalling it; the window is a few microseconds and the start time is read again just
-before the signal.
+non-dumpable process can outlive the third start after a crash; it is never signalled without a
+readable marker. A pid can be reused between reading its start time and signalling it; the
+window is a few microseconds and the start time is read again just before the signal.
 
 ## ADR-220: The desktop supervises its local daemon, gives it the login shell's environment, and recovers a crashed page
 

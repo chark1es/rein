@@ -92,6 +92,21 @@ most 256 KiB of events; a client that asks with `skip_summaries` gets the
 transcript without `thread_upserted` events, which cost nothing against a page,
 so a long thread needs far fewer round trips (ADR-101).
 
+When a terminal opens or catches up after falling behind, the daemon sends the
+screen and recent scrollback. A paired client that asks for `snapshot_parts`
+gets a large snapshot in binary pieces and applies them together. The attach
+reply marks these with `snapshot_follows` and gives the sequence in `start_seq`.
+The old screen stays visible until the new history arrives. When two views
+attach to the same terminal together, the daemon queues all the pieces for
+the first view before handling the second request. If the connection ends
+partway through, the viewer asks for the history again before showing
+the exit message. An older client gets the whole history when it attaches, and
+only the newest lines that fit one frame when it catches up. Local WebSocket
+viewers keep the full snapshot. Output after a quiet moment goes out at once.
+While output keeps coming, the daemon groups small reads for up to 2 ms or 64 KiB before
+assigning an output sequence. Each viewer receives the exit message after its
+final output, even when it had to wait for credit (ADR-192).
+
 Padding to 256-byte buckets hides exact prompt and chunk sizes from the relay.
 It is not a defence against traffic analysis over time.
 
