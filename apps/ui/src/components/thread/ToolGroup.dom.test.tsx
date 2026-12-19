@@ -7,7 +7,7 @@ import { ensureNamespaces } from "@/lib/i18n";
 import type { StreamTurn, TurnItem } from "@/lib/store/projection";
 import { setToolCallMode } from "@/lib/toolCallMode";
 import { resetOpenRows } from "./ToolCard";
-import { TurnBlock } from "./TurnBlock";
+import { TurnBlock, turnSummaryProps } from "./TurnBlock";
 
 await ensureNamespaces(["composer", "ide"]);
 
@@ -100,7 +100,7 @@ function block(value: StreamTurn, threadId = "thread_1") {
       turn={value}
       turns={[value]}
       threadId={threadId}
-      summary={summary}
+      {...turnSummaryProps(summary)}
       onReply={() => {}}
     />
   );

@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ThreadSummary } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 import type { StreamTurn } from "@/lib/store/projection";
-import { TurnBlock } from "./TurnBlock";
+import { TurnBlock, turnSummaryProps } from "./TurnBlock";
 
 await ensureNamespaces(["composer", "ide"]);
 
@@ -52,7 +52,7 @@ describe("a provider retry on the live line", () => {
         turn={turn}
         turns={[turn]}
         threadId="thread_retry"
-        summary={summary}
+        {...turnSummaryProps(summary)}
         onReply={() => {}}
       />,
     );

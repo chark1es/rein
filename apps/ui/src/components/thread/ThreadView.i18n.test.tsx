@@ -13,7 +13,7 @@ import { stoppedNotice } from "@/lib/turn";
 import { ThreadHeader } from "./ThreadHeader";
 import { ThreadReceipt } from "./ThreadStream";
 import { ToolCard } from "./ToolCard";
-import { TurnBlock } from "./TurnBlock";
+import { TurnBlock, turnSummaryProps } from "./TurnBlock";
 
 // The screen's own production preload list, not a hand-written superset.
 await ensureNamespaces(PANE_NAMESPACES.threadPane);
@@ -88,7 +88,7 @@ function markup(block: StreamTurn): string {
       turn={block}
       turns={[block]}
       threadId="thread_1"
-      summary={{ ...summary, agent_state: "done" }}
+      {...turnSummaryProps({ ...summary, agent_state: "done" })}
       onReply={() => {}}
     />,
   );

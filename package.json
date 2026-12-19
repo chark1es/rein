@@ -23,5 +23,8 @@
     "android": "bun run --cwd apps/mobile android",
     "ios": "bun run --cwd apps/mobile ios",
     "site": "bun run --cwd apps/site build"
+  },
+  "patchedDependencies": {
+    "micromark-extension-gfm-footnote@2.1.0": "patches/micromark-extension-gfm-footnote@2.1.0.patch"
   }
 }
