@@ -919,6 +919,12 @@ impl ClaudeStreamParser {
                     error = retry.error.as_deref().unwrap_or("-"),
                     "Claude is retrying an API request"
                 );
+                // The request it retries is dead, so a thinking block or a
+                // compaction it had open ends here, ahead of the retry. A
+                // retried request that hangs before its stream starts must
+                // not stay held (ADR-201).
+                self.thinking_index = None;
+                events.extend(self.reasoning.close_all());
                 events.push(api_retry_event(&retry));
                 self.api_retry = Some(retry);
             }
@@ -1605,10 +1611,11 @@ impl ClaudeStreamParser {
     }
 
     fn on_result(&mut self, frame: ResultFrame) -> Vec<HarnessEvent> {
-        // The turn's end closes whatever reasoning was open; the daemon's
-        // window ends with the turn, so nothing needs to be sent for it.
+        // The turn's end closes whatever reasoning was open. The edge is sent
+        // too: a provider-started turn can end inside rein's turn (ADR-078),
+        // so the daemon must not rely on the turn boundary to drop a hold.
         self.thinking_index = None;
-        let _ = self.reasoning.close_all();
+        let closed = self.reasoning.close_all();
         let context_full = matches!(
             frame.terminal_reason.as_deref(),
             Some("prompt_too_long" | "blocking_limit")
@@ -1647,7 +1654,7 @@ impl ClaudeStreamParser {
                 ..Usage::default()
             });
 
-        let mut events = Vec::new();
+        let mut events: Vec<HarnessEvent> = closed.into_iter().collect();
         // A `--resume` whose conversation is gone can be answered with an
         // error result naming the session (t3code #37610). It is reported
         // ahead of the failure, so the daemon continues the turn on a fresh

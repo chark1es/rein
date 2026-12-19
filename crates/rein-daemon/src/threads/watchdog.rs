@@ -143,6 +143,10 @@ impl RequestWindow {
                 };
                 self.since = Some(now);
                 self.grace = Duration::from_millis(delay_ms.unwrap_or(0));
+                // The request it retries is dead, and so is any reasoning
+                // it held: the adapters send that edge first, and this is
+                // the backstop when one does not (ADR-201).
+                self.reasoning = false;
                 let shown = rein_protocol::ProviderRetry {
                     message: message.clone(),
                     attempt: *attempt,
@@ -534,6 +538,42 @@ mod tests {
                 false
             ));
         }
+    }
+
+    /// A retry ends a reasoning hold, so a retried request that then goes
+    /// silent still fails the turn after the window and the retry's delay.
+    #[test]
+    fn a_retry_ends_the_reasoning_hold_and_silence_then_expires() {
+        let mut window = RequestWindow::default();
+        let start = (Instant::now(), Utc::now());
+        window.expired(start.0, start.1, WINDOW, TICK, false);
+        window.observe(&HarnessEvent::Reasoning { open: true }, start.0);
+        assert!(window.reasoning());
+        // A long think is held, however long it runs.
+        assert!(!walk(
+            &mut window,
+            start,
+            Duration::from_secs(3600),
+            window.reasoning()
+        ));
+        let retried = (
+            start.0 + Duration::from_secs(3600),
+            start.1 + chrono::Duration::seconds(3600),
+        );
+        window.observe(&retry(Some(5_000)), retried.0);
+        assert!(!window.reasoning(), "a retry ends the hold");
+        assert!(!walk(&mut window, retried, WINDOW, window.reasoning()));
+        assert!(walk(
+            &mut window,
+            retried,
+            WINDOW + Duration::from_secs(5),
+            window.reasoning()
+        ));
+        assert!(
+            window
+                .failure(HarnessKind::Codex, WINDOW)
+                .starts_with("Codex is retrying")
+        );
     }
 
     #[test]

@@ -445,9 +445,13 @@ impl CodexParser {
             // Codex owns the retry. Only a terminal refusal can pause or
             // fail this turn, and its message must still be shown. The notice
             // is shown on the turn and restarts its request window, so a
-            // retry Codex never comes back from still ends (ADR-201).
+            // retry Codex never comes back from still ends (ADR-201). The
+            // request it retries is dead, so any reasoning it had open ends
+            // here: the retry's own reasoning items open a fresh hold.
             tracing::info!("Codex is retrying the provider request");
-            return vec![retry_event(&params["error"])];
+            let mut events: Vec<HarnessEvent> = self.reasoning.close_all().into_iter().collect();
+            events.push(retry_event(&params["error"]));
+            return events;
         }
         let error = &params["error"];
         let message = crate::context::provider_error(error, "codex reported an error");
@@ -764,9 +768,9 @@ impl CodexParser {
     }
 
     fn on_turn_completed(&mut self, params: &Value) -> Vec<HarnessEvent> {
-        // The turn's end closes whatever reasoning was open; the daemon's
-        // window ends with the turn, so nothing needs to be sent for it.
-        let _ = self.reasoning.close_all();
+        // The turn's end closes whatever reasoning was open. The edge is sent
+        // too, so the daemon never relies on the turn boundary to drop a hold.
+        let closed = self.reasoning.close_all();
         let turn = &params["turn"];
         let status_text = turn["status"].as_str().unwrap_or("failed");
         let error_message = turn
@@ -779,16 +783,16 @@ impl CodexParser {
             .unwrap_or(self.usage.duration_ms);
         self.usage.duration_ms = duration_ms;
 
-        let mut events = if status_text == "failed" {
-            self.terminal_error(
+        let mut events: Vec<HarnessEvent> = closed.into_iter().collect();
+        if status_text == "failed" {
+            events.extend(self.terminal_error(
                 &turn["error"],
                 error_message.as_deref().unwrap_or_default(),
                 true,
-            )
+            ));
         } else {
             self.state = AgentState::Done;
-            Vec::new()
-        };
+        }
 
         let status = match status_text {
             "completed" => TurnStatus::Completed,
@@ -1902,12 +1906,52 @@ mod session_tests {
             parser.push_value(&item("item/completed", reasoning("rs_2"))),
             vec![HarnessEvent::Reasoning { open: false }]
         );
-        // A turn's end clears an item that never completed, without a word.
+        // A turn's end clears an item that never completed, and says so.
         parser.push_value(&item("item/started", reasoning("rs_3")));
-        parser.push_value(&json!({"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}}));
+        let events = parser.push_value(&json!({"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}}));
+        assert_eq!(
+            events.first(),
+            Some(&HarnessEvent::Reasoning { open: false })
+        );
+        assert!(matches!(
+            events.last(),
+            Some(HarnessEvent::TurnCompleted { .. })
+        ));
         assert_eq!(
             parser.push_value(&item("item/started", reasoning("rs_4"))),
             vec![HarnessEvent::Reasoning { open: true }]
+        );
+    }
+
+    /// A retry notice means the request in flight died, so the reasoning it
+    /// had open ends with it; the retried request's reasoning opens a fresh
+    /// hold that its own completion ends (ADR-201).
+    #[test]
+    fn a_retry_notice_ends_the_reasoning_hold() {
+        let mut parser = CodexParser::new();
+        let item = |method: &str, id: &str| json!({"method":method,"params":{"threadId":"thread-1","turnId":"turn-1","item":{"type":"reasoning","id":id,"summary":[],"content":[]}}});
+        assert_eq!(
+            parser.push_value(&item("item/started", "rs_1")),
+            vec![HarnessEvent::Reasoning { open: true }]
+        );
+        let events = parser.push_value(&json!({"method":"error","params":{"willRetry":true,"error":{"message":"Reconnecting... 1/5 (stream disconnected before completion)"}}}));
+        assert!(
+            matches!(
+                &events[..],
+                [
+                    HarnessEvent::Reasoning { open: false },
+                    HarnessEvent::ProviderRetry { .. }
+                ]
+            ),
+            "the hold ends before the retry is shown: {events:?}"
+        );
+        assert_eq!(
+            parser.push_value(&item("item/started", "rs_2")),
+            vec![HarnessEvent::Reasoning { open: true }]
+        );
+        assert_eq!(
+            parser.push_value(&item("item/completed", "rs_2")),
+            vec![HarnessEvent::Reasoning { open: false }]
         );
     }
 

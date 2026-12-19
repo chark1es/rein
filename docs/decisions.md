@@ -15106,7 +15106,10 @@ person could not tell a retry from a hang.
    `content_block_stop` (omitted and redacted thinking send only a signature at the end), a Claude
    compaction (`status: "compacting"` until the status moves on), and a Codex `reasoning` or
    `contextCompaction` item from `item/started` to `item/completed` (an API-key account may get no
-   reasoning summaries, so no deltas). A new request or the turn's end closes it.
+   reasoning summaries, so no deltas). A provider retry notice (Claude `api_retry`, Codex
+   `willRetry`) closes it, since the request that held it is dead; so do the turn's end and, for
+   Claude, the next request's `message_start`. Each adapter sends the closing edge, and the
+   daemon also clears the hold on a retry as a backstop.
 2. **One request window per running turn, read by the manager tick.** It is a plain value on the
    active turn (`RequestWindow`), not a timer task, so nothing outlives the turn (t3code #41238).
    It opens on the first tick that sees the turn's prompt on the wire and restarts on every event
@@ -15160,9 +15163,13 @@ person could not tell a retry from a hang.
   that stops mid-request, and makes that safe by counting every request frame as life and holding
   the window while reasoning or a compaction is open. What is left to stop is a provider that,
   outside a tool, a reasoning block and a compaction, sends no frame of any kind for 15 minutes.
-- A stream that stops inside an open reasoning block holds the window, as t3code's cleared watch
-  does: only the provider's own request timeout ends it then, which a gateway that holds the
-  request open defeats. That gap is accepted over killing a long hidden think.
+- A retry notice ends a reasoning hold, so a retry that interrupts a think and then goes silent
+  still fails the turn. What is left is a stream that stalls inside an open reasoning block with
+  no retry notice at all: it holds the window, as t3code's cleared watch does, and only the
+  provider's own request timeout ends it, which a gateway that holds the request open defeats.
+  That gap is accepted over killing a long hidden think.
+- The `thinking_tokens` payload is not pinned by a recorded stream (only its subtype is read);
+  a follow-up adds a real Claude capture (high effort, display omitted or redacted) as a fixture.
 - A turn whose tool call never reports its end keeps the window held, so it can still hang; t3code
   closes such calls elsewhere. Antigravity's stream-json fallback never reports a tool's end
   (pre-existing), so on that transport any turn that used a tool is never caught; a follow-up

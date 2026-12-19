@@ -848,9 +848,7 @@ fn a_signature_delta_is_progress() {
     assert_eq!(events, vec![HarnessEvent::Progress]);
 }
 
-/// A thinking block the stream never stopped is closed by the next request,
-/// and the turn's end clears it without a word (the daemon's window ends with
-/// the turn).
+/// A thinking block the stream never stopped is closed by the next request.
 #[test]
 fn a_new_request_closes_an_unstopped_thinking_block() {
     let mut parser = turn_parser();
@@ -884,4 +882,69 @@ fn a_compaction_holds_the_window_until_the_status_moves_on() {
         r#"{"type":"system","subtype":"status","status":null,"session_id":"s","uuid":"u2"}"#,
     );
     assert_eq!(done, vec![HarnessEvent::Reasoning { open: false }]);
+}
+
+/// A retry notice means the request in flight died: a thinking block or a
+/// compaction it had open ends with it, ahead of the retry, so a retried
+/// request that hangs before its stream starts is not held (ADR-201).
+#[test]
+fn an_api_retry_ends_the_reasoning_hold() {
+    let retry_line = r#"{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":500,"error_status":529,"error":"overloaded","session_id":"s","uuid":"u"}"#;
+    let mut parser = turn_parser();
+    parser.push_line(
+        r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1","model":"claude"}},"session_id":"s","parent_tool_use_id":null}"#,
+    );
+    let start = parser.push_line(
+        r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}},"session_id":"s","parent_tool_use_id":null}"#,
+    );
+    assert_eq!(start, vec![HarnessEvent::Reasoning { open: true }]);
+    let retry = parser.push_line(retry_line);
+    assert!(
+        matches!(
+            &retry[..],
+            [
+                HarnessEvent::Reasoning { open: false },
+                HarnessEvent::ProviderRetry { .. }
+            ]
+        ),
+        "{retry:?}"
+    );
+
+    let mut parser = turn_parser();
+    parser.push_line(
+        r#"{"type":"system","subtype":"status","status":"compacting","session_id":"s","uuid":"u1"}"#,
+    );
+    let retry = parser.push_line(retry_line);
+    assert!(
+        matches!(
+            &retry[..],
+            [
+                HarnessEvent::Reasoning { open: false },
+                HarnessEvent::ProviderRetry { .. }
+            ]
+        ),
+        "{retry:?}"
+    );
+}
+
+/// The turn's end sends the edge of a hold it clears: a provider-started turn
+/// can end inside rein's turn (ADR-078).
+#[test]
+fn a_result_ends_an_open_reasoning_hold_and_says_so() {
+    let mut parser = turn_parser();
+    parser.push_line(
+        r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}},"session_id":"s","parent_tool_use_id":null}"#,
+    );
+    let done = parser.push_line(
+        r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":10,"num_turns":1,"result":"ok","session_id":"s"}"#,
+    );
+    assert_eq!(
+        done.first(),
+        Some(&HarnessEvent::Reasoning { open: false }),
+        "{done:?}"
+    );
+    assert!(
+        matches!(done.last(), Some(HarnessEvent::TurnCompleted { .. })),
+        "{done:?}"
+    );
 }
