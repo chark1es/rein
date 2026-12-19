@@ -65,6 +65,7 @@
     "nothing": "没有失败的检查"
   },
   "required": "必需",
+  "requiredExpected": "必需，尚未报告",
   "open": {
     "button": "创建 PR",
     "needsThread": "请先在此仓库中打开一个对话；对话的分支将作为 PR 的源分支",

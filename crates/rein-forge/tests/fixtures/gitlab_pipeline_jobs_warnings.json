@@ -1,0 +1,17 @@
+[
+  {"id": 911, "name": "build", "status": "success", "allow_failure": false,
+   "web_url": "https://gitlab.example.test/acme/widget/-/jobs/911",
+   "started_at": "2026-11-12T10:00:00.000Z", "finished_at": "2026-11-12T10:02:00.000Z",
+   "duration": 120.0, "failure_reason": null},
+  {"id": 912, "name": "flaky-e2e", "status": "failed", "allow_failure": true,
+   "web_url": "https://gitlab.example.test/acme/widget/-/jobs/912",
+   "started_at": "2026-11-12T10:02:00.000Z", "finished_at": "2026-11-12T10:04:00.000Z",
+   "duration": 120.0, "failure_reason": "script_failure"},
+  {"id": 913, "name": "perf", "status": "canceled", "allow_failure": true,
+   "web_url": "https://gitlab.example.test/acme/widget/-/jobs/913",
+   "started_at": "2026-11-12T10:02:00.000Z", "finished_at": "2026-11-12T10:02:10.000Z",
+   "duration": 10.0, "failure_reason": null},
+  {"id": 914, "name": "deploy-staging", "status": "manual", "allow_failure": true,
+   "web_url": "https://gitlab.example.test/acme/widget/-/jobs/914",
+   "started_at": null, "finished_at": null, "duration": null, "failure_reason": null}
+]

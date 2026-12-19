@@ -1,0 +1,24 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "reviewThreads": {
+          "pageInfo": {"hasNextPage": false, "endCursor": "Y3Vyc29yOjE="},
+          "nodes": [
+            {"id": "PRRT_kwDOA1", "isResolved": true, "isOutdated": false,
+             "path": "src/lib.rs", "line": 12, "originalLine": 12, "diffSide": "RIGHT",
+             "comments": {
+               "pageInfo": {"hasNextPage": true},
+               "nodes": [
+                 {"id": "PRRC_kwDOA1", "databaseId": 501, "body": "Please rename this.",
+                  "createdAt": "2026-11-12T10:00:00Z", "updatedAt": null,
+                  "url": "https://github.com/acme/widget/pull/42#discussion_r501",
+                  "author": {"login": "bob"}, "replyTo": null}
+               ]
+             }}
+          ]
+        }
+      }
+    }
+  }
+}

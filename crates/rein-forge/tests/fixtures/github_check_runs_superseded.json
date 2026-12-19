@@ -1,0 +1,29 @@
+{
+  "total_count": 4,
+  "check_runs": [
+    {"id": 2001, "name": "build (ubuntu-latest)", "status": "completed", "conclusion": "success",
+     "html_url": "https://github.com/acme/widget/runs/2001",
+     "details_url": "https://github.com/acme/widget/actions/runs/611/job/2001",
+     "started_at": "2026-11-12T10:10:00Z", "completed_at": "2026-11-12T10:13:00Z",
+     "output": {"title": null, "summary": null},
+     "check_suite": {"id": 31}},
+    {"id": 1991, "name": "build (${{ matrix.os }})", "status": "completed", "conclusion": "cancelled",
+     "html_url": "https://github.com/acme/widget/runs/1991",
+     "details_url": "https://github.com/acme/widget/actions/runs/610/job/1991",
+     "started_at": "2026-11-12T10:00:00Z", "completed_at": "2026-11-12T10:10:00Z",
+     "output": {"title": "Canceling since a higher priority waiting request exists", "summary": null},
+     "check_suite": {"id": 30}},
+    {"id": 1992, "name": "release-dry-run", "status": "completed", "conclusion": "cancelled",
+     "html_url": "https://github.com/acme/widget/runs/1992",
+     "details_url": "https://github.com/acme/widget/actions/runs/612/job/1992",
+     "started_at": "2026-11-12T10:00:00Z", "completed_at": "2026-11-12T10:01:00Z",
+     "output": {"title": "The run was canceled by @alice.", "summary": null},
+     "check_suite": {"id": 32}},
+    {"id": 2002, "name": "lint", "status": "completed", "conclusion": "success",
+     "html_url": "https://github.com/acme/widget/runs/2002",
+     "details_url": "https://github.com/acme/widget/actions/runs/611/job/2002",
+     "started_at": "2026-11-12T10:10:00Z", "completed_at": "2026-11-12T10:11:00Z",
+     "output": {"title": null, "summary": null},
+     "check_suite": {"id": 31}}
+  ]
+}

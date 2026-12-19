@@ -125,7 +125,7 @@ async fn github_reads_rest_and_graphql_into_normalised_types() {
                     "line": 12,
                     "originalLine": 12,
                     "diffSide": "RIGHT",
-                    "comments": {"nodes": [{
+                    "comments": {"pageInfo": {"hasNextPage": false}, "nodes": [{
                         "id": "PRRC_1",
                         "databaseId": 1001,
                         "body": "This can panic.",
@@ -162,6 +162,7 @@ async fn github_reads_rest_and_graphql_into_normalised_types() {
         .and(path("/api/v3/repos/acme/widget/commits/abc123/status"))
         .respond_with(json_body(json!({
             "state": "failure",
+            "total_count": 1,
             "statuses": [{
                 "context": "ci/lint",
                 "state": "failure",
@@ -728,14 +729,17 @@ async fn gitea_reads_pulls_raw_diff_comments_and_statuses() {
 
     Mock::given(method("GET"))
         .and(path("/api/v1/repos/acme/widget/commits/abc123/statuses"))
-        .respond_with(json_body(json!([{
-            "context": "ci/test",
-            "status": "success",
-            "target_url": "https://ci.example.test/1",
-            "description": "all tests passed",
-            "created_at": "2024-05-01T10:00:00Z",
-            "updated_at": "2024-05-01T10:01:00Z"
-        }])))
+        .respond_with(
+            json_body(json!([{
+                "context": "ci/test",
+                "status": "success",
+                "target_url": "https://ci.example.test/1",
+                "description": "all tests passed",
+                "created_at": "2024-05-01T10:00:00Z",
+                "updated_at": "2024-05-01T10:01:00Z"
+            }]))
+            .insert_header("x-total-count", "1"),
+        )
         .mount(&server)
         .await;
 

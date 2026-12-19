@@ -667,6 +667,13 @@ pub struct ForgeCheck {
     /// rules, a Gitea token that is not an admin).
     #[serde(default)]
     pub required: Option<bool>,
+    /// `Some(true)` for a required check the branch rules name but the forge
+    /// has not reported for this commit yet. It is listed as queued so the PR
+    /// never reads as passing before it runs; a client words it as "expected".
+    /// Absent from a daemon that predates it, and for every reported check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub expected: Option<bool>,
 }
 
 /// Whether the forge can re-run a PR's failed checks, and why not if it can't.

@@ -67,6 +67,7 @@
     "nothing": "No falló ninguna comprobación"
   },
   "required": "obligatoria",
+  "requiredExpected": "obligatoria, aún sin informar",
   "open": {
     "button": "Abrir PR",
     "needsThread": "Abre primero un hilo en este repositorio; la rama del hilo será la rama de origen del PR",

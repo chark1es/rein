@@ -315,17 +315,317 @@ pub fn map_commit_gh_like(value: &Value) -> Option<rein_protocol::ForgeCommit> {
     })
 }
 
-/// Whether `name` matches a required-check pattern. Forges that let a rule use
-/// `*` wildcards (Gitea) match them; GitHub rules are exact names.
-pub fn context_matches(pattern: &str, name: &str) -> bool {
-    match pattern.split_once('*') {
-        None => pattern == name,
-        Some((prefix, rest)) => {
-            let rest_matches = |tail: &str| rest.is_empty() || tail.ends_with(rest);
-            name.starts_with(prefix)
-                && name.len() >= prefix.len()
-                && rest_matches(&name[prefix.len()..])
+/// Whether `name` matches a Gitea/Forgejo required-check pattern.
+///
+/// An invalid or unsupported pattern matches nothing here;
+/// [`mark_required`] decides what such a rule means for the whole list.
+#[cfg(test)]
+fn context_matches(pattern: &str, name: &str) -> bool {
+    RequiredPattern::glob(pattern).matches(name)
+}
+
+/// How the forge names required checks in its branch rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequiredSyntax {
+    /// Exact check names (GitHub branch protection and rulesets).
+    Exact,
+    /// Glob patterns, compiled as Gitea and Forgejo compile them (gobwas/glob
+    /// with no separator).
+    Glob,
+}
+
+/// One compiled required-check rule.
+enum RequiredPattern {
+    Exact(String),
+    /// Every alternative after brace expansion.
+    Glob(Vec<Vec<GlobToken>>),
+    /// The forge would not compile it either, so it gates nothing.
+    Invalid,
+    /// Valid on the forge, but this matcher cannot evaluate it faithfully.
+    Unsupported,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum GlobToken {
+    Literal(char),
+    AnyChar,
+    Star,
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
+}
+
+impl GlobToken {
+    fn matches_char(&self, value: char) -> bool {
+        match self {
+            Self::Literal(expected) => *expected == value,
+            Self::AnyChar => true,
+            Self::Star => false,
+            Self::Class { negated, ranges } => {
+                ranges
+                    .iter()
+                    .any(|(low, high)| (*low..=*high).contains(&value))
+                    != *negated
+            }
         }
+    }
+}
+
+/// Brace expansion is capped so a pattern like `{a,b}{c,d}…` cannot grow
+/// without bound; a larger pattern is treated as unsupported.
+const MAX_GLOB_ALTERNATIVES: usize = 64;
+
+impl RequiredPattern {
+    fn matches(&self, name: &str) -> bool {
+        match self {
+            Self::Exact(exact) => exact == name,
+            Self::Glob(alternatives) => {
+                let text: Vec<char> = name.chars().collect();
+                alternatives
+                    .iter()
+                    .any(|tokens| glob_matches(tokens, &text))
+            }
+            Self::Invalid | Self::Unsupported => false,
+        }
+    }
+
+    /// Compiles a Gitea/Forgejo status-check pattern.
+    ///
+    /// `*` and `**` match any run of characters, `/` included, `?` matches one
+    /// character, `[abc]`, `[a-z]` and `[!…]` match one character of (or not
+    /// of) the class, `{a,b}` matches any alternative, and `\` escapes the
+    /// next character. `,` and `}` are literal outside braces, and a brace
+    /// left open at the end is closed, as gobwas does. Nested braces, an empty
+    /// alternative and an alternative with `*` are mis-evaluated by the
+    /// gobwas version Gitea ships, so they are reported as unsupported rather
+    /// than guessed.
+    fn glob(pattern: &str) -> Self {
+        let chars: Vec<char> = pattern.chars().collect();
+        let mut parser = GlobParser {
+            chars: &chars,
+            at: 0,
+            unsupported: false,
+        };
+        match parser.sequence(false) {
+            None => Self::Invalid,
+            Some(_) if parser.unsupported => Self::Unsupported,
+            Some(alternatives) => Self::Glob(alternatives),
+        }
+    }
+}
+
+struct GlobParser<'a> {
+    chars: &'a [char],
+    at: usize,
+    unsupported: bool,
+}
+
+impl GlobParser<'_> {
+    fn next(&mut self) -> Option<char> {
+        let value = self.chars.get(self.at).copied();
+        self.at += 1;
+        value
+    }
+
+    /// Parses up to the end (or, inside braces, up to `,` or `}`), returning
+    /// every expanded alternative. `None` when the pattern is invalid.
+    fn sequence(&mut self, in_braces: bool) -> Option<Vec<Vec<GlobToken>>> {
+        let mut alternatives: Vec<Vec<GlobToken>> = vec![Vec::new()];
+        while let Some(&value) = self.chars.get(self.at) {
+            if in_braces && (value == ',' || value == '}') {
+                break;
+            }
+            self.at += 1;
+            let token = match value {
+                '*' => GlobToken::Star,
+                '?' => GlobToken::AnyChar,
+                '[' => self.class()?,
+                '\\' => match self.next() {
+                    Some(escaped) => GlobToken::Literal(escaped),
+                    None => continue,
+                },
+                '{' => {
+                    if in_braces {
+                        self.unsupported = true;
+                        return Some(alternatives);
+                    }
+                    let options = self.braces()?;
+                    let mut expanded = Vec::new();
+                    for prefix in &alternatives {
+                        for option in &options {
+                            let mut joined = prefix.clone();
+                            joined.extend(option.iter().cloned());
+                            expanded.push(joined);
+                        }
+                    }
+                    if expanded.len() > MAX_GLOB_ALTERNATIVES {
+                        self.unsupported = true;
+                        return Some(alternatives);
+                    }
+                    alternatives = expanded;
+                    continue;
+                }
+                other => GlobToken::Literal(other),
+            };
+            for alternative in &mut alternatives {
+                alternative.push(token.clone());
+            }
+        }
+        Some(alternatives)
+    }
+
+    /// The options of a `{…}` group, after its opening brace.
+    fn braces(&mut self) -> Option<Vec<Vec<GlobToken>>> {
+        let mut options = Vec::new();
+        loop {
+            let option = self.sequence(true)?;
+            if self.unsupported {
+                return Some(options);
+            }
+            for alternative in option {
+                if alternative.is_empty() || alternative.contains(&GlobToken::Star) {
+                    self.unsupported = true;
+                }
+                options.push(alternative);
+            }
+            // A brace still open at the end of the pattern is closed.
+            if self.next() != Some(',') {
+                break;
+            }
+        }
+        Some(options)
+    }
+
+    /// A `[…]` class, after its opening bracket.
+    fn class(&mut self) -> Option<GlobToken> {
+        let negated = self.chars.get(self.at) == Some(&'!');
+        if negated {
+            self.at += 1;
+        }
+        let low = *self.chars.get(self.at)?;
+        if self.chars.get(self.at + 1) == Some(&'-') {
+            let high = *self.chars.get(self.at + 2)?;
+            if self.chars.get(self.at + 3) != Some(&']') || high < low {
+                return None;
+            }
+            self.at += 4;
+            return Some(GlobToken::Class {
+                negated,
+                ranges: vec![(low, high)],
+            });
+        }
+        let mut ranges = Vec::new();
+        loop {
+            let mut value = self.next()?;
+            if value == '\\' {
+                value = self.next()?;
+            } else if value == ']' {
+                break;
+            }
+            ranges.push((value, value));
+        }
+        (!ranges.is_empty()).then_some(GlobToken::Class { negated, ranges })
+    }
+}
+
+/// Matches tokens against a name in linear passes: a regex built from the
+/// pattern would backtrack per `*`.
+fn glob_matches(tokens: &[GlobToken], text: &[char]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut resume = 0usize;
+    while t < text.len() {
+        match tokens.get(p) {
+            Some(GlobToken::Star) => {
+                star = Some(p);
+                p += 1;
+                resume = t;
+            }
+            Some(token) if token.matches_char(text[t]) => {
+                p += 1;
+                t += 1;
+            }
+            _ => match star {
+                Some(at) => {
+                    p = at + 1;
+                    resume += 1;
+                    t = resume;
+                }
+                None => return false,
+            },
+        }
+    }
+    while tokens.get(p) == Some(&GlobToken::Star) {
+        p += 1;
+    }
+    p == tokens.len()
+}
+
+/// Marks each check required or optional by the branch rules, and lists
+/// every required rule nothing has reported for yet as an expected, queued
+/// check.
+///
+/// Branch rules name required checks before they exist: a workflow started by
+/// another, a slow external CI or a later matrix leg can all be missing from
+/// the first reads. Without the placeholder, "every required check passed"
+/// would be true while one has not even started.
+///
+/// An unsupported glob keeps its own pending row even when every reported
+/// check passes. A rule the forge itself would not compile gates nothing.
+pub fn mark_required(
+    checks: &mut Vec<rein_protocol::ForgeCheck>,
+    rules: &[String],
+    syntax: RequiredSyntax,
+) {
+    let mut compiled = Vec::new();
+    let mut unsupported = false;
+    for rule in rules {
+        let pattern = match syntax {
+            RequiredSyntax::Exact => RequiredPattern::Exact(rule.clone()),
+            RequiredSyntax::Glob => RequiredPattern::glob(rule),
+        };
+        match pattern {
+            RequiredPattern::Invalid => {}
+            pattern => {
+                unsupported |= matches!(pattern, RequiredPattern::Unsupported);
+                compiled.push((rule, pattern));
+            }
+        }
+    }
+    for check in checks.iter_mut() {
+        check.required = Some(
+            unsupported
+                || compiled
+                    .iter()
+                    .any(|(_, pattern)| pattern.matches(&check.name)),
+        );
+    }
+    let mut placeholders = Vec::new();
+    for (rule, pattern) in &compiled {
+        let reported = checks.iter().any(|check| pattern.matches(&check.name));
+        let listed = placeholders
+            .iter()
+            .any(|placeholder: &rein_protocol::ForgeCheck| &&placeholder.name == rule);
+        if !reported && !listed {
+            placeholders.push(expected_check(rule));
+        }
+    }
+    checks.extend(placeholders);
+}
+
+/// A required check the forge has not reported for this commit yet.
+fn expected_check(name: &str) -> rein_protocol::ForgeCheck {
+    rein_protocol::ForgeCheck {
+        name: name.to_owned(),
+        status: ForgeCheckStatus::Queued,
+        details_url: None,
+        description: None,
+        started_at: None,
+        completed_at: None,
+        duration_ms: None,
+        required: Some(true),
+        expected: Some(true),
     }
 }
 
@@ -356,7 +656,9 @@ pub fn github_check_status(status: &str, conclusion: Option<&str>) -> ForgeCheck
 pub fn gitlab_check_status(status: &str) -> ForgeCheckStatus {
     match status {
         "created" | "pending" | "preparing" | "scheduled" => ForgeCheckStatus::Queued,
-        "running" => ForgeCheckStatus::InProgress,
+        // A canceling job still runs after_script. Its completion time and
+        // failure are only final once GitLab reports it canceled.
+        "running" | "canceling" => ForgeCheckStatus::InProgress,
         "success" => ForgeCheckStatus::Success,
         "failed" => ForgeCheckStatus::Failure,
         "canceled" | "cancelled" => ForgeCheckStatus::Cancelled,
@@ -497,6 +799,119 @@ mod tests {
     }
 
     #[test]
+    fn required_globs_match_as_gitea_compiles_them() {
+        // Any number of `*`, matching `/` too (no separator).
+        assert!(context_matches("ci/*/build*", "ci/linux/build-x86"));
+        assert!(context_matches("ci/*/build*", "ci/a/b/build"));
+        assert!(!context_matches("ci/*/build*", "ci/linux/test"));
+        assert!(context_matches("**/test", "workflow / job/test"));
+        assert!(context_matches("*", "anything at all"));
+        // `?` is exactly one character.
+        assert!(context_matches("lint-?", "lint-a"));
+        assert!(!context_matches("lint-?", "lint-ab"));
+        assert!(!context_matches("lint-?", "lint-"));
+        // Classes, ranges and negation.
+        assert!(context_matches("node-[0-9]", "node-7"));
+        assert!(!context_matches("node-[0-9]", "node-x"));
+        assert!(context_matches("os-[lm]*", "os-macos"));
+        assert!(context_matches("os-[!w]*", "os-linux"));
+        assert!(!context_matches("os-[!w]*", "os-windows"));
+        // Brace alternatives, and literal `,` and `}` outside braces.
+        assert!(context_matches("ci/{lint,test}", "ci/test"));
+        assert!(!context_matches("ci/{lint,test}", "ci/build"));
+        assert!(context_matches("{a,b}-{x,y}", "b-x"));
+        assert!(context_matches("a,b}", "a,b}"));
+        // An escape makes a wildcard literal.
+        assert!(context_matches(r"ci/\*", "ci/*"));
+        assert!(!context_matches(r"ci/\*", "ci/lint"));
+        // A pattern Gitea would not compile matches nothing.
+        assert!(!context_matches("ci/[", "ci/["));
+        // A literal `*` in a name never swallows the pattern's wildcard.
+        assert!(context_matches("a*b", "a*b"));
+    }
+
+    fn reported(name: &str, status: ForgeCheckStatus) -> rein_protocol::ForgeCheck {
+        rein_protocol::ForgeCheck {
+            name: name.into(),
+            status,
+            details_url: None,
+            description: None,
+            started_at: None,
+            completed_at: None,
+            duration_ms: None,
+            required: None,
+            expected: None,
+        }
+    }
+
+    fn github_repo() -> ForgeRepoRef {
+        ForgeRepoRef {
+            forge: ForgeKind::GitHub,
+            base_url: "https://github.com".into(),
+            owner: "o".into(),
+            repo: "r".into(),
+        }
+    }
+
+    #[test]
+    fn a_required_check_that_has_not_reported_is_expected_and_pending() {
+        let mut checks = vec![reported("build", ForgeCheckStatus::Success)];
+        mark_required(
+            &mut checks,
+            &["build".into(), "test".into()],
+            RequiredSyntax::Exact,
+        );
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0].required, Some(true));
+        let test = &checks[1];
+        assert_eq!(test.name, "test");
+        assert_eq!(test.status, ForgeCheckStatus::Queued);
+        assert_eq!(test.required, Some(true));
+        assert_eq!(test.expected, Some(true));
+        let finished = finish_checks(&github_repo(), 1, "abc".into(), checks);
+        assert_eq!(finished.state, ForgeChecksState::Pending);
+        assert_eq!(finished.pending, 1);
+    }
+
+    #[test]
+    fn a_glob_rule_is_expected_once_until_something_matches_it() {
+        let mut checks = vec![reported("ci/lint", ForgeCheckStatus::Success)];
+        let rules = vec!["deploy/*".to_owned(), "deploy/*".to_owned()];
+        mark_required(&mut checks, &rules, RequiredSyntax::Glob);
+        assert_eq!(checks.len(), 2, "one placeholder per distinct rule");
+        assert_eq!(checks[0].required, Some(false));
+        assert_eq!(checks[1].name, "deploy/*");
+
+        let mut checks = vec![reported("deploy/prod", ForgeCheckStatus::Success)];
+        mark_required(&mut checks, &rules, RequiredSyntax::Glob);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].required, Some(true));
+    }
+
+    #[test]
+    fn an_unevaluable_rule_keeps_every_check_gating_and_an_invalid_one_gates_nothing() {
+        let mut checks = vec![reported("docs", ForgeCheckStatus::Success)];
+        let rules = ["{Lint*,Build}".into(), "{a,{b,c}}".into()];
+        mark_required(&mut checks, &rules, RequiredSyntax::Glob);
+        assert!(checks.iter().all(|check| check.required == Some(true)));
+        for rule in rules {
+            assert!(
+                checks
+                    .iter()
+                    .any(|c| c.name == rule && c.expected == Some(true))
+            );
+        }
+        let finished = finish_checks(&github_repo(), 1, "abc".into(), checks);
+        assert_eq!(finished.state, ForgeChecksState::Pending);
+        assert_eq!(finished.pending, 2);
+
+        let mut checks = vec![reported("ci/lint", ForgeCheckStatus::Success)];
+        mark_required(&mut checks, &["ci/[".into()], RequiredSyntax::Glob);
+        assert_eq!(checks[0].required, Some(false));
+        assert_eq!(checks.len(), 1);
+    }
+
+    #[test]
     fn bitbucket_and_azure_states_map_honestly() {
         assert_eq!(
             bitbucket_check_status("SUCCESSFUL"),
@@ -536,6 +951,7 @@ mod tests {
             completed_at: None,
             duration_ms: None,
             required: None,
+            expected: None,
         });
         checks.checks.push(rein_protocol::ForgeCheck {
             name: "b".into(),
@@ -546,6 +962,7 @@ mod tests {
             completed_at: None,
             duration_ms: None,
             required: None,
+            expected: None,
         });
         let finished = finish_checks(&repo, 1, "abc".into(), checks.checks.clone());
         assert_eq!(finished.state, ForgeChecksState::Pending);

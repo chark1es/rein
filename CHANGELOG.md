@@ -112,6 +112,16 @@ All notable changes to rein are recorded here. The format follows
   MCP App that cannot load leaves the thread drawing. A file named like `x.__proto__` no
   longer crashes the editor. On the phone, a downloaded interface counts as working only after a
   few seconds without such an error, so a broken one rolls back on the next start.
+- **A PR's checks never read as passed while CI is still running.** A check read that fails or
+  is rate limited part-way now fails as a whole instead of showing what was left (often one green
+  deploy status), so a PR watch no longer tells the agent "the required checks passed" early or
+  repeats an old failure. Required checks that have not started yet are listed as "required, not
+  reported yet" and keep the PR pending. Gitea and Forgejo checks count only each status's newest
+  result and match required-check patterns the way Gitea does, a cancelled GitHub run that a newer
+  run replaced no longer fails the PR, GitLab jobs that are allowed to fail (and manual deploy
+  jobs) no longer fail it or keep it pending forever. A GitLab cancellation wakes the agent once
+  cleanup finishes. Incomplete GitHub review-thread reads show an error so resolved threads stay
+  resolved. See [docs/forges.md](docs/forges.md).
 - **Claude Code threads show what they cost.** Claude Code reports a running total for its
   process (and, from 2.1.280, for a resumed session), and rein added it up turn after turn, so a
   thread's cost, the Usage page and the Usage Limits spend grew far past the real spend. Each turn
