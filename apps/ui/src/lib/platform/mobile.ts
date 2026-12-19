@@ -466,7 +466,7 @@ async function offerBootPairing(): Promise<void> {
 }
 
 /**
- * Offers the `?daemon=` / `?token=` a browser tab was opened with (ADR-232).
+ * Offers the `?daemon=` / `?token=` a browser tab was opened with (ADR-230).
  * Any web page, chat or email can link to the tab with its own daemon, so
  * the address bar never chooses it: a link that changes nothing is simply
  * gone from the address bar, any other is offered on Add a computer and

@@ -184,7 +184,7 @@ function ConnectOffer({ offer }: { offer: Extract<LinkOffer, { kind: "connect" }
 }
 
 /**
- * A browser tab opened with `?daemon=` / `?token=` (ADR-232). The title and
+ * A browser tab opened with `?daemon=` / `?token=` (ADR-230). The title and
  * the address row name the daemon in full; plain `ws://` off this computer
  * is called out, since anyone on the way can read it. The token is never
  * shown, only whether the link brings one.

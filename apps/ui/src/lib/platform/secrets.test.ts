@@ -12,6 +12,7 @@ import {
   setLegacyDatabaseTimeoutForTests,
   setSaveRetryForTests,
   setSecret,
+  takeBootDaemonLink,
   takeBootPairing,
 } from "./secrets";
 
@@ -82,7 +83,7 @@ describe("platform secret store", () => {
     expect(session.getItem("rein.remote.credentials")).toBeNull();
   });
 
-  it("ingests boot query secrets and strips them from the address bar", async () => {
+  it("strips boot query secrets from a browser tab's address bar and stores none", async () => {
     const replaceState = vi.fn();
     const local = memoryStorage();
     const session = memoryStorage();
@@ -97,9 +98,12 @@ describe("platform secret store", () => {
 
     await prepareSecrets();
 
-    expect(peekSecret("rein.token")).toBe("boot-token");
-    // A `?pair=` is never stored at boot: it is handed over once, to be
-    // offered on Add a computer (ADR-230).
+    // Anything can link to a browser tab: a `?token=` is never stored at
+    // boot (ADR-230), and one beside a `?pair=` is dropped. A `?pair=` is
+    // never stored either: it is handed over once, to be offered on Add a
+    // computer (ADR-230).
+    expect(peekSecret("rein.token")).toBeNull();
+    expect(takeBootDaemonLink()).toBeNull();
     expect(peekSecret("rein.secure.pairing-uri")).toBeNull();
     expect(takeBootPairing()).toBe("rein://pair?c=1");
     expect(takeBootPairing()).toBeNull();
@@ -110,6 +114,51 @@ describe("platform secret store", () => {
     expect(url).toContain("theme=dark");
     expect(local.length).toBe(0);
     expect(session.length).toBe(0);
+  });
+
+  it("hands a browser tab's `?daemon=` / `?token=` over once, every value, unstored", async () => {
+    const replaceState = vi.fn();
+    vi.stubGlobal("window", {
+      localStorage: memoryStorage(),
+      sessionStorage: memoryStorage(),
+      history: { replaceState },
+      location: {
+        href: "http://127.0.0.1:1420/?daemon=ws%3A%2F%2Fa%2Fws&token=one&daemon=ws%3A%2F%2Fb%2Fws&theme=dark",
+      },
+    });
+
+    await prepareSecrets();
+
+    expect(peekSecret("rein.token")).toBeNull();
+    expect(peekSecret("rein.pairing")).toBeNull();
+    expect(takeBootDaemonLink()).toEqual({
+      daemons: ["ws://a/ws", "ws://b/ws"],
+      tokens: ["one"],
+    });
+    expect(takeBootDaemonLink()).toBeNull();
+    const [, , url] = replaceState.mock.calls[0] as [unknown, unknown, string];
+    expect(url).toBe("/?theme=dark");
+  });
+
+  it("keeps the desktop shell's own boot token and daemon (ADR-220)", async () => {
+    const replaceState = vi.fn();
+    vi.stubGlobal("window", {
+      __TAURI_INTERNALS__: { invoke: async () => null },
+      navigator: { userAgent: "Mozilla/5.0 (Macintosh)" },
+      localStorage: memoryStorage(),
+      sessionStorage: memoryStorage(),
+      history: { replaceState },
+      location: {
+        href: "tauri://localhost/?daemon=ws%3A%2F%2F127.0.0.1%3A47800%2Fws&token=boot-token&wsl_primary=Ubuntu",
+      },
+    });
+
+    await prepareSecrets();
+
+    expect(peekSecret("rein.token")).toBe("boot-token");
+    expect(takeBootDaemonLink()).toBeNull();
+    const [, , url] = replaceState.mock.calls[0] as [unknown, unknown, string];
+    expect(url).toBe("/?daemon=ws%3A%2F%2F127.0.0.1%3A47800%2Fws&wsl_primary=Ubuntu");
   });
 });
 

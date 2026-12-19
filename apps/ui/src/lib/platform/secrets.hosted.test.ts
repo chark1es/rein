@@ -9,6 +9,7 @@ import {
   rememberSecret,
   resetSecretStoreForTests,
   setSecret,
+  takeBootDaemonLink,
   takeBootPairing,
 } from "./secrets";
 
@@ -246,11 +247,14 @@ describe("hosted web app: direct pairings it can never open (ADR-098)", () => {
     expect(takeBootPairing()).toBeNull();
   });
 
-  it("keeps the token bootstrap outside the hosted build, and hands `?pair=` over unstored there too", async () => {
+  it("outside the hosted build, stores no link token either and hands `?pair=` over unstored", async () => {
     vi.stubEnv("VITE_REIN_WEB_HOSTED", "");
     const uri = directPairing("ws://192.168.1.20:47801");
     await reload(`http://127.0.0.1:47800/?pair=${encodeURIComponent(uri)}&token=boot-token`);
-    expect(peekSecret(TOKEN)).toBe("boot-token");
+    // A browser tab never stores a `?token=` from its address bar (ADR-230),
+    // and one beside a `?pair=` is dropped: a pairing link carries none.
+    expect(peekSecret(TOKEN)).toBeNull();
+    expect(takeBootDaemonLink()).toBeNull();
     // Any page can link here too: the pairing is only offered (ADR-230).
     expect(peekSecret(URI)).toBeNull();
     expect(takeBootPairing()).toBe(uri);

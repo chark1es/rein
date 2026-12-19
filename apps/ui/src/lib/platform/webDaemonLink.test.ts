@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type FakeIndexedDb, fakeIndexedDb } from "@/test/indexedDb";
 
 /**
- * `?daemon=` and `?token=` (ADR-232). In a browser tab anything can link to
+ * `?daemon=` and `?token=` (ADR-230). In a browser tab anything can link to
  * the page, so neither value may change which daemon the tab dials or
  * replace the saved token without the person's yes; the desktop shell's own
  * boot URL (`?daemon=…&token=…&wsl_primary=…`, ADR-220) keeps working with

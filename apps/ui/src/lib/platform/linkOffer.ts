@@ -51,7 +51,7 @@ export type DirectLinkOffer = {
 
 export type LinkOffer =
   | DirectLinkOffer
-  /** A browser tab's `?daemon=` / `?token=` link (ADR-232). */
+  /** A browser tab's `?daemon=` / `?token=` link (ADR-230). */
   | DaemonLinkOffer
   | {
       kind: "connect";

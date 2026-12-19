@@ -1,10 +1,10 @@
 /**
  * The plaintext daemon bootstrap (`?daemon=` and `?token=`) in a browser tab
- * (ADR-232).
+ * (ADR-230).
  *
  * A page that runs this UI in an ordinary browser tab (`vite preview`, a
  * self-hosted copy, the e2e harness) can be linked to by any web page, chat
- * or email. Before ADR-232 such a link wrote its `?token=` over the saved one
+ * or email. Before ADR-230 such a link wrote its `?token=` over the saved one
  * and its `?daemon=` chose the daemon outright, in plain text, and stayed in
  * the address bar for every reload: a crafted link could send the person's
  * prompts to someone else's daemon.
@@ -26,6 +26,7 @@
  */
 
 import { i18n } from "@/lib/i18n";
+import { withBase } from "@/lib/router";
 import { LinkError } from "./pairingUrl";
 import { deleteSecret, peekSecret, setSecret } from "./secrets";
 
@@ -176,13 +177,21 @@ export function readBrowserDaemonLink(
 }
 
 /**
+ * Starts the page again on the inbox, keeping its other parameters: every
+ * connection then starts on the daemon just saved.
+ */
+function restartOnInbox(): void {
+  window.location.replace(`${withBase("/")}${window.location.search}`);
+}
+
+/**
  * The person said yes to a daemon offer: saves the daemon and its token as
- * this browser's own, then reloads so every connection starts on it. The
- * address bar already holds neither value.
+ * this browser's own, then starts the page again on it. The address bar
+ * already holds neither value.
  */
 export async function acceptDaemonLink(
   offer: DaemonLinkOffer,
-  reload: () => void = () => window.location.reload(),
+  reload: () => void = restartOnInbox,
 ): Promise<void> {
   if (offer.token === null) await deleteSecret(TOKEN_KEY);
   else await setSecret(TOKEN_KEY, offer.token);

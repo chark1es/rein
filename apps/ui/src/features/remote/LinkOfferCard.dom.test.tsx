@@ -4,7 +4,15 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ensureNamespaces } from "@/lib/i18n";
 
-const hand = vi.hoisted(() => ({ applyAddInput: vi.fn(async (_input: unknown) => undefined) }));
+const hand = vi.hoisted(() => ({
+  applyAddInput: vi.fn(async (_input: unknown) => undefined),
+  acceptDaemonLink: vi.fn(async (_offer: unknown) => undefined),
+}));
+
+vi.mock("@/lib/platform/daemonLink", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/platform/daemonLink")>();
+  return { ...actual, acceptDaemonLink: hand.acceptDaemonLink };
+});
 
 vi.mock("./addComputer", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./addComputer")>();
@@ -12,6 +20,7 @@ vi.mock("./addComputer", async (importOriginal) => {
 });
 
 import "@/lib/i18n";
+import type { DaemonLinkOffer } from "@/lib/platform/daemonLink";
 import {
   currentLinkOffer,
   type DirectLinkOffer,
@@ -192,5 +201,60 @@ describe("a pairing link waiting for a yes (ADR-230)", () => {
       title: "Couldn't use that link",
       description: "This pairing link is incomplete.",
     });
+  });
+});
+
+describe("a browser tab's `?daemon=` / `?token=` link waiting for a yes (ADR-230)", () => {
+  // Built at run time: secret-shaped values are never literals.
+  const token = ["token", "from", "a", "page"].join("-");
+  const DAEMON: DaemonLinkOffer = {
+    kind: "daemon",
+    raw: "daemon:ws://evil.example:47800/ws#token",
+    daemon: "ws://evil.example:47800/ws",
+    host: "evil.example:47800",
+    token,
+    tokenOnly: false,
+    current: "127.0.0.1:47800",
+    plaintextRemote: true,
+  };
+
+  it("names the daemon in full, warns about plain ws:// and never shows the token", async () => {
+    const { container } = render(<LinkOfferCard />);
+    offer(DAEMON);
+    expect(
+      screen.getByRole("heading", { name: "Connect to the daemon at evil.example:47800?" }),
+    ).toBeTruthy();
+    expect(screen.getByText("ws://evil.example:47800/ws")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toMatch(/not encrypted/);
+    expect(screen.getByText(/This browser uses 127\.0\.0\.1:47800 now/)).toBeTruthy();
+    expect(container.innerHTML).not.toContain(token);
+    expect(hand.acceptDaemonLink).not.toHaveBeenCalled();
+
+    const connect = screen.getByRole("button", { name: "Connect" });
+    await act(async () => {
+      fireEvent.click(connect);
+      fireEvent.click(connect);
+    });
+    expect(hand.acceptDaemonLink).toHaveBeenCalledOnce();
+    expect(hand.acceptDaemonLink).toHaveBeenCalledWith(DAEMON);
+    expect(hand.applyAddInput).not.toHaveBeenCalled();
+  });
+
+  it("asks about a new token for the daemon in use, with no warning over loopback", () => {
+    render(<LinkOfferCard />);
+    offer({
+      ...DAEMON,
+      daemon: "ws://127.0.0.1:47800/ws",
+      host: "127.0.0.1:47800",
+      tokenOnly: true,
+      plaintextRemote: false,
+    });
+    expect(
+      screen.getByRole("heading", { name: "Use a new access token for 127.0.0.1:47800?" }),
+    ).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    act(() => fireEvent.click(screen.getByRole("button", { name: "Don't connect" })));
+    expect(currentLinkOffer()).toBeNull();
+    expect(hand.acceptDaemonLink).not.toHaveBeenCalled();
   });
 });

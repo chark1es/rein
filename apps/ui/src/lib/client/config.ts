@@ -105,7 +105,7 @@ export function readBootConfig(): BootConfig {
   // `?daemon=`, nor the token another page saved. Any other browser tab
   // never takes them from the address bar either: anything can link there,
   // so they are only offered, and the daemon is the one the person said yes
-  // to (ADR-232). Only the desktop and phone shells, which write their own
+  // to (ADR-230). Only the desktop and phone shells, which write their own
   // boot URL (ADR-220), read them from it.
   const hosted = isHostedWeb();
   const shellAddress = !hosted && addressBarIsTrusted();
@@ -151,7 +151,7 @@ export function readBootConfig(): BootConfig {
  * The plaintext daemon this page dials and its token: none in the hosted web
  * app (ADR-098); the shell's own boot URL in the desktop and phone shells
  * (ADR-220); in any other browser tab the daemon the person said yes to, or
- * the default, never the address bar (ADR-232). A null `daemonUrl` means
+ * the default, never the address bar (ADR-230). A null `daemonUrl` means
  * the default.
  */
 function localDaemon(

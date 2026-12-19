@@ -90,6 +90,17 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A `?daemon=` / `?token=` link no longer chooses a browser tab's daemon behind your back.** In
+  a browser tab running rein's UI outside the apps (`vite dev` or `vite preview`, a self-hosted
+  copy), a link
+  with `?daemon=` and `?token=` used to replace your saved token and dial the link's daemon in
+  plain text, and kept doing so on every reload, so a crafted link could send your prompts to
+  someone else's computer. Now both values leave the address bar at once and nothing is saved:
+  Add a computer asks first, naming the daemon's full address and warning when it is unencrypted
+  `ws://` off this computer, and only **Connect** saves it. A link that changes nothing asks
+  nothing, your saved token is never sent to another daemon, and a link that names a value twice
+  or an address with a user name in it is refused. The desktop and phone apps' own start-up
+  address keeps working with no prompt (ADR-230).
 - **A browser link with `?pair=` no longer pairs by itself.** Opening the page your computer
   serves, or the web app at `/app/`, with a `?pair=` link used to store that pairing and connect to
   it. Any web page could link there with a pairing for its own computer. Now it opens Add a

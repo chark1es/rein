@@ -132,7 +132,7 @@ let bootPairing: string | null = null;
 /**
  * The `?daemon=` and `?token=` values a browser tab was opened with, taken
  * off the address bar and never stored here: `preparePlatform` measures them
- * against what the tab uses and only offers a change (ADR-232).
+ * against what the tab uses and only offers a change (ADR-230).
  */
 let bootDaemonLink: BootDaemonLink | null = null;
 
@@ -154,7 +154,7 @@ export function secretShell(): SecretShell {
  * Whether this page's own address may choose its daemon: true in the desktop
  * and phone shells, whose boot URL the shell itself writes (ADR-220) on an
  * origin no outside page can open. False in a browser tab, which anything
- * can link to: there `?daemon=` and `?token=` are only offered (ADR-232).
+ * can link to: there `?daemon=` and `?token=` are only offered (ADR-230).
  */
 export function addressBarIsTrusted(): boolean {
   return secretShell() !== "web";
@@ -368,7 +368,7 @@ export function takeBootPairing(): string | null {
  * Boot stripped both from the address bar and stored neither: any page can
  * link here with its own daemon. The caller measures them against what the
  * tab uses (`readBrowserDaemonLink`) and offers a change; only the person's
- * yes stores it (ADR-232). Always null in the desktop and phone shells and
+ * yes stores it (ADR-230). Always null in the desktop and phone shells and
  * the hosted web app.
  */
 export function takeBootDaemonLink(): BootDaemonLink | null {
@@ -455,7 +455,7 @@ const SPLIT_PAIRING_FIELDS = ["e", "a", "d", "p", "l", "c", "m", "k"] as const;
  * - In a browser tab anything can link here, so neither is stored or kept:
  *   both are held in memory for `preparePlatform`, which offers a change on
  *   Add a computer and stores nothing before the person's yes
- *   (`takeBootDaemonLink`, ADR-232). A `?pair=` in the same link wins: a
+ *   (`takeBootDaemonLink`, ADR-230). A `?pair=` in the same link wins: a
  *   pairing link carries no daemon token, so the two are never offered
  *   together.
  * - The hosted web app (ADR-098) drops both unread.
@@ -472,7 +472,7 @@ async function ingestBootSecrets(): Promise<void> {
     if (!addressBarIsTrusted()) {
       // A browser tab: the address bar never chooses the daemon. Every
       // value is taken off it (duplicates too); the hosted web app drops
-      // them unread (ADR-098), any other tab only offers them (ADR-232).
+      // them unread (ADR-098), any other tab only offers them (ADR-230).
       const daemons = url.searchParams.getAll("daemon");
       const tokens = url.searchParams.getAll("token");
       if (daemons.length > 0 || tokens.length > 0) {

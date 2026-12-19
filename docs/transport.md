@@ -903,7 +903,16 @@ there with a pairing for its own daemon, so the page opens Add a computer with
 the same card as a tapped link and stores nothing until you choose **Connect**
 (ADR-230). A value that is not a whole direct pairing link makes no card and
 the page says why. `?relay=<host:port>` adds a standby relay path.
-`?daemon=` alone keeps the old plaintext loopback behavior.
+
+**`?daemon=` and `?token=`** (the plaintext loopback bootstrap) are read from the address bar only
+by the desktop and phone shells, which write their own start-up URL (ADR-220). A browser tab that
+runs this UI (`vite dev`, `vite preview`, a self-hosted copy) takes both off the address bar and
+saves neither: any page can link there with its own daemon. It dials the daemon you said yes to,
+or the default `ws://127.0.0.1:47800/ws` with the saved token. A link that changes nothing is
+simply dropped; any other opens Add a computer with a card that names the daemon's full address
+and warns about plain `ws://` off this computer, and only **Connect** saves it (ADR-230). Your
+saved token is never sent to a different daemon. A link with a parameter twice, or an address
+with a user name, password or fragment, is refused.
 
 **The hosted web app** (ADR-098) is this client served by a relay at `/app/`. It signs in only to
 that relay, has no loopback daemon, and reaches computers only through rein-connect: the relay
