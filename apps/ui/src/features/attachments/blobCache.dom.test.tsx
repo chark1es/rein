@@ -1,0 +1,215 @@
+// @vitest-environment jsdom
+
+import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ReinClient } from "@/lib/client/client";
+import { ensureNamespaces } from "@/lib/i18n";
+import {
+  blobCacheStats,
+  cachedBlob,
+  clearBlobCache,
+  setBlobCacheBudgetForTests,
+} from "./blobCache";
+import { BinaryKind, encodeFrame } from "./frames";
+import { useBlobUrl } from "./use-blob";
+
+await ensureNamespaces(["thread"]);
+
+URL.createObjectURL = vi.fn(() => `blob:${Math.random()}`);
+URL.revokeObjectURL = vi.fn();
+
+/**
+ * A daemon that answers `get_blob` and streams each blob when the test says:
+ * `send(streamId, bytes)` pushes one chunk.
+ */
+function fakeDaemon() {
+  const listeners = new Set<(data: ArrayBuffer) => void>();
+  const asked: { id: string; thumbnail: boolean; stream: number; size: number }[] = [];
+  let nextStream = 0;
+  const client = {
+    onBinary: (listener: (data: ArrayBuffer) => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    request: vi.fn(async (request: { type: string; id: string; thumbnail: boolean }) => {
+      nextStream += 1;
+      const size = sizes.get(request.id) ?? 4;
+      asked.push({ id: request.id, thumbnail: request.thumbnail, stream: nextStream, size });
+      return {
+        type: "blob",
+        download: {
+          id: request.id,
+          name: "photo.png",
+          mime: "image/png",
+          size,
+          offset: 0,
+          stream_id: nextStream,
+          thumbnail: request.thumbnail,
+        },
+      };
+    }),
+  };
+  const sizes = new Map<string, number>();
+  const send = (stream: number, bytes: Uint8Array) => {
+    const frame = encodeFrame(BinaryKind.BlobChunk, stream, 0, bytes);
+    for (const listener of listeners) listener(frame.slice().buffer);
+  };
+  /** Streams every asked blob in full. */
+  const finishAll = () => {
+    for (const ask of asked.splice(0)) send(ask.stream, new Uint8Array(ask.size).fill(7));
+  };
+  return { client: client as unknown as ReinClient, asked, send, sizes, finishAll, raw: client };
+}
+
+let daemon = fakeDaemon();
+
+vi.mock("@/lib/store/appStore", () => ({ getClient: () => daemon.client }));
+
+beforeEach(() => {
+  daemon = fakeDaemon();
+  clearBlobCache();
+  setBlobCacheBudgetForTests(null);
+});
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+function Image({ id, enabled = true }: { id: string; enabled?: boolean }) {
+  const { url, loading } = useBlobUrl(id, { enabled });
+  return <span data-testid={`image-${id}`}>{loading ? "loading" : url ? "shown" : "none"}</span>;
+}
+
+function requests(): number {
+  return daemon.raw.request.mock.calls.length;
+}
+
+describe("useBlobUrl with the session cache", () => {
+  it("downloads an image once, however often it mounts again", async () => {
+    const first = render(<Image id="a" />);
+    await waitFor(() => expect(daemon.asked).toHaveLength(1));
+    act(() => daemon.finishAll());
+    await waitFor(() => expect(first.getByTestId("image-a").textContent).toBe("shown"));
+    first.unmount();
+
+    // Scrolled back into view: shown at once, nothing asked.
+    const again = render(<Image id="a" />);
+    expect(again.getByTestId("image-a").textContent).toBe("shown");
+    expect(requests()).toBe(1);
+  });
+
+  it("shares one download between two images of the same blob", async () => {
+    const view = render(
+      <>
+        <Image id="b" />
+        <Image id="b" />
+      </>,
+    );
+    await waitFor(() => expect(daemon.asked).toHaveLength(1));
+    act(() => daemon.finishAll());
+    await waitFor(() => expect(view.getAllByText("shown")).toHaveLength(2));
+    expect(requests()).toBe(1);
+  });
+
+  it("asks nothing when a cached image is turned back on", async () => {
+    const view = render(<Image id="c" />);
+    await waitFor(() => expect(daemon.asked).toHaveLength(1));
+    act(() => daemon.finishAll());
+    await waitFor(() => expect(view.getByTestId("image-c").textContent).toBe("shown"));
+    view.rerender(<Image id="c" enabled={false} />);
+    view.rerender(<Image id="c" enabled />);
+    expect(view.getByTestId("image-c").textContent).toBe("shown");
+    expect(requests()).toBe(1);
+  });
+
+  it("stops the download of an image that leaves before its bytes come", async () => {
+    const view = render(<Image id="d" />);
+    await waitFor(() => expect(daemon.asked).toHaveLength(1));
+    expect(blobCacheStats().inFlight).toBe(1);
+    view.unmount();
+    expect(blobCacheStats().inFlight).toBe(0);
+    // Its chunks arriving later are dropped, and nothing is kept.
+    act(() => daemon.finishAll());
+    await Promise.resolve();
+    expect(blobCacheStats().entries).toBe(0);
+  });
+});
+
+describe("cachedBlob", () => {
+  it("lets go of the least recently used blobs past its byte budget", async () => {
+    setBlobCacheBudgetForTests(10);
+    daemon.sizes.set("one", 4);
+    daemon.sizes.set("two", 4);
+    daemon.sizes.set("three", 4);
+    for (const id of ["one", "two"]) {
+      const loading = cachedBlob(daemon.client, id);
+      await waitFor(() => expect(daemon.asked).toHaveLength(1));
+      daemon.finishAll();
+      await loading;
+    }
+    // "one" was used again: "two" is now the oldest.
+    await cachedBlob(daemon.client, "one");
+    const third = cachedBlob(daemon.client, "three");
+    await waitFor(() => expect(daemon.asked).toHaveLength(1));
+    daemon.finishAll();
+    await third;
+
+    expect(blobCacheStats()).toMatchObject({ entries: 2, bytes: 8 });
+    const before = requests();
+    await cachedBlob(daemon.client, "one");
+    expect(requests()).toBe(before);
+    const two = cachedBlob(daemon.client, "two");
+    await waitFor(() => expect(requests()).toBe(before + 1));
+    daemon.finishAll();
+    await two;
+  });
+
+  it("keeps a thumbnail and the full image apart", async () => {
+    const thumb = cachedBlob(daemon.client, "e", { thumbnail: true });
+    await waitFor(() => expect(daemon.asked).toHaveLength(1));
+    daemon.finishAll();
+    await thumb;
+    const full = cachedBlob(daemon.client, "e");
+    await waitFor(() => expect(daemon.asked).toHaveLength(1));
+    expect(daemon.asked[0]?.thumbnail).toBe(false);
+    daemon.finishAll();
+    await full;
+  });
+});
+
+describe("a slow download", () => {
+  it("keeps going while chunks keep coming, and stalls only after a quiet spell", async () => {
+    vi.useFakeTimers();
+    daemon.sizes.set("big", 3);
+    const loading = cachedBlob(daemon.client, "big");
+    let settled: string | null = null;
+    loading.then(
+      () => {
+        settled = "done";
+      },
+      () => {
+        settled = "failed";
+      },
+    );
+    await vi.waitFor(() => expect(daemon.asked).toHaveLength(1));
+    const stream = daemon.asked[0]?.stream ?? 0;
+    // Three chunks 25 s apart: 75 s in all, past any 30 s total limit.
+    for (let chunk = 0; chunk < 2; chunk += 1) {
+      await vi.advanceTimersByTimeAsync(25_000);
+      daemon.send(stream, new Uint8Array([chunk]));
+    }
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(settled).toBeNull();
+    daemon.send(stream, new Uint8Array([2]));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toBe("done");
+
+    // A download that goes quiet for the idle limit stalls.
+    daemon.sizes.set("quiet", 3);
+    const quiet = cachedBlob(daemon.client, "quiet");
+    const failed = expect(quiet).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(31_000);
+    await failed;
+  });
+});

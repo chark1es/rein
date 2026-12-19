@@ -6,7 +6,7 @@ import { toProtoError } from "@/lib/client/errors";
 import { i18n } from "@/lib/i18n";
 import { getClient } from "@/lib/store/appStore";
 
-import { blobObjectUrl } from "./download";
+import { cachedBlob, peekBlob } from "./blobCache";
 
 /**
  * Blobs the daemon said have no thumbnail. Remembered for the session so a
@@ -29,7 +29,13 @@ export function rememberNoThumbnail(id: AttachmentId): void {
   }
 }
 
-/** Resolves a content address to an object URL, revoked on unmount. */
+/**
+ * Resolves a content address to an object URL, revoked on unmount. The bytes
+ * come from the session's cache when it has them (`blobCache.ts`), so an
+ * image shown again is not downloaded again; a viewer that unmounts before
+ * its download finished stops waiting, and the download stops once nobody
+ * waits for it.
+ */
 export function useBlobUrl(
   id: AttachmentId,
   options: {
@@ -61,17 +67,25 @@ export function useBlobUrl(
       setState({ url: null, loading: false, error: i18n.t("thread:attachments.loadFailed") });
       return;
     }
+    const source = client ?? getClient();
+    // Already here: shown at once, even while the computer is unreachable.
+    const kept = peekBlob(source, id, thumbnail);
+    if (kept) {
+      url = URL.createObjectURL(kept);
+      setState({ url, loading: false, error: null });
+      return () => {
+        if (url) URL.revokeObjectURL(url);
+      };
+    }
     setState({ url: null, loading: true, error: null });
     if (!enabled) return;
 
-    blobObjectUrl(client ?? getClient(), id, thumbnail)
-      .then((next) => {
-        if (disposed) {
-          URL.revokeObjectURL(next);
-          return;
-        }
-        url = next;
-        setState({ url: next, loading: false, error: null });
+    const controller = new AbortController();
+    cachedBlob(source, id, { thumbnail, signal: controller.signal })
+      .then((blob) => {
+        if (disposed) return;
+        url = URL.createObjectURL(blob);
+        setState({ url, loading: false, error: null });
       })
       .catch((error: unknown) => {
         // The daemon has no thumbnail for it (or no longer has the blob):
@@ -87,6 +101,8 @@ export function useBlobUrl(
 
     return () => {
       disposed = true;
+      // Scrolled away or closed before the bytes came: stop waiting.
+      controller.abort();
       if (url) URL.revokeObjectURL(url);
     };
   }, [id, thumbnail, enabled, client]);

@@ -7,6 +7,7 @@
  */
 
 import { useSyncExternalStore } from "react";
+import { clearBlobCache } from "@/features/attachments/blobCache";
 import {
   DEMO_CONNECT_URL,
   enterDemoMode,
@@ -2115,6 +2116,8 @@ function endLocalSession(): void {
   // Saved threads belong to the account: none stay readable after leaving it,
   // whether by signing out or by deleting the account (ADR-094).
   void forgetSavedThreads();
+  // Images downloaded for the account go with it too.
+  clearBlobCache();
   forgetMachineSessions(knownMachineIds());
   resetConnectSession();
   clearActiveRemote();
