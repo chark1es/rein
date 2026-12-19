@@ -2286,6 +2286,8 @@ async fn a_persons_stop_on_the_parent_drops_its_childrens_wakes() {
     }
 
     daemon.manager.interrupt(&parent).await.expect("stop");
+    // The fake ends its held turn once let go; the Stop is already recorded.
+    parent_gate.release();
     until_idle(&daemon, &parent).await;
     child_gate.release();
     let view = daemon
@@ -2302,7 +2304,6 @@ async fn a_persons_stop_on_the_parent_drops_its_childrens_wakes() {
 
     // The person writes again: later news reaches the parent as usual, and
     // the dropped wake stays dropped.
-    parent_gate.release();
     daemon
         .manager
         .send_message(&parent, "carry on".into(), Vec::new())

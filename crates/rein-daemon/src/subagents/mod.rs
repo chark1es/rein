@@ -3161,11 +3161,20 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         idle().await;
+        // The wake turn ran at the grant's ceiling: on a fresh session started
+        // there, or by a switch on the live one, and never at Full Access.
         let during: Vec<_> = settings.get().into_iter().skip(before).collect();
+        let modes: Vec<rein_protocol::RuntimeMode> = during
+            .iter()
+            .filter_map(|change| match change {
+                rein_harness::SettingChange::Started { runtime_mode, .. } => Some(*runtime_mode),
+                rein_harness::SettingChange::Mode(mode) => Some(*mode),
+                _ => None,
+            })
+            .collect();
         assert!(
-            during.contains(&rein_harness::SettingChange::Mode(
-                rein_protocol::RuntimeMode::ApprovalRequired
-            )),
+            modes.contains(&rein_protocol::RuntimeMode::ApprovalRequired)
+                && !modes.contains(&rein_protocol::RuntimeMode::FullAccess),
             "the wake turn was held to the grant's ceiling: {during:?}"
         );
 
