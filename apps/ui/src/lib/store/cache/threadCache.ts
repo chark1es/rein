@@ -289,13 +289,18 @@ function savedTurnSized(turn: StreamTurn): { turn: StreamTurn; bytes: number } {
   return saved;
 }
 
-/** Each summary as saved, by identity: only rows that changed are redacted again. */
-const savedSummaries = new WeakMap<ThreadSummary, ThreadSummary>();
+/**
+ * Each summary as saved, with its JSON size, by identity: only rows that
+ * changed are redacted and encoded again, so a save after one summary moved
+ * encodes that one summary (t3code #19915), not the whole list.
+ */
+const savedSummaries = new WeakMap<ThreadSummary, { summary: ThreadSummary; bytes: number }>();
 
-function savedSummaryOnce(summary: ThreadSummary): ThreadSummary {
+function savedSummarySized(summary: ThreadSummary): { summary: ThreadSummary; bytes: number } {
   let saved = savedSummaries.get(summary);
   if (!saved) {
-    saved = savedSummary(summary);
+    const redacted = savedSummary(summary);
+    saved = { summary: redacted, bytes: jsonBytes(redacted) };
     savedSummaries.set(summary, saved);
   }
   return saved;
@@ -480,7 +485,7 @@ export class ThreadCache {
       // Checked when the write runs, not when it was asked for: a forget
       // queued in between wins.
       if (!stillWanted()) return;
-      const list = this.listWithin(snapshot);
+      const { list, bytes: listBytes } = this.listWithin(snapshot);
       const existing = await this.backend.get<HostRow>("hosts", snapshot.hostKey);
       const now = this.now();
       await this.backend.put("lists", list);
@@ -491,7 +496,7 @@ export class ThreadCache {
         savedAt: now,
         usedAt: now,
         cursor: snapshot.cursor,
-        listBytes: jsonBytes(list),
+        listBytes,
         logs: existing?.logs ?? {},
       } satisfies HostRow);
       if (target) {
@@ -564,38 +569,44 @@ export class ThreadCache {
 
   /**
    * The list as saved: the most recently active summaries, at most
-   * `listThreads` of them and within `listBytes`, with their sequences.
+   * `listThreads` of them and within `listBytes`, with their sequences, and
+   * its JSON size. The size is the frame's plus each summary's remembered
+   * size: the list itself is never stringified.
    */
-  private listWithin(snapshot: HostSnapshot): ListRow {
-    let threads = newestThreads(snapshot.threads, this.limits.listThreads).map(savedSummaryOnce);
-    const build = (kept: ThreadSummary[]): ListRow => {
-      const ids = new Set(kept.map((thread) => thread.thread_id));
+  private listWithin(snapshot: HostSnapshot): { list: ListRow; bytes: number } {
+    let sized = newestThreads(snapshot.threads, this.limits.listThreads).map(savedSummarySized);
+    // How each host was reached and how fast says nothing offline.
+    const hosts = snapshot.hosts.map((host) => ({ ...host, latency_ms: null, path: null }));
+    const build = (kept: typeof sized): { list: ListRow; bytes: number } => {
+      const ids = new Set(kept.map((entry) => entry.summary.thread_id));
       const threadSeqs: Record<ThreadId, number> = {};
       for (const [id, seq] of Object.entries(snapshot.threadSeqs)) {
         if (ids.has(id)) threadSeqs[id] = seq;
       }
-      return {
+      const frame: ListRow = {
         key: snapshot.hostKey,
-        threads: kept,
+        threads: [],
         threadSeqs,
-        // How each host was reached and how fast says nothing offline.
-        hosts: snapshot.hosts.map((host) => ({ ...host, latency_ms: null, path: null })),
+        hosts,
         localHostId: snapshot.localHostId,
       };
+      // JSON joins array items with commas: an empty list's frame, each
+      // summary, and one comma between each two.
+      let bytes = jsonBytes(frame) + Math.max(0, kept.length - 1);
+      for (const entry of kept) bytes += entry.bytes;
+      return { list: { ...frame, threads: kept.map((entry) => entry.summary) }, bytes };
     };
-    let list = build(threads);
-    let bytes = jsonBytes(list);
-    while (bytes > this.limits.listBytes && threads.length > 0) {
+    let built = build(sized);
+    while (built.bytes > this.limits.listBytes && sized.length > 0) {
       // Shrink in proportion to the overshoot, at least one summary a pass.
       const keep = Math.min(
-        threads.length - 1,
-        Math.floor((threads.length * this.limits.listBytes) / bytes),
+        sized.length - 1,
+        Math.floor((sized.length * this.limits.listBytes) / built.bytes),
       );
-      threads = threads.slice(0, Math.max(0, keep));
-      list = build(threads);
-      bytes = jsonBytes(list);
+      sized = sized.slice(0, Math.max(0, keep));
+      built = build(sized);
     }
-    return list;
+    return built;
   }
 
   /** Forgets one host and every target that points at it. */

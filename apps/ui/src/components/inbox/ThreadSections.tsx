@@ -1,9 +1,9 @@
 import { ArrowDownIcon, ArrowUpIcon, ChevronDownIcon } from "lucide-react";
-import { Fragment, type ReactNode, useEffect, useMemo, useRef } from "react";
+import { Fragment, memo, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ThreadGroupBlock } from "@/components/inbox/ThreadGroupBlock";
-import { type RowDrag, ThreadRow } from "@/components/inbox/ThreadRow";
+import { type RowDragActions, ThreadRow } from "@/components/inbox/ThreadRow";
 import { type DragView, type SweepView, useThreadDrag } from "@/components/inbox/useThreadDrag";
 import { settleManyAndAdvance } from "@/features/threads/flow";
 import {
@@ -30,8 +30,6 @@ import {
   shelfRows,
 } from "@/lib/inbox";
 import {
-  openThread,
-  prefetchThread,
   runBulkThreadAction,
   summaryOf,
   threadArrangeSupported,
@@ -60,6 +58,19 @@ export function threadProject(thread: ThreadSummary, names?: Map<string, string>
 
 type Variant = "side" | "phone";
 
+/**
+ * A run of rows' part in a drag: its section, the list's shared handlers and
+ * what the drag shows now. Each row reads its own part from it.
+ */
+export type SectionDrag = {
+  section: ThreadSection;
+  actions: RowDragActions;
+  /** The lifted row and what dropping it would do; null while nothing is dragged. */
+  view: { key: string; verb: DragView["verb"]; also: DragView["also"] } | null;
+  /** The rows a range action is sweeping over. */
+  swept: ReadonlySet<string> | null;
+};
+
 type RowsProps = {
   threads: ThreadSummary[];
   hosts: Record<string, HostSummary>;
@@ -75,12 +86,49 @@ type RowsProps = {
    */
   folderName?: string | null;
   className?: string;
-  /** Each row's part in a drag, in the desktop sidebar's one list. */
-  drag?: (thread: ThreadSummary) => RowDrag;
+  /** The rows' part in a drag, in the desktop sidebar's one list. */
+  drag?: SectionDrag;
 };
 
-/** One run of thread rows. */
-export function ThreadRows({
+/** The same rows in the same order: a list rebuilt around one changed row still is. */
+function sameRows(a: readonly ThreadSummary[], b: readonly ThreadSummary[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index += 1) if (a[index] !== b[index]) return false;
+  return true;
+}
+
+function sameSectionDrag(a: SectionDrag | undefined, b: SectionDrag | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.section === b.section &&
+    a.actions === b.actions &&
+    a.swept === b.swept &&
+    (a.view?.key ?? null) === (b.view?.key ?? null) &&
+    (a.view?.verb ?? null) === (b.view?.verb ?? null) &&
+    (a.view?.also ?? null) === (b.view?.also ?? null)
+  );
+}
+
+function sameRowsProps(prev: RowsProps, next: RowsProps): boolean {
+  const keys = new Set([...Object.keys(prev), ...Object.keys(next)]) as Set<keyof RowsProps>;
+  for (const key of keys) {
+    if (key === "threads" || key === "drag") continue;
+    if (!Object.is(prev[key], next[key])) return false;
+  }
+  return sameRows(prev.threads, next.threads) && sameSectionDrag(prev.drag, next.drag);
+}
+
+/**
+ * One run of thread rows. Memoised by its rows' identities (ADR-114): the
+ * sections are rebuilt whenever any thread changes, but a run whose rows are
+ * the same objects draws nothing, and in a run that changed only the changed
+ * rows redraw (`ThreadRow` is memoised too).
+ */
+export const ThreadRows = memo(ThreadRowsView, sameRowsProps);
+
+function ThreadRowsView({
   threads,
   hosts,
   selectedId,
@@ -115,9 +163,18 @@ export function ThreadRows({
                 : threadProject(thread, projectNames)
           }
           showHost={showHost}
-          onOpen={() => openThread(thread.thread_id)}
-          onIntent={() => prefetchThread(thread.thread_id)}
-          {...(drag ? { drag: drag(thread) } : {})}
+          {...(drag
+            ? {
+                drag: {
+                  section: drag.section,
+                  actions: drag.actions,
+                  lifted: drag.view?.key === thread.thread_id,
+                  verb: drag.view?.key === thread.thread_id ? drag.view.verb : null,
+                  alsoVerb: drag.view?.key === thread.thread_id ? drag.view.also : null,
+                  swept: drag.swept?.has(thread.thread_id) ?? false,
+                },
+              }
+            : {})}
         />
       ))}
     </div>
@@ -209,7 +266,13 @@ function DragBoundary({ view }: { view: DragView }) {
  * (`useThreadDrag`). Grouping by project turns that off, as in T3, and so
  * does a search or filter, or a daemon older than ADR-056.
  */
-export function ThreadSections({
+/**
+ * Memoised: the sidebar redraws for its own reasons (the connection, the
+ * layout) and the list draws nothing then unless what it lists changed.
+ */
+export const ThreadSections = memo(ThreadSectionsView);
+
+function ThreadSectionsView({
   variant,
   parts,
   hosts,
@@ -338,17 +401,24 @@ export function ThreadSections({
   });
   const view = drag.view;
   const sweep: SweepView | null = drag.sweep;
-  const rowDrag =
-    (section: ThreadSection) =>
-    (thread: ThreadSummary): RowDrag => ({
-      section,
+  // The drag's handlers are rebuilt every render; the rows get one object
+  // that calls the latest ones, so a memoised row is not redrawn for them.
+  const latestDrag = useRef(drag);
+  useLayoutEffect(() => {
+    latestDrag.current = drag;
+  });
+  const actions = useMemo<RowDragActions>(
+    () => ({
       ...(anyDrag
-        ? { onPointerDown: (event) => drag.onRowPointerDown(event, thread, section) }
+        ? {
+            onPointerDown: (event, thread, section) =>
+              latestDrag.current.onRowPointerDown(event, thread, section),
+          }
         : {}),
       ...(sweepEnabled
         ? {
-            onSweepPointerDown: (event, action) =>
-              drag.onSweepPointerDown(event, thread, section, action, (key) => {
+            onSweepPointerDown: (event, thread, section, action) =>
+              latestDrag.current.onSweepPointerDown(event, thread, section, action, (key) => {
                 // Another computer's row is read on that computer, by that
                 // computer's own daemon version (ADR-115).
                 const other = summaryOf(key);
@@ -362,11 +432,20 @@ export function ThreadSections({
               }),
           }
         : {}),
-      lifted: view?.key === thread.thread_id,
-      verb: view?.key === thread.thread_id ? view.verb : null,
-      alsoVerb: view?.key === thread.thread_id ? view.also : null,
-      swept: sweep?.keys.has(thread.thread_id) ?? false,
-    });
+    }),
+    [anyDrag, sweepEnabled],
+  );
+  const dragView = useMemo(
+    () => (view ? { key: view.key, verb: view.verb, also: view.also } : null),
+    [view],
+  );
+  const swept = sweep?.keys ?? null;
+  const rowDrag = (section: ThreadSection): SectionDrag => ({
+    section,
+    actions,
+    view: dragView,
+    swept,
+  });
   const rows = (threads: ThreadSummary[], section: ThreadSection, className?: string) => (
     <ThreadRows
       threads={threads}

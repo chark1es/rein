@@ -34,10 +34,42 @@ export function tabTitle(count: number): string {
   return `(${count > 99 ? "99+" : count}) ${TAB_TITLE}`;
 }
 
+/** Counts worked out by {@link unreadCountOf}; for tests. */
+export const unreadCountStats = { counted: 0 };
+
+let lastUnread: {
+  threads: Record<string, ThreadSummary>;
+  count: number;
+  /** When the count can next change with the same threads: the first snooze to wake. */
+  until: number;
+} | null = null;
+
+/**
+ * {@link unreadCount} of a thread map, kept while the map is the same object
+ * and no snooze in it has woken. The tab title asks on every store update;
+ * the map changes only when a summary does, so most updates cost a lookup
+ * instead of a pass over every thread.
+ */
+export function unreadCountOf(threads: Record<string, ThreadSummary>, now: number): number {
+  if (lastUnread !== null && lastUnread.threads === threads && now < lastUnread.until) {
+    return lastUnread.count;
+  }
+  unreadCountStats.counted += 1;
+  const rows = Object.values(threads);
+  let until = Number.POSITIVE_INFINITY;
+  for (const thread of rows) {
+    const wake = thread.snoozed_until ? Date.parse(thread.snoozed_until) : Number.NaN;
+    if (wake > now && wake < until) until = wake;
+  }
+  const count = unreadCount(rows, now);
+  lastUnread = { threads, count, until };
+  return count;
+}
+
 /** Keeps `document.title` in step with the unread count, in a browser tab. */
 export function useUnreadTabTitle(): void {
   // Every connected computer's threads (ADR-115).
-  const count = useApp((state) => unreadCount(Object.values(everyThreadScoped(state)), Date.now()));
+  const count = useApp((state) => unreadCountOf(everyThreadScoped(state), Date.now()));
   useEffect(() => {
     if (typeof document === "undefined" || tauriInternals()) return;
     document.title = tabTitle(count);
