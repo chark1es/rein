@@ -67,9 +67,9 @@ a failed command. An interrupted program can leave partial output or lose unsave
   (`reind.service.d/50-rein-oom-policy.conf`), unless the unit's `[Service]` section sets an
   `OOMPolicy` itself. A drop-in overrides the unit file, so if you later want another policy,
   delete that drop-in when you set it (or set it in a drop-in that sorts after `50-`).
-  `reind service uninstall` removes the drop-in. The daemon stays in a separate control group. Rein respects
-  inherited quotas, sets `cpu.max` and `memory.max`, starts reclaim at 90% of each
-  memory budget and disables workload swap where supported. File cache can count.
+  `reind service uninstall` removes the drop-in. The daemon stays in a separate control
+  group. Rein respects inherited quotas, sets `cpu.max` and `memory.max`, starts reclaim
+  at 90% of each memory budget and disables workload swap where supported. File cache can count.
   A session restart kills its old workload group. The service manager cleans up the
   unit after a crash.
 - **macOS and Linux without delegation** use a best-effort fallback. Rein lowers

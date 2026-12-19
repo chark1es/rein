@@ -176,15 +176,15 @@ impl CpuCapacity {
     /// Read affinity and all enclosing quotas once for a load sample.
     #[cfg(target_os = "linux")]
     pub fn read() -> Option<Self> {
-        let status = fs::read_to_string("/proc/self/status").ok()?;
         let membership = fs::read_to_string("/proc/self/cgroup").ok()?;
-        let cpu = Self::read_in(Some(&status), &membership, Path::new(CGROUP_ROOT));
+        let cpu = Self::read_in(affinity(), &membership, Path::new(CGROUP_ROOT));
         cpu.complete.then_some(cpu)
     }
 
-    fn read_in(status: Option<&str>, membership: &str, root: &Path) -> Self {
+    /// `allowed` is the number of CPUs the daemon may run on (see
+    /// [`affinity`]); `None` means it could not be read.
+    fn read_in(allowed: Option<u64>, membership: &str, root: &Path) -> Self {
         let cgroup = cgroup_in(membership, root);
-        let allowed = status.and_then(allowed_cpus);
         let mut complete = allowed.is_some();
         let mut quota: Option<CpuQuota> = None;
         for dir in cgroup
@@ -274,16 +274,66 @@ fn v1_capacity(path: &str, root: &Path, affinity: u64) -> io::Result<u64> {
     fallback()
 }
 
-/// Count the bits in Linux's hexadecimal affinity mask. available_parallelism
-/// already floors the quota to whole CPUs, losing e.g. the half in 1.5.
-fn allowed_cpus(status: &str) -> Option<u64> {
+/// How many CPUs the daemon may run on. available_parallelism is not used
+/// because it floors a quota to whole CPUs, losing e.g. the half in 1.5.
+#[cfg(target_os = "linux")]
+fn affinity() -> Option<u64> {
+    let status = fs::read_to_string("/proc/self/status").ok();
+    let online = fs::read_to_string("/sys/devices/system/cpu/online").ok();
+    status
+        .zip(online)
+        .and_then(|(status, online)| allowed_cpus(&status, &online))
+        .or_else(scheduler_cpus)
+}
+
+/// The CPUs in the `Cpus_allowed` mask of `/proc/self/status` that are also
+/// in the kernel's `online` list. The mask alone is the raw affinity, which
+/// still holds possible CPUs that are offline: SMT siblings switched off, or
+/// a VM's hot-plug slots. It can be twice the real count. The kernel's own
+/// sched_getaffinity applies the same restriction.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn allowed_cpus(status: &str, online: &str) -> Option<u64> {
     let mask = status
         .lines()
         .find_map(|line| line.strip_prefix("Cpus_allowed:"))?;
-    let count = mask.trim().split(',').try_fold(0u64, |sum, word| {
-        Some(sum + u64::from(u32::from_str_radix(word, 16).ok()?.count_ones()))
-    })?;
+    // Comma-separated 32-bit words, the highest CPUs first.
+    let words = mask
+        .trim()
+        .split(',')
+        .rev()
+        .map(|word| u32::from_str_radix(word, 16).ok())
+        .collect::<Option<Vec<_>>>()?;
+    let bits = words.len() as u64 * 32;
+    let allowed = |cpu: u64| (words[(cpu / 32) as usize] >> (cpu % 32)) & 1 == 1;
+    let mut count = 0;
+    for range in online.trim().split(',') {
+        let (first, last) = match range.split_once('-') {
+            Some((first, last)) => (first.parse::<u64>().ok()?, last.parse::<u64>().ok()?),
+            None => (range.parse().ok()?, range.parse().ok()?),
+        };
+        if last < first {
+            return None;
+        }
+        count += (first..=last.min(bits.saturating_sub(1)))
+            .filter(|&cpu| allowed(cpu))
+            .count() as u64;
+    }
     (count > 0).then_some(count)
+}
+
+/// The scheduler's affinity count, when `/proc` or `/sys` cannot be read.
+/// Like [`allowed_cpus`] it leaves out offline CPUs.
+#[cfg(target_os = "linux")]
+fn scheduler_cpus() -> Option<u64> {
+    // SAFETY: a zeroed cpu_set_t is a valid empty set of the size passed.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return None;
+        }
+        let count = libc::CPU_COUNT(&set);
+        (count > 0).then_some(count as u64)
+    }
 }
 
 /// Memory assumed when the machine's cannot be read.
@@ -315,9 +365,9 @@ fn capacity_in(
     meminfo: Option<&str>,
     membership: &str,
     root: &Path,
-    status: Option<&str>,
+    allowed: Option<u64>,
 ) -> Probe {
-    let cpu = CpuCapacity::read_in(status, membership, root);
+    let cpu = CpuCapacity::read_in(allowed, membership, root);
     let cgroup = cgroup_in(membership, root);
     let mut bytes = meminfo.and_then(|meminfo| meminfo_field(meminfo, "MemTotal:"));
     let mut complete = bytes.is_some() && cpu.complete;
@@ -344,13 +394,12 @@ fn capacity_in(
 #[cfg(target_os = "linux")]
 fn probe() -> Probe {
     let meminfo = fs::read_to_string("/proc/meminfo").ok();
-    let status = fs::read_to_string("/proc/self/status").ok();
     let membership = fs::read_to_string("/proc/self/cgroup").ok();
     let mut probe = capacity_in(
         meminfo.as_deref(),
         membership.as_deref().unwrap_or_default(),
         Path::new(CGROUP_ROOT),
-        status.as_deref(),
+        affinity(),
     );
     probe.complete &= membership.is_some();
     probe
@@ -762,6 +811,8 @@ mod tests {
     const GIB: u64 = 1024 * super::super::MIB;
     const MEMBERSHIP: &str = "0::/unit/rein-control\n";
     const STATUS: &str = "Cpus_allowed:\t0000000f,000000f0\nCpus_allowed_list:\t4-7,32-35\n";
+    /// Eight CPUs, as [`affinity`] would report for [`STATUS`] with all online.
+    const EIGHT: Option<u64> = Some(8);
     const MEMINFO: &str = "MemTotal:       16777216 kB\nMemAvailable:    8388608 kB\n";
 
     #[test]
@@ -797,12 +848,10 @@ mod tests {
     fn the_tightest_cpu_quota_and_its_usage_are_read() {
         let (dir, unit, _) = fake_tree();
         let root = dir.path();
-        let read = |status| CpuCapacity::read_in(status, MEMBERSHIP, root);
-        assert_eq!(read(Some(STATUS)).quota, None);
-        assert_eq!(read(Some(STATUS)).millicores, 8000);
-        for status in [None, Some("Cpus_allowed: 0"), Some("Cpus_allowed: ???")] {
-            assert!(!read(status).complete);
-        }
+        let read = |allowed| CpuCapacity::read_in(allowed, MEMBERSHIP, root);
+        assert_eq!(read(EIGHT).quota, None);
+        assert_eq!(read(EIGHT).millicores, 8000);
+        assert!(!read(None).complete);
         fs::write(root.join("cpu.max"), "400000 100000\n").unwrap();
         fs::write(unit.join("cpu.max"), "150000 100000\n").unwrap();
         fs::write(
@@ -810,9 +859,9 @@ mod tests {
             "usage_usec 5150000\nuser_usec 4100000\n",
         )
         .unwrap();
-        let cpu = read(Some(STATUS));
+        let cpu = read(EIGHT);
         assert_eq!(cpu.millicores, 1500);
-        assert_eq!(read(Some("Cpus_allowed: 20")).millicores, 1000);
+        assert_eq!(read(Some(1)).millicores, 1000);
         let quota = cpu.quota.unwrap();
         assert_eq!(quota.millicores, 1500);
         assert_eq!(quota.usage_usec(), Some(5_150_000));
@@ -839,11 +888,11 @@ mod tests {
             ),
         ] {
             fs::write(parent.join("cpu.cfs_quota_us"), quota).unwrap();
-            let sample = CpuCapacity::read_in(Some(STATUS), membership, root);
+            let sample = CpuCapacity::read_in(EIGHT, membership, root);
             assert!(sample.complete);
             assert_eq!(sample.millicores, expected);
             assert_eq!(sample.quota, None); // No v2 usage counter.
-            let host = capacity_in(Some(MEMINFO), membership, root, Some(STATUS))
+            let host = capacity_in(Some(MEMINFO), membership, root, EIGHT)
                 .checked()
                 .unwrap();
             assert_eq!(host.cpu, expected);
@@ -857,22 +906,72 @@ mod tests {
         let unit = root.join("cpu,cpuacct/unit");
         fs::create_dir_all(&unit).unwrap();
         let membership = "4:cpu,cpuacct:/unit\n";
-        let read = |status| CpuCapacity::read_in(Some(status), membership, root);
+        let read = |allowed| CpuCapacity::read_in(Some(allowed), membership, root);
         fs::write(unit.join("cpu.cfs_quota_us"), "75000").unwrap();
         fs::write(unit.join("cpu.cfs_period_us"), "50000").unwrap();
-        assert_eq!(read("Cpus_allowed: 01").millicores, 1000);
-        assert_eq!(read(STATUS).millicores, 1500);
+        assert_eq!(read(1).millicores, 1000);
+        assert_eq!(read(8).millicores, 1500);
         assert_eq!(
-            CpuCapacity::read_in(Some(STATUS), "4:cpuacct:/unit\n", root).millicores,
+            CpuCapacity::read_in(EIGHT, "4:cpuacct:/unit\n", root).millicores,
             8000
         );
         fs::write(unit.join("cpu.cfs_period_us"), "0").unwrap();
-        assert!(!read(STATUS).complete);
+        assert!(!read(8).complete);
         assert!(
-            capacity_in(Some(MEMINFO), membership, root, Some(STATUS))
+            capacity_in(Some(MEMINFO), membership, root, EIGHT)
                 .checked()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn only_online_cpus_in_the_affinity_mask_count() {
+        let status = |mask: &str| format!("Name:\treind\nCpus_allowed:\t{mask}\n");
+        // SMT off on an 8-core, 16-thread machine: the inherited mask keeps
+        // all 16 possible CPUs, but only 0-7 are online.
+        assert_eq!(allowed_cpus(&status("ffff"), "0-7\n"), Some(8));
+        assert_eq!(allowed_cpus(&status("ffff"), "0-15\n"), Some(16));
+        // Hot-plug slots past the end of the mask, and holes in both.
+        assert_eq!(allowed_cpus(&status("ff"), "0-63\n"), Some(8));
+        assert_eq!(allowed_cpus(&status("f0f0"), "0-5,8,12-13\n"), Some(4));
+        assert_eq!(allowed_cpus(&status("1"), "0\n"), Some(1));
+        // Multi-word masks list the highest CPUs first.
+        assert_eq!(allowed_cpus(STATUS, "0-63\n"), Some(8));
+        assert_eq!(allowed_cpus(STATUS, "0-31\n"), Some(4));
+        assert_eq!(allowed_cpus(STATUS, "0-3,32-33\n"), Some(2));
+        // Nothing allowed and online, or text that cannot be read, is no count.
+        for (status, online) in [
+            (status("ff00"), "0-7\n"),
+            (status("???"), "0-7\n"),
+            (status(""), "0-7\n"),
+            (status("ff"), "\n"),
+            (status("ff"), "0-x\n"),
+            (status("ff"), "7-0\n"),
+            ("Name:\treind\n".to_owned(), "0-7\n"),
+        ] {
+            assert_eq!(allowed_cpus(&status, online), None, "{status:?} {online:?}");
+        }
+        // Budget and load sample both use the capped count: 8000, not 16000.
+        let dir = tempfile::tempdir().unwrap();
+        let allowed = allowed_cpus(&status("ffff"), "0-7\n");
+        let cpu = CpuCapacity::read_in(allowed, MEMBERSHIP, dir.path());
+        assert!(cpu.complete);
+        assert_eq!(cpu.millicores, 8000);
+        let host = capacity_in(Some(MEMINFO), MEMBERSHIP, dir.path(), allowed)
+            .checked()
+            .unwrap();
+        assert_eq!(host.cpu, 8000);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_online_masked_count_matches_the_scheduler() {
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let online = fs::read_to_string("/sys/devices/system/cpu/online").unwrap();
+        let counted = allowed_cpus(&status, &online);
+        assert!(counted.is_some());
+        assert_eq!(counted, scheduler_cpus());
+        assert_eq!(affinity(), counted);
     }
 
     /// A device and one live family, as cgroup folders under a temporary
@@ -1033,7 +1132,7 @@ mod tests {
     #[test]
     fn limits_follow_a_fractional_quota_increase() {
         let (dir, unit, _) = fake_tree();
-        let probe = || capacity_in(Some(MEMINFO), MEMBERSHIP, dir.path(), Some(STATUS)).checked();
+        let probe = || capacity_in(Some(MEMINFO), MEMBERSHIP, dir.path(), EIGHT).checked();
         fs::write(unit.join("cpu.max"), "100000 100000").unwrap();
         let host = probe().unwrap();
         assert_eq!(host.cpu, 1000);
@@ -1049,7 +1148,7 @@ mod tests {
     fn a_failed_probe_never_shrinks_the_limits() {
         let (dir, unit, control) = fake_tree();
         let root = dir.path();
-        let probe = |meminfo: Option<&str>| capacity_in(meminfo, MEMBERSHIP, root, Some(STATUS));
+        let probe = |meminfo: Option<&str>| capacity_in(meminfo, MEMBERSHIP, root, EIGHT);
         // Read in full: the host's memory, and no cgroup limit ("max").
         let host = probe(Some(MEMINFO)).checked().unwrap();
         assert_eq!(
