@@ -342,6 +342,8 @@ pub struct FakeHarness {
     steer_rejection: Option<String>,
     /// A test-only definite pre-write failure a steer reports.
     steer_not_sent: Option<String>,
+    /// A test-only receipt model: steers return pending (ADR-183).
+    steer_pending: bool,
     /// A test-only count of interrupts the session received.
     interrupt_count: Option<InterruptCount>,
     /// Cancels still due to fail with a transient error (the session stays
@@ -555,9 +557,18 @@ pub struct SteerCount {
     count: Arc<AtomicUsize>,
     notify: Arc<tokio::sync::Notify>,
     texts: Arc<std::sync::Mutex<Vec<String>>>,
+    ids: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl SteerCount {
+    /// The id the daemon tagged each steer with, in order (ADR-183).
+    pub fn ids(&self) -> Vec<String> {
+        self.ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     /// How many messages have been steered so far.
     pub fn get(&self) -> usize {
         self.count.load(Ordering::SeqCst)
@@ -1010,6 +1021,7 @@ impl Default for FakeHarness {
             steer_failure: None,
             steer_rejection: None,
             steer_not_sent: None,
+            steer_pending: false,
             write_gate: None,
             send_count: None,
             interrupt_count: None,
@@ -1348,6 +1360,15 @@ impl FakeHarness {
     /// so a queued message may safely stay queued.
     pub fn with_steer_rejection(mut self, message: impl Into<String>) -> Self {
         self.steer_rejection = Some(message.into());
+        self
+    }
+
+    /// Makes every steer return [`crate::SteerWrite::Pending`], the way
+    /// Claude Code and OpenCode answer only later (ADR-183). A test reports
+    /// the outcome with an injected [`HarnessEvent::SteerReceipt`] naming the
+    /// id from [`SteerCount::ids`].
+    pub fn with_pending_steers(mut self) -> Self {
+        self.steer_pending = true;
         self
     }
 
@@ -2430,7 +2451,7 @@ impl Harness for FakeHarness {
             sender: if dies_on_start.is_some() {
                 None
             } else {
-                Some(sender)
+                Some(Arc::new(sender))
             },
             receiver: Some(receiver),
             script: self.script.clone(),
@@ -2459,6 +2480,7 @@ impl Harness for FakeHarness {
             steer_failure: self.steer_failure.clone(),
             steer_rejection: self.steer_rejection.clone(),
             steer_not_sent: self.steer_not_sent.clone(),
+            steer_pending: self.steer_pending,
             interrupt_count: self.interrupt_count.clone(),
             interrupt_failures: self.interrupt_failures.clone(),
             interrupt_mode: self.interrupt_mode,
@@ -2520,7 +2542,7 @@ pub struct FakeSession {
     names_session: bool,
     /// The stream's producer. `None` (or dropped) ends the stream after the
     /// events already queued.
-    sender: Option<EventSink>,
+    sender: Option<Arc<EventSink>>,
     receiver: Option<BoxStream<'static, HarnessEvent>>,
     script: Option<Vec<HarnessEvent>>,
     session_scripts: Option<Arc<SessionScripts>>,
@@ -2563,6 +2585,8 @@ pub struct FakeSession {
     steer_rejection: Option<String>,
     /// A test-only definite pre-write failure a steer reports.
     steer_not_sent: Option<String>,
+    /// A test-only receipt model: steers return pending (ADR-183).
+    steer_pending: bool,
     /// A shared count of cancels this session received.
     interrupt_count: Option<InterruptCount>,
     /// Cancels still due to fail with a transient error.
@@ -2651,6 +2675,13 @@ enum InterruptMode {
 
 #[async_trait]
 impl HarnessSession for FakeSession {
+    fn steer_mode(&self) -> rein_protocol::SteerMode {
+        if self.kind == HarnessKind::ClaudeCode && self.steer_count.is_none() {
+            rein_protocol::SteerMode::None
+        } else {
+            crate::capabilities(self.kind).steer
+        }
+    }
     fn kind(&self) -> HarnessKind {
         self.kind
     }
@@ -2764,6 +2795,27 @@ impl HarnessSession for FakeSession {
             count.note(&input.text);
         }
         Ok(())
+    }
+
+    async fn steer_tagged(
+        &mut self,
+        input: UserInput,
+        steer_id: &str,
+    ) -> Result<crate::SteerWrite, HarnessError> {
+        let pending = self.steer_pending;
+        if pending && let Some(count) = &self.steer_count {
+            count
+                .ids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(steer_id.to_owned());
+        }
+        self.steer(input).await?;
+        Ok(if pending {
+            crate::SteerWrite::Pending
+        } else {
+            crate::SteerWrite::Delivered
+        })
     }
 
     async fn send(&mut self, input: UserInput) -> Result<(), HarnessError> {
@@ -3188,36 +3240,53 @@ impl HarnessSession for FakeSession {
         }
     }
 
-    async fn interrupt(&mut self) -> Result<(), HarnessError> {
-        if let Some(count) = &self.interrupt_count {
-            count.0.fetch_add(1, Ordering::SeqCst);
-        }
-        if let Some(remaining) = &self.interrupt_failures {
-            // A `&mut self` session sends one cancel at a time, so the
-            // read-then-store cannot race another attempt.
-            let left = remaining.load(Ordering::SeqCst);
-            if left > 0 {
-                remaining.store(left - 1, Ordering::SeqCst);
-                // A transient cancel failure: the session (and with it the
-                // transport) stays open, so the caller may try the cancel
-                // again.
-                return Err(HarnessError::Transport {
-                    harness: self.kind,
-                    message: "the cancel request timed out".into(),
-                });
+    fn interrupt_handle(&self) -> Option<crate::InterruptHandle> {
+        let kind = self.kind;
+        let interrupt_mode = self.interrupt_mode;
+        let sender = self.sender.as_ref().map(Arc::downgrade);
+        let interrupt_count = self.interrupt_count.clone();
+        let interrupt_failures = self.interrupt_failures.clone();
+        let interrupted = self.interrupted.clone();
+        Some(crate::InterruptHandle::new(move || {
+            let sender = sender.as_ref().and_then(|sender| sender.upgrade());
+            let interrupt_count = interrupt_count.clone();
+            let interrupt_failures = interrupt_failures.clone();
+            let interrupted = interrupted.clone();
+            async move {
+                if let Some(count) = &interrupt_count {
+                    count.0.fetch_add(1, Ordering::SeqCst);
+                }
+                if let Some(remaining) = &interrupt_failures {
+                    // A `&mut self` session sends one cancel at a time, so the
+                    // read-then-store cannot race another attempt.
+                    let left = remaining.load(Ordering::SeqCst);
+                    if left > 0 {
+                        remaining.store(left - 1, Ordering::SeqCst);
+                        // A transient cancel failure: the session (and with it the
+                        // transport) stays open, so the caller may try the cancel
+                        // again.
+                        return Err(HarnessError::Transport {
+                            harness: kind,
+                            message: "the cancel request timed out".into(),
+                        });
+                    }
+                }
+                match interrupt_mode {
+                    InterruptMode::Completes => {}
+                    InterruptMode::Ignored => return Ok(()),
+                    InterruptMode::Hangs => std::future::pending::<()>().await,
+                }
+                interrupted.store(true, Ordering::SeqCst);
+                send_opt(
+                    &sender,
+                    HarnessEvent::TurnCompleted {
+                        status: TurnStatus::Interrupted,
+                        usage: Usage::default(),
+                    },
+                );
+                Ok(())
             }
-        }
-        match self.interrupt_mode {
-            InterruptMode::Completes => {}
-            InterruptMode::Ignored => return Ok(()),
-            InterruptMode::Hangs => std::future::pending::<()>().await,
-        }
-        self.interrupted.store(true, Ordering::SeqCst);
-        self.emit(HarnessEvent::TurnCompleted {
-            status: TurnStatus::Interrupted,
-            usage: Usage::default(),
-        });
-        Ok(())
+        }))
     }
 
     async fn respond_approval(
@@ -3399,7 +3468,7 @@ impl FakeSession {
     }
 }
 
-fn send_opt(sender: &Option<EventSink>, event: HarnessEvent) {
+fn send_opt(sender: &Option<Arc<EventSink>>, event: HarnessEvent) {
     // A closed receiver means the consumer went away; that is not an error for
     // the fake session, and the daemon handles the same case by shutting down.
     if let Some(sender) = sender {

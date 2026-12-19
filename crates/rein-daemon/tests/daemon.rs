@@ -2642,6 +2642,7 @@ async fn create_and_send_report_durable_ids_and_a_non_git_workspace_is_refused_f
             seq,
             queued_message_id: _,
             unrecorded: _,
+            steer_pending: _,
         } => {
             assert_eq!(accepted_thread, thread_id);
             assert_ne!(accepted_turn, first_turn_id, "the next turn gets a new id");

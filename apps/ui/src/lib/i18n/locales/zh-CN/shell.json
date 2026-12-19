@@ -642,6 +642,7 @@
     "offline": "这台电脑未连接。"
   },
   "composerToasts": {
+    "steerFallback": "代理拒绝了引导，消息已放在队首",
     "unrecorded": {
       "title": "已送达，但此对话未能记录。",
       "description": "{{host}} 已收到你的消息，但对话记录中缺少这一行。",

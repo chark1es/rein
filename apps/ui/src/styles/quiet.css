@@ -1706,6 +1706,18 @@ body {
   }
 }
 /* The thread's goal (ADR-144): one line at the top of the composer. */
+.q-stop-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 4px 8px 8px;
+  color: var(--fg-2);
+}
+.q-stop-notice span {
+  flex: 1 1 10rem;
+}
 .q-goal {
   display: flex;
   align-items: center;
@@ -8257,6 +8269,34 @@ dl.q-tool-io-in {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+/* A pairing link waiting for a yes (ADR-230): where it points, in full. */
+.q-ac-offer-rows {
+  margin: 4px 0 10px;
+}
+.q-ac-offer-rows > div {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 8px;
+}
+.q-ac-offer-rows dt {
+  color: var(--fg-3);
+}
+.q-ac-offer-rows dd {
+  margin: 0;
+  min-width: 0;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+/* A long name in another language wraps inside the card, never past it. */
+.q-ac-offer .q-ac-note-acts .q-btn {
+  height: auto;
+  min-height: 28px;
+  max-width: 100%;
+  padding-block: 5px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: center;
 }
 
 /* The QR scanner runs windowed: the camera is behind the webview, so while

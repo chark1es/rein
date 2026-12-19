@@ -46,6 +46,7 @@ import {
 import { ensureDeviceIdentity, RelayMintError } from "@/lib/client/secure";
 import { loadTransportWasm } from "@/lib/client/wasm";
 import { MACHINES_FILTER_HEADERS, machinesFilter, PROOF_HEADERS } from "@/lib/legacy";
+import { base64UrlToHex } from "@/lib/platform/pairingUrl";
 
 import { type DeviceLabel, deviceLabel, platformFromUserAgent } from "./deviceName";
 import { RemoteFailure } from "./remoteError";
@@ -217,17 +218,8 @@ export function normalizeTokens(tokens: {
   };
 }
 
-/** Base64url (unpadded) to hex, for the Noise configuration. */
-export function base64UrlToHex(value: string): string {
-  const normalised = value.replace(/-/g, "+").replace(/_/g, "/");
-  const padded = normalised.padEnd(Math.ceil(normalised.length / 4) * 4, "=");
-  const binary = atob(padded);
-  let hex = "";
-  for (let index = 0; index < binary.length; index += 1) {
-    hex += binary.charCodeAt(index).toString(16).padStart(2, "0");
-  }
-  return hex;
-}
+// Base64url to hex lives with the link decoders that need it too.
+export { base64UrlToHex };
 
 /** Public identity of this device, as connect wants it registered. */
 export async function deviceRegistration(

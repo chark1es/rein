@@ -29,8 +29,8 @@ use rein_core::{
     LifecycleSettings, ThreadEvent, ThreadState, apply_all, is_snoozed, needs_attention, tab_for,
 };
 use rein_harness::{
-    AttachmentRef, HarnessEvent, HarnessInstall, HarnessSession, SessionSpec, TransportCloseKind,
-    UserInput, merge_transport_detail, most_specific_detail,
+    AttachmentRef, HarnessEvent, HarnessInstall, HarnessSession, SessionSpec, SteerWrite,
+    TransportCloseKind, UserInput, merge_transport_detail, most_specific_detail,
 };
 use rein_meter::{LimitHit, MeterHub, TurnContext, TurnMeter};
 use rein_protocol::{
@@ -810,6 +810,9 @@ pub struct AcceptedMessage {
     /// Only a steer can end this way: the harness already has the text, so the
     /// caller must not resend it.
     pub unrecorded: bool,
+    /// A steer the transport took whose receipt the provider sends later
+    /// (ADR-183). `queued_message_id` names the steering row shown until then.
+    pub steer_pending: bool,
 }
 
 /// How one send delivers its text.
@@ -907,6 +910,9 @@ pub struct QueueUpdate {
     pub revision: u64,
     /// Durable sequence of the summary event; 0 when nothing changed.
     pub seq: u64,
+    /// The harness declined a steer of this row, which is now first in the
+    /// queue (ADR-183).
+    pub steer_declined: bool,
 }
 
 /// A thread snapshot with the events a client has not seen.
@@ -1728,7 +1734,23 @@ struct AgentFacts {
 /// `send` can take as long as the adapter likes; keeping it behind its own lock
 /// means the thread record stays available for snapshots, listings and settings
 /// requests while a harness accepts input.
-type SharedSession = Arc<Mutex<Box<dyn HarnessSession>>>;
+type SharedSession = Arc<SessionAccess>;
+
+struct SessionAccess {
+    session: Mutex<Box<dyn HarnessSession>>,
+    steer_mode: rein_protocol::SteerMode,
+    interrupt: Option<rein_harness::InterruptHandle>,
+    // A session-wide cancel must finish before another prompt can start.
+    // No settings, steer or provider request holds this fence.
+    cancel: Mutex<()>,
+}
+
+impl std::ops::Deref for SessionAccess {
+    type Target = Mutex<Box<dyn HarnessSession>>;
+    fn deref(&self) -> &Self::Target {
+        &self.session
+    }
+}
 
 /// How long a force stop gives the running turn, Stop and settlement
 /// together, before it ends the agent's processes itself (ADR-140).
@@ -1905,6 +1927,25 @@ struct ThreadRecord {
     /// one) publishes no `ThreadUpserted`: a client already has it. `None`
     /// until the first publish after a start, so that one always goes out.
     last_published: Option<[u8; 16]>,
+    /// The queue page also depends on live permission waits and dispatch state.
+    last_steer_ready: bool,
+    /// Steers the transport took that the provider has not answered yet
+    /// (ADR-183). Each one's `sending` claim stays until its
+    /// [`HarnessEvent::SteerReceipt`]: accepted journals it into the running
+    /// turn, declined puts it back at the queue front, and a turn that settles
+    /// first puts it back too. Kept in memory: after a daemon restart the
+    /// `sending` claim is a **May have been delivered** row, as for any write
+    /// whose outcome is unknown.
+    awaiting_steers: Vec<QueuedMessageId>,
+    /// The direct steers among them whose write returned pending, shown as
+    /// steering rows in the queue until they are answered. A write still in
+    /// flight is not shown: it may yet be confirmed at once.
+    shown_steers: Vec<QueuedMessageId>,
+    /// The row a restart-mode steer put first in the queue (ADR-183). The
+    /// settlement of the turn it interrupted starts it even while a Stop holds
+    /// the queue: the person asked for it now, not for the rows the Stop
+    /// paused.
+    restart_steer: Option<QueuedMessageId>,
     /// The quiet epoch the tick last found this thread unchanged under, while
     /// it was quiet (see [`ThreadRecord::is_quiet`]).
     quiet_since_epoch: Option<u64>,
@@ -2108,6 +2149,7 @@ struct ThreadRecord {
 }
 
 struct ActiveTurn {
+    queue_id: Option<QueuedMessageId>,
     turn_id: TurnId,
     /// The assistant message the provider's text is streaming into now.
     item_id: String,
@@ -2570,6 +2612,8 @@ struct TurnDispatch {
     /// still live. The grant id and token family never leave the daemon.
     grant: Option<WorkGrant>,
     state: std::sync::Mutex<DispatchState>,
+    stopping: AtomicBool,
+    stop_unresponsive: AtomicBool,
     /// The session generation that was started for this turn, once one was.
     ///
     /// A startup records its generation here before it tries to deliver the
@@ -3093,6 +3137,8 @@ impl TurnDispatch {
             ceiling,
             grant,
             state: std::sync::Mutex::new(DispatchState::Pending),
+            stopping: AtomicBool::new(false),
+            stop_unresponsive: AtomicBool::new(false),
             started_generation: AtomicU64::new(NO_GENERATION),
             on_the_wire: AtomicBool::new(false),
             write_attempt: AtomicU64::new(0),
@@ -4362,10 +4408,25 @@ impl ThreadRecord {
             limit: self.limit.clone(),
             rewind: self.rewind_method(),
             file_rewind: self.offers_file_rewind(),
-            queued_count: self.meta.queued.len() as u32,
+            queued_count: self.visible_queue_len(),
             queue_revision: self.queue_revision,
             active_turn_id: self.active.as_ref().map(|active| active.turn_id.clone()),
-            steer: rein_harness::capabilities(self.meta.harness).steer,
+            steer: self.steer_mode() != rein_protocol::SteerMode::None,
+            turn_controls: Some(rein_protocol::TurnControls {
+                stopping: self
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.dispatch.stopping.load(Ordering::SeqCst)),
+                force_stop: self
+                    .active
+                    .as_ref()
+                    .filter(|a| a.dispatch.stop_unresponsive.load(Ordering::SeqCst))
+                    .map(|a| format!("stop:{}", a.turn_id)),
+                steer_mode: Some(self.steer_mode()),
+                steer_ready: self.steer_ready(),
+                promoted: self.active.as_ref().and_then(|a| a.queue_id.clone()),
+                queue_held: self.meta.restart.queue_held && !self.meta.queued.is_empty(),
+            }),
             waits: self.waits.current().to_vec(),
             title_generating: self.title_generating,
             suggested_prompt: self.suggested_prompt.clone().map(Box::new),
@@ -4831,6 +4892,9 @@ impl ThreadRecord {
         // waiting: it is cleared in the append that records this one, so no
         // continuation can follow it (ADR-117).
         self.meta.restart.interrupted = None;
+        if self.meta.queued.is_empty() && self.meta.claimed.iter().all(|claim| claim.promoted) {
+            self.meta.restart.queue_held = false;
+        }
         self.transport_error_reported = None;
         self.transport_report = None;
         // Whatever starts now answers the suggestion, or makes it stale
@@ -4853,6 +4917,7 @@ impl ThreadRecord {
             grant,
         ));
         self.active = Some(ActiveTurn {
+            queue_id: None,
             turn_id: turn_id.clone(),
             item_id: item_id.clone(),
             text: String::new(),
@@ -4936,12 +5001,16 @@ impl ThreadRecord {
         if row.replaces_binding {
             self.replace_peer_binding(row.grant.as_ref());
         }
-        self.begin_turn_for_work(
+        let dispatch = self.begin_turn_for_work(
             at,
             queued_input(&row.message),
             row.ceiling,
             row.grant.clone(),
-        )
+        );
+        if let Some(active) = self.active.as_mut() {
+            active.queue_id = Some(row.message.message_id.clone());
+        }
+        dispatch
     }
 
     /// Whether rein pursues the thread's goal itself: active, on rein's loop.
@@ -5086,6 +5155,98 @@ impl ThreadRecord {
             }
         });
         before != self.meta.queued.len()
+    }
+
+    fn steer_mode(&self) -> rein_protocol::SteerMode {
+        self.live_session().map_or_else(
+            || rein_harness::capabilities(self.meta.harness).steer,
+            |session| session.steer_mode,
+        )
+    }
+
+    fn steer_ready(&self) -> bool {
+        if matches!(
+            self.meta.harness,
+            HarnessKind::Acp | HarnessKind::Antigravity
+        ) {
+            let waits = self.open_waits();
+            if waits.approval || waits.question {
+                return false;
+            }
+        }
+        self.live_session().is_some()
+            && self.steer_mode() != rein_protocol::SteerMode::None
+            && self.active.as_ref().is_some_and(|active| {
+                active.dispatch.state() == DispatchState::Claimed
+                    && active.dispatch.write_accepted()
+            })
+    }
+
+    // Keep the row in the projection until the adapter answers. Claimed
+    // messages are absent from the runnable queue and cannot be sent twice.
+    fn steering_rows(&self) -> impl Iterator<Item = &QueuedClaim> {
+        self.meta.claimed.iter().filter(|claim| {
+            (claim.from_queue
+                || self
+                    .shown_steers
+                    .contains(&claim.message.message.message_id))
+                && !claim.promoted
+                && !self
+                    .meta
+                    .queued
+                    .iter()
+                    .any(|entry| entry.message.message_id == claim.message.message.message_id)
+        })
+    }
+
+    /// Puts one unread steer back at the queue front (ADR-183): the provider
+    /// declined it, or its turn ended before the provider read it. Its text
+    /// never reached the model, so it is an ordinary queued message again,
+    /// never a **May have been delivered** row.
+    ///
+    /// Returns whether it was still waiting for its receipt.
+    fn requeue_unread_steer(&mut self, message_id: &QueuedMessageId) -> bool {
+        self.requeue_unread_steer_at(message_id, 0)
+    }
+
+    fn requeue_unread_steer_at(&mut self, message_id: &QueuedMessageId, index: usize) -> bool {
+        let Some(at) = self.awaiting_steers.iter().position(|id| id == message_id) else {
+            return false;
+        };
+        self.awaiting_steers.remove(at);
+        self.shown_steers.retain(|id| id != message_id);
+        let Some(position) = self.claim_position(message_id) else {
+            return false;
+        };
+        let claim = self.meta.claimed.remove(position);
+        self.drop_queued_row(message_id);
+        restore_queue_item(self, index, claim.message);
+        self.note_queue_change();
+        true
+    }
+
+    /// Every steer still waiting for a receipt when its turn settles goes
+    /// back to the queue front, oldest first (ADR-183). Nothing can read it
+    /// into that turn any more. A write still in flight is left to the call
+    /// that is making it.
+    fn requeue_unread_steers(&mut self, in_flight: &HashSet<QueuedMessageId>) -> bool {
+        let waiting: Vec<_> = self
+            .awaiting_steers
+            .iter()
+            .filter(|id| !in_flight.contains(*id))
+            .cloned()
+            .collect();
+        let mut front = 0;
+        for id in waiting {
+            if self.requeue_unread_steer_at(&id, front) {
+                front += 1;
+            }
+        }
+        front > 0
+    }
+
+    fn visible_queue_len(&self) -> u32 {
+        (self.meta.queued.len() + self.steering_rows().count()) as u32
     }
 
     /// Records that the queue's contents or order changed.
@@ -8823,6 +8984,10 @@ impl ThreadManager {
             pending_secrets: BTreeMap::new(),
             last_signature: None,
             last_published: None,
+            last_steer_ready: false,
+            awaiting_steers: Vec::new(),
+            shown_steers: Vec::new(),
+            restart_steer: None,
             quiet_since_epoch: None,
             transport_error_reported: None,
             queue_revision: 0,
@@ -9173,6 +9338,10 @@ impl ThreadManager {
             pending_secrets: BTreeMap::new(),
             last_signature: None,
             last_published: None,
+            last_steer_ready: false,
+            awaiting_steers: Vec::new(),
+            shown_steers: Vec::new(),
+            restart_steer: None,
             quiet_since_epoch: None,
             transport_error_reported: None,
             queue_revision: 0,
@@ -9749,6 +9918,10 @@ impl ThreadManager {
             pending_secrets: BTreeMap::new(),
             last_signature: None,
             last_published: None,
+            last_steer_ready: false,
+            awaiting_steers: Vec::new(),
+            shown_steers: Vec::new(),
+            restart_steer: None,
             quiet_since_epoch: None,
             transport_error_reported: None,
             queue_revision: 0,
@@ -10626,12 +10799,23 @@ impl ThreadManager {
             .await
             .map_err(|error| ManagerError::Internal(error.to_string()))?;
         if let Some(kept) = kept {
+            // A direct steer still waiting for the agent's receipt answers a
+            // resend as pending, as its first reply did, so the client does
+            // not report it as fallen back to the queue.
+            let steer_pending = match kept.queued_message_id.as_ref() {
+                Some(queued) => {
+                    let handle = self.inner.handle(thread_id).await?;
+                    handle.lock().await.awaiting_steers.contains(queued)
+                }
+                None => false,
+            };
             return Ok(Some(AcceptedMessage {
                 thread_id: thread_id.clone(),
                 turn_id: kept.turn_id,
                 seq: kept.seq,
                 queued_message_id: kept.queued_message_id,
                 unrecorded: kept.unrecorded,
+                steer_pending,
             }));
         }
         let item_id = client_item_id(client_message_id);
@@ -10652,6 +10836,7 @@ impl ThreadManager {
                     seq: self.inner.journal.head().await.unwrap_or(0),
                     queued_message_id: Some(queued.message.message_id.clone()),
                     unrecorded: false,
+                    steer_pending: record.awaiting_steers.contains(&queued.message.message_id),
                 }));
             }
             if let Some(claim) = record
@@ -10675,6 +10860,7 @@ impl ThreadManager {
                             seq: self.inner.journal.head().await.unwrap_or(0),
                             queued_message_id: None,
                             unrecorded: false,
+                            steer_pending: false,
                         }));
                     }
                 }
@@ -10692,6 +10878,7 @@ impl ThreadManager {
             seq,
             queued_message_id: None,
             unrecorded: false,
+            steer_pending: false,
         }))
     }
 
@@ -10832,7 +11019,11 @@ impl ThreadManager {
             .await?;
         let harness_attachments = harness_refs(&resolved_attachments);
 
-        if mode == SendMode::Steer {
+        let mut restart = None;
+        if mode == SendMode::Steer
+            && !(text.trim_start().starts_with('/')
+                && handle.lock().await.meta.harness == HarnessKind::ClaudeCode)
+        {
             let active = {
                 let mut record = handle.lock().await;
                 self.before_move_send(&mut record).await?;
@@ -10846,7 +11037,7 @@ impl ThreadManager {
                         active.turn_id.clone(),
                         record.meta.harness,
                         record.live_session().cloned(),
-                        active.dispatch.write_accepted(),
+                        record.steer_ready(),
                         record.peer_bound.clone(),
                     )
                 })
@@ -10857,6 +11048,12 @@ impl ThreadManager {
             // turn that started after its look.
             let observed_turn_id = turn_id.as_ref();
             match (active, observed_turn_id) {
+                (Some((id, _, Some(session), true, _)), Some(expected))
+                    if session.steer_mode == rein_protocol::SteerMode::Restart
+                        && expected == &id =>
+                {
+                    restart = Some(id);
+                }
                 (Some((active_turn_id, harness, live, prompt_accepted, bound)), Some(expected)) => {
                     if expected != &active_turn_id {
                         return Err(ManagerError::Conflict(
@@ -10864,7 +11061,10 @@ impl ThreadManager {
                                 .into(),
                         ));
                     }
-                    if !rein_harness::capabilities(harness).steer {
+                    if live
+                        .as_ref()
+                        .is_some_and(|s| s.steer_mode == rein_protocol::SteerMode::None)
+                    {
                         return Err(ManagerError::Unsupported(format!(
                             "{harness:?} cannot take a message into a running turn; send it as a follow-up instead"
                         )));
@@ -10884,6 +11084,7 @@ impl ThreadManager {
                     };
                     let now = self.now();
                     let message_id = QueuedMessageId::new_uuid_v7();
+                    let steer_tag = message_id.clone();
                     // The claim is in flight from before its `sending` write
                     // until the adapter answers: a settlement or a rewind in
                     // that window must not surface it as an uncertain row.
@@ -10892,7 +11093,9 @@ impl ThreadManager {
                     // confirmed before the session lock, as a dispatch is.
                     let grants = SteerGrants::new(grant.clone(), bound);
                     let confirmation = self.inner.confirm_steer_ahead(&grants).await;
-                    let mut guard = session.lock().await;
+                    // Settings may hold this lock for an entire provider RPC.
+                    // No input was written if the lock budget expires.
+                    let guard = tokio::time::timeout(Duration::from_secs(1), session.lock()).await;
                     let direct_claim: Option<(QueuedMessageId, StoredQueuedMessage, u32)>;
                     // The turn may have ended, or this session may have been
                     // replaced, while the steer waited for the session lock. Lock
@@ -10900,7 +11103,7 @@ impl ThreadManager {
                     {
                         let mut record = handle.lock().await;
                         let still_active = record.active.as_ref().is_some_and(|active| {
-                            active.turn_id == active_turn_id && active.dispatch.write_accepted()
+                            active.turn_id == active_turn_id && record.steer_ready()
                         }) && record.session.is_live(&session);
                         if !still_active {
                             return Err(ManagerError::Conflict(
@@ -10961,31 +11164,144 @@ impl ThreadManager {
                                     .into(),
                             ));
                         }
+                        // Registered before the write: a provider that
+                        // answers on its event stream can answer before the
+                        // write returns (ADR-183).
+                        record.awaiting_steers.push(message_id.clone());
                         direct_claim = Some((message_id, claimed, claim_index));
                     }
                     #[cfg(test)]
                     self.inner.pause_direct_steer().await;
                     // The last check under the session lock, with the write
                     // registered so a revoke cannot return while it lands.
-                    let steered = match self.inner.steer_admit_confirmed(&grants, confirmation) {
-                        Ok(write_tickets) => {
+                    let steered = match (
+                        self.inner.steer_admit_confirmed(&grants, confirmation),
+                        guard,
+                    ) {
+                        (Ok(_), Err(_)) => Err(SteerFailure::Declined),
+                        (Ok(write_tickets), Ok(mut guard)) => {
                             let steered = guard
-                                .steer(UserInput {
-                                    text: text.clone(),
-                                    attachments: harness_attachments.clone(),
-                                })
+                                .steer_tagged(
+                                    UserInput {
+                                        text: text.clone(),
+                                        attachments: harness_attachments.clone(),
+                                    },
+                                    steer_tag.as_str(),
+                                )
                                 .await
                                 .map_err(steer_failure);
                             drop(write_tickets);
                             steered
                         }
-                        Err(refused) => Err(SteerFailure::Rejected(ManagerError::Conflict(
+                        (Err(refused), _) => Err(SteerFailure::Rejected(ManagerError::Conflict(
                             refused.into(),
                         ))),
                     };
-                    drop(guard);
+                    // The session lock is released here: an approval answer
+                    // or a Stop never waits for the provider's receipt.
+                    let steered = {
+                        let mut record = handle.lock().await;
+                        let awaiting = record.awaiting_steers.contains(&steer_tag);
+                        match steered {
+                            // A receipt already answered it on the event
+                            // stream; that answer stands over a lost reply.
+                            Err(_) if !awaiting => Ok(SteerWrite::Pending),
+                            Ok(SteerWrite::Pending) => Ok(SteerWrite::Pending),
+                            other => {
+                                record.awaiting_steers.retain(|id| id != &steer_tag);
+                                other
+                            }
+                        }
+                    };
                     match steered {
-                        Ok(()) => {}
+                        Ok(SteerWrite::Pending) => {
+                            // The provider answers later. Until then the claim
+                            // is the steering row a client shows in the queue.
+                            let mut record = handle.lock().await;
+                            // A turn that settled while the write was in
+                            // flight read nothing more: the steer goes back
+                            // to the queue front, as a declined one does.
+                            if record
+                                .active
+                                .as_ref()
+                                .is_none_or(|active| active.turn_id != active_turn_id)
+                                && record.requeue_unread_steer(&steer_tag)
+                            {
+                                self.inner.save_restored_queue(&mut record).await;
+                                if record.active.is_none()
+                                    && !record.meta.restart.queue_held
+                                    && record.scheduled_limit.is_none()
+                                {
+                                    self.inner.spawn_advance(handle.clone());
+                                }
+                            }
+                            if record.awaiting_steers.contains(&steer_tag) {
+                                record.shown_steers.push(steer_tag.clone());
+                            }
+                            record.note_queue_change();
+                            record.next_receipt = receipt(&active_turn_id, Some(&steer_tag));
+                            let (_, seq) = self
+                                .inner
+                                .emit(
+                                    &mut record,
+                                    vec![ThreadEvent::MessageReceived { source, at: now }],
+                                    Vec::new(),
+                                )
+                                .await?;
+                            return Ok(AcceptedMessage {
+                                thread_id: thread_id.clone(),
+                                turn_id: active_turn_id,
+                                seq,
+                                queued_message_id: Some(steer_tag),
+                                unrecorded: false,
+                                steer_pending: true,
+                            });
+                        }
+                        Ok(SteerWrite::Delivered) => {}
+                        Err(SteerFailure::Declined) => {
+                            let (id, row, _) = direct_claim.expect("a steer was claimed");
+                            let mut record = handle.lock().await;
+                            if let Some(position) = record.claim_position(&id) {
+                                let claim = &mut record.meta.claimed[position];
+                                claim.from_queue = true;
+                                claim.index = 0;
+                                claim.state = QueuedClaimState::Refused;
+                                self.inner
+                                    .save_claim_change(&mut record, "a refused direct steer")
+                                    .await;
+                            }
+                            record
+                                .meta
+                                .claimed
+                                .retain(|claim| claim.message.message.message_id != id);
+                            record.drop_queued_row(&id);
+                            record.meta.queued.insert(0, row);
+                            record.note_queue_change();
+                            record.next_receipt = receipt(&active_turn_id, Some(&id));
+                            let (_, seq) = self
+                                .inner
+                                .emit(
+                                    &mut record,
+                                    vec![ThreadEvent::MessageReceived { source, at: now }],
+                                    Vec::new(),
+                                )
+                                .await?;
+                            let start = record.active.is_none()
+                                && !record.meta.restart.queue_held
+                                && record.scheduled_limit.is_none();
+                            drop(record);
+                            if start {
+                                let _ = self.move_queued_to_front(handle, thread_id, &id, 0).await;
+                            }
+                            return Ok(AcceptedMessage {
+                                thread_id: thread_id.clone(),
+                                turn_id: active_turn_id,
+                                seq,
+                                queued_message_id: Some(id),
+                                unrecorded: false,
+                                steer_pending: false,
+                            });
+                        }
                         Err(SteerFailure::Rejected(error)) => {
                             // A definite refusal never reached the turn, so its
                             // claim is removed instead of being restored as an
@@ -11138,6 +11454,7 @@ impl ThreadManager {
                             seq,
                             queued_message_id: None,
                             unrecorded: false,
+                            steer_pending: false,
                         });
                     }
                     // Every attempt failed. The harness already has the text,
@@ -11178,6 +11495,7 @@ impl ThreadManager {
                         seq: self.inner.journal.head().await.unwrap_or(0),
                         queued_message_id: None,
                         unrecorded: true,
+                        steer_pending: false,
                     };
                     if let Some(mut kept) = receipt(&accepted.turn_id, None) {
                         // No append accepted this steer, so its answer is kept
@@ -11223,6 +11541,17 @@ impl ThreadManager {
         }
 
         let now = self.now();
+        if let Some(expected) = &restart
+            && (!record.steer_ready()
+                || record
+                    .active
+                    .as_ref()
+                    .is_none_or(|a| &a.turn_id != expected))
+        {
+            return Err(ManagerError::Conflict(
+                "the turn is no longer accepting a steer".into(),
+            ));
+        }
         if restart_of.is_some() && record.active.is_some() {
             return Err(ManagerError::Conflict(RESTART_CONTINUE_SUPERSEDED.into()));
         }
@@ -11283,6 +11612,7 @@ impl ThreadManager {
                     record.drop_goal_prompts();
                     record.meta.queued.insert(0, row);
                 }
+                None if restart.is_some() => record.meta.queued.insert(0, row),
                 None => record.meta.queued.push(row),
             }
             record.note_queue_change();
@@ -11315,6 +11645,10 @@ impl ThreadManager {
             drop(record);
             let (_, seq) = emitted?;
             self.inner.cancel_released_limit(thread_id, released).await;
+            if let Some(expected) = restart {
+                self.restart_after_queue(&handle, &expected, &queued.message_id)
+                    .await;
+            }
             if release_pending {
                 // The delivery owner must exist now that the schedule is really
                 // cancelled: without this the parked turn would stay Pending
@@ -11327,6 +11661,7 @@ impl ThreadManager {
                 seq,
                 queued_message_id: Some(queued.message_id),
                 unrecorded: false,
+                steer_pending: false,
             });
         }
 
@@ -11414,7 +11749,8 @@ impl ThreadManager {
         // prompt and at the back for anything else (ADR-144).
         let control_waits = record.goal_control_waits();
         if control_waits
-            || (continuation.is_none()
+            || (!record.meta.restart.queue_held
+                && continuation.is_none()
                 && goal.is_none()
                 && record
                     .meta
@@ -11558,6 +11894,7 @@ impl ThreadManager {
                 seq,
                 queued_message_id: Some(queued.message_id),
                 unrecorded: false,
+                steer_pending: false,
             });
         }
 
@@ -11705,6 +12042,7 @@ impl ThreadManager {
             seq,
             queued_message_id: None,
             unrecorded: false,
+            steer_pending: false,
         })
     }
 
@@ -11830,9 +12168,10 @@ impl ThreadManager {
         Ok(QueueUpdate {
             thread_id: thread_id.clone(),
             queued: stored_queue_page(&record, offset as usize),
-            total: record.meta.queued.len() as u32,
+            total: record.visible_queue_len(),
             revision: record.queue_revision,
             seq: 0,
+            steer_declined: false,
         })
     }
 
@@ -11870,10 +12209,14 @@ impl ThreadManager {
             let stored = &record.meta.queued[index];
             (
                 index,
-                record
-                    .active
-                    .as_ref()
-                    .map(|active| (active.turn_id.clone(), active.dispatch.write_accepted())),
+                record.active.as_ref().map(|active| {
+                    (
+                        active.turn_id.clone(),
+                        record.steer_ready()
+                            && !(record.meta.harness == HarnessKind::ClaudeCode
+                                && stored.message.text.trim_start().starts_with('/')),
+                    )
+                }),
                 record.meta.harness,
                 record.live_session().cloned(),
                 stored.ceiling,
@@ -11900,9 +12243,7 @@ impl ThreadManager {
                 .await;
         }
 
-        let steer_ready = rein_harness::capabilities(harness).steer
-            && active.as_ref().is_some_and(|(_, accepted)| *accepted)
-            && live.is_some()
+        let steer_ready = active.as_ref().is_some_and(|(_, ready)| *ready)
             // A steer lands in a turn that already started with its own
             // permissions, so it cannot narrow them. A message that carries a
             // ceiling waits for a turn of its own instead.
@@ -11912,6 +12253,14 @@ impl ThreadManager {
         if steer_ready
             && let (Some(active_turn_id), Some(session)) = (active_turn_id.clone(), live.clone())
         {
+            if session.steer_mode == rein_protocol::SteerMode::Restart {
+                let update = self
+                    .move_queued_to_front(handle.clone(), thread_id, message_id, index)
+                    .await?;
+                self.restart_after_queue(&handle, &active_turn_id, message_id)
+                    .await;
+                return Ok(update);
+            }
             let now = self.now();
             #[cfg(test)]
             self.inner.pause_queue_read().await;
@@ -11955,9 +12304,15 @@ impl ThreadManager {
                 if let Some(position) = record.claim_position(message_id) {
                     record.meta.claimed[position].state = QueuedClaimState::Sending;
                 }
-                self.inner
+                let saved = self
+                    .inner
                     .save_claim_change(&mut record, "a steer about to be sent")
-                    .await
+                    .await;
+                // Registered before the write, as a direct steer is (ADR-183).
+                if saved {
+                    record.awaiting_steers.push(message_id.clone());
+                }
+                saved
             };
             if !sending_saved {
                 let mut record = handle.lock().await;
@@ -11980,7 +12335,9 @@ impl ThreadManager {
             // Confirmed before the session lock, as a dispatch is.
             let confirmation = self.inner.confirm_steer_ahead(&grants).await;
             let steered = {
-                let mut guard = session.lock().await;
+                // Settings may hold this lock for an entire provider RPC.
+                // No input was written if the lock budget expires.
+                let guard = tokio::time::timeout(Duration::from_secs(1), session.lock()).await;
                 // The grant is checked again here, under the session lock and
                 // immediately before the adapter write. The first check runs
                 // before the `sending` append, so a family revoked in between
@@ -11991,6 +12348,7 @@ impl ThreadManager {
                         .active
                         .as_ref()
                         .is_some_and(|active| active.turn_id == active_turn_id)
+                        && record.steer_ready()
                         && record.session.is_live(&session)
                 };
                 if !still_active {
@@ -11998,26 +12356,64 @@ impl ThreadManager {
                         "that turn ended before the message could be steered; try again".into(),
                     )))
                 } else {
-                    match self.inner.steer_admit_confirmed(&grants, confirmation) {
+                    match (
+                        self.inner.steer_admit_confirmed(&grants, confirmation),
+                        guard,
+                    ) {
                         // The write is registered across the adapter call so a
                         // revoke returning cannot race this steer.
-                        Ok(write_tickets) => {
+                        (Ok(_), Err(_)) => Err(SteerFailure::Declined),
+                        (Ok(write_tickets), Ok(mut guard)) => {
                             let steered = guard
-                                .steer(queued_input(&message.message))
+                                .steer_tagged(queued_input(&message.message), message_id.as_str())
                                 .await
                                 .map_err(steer_failure);
                             drop(write_tickets);
                             steered
                         }
-                        Err(refused) => Err(SteerFailure::Rejected(ManagerError::Conflict(
+                        (Err(refused), _) => Err(SteerFailure::Rejected(ManagerError::Conflict(
                             refused.into(),
                         ))),
                     }
                 }
             };
+            let steered = {
+                let mut record = handle.lock().await;
+                let awaiting = record.awaiting_steers.contains(message_id);
+                match steered {
+                    Err(_) if !awaiting => Ok(SteerWrite::Pending),
+                    Ok(SteerWrite::Pending) => Ok(SteerWrite::Pending),
+                    other => {
+                        record.awaiting_steers.retain(|id| id != message_id);
+                        other
+                    }
+                }
+            };
             match steered {
-                Ok(()) => {}
-                Err(SteerFailure::Rejected(error)) => {
+                Ok(SteerWrite::Pending) => {
+                    // The row stays in the queue page as the steering claim
+                    // until the provider answers (ADR-183).
+                    let mut record = handle.lock().await;
+                    if record
+                        .active
+                        .as_ref()
+                        .is_none_or(|active| active.turn_id != active_turn_id)
+                        && record.requeue_unread_steer(message_id)
+                    {
+                        self.inner.save_restored_queue(&mut record).await;
+                        if record.active.is_none()
+                            && !record.meta.restart.queue_held
+                            && record.scheduled_limit.is_none()
+                        {
+                            self.inner.spawn_advance(handle.clone());
+                        }
+                    }
+                    record.note_queue_change();
+                    let (_, seq) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await?;
+                    return Ok(queue_update(thread_id, &record, seq));
+                }
+                Ok(SteerWrite::Delivered) => {}
+                Err(failure @ (SteerFailure::Rejected(_) | SteerFailure::Declined)) => {
                     // A definite refusal never reached the turn, so the message
                     // goes back where it was and stays deliverable. The refusal
                     // is written down first: if the restore write fails, the
@@ -12037,10 +12433,28 @@ impl ThreadManager {
                     // the same text as an uncertain row before this refusal;
                     // the refused message is one row, not two.
                     record.drop_queued_row(message_id);
-                    restore_queue_item(&mut record, index, message);
+                    let refused = matches!(&failure, SteerFailure::Declined);
+                    restore_queue_item(&mut record, if refused { 0 } else { index }, message);
                     record.note_queue_change();
                     self.inner.save_restored_queue(&mut record).await;
-                    return Err(error);
+                    if let SteerFailure::Rejected(error) = failure {
+                        return Err(error);
+                    }
+                    if record.active.is_none()
+                        && !record.meta.restart.queue_held
+                        && record.scheduled_limit.is_none()
+                    {
+                        drop(record);
+                        return self
+                            .move_queued_to_front(handle, thread_id, message_id, 0)
+                            .await;
+                    }
+                    // A typed answer, not an error: the message is safe at the
+                    // front, and the client says so quietly.
+                    let (_, seq) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await?;
+                    let mut update = queue_update(thread_id, &record, seq);
+                    update.steer_declined = true;
+                    return Ok(update);
                 }
                 Err(SteerFailure::Unclear(error)) => {
                     // The harness may already have the message. Requiring the
@@ -12086,6 +12500,7 @@ impl ThreadManager {
             // The text is in the turn now. A rewind that saw the claim in flight
             // may have queued the same row; it is delivered once, not twice.
             record.drop_queued_row(message_id);
+            record.note_queue_change();
             let mut domain = Vec::new();
             let released = self
                 .inner
@@ -12198,9 +12613,15 @@ impl ThreadManager {
                      turn that is already running; send it as a follow-up instead"
                         .into(),
                 ),
-                Some(_) if rein_harness::capabilities(harness).steer => ManagerError::Conflict(
-                    "the agent is still starting; try steering again in a moment".into(),
-                ),
+                Some(_)
+                    if live
+                        .as_ref()
+                        .is_none_or(|s| s.steer_mode != rein_protocol::SteerMode::None) =>
+                {
+                    ManagerError::Conflict(
+                        "the agent is still starting; try steering again in a moment".into(),
+                    )
+                }
                 Some(_) => ManagerError::Unsupported(format!(
                     "{harness:?} cannot take a message into a running turn"
                 )),
@@ -12240,7 +12661,7 @@ impl ThreadManager {
         let accepted = record
             .active
             .as_ref()
-            .is_some_and(|active| active.turn_id == *turn_id && active.dispatch.write_accepted());
+            .is_some_and(|active| active.turn_id == *turn_id && record.steer_ready());
         if !accepted {
             return Ok(None);
         }
@@ -12351,6 +12772,7 @@ impl ThreadManager {
             return Ok(queue_update(thread_id, &record, seq));
         }
         let snapshot = snapshot.expect("an idle start snapshots the whole turn");
+        record.meta.restart.queue_held = false;
         // The dispatch gate (ADR-144): a command for the harness's own goal
         // still waiting starts first, and this message, now at the front of
         // the queue, runs right after it.
@@ -12713,7 +13135,15 @@ impl ThreadManager {
             let Some(generation) = record.live_generation() else {
                 return Ok(());
             };
-            if agent_id.is_some_and(|id| id != crate::host_load::agent_id(generation)) {
+            // A Stop banner is scoped to one turn even if its process is reused.
+            if let Some(stopped) = agent_id.and_then(|id| id.strip_prefix("stop:")) {
+                if !record.active.as_ref().is_some_and(|active| {
+                    active.turn_id.as_str() == stopped
+                        && active.dispatch.stop_unresponsive.load(Ordering::SeqCst)
+                }) {
+                    return Ok(());
+                }
+            } else if agent_id.is_some_and(|id| id != crate::host_load::agent_id(generation)) {
                 return Err(ManagerError::Conflict(
                     "That agent already ended; the thread's newer agent was left running."
                         .to_owned(),
@@ -12893,17 +13323,111 @@ impl ThreadManager {
     /// turn that took its place.
     pub async fn interrupt(&self, thread_id: &ThreadId) -> Result<(), ManagerError> {
         let handle = self.inner.handle(thread_id).await?;
-        let (turn_id, dispatch) = {
-            let record = handle.lock().await;
-            let Some(active) = record.active.as_ref() else {
-                // No turn runs, but the thread may be Waiting: Stop then ends
-                // what it can of the wait (ADR-078).
-                drop(record);
-                return self.stop_waiting(&handle, thread_id).await;
-            };
-            (active.turn_id.clone(), Arc::clone(&active.dispatch))
+        self.request_stop(handle, None).await
+    }
+
+    async fn request_stop(
+        &self,
+        handle: ThreadHandle,
+        restart: Option<&TurnId>,
+    ) -> Result<(), ManagerError> {
+        let mut record = handle.lock().await;
+        if let Some(expected) = restart
+            && record
+                .active
+                .as_ref()
+                .is_none_or(|active| &active.turn_id != expected)
+        {
+            return Ok(());
+        }
+        let Some(active) = record.active.as_ref() else {
+            let thread_id = record.meta.thread_id.clone();
+            drop(record);
+            return self.stop_waiting(&handle, &thread_id).await;
         };
-        self.stop_turn(handle, turn_id, dispatch).await
+        let dispatch = active.dispatch.clone();
+        if dispatch.stopping.swap(true, Ordering::SeqCst) {
+            if restart.is_none() {
+                record.restart_steer = None;
+            }
+            if restart.is_none() && !record.meta.restart.queue_held {
+                record.meta.restart.queue_held = true;
+                self.inner.emit(&mut record, vec![], vec![]).await?;
+            }
+            return Ok(());
+        }
+        let turn_id = active.turn_id.clone();
+        let outcome = dispatch.stop();
+        if restart.is_none() {
+            record.meta.restart.queue_held = true;
+            // The person's own Stop outranks a steer's restart: its row waits
+            // with the rest of the held queue.
+            record.restart_steer = None;
+        }
+        let live = record.live_session().is_some();
+        if outcome == StopOutcome::StoppedBeforeSend || !live {
+            drop(record);
+            self.finish_stopped_turn(handle, turn_id).await;
+            return Ok(());
+        }
+        let manager = self.clone();
+        let target = handle.clone();
+        let pending = dispatch.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let mut record = target.lock().await;
+            if record
+                .active
+                .as_ref()
+                .is_some_and(|a| Arc::ptr_eq(&a.dispatch, &pending))
+                && pending.stopping.load(Ordering::SeqCst)
+            {
+                pending.stop_unresponsive.store(true, Ordering::SeqCst);
+                let _ = manager
+                    .inner
+                    .emit(&mut record, Vec::new(), Vec::new())
+                    .await;
+            }
+        });
+        // A slow provider never holds the caller's socket open. The turn
+        // stays active until its own terminal event, including on timeout.
+        let manager = self.clone();
+        let target = handle.clone();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                manager.cancel_claimed_turn(target, turn_id),
+            )
+            .await;
+        });
+        if let Err(error) = self.inner.emit(&mut record, Vec::new(), Vec::new()).await {
+            tracing::warn!(%error, "could not publish Stop request");
+        }
+        Ok(())
+    }
+
+    /// A restart has committed its follow-up before interrupting the observed turn.
+    ///
+    /// The row it put first starts when that turn settles, even under a
+    /// Stop's hold (ADR-183): otherwise a steer sent after a Stop would wait
+    /// behind **Queue paused** for a resume the person never asked for.
+    async fn restart_after_queue(
+        &self,
+        handle: &ThreadHandle,
+        expected: &TurnId,
+        message_id: &QueuedMessageId,
+    ) {
+        {
+            let mut record = handle.lock().await;
+            if record
+                .active
+                .as_ref()
+                .is_some_and(|active| &active.turn_id == expected)
+            {
+                record.restart_steer = Some(message_id.clone());
+            }
+        }
+        self.request_stop(handle.clone(), Some(expected)).await.ok();
     }
 
     /// Stops `turn_id` through its own `dispatch`: drops a prompt that was
@@ -12941,7 +13465,7 @@ impl ThreadManager {
             .link_facts
             .get()
             .is_some_and(|source| source.is_watched(thread_id));
-        let (released, goal_paused) = {
+        {
             let mut record = handle.lock().await;
             let released = record.waits.release();
             // A goal rein drives would start its next turn once the wait
@@ -12949,12 +13473,23 @@ impl ThreadManager {
             let goal_paused = self
                 .pause_goal_for_person(&mut record, rein_protocol::GoalHalt::Interrupted)
                 .await?;
-            (released, goal_paused)
-        };
-        if !released && !watched && !goal_paused {
-            return Err(ManagerError::Conflict(format!(
-                "thread {thread_id} has no running turn and nothing to stop waiting for"
-            )));
+            if !released && !watched && !goal_paused {
+                // A finished turn can still show Stop during the exit grace.
+                // An actual wait, such as a scheduled wake-up, is different:
+                // Stop must not report that it released that wait.
+                if !rein_core::is_working(&record.state)
+                    && rein_core::working_with_grace(
+                        &record.state,
+                        self.now(),
+                        &self.inner.options.settings,
+                    )
+                {
+                    return Ok(());
+                }
+                return Err(ManagerError::Conflict(format!(
+                    "thread {thread_id} has no running turn and nothing to stop waiting for"
+                )));
+            }
         }
         // Noted before the release is published, so the phone alert that the
         // release would trigger knows the person ended the wait.
@@ -12976,9 +13511,7 @@ impl ThreadManager {
 
     /// Sends the harness cancel for a turn whose prompt is on the wire.
     ///
-    /// The session lock is taken before the final check, so a prompt claimed by
-    /// a later turn cannot slip in between the check and the cancel: delivery
-    /// claims under that same lock.
+    /// The control fence orders cancellation with the next delivery claim.
     async fn cancel_claimed_turn(
         &self,
         handle: ThreadHandle,
@@ -12998,9 +13531,12 @@ impl ThreadManager {
             // cancel.
             return Ok(());
         };
-        let mut session = shared.lock().await;
-        // Test-only interleaving point: the Stop holds the session lock and has
-        // not checked the record yet.
+        let fallback = if shared.interrupt.is_none() {
+            Some(shared.lock().await)
+        } else {
+            None
+        };
+        let _cancel = shared.cancel.lock().await;
         #[cfg(test)]
         self.inner.pause_stop().await;
         {
@@ -13010,16 +13546,18 @@ impl ThreadManager {
                 return Ok(());
             }
         }
-        match session.interrupt().await {
-            Ok(()) => Ok(()),
-            // A Stop that races the prompt write's timeout: the transport is
-            // already dead, so there is no cancel to deliver and nothing the
-            // person needs to be told.
-            Err(error) if session.is_closed() => {
-                tracing::debug!(%error, "the session died before the stop reached it");
-                Ok(())
-            }
-            Err(error) => Err(ManagerError::Internal(error.to_string())),
+        if let Some(control) = &shared.interrupt {
+            control
+                .interrupt()
+                .await
+                .map_err(|error| ManagerError::Internal(error.to_string()))
+        } else {
+            // Compatibility for third-party implementations without a control writer.
+            fallback
+                .expect("a session without a control writer")
+                .interrupt()
+                .await
+                .map_err(|error| ManagerError::Internal(error.to_string()))
         }
     }
 
@@ -17130,6 +17668,13 @@ impl Inner {
         record
             .queue_waiting
             .store(!record.meta.queued.is_empty(), Ordering::SeqCst);
+        let ready = record.steer_ready();
+        if record.last_steer_ready != ready {
+            record.last_steer_ready = ready;
+            if !record.meta.queued.is_empty() {
+                record.note_queue_change();
+            }
+        }
         let summary = record.summary(&self.options.settings, self.now());
         // A client already holds an identical summary: a streamed delta, a
         // tool update or a plan that moved nothing in the thread row sends
@@ -17306,6 +17851,105 @@ impl Inner {
                     );
                 }
             }
+        }
+    }
+
+    /// A pending steer the provider read (ADR-183): its claim becomes the
+    /// user row of the turn it joined, where the provider read it.
+    ///
+    /// A receipt for a steer that is no longer waiting (its turn settled
+    /// first, or the write was reported unclear) changes nothing: whatever
+    /// row the person sees for it already says what is known.
+    async fn record_accepted_steer(&self, record: &mut ThreadRecord, message_id: &QueuedMessageId) {
+        let Some(at) = record
+            .awaiting_steers
+            .iter()
+            .position(|id| id == message_id)
+        else {
+            return;
+        };
+        record.awaiting_steers.remove(at);
+        record.shown_steers.retain(|id| id != message_id);
+        let Some(position) = record.claim_position(message_id) else {
+            return;
+        };
+        let claim = record.meta.claimed[position].clone();
+        let Some(turn_id) = record
+            .active
+            .as_ref()
+            .map(|active| active.turn_id.clone())
+            .filter(|turn| *turn == claim.turn_id)
+        else {
+            return;
+        };
+        let thread_id = record.meta.thread_id.clone();
+        let message = claim.message.clone();
+        record.attachment_prompt = rein_harness::prompt_suggestions::attachment_prompt(
+            &message.message.text,
+            message.message.attachments.len(),
+        );
+        record.drop_queued_row(message_id);
+        record.note_queue_change();
+        let mut domain = Vec::new();
+        let released = self.release_armed_limit(record, false, &mut domain);
+        self.cancel_released_limit(&thread_id, released).await;
+        let item_id = message
+            .item_id
+            .clone()
+            .unwrap_or_else(|| fresh_item_id("steer"));
+        let wire = vec![Event::ItemCompleted {
+            thread_id: thread_id.clone(),
+            turn_id,
+            item: Item::Message {
+                item_id: item_id.clone(),
+                role: MessageRole::User,
+                text: message.message.text.clone(),
+                attachments: message.message.attachments.clone(),
+            },
+            at: None,
+        }];
+        // The claim stays `sending` in storage until the row is durable, as
+        // for a steer the adapter confirmed at once.
+        let mut last_error = None;
+        for attempt in 1..=3 {
+            record
+                .meta
+                .claimed
+                .retain(|entry| &entry.message.message.message_id != message_id);
+            match self
+                .emit_steer(record, domain.clone(), wire.clone(), &item_id)
+                .await
+            {
+                Ok(_) => return,
+                Err(error) => {
+                    if record.claim_position(message_id).is_none() {
+                        record.meta.claimed.push(claim.clone());
+                    }
+                    last_error = Some(error);
+                    if attempt < 3 {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+        }
+        // The provider has the words; only the transcript row is missing.
+        // Keep the text visible as the row a restart would show, never sent
+        // again on its own.
+        tracing::error!(
+            %thread_id,
+            error = ?last_error,
+            "a steer reached the turn but its transcript row was not saved"
+        );
+        record
+            .meta
+            .claimed
+            .retain(|entry| &entry.message.message.message_id != message_id);
+        let mut row = message;
+        row.message.delivery_unknown = true;
+        restore_queue_item(record, claim.index as usize, row);
+        record.note_queue_change();
+        if let Err(error) = self.emit(record, Vec::new(), Vec::new()).await {
+            tracing::warn!(%error, "a delivered steer's recovery row could not be saved");
         }
     }
 
@@ -18010,6 +18654,10 @@ impl Inner {
                 pending_secrets: BTreeMap::new(),
                 last_signature: None,
                 last_published: None,
+                last_steer_ready: false,
+                awaiting_steers: Vec::new(),
+                shown_steers: Vec::new(),
+                restart_steer: None,
                 quiet_since_epoch: None,
                 transport_error_reported: None,
                 queue_revision: 0,
@@ -18280,6 +18928,7 @@ impl Inner {
                     dispatch.set_prompt_item_id(item_id);
                 }
                 record.active = Some(ActiveTurn {
+                    queue_id: None,
                     turn_id: parked.turn_id.clone(),
                     item_id: assistant_item_id(&parked.turn_id),
                     text: String::new(),
@@ -18378,6 +19027,8 @@ impl Inner {
         // inside this settlement's own append: waiting for a restart would hide
         // the row while the UI offers an edit the daemon refuses.
         record.settle_promoted_claim(turn_id);
+        // Steers the provider never answered did not reach this turn.
+        record.requeue_unread_steers(&self.in_flight_claim_ids());
 
         let now = self.now();
         let TurnEnd {
@@ -18593,11 +19244,30 @@ impl Inner {
         // sends it.
         let control_next = gate_open && record.goal_control_waits();
         let control_held = !record.meta.goal_controls.is_empty() && !control_next;
-        let promotable = (gate_open && !control_next && !control_held)
+        // A late steer refusal can restore a follow-up after settlement.
+        if record.meta.queued.is_empty() && record.meta.claimed.iter().all(|claim| claim.promoted) {
+            record.meta.restart.queue_held = false;
+        }
+        // A restart-mode steer cut this turn short so its row runs next, even
+        // while a Stop holds the rest of the queue (ADR-183).
+        // Read, not taken: a failed attempt is retried from its snapshot. The
+        // id names one message, so once that row has started it matches
+        // nothing.
+        let restart_row = record.restart_steer.as_ref().and_then(|id| {
+            record.meta.queued.iter().position(|entry| {
+                &entry.message.message_id == id && !entry.message.delivery_unknown
+            })
+        });
+        let promotable = (gate_open
+            && !control_next
+            && !control_held
+            && (restart_row.is_some() || !record.meta.restart.queue_held))
             .then(|| {
-                record.meta.queued.iter().position(|entry| {
-                    !entry.message.delivery_unknown
-                        && !record.held_promotions.contains(&entry.message.message_id)
+                restart_row.or_else(|| {
+                    record.meta.queued.iter().position(|entry| {
+                        !entry.message.delivery_unknown
+                            && !record.held_promotions.contains(&entry.message.message_id)
+                    })
                 })
             })
             .flatten();
@@ -19603,7 +20273,12 @@ impl Inner {
             pid,
             identity: self.agent_killer().identify(pid),
         });
-        let session: SharedSession = Arc::new(Mutex::new(session));
+        let session: SharedSession = Arc::new(SessionAccess {
+            steer_mode: session.steer_mode(),
+            interrupt: session.interrupt_handle(),
+            session: Mutex::new(session),
+            cancel: Mutex::new(()),
+        });
         // No settings lock here: it is not what keeps a value the person picked
         // while the harness was booting. The only write below that could undo
         // such a change is the resumed-model reconcile, and it writes only
@@ -20968,6 +21643,7 @@ impl Inner {
         // (ADR-157): a slow or half-gone computer never holds up a Stop.
         let confirmation = self.confirm_peer_ahead(dispatch.grant()).await;
         let mut guard = session.lock().await;
+        let cancel = session.cancel.lock().await;
         let generation = match self
             .claim_delivery(&handle, &dispatch, &session, handoff)
             .await
@@ -20990,6 +21666,7 @@ impl Inner {
                 return;
             }
         };
+        drop(cancel);
         // Test-only interleaving point: the dispatch is claimed and its prompt
         // is not on the wire yet.
         #[cfg(test)]
@@ -21123,7 +21800,21 @@ impl Inner {
             if let Some(prepared) = &memory {
                 input.text = rein_memory::render::with_prompt(&prepared.block, &input.text);
             }
-            guard.send_tagged(input, Some(&prompt_tag)).await
+            let fence = session.cancel.lock().await;
+            if dispatch.state() == DispatchState::ClaimedStopped {
+                return Err(rein_harness::HarnessError::NotSent {
+                    harness: guard.kind(),
+                    message: "the turn was stopped before its prompt was written".into(),
+                });
+            }
+            let mut write = guard.send_tagged(input, Some(&prompt_tag));
+            let first =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(write.as_mut().poll(cx))).await;
+            drop(fence);
+            match first {
+                std::task::Poll::Ready(result) => result,
+                std::task::Poll::Pending => write.await,
+            }
         }
         .await;
         drop(write_ticket);
@@ -21214,7 +21905,15 @@ impl Inner {
                 // settled, switched and handed over while the journal still
                 // calls the person's prompt undelivered. The handoff would then
                 // contain the reply without the request that produced it.
-                dispatch.accept_write(attempt);
+                {
+                    let mut record = handle.lock().await;
+                    dispatch.accept_write(attempt);
+                    if record.dispatch_for(&turn_id).is_some() && record.steer_ready() {
+                        if let Err(error) = self.emit(&mut record, Vec::new(), Vec::new()).await {
+                            tracing::warn!(%error, "could not publish steer readiness");
+                        }
+                    }
+                }
                 // It also ends a promoted claim, before the turn's held
                 // completion is released.
                 self.record_accepted_write(&handle, &dispatch, attempt)
@@ -22223,6 +22922,24 @@ impl Inner {
                 self.remember_advertised_commands(&record.meta, commands);
                 continue;
             }
+            // The provider answered a pending steer (ADR-183), ahead of any
+            // completion it affects.
+            if let HarnessEvent::SteerReceipt { steer_id, accepted } = event {
+                let message_id = QueuedMessageId::new(steer_id);
+                if accepted {
+                    self.record_accepted_steer(&mut record, &message_id).await;
+                } else if record.requeue_unread_steer(&message_id) {
+                    self.save_restored_queue(&mut record).await;
+                    let idle = record.active.is_none()
+                        && !record.meta.restart.queue_held
+                        && record.scheduled_limit.is_none();
+                    drop(record);
+                    if idle {
+                        self.spawn_advance(handle.clone());
+                    }
+                }
+                continue;
+            }
             // A predicted next prompt describes the thread, not a turn: it is
             // offered on the live summary and never journalled (ADR-143).
             if let HarnessEvent::PromptSuggestion { text, turn_id } = event {
@@ -22566,6 +23283,7 @@ impl Inner {
             match event {
                 // Taken out above, before any turn bookkeeping.
                 HarnessEvent::CommandsAdvertised { .. }
+                | HarnessEvent::SteerReceipt { .. }
                 | HarnessEvent::PromptSuggestion { .. }
                 | HarnessEvent::Goal { .. } => {}
                 HarnessEvent::ControlsChanged => {
@@ -26334,21 +27052,26 @@ fn restore_queue_item(record: &mut ThreadRecord, index: usize, message: StoredQu
 /// cannot read them back out. `steerable` is computed for this read: it says
 /// whether Send now would really steer this row into the turn running now.
 fn stored_queue_page(record: &ThreadRecord, offset: usize) -> Vec<rein_protocol::QueuedMessage> {
-    let steer_ready = record
-        .active
-        .as_ref()
-        .is_some_and(|active| active.dispatch.write_accepted())
-        && rein_harness::capabilities(record.meta.harness).steer;
-    let messages: Vec<rein_protocol::QueuedMessage> = record
+    let steer_ready = record.steer_ready();
+    let mut messages: Vec<rein_protocol::QueuedMessage> = record
         .meta
         .queued
         .iter()
         .map(|entry| {
             let mut message = entry.message.clone();
-            message.steerable = steer_ready && entry.ceiling.is_none() && !message.delivery_unknown;
+            message.steerable = steer_ready
+                && entry.ceiling.is_none()
+                && !message.delivery_unknown
+                && !(record.meta.harness == HarnessKind::ClaudeCode
+                    && message.text.trim_start().starts_with('/'));
             message
         })
         .collect();
+    for claim in record.steering_rows() {
+        let mut message = claim.message.message.clone();
+        message.steerable = false;
+        messages.insert((claim.index as usize).min(messages.len()), message);
+    }
     rein_protocol::queue_page(&messages, offset)
 }
 
@@ -26357,9 +27080,10 @@ fn queue_update(thread_id: &ThreadId, record: &ThreadRecord, seq: u64) -> QueueU
     QueueUpdate {
         thread_id: thread_id.clone(),
         queued: stored_queue_page(record, 0),
-        total: record.meta.queued.len() as u32,
+        total: record.visible_queue_len(),
         revision: record.queue_revision,
         seq,
+        steer_declined: false,
     }
 }
 
@@ -26448,7 +27172,7 @@ fn steer_error(error: rein_harness::HarnessError) -> ManagerError {
     if matches!(&error, rein_harness::HarnessError::Unsupported { .. }) {
         ManagerError::Unsupported(error.to_string())
     } else {
-        ManagerError::Internal(format!("could not steer the running turn: {error}"))
+        ManagerError::Conflict(format!("could not steer the running turn: {error}"))
     }
 }
 
@@ -26459,6 +27183,8 @@ fn steer_error(error: rein_harness::HarnessError) -> ManagerError {
 enum SteerFailure {
     /// The harness answered, and the message was not taken.
     Rejected(ManagerError),
+    /// The adapter itself reported a definite refusal. Grants are checked separately.
+    Declined,
     /// The outcome is unknown: a timeout, a dead transport, a channel closed.
     Unclear(ManagerError),
 }
@@ -26479,7 +27205,7 @@ fn steer_failure(error: rein_harness::HarnessError) -> SteerFailure {
         | HarnessError::Unsupported { .. }
         | HarnessError::ResumeUnconfirmed { .. }
         | HarnessError::Deferred { .. }
-        | HarnessError::NotSent { .. } => SteerFailure::Rejected(steer_error(error)),
+        | HarnessError::NotSent { .. } => SteerFailure::Declined,
         HarnessError::Transport { .. } | HarnessError::RateLimited { .. } => {
             SteerFailure::Unclear(steer_error(error))
         }
@@ -28994,7 +29720,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stop_during_startup_drops_the_prompt_and_runs_the_follow_up() {
+    async fn a_stop_during_startup_holds_the_follow_up_until_send_now() {
         let workspace = tempfile::tempdir().expect("tempdir");
         let (harness, gate) = FakeHarness::new().with_start_gate();
         let (harness, sessions) = harness.with_session_count();
@@ -29034,6 +29760,15 @@ mod tests {
         assert_eq!(stopped, created.turn_id);
         assert_eq!(status, TurnStatus::Interrupted);
 
+        assert_eq!(manager.thread_queue_len(&created.thread_id).await, Some(1));
+        manager
+            .queue_message(
+                &created.thread_id,
+                &queued.queued_message_id.unwrap(),
+                QueueAction::SendNow { turn_id: None },
+            )
+            .await
+            .unwrap();
         // Let the session finish starting. The stopped prompt is dropped; the
         // follow-up is delivered on that one session, under its own turn id.
         gate.release();
@@ -29134,7 +29869,14 @@ mod tests {
         let (harness, cancels) = harness.with_interrupt_count();
         let (harness, sessions) = harness.with_session_count();
         let host = HostId::new("host_test");
-        let manager = open_test_manager(harness, host.clone()).await;
+        let clock = Arc::new(ManualClock::new());
+        let manager = open_test_manager_with_clock(
+            harness,
+            host.clone(),
+            Arc::new(SqliteJournal::in_memory().await.unwrap()),
+            Some(clock.clone()),
+        )
+        .await;
         let mut events = manager.subscribe();
         let created = manager
             .create_thread(new_thread(host, workspace.path(), "first"))
@@ -29146,13 +29888,31 @@ mod tests {
         );
         assert_eq!(sessions.get(), 1);
 
-        manager
-            .interrupt(&created.thread_id)
-            .await
-            .expect("a stop after the prompt is on the wire is accepted");
+        clock.advance(chrono::Duration::seconds(1));
+        let handle = manager.inner.handle(&created.thread_id).await.unwrap();
+        let session = handle.lock().await.live_session().unwrap().clone();
+        let _busy = session.lock().await;
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            manager.interrupt(&created.thread_id),
+        )
+        .await
+        .expect("Stop bypasses the busy session")
+        .unwrap();
+        assert!(wait_until(|| cancels.get() == 1).await);
+        drop(_busy);
         let (turn, status) = next_turn_completion(&mut events).await;
         assert_eq!(turn, created.turn_id);
         assert_eq!(status, TurnStatus::Interrupted);
+        manager
+            .interrupt(&created.thread_id)
+            .await
+            .expect("exit grace");
+        clock.advance(chrono::Duration::seconds(3));
+        assert!(matches!(
+            manager.interrupt(&created.thread_id).await,
+            Err(ManagerError::Conflict(_))
+        ));
         assert_eq!(cancels.get(), 1, "the prompt on the wire was cancelled");
 
         // Releasing the withheld completion must not publish a second end.
@@ -29171,11 +29931,31 @@ mod tests {
         );
     }
 
-    /// A cancel the harness rejected without closing the session is not a
-    /// stop: the next Stop must try again instead of reporting the turn as
-    /// already stopped while it keeps running.
     #[tokio::test]
-    async fn a_second_stop_retries_a_failed_cancel() {
+    async fn a_stop_deadline_leaves_the_turn_live_for_force_stop() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (harness, _gate) = FakeHarness::new().with_completion_gate();
+        let (harness, sends) = harness.with_send_count();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness.with_ignored_interrupt(), host.clone()).await;
+        let created = manager
+            .create_thread(new_thread(host, workspace.path(), "first"))
+            .await
+            .unwrap();
+        sends.wait_for(1).await;
+        manager.interrupt(&created.thread_id).await.unwrap();
+        let summary = || async {
+            serde_json::to_value(manager.thread_summary(&created.thread_id).await.unwrap()).unwrap()
+        };
+        assert_eq!(summary().await["turn_controls"]["stopping"], true);
+        tokio::time::sleep(Duration::from_millis(10100)).await;
+        let state = summary().await;
+        assert!(state["turn_controls"]["force_stop"].is_string());
+        assert!(state["active_turn_id"].is_string());
+    }
+
+    #[tokio::test]
+    async fn a_second_stop_while_waiting_for_confirmation_is_idempotent() {
         let workspace = tempfile::tempdir().expect("tempdir");
         let (harness, completion) = FakeHarness::new().with_completion_gate();
         let (harness, sends) = harness.with_send_count();
@@ -29183,7 +29963,6 @@ mod tests {
         let harness = harness.with_interrupt_failure_once();
         let host = HostId::new("host_test");
         let manager = open_test_manager(harness, host.clone()).await;
-        let mut events = manager.subscribe();
         let created = manager
             .create_thread(new_thread(host, workspace.path(), "first"))
             .await
@@ -29195,39 +29974,11 @@ mod tests {
             .await
             .expect("thread handle");
 
-        // The first cancel fails with the session still open, so the turn is
-        // still live: the failure reaches the caller and nothing ended.
-        let error = manager
-            .interrupt(&created.thread_id)
-            .await
-            .expect_err("a failed cancel is reported, not acknowledged");
-        assert!(matches!(error, ManagerError::Internal(_)), "{error:?}");
-        assert_eq!(cancels.get(), 1, "the first Stop tried the cancel");
-        assert!(
-            handle.lock().await.active.is_some(),
-            "the turn is still running after a cancel that never arrived"
-        );
-
-        // The second Stop retries the cancel on the same claimed turn.
-        manager
-            .interrupt(&created.thread_id)
-            .await
-            .expect("the second Stop retries the cancel");
-        assert_eq!(cancels.get(), 2, "the second Stop sent the cancel again");
-        let (turn, status) =
-            tokio::time::timeout(Duration::from_secs(10), next_turn_completion(&mut events))
-                .await
-                .expect("the turn completed");
-        assert_eq!(turn, created.turn_id);
-        assert_eq!(
-            status,
-            TurnStatus::Interrupted,
-            "the retried cancel ended the turn"
-        );
-        assert!(
-            handle.lock().await.active.is_none(),
-            "the stopped turn is no longer active"
-        );
+        manager.interrupt(&created.thread_id).await.unwrap();
+        assert!(wait_until(|| cancels.get() == 1).await);
+        manager.interrupt(&created.thread_id).await.unwrap();
+        assert_eq!(cancels.get(), 1);
+        assert!(handle.lock().await.active.is_some());
         completion.release();
     }
 
@@ -29497,6 +30248,14 @@ mod tests {
         assert_eq!(stopped, created.turn_id);
         assert_eq!(status, TurnStatus::Interrupted);
 
+        manager
+            .queue_message(
+                &created.thread_id,
+                &queued.queued_message_id.unwrap(),
+                QueueAction::SendNow { turn_id: None },
+            )
+            .await
+            .unwrap();
         // The startup A outlived now fails. B is already the active turn, so
         // the failure must start a fresh session for it instead of leaving it
         // Working with no session.
@@ -32173,6 +32932,9 @@ mod tests {
         let (harness, sends) = harness.with_send_count();
         let (harness, gate) = harness.with_send_gate_after(1);
         let harness = harness.with_send_failure_after(1, "codex turn/start timed out");
+        // Hold back the interrupt acknowledgment to exercise the failed write
+        // path even when Stop can reach the adapter while send holds its lock.
+        let harness = harness.with_ignored_interrupt();
         let host = HostId::new("host_test");
         let manager =
             Arc::new(open_test_manager_with_journal(harness, host.clone(), journal).await);
@@ -32206,8 +32968,7 @@ mod tests {
             .await
             .expect("thread handle");
         // The person stops the turn while its write is still in the adapter.
-        // The Stop marks the dispatch stopped before it waits for the session
-        // lock the write holds.
+        // The Stop marks the dispatch without waiting for the write.
         let stopping = tokio::spawn({
             let manager = Arc::clone(&manager);
             let thread_id = created.thread_id.clone();
@@ -32617,7 +33378,7 @@ mod tests {
             .await,
             "the first startup is in flight"
         );
-        manager
+        let duplicate = manager
             .send_message(&thread_id, "continue".into(), Vec::new())
             .await
             .expect("queue the duplicate");
@@ -32627,13 +33388,21 @@ mod tests {
             .expect("queue the other prompt");
         assert_eq!(handle.lock().await.meta.queued.len(), 2, "two prompts wait");
 
-        // A Stop ends the turn that never reached the harness and promotes the
+        // Stop ends the turn before it reaches the harness. Resume with the
         // queued "continue". The startup then fails its dead resume, so the
         // promoted turn is the one that falls back to the handoff.
         manager
             .interrupt(&thread_id)
             .await
             .expect("the starting turn is stopped");
+        manager
+            .queue_message(
+                &thread_id,
+                &duplicate.queued_message_id.unwrap(),
+                QueueAction::SendNow { turn_id: None },
+            )
+            .await
+            .unwrap();
         let promoted = handle
             .lock()
             .await
@@ -46819,6 +47588,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn generic_acp_steer_cancels_then_reprompts() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (harness, gate) = FakeHarness::new()
+            .with_kind(HarnessKind::Acp)
+            .with_instance("demo")
+            .with_completion_gate();
+        let (harness, sends) = harness.with_send_count();
+        let (harness, stops) = harness.with_interrupt_count();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mut events = manager.subscribe();
+        let mut request = new_thread(host, workspace.path(), "first");
+        request.harness = HarnessKind::Acp;
+        request.agent_id = Some("demo".into());
+        let created = manager.create_thread(request).await.unwrap();
+        sends.wait_for(1).await;
+        let handle = manager.inner.handle(&created.thread_id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !handle
+                .lock()
+                .await
+                .active
+                .as_ref()
+                .unwrap()
+                .dispatch
+                .write_accepted()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        manager
+            .send_message_with(
+                &created.thread_id,
+                "change direction".into(),
+                vec![],
+                SendMode::Steer,
+                Some(created.turn_id.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Interrupted);
+        sends.wait_for(2).await;
+        assert_eq!(stops.get(), 1);
+        gate.release();
+    }
+
+    #[tokio::test]
     async fn a_steer_lands_in_the_running_turn_and_is_never_queued() {
         let workspace = tempfile::tempdir().expect("tempdir");
         let (harness, steers) = FakeHarness::with_events(running_script())
@@ -47624,7 +48442,10 @@ mod tests {
             snapshot.summary.queued_count, 0,
             "a refused steer is not queued"
         );
-        assert!(!snapshot.summary.steer, "Claude does not advertise steer");
+        assert!(
+            !snapshot.summary.steer,
+            "a queue-only session does not advertise steer"
+        );
         assert!(
             !snapshot.events.iter().any(|seq| matches!(
                 &seq.event,
@@ -48409,6 +49230,424 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stop_holds_a_steer_declined_after_settlement() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (harness, _completion) = FakeHarness::new()
+            .with_kind(HarnessKind::Codex)
+            .with_steer_rejection("turn ended")
+            .with_completion_gate();
+        let host = HostId::new("host_test");
+        let manager = Arc::new(open_test_manager(harness, host.clone()).await);
+        let mut events = manager.subscribe();
+        let mut request = new_thread(host, workspace.path(), "A");
+        request.harness = HarnessKind::Codex;
+        let created = manager.create_thread(request).await.expect("create");
+        wait_for_running_turn(&mut events).await;
+
+        // Hold the steer after its `sending` claim is durable and before the
+        // adapter sees the text.
+        let pause = Arc::new(DeliveryPause::default());
+        *manager
+            .inner
+            .deliver_pause
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pause.clone());
+        let steering = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            let thread_id = created.thread_id.clone();
+            let turn_id = created.turn_id.clone();
+            async move {
+                manager
+                    .send_message_with(
+                        &thread_id,
+                        "go left".into(),
+                        Vec::new(),
+                        SendMode::Steer,
+                        Some(turn_id),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), pause.checked.notified())
+            .await
+            .expect("the steer reached its write");
+
+        manager.interrupt(&created.thread_id).await.unwrap();
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Interrupted);
+        pause.resume.notify_one();
+        let reply = steering.await.unwrap().unwrap();
+        let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
+        assert_eq!(page.queued.len(), 1);
+        assert_eq!(
+            reply.queued_message_id,
+            Some(page.queued[0].message_id.clone())
+        );
+        let summary = manager.thread_summary(&created.thread_id).await.unwrap();
+        assert!(summary.active_turn_id.is_none());
+        assert!(summary.turn_controls.unwrap().queue_held);
+    }
+
+    /// A Codex-shaped fake whose steers the provider answers only later, the
+    /// way Claude Code and OpenCode do (ADR-183), with one turn running.
+    async fn pending_steer_thread() -> (
+        ThreadManager,
+        broadcast::Receiver<WireEvent>,
+        CreatedThread,
+        rein_harness::SteerCount,
+        rein_harness::EventInjector,
+        tempfile::TempDir,
+    ) {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (harness, steers) = FakeHarness::with_events(running_script())
+            .with_kind(HarnessKind::Codex)
+            .with_steer_count();
+        let (harness, injector) = harness.with_pending_steers().with_event_injector();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mut events = manager.subscribe();
+        let mut request = new_thread(host, workspace.path(), "first");
+        request.harness = HarnessKind::Codex;
+        let created = manager.create_thread(request).await.expect("create");
+        wait_for_running_turn(&mut events).await;
+        (manager, events, created, steers, injector, workspace)
+    }
+
+    async fn steer_now(
+        manager: &ThreadManager,
+        created: &CreatedThread,
+        text: &str,
+    ) -> AcceptedMessage {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            manager.send_message_with(
+                &created.thread_id,
+                text.into(),
+                vec![],
+                SendMode::Steer,
+                Some(created.turn_id.clone()),
+            ),
+        )
+        .await
+        .expect("a steer never waits for the provider's receipt")
+        .expect("the transport took the steer")
+    }
+
+    fn queued_texts(page: &QueueUpdate) -> Vec<&str> {
+        page.queued.iter().map(|row| row.text.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_pending_steer_is_journaled_into_its_turn_when_the_agent_reads_it() {
+        let (manager, mut events, created, steers, injector, _workspace) =
+            pending_steer_thread().await;
+        let reply = steer_now(&manager, &created, "go left").await;
+        assert!(reply.steer_pending);
+        let id = steers.ids()[0].clone();
+        assert_eq!(
+            reply.queued_message_id.as_ref().map(|id| id.as_str()),
+            Some(id.as_str())
+        );
+        // Until the agent reads it, it is the steering row, not a transcript row.
+        let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
+        assert_eq!(queued_texts(&page), ["go left"]);
+        assert!(!page.queued[0].steerable && !page.queued[0].delivery_unknown);
+
+        injector
+            .send(HarnessEvent::SteerReceipt {
+                steer_id: id,
+                accepted: true,
+            })
+            .await;
+        let turn = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Event::ItemCompleted {
+                    turn_id,
+                    item:
+                        Item::Message {
+                            role: MessageRole::User,
+                            text,
+                            ..
+                        },
+                    ..
+                } = next_event(&mut events).await.event
+                    && text == "go left"
+                {
+                    return turn_id;
+                }
+            }
+        })
+        .await
+        .expect("the read steer is journaled");
+        assert_eq!(turn, created.turn_id, "it joined the turn that was running");
+        let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
+        assert!(page.queued.is_empty(), "{page:?}");
+        manager.shutdown().await;
+    }
+
+    /// A resend of a steer the agent has not read yet gets the answer the
+    /// first reply carried: pending, not "went to the queue".
+    #[tokio::test]
+    async fn a_resent_pending_steer_is_still_answered_as_pending() {
+        let (manager, _events, created, steers, injector, _workspace) =
+            pending_steer_thread().await;
+        let first = tokio::time::timeout(
+            Duration::from_secs(2),
+            manager.send_client_message(
+                &created.thread_id,
+                "go left".into(),
+                Vec::new(),
+                SendMode::Steer,
+                Some(created.turn_id.clone()),
+                "cm-pending",
+            ),
+        )
+        .await
+        .expect("a steer never waits for the provider's receipt")
+        .expect("the transport took the steer");
+        assert!(first.steer_pending);
+        let resent = manager
+            .client_message_receipt(&created.thread_id, "cm-pending")
+            .await
+            .expect("lookup")
+            .expect("the steer is found by its client id");
+        assert!(resent.steer_pending, "{resent:?}");
+        assert_eq!(resent.queued_message_id, first.queued_message_id);
+
+        injector
+            .send(HarnessEvent::SteerReceipt {
+                steer_id: steers.ids()[0].clone(),
+                accepted: true,
+            })
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let read = manager
+                    .inner
+                    .handle(&created.thread_id)
+                    .await
+                    .unwrap()
+                    .lock()
+                    .await
+                    .awaiting_steers
+                    .is_empty();
+                if read {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the agent read the steer");
+        let after = manager
+            .client_message_receipt(&created.thread_id, "cm-pending")
+            .await
+            .expect("lookup")
+            .expect("the steer is still found by its client id");
+        assert!(!after.steer_pending, "a read steer is no longer pending");
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_declined_pending_steer_goes_back_to_the_queue_front() {
+        let (manager, _events, created, steers, injector, _workspace) =
+            pending_steer_thread().await;
+        manager
+            .send_message(&created.thread_id, "still queued".into(), Vec::new())
+            .await
+            .expect("queue");
+        steer_now(&manager, &created, "go left").await;
+        injector
+            .send(HarnessEvent::SteerReceipt {
+                steer_id: steers.ids()[0].clone(),
+                accepted: false,
+            })
+            .await;
+        let page = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
+                if page.queued.first().is_some_and(|row| row.text == "go left")
+                    && page.queued.len() == 2
+                    && manager
+                        .inner
+                        .handle(&created.thread_id)
+                        .await
+                        .unwrap()
+                        .lock()
+                        .await
+                        .awaiting_steers
+                        .is_empty()
+                {
+                    return page;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the declined steer is first in the queue");
+        assert_eq!(queued_texts(&page), ["go left", "still queued"]);
+        assert!(
+            page.queued.iter().all(|row| !row.delivery_unknown),
+            "a declined steer never reached the model"
+        );
+        let summary = manager.thread_summary(&created.thread_id).await.unwrap();
+        assert_eq!(summary.active_turn_id, Some(created.turn_id.clone()));
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_stop_puts_an_unread_steer_back_at_the_front_of_the_held_queue() {
+        let (manager, mut events, created, _steers, _injector, _workspace) =
+            pending_steer_thread().await;
+        manager
+            .send_message(&created.thread_id, "still queued".into(), Vec::new())
+            .await
+            .expect("queue");
+        steer_now(&manager, &created, "go left").await;
+        manager.interrupt(&created.thread_id).await.unwrap();
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Interrupted);
+        let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
+        assert_eq!(queued_texts(&page), ["go left", "still queued"]);
+        assert!(page.queued.iter().all(|row| !row.delivery_unknown));
+        let summary = manager.thread_summary(&created.thread_id).await.unwrap();
+        assert!(summary.active_turn_id.is_none(), "the Stop holds the queue");
+        assert!(summary.turn_controls.unwrap().queue_held);
+        manager.shutdown().await;
+    }
+
+    /// A restart-mode steer (ACP) sent after a Stop held the queue starts its
+    /// own row when the turn it cut short settles; the held rows stay held.
+    #[tokio::test]
+    async fn a_restart_steer_starts_even_while_a_stop_holds_the_queue() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (harness, sent) = FakeHarness::with_events(running_script())
+            .with_kind(HarnessKind::Acp)
+            .with_instance("demo")
+            .with_sent_prompts();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mut events = manager.subscribe();
+        let mut request = new_thread(host, workspace.path(), "A");
+        request.harness = HarnessKind::Acp;
+        request.agent_id = Some("demo".into());
+        let created = manager.create_thread(request).await.expect("create");
+        wait_for_running_turn(&mut events).await;
+        manager
+            .send_message(&created.thread_id, "held row".into(), Vec::new())
+            .await
+            .expect("queue");
+        manager.interrupt(&created.thread_id).await.unwrap();
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Interrupted);
+        let b = manager
+            .send_message(&created.thread_id, "B".into(), Vec::new())
+            .await
+            .expect("B starts past the held row");
+        assert!(b.queued_message_id.is_none(), "B is a turn of its own");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let summary = manager.thread_summary(&created.thread_id).await.unwrap();
+                if summary.active_turn_id.as_ref() == Some(&b.turn_id)
+                    && summary
+                        .turn_controls
+                        .is_some_and(|controls| controls.steer_ready)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("B takes a steer");
+        manager
+            .send_message_with(
+                &created.thread_id,
+                "go left".into(),
+                vec![],
+                SendMode::Steer,
+                Some(b.turn_id.clone()),
+            )
+            .await
+            .expect("the restart steer is accepted");
+        assert_eq!(next_turn_status(&mut events).await, TurnStatus::Interrupted);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if sent.get().iter().any(|text| text.contains("go left")) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the steer's own row starts under the Stop's hold");
+        let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
+        assert_eq!(queued_texts(&page), ["held row"], "the held row waits");
+        let summary = manager.thread_summary(&created.thread_id).await.unwrap();
+        assert!(summary.turn_controls.unwrap().queue_held);
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_direct_steer_is_accepted_at_the_queue_front_once() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (harness, steers) = FakeHarness::with_events(running_script())
+            .with_kind(HarnessKind::Codex)
+            .with_steer_count();
+        let harness = harness.with_steer_rejection("turn_nope does not exist");
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mut events = manager.subscribe();
+        let mut request = new_thread(host, workspace.path(), "first");
+        request.harness = HarnessKind::Codex;
+        let created = manager.create_thread(request).await.expect("create");
+        wait_for_running_turn(&mut events).await;
+        let _queued = manager
+            .send_message(&created.thread_id, "still queued".into(), Vec::new())
+            .await
+            .expect("queue");
+        let reply = manager
+            .send_message_with(
+                &created.thread_id,
+                "urgent".into(),
+                vec![],
+                SendMode::Steer,
+                Some(created.turn_id.clone()),
+            )
+            .await
+            .expect("accepted into the queue");
+        let page = manager.thread_queue(&created.thread_id, 0).await.unwrap();
+        assert_eq!(page.queued[0].text, "urgent");
+        assert_eq!(
+            reply.queued_message_id,
+            Some(page.queued[0].message_id.clone())
+        );
+        assert_eq!(steers.get(), 0, "no steer reached the agent");
+    }
+
+    #[tokio::test]
+    async fn steer_readiness_refreshes_rows_waiting_at_startup() {
+        let workspace = tempfile::tempdir().unwrap();
+        let (harness, gate) = FakeHarness::with_events(running_script())
+            .with_kind(HarnessKind::Codex)
+            .with_start_gate();
+        let host = HostId::new("host_test");
+        let manager = open_test_manager(harness, host.clone()).await;
+        let mut events = manager.subscribe();
+        let mut request = new_thread(host, workspace.path(), "first");
+        request.harness = HarnessKind::Codex;
+        let created = manager.create_thread(request).await.unwrap();
+        manager
+            .send_message(&created.thread_id, "next".into(), vec![])
+            .await
+            .unwrap();
+        let before = manager.thread_queue(&created.thread_id, 0).await.unwrap();
+        assert!(!before.queued[0].steerable);
+        gate.release();
+        wait_for_running_turn(&mut events).await;
+        let after = manager.thread_queue(&created.thread_id, 0).await.unwrap();
+        assert!(after.revision > before.revision);
+        assert!(after.queued[0].steerable);
+    }
+
+    #[tokio::test]
     async fn a_refused_steer_keeps_the_message_queued() {
         let workspace = tempfile::tempdir().expect("tempdir");
         let (harness, _steers) = FakeHarness::with_events(running_script())
@@ -48428,7 +49667,7 @@ mod tests {
             .expect("queue");
         let message_id = queued.queued_message_id.expect("queued id");
 
-        let failed = manager
+        let declined = manager
             .queue_message(
                 &created.thread_id,
                 &message_id,
@@ -48436,8 +49675,9 @@ mod tests {
                     turn_id: Some(created.turn_id.clone()),
                 },
             )
-            .await;
-        assert!(failed.is_err(), "the refusal is reported");
+            .await
+            .expect("a declined steer is a typed answer, not an error");
+        assert!(declined.steer_declined, "the decline is reported as such");
         let queue = manager
             .thread_queue(&created.thread_id, 0)
             .await
@@ -48484,8 +49724,9 @@ mod tests {
                     turn_id: Some(created.turn_id.clone()),
                 },
             )
-            .await;
-        assert!(failed.is_err(), "the closed writer is reported");
+            .await
+            .expect("a declined steer is a typed answer");
+        assert!(failed.steer_declined, "the closed writer is reported");
         let queue = manager
             .thread_queue(&created.thread_id, 0)
             .await
@@ -51715,8 +52956,9 @@ mod tests {
                     turn_id: Some(created.turn_id.clone()),
                 },
             )
-            .await;
-        assert!(failed.is_err(), "the refusal is reported");
+            .await
+            .expect("a declined steer is a typed answer");
+        assert!(failed.steer_declined, "the refusal is reported");
         let queue = manager
             .thread_queue(&created.thread_id, 0)
             .await
@@ -55905,7 +57147,7 @@ mod tests {
         .await
         .expect("the source dispatch waited for the copy");
 
-        // A second message queues behind it, and stopping that waiting turn
+        // A second message queues behind it. After Stop, Send now
         // promotes the queued message while the copy still runs.
         let queued = manager
             .send_message(&created.thread_id, "queued behind".into(), Vec::new())
@@ -55919,6 +57161,14 @@ mod tests {
             .interrupt(&created.thread_id)
             .await
             .expect("stop the waiting turn");
+        manager
+            .queue_message(
+                &created.thread_id,
+                &queued.queued_message_id.unwrap(),
+                QueueAction::SendNow { turn_id: None },
+            )
+            .await
+            .unwrap();
         wait_for_turn_completions(&mut events, &[source_turn.turn_id]).await;
 
         // The promotion is durable: the queue row is gone and its claim names
@@ -59985,6 +61235,15 @@ mod tests {
             .await
             .expect("stop the first turn");
 
+        // Explicit Stop holds the follow-up until the person resumes it.
+        manager
+            .queue_message(
+                &created.thread_id,
+                &follow_up.queued_message_id.unwrap(),
+                QueueAction::SendNow { turn_id: None },
+            )
+            .await
+            .unwrap();
         // The startup that was already running now carries the promoted turn.
         start.release();
         let (turn_id, status, reply) = loop {
@@ -60835,31 +62094,21 @@ mod tests {
         };
         answer_pause.removed.notified().await;
 
-        // Hold the session so the Stop is queued on it before the answer gets
-        // there, then let the Stop take it and pause before the record lock.
-        let session = handle
-            .lock()
-            .await
-            .live_session()
-            .cloned()
-            .expect("live session");
-        let held_session = session.lock().await;
-        let stopping = {
-            let manager = Arc::clone(&manager);
-            let thread_id = created.thread_id.clone();
-            tokio::spawn(async move { manager.interrupt(&thread_id).await })
-        };
-        tokio::task::yield_now().await;
         let stop_pause = Arc::new(StopPause::default());
         *manager
             .inner
             .stop_pause
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(stop_pause.clone());
-        drop(held_session);
+        let stopping = {
+            let manager = Arc::clone(&manager);
+            let thread_id = created.thread_id.clone();
+            tokio::spawn(async move { manager.interrupt(&thread_id).await })
+        };
+        tokio::task::yield_now().await;
         stop_pause.held.notified().await;
 
-        // With the Stop holding the session, the answer must not be holding
+        // With the Stop holding the cancel fence, the answer must not be holding
         // the record while it waits for that session.
         answer_pause.resume.notify_one();
         tokio::task::yield_now().await;
