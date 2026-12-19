@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadSummary } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
@@ -245,6 +245,37 @@ describe("the Side chat tab", () => {
     selectSideChat("parent", "side_1");
     render(<SideChatPanel thread={parent} />);
     expect(visitThread).toHaveBeenCalledWith("side_1");
+  });
+
+  it("leaves an answer unread while the window is hidden, and records it when shown", () => {
+    let visibility: DocumentVisibilityState = "hidden";
+    const hidden = vi
+      .spyOn(document, "visibilityState", "get")
+      .mockImplementation(() => visibility);
+    try {
+      const parent = summary();
+      const side = summary({
+        thread_id: "side_1",
+        title: "why is CI red?",
+        side_chat_of: "parent",
+        forked_from: { thread_id: "parent", turn_id: "t1" },
+        section: "active",
+        unread: true,
+      });
+      seed([parent, side], { parent: parentTurns, side_1: parentTurns });
+      selectSideChat("parent", "side_1");
+      render(<SideChatPanel thread={parent} />);
+      expect(visitThread).not.toHaveBeenCalled();
+
+      visibility = "visible";
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(visitThread).toHaveBeenCalledTimes(1);
+      expect(visitThread).toHaveBeenCalledWith("side_1");
+    } finally {
+      hidden.mockRestore();
+    }
   });
 
   it("asks a new side question from the parent's latest finished turn", async () => {

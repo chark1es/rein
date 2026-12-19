@@ -37,7 +37,6 @@ import {
   setPanelTab,
   toggleTerminal,
   useApp,
-  visitThread,
 } from "@/lib/store/appStore";
 import type { ApprovalItem, MessageItem } from "@/lib/store/projection";
 import { cn } from "@/lib/utils";
@@ -51,6 +50,7 @@ import { ThreadContextBar } from "./ThreadContextBar";
 import { ThreadHeader } from "./ThreadHeader";
 import { ThreadLoadingSkeleton, ThreadLoadingStream, useThreadLoadClock } from "./ThreadSkeletons";
 import { ThreadStream } from "./ThreadStream";
+import { VisitWhileViewed } from "./VisitWhileViewed";
 
 function WaitingForTurn({
   threadId,
@@ -139,11 +139,9 @@ export function ThreadPane({ threadId }: { threadId: string }) {
 
   // While the thread is open it stays seen, as in T3: a turn that finishes
   // under the person's eyes, or a thread reached by a link or a reload, is
-  // recorded as visited instead of reading Unread in the list.
+  // recorded as visited instead of reading Unread in the list, while its
+  // window is shown and focused (`VisitWhileViewed`).
   const unread = summary ? isUnread(summary) : false;
-  useEffect(() => {
-    if (unread) visitThread(threadId);
-  }, [threadId, unread]);
 
   // The delegated row in the stream opens the right panel's Subagents tab on
   // desktop, or the sheet's Subagents segment on a phone.
@@ -559,6 +557,7 @@ export function ThreadPane({ threadId }: { threadId: string }) {
 
   return (
     <>
+      <VisitWhileViewed threadId={threadId} unread={unread} />
       {main}
       {sheet}
     </>
