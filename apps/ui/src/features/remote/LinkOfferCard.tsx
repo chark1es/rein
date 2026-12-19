@@ -1,9 +1,15 @@
+import { TriangleAlertIcon } from "lucide-react";
 import { useId, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 
 import { directComputerInUse } from "@/lib/client/secure";
 import { i18n } from "@/lib/i18n";
-import { acceptDaemonLink, type DaemonLinkOffer } from "@/lib/platform/daemonLink";
+import {
+  acceptDaemonLink,
+  browserWayIn,
+  type DaemonLinkOffer,
+  sameWayIn,
+} from "@/lib/platform/daemonLink";
 import {
   currentLinkOffer,
   type DirectLinkOffer,
@@ -34,13 +40,22 @@ export function addressHost(address: string): string {
  * QR. A direct offer is measured again first: if the direct computer in use
  * changed since it was drawn (another pairing took over, or one was
  * forgotten), the card is redrawn with the new facts and waits for a fresh
- * yes instead of replacing a computer the person was never told about.
+ * yes instead of replacing a computer the person was never told about. A
+ * daemon offer likewise, when the direct pairing or the rein-connect
+ * computer in front it gives way to changed.
  */
 async function accept(offer: LinkOffer): Promise<void> {
   if (offer.kind === "direct") {
     const inUse = await directComputerInUse();
     if ((inUse?.daemonPublic ?? null) !== offer.inUse) {
       replaceLinkOffer(offer, directLinkOffer(linkOf(offer), inUse, true));
+      return;
+    }
+  }
+  if (offer.kind === "daemon") {
+    const wayIn = await browserWayIn();
+    if (!sameWayIn(wayIn, offer.replaces)) {
+      replaceLinkOffer(offer, { ...offer, replaces: wayIn, changed: true });
       return;
     }
   }
@@ -74,6 +89,7 @@ function OfferCard({
   relation,
   changed = false,
   warning = null,
+  notes = [],
   action,
 }: {
   offer: LinkOffer;
@@ -83,6 +99,8 @@ function OfferCard({
   changed?: boolean;
   /** A risk the person must read before saying yes. */
   warning?: string | null;
+  /** What a yes takes the place of, said before the relation. */
+  notes?: string[];
   action: string;
 }) {
   const { t } = useTranslation("pairing");
@@ -106,10 +124,16 @@ function OfferCard({
         </p>
       ) : null}
       {warning ? (
-        <p className="q-ac-note-body" role="alert">
-          {warning}
+        <p className="q-ac-offer-warning" role="alert">
+          <TriangleAlertIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
+          <span>{warning}</span>
         </p>
       ) : null}
+      {notes.map((note) => (
+        <p key={note} className="q-ac-note-body">
+          {note}
+        </p>
+      ))}
       <p className="q-ac-note-body">{relation}</p>
       <p className="q-ac-note-body">{t("add.offer.caution")}</p>
       <div className="q-ac-note-acts">
@@ -192,11 +216,39 @@ function ConnectOffer({ offer }: { offer: Extract<LinkOffer, { kind: "connect" }
 function DaemonOffer({ offer }: { offer: DaemonLinkOffer }) {
   const { t } = useTranslation("pairing");
   const rows = [{ label: t("add.offer.address"), value: offer.daemon }];
-  const relation = offer.tokenOnly
-    ? t("add.offer.daemonTokenReplaces")
-    : offer.token === null
-      ? t("add.offer.daemonReplacesNoToken", { current: offer.current })
-      : t("add.offer.daemonReplaces", { current: offer.current });
+  // What boot dials before this daemon gives way on a yes: named in a row
+  // and said in full, so the yes covers what really changes.
+  const { remote, direct } = offer.replaces;
+  const directName = direct
+    ? direct.label || (direct.endpoint && addressHost(direct.endpoint))
+    : "";
+  const notes: string[] = [];
+  if (remote) {
+    rows.push({ label: t("add.offer.inFront"), value: remote.name });
+    notes.push(t("add.offer.daemonReplacesRemote", { name: remote.name }));
+  }
+  if (direct) {
+    if (directName) rows.push({ label: t("add.offer.pairedDirectly"), value: directName });
+    notes.push(
+      directName
+        ? t("add.offer.daemonReplacesDirect", { name: directName })
+        : t("add.offer.daemonReplacesDirectUnnamed"),
+    );
+  }
+  const relation =
+    notes.length > 0
+      ? offer.usesSavedToken
+        ? t("add.offer.daemonSavedToken")
+        : offer.token === null
+          ? t("add.offer.daemonBringsNoToken")
+          : t("add.offer.daemonBringsToken")
+      : offer.tokenOnly
+        ? t("add.offer.daemonTokenReplaces")
+        : offer.usesSavedToken
+          ? t("add.offer.daemonBackToDefault", { current: offer.current })
+          : offer.token === null
+            ? t("add.offer.daemonReplacesNoToken", { current: offer.current })
+            : t("add.offer.daemonReplaces", { current: offer.current });
   return (
     <OfferCard
       offer={offer}
@@ -207,6 +259,8 @@ function DaemonOffer({ offer }: { offer: DaemonLinkOffer }) {
       }
       rows={rows}
       relation={relation}
+      notes={notes}
+      changed={offer.changed ?? false}
       warning={offer.plaintextRemote ? t("add.offer.daemonPlaintext", { host: offer.host }) : null}
       action={t("add.offer.connect")}
     />

@@ -45,7 +45,7 @@ import {
 } from "@/lib/store/appStore";
 import { SCOPE_SEPARATOR } from "@/lib/store/machines";
 import { watchAppAway } from "./appAway";
-import { readBrowserDaemonLink } from "./daemonLink";
+import { browserDaemon, browserWayIn, readBrowserDaemonLink } from "./daemonLink";
 import { markDelivered, takeUndelivered } from "./deliveredLinks";
 import { hostedPageCannotOpen, isHostedWeb } from "./hosted";
 import { directLinkOffer, offerPairingLink, recordAnsweredLaunchLinks } from "./linkOffer";
@@ -475,13 +475,16 @@ async function offerBootPairing(): Promise<void> {
  * The desktop and phone shells and the hosted web app never get here
  * (`takeBootDaemonLink` is null there).
  */
-function offerBootDaemonLink(): void {
+async function offerBootDaemonLink(): Promise<void> {
   const link = takeBootDaemonLink();
   if (link === null) return;
   // Demo mode (ADR-069) dials no daemon at all.
   if (isDemoMode()) return;
   try {
-    const decision = readBrowserDaemonLink(link);
+    // Measured against what boot really dials: a direct pairing or a
+    // rein-connect computer in front is named on the card, and gives way on
+    // a yes.
+    const decision = readBrowserDaemonLink(link, browserDaemon(await browserWayIn()));
     if (decision.kind === "daemon") offerPairingLink(decision);
   } catch (error) {
     launchFailures.push(error);
@@ -631,7 +634,7 @@ export async function preparePlatform(): Promise<void> {
   await prepareSecrets();
   if (isMobileShell) recordAnsweredLaunchLinks();
   await offerBootPairing();
-  offerBootDaemonLink();
+  await offerBootDaemonLink();
   if (!isMobileShell) return;
   watchDeepLinks();
   // Android keeps the page running once the app is put away; iOS suspends it.

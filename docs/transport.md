@@ -910,9 +910,11 @@ runs this UI (`vite dev`, `vite preview`, a self-hosted copy) takes both off the
 saves neither: any page can link there with its own daemon. It dials the daemon you said yes to,
 or the default `ws://127.0.0.1:47800/ws` with the saved token. A link that changes nothing is
 simply dropped; any other opens Add a computer with a card that names the daemon's full address
-and warns about plain `ws://` off this computer, and only **Connect** saves it (ADR-230). Your
-saved token is never sent to a different daemon. A link with a parameter twice, or an address
-with a user name, password or fragment, is refused.
+and warns about plain `ws://` off this computer, and only **Connect** saves it (ADR-230). When the
+tab uses a direct pairing or a rein-connect computer instead, the card names it, and **Connect**
+forgets the pairing and puts the daemon in front. Your saved token is never sent to a different
+daemon and stays saved for the default one. A link with a parameter twice, or an address with a
+user name, password or fragment, is refused.
 
 **The hosted web app** (ADR-098) is this client served by a relay at `/app/`. It signs in only to
 that relay, has no loopback daemon, and reaches computers only through rein-connect: the relay

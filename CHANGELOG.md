@@ -98,8 +98,10 @@ All notable changes to rein are recorded here. The format follows
   someone else's computer. Now both values leave the address bar at once and nothing is saved:
   Add a computer asks first, naming the daemon's full address and warning when it is unencrypted
   `ws://` off this computer, and only **Connect** saves it. A link that changes nothing asks
-  nothing, your saved token is never sent to another daemon, and a link that names a value twice
-  or an address with a user name in it is refused. The desktop and phone apps' own start-up
+  nothing, your saved token is never sent to another daemon (and stays saved for the daemon on
+  this computer), and a link that names a value twice or an address with a user name or `#` in it
+  is refused. If the tab uses a directly paired computer or one on your rein-connect account, the
+  card names it and says that **Connect** replaces it, and it does. The desktop and phone apps' own start-up
   address keeps working with no prompt (ADR-230).
 - **A browser link with `?pair=` no longer pairs by itself.** Opening the page your computer
   serves, or the web app at `/app/`, with a `?pair=` link used to store that pairing and connect to

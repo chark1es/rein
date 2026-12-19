@@ -8307,6 +8307,21 @@ dl.q-tool-io-in {
   color: var(--fg);
   overflow-wrap: anywhere;
 }
+/* A risk to read before the yes (plain ws:// off this computer): the
+   warning tone on its own soft fill, quieter than an error. */
+.q-ac-offer-warning {
+  display: flex;
+  gap: 8px;
+  margin: 2px 0 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.q-ac-offer-warning .q-icon {
+  flex: none;
+  margin-top: 3px;
+}
 /* A long name in another language wraps inside the card, never past it. */
 .q-ac-offer .q-ac-note-acts .q-btn {
   height: auto;

@@ -25,6 +25,8 @@
  * (ADR-098) drops both values unread.
  */
 
+import { clearActiveRemote, readActiveRemote } from "@/features/remote/active";
+import { directComputerInUse, forgetDirectPairing, hasStoredSecurity } from "@/lib/client/secure";
 import { i18n } from "@/lib/i18n";
 import { withBase } from "@/lib/router";
 import { LinkError } from "./pairingUrl";
@@ -35,12 +37,37 @@ export const DEFAULT_WS_URL = "ws://127.0.0.1:47800/ws";
 
 const TOKEN_KEY = "rein.token";
 const DAEMON_PAIRING_KEY = "rein.pairing";
+const PAIRING_URI_KEY = "rein.secure.pairing-uri";
 
 /** Every `?daemon=` and `?token=` value a browser tab was opened with. */
 export type BootDaemonLink = { daemons: string[]; tokens: string[] };
 
+/**
+ * What boot dials in front of a browser tab's plaintext daemon, which a yes
+ * to a daemon link has to give way to: a rein-connect computer in front, and
+ * a direct pairing, which selects the encrypted transport. Either one wins
+ * over the plaintext daemon at boot (`readBootConfig`).
+ */
+export type WayIn = {
+  /** The rein-connect computer in front, or null. */
+  remote: { id: string; name: string } | null;
+  /** The directly paired computer (stored, waiting or pinned), or null. */
+  direct: { id: string; endpoint: string; label: string | null } | null;
+};
+
+/** A tab whose own plaintext daemon is the one in front. */
+export const PLAINTEXT_WAY_IN: WayIn = { remote: null, direct: null };
+
 /** What a browser tab uses now: the saved daemon (or the default) and token. */
-export type BrowserDaemon = { daemon: string; token: string | null; saved: boolean };
+export type BrowserDaemon = {
+  daemon: string;
+  token: string | null;
+  saved: boolean;
+  /** The token saved for the default daemon (`rein.token`). */
+  defaultToken?: string | null;
+  /** What boot dials in front of the daemon; absent means nothing. */
+  wayIn?: WayIn;
+};
 
 export type DaemonLinkOffer = {
   kind: "daemon";
@@ -54,8 +81,20 @@ export type DaemonLinkOffer = {
   token: string | null;
   /** True when the daemon is the one in use and only the token changes. */
   tokenOnly: boolean;
-  /** The daemon this browser uses now, as `host:port`. */
+  /** The plaintext daemon this browser uses now, as `host:port`. */
   current: string;
+  /**
+   * What a yes takes the place of besides that daemon: the rein-connect
+   * computer in front and the direct pairing, as the card names them.
+   */
+  replaces: WayIn;
+  /**
+   * A link to the default daemon with no token: a yes goes back to it with
+   * the token saved for it here.
+   */
+  usesSavedToken: boolean;
+  /** Redrawn because what it replaces changed since it was first shown. */
+  changed?: boolean;
   /** Plain `ws://` to a host that is not this computer. */
   plaintextRemote: boolean;
 };
@@ -71,7 +110,11 @@ export function normaliseDaemonAddress(value: string): string | null {
   try {
     const url = new URL(value);
     if (url.protocol !== "ws:" && url.protocol !== "wss:") return null;
-    if (url.username || url.password || url.hash || !url.hostname) return null;
+    // `ws://h/ws#` has an empty `hash` but still a fragment, which a
+    // WebSocket URL may not carry: every dial would throw.
+    if (url.username || url.password || url.hash || value.includes("#") || !url.hostname) {
+      return null;
+    }
     return url.toString();
   } catch {
     return null;
@@ -114,15 +157,45 @@ function savedRecord(): { daemon: string; token: string | null } | null {
 }
 
 /**
- * The daemon and token a browser tab uses: the record saved on a yes, else
- * the default loopback daemon with the saved token (what every earlier build
- * used). Never anything from the address bar.
+ * The daemon and token a browser tab uses: the record saved on a yes, with
+ * its own token, else the default loopback daemon with the token saved for
+ * it (what every earlier build used). Never anything from the address bar.
  */
-export function browserDaemon(): BrowserDaemon {
+export function browserDaemon(wayIn: WayIn = PLAINTEXT_WAY_IN): BrowserDaemon {
   const record = savedRecord();
-  const token = peekSecret(TOKEN_KEY);
-  if (record) return { daemon: record.daemon, token, saved: true };
-  return { daemon: DEFAULT_WS_URL, token, saved: false };
+  const defaultToken = peekSecret(TOKEN_KEY);
+  if (record) {
+    return { daemon: record.daemon, token: record.token, saved: true, defaultToken, wayIn };
+  }
+  return { daemon: DEFAULT_WS_URL, token: defaultToken, saved: false, defaultToken, wayIn };
+}
+
+/**
+ * What boot dials in front of this tab's plaintext daemon, in boot's order:
+ * the rein-connect computer in use, and a direct pairing (stored, waiting
+ * for its first handshake, or pinned).
+ */
+export async function browserWayIn(): Promise<WayIn> {
+  const active = readActiveRemote();
+  const remote = active ? { id: active.machineId, name: active.machineName } : null;
+  if (peekSecret(PAIRING_URI_KEY) === null && !hasStoredSecurity()) return { remote, direct: null };
+  const computer = await directComputerInUse();
+  return {
+    remote,
+    // A stored pairing nothing can name still selects Noise at boot.
+    direct: computer
+      ? { id: computer.daemonPublic, endpoint: computer.endpoint, label: computer.label }
+      : { id: "", endpoint: "", label: null },
+  };
+}
+
+/** Whether two measures of {@link WayIn} name the same computers. */
+export function sameWayIn(a: WayIn, b: WayIn): boolean {
+  return (
+    (a.remote?.id ?? null) === (b.remote?.id ?? null) &&
+    (a.direct === null) === (b.direct === null) &&
+    (a.direct?.id ?? null) === (b.direct?.id ?? null)
+  );
 }
 
 /** One value of a boot parameter, or null; more than one refuses the link. */
@@ -161,17 +234,24 @@ export function readBrowserDaemonLink(
     }
     daemon = normalised;
   }
-  const sameDaemon = daemon === current.daemon;
+  const wayIn = current.wayIn ?? PLAINTEXT_WAY_IN;
+  // A direct pairing is dialed instead of the plaintext daemon, so a link to
+  // that daemon changes which computer this tab uses. A rein-connect
+  // computer in front does not stop it being this tab's own daemon.
+  const sameDaemon = daemon === current.daemon && wayIn.direct === null;
   if (sameDaemon && (token === null || token === current.token)) return { kind: "same" };
   const url = new URL(daemon);
+  const toDefault = daemon === DEFAULT_WS_URL;
   return {
     kind: "daemon",
     raw: `daemon:${daemon}${token === null ? "" : "#token"}`,
     daemon,
     host: hostOf(daemon),
     token,
-    tokenOnly: sameDaemon,
+    tokenOnly: sameDaemon && wayIn.remote === null,
     current: hostOf(current.daemon),
+    replaces: wayIn,
+    usesSavedToken: toDefault && token === null && Boolean(current.defaultToken),
     plaintextRemote: url.protocol === "ws:" && !isLoopbackHost(url),
   };
 }
@@ -188,13 +268,30 @@ function restartOnInbox(): void {
  * The person said yes to a daemon offer: saves the daemon and its token as
  * this browser's own, then starts the page again on it. The address bar
  * already holds neither value.
+ *
+ * Like `adoptDaemon` on Add a computer, everything boot would dial first
+ * gives way, as the card said: a direct pairing is forgotten and the
+ * rein-connect computer in front steps back (it stays on the account). The
+ * restart then comes up on this daemon, so the yes takes effect now and
+ * nothing switches later when one of them goes.
+ *
+ * The default daemon keeps its token in `rein.token`; any other daemon's
+ * goes in its own `rein.pairing` record, so the default's is never lost.
  */
 export async function acceptDaemonLink(
   offer: DaemonLinkOffer,
   reload: () => void = restartOnInbox,
 ): Promise<void> {
-  if (offer.token === null) await deleteSecret(TOKEN_KEY);
-  else await setSecret(TOKEN_KEY, offer.token);
-  await setSecret(DAEMON_PAIRING_KEY, JSON.stringify({ daemon: offer.daemon, token: offer.token }));
+  await forgetDirectPairing();
+  clearActiveRemote();
+  if (offer.daemon === DEFAULT_WS_URL) {
+    if (offer.token !== null) await setSecret(TOKEN_KEY, offer.token);
+    await deleteSecret(DAEMON_PAIRING_KEY);
+  } else {
+    await setSecret(
+      DAEMON_PAIRING_KEY,
+      JSON.stringify({ daemon: offer.daemon, token: offer.token }),
+    );
+  }
   reload();
 }

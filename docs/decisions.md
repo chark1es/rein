@@ -16427,20 +16427,34 @@ pairing form.
   (`addressBarIsTrusted()` is false: no Tauri shell), boot takes every `daemon` and `token` value
   off the address bar and stores none (`takeBootDaemonLink`); `readBootConfig` never reads them
   from the address bar either. The tab dials the daemon the person said yes to, saved as the
-  `rein.pairing` record `{ daemon, token }`, or else the default loopback daemon with the saved
-  token, as before. `preparePlatform` measures the link against that (`readBrowserDaemonLink`, in
-  `lib/platform/daemonLink.ts`):
+  `rein.pairing` record `{ daemon, token }` with its own token, or else the default loopback
+  daemon with the token saved for it (`rein.token`), as before. `preparePlatform` measures the
+  link against that and against what boot dials before it (`browserWayIn`: a rein-connect computer
+  in front, a direct pairing stored, waiting or pinned) with `readBrowserDaemonLink`, in
+  `lib/platform/daemonLink.ts`:
   - a link that changes nothing (the same daemon and token, or the daemon in use with no token)
-    is simply gone from the address bar, with no card;
+    is simply gone from the address bar, with no card. While a direct pairing is dialed instead,
+    every daemon link changes something and is offered;
   - any other is offered on the same card: the daemon's full address and `host:port`, the daemon
     the tab uses now, whether the link brings a token (never shown), and a warning when the address
     is plain `ws://` to a host that is not loopback. A link with only `?token=` is a token for the
     daemon in use ("Use a new access token for …?"). **Connect** saves the daemon and the link's
     token and starts the page again on the inbox; **Don't connect** forgets it;
+  - what boot would dial first gives way on a yes, like `adoptDaemon`, and the card says so with a
+    row and a sentence each: the direct pairing is forgotten (`forgetDirectPairing`) and the
+    rein-connect computer in front steps back (it stays on the account). Without this, the yes was
+    shadowed by the pairing or the computer, the card named a daemon the tab did not use, and the
+    tab switched to the link's daemon silently weeks later, when the pairing went. If either
+    changed between the card and the yes, the card is redrawn with the new facts and waits for a
+    fresh yes;
+  - the default daemon keeps its token in `rein.token` through a yes to another daemon, whose
+    token goes in the `rein.pairing` record; a link back to the default with no token uses it, and
+    the card says so;
   - a link to another daemon carries only its own token: the saved token belongs to the daemon in
     use and is never handed to another, even on a yes;
   - a parameter given twice (even once empty), an address that is not an absolute `ws://`/`wss://`
-    URL, or one with a user name, password or fragment (`ws://127.0.0.1@evil.example/ws` reads as
+    URL, or one with a user name, password or fragment, even a bare `#` (which `URL.hash` reports as
+  empty but `new WebSocket()` refuses) (`ws://127.0.0.1@evil.example/ws` reads as
     loopback but dials `evil.example`) makes no offer and is reported once. Percent-encoding is
     decoded once, so a double-encoded address is refused, not dialed;
   - with a `?pair=` in the same link, the daemon and token are dropped and only the pairing is

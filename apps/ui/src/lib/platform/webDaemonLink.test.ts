@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DIRECT_LINK } from "@/test/directPairingWasm";
 import { type FakeIndexedDb, fakeIndexedDb } from "@/test/indexedDb";
 
 /**
@@ -10,6 +11,11 @@ import { type FakeIndexedDb, fakeIndexedDb } from "@/test/indexedDb";
  * boot URL (`?daemon=…&token=…&wsl_primary=…`, ADR-220) keeps working with
  * no prompt.
  */
+
+vi.mock("@/lib/client/wasm", () => ({ loadTransportWasm: async () => undefined }));
+vi.mock("@/gen/transport-wasm/rein_transport_wasm", async () =>
+  (await import("@/test/directPairingWasm")).fakeTransportWasm(),
+);
 
 /** Every toast raised, even one that replaces the same message on screen. */
 const raised = vi.hoisted(() => [] as Array<{ title: string; description: string | undefined }>);
@@ -210,6 +216,7 @@ describe("a browser tab opened with `?daemon=` / `?token=`", () => {
     "a script URL": `daemon=${enc(["java", "script:alert(1)"].join(""))}`,
     "a double-encoded address": `daemon=${enc(enc("ws://evil.example/ws"))}`,
     "an address with a fragment": `daemon=${enc("ws://evil.example/ws#x")}`,
+    "an address with a bare fragment": `daemon=${enc("ws://127.0.0.1:47800/ws#")}`,
     "a scheme-relative address": `daemon=${enc("//evil.example/ws")}`,
   };
 
@@ -284,6 +291,159 @@ describe("a browser tab opened with `?daemon=` / `?token=`", () => {
     );
     const page = await boot("/");
     expect(page.config.daemonUrl).toBeNull();
+  });
+});
+
+describe("a daemon link where boot dials something else first", () => {
+  const ACTIVE = {
+    connectUrl: "https://connect.example",
+    machineId: "m-orion",
+    machineName: "orion",
+    daemonNoiseKey: "cd".repeat(32),
+    addresses: [],
+    online: true,
+    relay: true,
+  };
+  const OTHER = "ws://127.0.0.1:47801/ws";
+
+  /** Accepts the offer on screen as the card's Connect does, without the reload. */
+  async function yes(page: Awaited<ReturnType<typeof boot>>) {
+    const offer = page.offers.currentLinkOffer();
+    const taken = page.offers.takeLinkOffer(offer as NonNullable<typeof offer>);
+    const reload = vi.fn();
+    await page.daemonLink.acceptDaemonLink(taken as never, reload);
+    expect(reload).toHaveBeenCalledOnce();
+  }
+
+  async function storedPairing() {
+    const first = await boot("/");
+    await first.secrets.setSecret("rein.secure.pairing-uri", DIRECT_LINK);
+    expect((await boot("/")).config).toMatchObject({ localSecure: true, pairing: DIRECT_LINK });
+  }
+
+  it("names a stored direct pairing on the card, not the plaintext daemon", async () => {
+    await storedPairing();
+    const page = await boot(`/?daemon=${enc(OTHER)}&token=${FROM_LINK}`);
+    expect(page.offers.currentLinkOffer()).toMatchObject({
+      kind: "daemon",
+      daemon: OTHER,
+      replaces: {
+        remote: null,
+        direct: { id: "ab".repeat(32), endpoint: "ws://192.168.1.24:47800", label: null },
+      },
+    });
+  });
+
+  it("boots on the new daemon after a yes, with the direct pairing gone", async () => {
+    await storedPairing();
+    const page = await boot(`/?daemon=${enc(OTHER)}&token=${FROM_LINK}`);
+    await yes(page);
+    const next = await boot("/");
+    expect(next.secrets.peekSecret("rein.secure.pairing-uri")).toBeNull();
+    expect(next.config).toMatchObject({
+      daemonUrl: OTHER,
+      token: FROM_LINK,
+      pairing: null,
+      localSecure: false,
+      secure: false,
+      remote: false,
+    });
+  });
+
+  it("asks even for the daemon and token already saved, while a direct pairing is dialed", async () => {
+    await savedToken();
+    const first = await boot("/");
+    await first.secrets.setSecret(
+      "rein.secure.pin",
+      JSON.stringify({
+        endpoint: "ws://192.168.1.30:47800",
+        daemonPublic: "ef".repeat(32),
+        label: "atlas",
+      }),
+    );
+    const page = await boot(`/?daemon=${enc("ws://127.0.0.1:47800/ws")}&token=${SAVED}`);
+    expect(page.offers.currentLinkOffer()).toMatchObject({
+      kind: "daemon",
+      tokenOnly: false,
+      replaces: { direct: { label: "atlas" } },
+    });
+    await yes(page);
+    const next = await boot("/");
+    expect(next.secrets.peekSecret("rein.secure.pin")).toBeNull();
+    expect(next.config).toMatchObject({ daemonUrl: null, token: SAVED, localSecure: false });
+  });
+
+  it("names the rein-connect computer in front, and a yes puts the daemon in front", async () => {
+    await savedToken();
+    window.localStorage.setItem("rein.remote.active", JSON.stringify(ACTIVE));
+    expect((await boot("/")).config).toMatchObject({ remote: true });
+    const page = await boot(`/?daemon=${enc(OTHER)}&token=${FROM_LINK}`);
+    expect(page.offers.currentLinkOffer()).toMatchObject({
+      kind: "daemon",
+      replaces: { remote: { id: "m-orion", name: "orion" }, direct: null },
+    });
+    await yes(page);
+    const next = await boot("/");
+    expect(window.localStorage.getItem("rein.remote.active")).toBeNull();
+    expect(next.config).toMatchObject({
+      daemonUrl: OTHER,
+      token: FROM_LINK,
+      remote: false,
+      secure: false,
+    });
+  });
+
+  it("asks nothing for this tab's own daemon while a rein-connect computer is in front", async () => {
+    await savedToken();
+    window.localStorage.setItem("rein.remote.active", JSON.stringify(ACTIVE));
+    const page = await boot(`/?daemon=${enc("ws://127.0.0.1:47800/ws")}&token=${SAVED}`);
+    expect(page.offers.currentLinkOffer()).toBeNull();
+    expect(page.config).toMatchObject({ remote: true });
+  });
+
+  it("changes nothing on a no: the pairing, the computer in front and the token stay", async () => {
+    await savedToken();
+    await storedPairing();
+    window.localStorage.setItem("rein.remote.active", JSON.stringify(ACTIVE));
+    const before = (await boot("/")).config;
+    const page = await boot(`/?daemon=${enc(OTHER)}&token=${FROM_LINK}`);
+    expect(page.offers.currentLinkOffer()).toMatchObject({
+      replaces: { remote: { name: "orion" }, direct: { id: "ab".repeat(32) } },
+    });
+    page.offers.dismissLinkOffer();
+    const next = await boot("/");
+    expect(next.secrets.peekSecret("rein.secure.pairing-uri")).toBe(DIRECT_LINK);
+    expect(next.secrets.peekSecret("rein.token")).toBe(SAVED);
+    expect(next.secrets.peekSecret("rein.pairing")).toBeNull();
+    expect(window.localStorage.getItem("rein.remote.active")).not.toBeNull();
+    expect(next.config).toEqual(before);
+  });
+});
+
+describe("the default daemon's saved token", () => {
+  it("stays saved through a yes to another daemon, and comes back with it", async () => {
+    await savedToken();
+    const away = await boot(`/?daemon=${enc("ws://127.0.0.1:47801/ws")}`);
+    let offer = away.offers.currentLinkOffer();
+    await away.daemonLink.acceptDaemonLink(
+      away.offers.takeLinkOffer(offer as NonNullable<typeof offer>) as never,
+      vi.fn(),
+    );
+    const there = await boot("/");
+    expect(there.secrets.peekSecret("rein.token")).toBe(SAVED);
+    expect(there.config).toMatchObject({ daemonUrl: "ws://127.0.0.1:47801/ws", token: null });
+
+    // A link back to the default daemon, with no token: it says the saved one is used.
+    const back = await boot(`/?daemon=${enc("ws://127.0.0.1:47800/ws")}`);
+    offer = back.offers.currentLinkOffer();
+    expect(offer).toMatchObject({ kind: "daemon", usesSavedToken: true, token: null });
+    await back.daemonLink.acceptDaemonLink(
+      back.offers.takeLinkOffer(offer as NonNullable<typeof offer>) as never,
+      vi.fn(),
+    );
+    const home = await boot("/");
+    expect(home.secrets.peekSecret("rein.pairing")).toBeNull();
+    expect(home.config).toMatchObject({ daemonUrl: null, token: SAVED });
   });
 });
 

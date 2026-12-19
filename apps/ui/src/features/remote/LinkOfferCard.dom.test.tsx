@@ -215,6 +215,8 @@ describe("a browser tab's `?daemon=` / `?token=` link waiting for a yes (ADR-230
     token,
     tokenOnly: false,
     current: "127.0.0.1:47800",
+    replaces: { remote: null, direct: null },
+    usesSavedToken: false,
     plaintextRemote: true,
   };
 
@@ -225,7 +227,10 @@ describe("a browser tab's `?daemon=` / `?token=` link waiting for a yes (ADR-230
       screen.getByRole("heading", { name: "Connect to the daemon at evil.example:47800?" }),
     ).toBeTruthy();
     expect(screen.getByText("ws://evil.example:47800/ws")).toBeTruthy();
-    expect(screen.getByRole("alert").textContent).toMatch(/not encrypted/);
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toMatch(/not encrypted/);
+    // Told apart from the body text by the warning tone, not only by its role.
+    expect(alert.className).toBe("q-ac-offer-warning");
     expect(screen.getByText(/This browser uses 127\.0\.0\.1:47800 now/)).toBeTruthy();
     expect(container.innerHTML).not.toContain(token);
     expect(hand.acceptDaemonLink).not.toHaveBeenCalled();
@@ -256,5 +261,62 @@ describe("a browser tab's `?daemon=` / `?token=` link waiting for a yes (ADR-230
     act(() => fireEvent.click(screen.getByRole("button", { name: "Don't connect" })));
     expect(currentLinkOffer()).toBeNull();
     expect(hand.acceptDaemonLink).not.toHaveBeenCalled();
+  });
+
+  it("names the direct pairing and the rein-connect computer a yes gives way to", () => {
+    render(<LinkOfferCard />);
+    offer({
+      ...DAEMON,
+      replaces: {
+        remote: { id: "m-orion", name: "orion" },
+        direct: { id: "cd".repeat(32), endpoint: "ws://192.168.1.30:47800", label: null },
+      },
+    });
+    expect(screen.getByText("In front now").nextSibling?.textContent).toBe("orion");
+    expect(screen.getByText("Paired directly").nextSibling?.textContent).toBe("192.168.1.30:47800");
+    expect(
+      screen.getByText(/orion, a computer on your rein-connect account, is in front now/),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(
+        /paired directly with 192\.168\.1\.30:47800\. Connecting forgets that pairing/,
+      ),
+    ).toBeTruthy();
+    // The plaintext daemon is not what this browser uses, so it is not named as such.
+    expect(screen.queryByText(/This browser uses 127\.0\.0\.1:47800 now/)).toBeNull();
+    expect(screen.getByText(/The link brings its own access token/)).toBeTruthy();
+  });
+
+  it("asks again when a direct pairing appeared before the yes", async () => {
+    render(<LinkOfferCard />);
+    offer(DAEMON);
+    rememberSecret(
+      "rein.secure.pin",
+      JSON.stringify({
+        endpoint: "192.168.1.30:47800",
+        daemonPublic: "cd".repeat(32),
+        label: "atlas",
+      }),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+    });
+    expect(hand.acceptDaemonLink).not.toHaveBeenCalled();
+    expect(screen.getByText(/The computer you use changed after this link opened/)).toBeTruthy();
+    expect(screen.getByText(/paired directly with atlas/)).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+    });
+    expect(hand.acceptDaemonLink).toHaveBeenCalledOnce();
+    expect(hand.acceptDaemonLink).toHaveBeenCalledWith(
+      expect.objectContaining({
+        changed: true,
+        replaces: {
+          remote: null,
+          direct: { id: "cd".repeat(32), endpoint: "192.168.1.30:47800", label: "atlas" },
+        },
+      }),
+    );
   });
 });
