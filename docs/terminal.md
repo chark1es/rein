@@ -10,7 +10,8 @@ after it exits, ADR-123).
 What you type goes into a queue for that terminal and is written to the shell in order. A program
 that is not reading its input (a running install, a hung command) only holds up its own terminal:
 your other threads and terminals keep working. When more than 1 MiB is waiting, rein refuses more
-input until the program catches up; press Ctrl+C once it does, or close the terminal (ADR-206).
+input until the program catches up. Everything you send meanwhile, Ctrl+C too, waits behind the
+stuck paste until the program reads it; closing the terminal always works (ADR-206).
 
 When several devices view one terminal, a question the program asks the terminal (its size, its
 colours) gets exactly one answer (ADR-192).

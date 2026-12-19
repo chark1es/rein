@@ -880,15 +880,15 @@ impl Session {
     fn push_output(&self, data: &[u8]) {
         let (chunk, replies) = {
             let mut screen = lock(&self.screen);
-            screen.vt.feed(data);
-            screen.seq += 1;
             // Decided under the screen lock, like an attach snapshot: a chunk
             // that no viewer will be sent raw is answered here.
             let replies = if self.viewed.load(Ordering::SeqCst) {
+                screen.vt.feed(data);
                 Vec::new()
             } else {
-                self.startup_replies(&screen, data)
+                self.feed_answering_startup_queries(&mut screen, data)
             };
+            screen.seq += 1;
             let chunk = Arc::new(OutputChunk {
                 seq: screen.seq,
                 data: data.to_vec(),
@@ -912,8 +912,8 @@ impl Session {
         let _ = self.output.send(chunk);
     }
 
-    /// Answers to the terminal queries in `data`, for a terminal no viewer
-    /// has attached to yet.
+    /// Feeds `data` to the grid and returns the answers to the terminal
+    /// queries in it, for a terminal no viewer has attached to yet.
     ///
     /// A shell is spawned before its viewer attaches, and a query it sends
     /// meanwhile reaches the viewer only inside the attach snapshot, as
@@ -925,20 +925,29 @@ impl Session {
     /// settle, ADR-147) would wait forever. Primary device attributes and the
     /// cursor position are answered here as xterm.js answers them; the
     /// caller decides under the screen lock, so a chunk a viewer will be sent
-    /// raw is never answered twice.
-    fn startup_replies(&self, screen: &Screen, data: &[u8]) -> Vec<Vec<u8>> {
+    /// raw is never answered twice. The grid is fed up to each query's end
+    /// before it is answered, so a cursor report gives the cursor where the
+    /// query was, not after text that followed it in the same chunk.
+    fn feed_answering_startup_queries(&self, screen: &mut Screen, data: &[u8]) -> Vec<Vec<u8>> {
         let mut queries = Vec::new();
         lock(&self.startup_queries).feed(data, &mut queries);
-        queries
+        let mut fed = 0;
+        let replies = queries
             .into_iter()
-            .map(|query| match query {
-                StartupQuery::DeviceAttributes => DEVICE_ATTRIBUTES_REPLY.to_vec(),
-                StartupQuery::CursorPosition => {
-                    let (col, row) = screen.vt.cursor();
-                    cursor_report(col, row).into_bytes()
+            .map(|(query, end)| {
+                screen.vt.feed(&data[fed..end]);
+                fed = end;
+                match query {
+                    StartupQuery::DeviceAttributes => DEVICE_ATTRIBUTES_REPLY.to_vec(),
+                    StartupQuery::CursorPosition => {
+                        let (col, row) = screen.vt.cursor();
+                        cursor_report(col, row).into_bytes()
+                    }
                 }
             })
-            .collect()
+            .collect();
+        screen.vt.feed(&data[fed..]);
+        replies
     }
 
     /// Spawns the blocking reader thread for this session, and the writer
@@ -1915,9 +1924,10 @@ impl StartupQueries {
     /// Longest parameter string kept; a longer one is no query of ours.
     const MAX_PARAMS: usize = 16;
 
-    /// Appends every query completed in `data` to `found`, in order.
-    fn feed(&mut self, data: &[u8], found: &mut Vec<StartupQuery>) {
-        for &byte in data {
+    /// Appends every query completed in `data` to `found`, in order, with
+    /// the offset in `data` just past the query's last byte.
+    fn feed(&mut self, data: &[u8], found: &mut Vec<(StartupQuery, usize)>) {
+        for (index, &byte) in data.iter().enumerate() {
             match self.state {
                 QueryScan::Ground => {
                     if byte == 0x1b {
@@ -1945,8 +1955,12 @@ impl StartupQueries {
                     0x40..=0x7e => {
                         if !self.intermediate {
                             match (byte, self.params.as_slice()) {
-                                (b'c', b"" | b"0") => found.push(StartupQuery::DeviceAttributes),
-                                (b'n', b"6") => found.push(StartupQuery::CursorPosition),
+                                (b'c', b"" | b"0") => {
+                                    found.push((StartupQuery::DeviceAttributes, index + 1));
+                                }
+                                (b'n', b"6") => {
+                                    found.push((StartupQuery::CursorPosition, index + 1));
+                                }
                                 _ => {}
                             }
                         }
@@ -3382,6 +3396,97 @@ mod tests {
         );
     }
 
+    /// The Unix exit watcher publishes the shell's exit while the reader is
+    /// still blocked: here the reader is a pipe whose write end the test
+    /// holds, so it never reaches end of file and only the watcher can
+    /// publish (t3code #54308).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_exit_watcher_publishes_while_the_reader_is_blocked() {
+        let pty = portable_pty::native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("open pty");
+        let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+        command.args(["-c", "exit 3"]);
+        let child = pty.slave.spawn_command(command).expect("spawn child");
+        drop(pty.slave);
+        let pid = libc::pid_t::try_from(child.process_id().expect("pid")).expect("pid fits");
+        let writer = pty.master.take_writer().expect("pty writer");
+        let session = Arc::new(Session::new(
+            TerminalId::new("term_exit_watcher"),
+            1,
+            None,
+            HostId::new("host_test"),
+            "/tmp".into(),
+            "/bin/sh".into(),
+            80,
+            24,
+            pty.master,
+            child,
+            writer,
+        ));
+
+        // Wait for the shell to exit without reaping it, so the deadline
+        // below counts from its exit.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let waited = loop {
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if result == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break result;
+            }
+        };
+        assert_eq!(waited, 0, "the shell exits");
+
+        let (reader, held_writer) = std::io::pipe().expect("pipe");
+        let mut exits = session.exit_watch();
+        session.start_reader(Box::new(reader));
+        let exit = tokio::time::timeout(Duration::from_secs(1), exits.wait_for(Option::is_some))
+            .await
+            .expect("the watcher publishes the exit within a second")
+            .expect("exit watch")
+            .clone()
+            .expect("exit");
+        assert_eq!(exit.status, 3);
+        assert!(!session.is_alive());
+        assert!(session.running_shell_pid().is_none());
+
+        // Published once: nothing changes the exit again.
+        exits.mark_unchanged();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !exits.has_changed().expect("exit watch"),
+            "the exit is published once"
+        );
+        assert_eq!(session.info().exit.expect("exit").status, 3);
+
+        // The zombie was reaped: the pid is no child of ours any more.
+        let mut status = 0;
+        let reaped = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        assert_eq!(reaped, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD),
+            "the shell was reaped"
+        );
+
+        // The reader ends once its pipe closes, and publishes nothing more.
+        drop(held_writer);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!exits.has_changed().expect("exit watch"));
+    }
+
     /// A child that reaps and then keeps the `try_wait` caller (and the child
     /// lock) busy long enough for the test to start `finish` in between.
     #[derive(Debug)]
@@ -3743,7 +3848,7 @@ mod tests {
         for chunk in chunks {
             scanner.feed(chunk, &mut found);
         }
-        found
+        found.into_iter().map(|(query, _)| query).collect()
     }
 
     #[test]
@@ -3985,6 +4090,21 @@ mod tests {
         session.push_output(b"\x1b[c");
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(lock(&written).as_slice(), expected.as_slice());
+    }
+
+    #[tokio::test]
+    async fn a_cursor_query_is_answered_where_it_was_asked() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let session = session_with_writer(Box::new(RecordingWriter(Arc::clone(&written))));
+        // One chunk: the query after "ab", then more text and a second query.
+        session.push_output(b"ab\x1b[6ncdef\r\nxy\x1b[6nz");
+        // Row 1 column 3, then row 2 column 3; not the cursor after "z".
+        wait_for_bytes(&written, b"\x1b[1;3R\x1b[2;3R").await;
+        assert_eq!(
+            lock(&session.screen).vt.cursor(),
+            (3, 1),
+            "the whole chunk still reaches the grid"
+        );
     }
 
     #[test]
