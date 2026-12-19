@@ -1892,6 +1892,15 @@ mod tests {
 
     /// Stands in for `opencode serve`: answers one request and returns it.
     async fn one_request_server() -> (String, tokio::task::JoinHandle<CapturedRequest>) {
+        one_reply_server(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
+            .await
+    }
+
+    /// [`one_request_server`] with a given raw reply; an empty one closes
+    /// the connection without answering.
+    async fn one_reply_server(
+        reply: &'static [u8],
+    ) -> (String, tokio::task::JoinHandle<CapturedRequest>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind a loopback port");
@@ -1931,12 +1940,9 @@ mod tests {
                     name.eq_ignore_ascii_case("authorization")
                         .then(|| value.trim().to_string())
                 });
-                socket
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
-                    )
-                    .await
-                    .expect("answer the request");
+                if !reply.is_empty() {
+                    socket.write_all(reply).await.expect("answer the request");
+                }
                 let body = String::from_utf8_lossy(&buffer[end + 4..]).to_string();
                 return CapturedRequest {
                     method,
@@ -2114,6 +2120,148 @@ mod tests {
             rx.recv().await,
             Some(HarnessEvent::TurnCompleted { .. })
         ));
+    }
+
+    fn prompt() -> UserInput {
+        UserInput {
+            text: "hello".into(),
+            attachments: vec![],
+        }
+    }
+
+    /// A prompt that never reached a server cannot have been delivered, so
+    /// the daemon may put it back; the turn it opened is closed again.
+    #[tokio::test]
+    async fn a_prompt_that_cannot_connect_is_not_sent() {
+        // Nothing listens on port 9.
+        let mut session = test_session("http://127.0.0.1:9".into());
+        let error = session.send(prompt()).await.unwrap_err();
+        assert!(matches!(error, HarnessError::NotSent { .. }), "{error:?}");
+        assert!(lock(&session.parser).turn_probe().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_prompt_the_server_refuses_is_not_sent() {
+        let (url, server) = one_reply_server(
+            b"HTTP/1.1 400 Bad Request\r\ncontent-length: 12\r\nconnection: close\r\n\r\nbad request.",
+        )
+        .await;
+        let mut session = test_session(url);
+        let error = session.send(prompt()).await.unwrap_err();
+        assert!(
+            matches!(&error, HarnessError::NotSent { message, .. } if message.contains("400")),
+            "{error:?}"
+        );
+        assert_eq!(server.await.unwrap().path, "/api/session/ses_test/prompt");
+    }
+
+    /// A connection lost after the prompt was written leaves the delivery
+    /// unclear, and the turn open for the stream to report.
+    #[tokio::test]
+    async fn a_prompt_lost_after_writing_is_unclear() {
+        let (url, server) = one_reply_server(b"").await;
+        let mut session = test_session(url);
+        let error = session.send(prompt()).await.unwrap_err();
+        assert!(matches!(error, HarnessError::Transport { .. }), "{error:?}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_accepted_prompt_opens_the_turn() {
+        let (url, _server) = one_request_server().await;
+        let mut session = test_session(url);
+        session.send(prompt()).await.unwrap();
+        assert!(lock(&session.parser).turn_probe().is_some());
+    }
+
+    #[test]
+    fn startup_lock_errors_are_recognised() {
+        assert!(is_database_locked(
+            "Error: SQLITE_BUSY: database is locked\n    at open"
+        ));
+        assert!(is_database_locked("error: Database is locked"));
+        assert!(!is_database_locked(
+            "Error: invalid config at opencode.json"
+        ));
+    }
+
+    fn spawn_error() -> HarnessError {
+        HarnessError::Spawn {
+            harness: HarnessKind::Opencode,
+            message: "exited".into(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_locked_startup_is_retried_on_a_fresh_start() {
+        let tries = std::cell::Cell::new(0);
+        let started = launch_with_retry(|| {
+            tries.set(tries.get() + 1);
+            let attempt = tries.get();
+            async move {
+                if attempt < STARTUP_ATTEMPTS {
+                    Err(LaunchError::DatabaseLocked(spawn_error()))
+                } else {
+                    Ok(attempt)
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(started, STARTUP_ATTEMPTS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lock_that_persists_fails_after_the_last_attempt() {
+        let tries = std::cell::Cell::new(0);
+        let result: Result<(), _> = launch_with_retry(|| {
+            tries.set(tries.get() + 1);
+            async { Err(LaunchError::DatabaseLocked(spawn_error())) }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(tries.get(), STARTUP_ATTEMPTS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn any_other_startup_failure_is_not_retried() {
+        let tries = std::cell::Cell::new(0);
+        let result: Result<(), _> = launch_with_retry(|| {
+            tries.set(tries.get() + 1);
+            async { Err(LaunchError::Other(spawn_error())) }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(tries.get(), 1);
+    }
+
+    /// A real process that loses the lock race is classified from its
+    /// drained stderr.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_that_exits_on_the_lock_is_classified_as_locked() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("opencode");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho 'Error: SQLITE_BUSY: database is locked' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let install = HarnessInstall {
+            path: script,
+            version: "2.6.4".into(),
+        };
+        let mut spec = spec();
+        spec.workspace = directory.path().to_path_buf();
+        match launch(&install, &spec).await {
+            Err(LaunchError::DatabaseLocked(error)) => {
+                assert!(error.to_string().contains("database is locked"), "{error}");
+            }
+            Err(LaunchError::Other(error)) => panic!("not classified as locked: {error}"),
+            Ok(_) => panic!("the script never serves"),
+        }
     }
 
     #[tokio::test]
