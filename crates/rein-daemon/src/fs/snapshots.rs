@@ -55,14 +55,36 @@ pub struct SnapshotEntry {
     ///
     /// A capture is taken the first time a tool names a path. A shell command
     /// can write the path before that, so a capture can hold mid-turn bytes; it
-    /// is the pre-turn state only when the file's own content timestamp is no
-    /// later than the checkpoint that opened the turn.
+    /// is the pre-turn state only when the file's own content timestamp is
+    /// older than the moment the turn was dispatched (the manifest's
+    /// `turn_opened` stamp, less a margin for coarse timestamps).
     #[serde(default)]
     pub pre_turn: bool,
     /// Only true for an unambiguous lookup in the complete checkpoint.
     /// Older first-observation captures are useful for display only.
     #[serde(default)]
     pub authoritative: bool,
+}
+
+impl SnapshotEntry {
+    /// Whether a Revert may write these bytes back: the checkpoint's copy, or
+    /// a first observation of a file nobody had touched since the turn opened
+    /// (`pre_turn`, after [`SnapshotStore::review_entries`] checked the
+    /// binding). Writing is etag-guarded and puts back exactly the text the
+    /// diff shows, so this never authorizes a delete.
+    pub(super) fn restorable(&self) -> bool {
+        self.existed
+            && !self.skipped
+            && self.blob.is_some()
+            && self.blob == self.etag
+            && (self.authoritative || self.pre_turn)
+    }
+
+    /// Whether the checkpoint proves the file did not exist before the turn,
+    /// the only fact that lets a Revert delete it.
+    pub(super) fn proves_absence(&self) -> bool {
+        self.authoritative && !self.existed && self.blob.is_none() && self.etag.is_none()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -99,8 +121,37 @@ struct Manifest {
     /// daemon recorded). The restore names this instead of a generic refusal.
     #[serde(default)]
     checkpoint_reason: Option<String>,
+    /// Set when the manifest was opened as the turn was dispatched, before
+    /// the agent could change anything, so `captured_at` is the turn's start.
+    /// A manifest the first tool observation created has a later
+    /// `captured_at`, and its timestamps prove nothing about the turn.
+    #[serde(default)]
+    turn_opened: bool,
     files: BTreeMap<String, SnapshotEntry>,
 }
+
+impl Manifest {
+    fn fresh(workspace: String, thread_id: &ThreadId, turn_id: &TurnId) -> Self {
+        Self {
+            thread_id: thread_id.to_string(),
+            turn_id: turn_id.to_string(),
+            workspace,
+            captured_at: Utc::now(),
+            checkpoint: None,
+            checkpoint_complete: false,
+            checkpoint_prefix: None,
+            ignored: None,
+            checkpoint_reason: None,
+            turn_opened: false,
+            files: BTreeMap::new(),
+        }
+    }
+}
+
+/// How much older than the turn's start a file's mtime must be before a first
+/// observation counts as pre-turn: coarse filesystem timestamps (FAT keeps
+/// two seconds) round an edit made just after the start down to before it.
+const PRE_TURN_MARGIN: chrono::TimeDelta = chrono::TimeDelta::seconds(2);
 
 /// The content-addressed snapshot store.
 #[derive(Clone, Debug)]
@@ -219,7 +270,18 @@ impl SnapshotStore {
                 .collect();
             // Newest first; turn ids are time-ordered, so they break a tie.
             kept.sort_by(|left, right| right.0.cmp(&left.0).then(right.1.cmp(&left.1)));
-            for (index, (captured, _, path, manifest)) in kept.into_iter().enumerate() {
+            // A turn's marker with nothing captured yet (every turn opens one
+            // at dispatch) holds no blobs and takes no slot: a long chat must
+            // not push out the last turns that changed files.
+            let mut slots = 0;
+            for (captured, _, path, manifest) in kept {
+                let empty = manifest.as_ref().is_some_and(|manifest| {
+                    manifest.files.is_empty() && manifest.checkpoint.is_none()
+                });
+                let index = slots;
+                if !empty {
+                    slots += 1;
+                }
                 if index < retention.turns_per_thread && captured >= cutoff {
                     if let Some(manifest) = manifest {
                         referenced
@@ -313,22 +375,11 @@ impl SnapshotStore {
             .map_err(|error| FsError::Io(error.to_string()))?;
         let workspace = canonical.as_path();
         let manifest_path = self.manifest_path(thread_id, turn_id)?;
-        let mut manifest = self
-            .load_manifest(&manifest_path)
-            .unwrap_or_else(|| Manifest {
-                thread_id: thread_id.to_string(),
-                turn_id: turn_id.to_string(),
-                workspace: workspace.display().to_string(),
-                captured_at: Utc::now(),
-                checkpoint: None,
-                checkpoint_complete: false,
-                checkpoint_prefix: None,
-                ignored: None,
-                checkpoint_reason: None,
-                files: BTreeMap::new(),
-            });
+        let mut manifest = self.load_manifest(&manifest_path).unwrap_or_else(|| {
+            Manifest::fresh(workspace.display().to_string(), thread_id, turn_id)
+        });
         let mut added = 0;
-        let turn_started = manifest.captured_at;
+        let turn_started = manifest.turn_opened.then_some(manifest.captured_at);
         for raw in paths {
             let Ok(relative) = normalize_relative(raw) else {
                 continue;
@@ -364,12 +415,7 @@ impl SnapshotStore {
             added += 1;
         }
         if added > 0 {
-            if let Some(parent) = manifest_path.parent() {
-                fs::create_dir_all(parent).map_err(|error| FsError::Io(error.to_string()))?;
-            }
-            let json = serde_json::to_vec_pretty(&manifest)
-                .map_err(|error| FsError::Io(error.to_string()))?;
-            fs::write(&manifest_path, json).map_err(|error| FsError::Io(error.to_string()))?;
+            self.save_manifest(&manifest_path, &manifest)?;
         }
         Ok(added)
     }
@@ -378,7 +424,7 @@ impl SnapshotStore {
         &self,
         workspace: &Path,
         rel: &str,
-        turn_started: DateTime<Utc>,
+        turn_started: Option<DateTime<Utc>>,
     ) -> Result<SnapshotEntry, FsError> {
         let unavailable = |missing: bool| SnapshotEntry {
             path: rel.to_owned(),
@@ -409,7 +455,9 @@ impl SnapshotStore {
         let pre_turn = metadata
             .modified()
             .map(DateTime::<Utc>::from)
-            .is_ok_and(|modified| modified <= turn_started);
+            .is_ok_and(|modified| {
+                turn_started.is_some_and(|started| modified + PRE_TURN_MARGIN <= started)
+            });
         let mode = mode_of(&metadata);
         if metadata.len() > MAX_SNAPSHOT_BYTES {
             return Ok(SnapshotEntry {
@@ -479,13 +527,17 @@ impl SnapshotStore {
         else {
             return Vec::new();
         };
-        let trusted = manifest.checkpoint_complete
-            && manifest.ignored.is_some()
-            && manifest.checkpoint.is_some()
-            && manifest.checkpoint_prefix.is_some()
-            && Path::new(&manifest.workspace) == root
+        let bound = Path::new(&manifest.workspace) == root
             && manifest.thread_id == thread.as_str()
             && manifest.turn_id == turn.as_str();
+        let trusted = bound
+            && manifest.checkpoint_complete
+            && manifest.ignored.is_some()
+            && manifest.checkpoint.is_some()
+            && manifest.checkpoint_prefix.is_some();
+        // A first observation's `pre_turn` means something only when the
+        // manifest was opened at dispatch (an older manifest's is ignored).
+        let observed = bound && manifest.turn_opened;
         let mut seen = HashSet::new();
         let mut aliases = HashSet::new();
         for path in manifest.files.keys() {
@@ -498,8 +550,9 @@ impl SnapshotStore {
             .files
             .into_iter()
             .map(|(key, mut entry)| {
-                entry.authoritative &=
-                    trusted && key == entry.path && !aliases.contains(&checkpoint::identity(&key));
+                let unique = key == entry.path && !aliases.contains(&checkpoint::identity(&key));
+                entry.authoritative &= trusted && unique;
+                entry.pre_turn &= entry.authoritative || (observed && unique);
                 entry
             })
             .collect()
@@ -558,11 +611,13 @@ impl SnapshotStore {
                 after_etag: current.as_deref().map(text::etag),
                 // Only a recorded absence proves the turn created the file;
                 // a file too large to keep, or a blob since lost, is unknown.
-                baseline: Some(if !entry.authoritative {
-                    DiffBaseline::Unavailable
-                } else if !entry.existed {
+                // Only the checkpoint proves the turn created a file. Bytes
+                // a Revert may write back (the checkpoint's, or a pre-turn
+                // first observation) are `present`; anything else, including
+                // a file too large to keep or a blob since lost, is unknown.
+                baseline: Some(if entry.proves_absence() {
                     DiffBaseline::Absent
-                } else if before.is_some() {
+                } else if entry.restorable() && before.is_some() {
                     DiffBaseline::Present
                 } else {
                     DiffBaseline::Unavailable
@@ -600,6 +655,31 @@ impl SnapshotStore {
         Ok(address)
     }
 
+    /// Opens a turn's manifest as the turn is dispatched, before the agent can
+    /// change anything, so its `captured_at` is the turn's start.
+    ///
+    /// A first observation of a file whose mtime predates that moment holds
+    /// the pre-turn bytes, which Revert may write back (never delete) without
+    /// a checkpoint. An existing manifest is left alone: a recovered retry
+    /// keeps its original start.
+    pub fn open_turn(
+        &self,
+        workspace: &Path,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+    ) -> Result<(), FsError> {
+        let manifest_path = self.manifest_path(thread_id, turn_id)?;
+        if manifest_path.exists() {
+            return Ok(());
+        }
+        let root = workspace
+            .canonicalize()
+            .map_err(|error| FsError::Io(error.to_string()))?;
+        let mut manifest = Manifest::fresh(root.display().to_string(), thread_id, turn_id);
+        manifest.turn_opened = true;
+        self.save_manifest(&manifest_path, &manifest)
+    }
+
     /// Records the complete pre-turn git tree for a turn.
     ///
     /// `ignored` is the checkpoint's ignored listing (see
@@ -615,20 +695,9 @@ impl SnapshotStore {
         ignored: &[String],
     ) -> Result<(), FsError> {
         let manifest_path = self.manifest_path(thread_id, turn_id)?;
-        let mut manifest = self
-            .load_manifest(&manifest_path)
-            .unwrap_or_else(|| Manifest {
-                thread_id: thread_id.to_string(),
-                turn_id: turn_id.to_string(),
-                workspace: workspace.display().to_string(),
-                captured_at: Utc::now(),
-                checkpoint: None,
-                checkpoint_complete: false,
-                checkpoint_prefix: None,
-                ignored: None,
-                checkpoint_reason: None,
-                files: BTreeMap::new(),
-            });
+        let mut manifest = self.load_manifest(&manifest_path).unwrap_or_else(|| {
+            Manifest::fresh(workspace.display().to_string(), thread_id, turn_id)
+        });
         let root = workspace
             .canonicalize()
             .map_err(|error| FsError::Io(error.to_string()))?;
@@ -654,13 +723,7 @@ impl SnapshotStore {
         manifest.checkpoint_complete = true;
         manifest.ignored = Some(ignored.to_vec());
         manifest.checkpoint_reason = None;
-        if let Some(parent) = manifest_path.parent() {
-            fs::create_dir_all(parent).map_err(|error| FsError::Io(error.to_string()))?;
-        }
-        let json =
-            serde_json::to_vec_pretty(&manifest).map_err(|error| FsError::Io(error.to_string()))?;
-        fs::write(&manifest_path, json).map_err(|error| FsError::Io(error.to_string()))?;
-        Ok(())
+        self.save_manifest(&manifest_path, &manifest)
     }
 
     /// Records that one turn's checkpoint could not be taken completely.
@@ -675,31 +738,14 @@ impl SnapshotStore {
         reason: &str,
     ) -> Result<(), FsError> {
         let manifest_path = self.manifest_path(thread_id, turn_id)?;
-        let mut manifest = self
-            .load_manifest(&manifest_path)
-            .unwrap_or_else(|| Manifest {
-                thread_id: thread_id.to_string(),
-                turn_id: turn_id.to_string(),
-                workspace: workspace.display().to_string(),
-                captured_at: Utc::now(),
-                checkpoint: None,
-                checkpoint_complete: false,
-                checkpoint_prefix: None,
-                ignored: None,
-                checkpoint_reason: None,
-                files: BTreeMap::new(),
-            });
+        let mut manifest = self.load_manifest(&manifest_path).unwrap_or_else(|| {
+            Manifest::fresh(workspace.display().to_string(), thread_id, turn_id)
+        });
         manifest.checkpoint = None;
         manifest.checkpoint_complete = false;
         manifest.ignored = None;
         manifest.checkpoint_reason = Some(reason.to_owned());
-        if let Some(parent) = manifest_path.parent() {
-            fs::create_dir_all(parent).map_err(|error| FsError::Io(error.to_string()))?;
-        }
-        let json =
-            serde_json::to_vec_pretty(&manifest).map_err(|error| FsError::Io(error.to_string()))?;
-        fs::write(&manifest_path, json).map_err(|error| FsError::Io(error.to_string()))?;
-        Ok(())
+        self.save_manifest(&manifest_path, &manifest)
     }
 
     /// Why a turn's files cannot be restored, naming the recorded reason when
@@ -814,6 +860,15 @@ impl SnapshotStore {
         let thread = safe_component(thread_id.as_str())?;
         let turn = safe_component(turn_id.as_str())?;
         Ok(self.root.join(thread).join(turn).join("manifest.json"))
+    }
+
+    fn save_manifest(&self, path: &Path, manifest: &Manifest) -> Result<(), FsError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|error| FsError::Io(error.to_string()))?;
+        }
+        let json =
+            serde_json::to_vec_pretty(manifest).map_err(|error| FsError::Io(error.to_string()))?;
+        fs::write(path, json).map_err(|error| FsError::Io(error.to_string()))
     }
 
     fn load_manifest(&self, path: &Path) -> Option<Manifest> {

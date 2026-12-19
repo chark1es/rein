@@ -1535,3 +1535,224 @@ fn a_single_case_alias_of_a_checkpoint_file_cannot_prove_absence() {
         Some(DiffBaseline::Unavailable)
     );
 }
+
+/// Backdates a file so it predates a turn opened afterwards.
+fn backdate(fixture: &Fixture, rel: &str) {
+    fs::File::options()
+        .write(true)
+        .open(fixture.workspace.join(rel))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60))
+        .unwrap();
+}
+
+#[test]
+fn without_a_checkpoint_revert_writes_back_a_pre_turn_observation_but_never_deletes() {
+    // The default setup: no Labs file rewind, no linked worktree, so no
+    // checkpoint. The turn is opened at dispatch, then tools name files.
+    let fixture = Fixture::new();
+    fixture.write("edited.ts", "before\n");
+    fixture.write("late.ts", "untouched\n");
+    backdate(&fixture, "edited.ts");
+    let thread = ThreadId::new("th_default");
+    let turn = TurnId::new("turn_default");
+    let store = fixture.service.snapshots();
+    store.open_turn(&fixture.workspace, &thread, &turn).unwrap();
+    // A shell step rewrites late.ts before any tool names it: its first
+    // observation postdates the turn's start, so it holds mid-turn bytes.
+    fixture.write("late.ts", "mid-turn\n");
+    store
+        .capture(
+            &fixture.workspace,
+            &thread,
+            &turn,
+            &["edited.ts".into(), "late.ts".into(), "created.ts".into()],
+        )
+        .unwrap();
+    fixture.write("edited.ts", "after\n");
+    fixture.write("late.ts", "after\n");
+    fixture.write("created.ts", "new\n");
+
+    let changes = fixture
+        .service
+        .turn_changes(fixture.workspace(), &thread, &turn)
+        .unwrap();
+    let baseline = |path: &str| {
+        changes
+            .files
+            .iter()
+            .find(|file| file.path == path)
+            .unwrap()
+            .baseline
+    };
+    assert_eq!(baseline("edited.ts"), Some(DiffBaseline::Present));
+    assert_eq!(baseline("late.ts"), Some(DiffBaseline::Unavailable));
+    assert_eq!(baseline("created.ts"), Some(DiffBaseline::Unavailable));
+    let against = DiffAgainst::AgentTurn {
+        thread_id: thread.clone(),
+        turn_id: turn.clone(),
+    };
+    let diff = fixture
+        .service
+        .diff(fixture.workspace(), "edited.ts", &against)
+        .unwrap();
+    assert_eq!(diff.before.as_deref(), Some("before\n"));
+    assert_eq!(diff.baseline, Some(DiffBaseline::Present));
+
+    let service = &fixture.service;
+    // A stale etag is a conflict and leaves the file alone.
+    let stale = service
+        .write_checked(
+            fixture.workspace(),
+            "edited.ts",
+            "before\n",
+            Some("stale"),
+            None,
+            Some(&against),
+        )
+        .unwrap_err();
+    assert!(matches!(stale, FsError::Conflict(_)), "{stale:?}");
+    // Only the text the diff shows can be written back.
+    let shown = etag_of(&fixture, "edited.ts");
+    assert!(
+        service
+            .write_checked(
+                fixture.workspace(),
+                "edited.ts",
+                "other\n",
+                Some(&shown),
+                None,
+                Some(&against),
+            )
+            .is_err()
+    );
+    service
+        .write_checked(
+            fixture.workspace(),
+            "edited.ts",
+            "before\n",
+            Some(&shown),
+            None,
+            Some(&against),
+        )
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join("edited.ts")).unwrap(),
+        "before\n"
+    );
+
+    // A first observation made after the turn changed the file is not
+    // writable, even with its own bytes.
+    let late = etag_of(&fixture, "late.ts");
+    assert!(matches!(
+        service.write_checked(
+            fixture.workspace(),
+            "late.ts",
+            "mid-turn\n",
+            Some(&late),
+            None,
+            Some(&against),
+        ),
+        Err(FsError::Conflict(_))
+    ));
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join("late.ts")).unwrap(),
+        "after\n"
+    );
+
+    // Without a checkpoint nothing proves the turn created a file.
+    let created = etag_of(&fixture, "created.ts");
+    assert!(matches!(
+        service.delete_checked(
+            fixture.workspace(),
+            "created.ts",
+            Some(&created),
+            None,
+            Some(&against),
+        ),
+        Err(FsError::Conflict(_))
+    ));
+    assert!(fixture.workspace.join("created.ts").exists());
+}
+
+#[test]
+fn a_manifest_the_first_observation_opened_proves_nothing_about_the_turn() {
+    // An older daemon, or a provider-started turn, has no dispatch marker:
+    // the manifest's time is the first tool call's, which may be mid-turn.
+    let fixture = Fixture::new();
+    fixture.write("edited.ts", "before\n");
+    backdate(&fixture, "edited.ts");
+    let thread = ThreadId::new("th_unopened");
+    let turn = TurnId::new("turn_unopened");
+    let store = fixture.service.snapshots();
+    store
+        .capture(&fixture.workspace, &thread, &turn, &["edited.ts".into()])
+        .unwrap();
+    fixture.write("edited.ts", "after\n");
+    assert_eq!(
+        store.turn_changes(&fixture.workspace, &thread, &turn).files[0].baseline,
+        Some(DiffBaseline::Unavailable)
+    );
+    let shown = etag_of(&fixture, "edited.ts");
+    assert!(
+        fixture
+            .service
+            .write_checked(
+                fixture.workspace(),
+                "edited.ts",
+                "before\n",
+                Some(&shown),
+                None,
+                Some(&DiffAgainst::AgentTurn {
+                    thread_id: thread,
+                    turn_id: turn,
+                }),
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn restoring_a_deleted_file_that_has_reappeared_is_a_conflict() {
+    let fixture = Fixture::new();
+    fixture.write("gone.ts", "before\n");
+    backdate(&fixture, "gone.ts");
+    let thread = ThreadId::new("th_reappear");
+    let turn = TurnId::new("turn_reappear");
+    let store = fixture.service.snapshots();
+    store.open_turn(&fixture.workspace, &thread, &turn).unwrap();
+    store
+        .capture(&fixture.workspace, &thread, &turn, &["gone.ts".into()])
+        .unwrap();
+    fs::remove_file(fixture.workspace.join("gone.ts")).unwrap();
+    let changes = fixture
+        .service
+        .turn_changes(fixture.workspace(), &thread, &turn)
+        .unwrap();
+    assert_eq!(changes.files[0].after_etag, None);
+    assert_eq!(changes.files[0].baseline, Some(DiffBaseline::Present));
+    // Something else creates the path after the list was shown.
+    fixture.write("gone.ts", "someone else's\n");
+    let error = fixture
+        .service
+        .write_checked(
+            fixture.workspace(),
+            "gone.ts",
+            "before\n",
+            None,
+            None,
+            Some(&DiffAgainst::AgentTurn {
+                thread_id: thread,
+                turn_id: turn,
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, FsError::Conflict(message) if message.contains("changed")),
+        "{error:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.join("gone.ts")).unwrap(),
+        "someone else's\n"
+    );
+}

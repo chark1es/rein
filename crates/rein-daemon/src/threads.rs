@@ -21293,19 +21293,36 @@ impl Inner {
         // sent while the switch was off has no checkpoint and can only rewind
         // its conversation. A recovery may already have changed files. Preserve
         // the original pre-turn checkpoint across the retry.
+        //
+        // Every turn (Labs or not) first opens its snapshot manifest, stamped
+        // before the prompt leaves, so a later first observation of a file
+        // whose mtime predates it can be written back by Revert (ADR-222).
         if !dispatch.recovered.load(Ordering::SeqCst)
-            && self.file_rewind.load(std::sync::atomic::Ordering::SeqCst)
             && let Some(store) = self.snapshots.get().cloned()
         {
-            let checkpoint = {
+            let (workspace, thread, linked) = {
                 let record = handle.lock().await;
-                record.linked_worktree.then(|| {
-                    (
-                        std::path::PathBuf::from(&record.meta.workspace_path),
-                        record.meta.thread_id.clone(),
-                    )
-                })
+                (
+                    std::path::PathBuf::from(&record.meta.workspace_path),
+                    record.meta.thread_id.clone(),
+                    record.linked_worktree,
+                )
             };
+            let opened = {
+                let (store, workspace, thread, turn) = (
+                    Arc::clone(&store),
+                    workspace.clone(),
+                    thread.clone(),
+                    dispatch.turn_id.clone(),
+                );
+                tokio::task::spawn_blocking(move || store.open_turn(&workspace, &thread, &turn))
+                    .await
+            };
+            if let Ok(Err(error)) = opened {
+                tracing::debug!(%error, "could not open the turn's snapshot manifest");
+            }
+            let checkpoint = (linked && self.file_rewind.load(std::sync::atomic::Ordering::SeqCst))
+                .then_some((workspace, thread));
             if let Some((workspace, thread)) = checkpoint {
                 let turn = dispatch.turn_id.clone();
                 let _ = tokio::task::spawn_blocking(move || {

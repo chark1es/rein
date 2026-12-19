@@ -534,18 +534,25 @@ impl FsService {
             .snapshots
             .review_entries(root, thread_id, turn_id)
             .into_iter()
-            .find(|entry| entry.path == rel && entry.authoritative && !entry.skipped)
+            .find(|entry| entry.path == rel)
             .ok_or_else(unavailable)?;
-        match (entry.existed, entry.blob, entry.etag) {
-            (false, None, None) => Ok(None),
-            (true, Some(blob), Some(etag)) if blob == etag => self
-                .snapshots
-                .read_blob(&blob)
-                .filter(|bytes| text::etag(bytes) == etag)
-                .map(Some)
-                .ok_or_else(unavailable),
-            _ => Err(unavailable()),
+        // Only the checkpoint can prove absence (the one fact that allows a
+        // delete). Restorable bytes may also come from a pre-turn first
+        // observation: the write is etag-guarded and puts back the diff's text.
+        if entry.proves_absence() {
+            return Ok(None);
         }
+        if !entry.restorable() {
+            return Err(unavailable());
+        }
+        let (Some(blob), Some(etag)) = (entry.blob, entry.etag) else {
+            return Err(unavailable());
+        };
+        self.snapshots
+            .read_blob(&blob)
+            .filter(|bytes| text::etag(bytes) == etag)
+            .map(Some)
+            .ok_or_else(unavailable)
     }
 
     /// Writes one file when `base_etag` still matches the bytes on disk.
@@ -986,7 +993,9 @@ impl FsService {
                             .as_deref()
                             .and_then(|blob| self.snapshots.read_blob(blob));
                         match bytes {
-                            Some(bytes) if entry.authoritative => {
+                            // The checkpoint's bytes, or a first observation
+                            // of a file untouched since the turn opened.
+                            Some(bytes) if entry.restorable() => {
                                 (Some(bytes), None, DiffBaseline::Present)
                             }
                             Some(bytes) => (
@@ -1003,7 +1012,7 @@ impl FsService {
                             ),
                         }
                     }
-                    Some(entry) if entry.authoritative => (
+                    Some(entry) if entry.proves_absence() => (
                         None,
                         Some("The file did not exist when this turn started.".into()),
                         DiffBaseline::Absent,
@@ -1475,8 +1484,15 @@ fn atomic_write(
     }
     check()?;
     if create_only {
-        temp.persist_noclobber(target)
-            .map_err(|error| io(error.error))?;
+        // Something appeared at the path since it was shown as missing: the
+        // same conflict as an etag mismatch, never a raw OS error.
+        temp.persist_noclobber(target).map_err(|error| {
+            if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                FsError::Conflict("The file changed. Reload and try again.".into())
+            } else {
+                io(error.error)
+            }
+        })?;
     } else {
         temp.persist(target).map_err(|error| io(error.error))?;
     }
