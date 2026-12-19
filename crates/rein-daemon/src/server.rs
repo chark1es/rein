@@ -3865,12 +3865,13 @@ where
                 .map(|_| ())
                 .map_err(|_| ())
         }
-        Outbound::TunnelAck(ack) => {
-            tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Binary(ack.frame().into())))
-                .await
-                .map(|_| ())
-                .map_err(|_| ())
-        }
+        Outbound::TunnelAck(ack) => tokio::time::timeout(
+            WRITE_TIMEOUT,
+            sink.send(Message::Binary(ack.frame().into())),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|_| ()),
     }
 }
 

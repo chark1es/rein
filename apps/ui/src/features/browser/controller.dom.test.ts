@@ -524,10 +524,13 @@ describe("a thread in a WSL distro", () => {
     openTab("t1", "localhost:5173", { owner: "agent" });
     await settle();
     expect(servers.preview).toHaveBeenCalledOnce();
-    expect(calls.open[0]).toMatchObject({ url: "http://127.0.0.1:54001/", policy: REMOTE_ONLY(54001) });
+    expect(calls.open[0]).toMatchObject({
+      url: "http://127.0.0.1:54001/",
+      policy: REMOTE_ONLY(54001),
+    });
   });
 
-  it("a listed page's link to an unlisted port loads through the relay in a person's tab", async () => {
+  it("sends a listed page's link to an unlisted port through the relay", async () => {
     const { bridge, calls, emit } = fakeBridge();
     setBrowserBridgeForTests(bridge);
     const opened = openTab("t1", "localhost:5173/");

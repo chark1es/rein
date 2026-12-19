@@ -550,7 +550,12 @@ async fn queue_ack(
     ack: &Arc<TunnelAck>,
     total: u64,
 ) -> Result<(), Stop> {
-    if ack.offer(total) && main.send(Outbound::TunnelAck(Arc::clone(ack))).await.is_err() {
+    if ack.offer(total)
+        && main
+            .send(Outbound::TunnelAck(Arc::clone(ack)))
+            .await
+            .is_err()
+    {
         return Err(Stop::ClientGone);
     }
     Ok(())
@@ -1287,7 +1292,10 @@ mod tests {
             if now == Some(total) {
                 return;
             }
-            assert!(tokio::time::Instant::now() < deadline, "the server never took {total} bytes");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the server never took {total} bytes"
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
