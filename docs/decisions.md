@@ -15165,6 +15165,73 @@ t3code fixed the same classes of problem (#19775, #49179, #20522, #25345, #46084
 - The in-app "use the built-in interface" action on the phone needs a shell command and is left
   as a follow-up (a restart already rolls back a bundle on probation).
 
+## ADR-223: The pre-prompt checkpoint has a budget, a stat cache and a ref; manifests are written whole
+
+**Status:** Accepted (2026-12-19).
+
+### Context
+
+With Labs → Rewind files on, every message to a thread in its own linked worktree waits for a
+complete checkpoint of the worktree (ADR-222). The capture had no overall budget: each git step
+had its own 10-second limit, every tracked and untracked file was read and hashed on every message,
+every symlink target cost a process, and when the one `hash-object --stdin-paths` batch failed or
+timed out it hashed every file with its own `git hash-object` process. A checkout with 15,000
+untracked files could hold each message for minutes. The checkpoint tree was written into the
+repository with nothing pointing at it, so `git gc` (two weeks by default, or at once with
+`--prune=now`) could delete it while rein still offered to restore it for 30 days. Snapshot
+manifests were rewritten in place with no lock: a crash could leave half a manifest, and two
+captures for one turn could drop each other's entries. t3code fixed the same classes (#34849,
+#42476, #54601, #37482, #24140, #16242).
+
+### Decision
+
+1. **One budget for the capture.** The dispatch gives the checkpoint
+   `CHECKPOINT_BUDGET` (5 s, like t3code's baseline budget). Every git call the capture makes is
+   killed by that deadline at the latest. If it is not done, the prompt goes without a checkpoint,
+   and the turn's manifest records `CAPTURE_TOO_SLOW` so **Revert files too** names the reason. A
+   capture that finishes after the dispatch gave up never records its tree: a gate decides who
+   records, the capture (only if it claims the gate first, which means its files were read before
+   the prompt left) or the dispatch (which records "too slow").
+2. **A stat cache instead of rehashing.** rein hashes with `--no-filters` into a scratch index, so
+   git's own index stat cache (t3code's kept index, #42476) does not apply. rein keeps its own, in
+   memory: per checkout (32 at most, 400,000 paths at most), path → (size, mtime, ctime, inode,
+   device) → blob id. A blob id depends only on the raw bytes, so no attribute or config change can
+   make a remembered id wrong. A file whose timestamps are within 2 seconds of the capture that
+   hashed it is never remembered (git's racy rule), and reused ids are confirmed with one
+   `cat-file --batch-check`, since gc may have removed them. A second capture of an unchanged
+   checkout hashes nothing.
+3. **Batches, never one process per file.** Files are hashed in batches of at most 2,000 paths or
+   128 MiB, and each batch's ids are remembered at once, so a capture that runs out of time keeps
+   its progress. A batch that times out ends the capture. A failed batch is retried without files
+   that disappeared; an unreadable file is named; only a failed batch of 64 files or fewer falls
+   back to one process per file. Symlink targets are written to scratch files and hashed in one
+   batch.
+4. **Warm-up after a timeout.** A capture that ran out of time keeps hashing on the blocking pool
+   (at most 2 checkouts at a time, one per checkout, 120 s each) to fill the cache, without
+   recording anything, so the next message gets its checkpoint (t3code #54601).
+5. **A ref per checkpoint.** After the manifest is written, the tree is kept alive with
+   `refs/rein/checkpoints/<thread>/<turn>` in the repository's common git dir (shared by linked
+   worktrees). Refs may name a tree; history views skip it, and `refs/rein/` is never fetched or
+   pushed. The manifest records the ref and the common git dir. The daily prune deletes, in one
+   `update-ref --stdin` transaction per repository and only while each still names its tree, every
+   ref no kept manifest stands behind: its turn was pruned, or its checkpoint was replaced.
+   Manifest first and ref second means a capture in progress is never swept.
+6. **Manifests are written whole, under a lock.** A temporary file beside the manifest (owner-only),
+   flushed and renamed over it, then the folder flushed. Each read-change-write holds a lock striped
+   by the manifest's path, so concurrent captures for one turn keep every entry. A manifest an
+   older daemon left damaged is named in the refusal instead of read as "never captured".
+
+### Consequences
+
+- A message on a slow checkout waits at most about 5 seconds for its checkpoint; that turn can
+  rewind its conversation but not its files, and says why.
+- The cache is in memory only: the first message after a restart hashes the checkout once more.
+- Checkpoint blobs stay on disk for as long as rein keeps the turn (100 turns, 30 days), as the
+  retention always promised. A repository whose last manifest naming it was pruned keeps a ref only
+  if deleting it failed; nothing sweeps that repository again.
+- On Windows the stat key has no inode change time, so a tool that rewrites a file keeping its size
+  and modification time can hide the change from the cache, as it can from git's own index.
+
 ## ADR-226: A PR's check list is complete or an error, and lists required checks that have not reported
 
 **Status:** Accepted (2026-12-18). Extends ADR-112 (PR rows and the watch). Ports t3code #32620,

@@ -169,6 +169,38 @@ then says it has no complete file checkpoint, as for a turn that never
 recorded one. Nothing is pruned while a file restore is in progress or waiting
 to be finished after a crash (ADR-123).
 
+### Checkpoints stay quick
+
+A message waits at most 5 seconds for its checkpoint. If git has not finished
+by then, the message is sent without one, and **Revert files too** for that
+message says capturing the checkout took too long; its conversation can still
+be rewound. Nothing is recorded later for that message: files read after the
+message left could already hold the agent's changes.
+
+Each checkpoint only reads the files that changed since the last one. rein
+remembers, for each checkout, every file's size and timestamps with the git
+object its bytes were stored as, and hashes only files whose size or
+timestamps changed. A file changed within two seconds of a checkpoint is always
+read again, so an edit in the same clock tick cannot hide, and rein asks git
+once whether it still has the remembered objects. The memory is kept until the
+daemon restarts. A checkout that ran out of time keeps being read in the
+background, two checkouts at a time, so the next message gets its checkpoint.
+A failing or slow git never starts one git process per file: files go to git
+in batches, and only a failed batch of 64 files or fewer is retried one file at
+a time.
+
+Each checkpoint is kept in its repository under
+`refs/rein/checkpoints/<thread>/<turn>`, so `git gc` cannot delete a checkpoint
+rein still offers. These refs point at trees, not commits: `git log --all` and
+history views skip them, and they are never fetched or pushed. The daily prune
+deletes the ref together with its turn's snapshot, and removes any checkpoint
+ref whose turn no longer records that tree.
+
+A turn's snapshot record is always written whole (a temporary file renamed over
+it), so a crash leaves the old record or the new one. A record an older rein
+left damaged is named in the refusal instead of being treated as never
+captured.
+
 ### Ignored files are out of scope
 
 **Revert files too** restores only what git could see at the checkpoint:
@@ -215,11 +247,13 @@ changed a file's line endings (`a\nb\n` to `a\r\nb\r\n` under a
 file) is a real change, and it is put back. No particular git version is
 needed for this.
 
-Regular files are hashed in one `hash-object --stdin-paths` process, so a
+Regular files are hashed in `hash-object --stdin-paths` batches, so a
 checkpoint of a few thousand files takes well under a second instead of one
-process per file (about 62 seconds for 3,000 files before). A path the line
-protocol cannot carry (one with a newline, or starting with a quote) and every
-symlink target are hashed on their own.
+process per file (about 62 seconds for 3,000 files before), and files that did
+not change since the last checkpoint are not hashed at all (see
+[Checkpoints stay quick](#checkpoints-stay-quick)). Symlink targets are hashed
+in one batch too. A path the line protocol cannot carry (one with a newline, or
+starting with a quote) is hashed on its own.
 
 The permission bits on disk are kept — only the executable bit is set or
 cleared, and it comes from the checkpoint. A file counts as executable by git's
