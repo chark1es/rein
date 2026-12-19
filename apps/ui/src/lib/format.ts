@@ -1,5 +1,6 @@
+import { useMemo } from "react";
 import type { ToolStats } from "@/gen";
-import { activeLocale, formatNumber, i18n } from "@/lib/i18n";
+import { activeLocale, formatList, formatNumber, i18n, useActiveLocale } from "@/lib/i18n";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -109,4 +110,24 @@ export function toolStatsLabel(stats: ToolStats | null | undefined): ToolStatsLa
         ? i18n.t("thread:tool.files", { count: stats.count })
         : i18n.t("thread:tool.matches", { count: stats.count }),
   };
+}
+
+/**
+ * The active language's formatters, for a component the React Compiler
+ * memoises (ADR-215). `formatNumber(count)` there is cached on `count` alone,
+ * so a language switch would leave it in the old language; these functions
+ * are new for each language, which makes the language part of the cache key.
+ */
+export function useFormat() {
+  const locale = useActiveLocale();
+  return useMemo(
+    () => ({
+      locale,
+      number: (value: number, options?: Intl.NumberFormatOptions) => formatNumber(value, options),
+      list: (items: readonly string[], type?: Intl.ListFormatType, style?: Intl.ListFormatStyle) =>
+        formatList(items, type, style),
+      time: (iso: string) => absoluteTime(iso),
+    }),
+    [locale],
+  );
 }

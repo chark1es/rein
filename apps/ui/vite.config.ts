@@ -70,8 +70,65 @@ export function emitBundleModulesPlugin(): Plugin {
   };
 }
 
+/**
+ * The first static import cycle between chunks, as `a -> b -> a`, or null.
+ *
+ * A chunk in a cycle can run before the chunk it imports from has defined its
+ * exports, which blanks the app at boot (t3code #25295). Dynamic imports
+ * cannot cause that and are not followed.
+ */
+export function findChunkCycle(imports: Record<string, readonly string[]>): string | null {
+  const done = new Set<string>();
+  const visit = (file: string, path: string[]): string | null => {
+    if (done.has(file)) return null;
+    const start = path.indexOf(file);
+    if (start !== -1) return [...path.slice(start), file].join(" -> ");
+    for (const imported of imports[file] ?? []) {
+      const cycle = visit(imported, [...path, file]);
+      if (cycle) return cycle;
+    }
+    done.add(file);
+    return null;
+  };
+  for (const file of Object.keys(imports)) {
+    const cycle = visit(file, []);
+    if (cycle) return cycle;
+  }
+  return null;
+}
+
+/** Fails `vite build` when the emitted chunks import each other in a cycle. */
+export function chunkCycleGuardPlugin(): Plugin {
+  return {
+    name: "rein-chunk-cycle-guard",
+    apply: "build",
+    generateBundle(_options, bundle) {
+      const imports: Record<string, readonly string[]> = {};
+      for (const item of Object.values(bundle)) {
+        if (item.type === "chunk") imports[item.fileName] = item.imports;
+      }
+      const cycle = findChunkCycle(imports);
+      if (cycle) this.error(`Chunk import cycle: ${cycle}`);
+    },
+  };
+}
+
+/**
+ * The React Compiler (ADR-215), run natively through `oxc-transform-react`.
+ * Annotation mode: it compiles only components and hooks that open with a
+ * `"use memo"` directive, so hand-memoised code elsewhere (custom `memo`
+ * comparators, memoised turn items) is left exactly as written.
+ * `src/reactCompilerCoverage.test.ts` fails when a covered file bails out.
+ */
+export const reactCompiler = { compilationMode: "annotation" } as const;
+
 export default defineConfig({
-  plugins: [react(), tailwindcss(), emitBundleModulesPlugin()],
+  plugins: [
+    react({ compiler: reactCompiler }),
+    tailwindcss(),
+    emitBundleModulesPlugin(),
+    chunkCycleGuardPlugin(),
+  ],
   resolve: {
     alias: {
       "@": fileURLToPath(new URL("./src", import.meta.url)),

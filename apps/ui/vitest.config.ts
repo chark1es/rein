@@ -1,7 +1,11 @@
 import { fileURLToPath, URL } from "node:url";
+import react from "@vitejs/plugin-react";
 import { defineConfig } from "vitest/config";
+import { reactCompiler } from "./vite.config";
 
 export default defineConfig({
+  // Tests run the components as the app ships them: compiled (ADR-215).
+  plugins: [react({ compiler: reactCompiler })],
   resolve: {
     alias: {
       "@": fileURLToPath(new URL("./src", import.meta.url)),

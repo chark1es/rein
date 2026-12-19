@@ -238,11 +238,16 @@ afterEach(() => {
 });
 
 describe("ThreadPane move ownership", () => {
+  const original = mock.state.threads.thread_ui;
   afterEach(() => {
-    mock.state.threads.thread_ui.computer_move = undefined;
+    mock.state.threads.thread_ui = original;
   });
   it("replaces the phone reply box with its reason only while the source is closed", () => {
-    const summary = mock.state.threads.thread_ui;
+    // The store replaces a summary that changed, never edits it in place; the
+    // compiled pane (ADR-215) redraws for a new summary.
+    const show = (computer_move: ComputerMove) => {
+      mock.state.threads.thread_ui = { ...original, computer_move };
+    };
     const move: ComputerMove = {
       id: "a",
       computer: "studio",
@@ -250,14 +255,14 @@ describe("ThreadPane move ownership", () => {
       project_id: "api",
       phase: { state: "pending" },
     };
-    summary.computer_move = move;
+    show(move);
     const { rerender } = render(<ThreadPane threadId="thread_ui" />);
     expect(composer()).toBeTruthy();
-    summary.computer_move = { ...move, phase: { state: "departing" } };
+    show({ ...move, phase: { state: "departing" } });
     rerender(<ThreadPane threadId="thread_ui" />);
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(screen.getByText("Moving to Studio…")).toBeTruthy();
-    summary.computer_move = { ...move, phase: { state: "failed", reason: "harness_missing" } };
+    show({ ...move, phase: { state: "failed", reason: "harness_missing" } });
     rerender(<ThreadPane threadId="thread_ui" />);
     expect(composer()).toBeTruthy();
     expect(screen.getByText(/Claude Code isn’t installed on Studio/)).toBeTruthy();

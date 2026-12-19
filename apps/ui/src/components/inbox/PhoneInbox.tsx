@@ -41,8 +41,8 @@ import type { HostSummary } from "@/gen";
 import { useInboxInput } from "@/hooks/use-inbox-input";
 import { useInboxNow } from "@/hooks/use-now";
 import { problemAction, problemNeedsPerson } from "@/lib/client/connectionStatus";
+import { useFormat } from "@/lib/format";
 import { monogram } from "@/lib/grouping";
-import { formatNumber } from "@/lib/i18n";
 import { inboxForState, needsAttention, routeThreadId, shelfRows } from "@/lib/inbox";
 import { openNewThread, toggleProject, useApp } from "@/lib/store/appStore";
 import { groupOf } from "@/lib/threadGroups";
@@ -56,6 +56,7 @@ import { cn } from "@/lib/utils";
  * says when it can't reconnect (ADR-160).
  */
 function HomeSaved() {
+  "use memo";
   const { t: shell } = useTranslation("shell");
   const status = useApp((state) => state.connection.status);
   const { problem } = useConnectionProblem({ effects: false });
@@ -77,6 +78,7 @@ function HomeSaved() {
  * and facts. One rein is still retrying is the reconnect toast's (ADR-160).
  */
 function HomeProblem() {
+  "use memo";
   const { t } = useTranslation(["sidebar", "shell"]);
   const { t: shell } = useTranslation("shell");
   const status = useApp((state) => state.connection.status);
@@ -135,6 +137,7 @@ function HomeProblem() {
  * break instead of "atlasshowing".
  */
 function LineBreak() {
+  "use memo";
   const { t } = useTranslation("shell");
   return <span className="sr-only">{t("connection.lineBreak")}</span>;
 }
@@ -148,6 +151,7 @@ function LineBreak() {
  * thread. The desktop footer destinations live in the tab bar.
  */
 export function PhoneInbox() {
+  "use memo";
   const { t } = useTranslation(["sidebar", "common"]);
   const inboxInput = useInboxInput();
   const { threads, hosts } = inboxInput;
@@ -306,6 +310,8 @@ function PhoneFolder({
   selectedId: string | null;
   now: number;
 }) {
+  "use memo";
+  const format = useFormat();
   const { t } = useTranslation("sidebar");
   const place = useGroupPlace(group, hosts);
   const colors = useGroupColors(group);
@@ -342,7 +348,7 @@ function PhoneFolder({
             {you ? (
               <span className="q-dot you" role="img" aria-label={t("projects.needsYou")} />
             ) : null}
-            <span className="ct q-num">{formatNumber(group.threads.length)}</span>
+            <span className="ct q-num">{format.number(group.threads.length)}</span>
           </>
         ) : null}
         <ChevronDownIcon

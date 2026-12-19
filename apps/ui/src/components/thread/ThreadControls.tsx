@@ -100,6 +100,7 @@ export function ThreadControls({
    */
   permission?: "full" | "icon" | "hidden";
 }) {
+  "use memo";
   const { t } = useTranslation(["composer", "common", "thread", "dialogs"]);
   useProxyCatalog();
   useHarnessVersions();

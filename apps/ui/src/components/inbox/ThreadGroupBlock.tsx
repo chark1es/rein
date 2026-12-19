@@ -28,7 +28,7 @@ import {
   ungroupThreadGroup,
 } from "@/features/threads/groups";
 import type { ThreadSummary } from "@/gen";
-import { formatNumber } from "@/lib/i18n";
+import { useFormat } from "@/lib/format";
 import { groupUrgency, type MergedGroup } from "@/lib/threadGroups";
 import { moveClosed } from "@/lib/threadMenu";
 import { cn } from "@/lib/utils";
@@ -63,6 +63,8 @@ export function ThreadGroupBlock({
   /** The rows the block shows. */
   children: ReactNode;
 }) {
+  "use memo";
+  const format = useFormat();
   const { t } = useTranslation("sidebar");
   const urgency = closed ? groupUrgency(rows, now) : null;
   const active = rows.some((thread) => thread.thread_id === selectedId);
@@ -133,7 +135,7 @@ export function ThreadGroupBlock({
               </span>
             ) : closed ? (
               <span className="q-tg-ct q-num" title={t("groups.count", { count: rows.length })}>
-                {formatNumber(rows.length)}
+                {format.number(rows.length)}
               </span>
             ) : null}
             <ChevronDownIcon className="q-icon s14 q-tg-chev" strokeWidth={1.5} aria-hidden />

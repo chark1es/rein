@@ -59,6 +59,11 @@ export function composerCommands(
     /** The daemon answers side chats (`hello.thread_extras`, ADR-112). */
     sideChats?: boolean;
     openPhonePanel?: (tab: PhonePanelTab) => void;
+    /**
+     * The language the labels are read in. Unused here: the labels come from
+     * the active catalogue. A memo keyed on it rebuilds them after a switch.
+     */
+    language?: string;
   },
 ): ComposerCommand[] {
   const commands: ComposerCommand[] = [];
