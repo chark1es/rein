@@ -113,6 +113,9 @@
     "failed": "该回合失败，之后的内容都没有运行。",
     "interrupted": "该回合被中断，之后的内容都没有运行。",
     "paused": "内容暂停于 {{time}} · 重新连接后会补上",
+    "retrying": "正在重试 ({{attempt}}/{{max}})",
+    "retryingAttempt": "正在重试 (第 {{attempt}} 次)",
+    "retryingPlain": "正在重试",
     "stopped": {
       "token_limit": "已停止：智能体达到了 token 上限。",
       "turn_limit": "已停止：智能体达到了回合请求上限。"

@@ -115,6 +115,9 @@
     "failed": "The turn failed. Nothing after this ran.",
     "interrupted": "The turn was interrupted. Nothing after this ran.",
     "paused": "Stream paused at {{time}} · will catch up on reconnect",
+    "retrying": "Retrying ({{attempt}}/{{max}})",
+    "retryingAttempt": "Retrying (attempt {{attempt}})",
+    "retryingPlain": "Retrying",
     "stopped": {
       "token_limit": "Stopped: the agent hit its token limit.",
       "turn_limit": "Stopped: the agent hit its turn-request limit."

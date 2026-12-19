@@ -47,11 +47,16 @@ const API_ERRORS_MESSAGE: &str = "Claude gave up after repeated API errors.";
 /// What the row says when the API is overloaded (HTTP 529).
 const OVERLOADED_MESSAGE: &str = "Claude's API is overloaded (529). Try again shortly.";
 
+/// The [`crate::progress::ReasoningGate`] keys of the Claude parser.
+const COMPACTING: &str = "compacting";
+const THINKING: &str = "thinking";
+
 /// One `system/api_retry` frame: the CLI is retrying a failed API request.
 ///
-/// Recorded as data only, for a stall watchdog to read; it raises no row,
-/// because a retry that succeeds is not a failure. The turn's result clears
-/// it.
+/// It raises no row, because a retry that succeeds is not a failure: it is
+/// reported as a [`HarnessEvent::ProviderRetry`], which the daemon shows on
+/// the running turn and uses to restart the turn's request window (ADR-201).
+/// The turn's result clears it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApiRetry {
     /// Which attempt this is, from 1.
@@ -64,6 +69,23 @@ pub struct ApiRetry {
     pub error_status: Option<u16>,
     /// The CLI's name for the error (`server_error`, `rate_limit`, ...).
     pub error: Option<String>,
+}
+
+/// The event an `api_retry` frame raises (ADR-201).
+fn api_retry_event(retry: &ApiRetry) -> HarnessEvent {
+    let detail = match (retry.error_status, retry.error.as_deref()) {
+        (Some(status), Some(error)) => Some(format!("HTTP {status}, {error}")),
+        (Some(status), None) => Some(format!("HTTP {status}")),
+        (None, Some(error)) => Some(format!("connection error, {error}")),
+        (None, None) => None,
+    };
+    let positive = |value: u64| u32::try_from(value).ok().filter(|value| *value > 0);
+    HarnessEvent::ProviderRetry {
+        message: crate::progress::retry_message("Claude", detail.as_deref()),
+        attempt: positive(retry.attempt),
+        max_attempts: positive(retry.max_retries),
+        delay_ms: (retry.retry_delay_ms > 0).then_some(retry.retry_delay_ms),
+    }
 }
 
 /// Normalised summary of one completed Claude Code turn.
@@ -298,6 +320,14 @@ pub struct ClaudeStreamParser {
     stray_lines: u32,
     /// The CLI's last `api_retry` in this turn.
     api_retry: Option<ApiRetry>,
+    /// Paces the proof of life sent for thinking, which rein does not show
+    /// (ADR-201).
+    progress: crate::progress::ProgressThrottle,
+    /// A thinking block or a compaction in progress, which streams nothing
+    /// rein shows and may stream nothing at all for a long time (ADR-201).
+    reasoning: crate::progress::ReasoningGate,
+    /// The stream index of the open thinking block.
+    thinking_index: Option<u64>,
     /// This turn's assistant frame reported `authentication_failed`.
     auth_failed: bool,
     /// The CLI's running cost total, so each turn reports only its own
@@ -445,6 +475,9 @@ impl ClaudeStreamParser {
             auto_answers: Vec::new(),
             stray_lines: 0,
             api_retry: None,
+            progress: crate::progress::ProgressThrottle::default(),
+            reasoning: crate::progress::ReasoningGate::default(),
+            thinking_index: None,
             auth_failed: false,
             cost: super::cost::CostLedger::fresh(),
             resumed: false,
@@ -797,6 +830,13 @@ impl ClaudeStreamParser {
             self.permission_mode = Some(mode);
         }
 
+        // A request at work that raised nothing else is still proof of life
+        // for the turn's request window. A subagent's `task_*` report is the
+        // subagent's, not the request's (ADR-201, as t3code reads it).
+        let heartbeat = matches!(
+            frame.subtype.as_str(),
+            "status" | "thinking_tokens" | "compact_boundary"
+        );
         let mut events = Vec::new();
         match frame.subtype.as_str() {
             "init" => {
@@ -815,11 +855,20 @@ impl ClaudeStreamParser {
                 if frame.status.as_deref() == Some("requesting") {
                     self.state = AgentState::Thinking;
                 }
+                // A compaction is a request of its own whose stream the CLI
+                // does not forward: it is held open until the status moves on
+                // (ADR-201).
+                if frame.status.as_deref() == Some("compacting") {
+                    events.extend(self.reasoning.open(COMPACTING));
+                } else {
+                    events.extend(self.reasoning.close(COMPACTING));
+                }
             }
             "thinking_tokens" => {
                 self.state = AgentState::Thinking;
             }
             "compact_boundary" => {
+                events.extend(self.reasoning.close(COMPACTING));
                 events.extend(self.on_compaction(frame.compact_metadata.as_ref()));
             }
             "informational" => {
@@ -845,8 +894,9 @@ impl ClaudeStreamParser {
                 }
             }
             "api_retry" => {
-                // Data only: a retry that succeeds is not a failure, so no row
-                // is raised. A stall watchdog reads it from the session.
+                // A retry that succeeds is not a failure, so no row is raised:
+                // the daemon shows it on the turn and restarts the turn's
+                // request window with the retry's delay (ADR-201).
                 let retry = ApiRetry {
                     attempt: frame.attempt.unwrap_or(0),
                     max_retries: frame.max_retries.unwrap_or(0),
@@ -869,9 +919,19 @@ impl ClaudeStreamParser {
                     error = retry.error.as_deref().unwrap_or("-"),
                     "Claude is retrying an API request"
                 );
+                // The request it retries is dead, so a thinking block or a
+                // compaction it had open ends here, ahead of the retry. A
+                // retried request that hangs before its stream starts must
+                // not stay held (ADR-201).
+                self.thinking_index = None;
+                events.extend(self.reasoning.close_all());
+                events.push(api_retry_event(&retry));
                 self.api_retry = Some(retry);
             }
             _ => {}
+        }
+        if heartbeat && events.is_empty() {
+            events.extend(self.progress.tick());
         }
         events
     }
@@ -1074,6 +1134,9 @@ impl ClaudeStreamParser {
         let mut events = Vec::new();
         match frame.event.kind.as_str() {
             "message_start" => {
+                // A new request: no thinking block of the last one is open.
+                self.thinking_index = None;
+                events.extend(self.reasoning.close(THINKING));
                 self.partial_text = false;
                 self.state = AgentState::Thinking;
                 // A new request: its counters start from zero, and it
@@ -1103,6 +1166,20 @@ impl ClaudeStreamParser {
                 }
             }
             "content_block_start" => {
+                // A thinking block, shown or not, may stream nothing for a long
+                // time (omitted or redacted thinking sends only a signature at
+                // its end): the turn's request window is held until it stops
+                // (ADR-201).
+                if let Some(block) = frame.event.content_block.as_ref()
+                    && matches!(
+                        block.get("type").and_then(Value::as_str),
+                        Some("thinking" | "redacted_thinking")
+                    )
+                {
+                    self.state = AgentState::Thinking;
+                    self.thinking_index = frame.event.index;
+                    events.extend(self.reasoning.open(THINKING));
+                }
                 if let Some(block) = frame.event.content_block
                     && block.get("type").and_then(Value::as_str) == Some("tool_use")
                     && let Some(name) = block.get("name").and_then(Value::as_str)
@@ -1157,12 +1234,31 @@ impl ClaudeStreamParser {
                                 events.push(HarnessEvent::TextDelta { text });
                             }
                         }
-                        Some("thinking_delta") => self.state = AgentState::Thinking,
+                        Some("thinking_delta") => {
+                            self.state = AgentState::Thinking;
+                        }
                         _ => {}
                     }
                 }
             }
+            "content_block_stop" => {
+                if self.reasoning.is_open(THINKING) && self.thinking_index == frame.event.index {
+                    self.thinking_index = None;
+                    events.extend(self.reasoning.close(THINKING));
+                }
+            }
+            "message_stop" => {
+                self.thinking_index = None;
+                events.extend(self.reasoning.close(THINKING));
+            }
             _ => {}
+        }
+        // Every root frame of the request that raised nothing else (a
+        // thinking or signature delta, a block's end, a tool's input) is the
+        // request at work: proof of life for the turn's request window,
+        // throttled (ADR-201).
+        if events.is_empty() {
+            events.extend(self.progress.tick());
         }
         events
     }
@@ -1515,6 +1611,11 @@ impl ClaudeStreamParser {
     }
 
     fn on_result(&mut self, frame: ResultFrame) -> Vec<HarnessEvent> {
+        // The turn's end closes whatever reasoning was open. The edge is sent
+        // too: a provider-started turn can end inside rein's turn (ADR-078),
+        // so the daemon must not rely on the turn boundary to drop a hold.
+        self.thinking_index = None;
+        let closed = self.reasoning.close_all();
         let context_full = matches!(
             frame.terminal_reason.as_deref(),
             Some("prompt_too_long" | "blocking_limit")
@@ -1553,7 +1654,7 @@ impl ClaudeStreamParser {
                 ..Usage::default()
             });
 
-        let mut events = Vec::new();
+        let mut events: Vec<HarnessEvent> = closed.into_iter().collect();
         // A `--resume` whose conversation is gone can be answered with an
         // error result naming the session (t3code #37610). It is reported
         // ahead of the failure, so the daemon continues the turn on a fresh
@@ -2117,6 +2218,9 @@ struct StreamEvent {
     delta: Option<StreamDelta>,
     #[serde(default)]
     content_block: Option<Value>,
+    /// The block a `content_block_*` event is about.
+    #[serde(default)]
+    index: Option<u64>,
     /// The request's message on `message_start`, with its first counters.
     #[serde(default)]
     message: Option<Value>,

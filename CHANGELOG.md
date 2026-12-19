@@ -90,6 +90,16 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A turn whose agent goes silent ends instead of running forever.** When Claude Code, Codex,
+  OpenCode or an ACP agent stops answering in the middle of a turn (a gateway that holds the
+  request open, a retry that never comes back, an Antigravity prompt left unanswered), rein stops
+  the turn after 15 minutes of silence and marks it failed with a plain reason, so the next queued
+  message runs and a parent thread, scheduled task or workflow waiting on it hears that it failed.
+  Time a tool runs, an approval waits, a subagent works or the model thinks (even when its thinking
+  is hidden) never counts, and neither does a computer that was asleep. While a provider retries a
+  failed request by itself the turn says **Retrying (2/10)** instead of failing; tap it to read the
+  provider's words. Set `REIN_TURN_STALL_MINUTES` to change the wait, or `0` to turn it off
+  (ADR-201).
 - **rein's databases stay small and survive a power cut on a Mac.** Every database rein keeps
   (threads, attachments, worktrees, subagents, skills, usage, memory, workflows, MCP servers) now
   shrinks its write-ahead log back to 128 MB after a burst instead of keeping its peak size for
