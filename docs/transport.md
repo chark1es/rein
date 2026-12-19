@@ -898,7 +898,11 @@ AES-GCM envelopes in IndexedDB under a non-extractable `CryptoKey` on the web.
 `?pair=` are stripped from the address bar on boot (ADR-041).
 
 Open the UI with `?pair=<rein://pair?...>`, or with `?secure=1` after a daemon
-has already been pinned. `?relay=<host:port>` adds a standby relay path.
+has already been pinned. A `?pair=` only offers the computer: any page can link
+there with a pairing for its own daemon, so the page opens Add a computer with
+the same card as a tapped link and stores nothing until you choose **Connect**
+(ADR-230). A value that is not a whole direct pairing link makes no card and
+the page says why. `?relay=<host:port>` adds a standby relay path.
 `?daemon=` alone keeps the old plaintext loopback behavior.
 
 **The hosted web app** (ADR-098) is this client served by a relay at `/app/`. It signs in only to
@@ -906,7 +910,7 @@ that relay, has no loopback daemon, and reaches computers only through rein-conn
 path, plus `wss://` direct paths a computer advertises (its policy allows no `ws:`, loopback
 included, so it refuses a direct pairing link that offers a `ws://` address, whether it is
 pasted, opened or passed as `?pair=`, and never stores one). A `?pair=` goes through the same
-decoder as a pasted link before it is stored. It has no plaintext `?daemon=` mode: `?token=` and
+decoder as a pasted link before it is offered, and is stored only on **Connect** (ADR-230). It has no plaintext `?daemon=` mode: `?token=` and
 `?daemon=` are dropped unread, and it never touches the daemon token. The website's demo at
 `/demo/` shares its origin but runs in a CSP sandbox on an opaque origin, so it can't
 reach the app's identity, pinned keys or sessions; the app's storage is also namespaced by its

@@ -579,7 +579,8 @@ async function boot(): Promise<void> {
  * Boots the platform layer before React mounts.
  *
  * Every shell loads its secret store first: `readBootConfig()` is synchronous
- * and needs the daemon token from the cache. On a mobile shell this also
+ * and needs the daemon token from the cache. Every page then offers the
+ * `?pair=` it was opened with, if any (ADR-230). On a mobile shell this also
  * consumes a cold-start pairing/deep link and repaints the safe-area CSS.
  */
 export async function preparePlatform(): Promise<void> {

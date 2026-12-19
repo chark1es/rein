@@ -351,6 +351,12 @@ process therefore never retries a burned direct-pairing secret or puts back a co
 has since replaced. A link delivered while the app runs (`rein-deep-link`) is a fresh choice: it is
 always acted on, even one seen before, and recorded so the next start does not act on it again.
 
+A direct or rein-connect pairing link is recorded when you answer its card instead (**Connect**,
+**Pair** or **Don't connect**, or pairing another computer from Add a computer), not when it is
+read: it only shows a card, so showing it again is safe. If the app is killed before you answer,
+opening the same link again offers it again rather than doing nothing. Once answered, it stays
+answered. A pairing link that cannot be used is recorded when it is reported, so it is said once.
+
 On Android, `MainActivity` also drops the old intent when Android relaunches a killed app from
 Recents (`FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY`): it swaps in a plain launcher intent before Tauri
 reads it, so reopening the app after an alert opened it shows home rather than that old thread

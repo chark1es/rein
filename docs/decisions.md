@@ -16395,10 +16395,25 @@ pairing form.
 - The `rein-connect-pair` and `rein-direct-pair` window events and the pending connect-pair slot
   (`pending.ts`) are gone: no path acts on a link without the card.
 
-Not covered: a browser page opened with `?pair=` (the daemon-served page stores it at boot; the
-hosted app stores it after decoding, ADR-098) has the same shape and is a follow-up. An offer is
-not kept across a restart, and a launch link already delivered is not offered again
-(`deliveredLinks.ts`), so a person whose app was killed before answering opens the link again.
+- **A browser page's `?pair=` is a link from outside too.** Any page can link to the page `reind`
+  serves or to the hosted app (ADR-098) with a pairing for its own daemon. Boot takes `?pair=` off
+  the address bar in every build and stores nothing (`takeBootPairing`); `readBootConfig` selects
+  only a stored pairing, never one from the address bar. `preparePlatform` checks it with
+  `readDirectLink` and offers it on the same card, measured against the direct computer in use; a
+  value that is not a whole direct pairing link (a rein-connect link, a sign-in callback, a daemon
+  link with a token, a web URL with the same fields, a damaged key) makes no offer and is reported
+  once. `readDirectLink` now checks the link's shape (`isDirectPairingUrl`) before the decoder, so
+  the gate does not rest on the decoder alone. A reload before the answer drops the offer, as the
+  link is no longer in the address bar; the person opens it again. Demo mode makes no offer.
+- **An unanswered link is offered again.** A launch link that only makes an offer (a direct or
+  rein-connect pairing) is recorded in `deliveredLinks.ts` when the person answers its card (yes,
+  no, or another direct pairing replacing it), not when it is read, and a warm one likewise. An
+  app killed before the answer offers the same link again when it is opened again, cold. Once
+  answered it is not offered again, so an answered link never comes back on a later start. A
+  pairing link that cannot be used is recorded when it is reported, so it is said once.
+
+Not covered: an offer is still not kept across a restart: it is offered again only because the
+same link opens the app again.
 
 ## ADR-231: Credentials stay on their host, reads never run repository commands, and preview pages are sandboxed by their response
 
