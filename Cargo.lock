@@ -3377,6 +3377,7 @@ dependencies = [
  "rein-mcp",
  "rein-protocol",
  "rein-skills",
+ "rein-vault",
  "reqwest 0.13.5",
  "rsa",
  "serde",
