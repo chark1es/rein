@@ -15141,6 +15141,71 @@ made the shell's logging panic.
   rewrites its plist. launchd's `KeepAlive` still restarts a service that exits 78; only the
   desktop stops. The systemd unit does not read the login shell yet.
 
+## ADR-221: Phone alerts name their computer, and the Android app stays cheap while away
+
+**Status:** Accepted (2026-12-19). Extends ADR-051/052 (phone alerts), ADR-113 (resume race) and
+ADR-115 (every computer at once). Ports t3code #22084, #43846, #36507, #53329, #10850, #26557,
+#49814 and #28625.
+
+**Problem.** Since ADR-115 a phone is connected to every computer on the account, but an alert's
+push data named only a thread id, which is unique per daemon. A tap for computer B while A was in
+front asked A for B's thread and showed an error or an empty thread. Separately, every Android
+`onResume` (the photo picker, the camera, a permission dialog, the sign-in browser) was a full
+resume: every path re-dialed and, 150 ms later, a replacement socket and Noise handshake per
+computer. A put-away Android app kept probing the front computer every 10 s, folding every 250 ms
+and saving every 5 s for nobody; push re-registered on every return, even with notifications
+turned off in the OS settings; reopening a killed app from Recents replayed the last alert's
+thread; and a lifted Doze or Data Saver block fired no network event.
+
+### Decision
+
+1. **Alerts name their computer.** Connect adds `machine_id` to a single alert's push data (FCM
+   `data`, and an iOS custom key), taken from the sending daemon's authenticated link, never from
+   the record; a grouped alert names no thread and no computer. Grouping treats the same thread id
+   on two computers as two threads. The phone builds `rein://thread/<machine>/<thread>`, each part
+   percent-encoded; the bare `rein://thread/<thread>` from an older Connect keeps opening on the
+   computer in front. `openLinkedThread` opens the thread on the computer that machine id names
+   (its account connection, or this device's own way in when that daemon is the machine), bringing
+   it to the front. If none is kept yet (a cold start), the tap waits for it, up to 20 s and only
+   until the person opens another thread; then a quiet "This thread isn't on this device" toast.
+   Once the account's machines are read, a machine this device does not keep gets that toast at
+   once. Each part of the two-part link is one plain id: a part holding the `@@` scope separator is
+   refused, so a link can never bring a third computer to the front.
+2. **Short trips only probe (Android).** The shell records `Suspended` and sends
+   `rein-app-resumed` with `detail.pausedMs`, measured on `CLOCK_BOOTTIME` so deep sleep counts
+   (`Instant` is CLOCK_MONOTONIC there, which stops while the phone sleeps). Under `LONG_BACKGROUND_MS` (10 s) the client only
+   probes, as for a short page switch; longer, or `null` (iOS, which only resumes after a real
+   background, and the launch's own resume), keeps the full resume.
+3. **Put away (Android).** After 30 s hidden (`lib/platform/appAway.ts`) the store's put-away mode
+   sets the front client to the background probe rate, stops scheduled folding (a queue past
+   `EVENT_QUEUE_FLUSH_AT` still folds at once, so it stays bounded) and stops the periodic cache
+   save. The page shown again, or the resume event, folds, schedules a save and restores the
+   front. The transport tick is left alone: it already sleeps to the engine's deadline (ADR-132),
+   and slowing it more would fail the 1.5 s path liveness. Sockets stay open; closing them is a
+   follow-up.
+4. **Registration follows the OS permission and changes.** `registerDeviceAlerts` registers only
+   with permission `granted`; with `denied` and the switch on it removes this phone from Connect and
+   keeps the switch. That removal is sent until Connect confirms it once (`removedWhileDenied`,
+   cleared by the next accepted registration), because a phone an older build registered has no
+   stored record of it. The automatic sign-in and foreground paths skip a PUT identical to the last
+   accepted one (a SHA-256 of account, device, token, platform and app version; the token is never
+   stored) for 24 h, and never when that record is dated in the future. The switch-on always sends.
+5. **Recents and the network (Android).** `MainActivity` replaces an intent with
+   `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY` by a plain launcher intent before `super.onCreate`, so
+   the deep-link plugin never sees the old alert link. It registers a default-network callback and
+   dispatches `rein-network-changed` on a new default network or a lifted block (not for the
+   callbacks that describe the current network at registration); the client handles it like
+   `online`. The manifest declares `ACCESS_NETWORK_STATE`.
+
+### Consequences
+
+- An older phone ignores `machine_id`; an older Connect sends none and the phone behaves as before.
+  The native link changes need a store build (the OTA fingerprint covers them).
+- A socket that died during a short Android trip costs a 3 s probe instead of a 150 ms race.
+- Thread changes received while put away are folded on return, in one pass of at most a few
+  queue slices; the saved copy can be up to the hide moment behind if Android kills the app.
+- A row Connect lost stays missing for up to a day.
+
 ## ADR-222: Revert targets the turn and checks what was shown; render errors stay in their region
 
 **Status:** Accepted (2026-12-17).
