@@ -192,6 +192,9 @@ impl Harness for GenericAcpHarness {
             // `session/set_config_option` selects from, even when it also
             // publishes a legacy catalogue.
             config_options_first: true,
+            // A configured agent's empty turn is its own business: rein knows
+            // nothing about how it reports failures.
+            empty_reply_failure: None,
         };
         match crate::acp::session_start(&client, &spec, policy, &workspace).await {
             Ok(session) => Ok(session.into_session()),

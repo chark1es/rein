@@ -112,9 +112,12 @@ and the next session all name it, instead of the `default` alias or an id the ag
 running. Typing `default` afterwards returns the thread to the agent's own choice. A load also
 replays the old conversation as session updates; rein consumes that history before the new turn, so
 it is neither shown twice nor able to fill the event queue and stall a long conversation. A slow
-consumer cannot grow the reader's memory either: every session update, unknown notification and
-parse error the reader holds for it is counted against one bound of four session queues, and beyond
-that the newest is dropped and counted. A permission request has its own small bound, and one that
+consumer cannot grow the reader's memory either: every session update and unknown notification the
+reader holds for it is counted against one bound of four session queues, and beyond that the newest
+is dropped and counted. A line on the agent's stdout that is not a protocol frame (a stray log line,
+JSON with neither a method nor an id) is skipped, not queued: rein logs one warning per kind of line,
+without its text, and never fails the turn over it. Only an unbroken run of 64 such lines raises one
+failure row, because an agent whose output is that broken cannot be followed. A permission request has its own small bound, and one that
 arrives when that bound is full is answered at once with the cancelled outcome instead of being
 dropped, so every request id the agent sent gets exactly one reply and none is left waiting. The
 terminal reports (a transport close, stdout closing and the process exit report) take a separate
@@ -157,6 +160,27 @@ pending, in progress or done. The newest plan replaces the previous one for that
 What rein cannot normalize stays the agent's own business: its sign-in flow, sandbox, model names,
 configuration files and any vendor-specific extensions. Antigravity keeps its own fallback
 transport, login behaviour and usage-limit parsing; a generic agent gets none of those.
+
+### Antigravity failures
+
+- **A failed start says why.** When `agy acp` cannot start a session (signed out, out of quota,
+  `initialize` timing out, a crash, a stored conversation it cannot load), the thread shows that
+  error in agy's own words. rein no longer swaps in the older stream-json transport, which failed
+  the same way one launch later and ran an approval thread in plan mode meanwhile.
+- **The fallback is only for an agy without ACP.** rein uses stream-json only when agy rejects the
+  `acp` subcommand or its flags with a usage error, or answers `initialize` with "method not found".
+  That session then starts with a notice in the thread naming what is missing (approval requests,
+  in-place model and mode changes, and edits on an approval thread, which runs in plan mode) and
+  what agy printed. It asks you to update an agy older than 1.5; on a newer one it says rein's launch
+  flags were rejected, since updating would not help. `REIN_AGY_TRANSPORT=acp` turns the fallback off; `stream-json` forces it.
+- **A turn that ends without a reply is a retryable failure.** agy ends a turn that died mid-way (a
+  network drop, a 502, a quota error) with a plain `end_turn`. When a prompt gets no reply text, no
+  tool call, no plan, no approval request and no usage limit, the turn fails with "Antigravity ended the turn without
+  a reply" and can be retried, instead of showing as completed with nothing in it. A slash command
+  (a prompt starting with `/`) may finish silently and still completes. A generic ACP agent's empty
+  turn completes as before.
+- **rein's MCP hub accepts agy's `notifications/roots/list_changed`** (and any other notification)
+  with `202 Accepted`, so agy keeps its connection to the hub.
 
 ## Protocol surface
 
