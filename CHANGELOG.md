@@ -95,7 +95,8 @@ All notable changes to rein are recorded here. The format follows
   it. Any web page could link there with a pairing for its own computer. Now it opens Add a
   computer with the same card as a tapped link on the phone, naming the computer and its address,
   and nothing changes until you choose **Connect**. A link that isn't a complete pairing link
-  shows no card, and the app says why (ADR-230).
+  shows no card, and the app says why (ADR-230). A pairing link pasted without encoding no longer
+  leaves its one-time secret in the address bar or browser history.
 - **A pairing link is offered again if the phone app was killed before you answered.** Opening
   the same link again used to do nothing, because the app treated it as handled. It now counts as
   handled only once you answer its card (ADR-230).

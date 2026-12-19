@@ -90,13 +90,26 @@ function emit(): void {
   for (const listener of listeners) listener();
 }
 
+/** Whether answers are recorded in the launch-link ledger: the phone shell only. */
+let recordingAnswers = false;
+
+/**
+ * The phone shell reads its launch links through the delivered ledger
+ * (`deliveredLinks.ts`), so it asks for answers to be recorded there. A
+ * browser page never reads that ledger: a `?pair=` it opens is a fresh choice
+ * every time, so it writes nothing.
+ */
+export function recordAnsweredLaunchLinks(): void {
+  recordingAnswers = true;
+}
+
 /**
  * The person answered the offer for `raw` (or another pairing took its
  * place): the launch link that made it is handled, so no later start offers
  * it again. Only a fingerprint is kept, never the link.
  */
 function answered(raw: string): void {
-  markDelivered([raw], () => true);
+  if (recordingAnswers) markDelivered([raw], () => true);
 }
 
 function looking(): boolean {

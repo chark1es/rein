@@ -519,6 +519,22 @@ describe("a pairing link the person has not answered (ADR-230)", () => {
     expect(await linkOffer()).toBeNull();
   });
 
+  it("offers only the first of two links, and never the second later as a stale offer", async () => {
+    const first = await bootPhone([DIRECT_LINK, CONNECT_LINK]);
+    expect(await linkOffer()).toMatchObject({ kind: "direct", raw: DIRECT_LINK });
+
+    // Killed before the answer: the first is offered again, not the second.
+    restoreFromRecents();
+    const second = await bootPhone([DIRECT_LINK, CONNECT_LINK], first.writes);
+    expect(await linkOffer()).toMatchObject({ kind: "direct", raw: DIRECT_LINK });
+    (await import("./linkOffer")).dismissLinkOffer();
+
+    // Answered: neither comes back.
+    restoreFromRecents();
+    await bootPhone([DIRECT_LINK, CONNECT_LINK], second.writes);
+    expect(await linkOffer()).toBeNull();
+  });
+
   it("says once, not on every start, why a broken one was not offered", async () => {
     const first = await bootPhone([TRUNCATED_DIRECT_LINK]);
     first.mobile.reportLaunchLinkFailures();

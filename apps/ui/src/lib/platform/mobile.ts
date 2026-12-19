@@ -47,7 +47,7 @@ import { SCOPE_SEPARATOR } from "@/lib/store/machines";
 import { watchAppAway } from "./appAway";
 import { markDelivered, takeUndelivered } from "./deliveredLinks";
 import { hostedPageCannotOpen, isHostedWeb } from "./hosted";
-import { directLinkOffer, offerPairingLink } from "./linkOffer";
+import { directLinkOffer, offerPairingLink, recordAnsweredLaunchLinks } from "./linkOffer";
 import { watchMemoryPressure } from "./memoryPressure";
 import { noteLinkArrived } from "./otaSafeApply";
 import {
@@ -460,24 +460,37 @@ async function offerBootPairing(): Promise<void> {
 /**
  * The debug daemon pairing among the launch links, or null once a direct or
  * rein-connect link was offered. A broken one is reported, not hidden.
+ *
+ * Only one link is offered. Every other pairing link in the launch set is
+ * recorded as handled before this returns: `takeUndelivered` left them for an
+ * answer that never comes, so they would otherwise surface on a later start
+ * as stale offers once the person answered this one.
  */
 async function coldStartPairing(links: readonly string[]): Promise<Pairing | null> {
-  for (const raw of links) {
-    try {
-      const action = readPairingLink(raw);
-      if (action?.kind === "daemon") return action.pairing;
-      if (action) {
-        await offerLink(action);
-        return null;
+  let offered: string | null = null;
+  try {
+    for (const raw of links) {
+      try {
+        const action = readPairingLink(raw);
+        if (action?.kind === "daemon") return action.pairing;
+        if (action) {
+          await offerLink(action);
+          offered = raw;
+          return null;
+        }
+      } catch (error) {
+        // Keep looking: one malformed URL should not hide a good one. An
+        // unusable pairing link has nothing to offer again: said once is enough.
+        launchFailures.push(error);
       }
-    } catch (error) {
-      // Keep looking: one malformed URL should not hide a good one. An
-      // unusable pairing link has nothing to offer again: said once is enough.
-      if (isOfferLink(raw)) markDelivered([raw], isDurableLink);
-      launchFailures.push(error);
     }
+    return null;
+  } finally {
+    markDelivered(
+      links.filter((raw) => raw !== offered && isOfferLink(raw)),
+      isDurableLink,
+    );
   }
-  return null;
 }
 
 /** A direct link the transport's decoder refused, in words. */
@@ -585,6 +598,7 @@ async function boot(): Promise<void> {
  */
 export async function preparePlatform(): Promise<void> {
   await prepareSecrets();
+  if (isMobileShell) recordAnsweredLaunchLinks();
   await offerBootPairing();
   if (!isMobileShell) return;
   watchDeepLinks();

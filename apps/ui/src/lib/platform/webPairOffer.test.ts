@@ -198,6 +198,45 @@ describe.each(BUILDS)("%s opened with a `?pair=`", (_, build) => {
     expect(page.stored()).toEqual([]);
   });
 
+  it("strips every field of a link pasted unencoded, so its secret leaves no history", async () => {
+    const psk = hexKey(2);
+    // `?pair=rein://pair?e=…&d=…&p=…&l=…` splits into outer parameters.
+    const page = await boot(
+      `${build.base}t/abc?pair=rein://pair?e=${encodeURIComponent(build.endpoint)}&d=${hexKey(1)}&p=${psk}&l=atlas&theme=dark`,
+    );
+    expect(window.location.search).toBe("?theme=dark");
+    expect(window.location.href).not.toContain(psk);
+    // What is left of the link is cut off: refused, with no offer.
+    expect(page.offers.currentLinkOffer()).toBeNull();
+    expect(page.stored()).toEqual([]);
+    expect(page.toasts).toHaveLength(1);
+  });
+
+  it("strips a split rein-connect link's fields too", async () => {
+    await boot(
+      `${build.base}t/abc?pair=rein://pair?c=${encodeURIComponent("https://relay.example")}&m=m-orion&k=${"A".repeat(43)}&a=x&theme=dark`,
+    );
+    expect(window.location.search).toBe("?theme=dark");
+  });
+
+  it("strips an empty `?pair=` and offers nothing", async () => {
+    const page = await boot(`${build.base}t/abc?pair=&theme=dark`);
+    expect(window.location.search).toBe("?theme=dark");
+    expect(page.offers.currentLinkOffer()).toBeNull();
+    expect(page.toasts).toEqual([]);
+  });
+
+  it("writes nothing to the phone's launch-link record when the person answers", async () => {
+    const page = await boot(at(pairing(build.endpoint)));
+    const offer = page.offers.currentLinkOffer();
+    expect(offer).not.toBeNull();
+    page.offers.takeLinkOffer(offer as NonNullable<typeof offer>);
+    const again = await boot(at(pairing(build.endpoint, { daemon: hexKey(40) })));
+    again.offers.dismissLinkOffer();
+    expect(window.localStorage.getItem("rein.deep-links.delivered")).toBeNull();
+    expect(window.sessionStorage.getItem("rein.deep-links.delivered")).toBeNull();
+  });
+
   it("never selects one read straight from the address bar", async () => {
     window.history.replaceState({}, "", at(pairing(build.endpoint)));
     const { readBootConfig } = await import("@/lib/client/config");

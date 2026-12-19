@@ -404,6 +404,13 @@ async function loadAll(): Promise<void> {
 }
 
 /**
+ * The field names of a direct (`e`, `a`, `d`, `p`, `l`) and a rein-connect
+ * (`c`, `m`, `k`, `e`, `p`) pairing link: what an unencoded `?pair=` leaves
+ * behind as page parameters. No page parameter of the app uses these names.
+ */
+const SPLIT_PAIRING_FIELDS = ["e", "a", "d", "p", "l", "c", "m", "k"] as const;
+
+/**
  * Moves secrets that arrived in the address bar into the store and strips them.
  *
  * `?token=` is the local-daemon bootstrap and `?pair=` carries a one-time
@@ -436,12 +443,16 @@ async function ingestBootSecrets(): Promise<void> {
       url.searchParams.delete("token");
       changed = true;
     }
-    const pairing = url.searchParams.get("pair");
-    if (pairing) {
+    if (url.searchParams.has("pair")) {
+      const pairing = url.searchParams.get("pair");
       // A link from outside only offers a computer (ADR-230): never stored
       // here, so it cannot select a computer behind the person's back.
-      bootPairing = pairing;
+      if (pairing) bootPairing = pairing;
       url.searchParams.delete("pair");
+      // A `rein://pair?e=…&d=…&p=…` pasted unencoded splits into outer
+      // parameters: the one-time secret would stay in the address bar and
+      // history. Every pairing field name goes with `pair`, even an empty one.
+      for (const name of SPLIT_PAIRING_FIELDS) url.searchParams.delete(name);
       changed = true;
     }
     if (changed) {

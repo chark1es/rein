@@ -16405,12 +16405,18 @@ pairing form.
   once. `readDirectLink` now checks the link's shape (`isDirectPairingUrl`) before the decoder, so
   the gate does not rest on the decoder alone. A reload before the answer drops the offer, as the
   link is no longer in the address bar; the person opens it again. Demo mode makes no offer.
+  With `?pair=` present (even empty), boot also strips the pairing field names (`e`, `a`, `d`,
+  `p`, `l`, `c`, `m`, `k`) that a link pasted unencoded splits into, so its one-time secret never
+  stays in history. A browser page records no answers in the phone's launch-link ledger, which it
+  never reads.
 - **An unanswered link is offered again.** A launch link that only makes an offer (a direct or
   rein-connect pairing) is recorded in `deliveredLinks.ts` when the person answers its card (yes,
   no, or another direct pairing replacing it), not when it is read, and a warm one likewise. An
   app killed before the answer offers the same link again when it is opened again, cold. Once
   answered it is not offered again, so an answered link never comes back on a later start. A
-  pairing link that cannot be used is recorded when it is reported, so it is said once.
+  pairing link that cannot be used is recorded when it is reported, so it is said once. Only the
+  first usable pairing link of a cold start is offered; the other pairing links in the same launch
+  set are recorded then, so none surfaces later as a stale offer.
 
 Not covered: an offer is still not kept across a restart: it is offered again only because the
 same link opens the app again.
