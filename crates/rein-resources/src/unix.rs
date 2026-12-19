@@ -739,7 +739,24 @@ impl Drop for Group {
     }
 }
 
+/// The pids in a `cgroup.procs` file, one per line.
+fn parse_pids(text: &str) -> Vec<u32> {
+    text.lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .filter(|pid| *pid > 0)
+        .collect()
+}
+
 impl Tree {
+    pub(super) fn group_members(&self) -> Vec<u32> {
+        match &self.group.path {
+            Some(path) => fs::read_to_string(path.join("cgroup.procs"))
+                .map(|text| parse_pids(&text))
+                .unwrap_or_default(),
+            None => super::lock(&self.tracked).pids(),
+        }
+    }
+
     /// Capture known descendants before a graceful hangup reparents them.
     /// Kernel groups already retain membership across reparenting.
     pub fn capture_descendants(&self) {
@@ -825,6 +842,65 @@ mod tests {
             .read_line(&mut line)
             .unwrap();
         (tree, child, line.trim().parse().unwrap())
+    }
+
+    #[test]
+    fn cgroup_procs_lists_one_pid_per_line() {
+        assert_eq!(parse_pids("12\n345\n\n0\nbad\n"), [12, 345]);
+        assert!(parse_pids("").is_empty());
+    }
+
+    #[test]
+    fn members_list_a_launch_s_processes_until_it_ends() {
+        let (tree, mut child, sleeper) = launch("members");
+        tree.capture_descendants();
+        let members = tree.members();
+        assert!(members.contains(&child.id()), "{members:?}");
+        assert!(members.contains(&sleeper), "{members:?}");
+        let by_leader = crate::members_by_leader(&[child.id(), u32::MAX]);
+        assert_eq!(by_leader.len(), 1);
+        assert!(by_leader[&child.id()].contains(&sleeper));
+        tree.end();
+        assert!(tree.members().is_empty());
+        assert!(crate::members_by_leader(&[child.id()]).is_empty());
+        let _ = child.wait();
+    }
+
+    /// `nohup … &` from a shell that exits at once: a cgroup still lists the
+    /// job, and a sampled launch finds it by its marker (ADR-203).
+    #[test]
+    fn a_job_that_left_the_tree_at_once_is_still_the_launch_s() {
+        let tree = Tree::prepare("members-detached").unwrap();
+        let marker = format!(
+            "members-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        );
+        tree.mark_launch(&marker);
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "sleep 8 >/dev/null 2>&1 & echo $!"])
+            .env(crate::launch::ENV, &marker)
+            .stdout(Stdio::piped());
+        tree.configure(&mut command).unwrap();
+        let mut child = command.spawn().unwrap();
+        tree.attach(child.id(), false).unwrap();
+        let leader = child.id();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let job: u32 = line.trim().parse().unwrap();
+        // The shell is gone, so the job was reparented.
+        let _ = child.wait();
+        let listed = tree.members().contains(&job);
+        let marked = crate::marked_leader(job) == Some(leader);
+        assert!(listed || marked, "the detached job is not the launch's");
+        // A process that never carried the marker is nobody's.
+        assert_eq!(crate::marked_leader(std::process::id()), None);
+        tree.end();
     }
 
     #[cfg(target_os = "linux")]

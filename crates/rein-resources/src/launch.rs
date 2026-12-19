@@ -229,6 +229,28 @@ fn uid(_pid: u32) -> Option<libc::uid_t> {
     None
 }
 
+/// The launch marker `pid` carries, when it runs as this user, started no
+/// earlier than `since` and its environment can be read.
+pub(crate) fn marker_of(pid: u32, since: u64) -> Option<String> {
+    if pid <= 1 || pid == std::process::id() || !owned_by_me(pid) {
+        return None;
+    }
+    let start = start_time(pid)?;
+    if start < since {
+        return None;
+    }
+    let environment = environment(pid)?;
+    let prefix = format!("{ENV}=");
+    let value = environment
+        .split(|byte| *byte == 0)
+        .find_map(|entry| entry.strip_prefix(prefix.as_bytes()))?;
+    // Still the same process: its pid was not given to another meanwhile.
+    (start_time(pid) == Some(start))
+        .then(|| String::from_utf8(value.to_vec()).ok())
+        .flatten()
+        .filter(|marker| !marker.is_empty())
+}
+
 /// Whether `pid`'s environment holds exactly `REIN_AGENT_LAUNCH=<marker>`.
 fn carries(pid: u32, marker: &str) -> Option<bool> {
     let environment = environment(pid)?;

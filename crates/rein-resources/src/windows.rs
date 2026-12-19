@@ -254,7 +254,53 @@ impl Group {
     }
 }
 
+/// The pids a job's process list holds, retried with a larger buffer while
+/// the job grows between the calls. Empty when Windows will not say.
+fn job_pids(job: &Job) -> Vec<u32> {
+    // The header (two u32s) is followed by one usize per process.
+    let start =
+        std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList) / size_of::<usize>();
+    let mut capacity: usize = 64;
+    for _ in 0..4 {
+        let words = start + capacity;
+        let mut buffer = vec![0usize; words];
+        let bytes = u32::try_from(words * size_of::<usize>()).unwrap_or(u32::MAX);
+        // SAFETY: a writable, usize-aligned buffer of `bytes` bytes, which
+        // covers JOBOBJECT_BASIC_PROCESS_ID_LIST's header and alignment.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job.0,
+                JobObjectBasicProcessIdList,
+                buffer.as_mut_ptr().cast(),
+                bytes,
+                null_mut(),
+            )
+        };
+        // SAFETY: the buffer starts with the list's header in both cases:
+        // a short buffer still reports how many processes are assigned.
+        let header = unsafe { &*buffer.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
+        let assigned = header.NumberOfAssignedProcesses as usize;
+        if ok != 0 {
+            let listed = (header.NumberOfProcessIdsInList as usize).min(capacity);
+            return buffer[start..start + listed]
+                .iter()
+                .filter_map(|pid| u32::try_from(*pid).ok())
+                .filter(|pid| *pid != 0)
+                .collect();
+        }
+        if assigned <= capacity {
+            return Vec::new();
+        }
+        capacity = assigned + 16;
+    }
+    Vec::new()
+}
+
 impl Tree {
+    pub(super) fn group_members(&self) -> Vec<u32> {
+        job_pids(&self.group.job)
+    }
+
     /// Attach either a suspended harness or a waiting PTY trampoline.
     /// The caller owns the live child and must kill it on any error.
     pub fn attach(&self, pid: u32, process: Option<RawHandle>, suspended: bool) -> io::Result<()> {
