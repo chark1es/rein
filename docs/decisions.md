@@ -15237,6 +15237,96 @@ the environment of those that listen. An MCP server that serves a UI on purpose 
 the harness itself is no longer listed. A Linux server bound only inside another network namespace
 is still not seen.
 
+## ADR-205: Preview tunnels have their own queue, forwards keep their port, and WSL pages go through the tunnel
+
+**Status:** accepted · 2026-12-19
+
+### Context
+
+Preview tunnels (ADR-158) shared one outbound queue per connection with thread events. A page load
+over a relay or a phone link put up to 256 KiB per tunnel in front of chat deltas, terminal output
+and approvals, and with a few pages loading at once the 128-frame queue filled. The journal
+forwarder's `try_send` then failed and dropped the connection, which killed every tunnel (HMR
+sockets died, pages reloaded) and forced a replay. On the shell's side, the forward's accept loop
+retried a failing `accept` at once, so running out of descriptors (a macOS app starts with 256) or a
+listener a phone OS reclaimed spun a core with the forward still registered, and every write
+duplicated the socket's descriptor. A forward always took a new ephemeral port, so a page lost its
+origin (its storage and cookies) whenever its forward was made again, and `localhost:<port>` in the
+system browser meant this device's server, not the remote one. A WSL client counted as the same
+computer, so its servers loaded at Windows' own `localhost`, where a Windows server on the same
+port, a server bound to `::1` only, or a lost WSL relay showed the wrong page or none. The scanner
+ran every 2 s while any watch was held, whether or not anyone could see the app, and a new watch
+started two or three scans back to back. An agent's `browser_open` that answered after the 45 s
+call timeout left an unowned tab and its forward open. Linux forwards accepted any local user's
+connection, and idle browser keep-alive sockets held tunnel places for good. t3code fixed these
+in #37947, #37948, #38045, #39393, #40423, #45225, #41353, #22962, #29782, #54326, #56509, #29885
+and #41988.
+
+### Decision
+
+- **A tunnel queue.** Each connection gets a second bounded queue (`TUNNEL_QUEUE_CAPACITY`, 32
+  frames) for tunnel bytes and the close that follows them (so a close never overtakes its bytes).
+  `writer_loop` drains the main queue first and lets one tunnel frame through per four main frames
+  while both wait, so page bytes keep moving during a busy turn. Tunnel pumps wait on that queue's
+  budget, never the main queue's, so they can no longer fill the queue the journal forwarder
+  overflows on. Acks and the closes the daemon decides on its own stay on the main queue. Acks
+  coalesce: a tunnel queues an ack (`Outbound::TunnelAck`) only when none of its own waits there,
+  and the writer reads the latest total when it builds the frame, so each tunnel has at most one
+  ack waiting. The daemon acks at the end of each burst of client chunks, and inside a long burst
+  once half a window is unacknowledged, so an upload's window slides instead of stopping once per
+  window.
+- **Idle tunnels give their place up.** A tunnel that carried no byte for 5 minutes is closed when a
+  new tunnel needs its place at the connection's cap (64), the one idle longest first. Idle tunnels
+  are never closed while there is room: a dev server's quiet HMR socket ends in a page reload when
+  it closes.
+- **The forward's accept loop backs off** (10 ms doubling to 1 s) on errors, and on errors that mean
+  the listener is gone (`EBADF`, `EINVAL`, `ENOTSOCK`, `ENOTCONN`, or the Windows equivalents) it reports a new
+  forward event, `ListenerLost` (kind 5), and stops. The view stops that forward; the next Open makes
+  a new one on the same port. Older views stop reading at kind 5, which loses nothing. Each
+  connection keeps one shared handle, so writes no longer duplicate descriptors, and the desktop
+  raises its soft `RLIMIT_NOFILE` to its hard limit (capped at 10,240) at start on macOS and Linux.
+- **Forwards keep their port.** `forward_listen` takes `prefer` (the server's own port, or the port
+  this `thread|port` forward had earlier in the app session). The shell binds `127.0.0.1:<prefer>`
+  when nothing here holds that port on `0.0.0.0`, `::` or `::1` (asked before the bind, since a
+  wildcard probe collides with it), and otherwise a free port that `::1` does not serve, keeping
+  rejected binds open until one is kept. It answers `localhost: true`, and the view then loads the
+  page at `http://localhost:<port>/`, so the origin matches the dev server's own. Older shells
+  ignore `prefer` and the page loads at `127.0.0.1` as before.
+- **`sharesLoopback` is separate from `sameComputer`.** A client's `sharesLoopback` says whether
+  `localhost` here is the daemon's `localhost`. WSL clients set it to false, so their servers go
+  through a forward and the tunnel, which the daemon dials inside the distro. With the tunnel off
+  or no shell bridge, they use this device's localhost relay, as before. The browser's tabs follow
+  the same rule for loopback addresses; other addresses of a WSL thread still count as this
+  computer's. A person's tab on a WSL thread still opens any other `localhost` port (one the thread
+  does not list, such as a server started in the person's own terminal) through the relay, with
+  the open policy it had before; an agent's tab reaches only listed ports.
+- **Android IPC carries base64.** A shell whose IPC is JSON-only says `text: true` when it listens;
+  the view then sends `forward_write` bodies as base64 and asks `forward_next` for base64 (`text`),
+  a third of the bytes of a JSON number array and one string to parse. The view acknowledges
+  page writes once its write queue drains or every 128 KiB, and keeps one credit call per
+  connection in flight, the newest total going next.
+- **Scans follow whether anyone looks.** `LocalServersRequest::Watch` gains `background`
+  (`serde(default)`); the view watches every thread again with it while the window is hidden and
+  without it when shown. While only background watches are held the scanner runs every 30 s
+  instead of 2 s; a tunnel that opens still checks its port on its own. A scan answers every request
+  made before it starts, so a new watch costs one scan.
+- **A late `browser_open` reply is refused.** A `browser` `reply` nobody waits for any more is
+  answered `not_found` instead of `ack`; the app then closes the tab it opened for that call, with
+  its forward. Older apps ignore the error.
+- **Linux forwards accept only this user's connections.** The shell reads the peer's row in
+  `/proc/net/tcp` and refuses a connection that another uid owns. A table it cannot read refuses
+  nothing.
+
+### Consequences
+
+The journal forwarder can no longer overflow because of tunnel bytes, and page bytes reach the
+client at about a fifth of the writer's rate while a turn streams. A forward recreated in the same
+app session keeps its origin; after a reload it asks for the server's port again, which is usually
+what it had. A WSL page takes one extra local hop. The macOS scanner still spawns `ps` and `lsof`
+per scan (libproc is a follow-up), and the macOS and Windows forwards still accept any local
+user's connection. A background list can be up to 30 s stale until the window is shown, which
+rescans at once.
+
 ## ADR-206: Terminal input is queued per terminal; terminals start clean and report their exit promptly
 
 **Status:** accepted · 2026-12-19
@@ -15893,6 +15983,75 @@ every resolved thread as open.
   page's Checks tab shows the error with Retry instead of a misleading partial list.
 - A required check that is configured but never runs keeps the PR pending, as it does on the forge.
 - One extra GitHub request per checks read, only when a cancelled check run is present.
+
+## ADR-228: A session lives as long as the work inside it, and a limit after Stop does not resume
+
+**Status:** Accepted
+
+Claude Code runs background agents, background commands, Monitors and its scheduled jobs
+(`CronCreate`, `/loop`) inside its own process. Three paths ended that process, or restarted the
+thread's work, without regard to them (t3code #14726, #19341, #24634, #50903):
+
+- **An effort change ended the process.** Effort was only the launch flag `--effort`, so changing it
+  on an idle thread called `detach_stale_session` at once, which checked only that no turn was
+  claimed. A background agent the thread was Waiting on died silently, its result never came, and
+  the next turn resumed a conversation that still expected it.
+- **A limit after Stop armed auto-resume.** A usage-limit report can be on its way when the person
+  presses Stop. It landed after the Stop, and `apply_limit_hit` armed the schedule anyway, so the
+  stopped thread restarted its work at the reset.
+- **Scheduled jobs died with idle sessions.** The idle reaper (ADR-123) and a settle kept a session
+  for background tasks and `ScheduleWakeup`, not for cron jobs, so a `/loop` stopped ten minutes
+  after its turn, silently.
+
+Decisions:
+
+- **Effort is applied in place.** `ClaudeCodeSession::set_reasoning_effort` sends the
+  `apply_flag_settings` control request with `settings.effortLevel` (checked against Claude Code
+  2.1.353), and Claude's `switch_effort` is now true. The CLI answers `success` even for a value it
+  ignores (2.1.353 does so for an effort it does not know), so the change counts as applied only once
+  `get_settings` reports it in `applied.effort`. A refusal, no answer, a CLI without the request or
+  without an `applied` block, or a different reported effort is `Deferred`, and the next session
+  applies it as before. Clearing an effort is not sent in place: on 2.1.353 `effortLevel: null`
+  sets the live process to `medium`, which need not be what a session started without `--effort`
+  runs, so clearing takes a fresh session.
+- **A change that needs a new session waits for waited work.** `stale_session` keeps a session
+  whose settings differ while it runs work the thread is Waiting on (`runs_waited_work`: a
+  background agent, a task the agent marked, a harness wake-up), exactly the set the person sees as
+  Waiting and can release with Stop. The person's own Send is then refused with T3 Code's advice
+  (wait, or press Stop, then send again) rather than run on a setting they did not pick; an
+  automatic send runs on the session as it is. A plain background command or Monitor does not count:
+  it is as often a dev server, is not shown as a wait, and nothing would tell the person what to
+  wait for. Two cases still replace the session, because keeping it is unsafe: a revoked tool token,
+  and a capped turn whose session is more permissive than its cap.
+- **Stop is unchanged.** Stop on a Waiting thread still releases the hold (ADR-078) and does not end
+  the work itself: the background work runs until the session ends. Making Stop also end the work
+  (Claude's `stop_task` for each task, or ending the session) was considered and declined, since a
+  Stop pressed only to stop waiting would then kill a long build or agent.
+- **A limit after Stop records, but does not arm.** `apply_limit_hit` treats a limit as one that
+  follows Stop when the active turn's dispatch is being stopped, or when no turn is active and the
+  last turn the person stopped is the latest (`stopped_since_turn`, set at settlement, cleared when
+  a turn begins). It records the limit and publishes `auto_resume: false`; Resume at reset still
+  works.
+- **Cron jobs hold the session, bounded.** rein drives the bare CLI, which has no Stop hook to report
+  `session_crons`, so the background tracker reads the calls: a `CronCreate` result adds a job
+  (keyed by the id Claude returns), a `CronDelete` result removes it, a one-time job is spent when
+  Claude starts a turn within two minutes of its time or two minutes after it. A `durable: true`
+  job is persisted to `.claude/scheduled_tasks.json` and outlives the process, so it is not
+  tracked. The jobs travel on `HarnessEvent::BackgroundWork.crons` and make `holds_session` true
+  for at most `CRON_HOLD_CEILING` (24 hours) after the newest job. That ceiling only bounds the
+  hold itself: a loop that fires more often than the idle timeout keeps the session alive through
+  its own turns, as before this change, and for those Claude's own expiry of recurring jobs is
+  the real bound. They are not waits: the thread does not read as Waiting, and Stop keeps their
+  hold. Context-full recovery ignores them (`holds_session_for_work`): a full context cannot run
+  them either, and the person cannot ask the agent to cancel them. When a session that kept jobs
+  leaves the slot for any reason, the record's next append says in the thread how many stopped;
+  only the idle reaper and a settle say the 24 hours were why.
+
+Consequences: an effort change no longer costs a background agent on a current CLI; an older CLI
+or a cleared effort makes the person wait for, or Stop, the work first. A cron job read only from
+the stream can be over-held (a recurring job the CLI expired, a job id the result did not name),
+which the ceiling bounds, or missed when a frame is not seen; registering a Stop hook through
+`initialize` to read `session_crons` exactly is a follow-up.
 
 ## ADR-230: A pairing link opened from outside the app only offers a computer
 

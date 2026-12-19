@@ -263,6 +263,7 @@ async fn a_terminal_s_server_is_listed_and_reachable_through_the_tunnel() {
     let view = match client
         .request(local(LocalServersRequest::Watch {
             thread_id: Some(thread_id.clone()),
+            background: false,
         }))
         .await
         .unwrap()

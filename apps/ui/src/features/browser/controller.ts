@@ -302,7 +302,7 @@ async function target(tab: BrowserTab, shown: string): Promise<Target> {
         : OPEN_POLICY;
     return { load: shown, shown, forwarded: null, policy, lease: null };
   }
-  if (!remote) {
+  const local = async (): Promise<Target> => {
     // On its own computer a person's tab opens any localhost; an agent's
     // only the servers its thread started.
     if (tab.owner === "person") {
@@ -313,16 +313,38 @@ async function target(tab: BrowserTab, shown: string): Promise<Target> {
     ports.add(port);
     agentPorts.set(tab.id, ports);
     return { load: shown, shown, forwarded: null, policy: agentPolicy(tab.id), lease: null };
-  }
+  };
+  // A WSL distro is this computer with a loopback of its own: its localhost
+  // goes through a forward like another computer's (ADR-205).
+  if (client.sharesLoopback) return local();
   // Forwards carry plain HTTP; an HTTPS page is refused, never rewritten.
   if (new URL(shown).protocol !== "http:") {
+    // A WSL distro's HTTPS server keeps loading through the localhost relay.
+    if (client.sameComputer) return local();
     throw new Unreachable({ kind: "unreachable", reason: "https", port });
   }
-  const view = await serverList(client, tab.threadId, port);
+  // A person's tab on a WSL thread keeps any localhost port the forward
+  // cannot serve, through the relay as before: a server rein did not see
+  // start (the person's own terminal) is not the thread's to forward, a
+  // listed page's link to it arrives here from `onBlocked`, and a missing
+  // list or a blocked forward (discovery off) is no reason to refuse it.
+  // An agent's tab stays with its listed ports.
+  const relayed = client.sameComputer && tab.owner === "person";
+  let view: LocalServersView;
+  try {
+    view = await serverList(client, tab.threadId, port);
+  } catch (caught) {
+    if (relayed) return local();
+    throw caught;
+  }
   const plan = planFor(client, view);
   if (plan.kind === "blocked") {
+    if (relayed) return local();
     throw new Unreachable({ kind: "unreachable", reason: plan.reason, port });
   }
+  // The distro's tunnel is off: this device's localhost relay, as before.
+  if (plan.kind === "local") return local();
+  if (relayed && !view.servers.some((server) => server.port === port)) return local();
   requireListed(view, port);
   const preview = await serverPreview(client, tab.threadId, { port }, plan);
   const forwarded: Forwarded = { port, origin: new URL(preview.url).origin };

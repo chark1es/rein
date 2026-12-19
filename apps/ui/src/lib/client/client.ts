@@ -1646,6 +1646,17 @@ export class ReinClient {
     return this.options.transportLabel === "direct";
   }
 
+  /**
+   * Whether `localhost` on this device is the daemon's `localhost`, so its
+   * dev servers load here without a forward (ADR-205). A WSL distro is the
+   * same computer, but under WSL's default NAT networking Windows reaches it
+   * only through localhost relaying, which a Windows server on the same port
+   * wins; its servers go through the tunnel instead.
+   */
+  get sharesLoopback(): boolean {
+    return this.options.sharesLoopback ?? this.sameComputer;
+  }
+
   /** Whether this client talks to the demo's mock daemon, not a real one. */
   get isMock(): boolean {
     return this.options.transportLabel === "mock";
