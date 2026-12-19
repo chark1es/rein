@@ -88,6 +88,8 @@ in the [root README](../README.md).
   without a store build, the fingerprint, publishing and rollback.
 - [transport.md](transport.md): the end-to-end encrypted, multipath connection between a device
   and a daemon, and what the relay can see.
+- [sync-vault.md](sync-vault.md): the end-to-end-encrypted vault that memory, projects and
+  instructions sync over: the account vault key, how it reaches each computer, and the relay.
 
 ## Integrations
 

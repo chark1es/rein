@@ -16485,3 +16485,67 @@ secret or a command could reach something the person never chose.
   watcher) alone, as it already does the Windows launcher variable, so an operator's secret survives
   an update. An embedder that never calls it keeps reading the variable as before. The terminal
   blocklist (WP17) stays as a second layer.
+
+## ADR-248: Account vault key, mutual-trust key distribution, and a relay that orders records by compare-and-swap
+
+**Status:** Accepted (2026-12-19). Builds on ADR-136 (MCP sync: the authenticated X25519 seal and
+mutual fingerprint confirmation) and ADR-135 (the switch-revision rule). The daemon side (worker,
+outbox, merge, quarantine, account binding) is ADR-249.
+
+Memory notes, project records and instruction layers need to sync between a person's computers
+without rein-connect reading them, and with deletes and edits of one note ordered against each
+other. Skills sync lets the relay read bundles (ADR-135), and MCP sync seals only secret values
+per recipient; neither fits thousands of small records that every computer reads.
+
+**Decision.**
+
+- **One account vault key (AVK) per epoch**: 32 random bytes and a 16-byte random key id, held only
+  by daemons (never phones or browsers). HKDF-SHA256 with the key id as salt derives `K_rec`
+  (`"rein vault record v1"`) for XChaCha20-Poly1305 and `K_idx` (`"rein vault index v1"`) for
+  record ids. Record ids use epoch 1's `K_idx` forever, so they never change on rotation.
+- **Records** (`crates/rein-vault`, wire types in `rein_protocol::vault_sync`): kind
+  `memory | project | prompt` (no tombstone kind), `rid = b64url(HMAC(K_idx, kind ‖ 0 ‖ logical
+  id))[..22]`, `base_rev`, a UUID `edit_id`, `epoch`, `author_device`, `deleted`, a 24-byte nonce
+  and the ciphertext of the plaintext padded (`0x80`, zeros) to a multiple of 256 bytes, at most
+  16 KiB. The associated data binds user, kind, rid, `base_rev + 1`, `base_rev`, edit, epoch,
+  author and `deleted`, each length-prefixed: a relay that moves or relabels a record gets one no
+  daemon opens.
+- **A delete is the same record with `deleted: true`**, pushed on the last synced revision, so a
+  delete and an edit of one note compete for one compare-and-swap slot. The relay keeps it as the
+  synced tombstone.
+- **Genesis and rotation are compare-and-swap at the relay** (`POST /v1/vault/genesis {key_id}`,
+  `POST /v1/vault/epoch {from, to, key_id}`) under one advisory lock per account. A daemon keeps
+  its candidate as *pending* before claiming (a crash between claim and answer cannot lose the
+  account's key; a retry of the winning claim wins again) and discards it on a loss before sealing
+  anything. Rotation applies to new writes only: the relay refuses a record sealed under an older
+  epoch (`old_epoch`, not recorded), and nothing is re-encrypted. Old epochs are kept.
+- **Distribution follows mutual trust.** A wrap is `rein-mcp`'s seal (generalised as
+  `seal_with`/`open_with`) under info `"rein vault key wrap v1"` and associated data
+  `"rein-vault-wrap-v1" ‖ user ‖ epoch ‖ key_id ‖ sender ‖ recipient`. A daemon wraps only for a
+  computer its person confirmed, to the key they compared, and opens only from a computer its
+  person confirmed, with that computer's confirmed key (`rein_vault::TrustedPeers`, which the
+  daemon fills from its ADR-136 trust store). The relay stores wraps with both machines' keys and
+  serves or counts them only while both still have those keys. A revoke deletes the device's wraps
+  in its transaction.
+- **The relay is a per-record sequencer.** `POST /v1/vault/push` (≤256 records, ≤4 MiB) decides
+  each record in one transaction: an edit decided before gets the same answer (`vault_edits`, 30
+  days); `stored.rev == base_rev` (or new and 0) → accepted as `base_rev + 1` at the next
+  sequence; else `stale {stored_rev}`. `POST /v1/vault/pull {after_seq, limit ≤ 500}` reads the
+  clock first and pages records up to it in sequence order. Limits: 50,000 live and 250,000
+  deleted records per account (counters in `vault_clock`), 120 pushes per daemon per minute.
+  Accepted pushes, new epochs and stored wraps send the other daemons
+  `SyncChanged{kind: vault}` (`LibrarySyncKind::Vault`; a daemon older than the kind logs the
+  notice as malformed and ignores it).
+- **Its own switch**: `users.vault_sync`, off by default, with `vault_sync_revision` (the 0017
+  pattern). Only a person's app turns it. Push and pull need it on and a push carries the revision
+  it read (`x-rein-vault-sync-revision`); key management does not, so a post-revoke rotation is
+  never held back.
+- **Keys at rest**: the OS keychain (service `rein-vault`, account = the vault's relay and user),
+  else a `0600` file encrypted under a `0600` key file, as the transport identity falls back.
+
+**Consequences.** The relay learns kinds, counts, padded size classes, timing and authors, never
+content, scopes, project ids, remotes or roots. A malicious relay can withhold or roll back
+records (availability only; the daemon never applies `rev ≤` what it holds, ADR-249) but cannot
+read, forge, or plant a device that gets a key. A revoked computer keeps what it already saw. With
+no recovery code, losing every daemon loses the key (deferred). Migration `0020_vault.sql`;
+`docs/sync-vault.md`, `docs/self-hosting.md`. No daemon code uses the vault yet (WP10).
