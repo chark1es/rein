@@ -9,9 +9,12 @@ is a test or a CI check that fails when a change makes it worse (ADR-114).
 | Budget | Where | Fails when |
 | --- | --- | --- |
 | Folding a thread's journal | `apps/ui/src/lib/store/projection.perf.test.ts` | Folding 64,000 events (800 turns) one at a time takes over 1.5 s, or a streamed token changes any turn or item other than its own. |
-| Streaming render | `apps/ui/src/components/thread/streamRenders.dom.test.tsx` | A token redraws the sidebar, another turn's message, or anything for a thread that is not on screen. |
+| Streaming render | `apps/ui/src/components/thread/streamRenders.dom.test.tsx` | A token redraws the sidebar, another turn's message, an earlier reply or tool call of its own long turn, or anything for a thread that is not on screen; or an agent state change redraws a turn that is not running. |
 | Sidebar rows | `apps/ui/src/components/inbox/ThreadRow.renders.dom.test.tsx` | Any thread row redraws for 20 tokens and 100 terminal chunks through the client or for another computer's stream, the sidebar redraws for that stream, or one thread's change or a selection change redraws a row it does not concern. |
-| Markdown while streaming | `apps/ui/src/lib/markdownBlocks.test.tsx` | Splitting a reply into blocks renders anything different from the whole reply, at any point of a stream. |
+| Markdown while streaming | `apps/ui/src/lib/markdownBlocks.test.tsx` | Splitting a reply into blocks renders anything different from the whole reply, at any point of a stream; a split resumed from its checkpoint differs from a full one, character by character; a delta re-reads lines it already read; or a run of 50,000 `]` takes 5 s to parse. |
+| Streaming reveal | `apps/ui/src/hooks/use-smooth-text.dom.test.tsx` | A streaming reply hands Markdown a new text more than 30 times a second on a 120 Hz display, or a big open block is typed out instead of shown as it arrives. |
+| Thinking orbs | `apps/ui/src/components/agent/AgentGlyph.orbs.dom.test.tsx` | An orb repaints more than 24 times a second, orbs use more than one timer or any animation frame, or one keeps painting while the page is hidden or with reduced motion. |
+| Big code and text | `apps/ui/src/components/thread/Markdown.perf.dom.test.tsx`, `apps/ui/src/lib/theme/codeTheme.test.ts` | A code block past 1,500 lines or 200 KB is sent to Shiki, a long block is highlighted in one go or differently from one pass, or a huge or bracket-heavy streaming block is parsed as Markdown on every flush, or a finished one is not parsed. |
 | Daemon write path | `crates/rein-daemon/src/threads/tests/write_path.rs` | A reply streamed as 10,000 chunks costs over 100 journal commits, 20 thread-row writes or 20 summaries, or the journaled text differs from what was streamed (ADR-124). |
 | Idle threads on the tick | `write_path.rs` (`a_quiet_settled_thread_is_left_to_the_slow_lane`) | A settled thread that waits on nothing is re-checked on a tick between slow-lane passes. |
 | Journal storage | `crates/rein-core/src/store/sqlite.rs`, `crates/rein-daemon/src/journal.rs` tests | The journal opens without write-ahead logging, an unchanged thread row is rewritten, a replaced summary below the horizon survives compaction, or the auto-resume check decodes finished schedules. |
@@ -67,9 +70,28 @@ otherwise load it lazily (see below).
   still running is saved when the turn ends, or when the app is put away, a computer switched or the
   connection rebuilt, not on every timed save.
 - **A streaming reply parses only its open tail.** `splitMarkdownBlocks` cuts a reply at blank lines
-  that close every block; finished blocks render once. Code in the block still being written is
-  highlighted once it stops changing, and highlighted code is kept (`highlightCache.ts`), so a row
-  scrolled back into view is coloured at once.
+  that close every block; finished blocks render once. It resumes from the last complete line it
+  read, so a delta costs its new lines, not the whole reply. Code in the block still being written
+  is highlighted once it stops changing, and highlighted code is kept (`highlightCache.ts`), so a
+  row scrolled back into view is coloured at once.
+- **A long turn redraws only what changed.** Inside a turn, each reply, tool call and run of calls
+  is memoised, so a flush into a 200-item agentic turn redraws the one item it touched. A turn
+  gets the summary fields it draws, and only a running turn gets the agent's state, so a state
+  change redraws that turn alone. A delta finds its message from the end of the turn.
+- **The typing effect is paced, not tied to the display.** A streaming reply reveals at most 30
+  times a second on any screen; an open block over 2 KB, or a burst over 4 KB, shows as it
+  arrives, so it is parsed once per delta.
+- **Thinking orbs share one clock.** Every orb on screen repaints from one 24 fps timer using
+  `thinking-orbs/engine`, which stops while no orb is visible or the page is hidden; reduced
+  motion and a paused orb draw one still frame.
+- **Big input stays cheap.** A code block over 1,500 lines or 200 KB is shown plain with its
+  language; one over 300 lines is highlighted 300 lines at a time in idle moments, carrying the
+  grammar's state between batches. A block over 200 KB, or a block still streaming that is over
+  32 KB or has more than 4,000 brackets outside code fences and code spans, is not parsed: its
+  prose shows as text and its fences as code wells with their language. A finished block is
+  parsed once whatever its brackets. `micromark-extension-gfm-footnote` is patched (`patches/`,
+  which every `bun install` needs, the site image included) so a long run of `]` parses in linear
+  time.
 - **Large screens, dialogs and non-startup translations load on first use.** Everything not needed
   to paint the app shell and thread list is split out of the startup bundle
   (`components/shell/lazyPanes.tsx`, `components/shell/lazyDialogs.tsx`,
@@ -204,6 +226,20 @@ Sidebar and saving, measured by their budget tests (7 rows listed; 100 summaries
 | Rows redrawn when the selection moves | 7 | 2 or fewer |
 | Summaries encoded by one list save | 200 | 100 (first save), 1 (after one summary changed) |
 | Running thread's log written by four timed saves | 4 | 0 (written once when the turn ends) |
+
+Streaming costs measured by WP21's tests and benches (jsdom with a 120 Hz frame clock; Bun for
+the parser and splitter):
+
+| | Before | After |
+| --- | --- | --- |
+| Message bodies redrawn for 20 tokens into a 200-item running turn | 2,020 | 20 |
+| Turn renders for 10 agent state changes, 7 turns on screen | 70 | 10 |
+| Item reads to find the live message, 20 deltas into a 500-item turn | 10,000 | 0 |
+| Streaming reply renders a second on a 120 Hz display | 141 | 50 (30 with new text) |
+| Renders a second while a big open block streams | 141 | 24 |
+| Orb repaints a second, each of 3 orbs | 125 (3 loops) | 24 (1 timer) |
+| Block split, 829 deltas into a 16.5 KB reply | 89 ms | 2.2 ms |
+| Parse 8,000 `]` / 32,000 `]` | 304 ms / 13.1 s | 30 ms / 112 ms |
 
 Git spawned, measured by ADR-125's tests (a repository with three linked worktrees, one thread in
 each; the status repository has an `origin`):

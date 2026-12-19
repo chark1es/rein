@@ -3,6 +3,8 @@
 *
 !package.json
 !bun.lock
+!patches
+!patches/**
 !PRIVACY.md
 !apps/*/package.json
 !apps/site

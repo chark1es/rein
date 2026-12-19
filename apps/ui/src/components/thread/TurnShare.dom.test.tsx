@@ -6,7 +6,7 @@ import type { ThreadSummary } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 import type { MessageItem, StreamTurn } from "@/lib/store/projection";
 import { installPopupStubs } from "@/test/popups";
-import { TurnBlock } from "./TurnBlock";
+import { TurnBlock, turnSummaryProps } from "./TurnBlock";
 
 await ensureNamespaces(["composer", "ide"]);
 
@@ -72,7 +72,7 @@ function show(status: StreamTurn["status"]) {
       turn={shown}
       turns={[shown]}
       threadId="thread_1"
-      summary={summary}
+      {...turnSummaryProps(summary)}
       onReply={() => undefined}
     />,
   );

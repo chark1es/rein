@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { Event, ThreadSummary, Usage } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 import { createThreadLog, foldEvent, type StreamTurn } from "@/lib/store/projection";
-import { TurnBlock } from "./TurnBlock";
+import { TurnBlock, turnSummaryProps } from "./TurnBlock";
 
 await ensureNamespaces(["composer", "ide"]);
 
@@ -80,7 +80,7 @@ function render(turn: StreamTurn): string {
       turn={turn}
       turns={[turn]}
       threadId="thread_1"
-      summary={summary}
+      {...turnSummaryProps(summary)}
       onReply={() => {}}
     />,
   );
@@ -293,7 +293,7 @@ describe("TurnBlock", () => {
         turn={turn}
         turns={[turn]}
         threadId="thread_1"
-        summary={{ ...summary, tab: "working", agent_state: "thinking" }}
+        {...turnSummaryProps({ ...summary, tab: "working", agent_state: "thinking" })}
         onReply={() => {}}
         staleAt={Date.now()}
       />,
@@ -321,7 +321,7 @@ describe("TurnBlock", () => {
         }}
         turns={[]}
         threadId="thread_1"
-        summary={{ ...summary, tab: "working", agent_state: "idle" }}
+        {...turnSummaryProps({ ...summary, tab: "working", agent_state: "idle" })}
         onReply={() => {}}
       />,
     );
@@ -347,7 +347,7 @@ describe("TurnBlock", () => {
         }}
         turns={[]}
         threadId="thread_1"
-        summary={{ ...summary, tab: "working", agent_state: "thinking" }}
+        {...turnSummaryProps({ ...summary, tab: "working", agent_state: "thinking" })}
         onReply={() => {}}
       />,
     );
@@ -364,12 +364,12 @@ describe("TurnBlock", () => {
           turn={userOnlyTurn("running")}
           turns={[]}
           threadId="thread_1"
-          summary={{
+          {...turnSummaryProps({
             ...summary,
             tab: "working",
             agent_state: agent_state as ThreadSummary["agent_state"],
             ...(provider_retry ? { provider_retry } : {}),
-          }}
+          })}
           onReply={() => {}}
         />,
       );
@@ -401,12 +401,12 @@ describe("TurnBlock", () => {
         }}
         turns={[]}
         threadId="thread_1"
-        summary={{
+        {...turnSummaryProps({
           ...summary,
           tab: "working",
           agent_state: "thinking",
           provider_retry: { message, attempt: 4, max_attempts: 10 },
-        }}
+        })}
         onReply={() => {}}
       />,
     );
@@ -419,7 +419,10 @@ describe("TurnBlock", () => {
           turn={userOnlyTurn("completed")}
           turns={[]}
           threadId="thread_1"
-          summary={{ ...summary, provider_retry: { message, attempt: 1, max_attempts: 5 } }}
+          {...turnSummaryProps({
+            ...summary,
+            provider_retry: { message, attempt: 1, max_attempts: 5 },
+          })}
           onReply={() => {}}
         />,
       ),
@@ -454,7 +457,7 @@ describe("Goal prompts (ADR-144)", () => {
         }}
         turns={[]}
         threadId="thread_1"
-        summary={summary}
+        {...turnSummaryProps(summary)}
         onReply={() => {}}
         onEditFromHere={() => {}}
       />,
@@ -482,7 +485,7 @@ describe("Goal prompts (ADR-144)", () => {
           }}
           turns={[]}
           threadId="thread_1"
-          summary={summary}
+          {...turnSummaryProps(summary)}
           onReply={() => {}}
           onEditFromHere={() => {}}
         />,
@@ -507,7 +510,7 @@ describe("Edit from here", () => {
         turn={userOnlyTurn("completed")}
         turns={[]}
         threadId="thread_1"
-        summary={summary}
+        {...turnSummaryProps(summary)}
         onReply={() => {}}
         onEditFromHere={onEdit}
       />,
@@ -522,7 +525,7 @@ describe("Edit from here", () => {
         turn={userOnlyTurn("completed")}
         turns={[]}
         threadId="thread_1"
-        summary={summary}
+        {...turnSummaryProps(summary)}
         onReply={() => {}}
         onEditFromHere={() => {}}
         editDisabledReason="Wait for the current turn to finish, or stop it first."
@@ -566,7 +569,7 @@ describe("Edit from here", () => {
         }}
         turns={[]}
         threadId="thread_1"
-        summary={summary}
+        {...turnSummaryProps(summary)}
         onReply={() => {}}
         onEditFromHere={() => {}}
       />,

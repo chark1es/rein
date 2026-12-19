@@ -49,6 +49,14 @@ All notable changes to rein are recorded here. The format follows
 
 ### Changed
 
+- **Streaming replies cost a fraction of the main thread.** In a long agentic turn, a streamed token
+  redraws only the reply it lands in, not every earlier reply and tool call, and the agent's state
+  changes redraw only the running turn. The typing effect steps at most 30 times a second instead
+  of on every display frame (120 a second on a ProMotion screen), and a big open block shows as it
+  arrives. Splitting a reply into blocks resumes where it stopped, and the thinking orbs repaint
+  together from one 24 fps clock. Long code blocks are highlighted in idle batches, and past 1,500
+  lines or 200 KB stay plain. The look is unchanged.
+
 - Reopening rein with a saved ticket now starts cleanly even if the previous connection
   is still open. When a computer's journal changes, old approval requests from a previous
   subscription no longer appear as new notifications.
@@ -90,6 +98,22 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A browser link with `?pair=` no longer pairs by itself.** Opening the page your computer
+  serves, or the web app at `/app/`, with a `?pair=` link used to store that pairing and connect to
+  it. Any web page could link there with a pairing for its own computer. Now it opens Add a
+  computer with the same card as a tapped link on the phone, naming the computer and its address,
+  and nothing changes until you choose **Connect**. A link that isn't a complete pairing link
+  shows no card, and the app says why (ADR-230). A pairing link pasted without encoding no longer
+  leaves its one-time secret in the address bar or browser history.
+- **A pairing link is offered again if the phone app was killed before you answered.** Opening
+  the same link again used to do nothing, because the app treated it as handled. It now counts as
+  handled only once you answer its card (ADR-230).
+- **A reply with thousands of `]` no longer freezes the app.** The Markdown parser looked back over
+  the whole reply for each `]`, so 32,000 of them took over 13 seconds and froze the thread each
+  time it opened; it is patched to parse them in linear time. While a reply is still being
+  written, a very long or bracket-heavy last block shows as text, its code in code wells, until it
+  finishes. A finished turn's change card no longer fetches its diff again each time
+  the agent's state changes.
 - **A turn that finishes while its window is hidden stays unread.** The open thread (or side chat)
   was marked read on every device even when its window was minimised, behind another app, in a
   background browser tab or on a phone that was put away, so the Unread dot never showed. It is now

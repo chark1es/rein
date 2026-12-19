@@ -58,7 +58,7 @@ export function latestTurn(turns: Array<{ id: TurnId; label: string }>): TurnId 
 
 export function againstFor(
   mode: "agent" | "head",
-  thread: ThreadSummary,
+  thread: Pick<ThreadSummary, "thread_id">,
   turnId: TurnId | null,
 ): DiffAgainst {
   return mode === "head"
@@ -90,7 +90,7 @@ export async function loadTurnChanges(
 
 export async function loadFileDiff(
   request: ChangesRequest,
-  thread: ThreadSummary,
+  thread: Pick<ThreadSummary, "host" | "workspace_path">,
   path: string,
   against: DiffAgainst,
 ): Promise<FsDiff | null> {

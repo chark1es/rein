@@ -14,10 +14,13 @@ FROM --platform=$BUILDPLATFORM oven/bun:1.4.4 AS builder
 WORKDIR /src
 
 # Every workspace's manifest, so `--frozen-lockfile` sees the whole lockfile,
-# then the sources the site build reads: apps/site, apps/ui (the demo, the web
-# app, and the design tokens the site imports), apps/web (the /app/ build and
-# its icons) and PRIVACY.md (the /privacy/ page).
+# and patches/ (`patchedDependencies` in package.json: bun applies them while
+# it installs and stops when one is missing). Then the sources the site build
+# reads: apps/site, apps/ui (the demo, the web app, and the design tokens the
+# site imports), apps/web (the /app/ build and its icons) and PRIVACY.md (the
+# /privacy/ page).
 COPY package.json bun.lock ./
+COPY patches patches/
 COPY apps/desktop/package.json apps/desktop/
 COPY apps/mobile/package.json apps/mobile/
 COPY apps/site/package.json apps/site/

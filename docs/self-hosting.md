@@ -296,7 +296,8 @@ relay chooser, and a link for another relay tells the person to open that relay'
 Each relay that should offer the web app serves its own. It can't use a `reind pair --direct`
 link that offers a `ws://` address, loopback included, which its policy (`connect-src 'self'
 wss:`) blocks, or one that is incomplete or damaged, whether it is pasted or opened as
-`/app/?pair=`; computers reach it through rein-connect. It has no plaintext local-daemon mode
+`/app/?pair=`; computers reach it through rein-connect. A usable `/app/?pair=` link is only offered
+on Add a computer, and pairs only when the person chooses **Connect** (ADR-230). It has no plaintext local-daemon mode
 either: it drops a `?token=` or `?daemon=` link unread. To enable it:
 
 1. Serve it as above (the `site` image below already includes it at `/app/`).
