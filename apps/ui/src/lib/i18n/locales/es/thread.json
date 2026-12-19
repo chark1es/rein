@@ -388,7 +388,11 @@
       "none": "Revertir no puede deshacer estos archivos: rein no tiene una copia de antes del turno. Se pueden revertir los archivos modificados que rein vio antes de que el turno los cambiara. Los archivos que creó un turno necesitan Labs › Rebobinar archivos con Editar desde aquí, en un worktree de rein.",
       "some_one": "{{count, number}} archivo no se puede revertir aquí: rein no tiene una copia de antes del turno. Su botón Revertir está desactivado.",
       "some_many": "{{count, number}} archivos no se pueden revertir aquí: rein no tiene una copia de antes del turno. Sus botones Revertir están desactivados.",
-      "some_other": "{{count, number}} archivos no se pueden revertir aquí: rein no tiene una copia de antes del turno. Sus botones Revertir están desactivados."
+      "some_other": "{{count, number}} archivos no se pueden revertir aquí: rein no tiene una copia de antes del turno. Sus botones Revertir están desactivados.",
+      "updateAll": "Este ordenador usa una versión antigua de rein, así que Revertir está desactivado. Actualiza rein en este ordenador para revertir archivos desde aquí.",
+      "updateSome_one": "{{count, number}} archivo más no se puede revertir hasta que actualices rein en este ordenador.",
+      "updateSome_many": "{{count, number}} archivos más no se pueden revertir hasta que actualices rein en este ordenador.",
+      "updateSome_other": "{{count, number}} archivos más no se pueden revertir hasta que actualices rein en este ordenador."
     }
   },
   "subagents": {

@@ -108,4 +108,27 @@ describe("Changes Revert buttons", () => {
     expect(revertAll()?.disabled).toBe(true);
     expect(container.textContent).toContain("Revert can’t undo these files");
   });
+
+  it("says to update rein, not to turn on Labs, when the daemon is too old", async () => {
+    const old = (file: FsTurnFile): FsTurnFile => {
+      const { baseline: _, ...rest } = file;
+      return rest as FsTurnFile;
+    };
+    await render(panel([old(modified), old(created)]));
+    expect(revertAll()?.disabled).toBe(true);
+    expect(revertButton("edited.ts")?.getAttribute("aria-disabled")).toBe("true");
+    expect(container.textContent).toContain("This computer runs an older rein");
+    expect(container.textContent).not.toContain("no copy");
+    expect(container.textContent).not.toContain("Labs");
+  });
+
+  it("keeps each reason accurate when old-daemon and no-copy files are mixed", async () => {
+    const { baseline: _, ...legacy } = { ...modified, path: "src/legacy.ts" };
+    await render(panel([modified, created, legacy as FsTurnFile]));
+    expect(revertAll()?.disabled).toBe(false);
+    expect(container.textContent).toContain("1 file can’t be reverted here");
+    expect(container.textContent).toContain(
+      "1 more file can’t be reverted until you update rein on this computer",
+    );
+  });
 });

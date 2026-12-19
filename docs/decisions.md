@@ -14927,7 +14927,8 @@ t3code fixed the same classes of problem (#19775, #49179, #20522, #25345, #46084
 1. **The complete pre-turn checkpoint decides what Revert can do.** “vs HEAD” changes
    only the view. A tool observation identifies a path and can supply a display diff. A shell
    command may already have changed the file by then. Only a successful lookup in the complete
-   Git checkpoint taken before dispatch establishes `baseline: "present"` or `"absent"`.
+   Git checkpoint taken before dispatch establishes `baseline: "absent"`; `"present"` also
+   comes from a pre-turn observation (see the amendment below).
    Capture binds the tree and its ignored paths to the canonical workspace root. We check the
    root again on list, diff and mutation, and reject case and Unicode aliases. Ignored paths,
    failed lookups, oversized or lost blobs and legacy manifests yield `"unavailable"`.

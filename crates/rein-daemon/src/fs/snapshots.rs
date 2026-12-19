@@ -609,8 +609,6 @@ impl SnapshotStore {
                 removed,
                 before_etag: entry.etag.clone(),
                 after_etag: current.as_deref().map(text::etag),
-                // Only a recorded absence proves the turn created the file;
-                // a file too large to keep, or a blob since lost, is unknown.
                 // Only the checkpoint proves the turn created a file. Bytes
                 // a Revert may write back (the checkpoint's, or a pre-turn
                 // first observation) are `present`; anything else, including
@@ -678,6 +676,17 @@ impl SnapshotStore {
         let mut manifest = Manifest::fresh(root.display().to_string(), thread_id, turn_id);
         manifest.turn_opened = true;
         self.save_manifest(&manifest_path, &manifest)
+    }
+
+    /// The turn's start, when its manifest was opened at dispatch.
+    #[cfg(test)]
+    pub(crate) fn turn_opened_at(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+    ) -> Option<DateTime<Utc>> {
+        let manifest = self.load_manifest(&self.manifest_path(thread_id, turn_id).ok()?)?;
+        manifest.turn_opened.then_some(manifest.captured_at)
     }
 
     /// Records the complete pre-turn git tree for a turn.

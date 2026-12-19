@@ -375,7 +375,10 @@
       "noCopy": "rein has no copy of this file from before the turn, so Revert can’t undo it. Files a turn created can be reverted only with Labs › Rewind files with Edit from here, in a rein worktree.",
       "none": "Revert can’t undo these files: rein has no copy of them from before the turn. Modified files rein saw before the turn changed them can be reverted. Files a turn created need Labs › Rewind files with Edit from here, in a rein worktree.",
       "some_one": "{{count, number}} file can’t be reverted here: rein has no copy of it from before the turn. Its Revert button is off.",
-      "some_other": "{{count, number}} files can’t be reverted here: rein has no copy of them from before the turn. Their Revert buttons are off."
+      "some_other": "{{count, number}} files can’t be reverted here: rein has no copy of them from before the turn. Their Revert buttons are off.",
+      "updateAll": "This computer runs an older rein, so Revert is off. Update rein on this computer to revert files from here.",
+      "updateSome_one": "{{count, number}} more file can’t be reverted until you update rein on this computer.",
+      "updateSome_other": "{{count, number}} more files can’t be reverted until you update rein on this computer."
     }
   },
   "subagents": {

@@ -57,6 +57,10 @@ export function ChangesSection({
   const files = turnChanges?.files ?? [];
   const revertable = files.filter(canRevert).length;
   const blocked = files.length - revertable;
+  // A daemon from before Revert baselines marks every file "update": the
+  // note then says to update rein, not to turn on Labs, which can't help.
+  const needUpdate = files.filter((file) => revertBlock(file) === "update").length;
+  const noCopy = blocked - needUpdate;
   const turnLabel = pickedLabel(turns, turnId, t("changes.noTurns"));
   // The confirmation holds a frozen plan, so it reverts exactly what it
   // describes even if the list reloads or another turn is picked meanwhile.
@@ -210,11 +214,18 @@ export function ChangesSection({
                 );
               })}
             </div>
-            {blocked > 0 ? (
+            {noCopy > 0 ? (
               <p className="q-rp-note">
-                {revertable === 0
+                {revertable === 0 && needUpdate === 0
                   ? t("changes.cannotRevert.none")
-                  : t("changes.cannotRevert.some", { count: blocked })}
+                  : t("changes.cannotRevert.some", { count: noCopy })}
+              </p>
+            ) : null}
+            {needUpdate > 0 ? (
+              <p className="q-rp-note">
+                {needUpdate === blocked
+                  ? t("changes.cannotRevert.updateAll")
+                  : t("changes.cannotRevert.updateSome", { count: needUpdate })}
               </p>
             ) : null}
             {ide ? (
