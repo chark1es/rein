@@ -1,5 +1,5 @@
 import { CheckIcon, CircleSlashIcon, CircleXIcon } from "lucide-react";
-import { lazy, Suspense, useEffect } from "react";
+import { Suspense, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 
 import { AgentGlyph } from "@/components/agent/AgentGlyph";
@@ -24,11 +24,16 @@ import { useApp } from "@/lib/store/appStore";
 import type { DelegatedItem, NativeSubagentItem } from "@/lib/store/projection";
 import { cn } from "@/lib/utils";
 
-/** The hover card's code loads with the first line that shows one. */
-const SubagentHoverCard = lazy(() =>
-  import("@/features/subagents/SubagentHoverCard").then((module) => ({
-    default: module.SubagentHoverCard,
-  })),
+import { ChunkBoundary } from "./ChunkBoundary";
+import { lazyChunk } from "./lazyChunk";
+
+/**
+ * The hover card's code loads with the first line that shows one. If it does
+ * not arrive, the line keeps its plain label (and the next line to mount
+ * tries the import again) instead of taking the thread down with it.
+ */
+const subagentHoverCard = lazyChunk(() =>
+  import("@/features/subagents/SubagentHoverCard").then((module) => module?.SubagentHoverCard),
 );
 
 function lineGlyph(status: SubagentRow["status"], agentState: AgentState) {
@@ -91,11 +96,13 @@ function Line({
     >
       {lineGlyph(status, agentState)}
       {hover ? (
-        <Suspense fallback={label}>
-          <SubagentHoverCard row={hover.row} harness={hover.harness}>
-            {label}
-          </SubagentHoverCard>
-        </Suspense>
+        <ChunkBoundary reset={subagentHoverCard.reset} fallback={() => label}>
+          <Suspense fallback={label}>
+            <subagentHoverCard.Component row={hover.row} harness={hover.harness}>
+              {label}
+            </subagentHoverCard.Component>
+          </Suspense>
+        </ChunkBoundary>
       ) : (
         label
       )}

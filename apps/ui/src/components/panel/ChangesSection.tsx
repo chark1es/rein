@@ -1,3 +1,4 @@
+import type { TFunction } from "i18next";
 import { ChevronDownIcon, Code2Icon, FileIcon, RotateCcwIcon } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -15,9 +16,18 @@ import {
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
+import {
+  canRevert,
+  type RevertBlock,
+  type RevertPlan,
+  revertBlock,
+  revertDeletes,
+  shownAsNew,
+} from "@/features/changes/store";
 import type { ThreadSummary } from "@/gen";
 import { harnessLabel, harnessSeed } from "@/lib/entities";
 import { absoluteTime } from "@/lib/format";
+import { joinSentences } from "@/lib/i18n/sentences";
 import { openInIde, setView, useApp } from "@/lib/store/appStore";
 import { FileDiff } from "./FileDiff";
 import type { PanelChanges } from "./usePanelChanges";
@@ -45,10 +55,20 @@ export function ChangesSection({
   const hostName = useApp((state) => state.hosts[thread.host]?.name ?? thread.host);
   const { mode, setMode, turns, turnId, changes: turnChanges, diffs, loading, error } = changes;
   const files = turnChanges?.files ?? [];
+  const revertable = files.filter(canRevert).length;
+  const blocked = files.length - revertable;
+  // A daemon from before Revert baselines marks every file "update": the
+  // note then says to update rein, not to turn on Labs, which can't help.
+  const needUpdate = files.filter((file) => revertBlock(file) === "update").length;
+  const noCopy = blocked - needUpdate;
   const turnLabel = pickedLabel(turns, turnId, t("changes.noTurns"));
-  const [confirm, setConfirm] = useState<
-    { kind: "all" } | { kind: "file"; path: string; name: string } | null
-  >(null);
+  // The confirmation holds a frozen plan, so it reverts exactly what it
+  // describes even if the list reloads or another turn is picked meanwhile.
+  const [confirm, setConfirm] = useState<RevertPlan | null>(null);
+  const askToRevert = (path?: string) => {
+    const plan = changes.planRevert(path);
+    if (plan) setConfirm(plan);
+  };
 
   return (
     <>
@@ -145,6 +165,7 @@ export function ChangesSection({
             <div className="q-flist">
               {files.map((file) => {
                 const { directory, name } = splitPath(file.path);
+                const block = revertBlock(file);
                 return (
                   <div key={file.path} style={{ display: "flex", alignItems: "center", gap: 2 }}>
                     <button
@@ -158,7 +179,7 @@ export function ChangesSection({
                         <span>{directory}</span>
                         {name}
                       </span>
-                      {file.before_etag === null ? (
+                      {shownAsNew(file) ? (
                         <span className="q-badge ok" style={{ height: 18 }}>
                           {t("changes.new")}
                         </span>
@@ -168,12 +189,23 @@ export function ChangesSection({
                         {file.removed > 0 ? <span className="q-del"> −{file.removed}</span> : null}
                       </span>
                     </button>
-                    <Tip label={t("changes.revertFile", { name: file.path })}>
+                    <Tip
+                      label={
+                        block ? blockLabel(block, t) : t("changes.revertFile", { name: file.path })
+                      }
+                    >
                       <button
                         type="button"
                         className="q-ibtn"
                         aria-label={t("changes.revertFile", { name })}
-                        onClick={() => setConfirm({ kind: "file", path: file.path, name })}
+                        disabled={!changes.actionable}
+                        // aria-disabled, not disabled: the reason stays
+                        // reachable as a tooltip.
+                        aria-disabled={block ? true : undefined}
+                        aria-description={block ? blockLabel(block, t) : undefined}
+                        onClick={() => {
+                          if (!block) askToRevert(file.path);
+                        }}
                       >
                         <RotateCcwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                       </button>
@@ -182,6 +214,20 @@ export function ChangesSection({
                 );
               })}
             </div>
+            {noCopy > 0 ? (
+              <p className="q-rp-note">
+                {revertable === 0 && needUpdate === 0
+                  ? t("changes.cannotRevert.none")
+                  : t("changes.cannotRevert.some", { count: noCopy })}
+              </p>
+            ) : null}
+            {needUpdate > 0 ? (
+              <p className="q-rp-note">
+                {needUpdate === blocked
+                  ? t("changes.cannotRevert.updateAll")
+                  : t("changes.cannotRevert.updateSome", { count: needUpdate })}
+              </p>
+            ) : null}
             {ide ? (
               <p className="q-rp-note">{t("changes.ideNote")}</p>
             ) : (
@@ -205,8 +251,8 @@ export function ChangesSection({
         <button
           type="button"
           className="q-btn ghost q-inline-start"
-          disabled={files.length === 0}
-          onClick={() => setConfirm({ kind: "all" })}
+          disabled={revertable === 0 || !changes.actionable}
+          onClick={() => askToRevert()}
         >
           {t("changes.revertAll")}
         </button>
@@ -229,26 +275,58 @@ export function ChangesSection({
       <ConfirmDialog
         open={confirm !== null}
         title={
-          confirm?.kind === "file"
-            ? t("changes.confirm.fileTitle", { name: confirm.name })
-            : t("changes.confirm.allTitle", { count: files.length })
+          confirm?.scope === "file"
+            ? t("changes.confirm.fileTitle", { name: splitPath(confirm.files[0]?.path ?? "").name })
+            : t("changes.confirm.allTitle", { count: confirm?.files.length ?? 0 })
         }
-        description={
-          confirm?.kind === "file"
-            ? t("changes.confirm.fileBody")
-            : t("changes.confirm.allBody", { count: files.length })
-        }
+        description={confirm ? confirmBody(confirm, mode, t) : ""}
         confirmLabel={t("changes.confirm.confirm")}
         onOpenChange={(open) => {
           if (!open) setConfirm(null);
         }}
         onConfirm={() => {
-          if (confirm?.kind === "file") void changes.revertFile(confirm.path);
-          else if (confirm?.kind === "all") void changes.revertAll();
+          if (confirm) void changes.runRevert(confirm);
         }}
       />
     </>
   );
+}
+
+/**
+ * What a revert will do, in the words the person confirms: a file the turn
+ * created is deleted, later edits already in the list are discarded, and
+ * "vs HEAD" changes only the view, never the revert.
+ */
+function confirmBody(
+  plan: RevertPlan,
+  mode: "agent" | "head",
+  t: TFunction<["thread", "common"]>,
+): string {
+  const deletes = plan.files.filter(revertDeletes).length;
+  return joinSentences([
+    plan.scope === "file"
+      ? deletes > 0
+        ? t("changes.confirm.fileDeletes")
+        : t("changes.confirm.fileBody")
+      : t("changes.confirm.allBody", { count: plan.files.length }),
+    plan.scope !== "file" && deletes > 0
+      ? t("changes.confirm.allDeletes", { count: deletes })
+      : null,
+    t("changes.confirm.discardsLater"),
+    t("changes.confirm.keepsLater"),
+    mode === "head" ? t("changes.confirm.headNote") : null,
+  ]);
+}
+
+function blockLabel(block: RevertBlock, t: TFunction<["thread", "common"]>): string {
+  switch (block) {
+    case "update":
+      return t("changes.cannotRevert.update");
+    case "gone":
+      return t("changes.errors.alreadyGone");
+    case "noCopy":
+      return t("changes.cannotRevert.noCopy");
+  }
 }
 
 function pickedLabel(
@@ -258,5 +336,5 @@ function pickedLabel(
 ): string {
   if (turns.length === 0) return none;
   const picked = turns.find((turn) => turn.id === turnId);
-  return picked?.label ?? turns.at(-1)?.label ?? none;
+  return picked?.label ?? none;
 }

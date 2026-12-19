@@ -27,13 +27,15 @@ const mock = vi.hoisted(() => ({
 
 vi.mock("@/lib/store/appStore", () => ({
   useApp: (selector: (state: unknown) => unknown) => selector(mock.state),
-  getClient: () => ({ request: vi.fn() }),
+  frontMachine: () => "A",
+  machineRef: () => ({ machine: "A", client: { request: vi.fn() } }),
   pushToast: vi.fn(),
 }));
 
 vi.mock("@/features/changes/store", () => ({
   againstFor: vi.fn(),
   CHANGES_SELECT_EVENT: "rein:changes-select",
+  loadDiffsBounded: vi.fn(async () => {}),
   loadFileDiff: vi.fn(),
   loadTurnChanges: vi.fn(async () => ({ turn_id: "turn_b", files: [] })),
   revertFiles: vi.fn(),

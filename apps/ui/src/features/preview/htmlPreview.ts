@@ -616,7 +616,8 @@ export function previewMimeType(path: string): string {
     srt: "application/x-subrip",
     pdf: "application/pdf",
   };
-  return known[extension] ?? "application/octet-stream";
+  // Own keys only: a file named `x.constructor` is not a media type.
+  return (Object.hasOwn(known, extension) && known[extension]) || "application/octet-stream";
 }
 
 function dataUrl(asset: PreviewAsset, path: string): string | null {
