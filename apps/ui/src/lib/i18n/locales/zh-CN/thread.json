@@ -105,7 +105,10 @@
       "contextApproval": "上下文已满。请先答复或关闭待处理的请求，然后再试。",
       "contextBusy": "上下文已满。请等后台任务完成或停止任务后再试。",
       "routedWithoutModel": "此 harness 现在通过 {{profile}} 路由；请选择它的一个模型。",
-      "routedWithoutModelHint": "在对话的模型选择器中选择一个模型，然后重新发送。"
+      "routedWithoutModelHint": "在对话的模型选择器中选择一个模型，然后重新发送。",
+      "cronsEnded_other": "智能体的会话已结束，它保留的 {{count, number}} 个定时任务（CronCreate 或 /loop）也随之停止。",
+      "cronsEndedCeiling_other": "智能体的空闲会话在 {{hours, number}} 小时后被结束，它保留的 {{count, number}} 个定时任务（CronCreate 或 /loop）也随之停止。",
+      "cronsEndedHint": "这些任务只存在于那个会话中。如果仍然需要，请让智能体重新安排。"
     },
     "failed": "该回合失败，之后的内容都没有运行。",
     "interrupted": "该回合被中断，之后的内容都没有运行。",

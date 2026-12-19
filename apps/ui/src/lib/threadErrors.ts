@@ -38,5 +38,20 @@ export function localizeThreadError(
       hint: t("turn.errors.routedWithoutModelHint"),
     };
   }
+  // crates/rein-daemon/src/threads.rs `EndedCrons::message` (ADR-228).
+  const crons =
+    /^The agent's (?:idle session was ended after (\d+) hours|session ended), and the (?:1 scheduled job|(\d+) scheduled jobs) \(CronCreate or \/loop\) it kept stopped with it$/.exec(
+      message,
+    );
+  if (crons) {
+    const count = crons[2] === undefined ? 1 : Number(crons[2]);
+    return {
+      message:
+        crons[1] === undefined
+          ? t("turn.errors.cronsEnded", { count })
+          : t("turn.errors.cronsEndedCeiling", { count, hours: Number(crons[1]) }),
+      hint: t("turn.errors.cronsEndedHint"),
+    };
+  }
   return { message, hint };
 }

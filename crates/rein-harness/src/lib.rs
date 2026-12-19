@@ -410,6 +410,11 @@ pub enum HarnessEvent {
         tasks: Vec<NativeBackgroundTask>,
         /// When the harness will start a turn by itself, when it scheduled one.
         wakeup_at: Option<DateTime<Utc>>,
+        /// Scheduled jobs the harness keeps only in its live process (Claude
+        /// Code's `CronCreate` and `/loop`, ADR-228). Ending the session ends
+        /// them.
+        #[serde(default)]
+        crons: Vec<NativeCron>,
     },
     /// The harness predicted the person's next message after a completed
     /// turn (ADR-143).
@@ -544,6 +549,17 @@ pub struct NativeBackgroundTask {
     pub kind: rein_protocol::WaitTaskKind,
     /// The harness's description, when it gave one.
     pub label: Option<String>,
+}
+
+/// One scheduled job a harness keeps inside its live process (ADR-228).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeCron {
+    /// The harness's job id, or the id of the call that created it when the
+    /// harness named none.
+    pub job_id: String,
+    /// When a one-time job fires. `None` for a recurring job, or a one-time
+    /// job whose time could not be read.
+    pub fires_at: Option<DateTime<Utc>>,
 }
 
 /// Which part of a session's transport reported its death.

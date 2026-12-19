@@ -90,6 +90,18 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Changing a Claude thread's effort no longer kills its background agents.** The new effort is
+  applied to the running Claude process, as a model change already was. When a change still needs a
+  new session (clearing the effort, or a Claude Code that does not take it in place) while the
+  thread is Waiting on a background agent or wake-up, rein keeps the session and asks you to wait
+  for the work or press Stop before your next message, instead of silently ending it (ADR-228).
+- **A usage limit that arrives after you press Stop no longer resumes the thread at the reset.** The
+  limit is still shown, and Resume at reset is still there to press (ADR-228).
+- **Claude `/loop` and `CronCreate` jobs keep running in an idle thread.** rein no longer ends an
+  idle or settled thread's Claude session while it keeps a scheduled job. The hold lasts up to 24
+  hours after the newest job; a loop that fires more often keeps the session alive through its own
+  runs, until Claude expires the job. rein says in the thread when a session that kept jobs ends
+  (ADR-228).
 - **Previews no longer drop the connection, keep their localhost address, and WSL pages reach the
   right server.** A page loading through the preview tunnel now waits behind thread events instead
   of in front of them, and several pages loading at once no longer drop the connection (which

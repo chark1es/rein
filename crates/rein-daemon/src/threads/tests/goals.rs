@@ -929,6 +929,7 @@ async fn a_claude_goal_is_not_met_while_background_work_runs() {
             HarnessEvent::BackgroundWork {
                 tasks: vec![agent],
                 wakeup_at: None,
+                crons: Vec::new(),
             },
             text("started the suite in the background"),
             completed(TurnStatus::Completed),
@@ -937,6 +938,7 @@ async fn a_claude_goal_is_not_met_while_background_work_runs() {
             HarnessEvent::BackgroundWork {
                 tasks: Vec::new(),
                 wakeup_at: None,
+                crons: Vec::new(),
             },
             text("all green"),
             completed(TurnStatus::Completed),

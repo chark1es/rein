@@ -4960,6 +4960,7 @@ async fn a_thread_waits_on_its_background_work_and_wakeups_until_they_end() {
             },
         ],
         wakeup_at: None,
+        crons: Vec::new(),
     });
     let waiting = summary_until(
         &daemon,
@@ -5005,6 +5006,7 @@ async fn a_thread_waits_on_its_background_work_and_wakeups_until_they_end() {
     injector.emit(HarnessEvent::BackgroundWork {
         tasks: Vec::new(),
         wakeup_at: None,
+        crons: Vec::new(),
     });
     summary_until(
         &daemon,

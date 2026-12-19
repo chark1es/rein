@@ -46,7 +46,8 @@ impl Inner {
         if !record.pending_approvals.is_empty() {
             return Err(APPROVAL);
         }
-        if record.waits.holds_session(generation)
+        // Scheduled jobs alone do not block recovery (ADR-228).
+        if record.waits.holds_session_for_work(generation)
             || !record.native_live.is_empty()
             || record
                 .active
