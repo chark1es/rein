@@ -15377,8 +15377,10 @@ captures for one turn could drop each other's entries. t3code fixed the same cla
    already there and writes; an entry read against a checkpoint or turn start that changed
    meanwhile keeps neither claim. The dispatch's turn marker (`open_turn`, inline on every turn)
    takes no lock and flushes nothing: it is staged and moved into place only if no manifest exists.
-   A marker a crash loses is fail-safe (the turn's first observations claim nothing about its
-   start). A manifest an older daemon left damaged is named in the refusal instead of read as
+   Unflushed, a crash can leave the marker lost or damaged (the link kept with no bytes); both are
+   fail-safe: a lost marker makes the turn's first observations claim nothing about its start, and
+   a damaged one is replaced by the next writer and named by a restore, never read as a start. A
+   manifest an older daemon left damaged is named in the refusal instead of read as
    "never captured".
 
 ### Consequences

@@ -25,7 +25,7 @@
 //! restore. `<install>` is this data directory's own id: two daemons sharing a
 //! repository (Windows and WSL on one checkout) each sweep only their own.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -286,6 +286,9 @@ impl SnapshotStore {
         let mut referenced: HashSet<String> = HashSet::new();
         // Every repository a manifest kept a checkpoint ref in, kept or not.
         let mut git_dirs: HashSet<PathBuf> = HashSet::new();
+        // Per repository, the (ref, tree) each removed turn's manifest
+        // recorded, whatever install folder the ref sits in.
+        let mut released: HashMap<PathBuf, Vec<(String, String)>> = HashMap::new();
         for thread in threads.flatten() {
             let thread_dir = thread.path();
             let Ok(turns) = fs::read_dir(&thread_dir) else {
@@ -345,7 +348,21 @@ impl SnapshotStore {
                     fs::remove_dir_all(&path)
                 };
                 match removed {
-                    Ok(()) => report.turns += 1,
+                    Ok(()) => {
+                        report.turns += 1;
+                        if let Some(Manifest {
+                            checkpoint: Some(tree),
+                            checkpoint_ref: Some(name),
+                            checkpoint_git_dir: Some(git_dir),
+                            ..
+                        }) = manifest
+                        {
+                            released
+                                .entry(PathBuf::from(git_dir))
+                                .or_default()
+                                .push((name, tree));
+                        }
+                    }
                     Err(error) => {
                         tracing::debug!(%error, path = %path.display(), "a turn snapshot could not be removed");
                         // Still on disk, so its blobs are still needed.
@@ -362,15 +379,57 @@ impl SnapshotStore {
         }
         report.blobs = self.prune_blobs(&referenced, now, retention.blob_grace);
         for git_dir in git_dirs {
+            if let Some(refs) = released.get(&git_dir) {
+                report.refs += self.release_refs(&git_dir, refs);
+            }
             report.refs += self.prune_refs(&git_dir);
         }
         report
     }
 
+    /// Deletes the refs removed turns' manifests recorded, each only while it
+    /// still names the tree its manifest recorded.
+    ///
+    /// The manifest names its own ref, so this needs no install id: a ref
+    /// written under an id the data directory has since lost (or replaced as
+    /// damaged) is deleted with its turn all the same, which the sweep of this
+    /// install's folder alone would never do.
+    fn release_refs(&self, git_dir: &Path, released: &[(String, String)]) -> usize {
+        if !git_dir.is_dir() {
+            return 0;
+        }
+        let refs = match crate::worktrees::git::checkpoint_refs(git_dir, CHECKPOINT_REFS) {
+            Ok(refs) => refs,
+            Err(error) => {
+                tracing::debug!(%error, "could not list a repository's checkpoint refs");
+                return 0;
+            }
+        };
+        let wanted: HashSet<&(String, String)> = released.iter().collect();
+        // Listed first, so one ref that moved on, or is already gone, never
+        // fails the transaction for the rest. A turn recreated since its
+        // removal keeps a ref it stands behind again.
+        let doomed: Vec<(String, String)> = refs
+            .into_iter()
+            .filter(|pair| wanted.contains(pair) && !self.stands_behind(&pair.0, &pair.1))
+            .collect();
+        if doomed.is_empty() {
+            return 0;
+        }
+        match crate::worktrees::git::drop_checkpoint_refs(git_dir, &doomed) {
+            Ok(()) => doomed.len(),
+            Err(error) => {
+                tracing::debug!(%error, "could not delete a removed turn's checkpoint ref");
+                0
+            }
+        }
+    }
+
     /// Deletes this install's checkpoint refs in one repository that no
     /// manifest still stands behind: its turn was pruned, or its checkpoint
     /// was replaced. Refs outside this install's namespace (another daemon's
-    /// sharing the repository) are never listed, so never touched.
+    /// sharing the repository) are never listed here; outside it, only a
+    /// removed turn's own recorded ref is deleted (see `release_refs`).
     ///
     /// A manifest is written before its ref, so a capture in progress is never
     /// mistaken for a stray one.
@@ -544,6 +603,10 @@ impl SnapshotStore {
         }
         if observed.is_empty() {
             return Ok(0);
+        }
+        #[cfg(test)]
+        if let Some(seam) = CAPTURE_SEAM.with(|seam| seam.borrow_mut().take()) {
+            seam();
         }
         let _lock = self.manifest_lock(&manifest_path);
         let mut manifest = self.load_or_fresh(&manifest_path, workspace, thread_id, turn_id);
@@ -818,9 +881,11 @@ impl SnapshotStore {
     /// The dispatch calls this inline on every turn, so it stays a few small
     /// syscalls: no manifest lock, no flush. The marker is staged beside the
     /// manifest and moved into place only if no manifest exists, so it never
-    /// replaces another writer's record. A marker a crash loses is fail-safe:
-    /// the turn's first observations then claim nothing about its start, and
-    /// their files read as unavailable.
+    /// replaces another writer's record. Unflushed, a crash can leave the
+    /// marker lost or damaged (an empty file the link kept), and both are
+    /// fail-safe: a lost one makes the turn's first observations claim nothing
+    /// about its start, and a damaged one is replaced by the next writer and
+    /// named by a restore, never read as a start.
     pub fn open_turn(
         &self,
         workspace: &Path,
@@ -1354,6 +1419,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run once by the next `capture` on this thread, between its unlocked
+    /// read and its locked merge, so a test can change the manifest there.
+    static CAPTURE_SEAM: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Where checkpoint refs live in a repository; each install has its own
@@ -2201,5 +2274,207 @@ mod tests {
         store.open_turn(&workspace, &thread, &turn).unwrap();
         assert!(store.turn_opened_at(&thread, &turn).is_none());
         assert_eq!(store.entries(&thread, &turn).len(), 1);
+    }
+
+    fn fixture_repo(dir: &Path) -> PathBuf {
+        let repo = dir.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.email", "t@example.invalid"]);
+        git(&repo, &["config", "user.name", "rein test"]);
+        fs::write(repo.join("tracked.txt"), "tracked\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "fixture"]);
+        repo
+    }
+
+    #[test]
+    fn a_removed_turns_own_ref_goes_even_after_the_install_id_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = fixture_repo(dir.path());
+        let data = dir.path().join("data");
+        let old = SnapshotStore::new(&data).unwrap();
+        let thread = ThreadId::new("th_1");
+        let first = crate::worktrees::git::checkpoint_commit(&repo)
+            .unwrap()
+            .unwrap();
+        // Recorded in name order, so turn 3 is the newest.
+        for turn in ["turn_1", "turn_2", "turn_3"] {
+            old.record_checkpoint(
+                &repo,
+                &thread,
+                &TurnId::new(turn),
+                &first.tree,
+                &first.ignored,
+            )
+            .unwrap();
+        }
+        // Turn 2's ref was moved to another tree since its manifest named it.
+        fs::write(repo.join("tracked.txt"), "changed\n").unwrap();
+        let other = crate::worktrees::git::checkpoint_commit(&repo)
+            .unwrap()
+            .unwrap();
+        assert_ne!(other.tree, first.tree);
+        let old_prefix = old.refs_prefix();
+        git(
+            &repo,
+            &[
+                "update-ref",
+                &format!("{old_prefix}th_1/turn_2"),
+                &other.tree,
+            ],
+        );
+
+        // The id file is lost: the data directory gets a new id.
+        fs::remove_file(data.join(INSTALL_ID_FILE)).unwrap();
+        let store = SnapshotStore::new(&data).unwrap();
+        assert_ne!(store.refs_prefix(), old_prefix);
+        let report = store.prune(
+            SystemTime::now(),
+            Retention {
+                turns_per_thread: 1,
+                ..Retention::default()
+            },
+        );
+        assert_eq!(report.turns, 2);
+        assert_eq!(report.refs, 1);
+        // Turn 1's ref went with its turn; turn 2's, naming another tree, and
+        // kept turn 3's stay.
+        assert_eq!(
+            git(
+                &repo,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname) %(objectname)",
+                    "refs/rein/"
+                ]
+            ),
+            format!(
+                "{old_prefix}th_1/turn_2 {}\n{old_prefix}th_1/turn_3 {}",
+                other.tree, first.tree
+            )
+        );
+        assert!(store.checkpoint(&thread, &TurnId::new("turn_3")).is_some());
+    }
+
+    /// Runs `seam` inside the next capture on this thread, between its
+    /// unlocked read and its locked merge.
+    fn at_capture_seam(seam: impl FnOnce() + 'static) {
+        CAPTURE_SEAM.with(|slot| *slot.borrow_mut() = Some(Box::new(seam)));
+    }
+
+    #[test]
+    fn a_checkpoint_replaced_mid_capture_drops_the_base_read_against_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = fixture_repo(dir.path()).canonicalize().unwrap();
+        fs::write(repo.join("other.txt"), "other\n").unwrap();
+        let store = SnapshotStore::new(&dir.path().join("data")).unwrap();
+        let thread = ThreadId::new("th_1");
+        let checkpoint = crate::worktrees::git::checkpoint_commit(&repo)
+            .unwrap()
+            .unwrap();
+        // Read against a checkpoint, an entry takes its base.
+        let control = TurnId::new("turn_0");
+        store
+            .record_checkpoint(
+                &repo,
+                &thread,
+                &control,
+                &checkpoint.tree,
+                &checkpoint.ignored,
+            )
+            .unwrap();
+        store
+            .capture(&repo, &thread, &control, &["tracked.txt".into()])
+            .unwrap();
+        assert!(
+            store
+                .entry(&thread, &control, "tracked.txt")
+                .unwrap()
+                .authoritative
+        );
+
+        let turn = TurnId::new("turn_1");
+        store
+            .record_checkpoint(&repo, &thread, &turn, &checkpoint.tree, &checkpoint.ignored)
+            .unwrap();
+        {
+            let (store, repo, thread, turn) =
+                (store.clone(), repo.clone(), thread.clone(), turn.clone());
+            at_capture_seam(move || {
+                fs::write(repo.join("other.txt"), "changed\n").unwrap();
+                let replaced = crate::worktrees::git::checkpoint_commit(&repo)
+                    .unwrap()
+                    .unwrap();
+                store
+                    .record_checkpoint(&repo, &thread, &turn, &replaced.tree, &replaced.ignored)
+                    .unwrap();
+            });
+        }
+        assert_eq!(
+            store
+                .capture(&repo, &thread, &turn, &["tracked.txt".into()])
+                .unwrap(),
+            1
+        );
+        let entry = store.entry(&thread, &turn, "tracked.txt").unwrap();
+        assert!(!entry.authoritative, "a base from the replaced checkpoint");
+        assert_eq!(
+            store.read_blob(entry.blob.as_deref().unwrap()).unwrap(),
+            b"tracked\n"
+        );
+    }
+
+    #[test]
+    fn a_turn_start_changed_mid_capture_drops_the_pre_turn_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("ws")).unwrap();
+        let workspace = dir.path().join("ws").canonicalize().unwrap();
+        let old = SystemTime::now() - std::time::Duration::from_secs(3600);
+        for name in ["a.txt", "b.txt"] {
+            let path = workspace.join(name);
+            fs::write(&path, "before").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        let store = SnapshotStore::new(&dir.path().join("data")).unwrap();
+        let thread = ThreadId::new("th_1");
+        // Against an unchanged start, a file older than it is pre-turn.
+        let control = TurnId::new("turn_0");
+        store.open_turn(&workspace, &thread, &control).unwrap();
+        store
+            .capture(&workspace, &thread, &control, &["a.txt".into()])
+            .unwrap();
+        assert!(store.entry(&thread, &control, "a.txt").unwrap().pre_turn);
+
+        let turn = TurnId::new("turn_1");
+        store.open_turn(&workspace, &thread, &turn).unwrap();
+        let started = store.turn_opened_at(&thread, &turn).unwrap();
+        {
+            let (store, workspace, thread, turn) = (
+                store.clone(),
+                workspace.clone(),
+                thread.clone(),
+                turn.clone(),
+            );
+            // The turn's record is pruned and the turn opened again.
+            at_capture_seam(move || {
+                let manifest = store.manifest_path(&thread, &turn).unwrap();
+                fs::remove_file(&manifest).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                store.open_turn(&workspace, &thread, &turn).unwrap();
+            });
+        }
+        store
+            .capture(&workspace, &thread, &turn, &["b.txt".into()])
+            .unwrap();
+        assert_ne!(store.turn_opened_at(&thread, &turn), Some(started));
+        let entry = store.entry(&thread, &turn, "b.txt").unwrap();
+        assert!(!entry.pre_turn, "a pre-turn claim against the old start");
+        assert!(entry.blob.is_some());
     }
 }
