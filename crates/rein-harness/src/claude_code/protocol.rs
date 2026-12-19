@@ -179,6 +179,8 @@ pub struct ControlReply {
     pub request_id: String,
     /// `None` when the CLI applied the request, else its own refusal message.
     pub error: Option<String>,
+    /// The body a success carried (`response.response`), when it had one.
+    pub body: Option<Value>,
 }
 
 /// Parses one stdout line as a `control_response`, when it is one.
@@ -220,9 +222,14 @@ pub fn parse_control_response(line: &str) -> Option<ControlReply> {
     } else {
         None
     };
+    let body = response
+        .get("response")
+        .filter(|_| error.is_none())
+        .cloned();
     Some(ControlReply {
         request_id: request_id.to_string(),
         error,
+        body,
     })
 }
 

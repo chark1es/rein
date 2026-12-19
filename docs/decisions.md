@@ -16016,6 +16016,75 @@ every resolved thread as open.
 - A required check that is configured but never runs keeps the PR pending, as it does on the forge.
 - One extra GitHub request per checks read, only when a cancelled check run is present.
 
+## ADR-228: A session lives as long as the work inside it, and a limit after Stop does not resume
+
+**Status:** Accepted
+
+Claude Code runs background agents, background commands, Monitors and its scheduled jobs
+(`CronCreate`, `/loop`) inside its own process. Three paths ended that process, or restarted the
+thread's work, without regard to them (t3code #14726, #19341, #24634, #50903):
+
+- **An effort change ended the process.** Effort was only the launch flag `--effort`, so changing it
+  on an idle thread called `detach_stale_session` at once, which checked only that no turn was
+  claimed. A background agent the thread was Waiting on died silently, its result never came, and
+  the next turn resumed a conversation that still expected it.
+- **A limit after Stop armed auto-resume.** A usage-limit report can be on its way when the person
+  presses Stop. It landed after the Stop, and `apply_limit_hit` armed the schedule anyway, so the
+  stopped thread restarted its work at the reset.
+- **Scheduled jobs died with idle sessions.** The idle reaper (ADR-123) and a settle kept a session
+  for background tasks and `ScheduleWakeup`, not for cron jobs, so a `/loop` stopped ten minutes
+  after its turn, silently.
+
+Decisions:
+
+- **Effort is applied in place.** `ClaudeCodeSession::set_reasoning_effort` sends the
+  `apply_flag_settings` control request with `settings.effortLevel` (checked against Claude Code
+  2.1.353), and Claude's `switch_effort` is now true. The CLI answers `success` even for a value it
+  ignores (2.1.353 does so for an effort it does not know), so the change counts as applied only once
+  `get_settings` reports it in `applied.effort`. A refusal, no answer, a CLI without the request or
+  without an `applied` block, or a different reported effort is `Deferred`, and the next session
+  applies it as before. Clearing an effort is not sent in place: on 2.1.353 `effortLevel: null`
+  sets the live process to `medium`, which need not be what a session started without `--effort`
+  runs, so clearing takes a fresh session.
+- **A change that needs a new session waits for waited work.** `stale_session` keeps a session
+  whose settings differ while it runs work the thread is Waiting on (`runs_waited_work`: a
+  background agent, a task the agent marked, a harness wake-up), exactly the set the person sees as
+  Waiting and can release with Stop. The person's own Send is then refused with T3 Code's advice
+  (wait, or press Stop, then send again) rather than run on a setting they did not pick; an
+  automatic send runs on the session as it is. A plain background command or Monitor does not count:
+  it is as often a dev server, is not shown as a wait, and nothing would tell the person what to
+  wait for. Two cases still replace the session, because keeping it is unsafe: a revoked tool token,
+  and a capped turn whose session is more permissive than its cap.
+- **Stop is unchanged.** Stop on a Waiting thread still releases the hold (ADR-078) and does not end
+  the work itself: the background work runs until the session ends. Making Stop also end the work
+  (Claude's `stop_task` for each task, or ending the session) was considered and declined, since a
+  Stop pressed only to stop waiting would then kill a long build or agent.
+- **A limit after Stop records, but does not arm.** `apply_limit_hit` treats a limit as one that
+  follows Stop when the active turn's dispatch is being stopped, or when no turn is active and the
+  last turn the person stopped is the latest (`stopped_since_turn`, set at settlement, cleared when
+  a turn begins). It records the limit and publishes `auto_resume: false`; Resume at reset still
+  works.
+- **Cron jobs hold the session, bounded.** rein drives the bare CLI, which has no Stop hook to report
+  `session_crons`, so the background tracker reads the calls: a `CronCreate` result adds a job
+  (keyed by the id Claude returns), a `CronDelete` result removes it, a one-time job is spent when
+  Claude starts a turn within two minutes of its time or two minutes after it. A `durable: true`
+  job is persisted to `.claude/scheduled_tasks.json` and outlives the process, so it is not
+  tracked. The jobs travel on `HarnessEvent::BackgroundWork.crons` and make `holds_session` true
+  for at most `CRON_HOLD_CEILING` (24 hours) after the newest job. That ceiling only bounds the
+  hold itself: a loop that fires more often than the idle timeout keeps the session alive through
+  its own turns, as before this change, and for those Claude's own expiry of recurring jobs is
+  the real bound. They are not waits: the thread does not read as Waiting, and Stop keeps their
+  hold. Context-full recovery ignores them (`holds_session_for_work`): a full context cannot run
+  them either, and the person cannot ask the agent to cancel them. When a session that kept jobs
+  leaves the slot for any reason, the record's next append says in the thread how many stopped;
+  only the idle reaper and a settle say the 24 hours were why.
+
+Consequences: an effort change no longer costs a background agent on a current CLI; an older CLI
+or a cleared effort makes the person wait for, or Stop, the work first. A cron job read only from
+the stream can be over-held (a recurring job the CLI expired, a job id the result did not name),
+which the ceiling bounds, or missed when a frame is not seen; registering a Stop hook through
+`initialize` to read `session_crons` exactly is a follow-up.
+
 ## ADR-230: A pairing link opened from outside the app only offers a computer
 
 **Status:** Accepted. Amends ADR-083 (links landed on Add a computer but a direct link was taken
