@@ -59,6 +59,16 @@ const MAX_CONTEXT_BYTES: usize = 128 * 1024;
 /// How often the supervisor refreshes wall-clock counters.
 const DEFAULT_TICK: Duration = Duration::from_millis(500);
 
+/// How long a subagent restored running after a restart waits for rein to
+/// continue its child's cut-short turn (ADR-225) before it ends failed. The
+/// continuation is sent once the daemon is serving, and a harness session can
+/// take a while to start.
+const RESTART_CONTINUE_GRACE: Duration = Duration::from_secs(180);
+
+/// Why a subagent restored after a restart ended failed.
+const RESTARTED_NOT_CONTINUED: &str =
+    "the daemon restarted while the subagent was running; the child thread kept its transcript";
+
 /// Supervisor policy.
 #[derive(Clone, Debug)]
 pub struct SubagentOptions {
@@ -278,6 +288,13 @@ struct Record {
     /// The child thread's last journal sequence before the current run,
     /// when a follow-up began it: the run's answer and usage come after it.
     run_from: Option<u64>,
+    /// The run ended and the parent agent has not had its result: the parent
+    /// is told once it is idle (ADR-225), unless it reads the result first.
+    wake_owed: bool,
+    /// Restored running after a restart whose cut-short child turn rein
+    /// continues (ADR-225): the continuation must start by then, or the
+    /// record ends failed. Never stored: a second restart decides again.
+    continuing_until: Option<Instant>,
 }
 
 impl Record {
@@ -312,6 +329,7 @@ impl Record {
             token_base: self.token_base,
             run_since_ms: self.run_since,
             run_from_seq: self.run_from,
+            wake_owed: self.wake_owed,
         }
     }
 }
@@ -650,6 +668,26 @@ impl SubagentManager {
             .ok_or_else(|| Self::not_found(subagent_id))
     }
 
+    /// The parent agent read a finished child's result with its own
+    /// session's `get_subagent_result`: it has it, so it is not woken for it
+    /// (ADR-225). A call its turn's Stop cancelled is dropped by the hub
+    /// before it answers (ADR-224), so it never gets here.
+    pub async fn note_result_read(&self, subagent_id: &SubagentId) {
+        let changed = {
+            let mut records = self.inner.records.lock().await;
+            match records.get_mut(subagent_id.as_str()) {
+                Some(record) if record.wake_owed && record.view.is_terminal() => {
+                    record.wake_owed = false;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.inner.persist_id(subagent_id.as_str()).await;
+        }
+    }
+
     fn not_found(subagent_id: &SubagentId) -> SubagentError {
         SubagentError::NotFound(format!("subagent {subagent_id} does not exist"))
     }
@@ -876,6 +914,8 @@ impl Inner {
                 run_grant: None,
                 sent_family: None,
                 run_from: stored.run_from_seq,
+                wake_owed: stored.wake_owed,
+                continuing_until: None,
             };
             if let Some(remote) = record.view.remote.as_mut() {
                 // A child on another computer kept running there while this
@@ -905,10 +945,34 @@ impl Inner {
                         .is_some_and(|summary| summary.agent_state == AgentState::Scheduled),
                     None => false,
                 };
+                // The turn the restart cut short, when the child thread has
+                // one, and whether rein continues it on its own (ADR-117).
+                let continuation = match record.view.child_thread_id.as_ref() {
+                    Some(child) if !peer && !scheduled => {
+                        self.threads.restart_continuation(child).await
+                    }
+                    _ => None,
+                };
                 if scheduled {
                     record.view.state = SubagentState::Scheduled;
                     record.view.agent_state = AgentState::Scheduled;
+                } else if continuation.as_ref().is_some_and(|(_, continues)| *continues) {
+                    // rein continues the child's turn (an update restarted
+                    // the daemon, say): the run goes on through it, and its
+                    // end reaches the parent as usual (ADR-225).
+                    record.view.state = SubagentState::Running;
+                    record.view.agent_state = AgentState::Queued;
+                    record.view.progress.current = Some("continuing after a restart".into());
+                    record.continuing_until = Some(now + RESTART_CONTINUE_GRACE);
                 } else {
+                    // Not continued: nothing may continue it later behind
+                    // the failed record's back either.
+                    if let (Some(child), Some((turn, _))) =
+                        (record.view.child_thread_id.as_ref(), continuation.as_ref())
+                        && let Err(error) = self.threads.drop_restart_mark(child, turn).await
+                    {
+                        tracing::warn!(%error, "could not drop a failed child's restart mark");
+                    }
                     let child = record.view.child_thread_id.clone();
                     let mut result = self.collect_result(child.as_ref(), record.run_from).await;
                     result.error = Some(match &record.origin {
@@ -918,9 +982,7 @@ impl Inner {
                              so follow it up from {} to carry on",
                             origin.machine_name, origin.machine_name
                         ),
-                        None => "the daemon restarted while the subagent was running; the child \
-                                 thread kept its transcript"
-                            .into(),
+                        None => RESTARTED_NOT_CONTINUED.into(),
                     });
                     if peer && let Some(child) = &child {
                         // A usage limit may have armed a resume for it, or
@@ -1178,6 +1240,8 @@ impl Inner {
                     run_grant: None,
                     sent_family: None,
                     run_from: None,
+                    wake_owed: false,
+                    continuing_until: None,
                 },
             );
         }
@@ -1411,7 +1475,11 @@ impl Inner {
                     if record.view.is_terminal() {
                         return;
                     }
-                    record.turns_started = record.turns_started.saturating_add(1);
+                    // A restart's continuation is the cut-short turn going
+                    // on, already counted when it began (ADR-225).
+                    if record.continuing_until.take().is_none() {
+                        record.turns_started = record.turns_started.saturating_add(1);
+                    }
                     record.view.progress.turns_started = record.turns_started;
                     record.view.state = SubagentState::Running;
                     record.view.agent_state = AgentState::Thinking;
@@ -1741,6 +1809,116 @@ impl Inner {
         for (id, reason) in exceeded {
             self.exceed(&id, reason).await;
         }
+        self.expire_continuations(now).await;
+        self.deliver_wakes().await;
+    }
+
+    /// Ends failed each subagent restored running whose child's continuation
+    /// never started within [`RESTART_CONTINUE_GRACE`] (ADR-225): its harness
+    /// could not resume, or the continuation could not be sent.
+    async fn expire_continuations(&self, now: Instant) {
+        let expired: Vec<String> = {
+            let mut records = self.records.lock().await;
+            records
+                .iter_mut()
+                .filter(|(_, record)| {
+                    !record.view.is_terminal()
+                        && record.continuing_until.is_some_and(|until| now >= until)
+                })
+                .map(|(id, record)| {
+                    record.continuing_until = None;
+                    record.last_error = Some(RESTARTED_NOT_CONTINUED.into());
+                    id.clone()
+                })
+                .collect()
+        };
+        for id in expired {
+            self.finalize(&id, TurnStatus::Failed).await;
+        }
+    }
+
+    /// Tells each idle parent about its children that finished since it last
+    /// heard (ADR-225, as T3 Code wakes a parent for a delegated result).
+    ///
+    /// A parent whose turn is running is left alone: it may still read the
+    /// result itself with `get_subagent_result`, which settles the debt, and
+    /// it is told on a tick after its turn ends otherwise. Every child that
+    /// finished by then goes into one message, so a batch is one parent turn.
+    async fn deliver_wakes(&self) {
+        // A wake is due a moment after the child ended: a parent polling
+        // `get_subagent_result` right then reads it first, and children that
+        // end together share one message.
+        let due = Utc::now() - chrono::Duration::from_std(WAKE_SETTLE).unwrap_or_default();
+        let parents: std::collections::BTreeSet<ThreadId> = {
+            let records = self.records.lock().await;
+            records
+                .values()
+                .filter(|record| {
+                    record.wake_owed && record.view.finished_at.is_none_or(|at| at <= due)
+                })
+                .map(|record| record.view.parent_thread_id.clone())
+                .collect()
+        };
+        for parent in parents {
+            self.wake_parent(&parent).await;
+        }
+    }
+
+    /// Sends `parent` one message naming every child it is owed, when it is
+    /// idle. A parent that is gone, settled, or itself a subagent whose run
+    /// is over drops the debt instead: nobody would act on the result there.
+    async fn wake_parent(&self, parent: &ThreadId) {
+        let summary = self.threads.thread_summary(parent).await;
+        let over = match &summary {
+            None => true,
+            Some(summary) => summary.tab == rein_protocol::ThreadTab::Settled,
+        } || self.run_is_over(parent).await;
+        if !over && self.threads.thread_is_busy(parent).await {
+            return;
+        }
+        let owed: Vec<SubagentView> = {
+            let mut records = self.records.lock().await;
+            let mut owed: Vec<SubagentView> = records
+                .values_mut()
+                .filter(|record| record.wake_owed && &record.view.parent_thread_id == parent)
+                .map(|record| {
+                    record.wake_owed = false;
+                    record.view.clone()
+                })
+                .collect();
+            owed.sort_by_key(|view| view.finished_at);
+            owed
+        };
+        if owed.is_empty() {
+            return;
+        }
+        for view in &owed {
+            self.persist_id(view.subagent_id.as_str()).await;
+        }
+        if over {
+            return;
+        }
+        if let Err(error) = self
+            .threads
+            .send_automatic_message(parent, wake_message(&owed), Vec::new(), None, None)
+            .await
+        {
+            // The finish rows are on the parent's thread already; a parent
+            // that cannot take a message now is not retried on every tick.
+            tracing::warn!(%error, %parent, "could not tell a parent its subagents finished");
+        }
+    }
+
+    /// Whether `thread` is a local subagent child whose own run has ended: its
+    /// parent already has its answer, so a turn started there now would
+    /// answer nobody.
+    async fn run_is_over(&self, thread: &ThreadId) -> bool {
+        let records = self.records.lock().await;
+        records.values().any(|record| {
+            record.view.child_thread_id.as_ref() == Some(thread)
+                && record.view.remote.is_none()
+                && record.view.is_terminal()
+        })
     }
 
     /// Folds a terminal turn into a result and cleans up the workspace.
@@ -1837,6 +2015,9 @@ impl Inner {
             };
             record.finalizing = false;
             record.view.state = state;
+            // Set with the terminal state, under the same lock a result read
+            // clears it under, so a read and the wake never both deliver.
+            record.wake_owed = record.origin.is_none() && owes_wake(state);
             record.view.result = Some(result);
             record.view.finished_at = Some(Utc::now());
             record.view.progress.current = None;
@@ -2112,6 +2293,74 @@ fn compose_prompt(
             Ok(prompt)
         }
     }
+}
+
+/// Whether a run that ended as `state` is news its parent agent should hear.
+/// A stop is not: the parent asked for it, or the person did on purpose.
+fn owes_wake(state: SubagentState) -> bool {
+    matches!(
+        state,
+        SubagentState::Completed | SubagentState::Failed | SubagentState::BudgetExceeded
+    )
+}
+
+/// How long after a child ends its parent's wake is due (ADR-225).
+const WAKE_SETTLE: Duration = Duration::from_secs(2);
+
+/// How much result text one wake message carries inline, across children.
+const WAKE_INLINE_BYTES: usize = 16_000;
+
+/// The message that wakes a parent for its finished children: each child's
+/// answer inline while it fits, otherwise where to read it (as T3 Code words
+/// its delegated-completion wake).
+fn wake_message(views: &[SubagentView]) -> String {
+    let mut remaining = WAKE_INLINE_BYTES;
+    let head = match views.len() {
+        1 => "[rein] A subagent you started finished while this thread was idle.".to_owned(),
+        count => format!("[rein] {count} subagents you started finished while this thread was idle."),
+    };
+    let mut parts = vec![head];
+    for view in views {
+        let task = view.task.lines().next().unwrap_or("").trim();
+        let task: String = if task.chars().count() > 80 {
+            format!("{}…", task.chars().take(80).collect::<String>())
+        } else {
+            task.to_owned()
+        };
+        let state = match view.state {
+            SubagentState::Completed => "completed",
+            SubagentState::BudgetExceeded => "over budget",
+            _ => "failed",
+        };
+        let thread = view
+            .child_thread_id
+            .as_ref()
+            .map(|child| format!(" in child thread {child}"))
+            .unwrap_or_default();
+        let label = format!("Subagent {} ({task}){thread} [{state}]", view.subagent_id);
+        let result = view.result.as_ref();
+        let detail = match result.and_then(|result| result.error.as_deref()) {
+            Some(error) if view.state != SubagentState::Completed => Some(error),
+            _ => result
+                .map(|result| result.text.trim())
+                .filter(|text| !text.is_empty()),
+        };
+        let inline = detail
+            .map(|detail| format!("{label}:\n{detail}"))
+            .filter(|inline| inline.len() <= remaining);
+        match inline {
+            Some(inline) => {
+                remaining -= inline.len();
+                parts.push(inline);
+            }
+            None if detail.is_none() => parts.push(format!("{label}, with no text result.")),
+            None => parts.push(format!(
+                "{label}. Call get_subagent_result with subagent_id {} to read its result.",
+                view.subagent_id
+            )),
+        }
+    }
+    parts.join("\n\n")
 }
 
 fn short_id(id: &str) -> String {
@@ -2490,5 +2739,151 @@ mod tests {
         assert!(prompt.contains("Fix it"));
         assert!(prompt.contains("the build fails"));
         assert!(compose_prompt("Task", &SubagentContext::None, "/tmp").is_ok());
+    }
+
+    fn finished(id: &str, state: SubagentState, text: &str, error: Option<&str>) -> SubagentView {
+        SubagentView {
+            subagent_id: SubagentId::new(id),
+            parent_thread_id: ThreadId::new("th_parent"),
+            child_thread_id: Some(ThreadId::new(format!("th_{id}"))),
+            task: "Review the diff\nand more".into(),
+            harness: HarnessKind::Codex,
+            host: rein_protocol::HostId::new("host_local"),
+            model: "m".into(),
+            isolation: rein_protocol::SubagentIsolation::Shared,
+            workspace_path: "/tmp".into(),
+            branch: None,
+            depth: 1,
+            state,
+            agent_state: AgentState::Done,
+            progress: Default::default(),
+            budget: Default::default(),
+            context: Default::default(),
+            credential: rein_protocol::SubagentCredential {
+                label: "parent".into(),
+                shared_with_parent: true,
+            },
+            created_at: Utc::now(),
+            started_at: None,
+            finished_at: Some(Utc::now()),
+            result: Some(SubagentResult {
+                text: text.into(),
+                error: error.map(str::to_owned),
+                ..SubagentResult::default()
+            }),
+            remote: None,
+            nested: None,
+        }
+    }
+
+    #[test]
+    fn a_wake_names_each_child_and_inlines_what_fits() {
+        let one = wake_message(&[finished("sa_1", SubagentState::Completed, "all green", None)]);
+        assert!(one.starts_with("[rein] A subagent you started finished"), "{one}");
+        assert!(one.contains("Subagent sa_1 (Review the diff) in child thread th_sa_1 [completed]:\nall green"), "{one}");
+
+        let long = "x".repeat(WAKE_INLINE_BYTES);
+        let two = wake_message(&[
+            finished("sa_1", SubagentState::Failed, "", Some("the build failed")),
+            finished("sa_2", SubagentState::Completed, &long, None),
+        ]);
+        assert!(two.starts_with("[rein] 2 subagents"), "{two}");
+        assert!(two.contains("[failed]:\nthe build failed"), "{two}");
+        assert!(
+            two.contains("Call get_subagent_result with subagent_id sa_2"),
+            "a result too long to inline says where to read it"
+        );
+        assert!(two.len() < WAKE_INLINE_BYTES, "{} bytes", two.len());
+        // A stop is never news for the parent.
+        assert!(!owes_wake(SubagentState::Cancelled));
+        assert!(owes_wake(SubagentState::BudgetExceeded));
+    }
+
+    #[tokio::test]
+    async fn a_restored_run_whose_continuation_never_starts_ends_failed() {
+        use rein_harness::FakeHarness;
+        let data = tempfile::tempdir().expect("data");
+        let mut catalog = crate::harnesses::StaticHarnessCatalog::new();
+        catalog.register(Arc::new(FakeHarness::new().with_kind(HarnessKind::Codex)));
+        let catalog: Arc<dyn HarnessCatalog> = Arc::new(catalog);
+        let threads = Arc::new(
+            ThreadManager::open(
+                Arc::new(
+                    crate::journal::SqliteJournal::in_memory()
+                        .await
+                        .expect("journal"),
+                ),
+                Arc::clone(&catalog),
+                rein_protocol::HostId::new("host_local"),
+                crate::threads::ThreadManagerOptions::default(),
+                None,
+            )
+            .await
+            .expect("threads"),
+        );
+        let subagents = SubagentManager::in_memory(
+            threads,
+            catalog,
+            data.path().to_path_buf(),
+            SubagentOptions::default(),
+        )
+        .await
+        .expect("subagents");
+        let mut view = finished("sa_1", SubagentState::Running, "", None);
+        view.agent_state = AgentState::Queued;
+        view.result = None;
+        view.finished_at = None;
+        let now = Instant::now();
+        let record = Record {
+            view,
+            created: now,
+            turns_started: 1,
+            turns_completed: 0,
+            cancel_requested: false,
+            budget_error: None,
+            last_error: None,
+            finalizing: false,
+            repo: None,
+            worktree: None,
+            paused: Duration::ZERO,
+            paused_since: None,
+            origin: None,
+            stop_owed: false,
+            token_base: 0,
+            run_since: None,
+            run_grant: None,
+            sent_family: None,
+            run_from: None,
+            wake_owed: false,
+            continuing_until: Some(now + Duration::from_secs(60)),
+        };
+        subagents
+            .inner
+            .records
+            .lock()
+            .await
+            .insert("sa_1".into(), record);
+        subagents.inner.tick().await;
+        let id = SubagentId::new("sa_1");
+        assert_eq!(
+            subagents.get(&id).await.expect("view").state,
+            SubagentState::Running,
+            "inside the grace it still waits for the continuation"
+        );
+        subagents
+            .inner
+            .records
+            .lock()
+            .await
+            .get_mut("sa_1")
+            .expect("record")
+            .continuing_until = Some(now);
+        subagents.inner.tick().await;
+        let view = subagents.get(&id).await.expect("view");
+        assert_eq!(view.state, SubagentState::Failed);
+        assert_eq!(
+            view.result.and_then(|result| result.error).as_deref(),
+            Some(RESTARTED_NOT_CONTINUED)
+        );
     }
 }

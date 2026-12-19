@@ -54,6 +54,11 @@ pub struct StoredRecord {
     /// follow-up): the run's answer and usage are read after it.
     #[serde(default)]
     pub run_from_seq: Option<u64>,
+    /// The run ended and its parent agent has not had the result yet: the
+    /// parent is told once it is idle (ADR-225). Older rows read `false`, so
+    /// an upgrade never wakes a parent for a result from before it.
+    #[serde(default)]
+    pub wake_owed: bool,
 }
 
 impl StoredRecord {
@@ -228,6 +233,7 @@ mod tests {
                 token_base: 0,
                 run_since_ms: None,
                 run_from_seq: None,
+                wake_owed: false,
             })
             .await
             .expect("upsert");
