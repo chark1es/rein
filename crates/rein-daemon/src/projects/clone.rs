@@ -177,7 +177,7 @@ pub async fn run(
     mut on_tick: impl FnMut(Tick),
 ) -> Result<(), CloneFailure> {
     let target_text = target.display().to_string();
-    let mut command = Command::new("git");
+    let mut command = Command::new(crate::worktrees::git::program());
     command
         .args(["clone", "--progress", "--", url, &target_text])
         .current_dir(parent)

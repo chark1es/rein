@@ -36,11 +36,22 @@ fn memory() -> io::Result<MEMORYSTATUSEX> {
     Ok(status)
 }
 
-pub(super) fn capacity() -> io::Result<Limits> {
+/// The machine at startup: a CPU count that cannot be read is one.
+pub(super) fn initial_capacity() -> io::Result<Limits> {
     let status = memory()?;
     Ok(Limits {
         cpu: std::thread::available_parallelism().map_or(1, usize::from) as u64 * 1000,
         bytes: status.ullTotalPhys.min(status.ullTotalPageFile),
+    })
+}
+
+/// The machine's memory and CPUs, or an error when any of it could not be
+/// read; a live budget then keeps what it has instead of shrinking to a guess.
+pub(super) fn capacity() -> io::Result<Limits> {
+    let cpus = std::thread::available_parallelism()?;
+    Ok(Limits {
+        cpu: usize::from(cpus) as u64 * 1000,
+        ..initial_capacity()?
     })
 }
 
@@ -90,22 +101,27 @@ fn query<T: Default>(job: &Job, class: JOBOBJECTINFOCLASS) -> Option<T> {
 
 const MEMORY_LIMIT: &str = "Windows denied a workload memory allocation. Reduce parallelism or close other workloads and retry";
 
+/// Sets a job's memory and CPU limits, on a new job or a live one.
+fn limit(job: &Job, limits: Limits, parent: Limits) -> io::Result<()> {
+    let mut memory = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    memory.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_JOB_MEMORY;
+    memory.JobMemoryLimit = limits.bytes.try_into().unwrap_or(usize::MAX);
+    set(job, JobObjectExtendedLimitInformation, &memory)?;
+    // Nested CpuRate is relative to the capped parent, in 1/100 percent.
+    let cpu = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+        ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+        Anonymous: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 {
+            CpuRate: (limits.cpu * 10000 / parent.cpu) as u32,
+        },
+    };
+    set(job, JobObjectCpuRateControlInformation, &cpu)
+}
+
 impl Group {
     fn limited(limits: Limits, parent: Limits) -> io::Result<Self> {
         let job = Job::new(true).ok_or_else(io::Error::last_os_error)?;
-        let mut memory = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        memory.BasicLimitInformation.LimitFlags =
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_JOB_MEMORY;
-        memory.JobMemoryLimit = limits.bytes.try_into().unwrap_or(usize::MAX);
-        set(&job, JobObjectExtendedLimitInformation, &memory)?;
-        // Nested CpuRate is relative to the capped parent, in 1/100 percent.
-        let cpu = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
-            ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
-            Anonymous: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 {
-                CpuRate: (limits.cpu * 10000 / parent.cpu) as u32,
-            },
-        };
-        set(&job, JobObjectCpuRateControlInformation, &cpu)?;
+        limit(&job, limits, parent)?;
         // SAFETY: INVALID_HANDLE_VALUE creates a standalone port, owned here.
         let handle = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1) };
         if handle.is_null() {
@@ -139,6 +155,10 @@ impl Group {
     }
     pub(super) fn family(&self, budget: Budget) -> io::Result<Self> {
         Self::limited(budget.family, budget.device)
+    }
+    /// Rewrites a device or family job's limits after the machine changed.
+    pub(super) fn set_limits(&self, limits: Limits, parent: Limits) -> io::Result<()> {
+        limit(&self.job, limits, parent)
     }
     pub(super) fn leaf(&self) -> io::Result<Self> {
         Ok(Self {
@@ -582,9 +602,9 @@ mod tests {
         );
         let page = info.PageSize as u64;
         for (group, limits, rate) in [
-            (&d.group, d.budget.device, 8000),
+            (&d.group, d.budget().device, 8000),
             // The child job's rate is relative to the 80% parent.
-            (&one.family.group, d.budget.family, 6250),
+            (&one.family.group, d.budget().family, 6250),
         ] {
             let memory: JOBOBJECT_EXTENDED_LIMIT_INFORMATION =
                 query(&group.job, JobObjectExtendedLimitInformation).unwrap();
