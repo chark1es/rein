@@ -21613,17 +21613,11 @@ impl Inner {
                     record.linked_worktree,
                 )
             };
-            let opened = {
-                let (store, workspace, thread, turn) = (
-                    Arc::clone(&store),
-                    workspace.clone(),
-                    thread.clone(),
-                    dispatch.turn_id.clone(),
-                );
-                tokio::task::spawn_blocking(move || store.open_turn(&workspace, &thread, &turn))
-                    .await
-            };
-            if let Ok(Err(error)) = opened {
+            // Inline, not on the blocking pool: it is a few small syscalls,
+            // and a yield here, on every turn, lets a session that reports
+            // before its prompt is written (a limit on start) be handled
+            // before the claim below, which leaves the turn unsettled.
+            if let Err(error) = store.open_turn(&workspace, &thread, &dispatch.turn_id) {
                 tracing::debug!(%error, "could not open the turn's snapshot manifest");
             }
             let checkpoint = (linked && self.file_rewind.load(std::sync::atomic::Ordering::SeqCst))
