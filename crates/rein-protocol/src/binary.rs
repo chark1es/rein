@@ -10,7 +10,7 @@
 //! 3       1     kind        BinaryKind (1 = pty_output, 2 = pty_snapshot,
 //!                           3 = pty_input, 4 = blob_chunk, 5 = ack,
 //!                           6 = resize, 7 = tunnel_data,
-//!                           8 = tunnel_ack)
+//!                           8 = tunnel_ack, 9 = device_frame, 10 = pty_snapshot_part)
 //! 4       4     stream_id   u32
 //! 8       8     seq         u64, per-stream monotonic
 //! 16      ...   payload     rest of the message
@@ -30,6 +30,10 @@ use thiserror::Error;
 
 /// Length of every binary frame header.
 pub const BINARY_HEADER_LEN: usize = 16;
+
+/// Bytes before the data in a [`BinaryKind::PtySnapshotPart`] payload: the
+/// slice's offset and the snapshot's total size, both little-endian u32.
+pub const SNAPSHOT_PART_HEADER_LEN: usize = 8;
 
 /// Magic bytes at the start of a binary frame.
 pub const BINARY_MAGIC: [u8; 2] = *b"H4";
@@ -149,6 +153,11 @@ pub enum BinaryKind {
     /// One JPEG still of a watched device's screen, daemon to client
     /// (ADR-153); `seq` counts the stills on that stream.
     DeviceFrame = 9,
+    /// One ordered slice of a snapshot at this sequence, sent only to a viewer
+    /// that attached with `snapshot_parts` (ADR-192). The payload starts with
+    /// the slice's byte offset and the snapshot's total size as little-endian
+    /// u32s ([`SNAPSHOT_PART_HEADER_LEN`] bytes), then the slice.
+    PtySnapshotPart = 10,
 }
 
 impl BinaryKind {
@@ -164,6 +173,7 @@ impl BinaryKind {
             7 => Some(Self::TunnelData),
             8 => Some(Self::TunnelAck),
             9 => Some(Self::DeviceFrame),
+            10 => Some(Self::PtySnapshotPart),
             _ => None,
         }
     }
@@ -277,6 +287,7 @@ mod tests {
         for kind in [
             BinaryKind::PtyOutput,
             BinaryKind::PtySnapshot,
+            BinaryKind::PtySnapshotPart,
             BinaryKind::PtyInput,
             BinaryKind::BlobChunk,
             BinaryKind::Ack,

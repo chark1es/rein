@@ -760,6 +760,18 @@ function foldInto(draft: Draft, event: Event, at: string): void {
 
     case "tool_call": {
       const turn = ensureTurn(draft, event.turn_id, event.tool_call.started_at);
+      // An ended turn runs nothing (ADR-196): a late "running" update for one
+      // of its calls never puts a spinner back. The daemon already drops every
+      // late update for a call its settlement closed, results included; a
+      // finished result landing here can only come from an older daemon.
+      if (turn.status !== "running" && event.tool_call.status === "running") {
+        const shown = turn.items.find(
+          (item) => item.kind === "tool" && item.itemId === `tool:${event.tool_call.tool_call_id}`,
+        );
+        if (shown) return;
+        upsertTool(turn, { ...event.tool_call, status: "failed", completed_at: at });
+        return;
+      }
       upsertTool(turn, event.tool_call);
       return;
     }
@@ -862,6 +874,19 @@ function foldInto(draft: Draft, event: Event, at: string): void {
         const item = turn.items[index];
         if (item?.kind === "message" && item.streaming) {
           turn.items[index] = { ...item, streaming: false };
+        }
+        // A tool call cannot outlive its turn either (ADR-196): the daemon
+        // closes it in the same append, and an older daemon that did not
+        // leaves it here to be shown stopped instead of running for good.
+        if (item?.kind === "tool" && item.toolCall.status === "running") {
+          turn.items[index] = {
+            ...item,
+            toolCall: {
+              ...item.toolCall,
+              status: "failed",
+              completed_at: item.toolCall.completed_at ?? at,
+            },
+          };
         }
         // A card cannot outlive the turn that asked (ADR-151). A subagent's
         // card shown here was asked in the child's turn, not this one: it

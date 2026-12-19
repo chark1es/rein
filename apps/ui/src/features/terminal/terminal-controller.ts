@@ -13,6 +13,7 @@ import {
   encodeBinaryFrame,
   PTY_INPUT_REPLY,
   ptyInputReplySeq,
+  SnapshotAssembler,
 } from "@/lib/client/binary";
 import type { ReinClient } from "@/lib/client/client";
 import { ReinRequestError } from "@/lib/client/errors";
@@ -191,6 +192,12 @@ export class TerminalController {
   private terminalId = "";
   private streamId = 0;
   private tracker: AckTracker | null = null;
+  private readonly snapshotParts = new SnapshotAssembler();
+  /** The reply is in, but the screen and any queued frames must be drawn first. */
+  private pendingAttach: { initial: boolean; shell: string; snapshotSeq: number | null } | null =
+    null;
+  /** How the process ended, kept so a later snapshot can show it again. */
+  private exit: TerminalExit | null = null;
   private pending: BinaryFrame[] = [];
   private disposers: Array<() => void> = [];
   private resizeObserver: ResizeObserver | null = null;
@@ -614,10 +621,11 @@ export class TerminalController {
         const frame = decodeBinaryFrame(data);
         if (!frame) return;
         if (!this.tracker) {
-          this.hold(frame);
+          if (this.status.phase !== "exited") this.hold(frame);
           return;
         }
         this.applyFrame(frame);
+        if (this.pendingAttach) this.finishAttach();
       }),
     );
   }
@@ -629,7 +637,13 @@ export class TerminalController {
    */
   private hold(frame: BinaryFrame): void {
     if (this.disposed || this.failed) return;
-    if (frame.kind !== BinaryKind.PtyOutput && frame.kind !== BinaryKind.PtySnapshot) return;
+    if (
+      frame.kind !== BinaryKind.PtyOutput &&
+      frame.kind !== BinaryKind.PtySnapshot &&
+      frame.kind !== BinaryKind.PtySnapshotPart
+    ) {
+      return;
+    }
     // Before the open answers, the stream id is not known yet.
     if (this.status.phase === "opening" && this.streamId !== 0 && frame.streamId !== this.streamId)
       return;
@@ -644,7 +658,10 @@ export class TerminalController {
     this.disposers.push(
       this.client.onTerminalEvent((notice) => {
         if (notice.terminal_id !== this.terminalId) return;
-        this.noteExit(notice.exit);
+        // An ordered notice can arrive while its preceding frames are still
+        // held for the attach reply. Draw those before the exit line.
+        if (!this.tracker || this.pendingAttach) this.exit = notice.exit;
+        else this.noteExit(notice.exit);
       }),
     );
   }
@@ -656,8 +673,8 @@ export class TerminalController {
     this.cancelInputRetry();
     this.input = [];
     this.pasteEndOwed = false;
-    const suffix = exit.signal ? `signal ${exit.signal}` : `status ${exit.status}`;
-    this.term?.write(`\r\n\u001b[38;5;244m[process exited with ${suffix}]\u001b[0m\r\n`);
+    this.exit = exit;
+    this.writeExitLine(exit);
     this.emit({
       phase: "exited",
       message: exit.signal
@@ -665,6 +682,11 @@ export class TerminalController {
         : i18n.t("thread:terminal.exitedStatus", { status: exit.status }),
       exit,
     });
+  }
+
+  private writeExitLine(exit: TerminalExit): void {
+    const suffix = exit.signal ? `signal ${exit.signal}` : `status ${exit.status}`;
+    this.term?.write(`\r\n\u001b[38;5;244m[process exited with ${suffix}]\u001b[0m\r\n`);
   }
 
   private bindTheme(): void {
@@ -776,6 +798,7 @@ export class TerminalController {
         // Both a socket close and an in-place secure resume report degraded
         // then online. Only a session end invalidates the existing viewer.
         this.attachGeneration++;
+        this.clearViewer();
         this.liveStatus = null;
         if (this.status.phase === "attached" || this.status.phase === "opening") this.pauseInput();
         // The old session may have lost the prefix. Never replay the tail
@@ -821,6 +844,14 @@ export class TerminalController {
     return true;
   }
 
+  private clearViewer(): void {
+    this.tracker = null;
+    this.pendingAttach = null;
+    this.snapshotParts.clear();
+    this.pending = [];
+    if (this.status.phase !== "exited") this.exit = null;
+  }
+
   private async attach(initial: boolean): Promise<void> {
     const client = this.client;
     const term = this.term;
@@ -831,8 +862,7 @@ export class TerminalController {
     if (!initial) {
       if (this.status.phase !== "reconnecting") this.pauseInput();
       // Hold output until the new viewer's snapshot says where it starts.
-      this.tracker = null;
-      this.pending = [];
+      this.clearViewer();
     }
     try {
       this.consumeResize();
@@ -843,6 +873,7 @@ export class TerminalController {
         cols: Math.max(term.cols, 2),
         rows: Math.max(term.rows, 1),
         reply_positions_v2: true,
+        snapshot_parts: true,
       });
       if (generation !== this.attachGeneration) return;
       if (this.disposed) {
@@ -854,9 +885,16 @@ export class TerminalController {
       this.streamId = attached.terminal.stream_id;
       this.tracker = new AckTracker(attached.start_seq);
       if (this.borrowed) this.onShell?.(attached.terminal.shell);
-      if (initial) {
+      this.pendingAttach = {
+        initial,
+        shell: attached.terminal.shell,
+        snapshotSeq: attached.snapshot_follows ? attached.start_seq : null,
+      };
+      this.exit ??= attached.terminal.exit;
+      if (attached.snapshot_follows) {
+        this.setStdin(false);
+      } else if (initial) {
         term.write(attached.snapshot);
-        term.focus();
       } else {
         // Drawn like a resync: the snapshot replaces the screen kept meanwhile.
         const snapshot = new TextEncoder().encode(attached.snapshot);
@@ -870,13 +908,7 @@ export class TerminalController {
       }
       const queued = this.pending.splice(0);
       for (const frame of queued) this.applyFrame(frame);
-      const status = { phase: "attached", message: attached.terminal.shell } as const;
-      if (attached.terminal.exit) this.noteExit(attached.terminal.exit);
-      else if (client.getSnapshot().status === "online") this.resumeViewer(status);
-      else {
-        this.liveStatus = status;
-        if (initial) this.pauseInput();
-      }
+      this.finishAttach();
     } catch (error) {
       if (generation !== this.attachGeneration || this.disposed) return;
       this.pending = [];
@@ -888,6 +920,20 @@ export class TerminalController {
       if (this.input.length) this.dropInput();
       this.failed = true;
       this.fail(error);
+    }
+  }
+
+  private finishAttach(): void {
+    const attach = this.pendingAttach;
+    if (!attach || attach.snapshotSeq !== null) return;
+    this.pendingAttach = null;
+    if (attach.initial) this.term?.focus();
+    const status = { phase: "attached", message: attach.shell } as const;
+    if (this.exit) this.noteExit(this.exit);
+    else if (this.client?.getSnapshot().status === "online") this.resumeViewer(status);
+    else {
+      this.liveStatus = status;
+      if (attach.initial) this.pauseInput();
     }
   }
 
@@ -909,9 +955,29 @@ export class TerminalController {
     if (this.term) this.term.options.disableStdin = !enabled;
   }
 
-  private applyFrame(frame: NonNullable<ReturnType<typeof decodeBinaryFrame>>): void {
+  private applyFrame(received: NonNullable<ReturnType<typeof decodeBinaryFrame>>): void {
     const term = this.term;
-    if (!term || !this.tracker || frame.streamId !== this.streamId) return;
+    if (!term || !this.tracker || received.streamId !== this.streamId) return;
+
+    const expected = this.pendingAttach?.snapshotSeq ?? null;
+    // Another view on this connection can replace the viewer mid-transfer.
+    // Its snapshot also covers this attach, but queued output never does.
+    // The assembler only switches sequences at the start of a new snapshot.
+    if (
+      expected !== null &&
+      (received.kind !== BinaryKind.PtySnapshotPart || received.seq < expected)
+    )
+      return;
+
+    let frame = received;
+    if (received.kind === BinaryKind.PtySnapshotPart) {
+      // A large snapshot comes in parts (ADR-192); it applies exactly like a
+      // one-frame snapshot once the last part is in.
+      if (expected === null && received.seq <= this.tracker.position) return;
+      const payload = this.snapshotParts.accept(received);
+      if (!payload) return;
+      frame = { ...received, kind: BinaryKind.PtySnapshot, payload };
+    }
 
     if (frame.kind === BinaryKind.PtyOutput) {
       if (frame.seq <= this.tracker.position) return;
@@ -932,7 +998,8 @@ export class TerminalController {
     }
 
     if (frame.kind === BinaryKind.PtySnapshot) {
-      if (frame.seq <= this.tracker.position) return;
+      if (expected === null && frame.seq <= this.tracker.position) return;
+      if (this.pendingAttach) this.pendingAttach.snapshotSeq = null;
       term.reset();
       this.tracker.reset(frame.seq);
       // xterm's reset keeps its parser state and its UTF-8 decoder, so the
@@ -949,6 +1016,8 @@ export class TerminalController {
         this.queryTracker.endChunk();
         this.scheduleAck();
       });
+      // A late resync clears the exit line. Queue it again after the screen.
+      if (this.status.phase === "exited" && this.exit) this.writeExitLine(this.exit);
     }
   }
 
