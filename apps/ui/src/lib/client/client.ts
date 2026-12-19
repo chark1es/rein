@@ -649,6 +649,7 @@ export type ResponseOf<T extends ClientRequest["type"]> = T extends "memory"
 export function isTransientEvent(event: Event): boolean {
   return (
     event.type === "fs_changed" ||
+    event.type === "fs_changed_batch" ||
     event.type === "fs_search_batch" ||
     // A host switched on or off: the whole list, sent live (ADR-057).
     event.type === "hosts_changed" ||
@@ -1215,6 +1216,8 @@ export class ReinClient {
   /** Whether `fs_delete` honours `base_etag` (`hello.guarded_delete`, ADR-222). */
   private guardedDeleteSupported = false;
   private guardedRevertSupported = false;
+  /** Whether the daemon answers `fs_search_cancel` (`hello.fs_search_cancel`, ADR-209). */
+  private fsSearchCancelSupported = false;
   private snapshot: ConnectionSnapshot;
   private readonly transportFactory: (context: {
     url: string;
@@ -1758,6 +1761,11 @@ export class ReinClient {
     if (isGuardedDelete(body) && !this.guardedDeleteSupported) {
       throw new ReinRequestError(clientProto("unsupported", "guardedDeleteUnsupported"));
     }
+    // Cancelling is only a hint: an older daemon cannot parse it and lets the
+    // search run out, so there is nothing to send (ADR-209).
+    if (body.type === "fs_search_cancel" && !this.fsSearchCancelSupported) {
+      return { type: "ack" } as ResponseOf<T>;
+    }
     for (;;) {
       try {
         return await this.dispatch(body, { timeoutMs: Math.max(1, deadline - Date.now()) });
@@ -2114,6 +2122,7 @@ export class ReinClient {
       this.secretsSupported = hello.secrets ?? false;
       this.guardedDeleteSupported = hello.guarded_delete ?? false;
       this.guardedRevertSupported = hello.guarded_revert ?? false;
+      this.fsSearchCancelSupported = hello.fs_search_cancel ?? false;
 
       const reconnected = this.everReady;
       this.everReady = true;

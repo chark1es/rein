@@ -34,6 +34,7 @@ type Request = {
   against?: FsDiff["against"];
   content?: string;
   base_etag?: string | null;
+  search_id?: string;
 };
 
 const state = vi.hoisted(() => ({
@@ -96,6 +97,13 @@ vi.mock("@/lib/store/appStore", () => ({
           return { type: "fs_branches", branches: state.branches };
         case "fs_turn_changes":
           return { type: "fs_turn_changes", changes: changes() };
+        case "fs_search":
+          return {
+            type: "fs_search_started",
+            search_id: `search-${state.requests.filter((entry) => entry.type === "fs_search").length}`,
+          };
+        case "fs_search_cancel":
+          return { type: "ack" };
         case "fs_write":
           state.files[request.path ?? ""] = request.content ?? "";
           return {
@@ -1510,5 +1518,90 @@ describe("a file keeps its own line endings", () => {
     await waitFor(() => tab("a.ts")?.content === "one\r\nagent\r\n");
     expect(latest?.state.external["a.ts"]).toBeUndefined();
     expect(isDirtyTab(tab("a.ts") ?? null)).toBe(false);
+  });
+});
+
+describe("watcher batches and searches (ADR-209)", () => {
+  function tab(path: string) {
+    return latest?.state.tabs.tabs.find((entry) => entry.path === path);
+  }
+
+  function emit(event: unknown): void {
+    for (const listener of state.listeners) listener({ event });
+  }
+
+  function batch(changes: Array<{ path: string; change: string }>, rescan: boolean) {
+    return {
+      type: "fs_changed_batch",
+      workspace: workspace.path,
+      changes,
+      rescan,
+      at: "2026-12-19T00:00:00Z",
+    };
+  }
+
+  async function openA(content: string): Promise<void> {
+    state.files["a.ts"] = content;
+    await mount();
+    await waitFor(() => tab("a.ts")?.loading === false);
+  }
+
+  it("re-reads an open file named in a batch", async () => {
+    await openA("one\n");
+    state.files["a.ts"] = "two\n";
+    await act(async () =>
+      emit(
+        batch(
+          [
+            { path: "elsewhere.ts", change: "created" },
+            { path: "a.ts", change: "modified" },
+          ],
+          false,
+        ),
+      ),
+    );
+    await waitFor(() => tab("a.ts")?.content === "two\n");
+  });
+
+  it("marks an edited file named in a batch as changed outside", async () => {
+    await openA("one\n");
+    await act(async () => latest?.setTabContent("a.ts", "mine\n"));
+    await act(async () => emit(batch([{ path: "a.ts", change: "deleted" }], false)));
+    await waitFor(() => latest?.state.external["a.ts"] === "deleted");
+    expect(tab("a.ts")?.content).toBe("mine\n");
+  });
+
+  it("re-reads open files after a rescan and leaves an edited one alone", async () => {
+    await openA("one\n");
+    state.files["a.ts"] = "two\n";
+    await act(async () => emit(batch([], true)));
+    await waitFor(() => tab("a.ts")?.content === "two\n");
+
+    await act(async () => latest?.setTabContent("a.ts", "mine\n"));
+    state.files["a.ts"] = "three\n";
+    const reads = state.requests.filter((request) => request.type === "fs_read").length;
+    await act(async () => emit(batch([], true)));
+    await flush();
+    expect(state.requests.filter((request) => request.type === "fs_read")).toHaveLength(reads);
+    expect(tab("a.ts")?.content).toBe("mine\n");
+    expect(latest?.state.external["a.ts"]).toBeUndefined();
+  });
+
+  it("a new search cancels the one still running, and so does leaving", async () => {
+    await mount();
+    const search = (query: string) =>
+      act(async () => {
+        await latest?.runSearch({ query, regex: false, caseSensitive: false, glob: null });
+      });
+    await search("first");
+    await search("second");
+    const cancels = () =>
+      state.requests
+        .filter((request) => request.type === "fs_search_cancel")
+        .map((request) => request.search_id);
+    expect(cancels()).toEqual(["search-1"]);
+
+    await switchWorkspace("/elsewhere");
+    expect(cancels()).toEqual(["search-1", "search-2"]);
   });
 });

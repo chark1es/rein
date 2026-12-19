@@ -5,7 +5,9 @@ without leaving rein. This page describes what it shows and how it keeps the pag
 
 - Open it from the action on an `.html`/`.htm` row in **Files**, or from a relative `.html` link in
   an agent message. The tab names the file, has a reload button, and reloads itself when the file
-  or one of its assets changes on disk.
+  or one of its assets changes on disk, or when the daemon reports it lost changes in a burst
+  (`rescan`, ADR-209). On Linux a file inside a folder the repository ignores (a build's `dist/`)
+  is not watched, so use the reload button there.
 - The file is read through the daemon's fs read request and drawn in an
   `<iframe sandbox="allow-scripts">` (never `allow-same-origin`) with a CSP of
   `default-src 'none'; img-src data: https:; media-src data: https:; object-src data:; style-src

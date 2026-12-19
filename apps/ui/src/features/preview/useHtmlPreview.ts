@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { FsFileContent, ThreadSummary } from "@/gen";
+import { workspaceChanges } from "@/lib/client/fsChanges";
 import { retainWorkspaceWatch } from "@/lib/client/fsWatch";
 import { getClient, onAppEvent } from "@/lib/store/appStore";
 import { isHtmlPath, type PreviewDocument } from "./htmlPreview";
@@ -165,10 +166,12 @@ export function useHtmlPreview(thread: ThreadSummary | null, path: string | null
     if (!workspace || !path) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const off = onAppEvent((envelope) => {
-      const event = envelope.event;
-      if (event.type !== "fs_changed") return;
-      if (event.workspace !== workspace) return;
-      if (!watchedRef.current.has(event.path)) return;
+      const seen = workspaceChanges(envelope.event, workspace);
+      if (!seen) return;
+      // A rescan means changes were lost: reload, since one may be ours.
+      const ours =
+        seen.rescan || seen.changes.some((change) => watchedRef.current.has(change.path));
+      if (!ours) return;
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => setNonce((value) => value + 1), 200);
     });

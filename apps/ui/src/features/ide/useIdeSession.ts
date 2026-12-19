@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   DiffAgainst,
   FsBranchList,
+  FsChangeKind,
   FsDiff,
   FsDiffCommitList,
   FsDiffFiles,
@@ -18,6 +19,7 @@ import type {
   TurnId,
 } from "@/gen";
 import { clientProto, toProtoError } from "@/lib/client/errors";
+import { workspaceChanges } from "@/lib/client/fsChanges";
 import { retainWorkspaceWatch } from "@/lib/client/fsWatch";
 import { getClient } from "@/lib/store/appStore";
 import { conflictFromWrite, keepMineBaseEtag } from "./conflict";
@@ -1170,6 +1172,16 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
   // Search
   // -------------------------------------------------------------------
 
+  /** Stops the running search on the daemon, if any (ADR-209). */
+  const cancelSearch = useCallback(() => {
+    const running = searchIdRef.current;
+    if (!running) return;
+    searchIdRef.current = null;
+    void getClient()
+      .request({ type: "fs_search_cancel", search_id: running })
+      .catch(() => undefined);
+  }, []);
+
   const runSearch = useCallback(
     async (input: {
       query: string;
@@ -1179,6 +1191,8 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
     }) => {
       const target = workspaceRef.current;
       if (!target) return;
+      // A new search replaces the running one: stop its walk (ADR-209).
+      cancelSearch();
       if (input.query.trim().length === 0) {
         setState((current) => ({
           ...current,
@@ -1224,7 +1238,7 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
         }));
       }
     },
-    [setState],
+    [setState, cancelSearch],
   );
 
   const setSearchQuery = useCallback(
@@ -1466,25 +1480,45 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
         }));
         return;
       }
-      if (event.type !== "fs_changed") return;
-      if (event.workspace !== watchedPath) return;
-      const tab = stateRef.current.tabs.tabs.find((entry) => entry.path === event.path);
-      if (!tab) return;
-      if (savingPathRef.current === event.path) return;
-      if (isDirty(tab)) {
-        setState((current) => ({
-          ...current,
-          external: {
-            ...current.external,
-            [event.path]: event.change === "deleted" ? "deleted" : "modified",
-          },
-        }));
-        return;
+      const seen = workspaceChanges(event, watchedPath);
+      if (!seen) return;
+      const onChange = (path: string, change: FsChangeKind | null) => {
+        const tab = stateRef.current.tabs.tabs.find((entry) => entry.path === path);
+        if (!tab) return;
+        if (savingPathRef.current === path) return;
+        if (isDirty(tab)) {
+          // A rescan does not know whether this file changed; its save still
+          // checks the etag, so nothing is overwritten unseen.
+          if (change === null) return;
+          setState((current) => ({
+            ...current,
+            external: {
+              ...current.external,
+              [path]: change === "deleted" ? "deleted" : "modified",
+            },
+          }));
+          return;
+        }
+        void readInto(path, null, true, true);
+      };
+      for (const { path, change } of seen.changes) onChange(path, change);
+      // Changes were lost in a burst: re-read every open file not already
+      // re-read above (ADR-209).
+      if (seen.rescan) {
+        const named = new Set(seen.changes.map((change) => change.path));
+        for (const tab of stateRef.current.tabs.tabs) {
+          if (!named.has(tab.path)) onChange(tab.path, null);
+        }
       }
-      void readInto(event.path, null, true, true);
     });
     return off;
   }, [watchedPath, readInto, setState]);
+
+  // Leaving the workspace, or closing the IDE, stops its search.
+  useEffect(() => {
+    if (!watchedPath) return;
+    return cancelSearch;
+  }, [watchedPath, cancelSearch]);
 
   return {
     state,

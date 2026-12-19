@@ -1438,6 +1438,9 @@ struct Connection {
     origin: SessionOrigin,
     /// One filesystem watcher subscription per requested workspace.
     watches: HashMap<String, JoinHandle<()>>,
+    /// Workspace searches still forwarding results, by search id. Ending a
+    /// task drops its receiver, which stops the search's walk (ADR-209).
+    searches: HashMap<String, JoinHandle<()>>,
     /// Client frames being reassembled from chunks, by request id.
     chunks: HashMap<u64, ChunkAssembly>,
     /// Set when this connection must be dropped with a resume hint.
@@ -1937,6 +1940,7 @@ where
         tx: tx.clone(),
         origin,
         watches: HashMap::new(),
+        searches: HashMap::new(),
         chunks: HashMap::new(),
         overflowed: Arc::clone(&overflowed),
         notify: Arc::clone(&notify),
@@ -2023,12 +2027,14 @@ where
 }
 
 impl Connection {
-    /// Aborts every filesystem watcher task owned by this connection.
+    /// Aborts every filesystem watcher and search task owned by this
+    /// connection.
     ///
     /// Watcher tasks hold a sender clone, so they would otherwise outlive the
-    /// socket and keep pushing into a queue nobody reads.
+    /// socket and keep pushing into a queue nobody reads; a search would walk
+    /// the rest of its workspace for nobody.
     fn stop_watches(&mut self) {
-        for (_, handle) in self.watches.drain() {
+        for (_, handle) in self.watches.drain().chain(self.searches.drain()) {
             handle.abort();
         }
     }
@@ -2445,6 +2451,7 @@ impl Connection {
                             secrets: true,
                             guarded_delete: true,
                             guarded_revert: true,
+                            fs_search_cancel: true,
                         })
                     }
                 }
@@ -3199,7 +3206,8 @@ impl Connection {
                     let tx = self.tx.clone();
                     let seq = self.last_seq.load(Ordering::Relaxed);
                     let response_id = search_id.clone();
-                    tokio::spawn(async move {
+                    self.searches.retain(|_, handle| !handle.is_finished());
+                    let forwarder = tokio::spawn(async move {
                         while let Some(batch) = rx.recv().await {
                             let frame = ServerFrame::Event {
                                 seq,
@@ -3218,14 +3226,22 @@ impl Connection {
                             }
                         }
                     });
+                    self.searches.insert(search_id, forwarder);
                     Ok(ResponseBody::FsSearchStarted {
                         search_id: response_id,
                     })
+                }
+                ClientRequest::FsSearchCancel { search_id } => {
+                    if let Some(handle) = self.searches.remove(&search_id) {
+                        handle.abort();
+                    }
+                    Ok(ResponseBody::Ack)
                 }
                 ClientRequest::FsWatch {
                     host,
                     workspace,
                     paths,
+                    batch,
                 } => {
                     if let Some(error) = self.local_host_error(&host) {
                         return Some(error_frame(id, error));
@@ -3260,25 +3276,55 @@ impl Connection {
                         // FsWatch and the connection's close abort it, and the
                         // last lease stops the watcher (ADR-123).
                         let _lease = lease;
+                        let accept = |change: &crate::fs::FsChange| {
+                            change.workspace == root
+                                && (filter.is_empty()
+                                    || filter.iter().any(|path| {
+                                        change.path == *path
+                                            || change.path.starts_with(&format!("{path}/"))
+                                    }))
+                        };
+                        if batch {
+                            // One event per ~100 ms, each path once, and a
+                            // rescan when changes were lost (ADR-209).
+                            while let Some(changes) = crate::fs::watcher::next_batch(
+                                &mut rx,
+                                accept,
+                                crate::fs::watcher::BATCH_WINDOW,
+                            )
+                            .await
+                            {
+                                let frame = ServerFrame::Event {
+                                    seq,
+                                    event: Event::FsChangedBatch {
+                                        workspace: event_workspace.clone(),
+                                        changes: changes.changes,
+                                        rescan: changes.rescan,
+                                        at: chrono::Utc::now(),
+                                    },
+                                };
+                                let Ok(text) = serde_json::to_string(&frame) else {
+                                    continue;
+                                };
+                                if tx.send(Outbound::Text(text)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            return;
+                        }
                         loop {
                             let change = match rx.recv().await {
                                 Ok(change) => change,
                                 // Events are hints: a burst that overran the
-                                // channel loses some, never the watch.
+                                // channel loses some, never the watch. (An
+                                // older client cannot be told; a batched
+                                // watch gets a rescan.)
                                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                     continue;
                                 }
                                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                             };
-                            if change.workspace != root {
-                                continue;
-                            }
-                            let inside = filter.is_empty()
-                                || filter.iter().any(|path| {
-                                    change.path == *path
-                                        || change.path.starts_with(&format!("{path}/"))
-                                });
-                            if !inside {
+                            if !accept(&change) {
                                 continue;
                             }
                             let frame = ServerFrame::Event {
@@ -4799,6 +4845,7 @@ mod tests {
             tx: tx.clone(),
             origin: SessionOrigin::local(),
             watches: HashMap::new(),
+            searches: HashMap::new(),
             chunks: HashMap::new(),
             overflowed: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
@@ -5445,6 +5492,7 @@ mod tests {
             host: rein_protocol::HostId::new("host_replay_test"),
             workspace: workspace.clone(),
             paths: Vec::new(),
+            batch: false,
         };
         let roots_become = |want: usize| {
             let state = state.clone();
@@ -5495,6 +5543,141 @@ mod tests {
         // The socket closes without an FsUnwatch.
         second.stop_watches();
         assert!(roots_become(0).await, "the watcher outlived every watch");
+    }
+
+    /// A watch that asks for batches gets `fs_changed_batch` events with each
+    /// path once, never one frame per change (ADR-209).
+    #[tokio::test]
+    async fn a_batched_watch_sends_each_changed_path_once_per_event() {
+        let (data, state, _thread_id) = replay_fixture().await;
+        let root = data.path().join("batched");
+        std::fs::create_dir_all(&root).expect("workspace");
+        let workspace = state
+            .fs
+            .allow_root(&root)
+            .expect("allow the workspace")
+            .display()
+            .to_string();
+        let (mut connection, mut rx) = replay_connection(&state, 256);
+        let watch = serde_json::to_string(&ClientFrame {
+            id: 1,
+            body: ClientRequest::FsWatch {
+                host: rein_protocol::HostId::new("host_replay_test"),
+                workspace: workspace.clone(),
+                paths: Vec::new(),
+                batch: true,
+            },
+        })
+        .expect("frame");
+        let answer = connection.handle_frame(&watch).await.expect("an answer");
+        assert!(answer.contains("fs_watching"), "{answer}");
+
+        let mut seen = std::collections::HashSet::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !(seen.contains("a.txt") && seen.contains("b.txt")) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no batch for a.txt and b.txt"
+            );
+            for round in 0..5 {
+                std::fs::write(root.join("a.txt"), format!("{round}")).expect("write");
+            }
+            std::fs::write(root.join("b.txt"), "b").expect("write");
+            let Ok(Some(Outbound::Text(text))) =
+                tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await
+            else {
+                continue;
+            };
+            let frame: ServerFrame = serde_json::from_str(&text).expect("a server frame");
+            let ServerFrame::Event { event, .. } = frame else {
+                continue;
+            };
+            match event {
+                Event::FsChangedBatch { changes, .. } => {
+                    let paths: std::collections::HashSet<_> =
+                        changes.iter().map(|change| change.path.clone()).collect();
+                    assert_eq!(paths.len(), changes.len(), "each path once: {changes:?}");
+                    seen.extend(paths);
+                }
+                Event::FsChanged { .. } => panic!("a batched watch got a single change"),
+                _ => {}
+            }
+        }
+        connection.stop_watches();
+    }
+
+    /// `FsSearchCancel` ends the search's forwarding task, which stops its
+    /// walk; a closed connection ends the rest (ADR-209).
+    #[tokio::test]
+    async fn a_search_can_be_cancelled_and_ends_with_its_connection() {
+        let (data, state, _thread_id) = replay_fixture().await;
+        let root = data.path().join("searched");
+        std::fs::create_dir_all(&root).expect("workspace");
+        std::fs::write(root.join("a.txt"), "needle\n").expect("file");
+        let workspace = state
+            .fs
+            .allow_root(&root)
+            .expect("allow the workspace")
+            .display()
+            .to_string();
+        // A queue of one: the forwarder blocks, so the search stays live.
+        let (mut connection, _rx) = replay_connection(&state, 1);
+        let frame = |id: u64, body: ClientRequest| {
+            serde_json::to_string(&ClientFrame { id, body }).expect("frame")
+        };
+        let search = |id: u64| {
+            frame(
+                id,
+                ClientRequest::FsSearch {
+                    host: rein_protocol::HostId::new("host_replay_test"),
+                    workspace: workspace.clone(),
+                    query: "needle".into(),
+                    regex: false,
+                    case_sensitive: true,
+                    glob: None,
+                    max_results: None,
+                },
+            )
+        };
+        let answer = connection.handle_frame(&search(1)).await.expect("answer");
+        let ServerFrame::Response { result, .. } = serde_json::from_str(&answer).expect("frame")
+        else {
+            panic!("not a response: {answer}");
+        };
+        let Ok(ResponseBody::FsSearchStarted { search_id }) = result else {
+            panic!("search did not start: {answer}");
+        };
+        assert!(connection.searches.contains_key(&search_id));
+        let answer = connection
+            .handle_frame(&frame(
+                2,
+                ClientRequest::FsSearchCancel {
+                    search_id: search_id.clone(),
+                },
+            ))
+            .await
+            .expect("answer");
+        assert!(answer.contains("\"ack\""), "{answer}");
+        assert!(!connection.searches.contains_key(&search_id));
+        // An unknown id is not an error.
+        let answer = connection
+            .handle_frame(&frame(
+                3,
+                ClientRequest::FsSearchCancel {
+                    search_id: "search-unknown".into(),
+                },
+            ))
+            .await
+            .expect("answer");
+        assert!(answer.contains("\"ack\""), "{answer}");
+
+        connection.handle_frame(&search(4)).await.expect("answer");
+        assert_eq!(connection.searches.len(), 1);
+        connection.stop_watches();
+        assert!(
+            connection.searches.is_empty(),
+            "the close ends live searches"
+        );
     }
 
     /// `Subscribe { thread_ids }` names the set before the replay, as a client

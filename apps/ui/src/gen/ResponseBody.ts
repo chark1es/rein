@@ -442,7 +442,13 @@ guarded_delete?: boolean,
 /**
  * Revert verifies a checkpoint and refuses linked writes and deletes.
  */
-guarded_revert?: boolean, } | { "type": "host_update", 
+guarded_revert?: boolean, 
+/**
+ * Whether the daemon answers `FsSearchCancel` (ADR-209). An older
+ * daemon omits it: it cannot parse the request, so a client does not
+ * send it there.
+ */
+fs_search_cancel?: boolean, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */

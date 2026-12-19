@@ -3287,6 +3287,7 @@ class MockDaemon {
           secrets: true,
           guarded_delete: true,
           guarded_revert: true,
+          fs_search_cancel: true,
         });
         return;
       case "force_stop_agent": {

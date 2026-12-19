@@ -919,7 +919,18 @@ workspace: string,
 /**
  * Workspace-relative files or directories to report.
  */
-paths: Array<string>, } | { "type": "fs_unwatch", 
+paths: Array<string>, 
+/**
+ * Gather changes into `fs_changed_batch` events: about 100 ms of
+ * changes per event, one entry per path, and a `rescan` flag when
+ * some were lost. An older daemon ignores it and sends one
+ * `fs_changed` per change.
+ */
+batch?: boolean, } | { "type": "fs_search_cancel", 
+/**
+ * The id `FsSearchStarted` returned.
+ */
+search_id: string, } | { "type": "fs_unwatch", 
 /**
  * Canonical workspace root.
  */

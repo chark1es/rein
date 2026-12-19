@@ -176,6 +176,7 @@ mod tests {
             tx: tx.clone(),
             origin,
             watches: HashMap::new(),
+            searches: HashMap::new(),
             chunks: HashMap::new(),
             overflowed: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),

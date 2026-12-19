@@ -86,6 +86,25 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **rein's databases stay small and survive a power cut on a Mac.** Every database rein keeps
+  (threads, attachments, worktrees, subagents, skills, usage, memory, workflows, MCP servers) now
+  shrinks its write-ahead log back to 128 MB after a burst instead of keeping its peak size for
+  weeks, syncs checkpoints to the drive itself on macOS (`checkpoint_fullfsync`), so a dead battery
+  can no longer corrupt a database, no longer waits for the disk on every commit, and keeps query
+  statistics up to date (on open and every six hours).
+- **Attachments load without reading whole files.** Checking that an attachment still exists, or
+  loading part of one, reads only those bytes, on a background thread, instead of reading up to
+  50 MB on the daemon's async workers; committing an upload hashes it in pieces and never writes a
+  half-copied file.
+- **Workspace search stops when you are done with it.** Running a new search or leaving the IDE
+  stops the old one at the next file, files over 8 MB (minified bundles, logs) are skipped, and a
+  file stops being read once the result cap is reached, so one huge file can't fill memory.
+- **File changes arrive in batches and are never silently lost.** A watched workspace now sends
+  about 100 ms of changes in one event with each file once, instead of one message per change, so
+  a branch switch or a build no longer floods the phone or the relay; when changes were lost in a
+  burst, open files are re-read. On Linux, folders the repository ignores (`dist/`, `.venv/`,
+  `build/`) are no longer watched, and setting up a large workspace's watch no longer holds up
+  other watches (ADR-209).
 - **A big paste into a busy terminal no longer freezes the connection.** Terminal input now waits
   in a queue per terminal, so a program that is not reading (a running install, a hung command) can
   no longer stall every thread and terminal on that connection. Past 1 MiB of waiting input, more
