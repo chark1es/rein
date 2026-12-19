@@ -10,12 +10,22 @@ use same_file::Handle;
 
 use super::{FsError, first_symlink};
 
+/// Whether `meta` (from `symlink_metadata`) names another path.
+///
+/// On Windows only name-surrogate reparse points count: symbolic links,
+/// junctions and volume mount points. OneDrive and other Cloud Files
+/// placeholders, deduplicated files and container (WCI) files are reparse
+/// points too, but they are the file itself, so refusing them would block
+/// Revert in every synced folder. std reads the reparse tag together with the
+/// metadata and fails the whole call when it cannot, so an unreadable tag never
+/// reaches here (callers treat that error as a refusal); its `is_symlink` is
+/// `IsReparseTagNameSurrogate` on that tag.
 pub(super) fn linked(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 && meta.file_type().is_symlink()
     }
     #[cfg(not(windows))]
     meta.file_type().is_symlink()
