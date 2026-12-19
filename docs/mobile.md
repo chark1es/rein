@@ -33,13 +33,33 @@ setup screen in front of it:
   the title, with the one action that helps and **Details** ("Sign in again to reach atlas", "atlas
   no longer accepts this device"; docs/ux.md, ADR-092).
 - When the app comes back to the foreground, the shell's Tauri `Resumed` window event dispatches
-  `rein-app-resumed` into the webview. On Android the event says how long the app was away
-  (`detail.pausedMs`, measured from the `Suspended` event on the boot clock, so deep sleep
-  counts). A short trip, under 10 s (the photo picker, the camera, a permission dialog, the
-  sign-in browser), only gets a cheap request with a 3 s deadline, the same as a short page
-  switch. A longer one, or a resume that does not say (iOS, which only sends it after a real trip
-  to the background, and the launch's own), asks the transport to re-dial and race a replacement
-  socket beside each path, then sends the same check (ADR-113, ADR-221).
+  `rein-app-resumed` into the webview. The event says how long the app was away
+  (`detail.pausedMs`, measured from the `Suspended` event on a clock that keeps counting while the
+  phone sleeps: `CLOCK_BOOTTIME` on Android, `CLOCK_MONOTONIC` on iOS). A short trip, under 10 s
+  (the photo picker, the camera, a permission dialog, the sign-in browser, a code copied from
+  another app), only gets a cheap request with a 3 s deadline, the same as a short page switch. A
+  longer one, or a resume that does not say (the launch's own), asks the transport to re-dial and
+  race a replacement socket beside each path, then sends the same check (ADR-113, ADR-221).
+- iOS suspends an app almost as soon as it leaves the screen. Leaving rein starts a short
+  background task (`ReinAppLife.swift`, named `rein-short-trip`), ended when the app is active
+  again or when iOS says time is up (about 30 s), so a trip of a few seconds keeps the app
+  running. If WebKit suspended the page's sockets anyway, the cheap check above finds out within
+  3 s and reconnects. Whether WKWebView's sockets stay up during the task is still to be checked
+  on a device.
+- When the system runs short of memory (Android's `onTrimMemory` at `RUNNING_LOW`,
+  `RUNNING_CRITICAL` or once the app is on the kill list, `onLowMemory`, or an iOS memory
+  warning), the shell dispatches `rein-memory-pressure`. The app then lets go of every kept thread
+  log it can read again, on every computer, keeping the thread on screen and any thread that needs
+  the person (a message on its way, an unanswered approval or question), and clears cached code
+  highlighting (`lib/platform/memoryPressure.ts`). Kept logs also have a size budget, 24 MB on the
+  phone (96 MB elsewhere), besides the count caps; past it the read-ahead logs go first, then the
+  least recently opened. A dropped thread opens from its saved copy and is read again.
+- On Android, if the system kills the WebView's renderer for memory, or it crashes, the app no
+  longer goes down with it (which Android vitals counts as a crash). `MainActivity` wraps wry's
+  WebView client (`RendererGuardClient`, forwarding every other call unchanged) and handles
+  `onRenderProcessGone`: in front, after the app has run for 30 s, it restarts in a new process as
+  a cold start would; in the background, or right after start, it just ends, and the next open is
+  a cold start. Drafts are already saved when the page is hidden.
 - On Android the page keeps running after the app is put away. Once it has been hidden for 30 s
   the app counts as put away: the computer in front probes at the background rate (every 60 s)
   like every other computer, thread changes wait in a bounded queue instead of being folded every

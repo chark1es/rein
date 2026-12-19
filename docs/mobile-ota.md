@@ -101,7 +101,12 @@ to a pre-release, so none of them can pick an `ota-*` release.
 4. **Stage.** The bundle becomes `pending`, and the app shows one toast, "An
    update is ready", with **Restart**. It is not shown again for that update.
 5. **Apply.** The next cold start runs it. **Restart** runs it at once: the
-   shell switches the folder it serves and reloads the page.
+   shell switches the folder it serves and reloads the page. The app also
+   switches on its own when the person comes back after it was away for at
+   least five minutes, unless an upload is under way, a text field with
+   something typed in it has the focus, or the app was left for the sign-in
+   browser or a file picker (`lib/platform/otaSafeApply.ts`). Drafts are written
+   first, and saved threads draw at once after the reload.
 6. **Confirm.** A new bundle is on probation until the app shell has rendered,
    the core thread view chunk has evaluated, and then five seconds have passed
    without any error boundary catching a render error (`ota_mark_healthy`,
@@ -115,15 +120,23 @@ Content-Security-Policy as the built-in one. If anything about the downloaded
 bundle is unusable, the built-in interface is served.
 
 State is a small JSON file (`ota/state.json` in app data) holding the active,
-previous and pending bundles and the blocked ids. It is replaced atomically.
+previous and pending bundles, whether this start served the active one's page,
+the bundle with one strike, and the blocked ids. It is replaced atomically.
 
 ## Rollback
 
-- If the app starts while the active bundle is still on probation, the last
-  start crashed or hung before drawing its first screen. That bundle is
-  **blocked for good** and the phone goes back to the previous confirmed
-  bundle, or to the built-in one. About says "An update didn't start, so the
-  previous interface is back."
+- If the app starts while the active bundle is still on probation and the last
+  start served its page (`index.html`), that start crashed, hung or was ended
+  before the interface was confirmed. The first time, the phone goes back to
+  the previous confirmed bundle, or to the built-in one, for now, and stages
+  the bundle again: after ten minutes the next start (or a safe return to the
+  app) tries it once more, and **Restart** tries it at once. A second such
+  start **blocks it for good**. About says "An update didn't start, so the
+  previous interface is back." One strike is not enough because plenty that is
+  not the bundle's fault ends a start early: iOS or Android reclaiming memory,
+  or the app swiped away during a slow start.
+- A start that ended before the page was served never ran the bundle, so it is
+  no strike: the bundle stays on probation.
 - If the active bundle's folder is missing (an interrupted move, a restore, app
   files cleared), the phone goes back the same way but does not block it, so
   the same update can be downloaded again.
@@ -132,8 +145,9 @@ previous and pending bundles and the blocked ids. It is replaced atomically.
 - A built-in interface at least as new as a downloaded one wins.
 - At most the active, previous and pending bundles are kept on disk.
 
-Opening and closing the app within the second or two before the first screen
-draws counts as a failed start. The next publish (a newer id) is taken again.
+Opening and closing the app twice within the second or two before the
+interface is confirmed counts as two failed starts. The next publish (a newer
+id) is taken again.
 
 ## Publishing
 

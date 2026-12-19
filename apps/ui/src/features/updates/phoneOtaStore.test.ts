@@ -13,6 +13,10 @@ import {
 import { pushToast } from "@/lib/toast";
 
 vi.mock("@/lib/toast", () => ({ pushToast: vi.fn() }));
+vi.mock("@/lib/drafts", () => ({ flushDrafts: vi.fn() }));
+
+import { flushDrafts } from "@/lib/drafts";
+import { OTA_APPLY_AWAY_MS } from "@/lib/platform/otaSafeApply";
 
 import {
   applyPhoneOta,
@@ -200,5 +204,76 @@ describe("phone interface updates", () => {
   it("shortens a bundle id to its commit", () => {
     expect(shortBundleId("1800000000-abcdef123456")).toBe("abcdef1");
     expect(shortBundleId("odd")).toBe("odd");
+  });
+});
+
+describe("switching to a staged interface at a safe return (WP39)", () => {
+  let visibility: DocumentVisibilityState = "visible";
+  let clock = 1_000_000;
+
+  beforeEach(() => {
+    visibility = "visible";
+    clock = 1_000_000;
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibility,
+    });
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
+    vi.mocked(flushDrafts).mockClear();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function away(ms: number): void {
+    visibility = "hidden";
+    document.dispatchEvent(new Event("visibilitychange"));
+    clock += ms;
+    visibility = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+  }
+
+  it("writes drafts, then switches on its own once the app was away a while", async () => {
+    const order: string[] = [];
+    const bridge = fakeBridge(() => otaStatus({ pending: staged("1800000000-abcdef0123") }));
+    bridge.applyNow.mockImplementation(async () => {
+      order.push("apply");
+    });
+    vi.mocked(flushDrafts).mockImplementation(() => {
+      order.push("flush");
+    });
+    await startPhoneOta(bridge);
+
+    away(OTA_APPLY_AWAY_MS - 1);
+    await flush();
+    expect(bridge.applyNow).not.toHaveBeenCalled();
+
+    away(OTA_APPLY_AWAY_MS);
+    await flush();
+    expect(order).toEqual(["flush", "apply"]);
+    expect(bridge.applyNow).toHaveBeenCalledWith({ automatic: true });
+    // Nothing to tell the person when it could not switch.
+    expect(pushToast).not.toHaveBeenCalledWith(expect.objectContaining({ variant: "error" }));
+  });
+
+  it("does nothing at a return when no update is staged", async () => {
+    const bridge = fakeBridge(() => otaStatus());
+    await startPhoneOta(bridge);
+    away(OTA_APPLY_AWAY_MS);
+    await flush();
+    expect(bridge.applyNow).not.toHaveBeenCalled();
+    expect(flushDrafts).not.toHaveBeenCalled();
+  });
+
+  it("stays quiet when the shell holds the update back", async () => {
+    const bridge = fakeBridge(() => otaStatus({ pending: staged("1800000000-abcdef0123") }));
+    bridge.applyNow.mockRejectedValue("the interface update will be tried again later");
+    await startPhoneOta(bridge);
+    vi.mocked(pushToast).mockClear();
+    away(OTA_APPLY_AWAY_MS);
+    await flush();
+    expect(bridge.applyNow).toHaveBeenCalledTimes(1);
+    expect(pushToast).not.toHaveBeenCalled();
   });
 });
