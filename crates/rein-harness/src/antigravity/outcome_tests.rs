@@ -477,6 +477,9 @@ impl Profile {
     }
 }
 
+/// A step to append: type, status and payload.
+type Step = (i64, i64, Vec<u8>);
+
 fn step(kind: i64, payload: &[u8]) -> (i64, i64, Vec<u8>) {
     (kind, DONE_STATUS, payload.to_vec())
 }
@@ -542,7 +545,7 @@ async fn only_a_final_reply_vouches_for_the_turn() {
     let profile = Profile::new();
     let id = "s-final";
     let log = profile.log(id);
-    let cases: [(&str, (i64, i64, Vec<u8>), Option<i64>, LoggedOutcome); 4] = [
+    let cases: [(&str, Step, Option<i64>, LoggedOutcome); 4] = [
         (
             "a final reply",
             reply(b"Done."),
