@@ -695,6 +695,16 @@ mod tests {
             .spawn()
             .unwrap();
         let start = start_time(child.id()).unwrap();
+        // `spawn` returns while the exec is still setting up the new stack,
+        // and until then the environment reads back empty.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while carries(child.id(), &ours) != Some(true) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the marker never became readable"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let scan = end_marked_with(&ours, start, Listeners::End, None, |_| false);
         child.kill().unwrap();
         child.wait().unwrap();

@@ -41727,6 +41727,15 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), manager.inner.tick())
             .await
             .expect("the tick did not wait for the server check");
+        // The spawned check runs once this task yields; wait until it has
+        // asked and hangs at the gate.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while servers.asked.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the server check never started");
         assert!(manager.inner.reaper_check_running());
         assert!(session_is_live(&manager, &thread_id).await);
         // Another look while it runs asks nothing more and ends nothing.
