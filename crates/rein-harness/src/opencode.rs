@@ -508,6 +508,10 @@ impl HarnessSession for OpenCodeSession {
         Some(self.pid)
     }
 
+    fn own_ports(&self) -> Vec<u16> {
+        port_of(&self.base_url).into_iter().collect()
+    }
+
     fn kind(&self) -> HarnessKind {
         self.kind
     }
@@ -1000,6 +1004,15 @@ pub fn detect_opencode_install() -> crate::Detection {
             .map(move |name| directory.join(name))
     });
     crate::versions::detect_first(candidates, probe_version)
+}
+
+/// The port in a loopback base URL such as `http://127.0.0.1:4096`.
+fn port_of(base_url: &str) -> Option<u16> {
+    let authority = base_url
+        .split_once("://")
+        .map_or(base_url, |(_, rest)| rest);
+    let authority = authority.split('/').next().unwrap_or(authority);
+    authority.rsplit_once(':')?.1.parse().ok()
 }
 
 /// A started `opencode serve` that answers on its port.
@@ -1818,6 +1831,14 @@ mod tests {
 
     fn spec() -> SessionSpec {
         crate::test_spec()
+    }
+
+    #[test]
+    fn the_server_port_is_read_from_its_base_url() {
+        assert_eq!(port_of("http://127.0.0.1:4096"), Some(4096));
+        assert_eq!(port_of("http://127.0.0.1:4096/"), Some(4096));
+        assert_eq!(port_of("http://[::1]:5000/api"), Some(5000));
+        assert_eq!(port_of("http://127.0.0.1"), None);
     }
 
     #[test]

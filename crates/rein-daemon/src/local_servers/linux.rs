@@ -31,12 +31,15 @@ pub(crate) fn parse_stat(raw: &str) -> Option<ProcessRow> {
     let rest: Vec<&str> = raw.get(close + 1..)?.split_whitespace().collect();
     // state, ppid, pgrp, session, … starttime is the 20th after the name.
     let ppid = rest.get(1)?.parse().ok()?;
+    let started = rest.get(19).and_then(|field| field.parse().ok());
     Some(ProcessRow {
         pid,
         ppid,
         name: (!name.is_empty()).then_some(name),
         pgid: rest.get(2).and_then(|field| field.parse().ok()),
-        started: rest.get(19).and_then(|field| field.parse().ok()),
+        started,
+        // The same field a stop and a sampled launch read.
+        identity: started,
     })
 }
 
@@ -221,6 +224,7 @@ mod tests {
         assert_eq!(row.ppid, 1);
         assert_eq!(row.pgid, Some(6990));
         assert_eq!(row.started, Some(987_654));
+        assert_eq!(row.identity, Some(987_654));
     }
 
     #[test]

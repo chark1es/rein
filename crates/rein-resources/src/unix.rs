@@ -748,12 +748,17 @@ fn parse_pids(text: &str) -> Vec<u32> {
 }
 
 impl Tree {
-    pub(super) fn group_members(&self) -> Vec<u32> {
+    pub(super) fn group_members(&self) -> Vec<super::Member> {
         match &self.group.path {
             Some(path) => fs::read_to_string(path.join("cgroup.procs"))
-                .map(|text| parse_pids(&text))
+                .map(|text| {
+                    parse_pids(&text)
+                        .into_iter()
+                        .map(|pid| super::Member { pid, start: None })
+                        .collect()
+                })
                 .unwrap_or_default(),
-            None => super::lock(&self.tracked).pids(),
+            None => super::lock(&self.tracked).members(),
         }
     }
 
@@ -855,11 +860,22 @@ mod tests {
         let (tree, mut child, sleeper) = launch("members");
         tree.capture_descendants();
         let members = tree.members();
-        assert!(members.contains(&child.id()), "{members:?}");
-        assert!(members.contains(&sleeper), "{members:?}");
+        let pids: Vec<u32> = members.iter().map(|member| member.pid).collect();
+        assert!(pids.contains(&child.id()), "{members:?}");
+        assert!(pids.contains(&sleeper), "{members:?}");
+        // A sampled member carries the start time it was sampled with.
+        for member in &members {
+            if let Some(start) = member.start {
+                assert_eq!(crate::launch::start_time(member.pid), Some(start));
+            }
+        }
         let by_leader = crate::members_by_leader(&[child.id(), u32::MAX]);
         assert_eq!(by_leader.len(), 1);
-        assert!(by_leader[&child.id()].contains(&sleeper));
+        assert!(
+            by_leader[&child.id()]
+                .iter()
+                .any(|member| member.pid == sleeper)
+        );
         tree.end();
         assert!(tree.members().is_empty());
         assert!(crate::members_by_leader(&[child.id()]).is_empty());
@@ -895,7 +911,7 @@ mod tests {
         let job: u32 = line.trim().parse().unwrap();
         // The shell is gone, so the job was reparented.
         let _ = child.wait();
-        let listed = tree.members().contains(&job);
+        let listed = tree.members().iter().any(|member| member.pid == job);
         let marked = crate::marked_leader(job) == Some(leader);
         assert!(listed || marked, "the detached job is not the launch's");
         // A process that never carried the marker is nobody's.

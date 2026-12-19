@@ -30,10 +30,16 @@ pub fn start_time(pid: u32) -> Option<u64> {
 /// Whether ending a launch leaves its processes that serve on a port alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Listeners {
-    /// Leave a process that holds a listening socket running: a dev server
-    /// the person may still be previewing when a session ends on its own.
+    /// Leave a process that holds a listening socket running, or one whose
+    /// sockets cannot all be checked.
+    ///
+    /// No production caller since ADR-203: a sampled launch now ends like a
+    /// cgroup or a Windows job, listeners and all, and the idle reaper keeps
+    /// a session whose agent server listens instead. Kept, with its test, for
+    /// a caller that must spare listeners again.
     Spare,
-    /// End them too: the daemon that owned the launch is gone.
+    /// End them too: every launch end (a session that ended, the daemon's
+    /// shutdown, a startup sweep after a crash).
     End,
 }
 

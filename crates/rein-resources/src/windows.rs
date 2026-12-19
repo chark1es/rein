@@ -297,8 +297,11 @@ fn job_pids(job: &Job) -> Vec<u32> {
 }
 
 impl Tree {
-    pub(super) fn group_members(&self) -> Vec<u32> {
+    pub(super) fn group_members(&self) -> Vec<super::Member> {
         job_pids(&self.group.job)
+            .into_iter()
+            .map(|pid| super::Member { pid, start: None })
+            .collect()
     }
 
     /// Attach either a suspended harness or a waiting PTY trampoline.

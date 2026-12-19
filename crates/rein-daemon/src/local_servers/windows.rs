@@ -185,6 +185,7 @@ mod imp {
                     // left the tree.
                     pgid: None,
                     started: None,
+                    identity: None,
                 });
                 more = Process32NextW(snapshot, &mut entry) != 0;
             }

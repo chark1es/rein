@@ -210,6 +210,10 @@ impl HarnessSession for ScrubbedSession {
         self.inner.process_id()
     }
 
+    fn own_ports(&self) -> Vec<u16> {
+        self.inner.own_ports()
+    }
+
     fn session_id(&self) -> Option<String> {
         self.inner.session_id()
     }

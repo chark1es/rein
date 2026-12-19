@@ -258,10 +258,21 @@ pub fn shutdown() {
     }
 }
 
+/// One process in a launch's workload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Member {
+    pub pid: u32,
+    /// Its start time as the sampler saw it, in [`launch::start_time`]'s
+    /// unit, so a reader can tell a pid reused since the sample from the
+    /// process it was. `None` for a kernel group's member (a cgroup, a
+    /// Windows job), which the kernel drops the moment it exits.
+    pub start: Option<u64>,
+}
+
 /// The live launches whose leaders are `leaders`, each with the processes
 /// in its workload now (see [`Tree::members`]). A leader with no live launch
 /// is left out.
-pub fn members_by_leader(leaders: &[u32]) -> HashMap<u32, Vec<u32>> {
+pub fn members_by_leader(leaders: &[u32]) -> HashMap<u32, Vec<Member>> {
     live_trees()
         .into_iter()
         .filter_map(|tree| {
@@ -438,7 +449,7 @@ impl Tree {
     /// process that left the leader's tree (`setsid`, `nohup … &`); the
     /// sampled set keeps one it saw before it was reparented. Empty once the
     /// launch ended or when its group cannot be read.
-    pub fn members(&self) -> Vec<u32> {
+    pub fn members(&self) -> Vec<Member> {
         if self.stopped.load(Ordering::Acquire) {
             return Vec::new();
         }

@@ -7,19 +7,25 @@
 //! leaving the tree (ADR-203): a cgroup, a Windows job, the processes the
 //! sampler saw, the launch's process group, or the launch's environment
 //! marker. `npm run dev &` from a shell that exits at once is reparented to
-//! init, so ancestry alone loses it. The harness process itself is left out:
-//! its own ports (OpenCode's server, a debugger) are the harness's, not
-//! something the agent started. A terminal's shell is kept, because
-//! `exec`-ing a server from the prompt replaces the shell with it.
+//! init, so ancestry alone loses it. The harness itself is left out: its own
+//! ports (OpenCode's server, a debugger) are the harness's, not something the
+//! agent started. The harness is the session's process and, when that is
+//! only a launcher (`cmd.exe /c opencode.cmd`, a Node bin shim, `npx`), the
+//! launchers below it down to the first real program ([`harnesses`]); the
+//! ports a session reports as its own are left out whichever process holds
+//! them. A terminal's shell is kept, because `exec`-ing a server from the
+//! prompt replaces the shell with it.
 //!
 //! Two kinds of listener are never a thread's server (ADR-203): a browser's
 //! DevTools endpoint (`--remote-debugging-port=`, an automation browser), and
 //! an MCP server the harness itself started (in the harness's own process
-//! group, or its direct child, with an MCP server's command line).
+//! group, its direct child, or on Windows under only `cmd`/`npx`/`node`
+//! launchers, with an MCP server's command line).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use rein_harness::resources::Member;
 use rein_protocol::{LocalServer, LocalServerSource, ThreadId};
 
 /// One row of the process table.
@@ -34,6 +40,10 @@ pub(crate) struct ProcessRow {
     /// When it started, in a unit that only compares within one table
     /// (Linux: clock ticks since boot; macOS: seconds since the epoch).
     pub(crate) started: Option<u64>,
+    /// Its start time in the unit a stop checks (`kill::identify`) and a
+    /// sampled launch records, where the table reads it exactly (Linux), so
+    /// a pid reused since the table was read is never taken for it.
+    pub(crate) identity: Option<u64>,
 }
 
 /// The address a listening socket is bound to, when the daemon can reach it
@@ -86,6 +96,100 @@ pub(crate) struct Root {
     pub(crate) thread_id: ThreadId,
     pub(crate) pid: u32,
     pub(crate) source: LocalServerSource,
+    /// The ports a harness session reported as its own (OpenCode's server):
+    /// never the thread's servers, whichever process holds them.
+    pub(crate) ports: Vec<u16>,
+}
+
+/// Most launchers followed from a session's process to its harness, or
+/// from an MCP server up to its harness.
+const MAX_LAUNCHERS: usize = 6;
+
+/// A process table's short name for a program: lowercased, without its
+/// folder, arguments or Windows extension (`npm exec x` → `npm`).
+fn program(name: &str) -> String {
+    let name = name.split_whitespace().next().unwrap_or(name);
+    let name = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    [".exe", ".cmd", ".bat"]
+        .iter()
+        .find_map(|ext| name.strip_suffix(ext))
+        .map_or_else(|| name.clone(), str::to_owned)
+}
+
+/// A program that only starts another: `cmd.exe` running a `.cmd` shim, a
+/// Node bin shim, `npx` and the other package runners.
+fn is_launcher(name: Option<&str>) -> bool {
+    name.map(program).is_some_and(|program| {
+        matches!(
+            program.as_str(),
+            "cmd" | "node" | "npx" | "npm" | "bun" | "bunx" | "pnpm" | "pnpx" | "yarn"
+        )
+    })
+}
+
+/// A shell, or `cmd`: how an agent runs a command, so never a launcher's
+/// target on the way down to a harness.
+fn is_shell(name: Option<&str>) -> bool {
+    name.map(program).is_some_and(|program| {
+        matches!(
+            program.as_str(),
+            "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "nu" | "cmd" | "powershell" | "pwsh"
+        )
+    })
+}
+
+/// Each thread's harness processes: every agent root, and below one that is
+/// only a launcher, each launcher's single child down to the first real
+/// program (`cmd.exe` → `node` shim → `opencode`). A step is taken only to a
+/// single child that is not a shell (an agent's command), and on Unix only
+/// within the root's process group, since an agent runs each command in a
+/// group of its own.
+pub(crate) fn harnesses(processes: &[ProcessRow], roots: &[Root]) -> HashMap<ThreadId, Vec<u32>> {
+    let rows: HashMap<u32, &ProcessRow> = processes.iter().map(|row| (row.pid, row)).collect();
+    let mut children: HashMap<u32, Vec<&ProcessRow>> = HashMap::new();
+    for row in processes {
+        if row.pid != row.ppid {
+            children.entry(row.ppid).or_default().push(row);
+        }
+    }
+    let mut harnesses: HashMap<ThreadId, Vec<u32>> = HashMap::new();
+    for root in roots
+        .iter()
+        .filter(|root| root.source == LocalServerSource::Agent)
+    {
+        let chain = harnesses.entry(root.thread_id.clone()).or_default();
+        chain.push(root.pid);
+        let mut current = root.pid;
+        for _ in 0..MAX_LAUNCHERS {
+            let Some(row) = rows.get(&current) else {
+                break;
+            };
+            if !is_launcher(row.name.as_deref()) {
+                break;
+            }
+            let [child] = children
+                .get(&current)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+            else {
+                break;
+            };
+            let same_group = match (row.pgid, child.pgid) {
+                (Some(group), Some(child_group)) => group == child_group,
+                _ => true,
+            };
+            if is_shell(child.name.as_deref()) || !same_group || chain.contains(&child.pid) {
+                break;
+            }
+            chain.push(child.pid);
+            current = child.pid;
+        }
+    }
+    harnesses
 }
 
 /// Bounds the walk, so a process table with a cycle in it (a recycled parent
@@ -110,7 +214,7 @@ pub(crate) type Owners = HashMap<u32, (ThreadId, LocalServerSource)>;
 pub(crate) fn owners(
     processes: &[ProcessRow],
     roots: &[Root],
-    members: &HashMap<u32, Vec<u32>>,
+    members: &HashMap<u32, Vec<Member>>,
     daemon_pid: u32,
 ) -> Owners {
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -125,7 +229,7 @@ pub(crate) fn owners(
             groups.entry(pgid).or_default().push(row.pid);
         }
     }
-    let alive: HashSet<u32> = processes.iter().map(|row| row.pid).collect();
+    let rows: HashMap<u32, &ProcessRow> = processes.iter().map(|row| (row.pid, row)).collect();
     let mut owned: Owners = HashMap::new();
     let mut seen: HashSet<u32> = HashSet::new();
     // Terminals first: a shell's pid is its own root, and a terminal is the
@@ -174,12 +278,21 @@ pub(crate) fn owners(
     // Pass 2: what left the tree but stayed in the launch.
     for root in &ordered {
         let mut start: Vec<u32> = vec![root.pid];
-        for &member in members
+        for member in members
             .get(&root.pid)
             .map(Vec::as_slice)
             .unwrap_or_default()
         {
-            if member == daemon_pid || !alive.contains(&member) || !seen.insert(member) {
+            // A sampled member whose pid now names a later process is not
+            // the launch's any more.
+            let same =
+                rows.get(&member.pid)
+                    .is_some_and(|row| match (member.start, row.identity) {
+                        (Some(sampled), Some(now)) => sampled == now,
+                        _ => true,
+                    });
+            let member = member.pid;
+            if member == daemon_pid || !same || !seen.insert(member) {
                 continue;
             }
             if owned.len() >= MAX_OWNED {
@@ -282,27 +395,42 @@ pub(crate) fn names_mcp_server(command: &str) -> bool {
     })
 }
 
+/// Whether `row` was started by one of `harnesses` through launchers only
+/// (`cmd /c npx …` on Windows: harness → `cmd` → `node` → the server).
+fn launched_by(row: &ProcessRow, harnesses: &[u32], rows: &HashMap<u32, &ProcessRow>) -> bool {
+    let mut parent = row.ppid;
+    for _ in 0..MAX_LAUNCHERS {
+        let Some(launcher) = rows.get(&parent) else {
+            return false;
+        };
+        if !is_launcher(launcher.name.as_deref()) || launcher.pid == launcher.ppid {
+            return false;
+        }
+        if harnesses.contains(&launcher.ppid) {
+            return true;
+        }
+        parent = launcher.ppid;
+    }
+    false
+}
+
 /// The listening processes a thread does not own as servers (ADR-203):
 /// DevTools endpoints, and MCP servers its harness started. An MCP server
 /// counts as the harness's when it is in the harness's own process group
 /// (agents run each command in a group of its own, so a dev server the agent
-/// started is not) or is the harness's direct child, and its command line
-/// names an MCP server. `commands` holds the command lines of the listening
-/// processes the system would show.
+/// started is not), is the harness's direct child, or, where there are no
+/// groups (Windows), was started through `cmd`/`npx`/`node` launchers only;
+/// and its command line names an MCP server. `harnesses` is [`harnesses`];
+/// `commands` holds the command lines of the listening processes the system
+/// would show.
 pub(crate) fn helpers(
     processes: &[ProcessRow],
-    roots: &[Root],
+    harnesses: &HashMap<ThreadId, Vec<u32>>,
     owners: &Owners,
     commands: &HashMap<u32, String>,
 ) -> HashSet<u32> {
     let rows: HashMap<u32, &ProcessRow> = processes.iter().map(|row| (row.pid, row)).collect();
-    let agents: HashMap<&ThreadId, Vec<u32>> = roots
-        .iter()
-        .filter(|root| matches!(root.source, LocalServerSource::Agent))
-        .fold(HashMap::new(), |mut agents, root| {
-            agents.entry(&root.thread_id).or_default().push(root.pid);
-            agents
-        });
+    let agents = harnesses;
     commands
         .iter()
         .filter(|(pid, command)| {
@@ -319,6 +447,7 @@ pub(crate) fn helpers(
                 harnesses
                     .iter()
                     .any(|harness| row.pgid == Some(*harness) || row.ppid == *harness)
+                    || (row.pgid.is_none() && launched_by(row, harnesses, &rows))
             });
             harness_own && names_mcp_server(command)
         })
@@ -334,9 +463,26 @@ pub(crate) struct Found {
     /// The addresses a tunnel to `(thread, port)` may dial: only those a
     /// socket of that thread listens on, exact loopback binds first.
     pub(crate) endpoints: HashMap<(ThreadId, u16), Vec<SocketAddr>>,
+    /// Each thread's harness's own ports, left out of its servers: what the
+    /// session reported, and what a harness process (a launcher's target)
+    /// listens on. A stop of one is refused.
+    pub(crate) harness_ports: HashMap<ThreadId, BTreeSet<u16>>,
+    /// Every thread's harness processes ([`harnesses`]): never signalled.
+    pub(crate) harness_pids: BTreeSet<u32>,
+    /// Each listed process's start time as the scan saw it, in the unit a
+    /// stop checks, so a stop never signals a later process that reused the
+    /// pid. A process the scan could not identify is missing.
+    pub(crate) identities: HashMap<u32, u64>,
 }
 
 impl Found {
+    /// Whether `port` is `thread_id`'s harness's own.
+    pub(crate) fn harness_port(&self, thread_id: &ThreadId, port: u16) -> bool {
+        self.harness_ports
+            .get(thread_id)
+            .is_some_and(|ports| ports.contains(&port))
+    }
+
     /// The addresses a tunnel to `thread_id`'s `port` may dial.
     pub(crate) fn endpoints(&self, thread_id: &ThreadId, port: u16) -> Vec<SocketAddr> {
         self.endpoints
@@ -416,6 +562,7 @@ pub(crate) fn servers_by_thread(
             .map(|(thread, servers)| (thread, servers.into_values().collect()))
             .collect(),
         endpoints,
+        ..Found::default()
     }
 }
 
@@ -442,7 +589,18 @@ mod tests {
             thread_id: ThreadId::new(thread),
             pid,
             source: LocalServerSource::Agent,
+            ports: Vec::new(),
         }
+    }
+
+    /// Members as a cgroup or a job lists them: no start times.
+    fn kernel(pids: &[u32]) -> Vec<Member> {
+        pids.iter()
+            .map(|pid| Member {
+                pid: *pid,
+                start: None,
+            })
+            .collect()
     }
 
     fn terminal(thread: &str, terminal: &str, pid: u32) -> Root {
@@ -452,6 +610,7 @@ mod tests {
             source: LocalServerSource::Terminal {
                 terminal_id: TerminalId::new(terminal),
             },
+            ports: Vec::new(),
         }
     }
 
@@ -563,7 +722,7 @@ mod tests {
         // (41) is still its child. postgres (30) is nobody's.
         let mut table = table();
         table.extend([row(40, 1, "node"), row(41, 40, "esbuild")]);
-        let members = HashMap::from([(10, vec![10, 11, 12, 40]), (99, vec![30])]);
+        let members = HashMap::from([(10, kernel(&[10, 11, 12, 40])), (99, kernel(&[30]))]);
         let owners = super::owners(&table, &[agent("t1", 10)], &members, 1);
         assert_eq!(owners[&40].0, ThreadId::new("t1"));
         assert_eq!(owners[&41].0, ThreadId::new("t1"));
@@ -592,7 +751,7 @@ mod tests {
 
     #[test]
     fn a_terminal_keeps_what_both_could_claim() {
-        let members = HashMap::from([(10, vec![10, 21])]);
+        let members = HashMap::from([(10, kernel(&[10, 21]))]);
         let roots = [agent("t1", 10), terminal("t2", "term_1", 20)];
         let owners = super::owners(&table(), &roots, &members, 1);
         assert_eq!(owners[&21].0, ThreadId::new("t2"));
@@ -673,8 +832,143 @@ mod tests {
             (62, "chrome --remote-debugging-port=9222".to_owned()),
             (12, "node vite".to_owned()),
         ]);
-        let helpers = helpers(&table, &roots, &owners, &commands);
+        let helpers = helpers(&table, &harnesses(&table, &roots), &owners, &commands);
         assert_eq!(helpers, HashSet::from([60, 62]));
+    }
+
+    #[test]
+    fn a_sampled_member_whose_pid_was_reused_is_not_owned() {
+        let mut table = table();
+        table.push(ProcessRow {
+            identity: Some(500),
+            ..row(40, 1, "node")
+        });
+        let sampled = |start| {
+            HashMap::from([(
+                10,
+                vec![Member {
+                    pid: 40,
+                    start: Some(start),
+                }],
+            )])
+        };
+        let roots = [agent("t1", 10)];
+        assert!(super::owners(&table, &roots, &sampled(500), 1).contains_key(&40));
+        assert!(!super::owners(&table, &roots, &sampled(400), 1).contains_key(&40));
+    }
+
+    /// `opencode.cmd` on Windows: Rust runs `cmd.exe /c`, whose `node` shim
+    /// starts `opencode`, which serves. All three are the harness.
+    fn launcher_table() -> Vec<ProcessRow> {
+        vec![
+            row(1, 0, "reind.exe"),
+            row(10, 1, "cmd.exe"),
+            row(11, 10, "node.exe"),
+            row(12, 11, "opencode.exe"),
+            // What the agent ran: a shell and the dev server under it.
+            row(13, 12, "powershell.exe"),
+            row(14, 13, "node.exe"),
+        ]
+    }
+
+    #[test]
+    fn a_harness_behind_launchers_is_the_harness_down_to_the_real_program() {
+        let launched = launcher_table();
+        let roots = [agent("t1", 10)];
+        let harnesses = harnesses(&launched, &roots);
+        assert_eq!(harnesses[&ThreadId::new("t1")], [10, 11, 12]);
+        // A real program at the root is the harness alone.
+        assert_eq!(harnesses_of(&table(), &[agent("t1", 10)]), [10]);
+        // A launcher with two children, or whose child is a shell, stops it.
+        let mut two = launcher_table();
+        two.push(row(15, 10, "conhost.exe"));
+        assert_eq!(harnesses_of(&two, &roots), [10]);
+        let shell = vec![row(10, 1, "node"), row(11, 10, "bash"), row(12, 11, "vite")];
+        assert_eq!(harnesses_of(&shell, &roots), [10]);
+        // On Unix a step stays in the root's group: an agent's command runs
+        // in a group of its own.
+        let grouped = vec![
+            ProcessRow {
+                pgid: Some(10),
+                ..row(10, 1, "node")
+            },
+            ProcessRow {
+                pgid: Some(11),
+                ..row(11, 10, "python3")
+            },
+        ];
+        assert_eq!(harnesses_of(&grouped, &roots), [10]);
+        let shim = vec![
+            ProcessRow {
+                pgid: Some(10),
+                ..row(10, 1, "node")
+            },
+            ProcessRow {
+                pgid: Some(10),
+                ..row(11, 10, "opencode")
+            },
+        ];
+        assert_eq!(harnesses_of(&shim, &roots), [10, 11]);
+    }
+
+    fn harnesses_of(table: &[ProcessRow], roots: &[Root]) -> Vec<u32> {
+        harnesses(table, roots)
+            .remove(&ThreadId::new("t1"))
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn program_names_lose_their_folder_extension_and_arguments() {
+        assert_eq!(program("C:\\Windows\\System32\\cmd.exe"), "cmd");
+        assert_eq!(program("npm exec @zed/agent"), "npm");
+        assert_eq!(program("NODE.EXE"), "node");
+        assert!(is_launcher(Some("npx.cmd")));
+        assert!(!is_launcher(Some("opencode.exe")));
+        assert!(is_shell(Some("pwsh.exe")));
+    }
+
+    /// Claude on Windows starts a stdio MCP server as `cmd /c npx …`: the
+    /// listening `node` is the harness's grandchild or further down.
+    #[test]
+    fn a_windows_mcp_server_under_launchers_is_the_harness_s() {
+        let table = vec![
+            row(1, 0, "reind.exe"),
+            row(10, 1, "claude.exe"),
+            row(20, 10, "cmd.exe"),
+            row(21, 20, "node.exe"),
+            row(22, 21, "cmd.exe"),
+            row(23, 22, "node.exe"),
+            // An MCP server the agent's shell started on purpose.
+            row(30, 10, "bash.exe"),
+            row(31, 30, "node.exe"),
+        ];
+        let roots = [agent("t1", 10)];
+        let owners = owners(&table, &roots, 1);
+        let commands = HashMap::from([
+            (23, "node mcp-remote http://127.0.0.1:1/mcp".to_owned()),
+            (31, "node @playwright/mcp --port 8931".to_owned()),
+        ]);
+        let helpers = helpers(&table, &harnesses(&table, &roots), &owners, &commands);
+        assert_eq!(helpers, HashSet::from([23]));
+        // Where there are groups, the group decides, not the launchers.
+        let grouped: Vec<ProcessRow> = table
+            .iter()
+            .map(|row| ProcessRow {
+                pgid: Some(row.pid),
+                ..row.clone()
+            })
+            .collect();
+        let helpers = helpers_for(&grouped, &roots, &commands);
+        assert!(helpers.is_empty(), "{helpers:?}");
+    }
+
+    fn helpers_for(
+        table: &[ProcessRow],
+        roots: &[Root],
+        commands: &HashMap<u32, String>,
+    ) -> HashSet<u32> {
+        let owners = owners(table, roots, 1);
+        helpers(table, &harnesses(table, roots), &owners, commands)
     }
 
     #[test]

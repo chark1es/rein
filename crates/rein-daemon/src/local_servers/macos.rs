@@ -66,6 +66,8 @@ pub(crate) fn parse_ps(raw: &str, now: u64) -> Vec<ProcessRow> {
                 name,
                 pgid,
                 started: elapsed.map(|elapsed| now.saturating_sub(elapsed)),
+                // `ps` gives whole seconds; the scan asks the OS instead.
+                identity: None,
             })
         })
         .collect()

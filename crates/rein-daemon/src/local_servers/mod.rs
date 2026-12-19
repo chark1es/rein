@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
+use rein_harness::resources::Member;
 use scan::{Found, Listening, ProcessRow, Root};
 
 /// The environment variable that turns discovery off when set to `0`.
@@ -64,13 +65,19 @@ pub(crate) trait Probe: Send + Sync + 'static {
     /// The command lines of `pids` the system shows this user, read only
     /// for processes that listen (ADR-203). A pid it cannot read is left out.
     fn commands(&self, pids: &HashSet<u32>) -> HashMap<u32, String>;
+    /// `pid`'s start time in the unit a stop checks, or `None` when the OS
+    /// will not say (ADR-203).
+    fn identity(&self, pid: u32) -> Option<u64> {
+        crate::host_load::kill::identify(pid).map(|identity| identity.0)
+    }
 }
 
 /// The agent launches' kernel workloads (`rein-resources`), which keep a
 /// process that left the harness's tree (ADR-203).
 pub(crate) trait Workloads: Send + Sync + 'static {
-    /// Each live launch's processes, by its leader's pid.
-    fn members(&self, leaders: &[u32]) -> HashMap<u32, Vec<u32>>;
+    /// Each live launch's processes, by its leader's pid, with the start
+    /// time a sampled launch saw each with.
+    fn members(&self, leaders: &[u32]) -> HashMap<u32, Vec<Member>>;
     /// Whether launches are sampled, so a job can leave one unseen and only
     /// its environment marker tells.
     fn marks(&self) -> bool;
@@ -82,7 +89,7 @@ pub(crate) trait Workloads: Send + Sync + 'static {
 pub(crate) struct SystemWorkloads;
 
 impl Workloads for SystemWorkloads {
-    fn members(&self, leaders: &[u32]) -> HashMap<u32, Vec<u32>> {
+    fn members(&self, leaders: &[u32]) -> HashMap<u32, Vec<Member>> {
         rein_harness::resources::members_by_leader(leaders)
     }
 
@@ -143,10 +150,11 @@ pub(crate) fn daemon_roots(
                 .session_processes()
                 .await
                 .into_iter()
-                .map(|(thread_id, pid)| Root {
+                .map(|(thread_id, process)| Root {
                     thread_id,
-                    pid,
+                    pid: process.pid,
                     source: LocalServerSource::Agent,
+                    ports: process.ports,
                 })
                 .collect();
             roots.extend(terminals.thread_processes().into_iter().map(
@@ -154,6 +162,7 @@ pub(crate) fn daemon_roots(
                     thread_id,
                     pid,
                     source: LocalServerSource::Terminal { terminal_id },
+                    ports: Vec::new(),
                 },
             ));
             roots
@@ -359,13 +368,16 @@ impl LocalServerService {
         };
         let ok = result.is_some();
         if let Some(found) = result {
+            // Watchers hear only of a change to what they are shown; what a
+            // stop checks (the harness's ports, start times) is kept current
+            // without waking them.
             self.snapshot.send_if_modified(|current| {
-                if **current == found {
-                    false
-                } else {
+                let shown =
+                    current.servers != found.servers || current.endpoints != found.endpoints;
+                if **current != found {
                     *current = Arc::new(found);
-                    true
                 }
+                shown
             });
         }
         self.scans.send_replace(ScanMark {
@@ -522,18 +534,30 @@ impl LocalServerService {
                 "Try again in a moment",
             ));
         }
-        let server = self
-            .servers(thread_id)
-            .into_iter()
-            .find(|server| server.port == port);
+        let snapshot = Arc::clone(&self.snapshot.borrow());
+        if snapshot.harness_port(thread_id, port) {
+            // The harness's own server (OpenCode's, even behind a launcher).
+            return Err(stop::StopError::Protected.into_proto());
+        }
+        let server = snapshot
+            .servers
+            .get(thread_id)
+            .and_then(|servers| servers.iter().find(|server| server.port == port));
         let Some(server) = server else {
             // Already gone: what the person asked for is true.
             return Ok(());
         };
         let roots = (self.roots)().await;
-        let guard = stop::Guard::new(&roots, self.daemon_pid);
+        let guard = stop::Guard::new(&roots, &snapshot.harness_pids, self.daemon_pid);
         let pid = server.pid;
-        let outcome = tokio::task::spawn_blocking(move || stop::stop_server(pid, &guard))
+        // The start time the scan that listed it saw: a pid reused since is
+        // never signalled.
+        let scanned = snapshot
+            .identities
+            .get(&pid)
+            .copied()
+            .map(crate::host_load::kill::ProcessIdentity);
+        let outcome = tokio::task::spawn_blocking(move || stop::stop_server(pid, scanned, &guard))
             .await
             .map_err(|error| {
                 ProtoError::new(
@@ -675,14 +699,36 @@ fn scan(
     let processes = probe.processes()?;
     let leaders: Vec<u32> = roots.iter().map(|root| root.pid).collect();
     let members = workloads.members(&leaders);
+    let harnesses = scan::harnesses(&processes, roots);
     let mut owners = scan::owners(&processes, roots, &members, daemon_pid);
     let strangers = if workloads.marks() {
         scan::late_strangers(&processes, roots, &owners, daemon_pid)
     } else {
         HashSet::new()
     };
+    // The harness's own ports (ADR-203): those its session reported, and
+    // below, those a harness process listens on (a launcher's target, such
+    // as `opencode serve` under `cmd.exe /c opencode.cmd`).
+    let mut harness_ports: HashMap<ThreadId, std::collections::BTreeSet<u16>> = HashMap::new();
+    for root in roots
+        .iter()
+        .filter(|root| root.source == LocalServerSource::Agent && !root.ports.is_empty())
+    {
+        harness_ports
+            .entry(root.thread_id.clone())
+            .or_default()
+            .extend(root.ports.iter().copied());
+    }
+    let harness_of: HashMap<u32, &ThreadId> = harnesses
+        .iter()
+        .flat_map(|(thread, pids)| pids.iter().map(move |pid| (*pid, thread)))
+        .collect();
     if owners.is_empty() && strangers.is_empty() {
-        return Ok(Found::default());
+        return Ok(Found {
+            harness_ports,
+            harness_pids: harness_of.keys().copied().collect(),
+            ..Found::default()
+        });
     }
     let pids: HashSet<u32> = owners.keys().copied().collect();
     let mut listening = probe.listening(&pids)?;
@@ -719,9 +765,66 @@ fn scan(
     } else {
         probe.commands(&listeners)
     };
-    let helpers = scan::helpers(&processes, roots, &owners, &commands);
+    let helpers = scan::helpers(&processes, &harnesses, &owners, &commands);
     listening.retain(|socket| !helpers.contains(&socket.pid));
-    Ok(scan::servers_by_thread(&owners, &listening, &processes))
+    listening.retain(|socket| {
+        if let Some(thread) = harness_of.get(&socket.pid) {
+            harness_ports
+                .entry((*thread).clone())
+                .or_default()
+                .insert(socket.port);
+            return false;
+        }
+        !owners.get(&socket.pid).is_some_and(|(thread, _)| {
+            harness_ports
+                .get(thread)
+                .is_some_and(|ports| ports.contains(&socket.port))
+        })
+    });
+    // Each listener's start time as this scan saw it (ADR-203): the table's
+    // where it is exact, a sampled launch's for its members, else the OS's
+    // now. One that disagrees with what the scan saw is a reused pid.
+    let rows: HashMap<u32, &ProcessRow> = processes.iter().map(|row| (row.pid, row)).collect();
+    let sampled: HashMap<u32, u64> = members
+        .values()
+        .flatten()
+        .filter_map(|member| Some((member.pid, member.start?)))
+        .collect();
+    let mut identities: HashMap<u32, u64> = HashMap::new();
+    let mut reused: HashSet<u32> = HashSet::new();
+    let listeners: HashSet<u32> = listening.iter().map(|socket| socket.pid).collect();
+    for pid in listeners {
+        let table = rows.get(&pid).and_then(|row| row.identity);
+        let identity = match table {
+            Some(identity) => Some(identity),
+            None => {
+                let now = probe.identity(pid);
+                match (sampled.get(&pid), now) {
+                    (Some(sampled), Some(now)) if *sampled != now => {
+                        reused.insert(pid);
+                        continue;
+                    }
+                    (sampled, now) => now.or(sampled.copied()),
+                }
+            }
+        };
+        if let Some(identity) = identity {
+            identities.insert(pid, identity);
+        }
+    }
+    listening.retain(|socket| !reused.contains(&socket.pid));
+    let mut found = scan::servers_by_thread(&owners, &listening, &processes);
+    found.harness_ports = harness_ports;
+    found.harness_pids = harness_of.keys().copied().collect();
+    let listed: HashSet<u32> = found
+        .servers
+        .values()
+        .flatten()
+        .map(|server| server.pid)
+        .collect();
+    identities.retain(|pid, _| listed.contains(pid));
+    found.identities = identities;
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -739,6 +842,8 @@ pub(crate) mod tests {
         pub(crate) fail: AtomicBool,
         /// Scans wait while set.
         pub(crate) paused: AtomicBool,
+        /// Start times by pid; a pid not here asks the OS.
+        pub(crate) identities: Mutex<HashMap<u32, u64>>,
     }
 
     impl Probe for FixedProbe {
@@ -773,18 +878,25 @@ pub(crate) mod tests {
                 .map(|(pid, command)| (*pid, command.clone()))
                 .collect()
         }
+
+        fn identity(&self, pid: u32) -> Option<u64> {
+            match self.identities.lock().unwrap().get(&pid) {
+                Some(identity) => Some(*identity),
+                None => crate::host_load::kill::identify(pid).map(|identity| identity.0),
+            }
+        }
     }
 
     /// Launch workloads a test sets: members by leader, and markers.
     #[derive(Default)]
     pub(crate) struct FixedWorkloads {
-        pub(crate) members: Mutex<HashMap<u32, Vec<u32>>>,
+        pub(crate) members: Mutex<HashMap<u32, Vec<Member>>>,
         /// pid → the leader whose marker it carries; set means sampled.
         pub(crate) marked: Mutex<Option<HashMap<u32, u32>>>,
     }
 
     impl Workloads for FixedWorkloads {
-        fn members(&self, leaders: &[u32]) -> HashMap<u32, Vec<u32>> {
+        fn members(&self, leaders: &[u32]) -> HashMap<u32, Vec<Member>> {
             self.members
                 .lock()
                 .unwrap()
@@ -883,15 +995,22 @@ pub(crate) mod tests {
             thread_id: ThreadId::new(thread),
             pid,
             source: LocalServerSource::Agent,
+            ports: Vec::new(),
         }
     }
 
     pub(crate) fn agent_root(thread: &str) -> Root {
-        Root {
-            thread_id: ThreadId::new(thread),
-            pid: 100,
-            source: LocalServerSource::Agent,
-        }
+        root(thread, 100)
+    }
+
+    /// Members as a cgroup or a job lists them: no start times.
+    fn kernel(pids: &[u32]) -> Vec<Member> {
+        pids.iter()
+            .map(|pid| Member {
+                pid: *pid,
+                start: None,
+            })
+            .collect()
     }
 
     #[test]
@@ -1164,13 +1283,17 @@ pub(crate) mod tests {
         // The harness itself listening, as if listed (it never is).
         let service = service_with(dir.path(), Arc::clone(&probe), vec![agent_root("t1")]);
         service.start();
-        let guard = stop::Guard::new(&[agent_root("t1")], std::process::id());
+        let guard = stop::Guard::new(
+            &[agent_root("t1")],
+            &std::collections::BTreeSet::new(),
+            std::process::id(),
+        );
         assert_eq!(
-            stop::stop_server(100, &guard),
+            stop::stop_server(100, None, &guard),
             Err(stop::StopError::Protected)
         );
         assert_eq!(
-            stop::stop_server(std::process::id(), &guard),
+            stop::stop_server(std::process::id(), None, &guard),
             Err(stop::StopError::Protected)
         );
         // A scan that fails never stops anything on an old list's word.
@@ -1236,7 +1359,7 @@ pub(crate) mod tests {
             .members
             .lock()
             .unwrap()
-            .insert(100, vec![100, 101, 150]);
+            .insert(100, kernel(&[100, 101, 150]));
         assert_eq!(ports(service.fresh(&t1).await), [3000, 5173]);
         // A sampled launch finds it by its marker instead.
         workloads.members.lock().unwrap().clear();
@@ -1366,6 +1489,7 @@ pub(crate) mod tests {
                     source: LocalServerSource::Terminal {
                         terminal_id: rein_protocol::TerminalId::new("term_1"),
                     },
+                    ports: Vec::new(),
                 },
             ],
         );
@@ -1387,6 +1511,139 @@ pub(crate) mod tests {
         );
         probe.fail.store(true, Ordering::SeqCst);
         assert_eq!(service.agent_listeners(&threads).await, None);
+        service.stop();
+    }
+
+    /// `opencode.cmd` on Windows: the session's process is `cmd.exe`, whose
+    /// `node` shim starts `opencode serve`, which listens. That is the
+    /// harness's own server: not listed, not a reason to keep the session,
+    /// and Stop refuses it. A dev server the agent ran below it still is
+    /// the thread's.
+    #[tokio::test]
+    async fn a_harness_behind_a_launcher_is_never_an_agent_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = Arc::new(FixedProbe::default());
+        let process = |pid: u32, ppid: u32, name: &str| ProcessRow {
+            pid,
+            ppid,
+            name: Some(name.into()),
+            ..ProcessRow::default()
+        };
+        *probe.processes.lock().unwrap() = vec![
+            process(100, 1, "cmd.exe"),
+            process(101, 100, "node.exe"),
+            process(102, 101, "opencode.exe"),
+            process(103, 102, "powershell.exe"),
+            process(104, 103, "node.exe"),
+        ];
+        let socket = |pid: u32, port: u16| Listening {
+            pid,
+            port,
+            bind: scan::Bind::Loopback4,
+        };
+        *probe.listening.lock().unwrap() = vec![socket(102, 4096)];
+        let service = service_with(dir.path(), Arc::clone(&probe), vec![agent_root("t1")]);
+        service.start();
+        let t1 = ThreadId::new("t1");
+        assert!(service.fresh(&t1).await.is_empty());
+        assert_eq!(
+            service.agent_listeners(std::slice::from_ref(&t1)).await,
+            Some(HashSet::new()),
+            "the harness's own server keeps no idle session"
+        );
+        let error = service.stop_listed(&t1, 4096).await.unwrap_err();
+        assert_eq!(error.code, rein_protocol::ProtoErrorCode::Forbidden);
+        assert!(service.snapshot.borrow().harness_pids.contains(&102));
+        // What the agent ran is still its server.
+        probe.listening.lock().unwrap().push(socket(104, 5173));
+        let ports: Vec<u16> = service
+            .fresh(&t1)
+            .await
+            .iter()
+            .map(|server| server.port)
+            .collect();
+        assert_eq!(ports, [5173]);
+        service.stop();
+    }
+
+    /// A port the session reported as its own (OpenCode's `base_url`) is
+    /// the harness's whichever process holds it.
+    #[tokio::test]
+    async fn a_port_the_session_reports_as_its_own_is_never_an_agent_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = vite_probe(5173);
+        probe.listening.lock().unwrap().push(Listening {
+            pid: 101,
+            port: 4096,
+            bind: scan::Bind::Loopback4,
+        });
+        let mut root = agent_root("t1");
+        root.ports = vec![4096];
+        let service = service_with(dir.path(), probe, vec![root]);
+        service.start();
+        let t1 = ThreadId::new("t1");
+        let ports: Vec<u16> = service
+            .fresh(&t1)
+            .await
+            .iter()
+            .map(|server| server.port)
+            .collect();
+        assert_eq!(ports, [5173]);
+        let error = service.stop_listed(&t1, 4096).await.unwrap_err();
+        assert_eq!(error.code, rein_protocol::ProtoErrorCode::Forbidden);
+        service.stop();
+    }
+
+    /// The scan keeps each listener's start time, and drops a sampled
+    /// member whose pid now names a later process.
+    #[tokio::test]
+    async fn a_listener_s_start_time_is_the_one_the_scan_saw() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = vite_probe(5173);
+        probe.processes.lock().unwrap().push(ProcessRow {
+            pid: 150,
+            ppid: 1,
+            name: Some("node".into()),
+            ..ProcessRow::default()
+        });
+        probe.listening.lock().unwrap().push(Listening {
+            pid: 150,
+            port: 3000,
+            bind: scan::Bind::Loopback4,
+        });
+        *probe.identities.lock().unwrap() = HashMap::from([(101, 7), (150, 9)]);
+        // The table's own start time wins where it has one (Linux).
+        probe.processes.lock().unwrap()[1].identity = Some(6);
+        let workloads = Arc::new(FixedWorkloads::default());
+        let sampled = |start| {
+            vec![Member {
+                pid: 150,
+                start: Some(start),
+            }]
+        };
+        workloads.members.lock().unwrap().insert(100, sampled(9));
+        let service = service_with_workloads(
+            dir.path(),
+            Arc::clone(&probe),
+            vec![agent_root("t1")],
+            Arc::clone(&workloads),
+        );
+        service.start();
+        let t1 = ThreadId::new("t1");
+        assert_eq!(service.fresh(&t1).await.len(), 2);
+        assert_eq!(
+            service.snapshot.borrow().identities,
+            HashMap::from([(101, 6), (150, 9)])
+        );
+        // Sampled at another start time: pid 150 was reused since.
+        workloads.members.lock().unwrap().insert(100, sampled(8));
+        let ports: Vec<u16> = service
+            .fresh(&t1)
+            .await
+            .iter()
+            .map(|server| server.port)
+            .collect();
+        assert_eq!(ports, [5173]);
         service.stop();
     }
 

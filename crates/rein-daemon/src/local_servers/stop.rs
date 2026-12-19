@@ -5,16 +5,17 @@
 //! group, since `npm run dev` is a tree (npm, a shell, node) whose parts
 //! share one group, unless that group is one rein must keep: the daemon's,
 //! a harness's (which holds the agent and its MCP servers), or a terminal
-//! shell's. Then only the server process itself is signalled. A harness, the
-//! daemon and pids 0 and 1 are never signalled at all.
+//! shell's. Then only the server process itself is signalled. A harness
+//! (its session's process and the launchers below it down to the real
+//! program), the daemon and pids 0 and 1 are never signalled at all.
 //!
 //! - **Unix:** SIGTERM, then SIGKILL after [`GRACE`] if anything is left.
 //! - **Windows:** `taskkill /T` (a polite close), then `taskkill /T /F`.
 //!
-//! A pid is signalled only while the OS still reports the start time it had
-//! when the stop began, so a pid reused meanwhile is never touched.
+//! A pid is signalled only while the OS still reports the start time the scan
+//! that listed it saw, so a pid reused meanwhile is never touched.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::{Duration, Instant};
 
 use rein_protocol::{LocalServerSource, ProtoError, ProtoErrorCode};
@@ -31,7 +32,7 @@ const POLL: Duration = Duration::from_millis(100);
 /// What a stop may not touch.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Guard {
-    /// Never signalled: the daemon and each harness.
+    /// Never signalled: the daemon and each harness process.
     refuse: HashSet<u32>,
     /// Groups never signalled as a whole: the daemon's, each harness's and
     /// each terminal shell's.
@@ -39,8 +40,10 @@ pub(crate) struct Guard {
 }
 
 impl Guard {
-    /// The guard for a daemon whose threads run `roots`.
-    pub(crate) fn new(roots: &[Root], daemon_pid: u32) -> Self {
+    /// The guard for a daemon whose threads run `roots`, with the harness
+    /// processes a scan found (`scan::harnesses`: each agent root and the
+    /// launchers below it down to the real program).
+    pub(crate) fn new(roots: &[Root], harnesses: &BTreeSet<u32>, daemon_pid: u32) -> Self {
         let mut guard = Self::default();
         guard.refuse.insert(daemon_pid);
         guard.keep_groups.insert(daemon_pid);
@@ -52,6 +55,10 @@ impl Guard {
                 guard.refuse.insert(root.pid);
             }
             guard.keep_groups.insert(root.pid);
+        }
+        for &pid in harnesses {
+            guard.refuse.insert(pid);
+            guard.keep_groups.insert(pid);
         }
         guard
     }
@@ -111,14 +118,25 @@ pub(crate) fn target(pid: u32, group: Option<u32>, guard: &Guard) -> Result<Targ
     })
 }
 
-/// Stops the server `pid`. Already gone counts as stopped.
-pub(crate) fn stop_server(pid: u32, guard: &Guard) -> Result<(), StopError> {
+/// Stops the server `pid`, which the scan that listed it saw start at
+/// `scanned`. Already gone counts as stopped, and so does a pid that now
+/// names a later process: nothing is signalled then. With no scanned start
+/// time (the OS would not say), the one read now is held to instead.
+pub(crate) fn stop_server(
+    pid: u32,
+    scanned: Option<ProcessIdentity>,
+    guard: &Guard,
+) -> Result<(), StopError> {
     // Checked before anything is read, so a protected pid is refused even
     // when it cannot be identified.
     target(pid, None, guard)?;
     let Some(identity) = kill::identify(pid) else {
         return Ok(());
     };
+    if scanned.is_some_and(|scanned| scanned != identity) {
+        // The listed server is gone and its pid was reused.
+        return Ok(());
+    }
     let target = target(pid, group_of(pid), guard)?;
     if !signal(target, pid, identity, false)? {
         return Ok(());
@@ -288,6 +306,7 @@ mod tests {
                 thread_id: ThreadId::new("t1"),
                 pid: 100,
                 source: LocalServerSource::Agent,
+                ports: Vec::new(),
             },
             Root {
                 thread_id: ThreadId::new("t1"),
@@ -295,17 +314,22 @@ mod tests {
                 source: LocalServerSource::Terminal {
                     terminal_id: TerminalId::new("term_1"),
                 },
+                ports: Vec::new(),
             },
         ];
-        Guard::new(&roots, 1)
+        Guard::new(&roots, &BTreeSet::from([100, 101]), 1)
     }
 
     #[test]
     fn the_harness_the_daemon_and_init_are_never_signalled() {
         let guard = guard();
-        for pid in [0, 1, 100] {
+        // 101 is the harness behind the launcher 100 (`cmd.exe` →
+        // `opencode`), on Windows with no group.
+        for pid in [0, 1, 100, 101] {
             assert_eq!(target(pid, Some(pid), &guard), Err(StopError::Protected));
+            assert_eq!(target(pid, None, &guard), Err(StopError::Protected));
         }
+        assert_eq!(stop_server(101, None, &guard), Err(StopError::Protected));
     }
 
     #[test]
@@ -356,7 +380,7 @@ mod tests {
     fn a_server_ends_at_the_polite_signal() {
         let (pid, reaper) = spawn_group("echo up; exec sleep 30");
         let started = Instant::now();
-        stop_server(pid, &guard()).expect("stop");
+        stop_server(pid, kill::identify(pid), &guard()).expect("stop");
         reaper.join().unwrap();
         assert!(started.elapsed() < GRACE, "it ended without the grace");
     }
@@ -367,7 +391,7 @@ mod tests {
         // The shell ignores SIGTERM and so does the sleep it waits on.
         let (pid, reaper) = spawn_group("trap '' TERM; echo up; sleep 30; sleep 30");
         let started = Instant::now();
-        stop_server(pid, &guard()).expect("stop");
+        stop_server(pid, None, &guard()).expect("stop");
         reaper.join().unwrap();
         assert!(started.elapsed() >= GRACE, "SIGKILL waited for the grace");
         assert!(kill::identify(pid).is_none() || defunct(pid));
@@ -376,6 +400,19 @@ mod tests {
     #[test]
     fn a_server_that_is_gone_is_already_stopped() {
         // A pid no process has: nothing to do.
-        assert_eq!(stop_server(u32::MAX - 7, &guard()), Ok(()));
+        assert_eq!(stop_server(u32::MAX - 7, None, &guard()), Ok(()));
+    }
+
+    /// The pid the scan listed now names a later process: it is left alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_pid_that_started_after_the_scan_is_never_signalled() {
+        let (pid, reaper) = spawn_group("echo up; exec sleep 30");
+        let now = kill::identify(pid).expect("identity");
+        let earlier = ProcessIdentity(now.0.wrapping_sub(1));
+        assert_eq!(stop_server(pid, Some(earlier), &guard()), Ok(()));
+        assert_eq!(kill::identify(pid), Some(now), "still running");
+        stop_server(pid, Some(now), &guard()).expect("stop");
+        reaper.join().unwrap();
     }
 }

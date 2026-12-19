@@ -208,9 +208,16 @@ impl Tracked {
         self.1.marker = Some(marker.to_owned());
     }
 
-    /// The processes sampled as this launch's, its leader included.
-    pub(super) fn pids(&self) -> Vec<u32> {
-        self.0.keys().copied().collect()
+    /// The processes sampled as this launch's, its leader included, with
+    /// the start time each had when it was sampled.
+    pub(super) fn members(&self) -> Vec<super::Member> {
+        self.0
+            .values()
+            .map(|process| super::Member {
+                pid: process.pid,
+                start: Some(process.start),
+            })
+            .collect()
     }
 
     /// The launch's marker and its leader's start time, once both are known.
