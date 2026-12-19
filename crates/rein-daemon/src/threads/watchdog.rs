@@ -548,26 +548,23 @@ mod tests {
         let start = (Instant::now(), Utc::now());
         window.expired(start.0, start.1, WINDOW, TICK, false);
         window.observe(&HarnessEvent::Reasoning { open: true }, start.0);
-        assert!(window.reasoning());
         // A long think is held, however long it runs.
-        assert!(!walk(
-            &mut window,
-            start,
-            Duration::from_secs(3600),
-            window.reasoning()
-        ));
+        let held = window.reasoning();
+        assert!(held);
+        assert!(!walk(&mut window, start, Duration::from_secs(3600), held));
         let retried = (
             start.0 + Duration::from_secs(3600),
             start.1 + chrono::Duration::seconds(3600),
         );
         window.observe(&retry(Some(5_000)), retried.0);
-        assert!(!window.reasoning(), "a retry ends the hold");
-        assert!(!walk(&mut window, retried, WINDOW, window.reasoning()));
+        let held = window.reasoning();
+        assert!(!held, "a retry ends the hold");
+        assert!(!walk(&mut window, retried, WINDOW, held));
         assert!(walk(
             &mut window,
             retried,
             WINDOW + Duration::from_secs(5),
-            window.reasoning()
+            held
         ));
         assert!(
             window
