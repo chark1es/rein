@@ -1109,7 +1109,7 @@ pub(crate) mod tests {
         for _ in 0..UNREADABLE_SWEEPS + 2 {
             let (ended, kept) = end_survivors(&agents, &SystemKiller, Duration::ZERO, failed);
             assert_eq!(ended, 0);
-            assert_eq!(kept, [record.clone()]);
+            assert_eq!(kept, std::slice::from_ref(&record));
             agents = kept;
         }
 
