@@ -86,6 +86,16 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A big paste into a busy terminal no longer freezes the connection.** Terminal input now waits
+  in a queue per terminal, so a program that is not reading (a running install, a hung command) can
+  no longer stall every thread and terminal on that connection. Past 1 MiB of waiting input, more
+  is refused until the program catches up. Terminals also start clean: they no longer inherit the
+  tmux, screen or zellij session `reind` was started from, or rein's pairing secret (agents don't
+  either), and an AppImage install no longer leaks its bundled libraries into agents and
+  terminals. fish no longer waits 10 seconds at startup, a shell that exits while a background job
+  is still running reports its exit right away, macOS terminals start bash and zsh as login shells
+  with a UTF-8 locale, Windows PowerShell and Command Prompt use UTF-8, and quitting rein closes all
+  terminals at once. See [docs/terminal.md](docs/terminal.md) (ADR-206).
 - **The phone survives running short of memory.** On Android, a WebView renderer the system kills
   for memory (or that crashes) restarts the app instead of crashing it; when the system says it is
   short of memory, on Android or iOS, the app lets go of kept threads it can read again and of
