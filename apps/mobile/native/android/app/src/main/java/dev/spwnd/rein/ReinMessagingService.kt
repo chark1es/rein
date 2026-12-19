@@ -102,7 +102,7 @@ class ReinMessagingService : FirebaseMessagingService() {
       .setContentTitle(content.displayTitle(words))
       .setContentText(text)
       .setPriority(NotificationCompat.PRIORITY_HIGH)
-      .setContentIntent(intentFor(content.threadId))
+      .setContentIntent(intentFor(content.threadId, content.machineId))
     if (!live) {
       return builder
         .setStyle(NotificationCompat.BigTextStyle().bigText(text))
@@ -138,11 +138,16 @@ class ReinMessagingService : FirebaseMessagingService() {
     return builder.build()
   }
 
-  private fun intentFor(threadId: String?): PendingIntent {
+  private fun intentFor(threadId: String?, machineId: String?): PendingIntent {
     val intent = if (threadId == null) {
       Intent(this, MainActivity::class.java)
     } else {
-      Intent(Intent.ACTION_VIEW, Uri.parse(PushContent.deepLink(threadId)), this, MainActivity::class.java)
+      Intent(
+        Intent.ACTION_VIEW,
+        Uri.parse(PushContent.deepLink(threadId, machineId)),
+        this,
+        MainActivity::class.java,
+      )
     }
     intent.addFlags(
       Intent.FLAG_ACTIVITY_NEW_TASK or

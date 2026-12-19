@@ -55,4 +55,16 @@ final class PushDecisionTests: XCTestCase {
     XCTAssertEqual(
       PushDecision.threadId(from: ["thread_id": " th_one "]), "th_one")
   }
+
+  func testATapOpensTheThreadOnItsOwnComputer() {
+    XCTAssertEqual(
+      PushDecision.deepLink(threadId: "th_one", machineId: "m_laptop"),
+      "rein://thread/m_laptop/th_one")
+    XCTAssertEqual(
+      PushDecision.deepLink(threadId: "th one", machineId: "m/x"),
+      "rein://thread/m%2Fx/th%20one")
+    XCTAssertEqual(PushDecision.deepLink(threadId: "th_one", machineId: ""), "rein://thread/th_one")
+    XCTAssertEqual(PushDecision.machineId(from: ["machine_id": " m_laptop "]), "m_laptop")
+    XCTAssertNil(PushDecision.machineId(from: ["thread_id": "th_one"]))
+  }
 }

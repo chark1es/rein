@@ -1,6 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Network changes and lifted background blocks wake the connections
+         (MainActivity.watchNetwork, ADR-221). Firebase's manifest merge also
+         adds it today; declared here so the app never depends on that. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Android 13+ asks before an app may post notifications. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Android 16 promotes an ongoing Live Update to the status bar only

@@ -260,10 +260,11 @@ public final class ReinPushCenter: NSObject, UNUserNotificationCenterDelegate {
     didReceive response: UNNotificationResponse,
     withCompletionHandler completionHandler: @escaping () -> Void
   ) {
-    if let thread = PushDecision.threadId(
-      from: response.notification.request.content.userInfo
-    ) {
-      open(deepLink: PushDecision.deepLink(threadId: thread))
+    let userInfo = response.notification.request.content.userInfo
+    if let thread = PushDecision.threadId(from: userInfo) {
+      open(
+        deepLink: PushDecision.deepLink(
+          threadId: thread, machineId: PushDecision.machineId(from: userInfo)))
     }
     completionHandler()
   }

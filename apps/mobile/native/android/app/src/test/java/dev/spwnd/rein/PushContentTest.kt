@@ -121,6 +121,29 @@ class PushContentTest {
   }
 
   @Test
+  fun aTapOpensTheThreadOnItsOwnComputer() {
+    assertEquals(
+      "rein://thread/m_laptop/th_one",
+      PushContent.deepLink("th_one", "m_laptop"),
+    )
+    // Each part is one path segment, whatever it holds.
+    assertEquals(
+      "rein://thread/m%2Fx/th%20one",
+      PushContent.deepLink("th one", "m/x"),
+    )
+    assertEquals("rein://thread/th_one", PushContent.deepLink("th_one", ""))
+  }
+
+  @Test
+  fun anAlertReadsTheComputerItsThreadIsOn() {
+    val content = PushContent.from(
+      mapOf("thread_id" to "th_one", "machine_id" to " m_laptop ", "state" to "completed"),
+    )
+    assertEquals("m_laptop", content.machineId)
+    assertEquals(null, PushContent.from(mapOf("thread_id" to "th_one")).machineId)
+  }
+
+  @Test
   fun aSingleAlertKeepsItsThreadNotificationId() {
     assertEquals("th_one".hashCode(), PushContent.notificationId("th_one", 0))
     // The group sequence is irrelevant when the alert names a thread.

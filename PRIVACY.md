@@ -58,8 +58,9 @@ If you sign in to the rein service, the relay keeps the following:
   agent finishes, fails, needs approval, asks a question, or (on Android)
   starts working, your computer sends us a short record: the thread's title, the
   project's folder name, the state, and an id. We pass the title, project name
-  and state to Apple or Google to show the alert, and keep only the thread id and
-  its latest state, so the same event never alerts twice.
+  and state to Apple or Google to show the alert, with the thread's id and your
+  computer's rein id so a tap opens it on the right computer, and keep only the
+  thread id and its latest state, so the same event never alerts twice.
 - **Usage and cost reports.** When your computer is signed in, it uploads a
   record of each agent turn: the thread and run ids, the project folder path,
   the agent tool and model used, the provider, token counts, estimated cost and
