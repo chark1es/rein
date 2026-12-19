@@ -3207,6 +3207,74 @@ describe("probe evidence (ADR-092, council r1)", () => {
   });
 });
 
+describe("ping probe (ADR-204)", () => {
+  /** A daemon that answers `ping` ahead of its requests, when `ping` is set. */
+  function pingTransport(ping: boolean): FakeTransport {
+    return new FakeTransport((frame, reply) => {
+      if (frame.body.type === "hello") {
+        reply({
+          type: "hello",
+          protocol_version: 1,
+          server_version: "test",
+          device_id: "dev_test",
+          daemon_machine_id: null,
+          local_host: "host_test",
+          hosts: [],
+          daemon_timezone: "Europe/Berlin",
+          ...(ping ? { ping: true } : {}),
+        });
+        return true;
+      }
+      if (frame.body.type === "ping") {
+        reply({ type: "ack" });
+        return true;
+      }
+      return false;
+    });
+  }
+
+  function sentOf(transport: FakeTransport | undefined, type: ClientRequest["type"]): number {
+    return transport?.sent.filter((frame) => frame.body.type === type).length ?? 0;
+  }
+
+  it("probes a quiet link with ping when the daemon offers it", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => pingTransport(true));
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      await vi.advanceTimersByTimeAsync(10_000);
+      const first = transports[0];
+      expect(sentOf(first, "ping")).toBe(1);
+      expect(sentOf(first, "list_hosts")).toBe(0);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(first?.closed).toBe(false);
+      expect(client.getSnapshot().status).toBe("online");
+      // The shown latency is measured the same way.
+      await expect(client.measureLatency()).resolves.not.toBeNull();
+      expect(sentOf(first, "list_hosts")).toBe(0);
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps probing an older daemon with list_hosts", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, transports } = harness(() => pingTransport(false));
+      client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(sentOf(transports[0], "list_hosts")).toBe(1);
+      expect(sentOf(transports[0], "ping")).toBe(0);
+      client.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("a failed hello (council r1)", () => {
   it("lets Retry open a new socket after an unsupported hello", async () => {
     let opened = 0;

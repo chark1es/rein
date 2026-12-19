@@ -58,6 +58,8 @@ import { lastToast, shownToasts } from "@/test/toasts";
 import {
   applyEvent,
   createThread,
+  enqueueEventForTests,
+  flushEvents,
   discardUnsentMessage,
   dropThread,
   editQueuedMessage,
@@ -233,6 +235,101 @@ describe("loadThreads", () => {
 
     expect(readThreadDraft("load_host_b", "not_in_the_list")).toBe("still unsent");
     expect(readThreadDraft("load_host_other", "another_machine")).toBe("keep for later");
+  });
+
+  function upsert(seq: number, summary: ThreadSummary): EventEnvelope {
+    return { seq, event: { type: "thread_upserted", ...summary } };
+  }
+
+  it("keeps a row from an event newer than the list's head (ADR-204)", async () => {
+    seedHosts(["head_host"]);
+    const working = {
+      ...threadSummary({ threadId: "head_done", host: "head_host" }),
+      agent_state: "working" as const,
+    };
+    const done = { ...working, agent_state: "idle" as const, title: "finished" };
+    // The turn finished at seq 12, while the daemon read its list at head 10.
+    store.setState(applyEvent(getState(), upsert(12, done)));
+    // A thread started after the read is not in the list; one folded before
+    // the head that the list leaves out is gone.
+    const started = threadSummary({ threadId: "head_new", host: "head_host" });
+    store.setState(applyEvent(getState(), upsert(11, started)));
+    const gone = threadSummary({ threadId: "head_gone", host: "head_host" });
+    store.setState(applyEvent(getState(), upsert(5, gone)));
+    fake.response.current = { type: "threads", threads: [working], head_seq: 10 };
+
+    await loadThreads();
+
+    const threads = getState().threads;
+    expect(threads.head_done?.agent_state).toBe("idle");
+    expect(threads.head_done?.title).toBe("finished");
+    expect(threads.head_new).toBeDefined();
+    expect(threads.head_gone).toBeUndefined();
+  });
+
+  it("folds events that arrived before the list first, so the list's newer copy wins", async () => {
+    seedHosts(["head_queue_host"]);
+    const older = threadSummary({ threadId: "head_queued", host: "head_queue_host" });
+    const newer = { ...older, title: "renamed at seq 9" };
+    // An upsert at seq 8 arrived but is not folded yet; the list read at
+    // head 9 already has the rename.
+    enqueueEventForTests(upsert(8, older));
+    fake.response.current = { type: "threads", threads: [newer], head_seq: 9 };
+
+    await loadThreads();
+    flushEvents();
+
+    expect(getState().threads.head_queued?.title).toBe("renamed at seq 9");
+  });
+
+  it("keeps every row object, and the map, when a reload changed nothing (ADR-204)", async () => {
+    seedHosts(["same_host"]);
+    const listed = [
+      {
+        ...threadSummary({ threadId: "same_a", host: "same_host" }),
+        limit: {
+          harness: "claude_code" as const,
+          reset_at: "2026-01-01T05:00:00.000Z",
+          message: "Usage limit reached",
+        },
+      },
+      threadSummary({ threadId: "same_b", host: "same_host" }),
+    ];
+    fake.response.current = { type: "threads", threads: listed, head_seq: 3 };
+    await loadThreads();
+    const first = getState().threads;
+    const rowA = first.same_a;
+
+    // The same data again, as new objects off the wire.
+    fake.response.current = {
+      type: "threads",
+      threads: JSON.parse(JSON.stringify(listed)) as ThreadSummary[],
+      head_seq: 3,
+    };
+    await loadThreads();
+    expect(getState().threads).toBe(first);
+    expect(getState().threads.same_a).toBe(rowA);
+
+    // A nested change replaces that row only.
+    const changed = JSON.parse(JSON.stringify(listed)) as ThreadSummary[];
+    const limit = changed[0]?.limit;
+    if (limit) limit.reset_at = "2026-01-01T06:00:00.000Z";
+    fake.response.current = { type: "threads", threads: changed, head_seq: 3 };
+    await loadThreads();
+    expect(getState().threads).not.toBe(first);
+    expect(getState().threads.same_a).not.toBe(rowA);
+    expect(getState().threads.same_b).toBe(first.same_b);
+  });
+
+  it("takes an older daemon's list as it is", async () => {
+    seedHosts(["old_host"]);
+    const listed = threadSummary({ threadId: "old_row", host: "old_host" });
+    store.setState(applyEvent(getState(), upsert(50, { ...listed, title: "live" })));
+    fake.response.current = { type: "threads", threads: [listed] };
+
+    await loadThreads();
+
+    expect(getState().threads.old_row?.title).toBe("old_row");
   });
 });
 
