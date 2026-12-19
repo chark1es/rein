@@ -183,6 +183,29 @@ transport, login behaviour and usage-limit parsing; a generic agent gets none of
   a reply" and can be retried, instead of showing as completed with nothing in it. A slash command
   (a prompt starting with `/`) may finish silently and still completes. A generic ACP agent's empty
   turn completes as before.
+- **rein reads agy's own record of each turn to find out how it really ended** (ADR-213). agy keeps
+  one SQLite log per session, `<profile>/conversations/<sessionId>.db`, where the profile is
+  `~/.gemini/antigravity-cli` unless `REIN_AGY_GEMINI_DIR` or `REIN_AGY_APP_DATA_DIR` moves it.
+  Before each prompt rein notes the log's last step; when agy ends the turn, rein reads the steps
+  that prompt added (read-only, within a second) and the last reply or error step decides:
+  - a quota or rate-limit error is a usage limit with the reset time agy recorded, so the thread
+    resumes on its own;
+  - a network drop, a timeout or a 5xx is a retryable failure, and so is a 404 once the model had
+    started answering (before that it is an unknown model and is not retried);
+  - a saved thinking block the model rejects retires the agent's conversation, so the next message
+    starts a fresh session with the thread's history (ADR-200);
+  - a Google account that needs verifying asks you to run agy on that computer to verify it;
+  - any other error step fails the turn with a retryable "Antigravity stopped this turn because of
+    an error";
+  - a finished reply step that asks for no more tools means the model answered, so a turn whose
+    reply never reached the stream completes instead of failing as empty.
+
+  agy reports a quota hit it recognised itself as the stop reason `refusal`. rein treats that as a
+  usage limit too: with the reset time when the log has the quota error, otherwise as a limit with
+  no reset time (a logged failure wins).
+
+  If the log is missing, locked, a link, or not in a shape rein knows, the turn is reported exactly
+  as agy said, and the empty-reply rule above still applies.
 - **rein's MCP hub accepts agy's `notifications/roots/list_changed`** (and any other notification)
   with `202 Accepted`, so agy keeps its connection to the hub.
 
