@@ -126,4 +126,3 @@ describe("thinking orbs", () => {
     document.documentElement.classList.remove("dark");
   });
 });
-
