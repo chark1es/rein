@@ -115,6 +115,7 @@ import {
 } from "./cache/instance";
 import { hostKeyFor, type SavedLog, type ThreadCache } from "./cache/threadCache";
 import { type HeldStatus, readAllHeldReplies, removeHeldReply, saveHeldReply } from "./heldReplies";
+import { knownNotKept } from "./keptMachines";
 import {
   defaultNewThreadMachine,
   LOCAL_MACHINE,
@@ -775,22 +776,6 @@ export const LINKED_COMPUTER_WAIT_MS = 20_000;
 /** The tapped alert waiting for its computer, if any. */
 let waitingLink: { timer: ReturnType<typeof setTimeout>; unsubscribe: () => void } | null = null;
 
-/**
- * The account machines this device settled on keeping (or already reaches
- * another way), once the account's machine list was read; null before that,
- * on a cold start (ADR-221). Machine sync keeps it current.
- */
-let keptAccountMachines: ReadonlySet<string> | null = null;
-
-/**
- * Records which account machines this device keeps, or null while the
- * account's machine list is not read yet. A tapped alert for a machine
- * outside a known set says so at once instead of waiting.
- */
-export function noteKeptAccountMachines(machineIds: ReadonlySet<string> | null): void {
-  keptAccountMachines = machineIds;
-}
-
 function tellLinkIsElsewhere(): void {
   pushToast({
     variant: "info",
@@ -863,7 +848,7 @@ export function openLinkedThread(target: ThreadLinkTarget): void {
   // A warm tap: the account's list is read and this device does not keep
   // that computer (removed here, never compared, or not on the account), so
   // waiting cannot help. Only a cold start waits for its computer.
-  if (keptAccountMachines !== null && !keptAccountMachines.has(machineId)) {
+  if (knownNotKept(machineId)) {
     tellLinkIsElsewhere();
     return;
   }

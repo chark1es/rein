@@ -1414,8 +1414,10 @@ describe("every computer at once (ADR-115)", () => {
       // what is on screen from a clean slate rather than the history.
       toast.dismiss();
       const onScreen = () => toast.getToasts().filter((entry) => "type" in entry);
+      // The store's own copy: modules are reset before each test.
+      const { noteKeptAccountMachines } = await import("./keptMachines");
       vi.useFakeTimers();
-      store.noteKeptAccountMachines(new Set(["m_laptop", "m_desk"]));
+      noteKeptAccountMachines(new Set(["m_laptop", "m_desk"]));
       try {
         const route = store.getState().ui.route;
         store.openLinkedThread({ threadId: "t_x", machineId: "m_elsewhere" });
@@ -1428,20 +1430,21 @@ describe("every computer at once (ADR-115)", () => {
         vi.advanceTimersByTime(store.LINKED_COMPUTER_WAIT_MS);
         expect(onScreen()).toHaveLength(0);
       } finally {
-        store.noteKeptAccountMachines(null);
+        noteKeptAccountMachines(null);
         vi.useRealTimers();
       }
     });
 
     it("still waits on a warm tap for a computer this device keeps but has not reached", async () => {
-      store.noteKeptAccountMachines(new Set(["m_laptop", "m_desk", "m_studio"]));
+      const { noteKeptAccountMachines } = await import("./keptMachines");
+      noteKeptAccountMachines(new Set(["m_laptop", "m_desk", "m_studio"]));
       try {
         store.openLinkedThread({ threadId: "t_s", machineId: "m_studio" });
         await keepStudio();
         expect(store.getState().focus).toBe(STUDIO);
         expect(store.getState().ui.route).toEqual({ kind: "thread", threadId: "t_s" });
       } finally {
-        store.noteKeptAccountMachines(null);
+        noteKeptAccountMachines(null);
       }
     });
   });

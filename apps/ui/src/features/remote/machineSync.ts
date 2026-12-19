@@ -55,11 +55,11 @@ import {
   focusMachine,
   getState,
   keepMachine,
-  noteKeptAccountMachines,
   onMachineReady,
   releaseMachine,
   store,
 } from "@/lib/store/appStore";
+import { noteKeptAccountMachines } from "@/lib/store/keptMachines";
 import {
   LOCAL_MACHINE,
   type MachineKey,

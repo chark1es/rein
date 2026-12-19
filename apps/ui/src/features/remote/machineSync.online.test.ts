@@ -104,5 +104,11 @@ describe("machineSync ends the own-machine wait on foreground local online trans
       expect.objectContaining({ name: "remote-box" }),
       expect.any(Function),
     );
+
+    // A tapped alert can now tell a computer this device keeps from one it
+    // does not, without waiting (ADR-221).
+    const { knownNotKept } = await import("@/lib/store/keptMachines");
+    expect(knownNotKept("m-remote")).toBe(false);
+    expect(knownNotKept("m-elsewhere")).toBe(true);
   });
 });
