@@ -45,7 +45,12 @@ import {
 } from "@/lib/store/appStore";
 import { SCOPE_SEPARATOR } from "@/lib/store/machines";
 import { watchAppAway } from "./appAway";
-import { browserDaemon, browserWayIn, readBrowserDaemonLink } from "./daemonLink";
+import {
+  browserDaemon,
+  browserWayIn,
+  readBrowserDaemonLink,
+  saveBrowserDaemon,
+} from "./daemonLink";
 import { markDelivered, takeUndelivered } from "./deliveredLinks";
 import { hostedPageCannotOpen, isHostedWeb } from "./hosted";
 import { directLinkOffer, offerPairingLink, recordAnsweredLaunchLinks } from "./linkOffer";
@@ -63,6 +68,7 @@ import { rememberOidcCallback } from "./pending";
 import { DEV_CONNECT } from "./phoneStart";
 import { nativeTakePendingPushLink } from "./push";
 import {
+  addressBarIsTrusted,
   getSecret,
   peekSecret,
   prepareSecrets,
@@ -235,12 +241,20 @@ export async function commitPairing(
   pairing: Pairing,
   { reload = false, beforeMount = false }: { reload?: boolean; beforeMount?: boolean } = {},
 ): Promise<void> {
-  const tokenChanged = peekSecret(TOKEN_KEY) !== pairing.token;
   const url = new URL(window.location.href);
   const daemonChanged = url.searchParams.get("daemon") !== pairing.daemon;
 
-  await setSecret(TOKEN_KEY, pairing.token);
-  await setSecret(PAIRING_KEY, JSON.stringify(pairing));
+  let tokenChanged: boolean;
+  if (addressBarIsTrusted()) {
+    tokenChanged = peekSecret(TOKEN_KEY) !== pairing.token;
+    await setSecret(TOKEN_KEY, pairing.token);
+    await setSecret(PAIRING_KEY, JSON.stringify(pairing));
+  } else {
+    // A browser tab (ADR-230): `rein.token` belongs to the default daemon
+    // only, so another daemon's token goes in its own record.
+    tokenChanged = browserDaemon().token !== pairing.token;
+    await saveBrowserDaemon(pairing.daemon, pairing.token);
+  }
   // Clean up anything a pre-ADR-038 build left behind, including the token
   // from a dev deep link that put it in the address bar.
   try {

@@ -239,9 +239,11 @@ function DaemonOffer({ offer }: { offer: DaemonLinkOffer }) {
     notes.length > 0
       ? offer.usesSavedToken
         ? t("add.offer.daemonSavedToken")
-        : offer.token === null
-          ? t("add.offer.daemonBringsNoToken")
-          : t("add.offer.daemonBringsToken")
+        : offer.replacesSavedToken
+          ? t("add.offer.daemonBringsReplacingToken")
+          : offer.token === null
+            ? t("add.offer.daemonBringsNoToken")
+            : t("add.offer.daemonBringsToken")
       : offer.tokenOnly
         ? t("add.offer.daemonTokenReplaces")
         : offer.usesSavedToken

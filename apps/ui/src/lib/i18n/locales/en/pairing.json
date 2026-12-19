@@ -187,6 +187,7 @@
       "daemonReplacesDirect": "This browser is paired directly with {{name}}. Connecting forgets that pairing, so going back to it takes a new pairing link.",
       "daemonReplacesDirectUnnamed": "This browser is paired directly with a computer. Connecting forgets that pairing, so going back to it takes a new pairing link.",
       "daemonBringsToken": "The link brings its own access token; it is saved only if you connect.",
+      "daemonBringsReplacingToken": "It is the daemon this browser uses, and the link brings a different access token, which takes the place of the saved one if you connect.",
       "daemonBringsNoToken": "The link brings no access token, so that daemon may refuse this browser. Your saved token is not sent to it.",
       "daemonSavedToken": "It uses the access token already saved here for the daemon on this computer.",
       "daemonBackToDefault": "This browser uses {{current}} now. Connecting goes back to the daemon on this computer, with the access token already saved here for it."

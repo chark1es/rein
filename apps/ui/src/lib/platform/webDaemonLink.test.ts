@@ -447,6 +447,82 @@ describe("the default daemon's saved token", () => {
   });
 });
 
+describe("Connect by URL in a browser tab", () => {
+  it("keeps the default daemon's token, and a no-token link back to it uses that token", async () => {
+    await savedToken();
+    const { adoptDaemon } = await import("@/features/remote/addComputer");
+    await adoptDaemon("ws://192.168.1.5:47800/ws", FROM_LINK);
+    const there = await boot("/");
+    expect(there.secrets.peekSecret("rein.token")).toBe(SAVED);
+    expect(there.config).toMatchObject({ daemonUrl: "ws://192.168.1.5:47800/ws", token: FROM_LINK });
+
+    const back = await boot(`/?daemon=${enc("ws://127.0.0.1:47800/ws")}`);
+    const offer = back.offers.currentLinkOffer();
+    expect(offer).toMatchObject({ kind: "daemon", usesSavedToken: true, token: null });
+    await back.daemonLink.acceptDaemonLink(
+      back.offers.takeLinkOffer(offer as NonNullable<typeof offer>) as never,
+      vi.fn(),
+    );
+    const home = await boot("/");
+    expect(home.config).toMatchObject({ daemonUrl: null, token: SAVED });
+  });
+});
+
+describe("a yes to a daemon link", () => {
+  it("restarts without the link's `?secure=`, `?relay=` or `?connect=`", async () => {
+    const { inboxRestartAddress } = await import("./daemonLink");
+    expect(
+      inboxRestartAddress("?secure=1&theme=dark&relay=1&connect=https%3A%2F%2Fc.example"),
+    ).toBe("/?theme=dark");
+    expect(inboxRestartAddress("?secure=1")).toBe("/");
+  });
+
+  it("dials the consented daemon in plain text even if the link said `?secure=1`", async () => {
+    const page = await boot(`/?secure=1&daemon=${enc("ws://127.0.0.1:47801/ws")}&token=${FROM_LINK}`);
+    const offer = page.offers.currentLinkOffer();
+    await page.daemonLink.acceptDaemonLink(
+      page.offers.takeLinkOffer(offer as NonNullable<typeof offer>) as never,
+      vi.fn(),
+    );
+    const next = await boot(page.daemonLink.inboxRestartAddress(window.location.search));
+    expect(next.config).toMatchObject({
+      daemonUrl: "ws://127.0.0.1:47801/ws",
+      token: FROM_LINK,
+      localSecure: false,
+    });
+  });
+
+  it("leaves the direct pairing and the computer in front alone when saving fails", async () => {
+    await savedToken();
+    const first = await boot("/");
+    await first.secrets.setSecret("rein.secure.pairing-uri", DIRECT_LINK);
+    const active = { machineId: "m-orion", machineName: "orion" };
+    window.localStorage.setItem(
+      "rein.remote.active",
+      JSON.stringify({
+        connectUrl: "https://connect.example",
+        ...active,
+        daemonNoiseKey: "cd".repeat(32),
+        addresses: [],
+        online: true,
+        relay: true,
+      }),
+    );
+    const page = await boot(`/?daemon=${enc("ws://127.0.0.1:47801/ws")}&token=${FROM_LINK}`);
+    const offer = page.offers.currentLinkOffer();
+    const taken = page.offers.takeLinkOffer(offer as NonNullable<typeof offer>);
+    const setSecret = vi.spyOn(page.secrets, "setSecret").mockRejectedValue(new Error("locked"));
+    const reload = vi.fn();
+    await expect(page.daemonLink.acceptDaemonLink(taken as never, reload)).rejects.toThrow("locked");
+    setSecret.mockRestore();
+    expect(reload).not.toHaveBeenCalled();
+    expect(page.secrets.peekSecret("rein.secure.pairing-uri")).toBe(DIRECT_LINK);
+    expect(page.secrets.peekSecret("rein.pairing")).toBeNull();
+    expect(page.secrets.peekSecret("rein.token")).toBe(SAVED);
+    expect(window.localStorage.getItem("rein.remote.active")).not.toBeNull();
+  });
+});
+
 describe("the desktop shell's own boot URL (ADR-220)", () => {
   function stubDesktopShell() {
     const keychain = new Map<string, string>();

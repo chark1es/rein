@@ -16439,24 +16439,28 @@ pairing form.
     the tab uses now, whether the link brings a token (never shown), and a warning when the address
     is plain `ws://` to a host that is not loopback. A link with only `?token=` is a token for the
     daemon in use ("Use a new access token for …?"). **Connect** saves the daemon and the link's
-    token and starts the page again on the inbox; **Don't connect** forgets it;
+    token and starts the page again on the inbox, without the link's `?secure=`, `?relay=` or
+    `?connect=`, so the link cannot choose the transport for that daemon; **Don't connect**
+    forgets it;
   - what boot would dial first gives way on a yes, like `adoptDaemon`, and the card says so with a
     row and a sentence each: the direct pairing is forgotten (`forgetDirectPairing`) and the
     rein-connect computer in front steps back (it stays on the account). Without this, the yes was
     shadowed by the pairing or the computer, the card named a daemon the tab did not use, and the
-    tab switched to the link's daemon silently weeks later, when the pairing went. If either
-    changed between the card and the yes, the card is redrawn with the new facts and waits for a
-    fresh yes;
+    tab switched to the link's daemon silently weeks later, when the pairing went. The daemon is
+    saved first, so a store that refuses it leaves the pairing and the computer in front as they
+    were. If either changed between the card and the yes, the card is redrawn with the new facts
+    and waits for a fresh yes. A new token for the tab's own daemon says the saved one is replaced;
   - the default daemon keeps its token in `rein.token` through a yes to another daemon, whose
     token goes in the `rein.pairing` record; a link back to the default with no token uses it, and
-    the card says so;
+    the card says so. Connect by URL on Add a computer (debug builds, `commitPairing`) saves the
+    same way in a browser tab;
   - a link to another daemon carries only its own token: the saved token belongs to the daemon in
     use and is never handed to another, even on a yes;
   - a parameter given twice (even once empty), an address that is not an absolute `ws://`/`wss://`
-    URL, or one with a user name, password or fragment, even a bare `#` (which `URL.hash` reports as
-  empty but `new WebSocket()` refuses) (`ws://127.0.0.1@evil.example/ws` reads as
-    loopback but dials `evil.example`) makes no offer and is reported once. Percent-encoding is
-    decoded once, so a double-encoded address is refused, not dialed;
+    URL, or one with a user name (`ws://127.0.0.1@evil.example/ws` reads as loopback but dials
+    `evil.example`), a password or a fragment (even a bare `#`, which `URL.hash` reports as empty
+    but `new WebSocket()` refuses) makes no offer and is reported once. Percent-encoding is decoded
+    once, so a double-encoded address is refused, not dialed;
   - with a `?pair=` in the same link, the daemon and token are dropped and only the pairing is
     offered: a pairing link carries no daemon token. Demo mode makes no offer.
   The desktop and phone shells are not browser tabs. The desktop shell builds its own boot URL

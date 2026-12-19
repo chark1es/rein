@@ -186,6 +186,7 @@
       "daemonReplacesDirect": "此浏览器已与 {{name}} 直接配对。连接后会忘记该配对，之后要切回它需要新的配对链接。",
       "daemonReplacesDirectUnnamed": "此浏览器已与一台电脑直接配对。连接后会忘记该配对，之后要切回它需要新的配对链接。",
       "daemonBringsToken": "该链接自带访问令牌，只有在你连接后才会保存。",
+      "daemonBringsReplacingToken": "这是此浏览器正在使用的守护进程，链接带有另一个访问令牌；如果连接，它会取代已保存的令牌。",
       "daemonBringsNoToken": "该链接没有附带访问令牌，因此该守护进程可能会拒绝此浏览器。你保存的令牌不会发送给它。",
       "daemonSavedToken": "它会使用此处已为这台电脑上的守护进程保存的访问令牌。",
       "daemonBackToDefault": "此浏览器目前使用 {{current}}。连接后将切回这台电脑上的守护进程，并使用此处已为它保存的访问令牌。"

@@ -217,6 +217,7 @@ describe("a browser tab's `?daemon=` / `?token=` link waiting for a yes (ADR-230
     current: "127.0.0.1:47800",
     replaces: { remote: null, direct: null },
     usesSavedToken: false,
+    replacesSavedToken: false,
     plaintextRemote: true,
   };
 
@@ -285,6 +286,23 @@ describe("a browser tab's `?daemon=` / `?token=` link waiting for a yes (ADR-230
     // The plaintext daemon is not what this browser uses, so it is not named as such.
     expect(screen.queryByText(/This browser uses 127\.0\.0\.1:47800 now/)).toBeNull();
     expect(screen.getByText(/The link brings its own access token/)).toBeTruthy();
+  });
+
+  it("says the saved token is replaced when the link brings a new one for this daemon", () => {
+    render(<LinkOfferCard />);
+    offer({
+      ...DAEMON,
+      daemon: "ws://127.0.0.1:47800/ws",
+      host: "127.0.0.1:47800",
+      plaintextRemote: false,
+      replacesSavedToken: true,
+      replaces: {
+        remote: null,
+        direct: { id: "cd".repeat(32), endpoint: "ws://192.168.1.30:47800", label: "atlas" },
+      },
+    });
+    expect(screen.getByText(/takes the place of the saved one if you connect/)).toBeTruthy();
+    expect(screen.queryByText(/it is saved only if you connect/)).toBeNull();
   });
 
   it("asks again when a direct pairing appeared before the yes", async () => {

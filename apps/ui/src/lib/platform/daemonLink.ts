@@ -93,6 +93,11 @@ export type DaemonLinkOffer = {
    * the token saved for it here.
    */
   usesSavedToken: boolean;
+  /**
+   * The daemon is this tab's own and the link brings a different token, so
+   * a yes replaces the saved one.
+   */
+  replacesSavedToken: boolean;
   /** Redrawn because what it replaces changed since it was first shown. */
   changed?: boolean;
   /** Plain `ws://` to a host that is not this computer. */
@@ -252,16 +257,59 @@ export function readBrowserDaemonLink(
     current: hostOf(current.daemon),
     replaces: wayIn,
     usesSavedToken: toDefault && token === null && Boolean(current.defaultToken),
+    replacesSavedToken: daemon === current.daemon && token !== null && token !== current.token,
     plaintextRemote: url.protocol === "ws:" && !isLoopbackHost(url),
   };
 }
 
 /**
  * Starts the page again on the inbox, keeping its other parameters: every
- * connection then starts on the daemon just saved.
+ * connection then starts on the daemon just saved. `?secure=`, `?relay=` and
+ * `?connect=` are dropped: they rode in on the same link, and must not choose
+ * the transport for the daemon the person said yes to.
  */
 function restartOnInbox(): void {
-  window.location.replace(`${withBase("/")}${window.location.search}`);
+  window.location.replace(inboxRestartAddress(window.location.search));
+}
+
+/** The inbox address {@link restartOnInbox} goes to from a page with `search`. */
+export function inboxRestartAddress(search: string): string {
+  const params = new URLSearchParams(search);
+  for (const key of ["secure", "relay", "connect"]) params.delete(key);
+  const kept = params.toString();
+  return `${withBase("/")}${kept ? `?${kept}` : ""}`;
+}
+
+/**
+ * Saves `daemon` and its token as a browser tab's own. The default daemon
+ * keeps its token in `rein.token` (a null token keeps the one saved); any
+ * other daemon's goes in its own `rein.pairing` record, so the default's is
+ * never lost. On a failure both keys are put back as they were and the error
+ * is thrown on.
+ */
+export async function saveBrowserDaemon(daemon: string, token: string | null): Promise<void> {
+  const before = { token: peekSecret(TOKEN_KEY), record: peekSecret(DAEMON_PAIRING_KEY) };
+  try {
+    if (daemon === DEFAULT_WS_URL) {
+      if (token !== null) await setSecret(TOKEN_KEY, token);
+      await deleteSecret(DAEMON_PAIRING_KEY);
+    } else {
+      await setSecret(DAEMON_PAIRING_KEY, JSON.stringify({ daemon, token }));
+    }
+  } catch (error) {
+    await restore(TOKEN_KEY, before.token);
+    await restore(DAEMON_PAIRING_KEY, before.record);
+    throw error;
+  }
+}
+
+async function restore(key: string, value: string | null): Promise<void> {
+  try {
+    if (value === null) await deleteSecret(key);
+    else await setSecret(key, value);
+  } catch {
+    // The store refused the write too; nothing more can be put back.
+  }
 }
 
 /**
@@ -275,23 +323,15 @@ function restartOnInbox(): void {
  * restart then comes up on this daemon, so the yes takes effect now and
  * nothing switches later when one of them goes.
  *
- * The default daemon keeps its token in `rein.token`; any other daemon's
- * goes in its own `rein.pairing` record, so the default's is never lost.
+ * The daemon is saved first: a store that refuses it leaves the pairing and
+ * the computer in front as they were.
  */
 export async function acceptDaemonLink(
   offer: DaemonLinkOffer,
   reload: () => void = restartOnInbox,
 ): Promise<void> {
+  await saveBrowserDaemon(offer.daemon, offer.token);
   await forgetDirectPairing();
   clearActiveRemote();
-  if (offer.daemon === DEFAULT_WS_URL) {
-    if (offer.token !== null) await setSecret(TOKEN_KEY, offer.token);
-    await deleteSecret(DAEMON_PAIRING_KEY);
-  } else {
-    await setSecret(
-      DAEMON_PAIRING_KEY,
-      JSON.stringify({ daemon: offer.daemon, token: offer.token }),
-    );
-  }
   reload();
 }

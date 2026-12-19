@@ -188,6 +188,7 @@
       "daemonReplacesDirect": "Este navegador está vinculado directamente con {{name}}. Al conectarte se olvida ese vínculo, así que para volver a él necesitarás un nuevo enlace de vinculación.",
       "daemonReplacesDirectUnnamed": "Este navegador está vinculado directamente con un ordenador. Al conectarte se olvida ese vínculo, así que para volver a él necesitarás un nuevo enlace de vinculación.",
       "daemonBringsToken": "El enlace trae su propio token de acceso; solo se guarda si te conectas.",
+      "daemonBringsReplacingToken": "Es el daemon que usa este navegador, y el enlace trae otro token de acceso, que sustituye al guardado si te conectas.",
       "daemonBringsNoToken": "El enlace no trae token de acceso, así que ese daemon podría rechazar este navegador. Tu token guardado no se le envía.",
       "daemonSavedToken": "Usa el token de acceso ya guardado aquí para el daemon de este ordenador.",
       "daemonBackToDefault": "Este navegador usa ahora {{current}}. Al conectarte vuelve al daemon de este ordenador, con el token de acceso ya guardado aquí para él."
