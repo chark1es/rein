@@ -18,7 +18,8 @@ const LISTEN_STATE: &str = "0A";
 #[cfg(target_os = "linux")]
 const FD_WALK_LIMIT: usize = 50_000;
 
-/// One `/proc/<pid>/stat` line: pid, parent and the command name.
+/// One `/proc/<pid>/stat` line: pid, parent, the command name, the process
+/// group and the start time (clock ticks since boot).
 ///
 /// The name sits in parentheses and may itself hold spaces and parentheses,
 /// so the fields after it are found from the last `)`.
@@ -27,14 +28,27 @@ pub(crate) fn parse_stat(raw: &str) -> Option<ProcessRow> {
     let close = raw.rfind(')')?;
     let pid = raw[..open].trim().parse().ok()?;
     let name = raw.get(open + 1..close)?.to_owned();
-    let mut rest = raw.get(close + 1..)?.split_whitespace();
-    let _state = rest.next()?;
-    let ppid = rest.next()?.parse().ok()?;
+    let rest: Vec<&str> = raw.get(close + 1..)?.split_whitespace().collect();
+    // state, ppid, pgrp, session, … starttime is the 20th after the name.
+    let ppid = rest.get(1)?.parse().ok()?;
     Some(ProcessRow {
         pid,
         ppid,
         name: (!name.is_empty()).then_some(name),
+        pgid: rest.get(2).and_then(|field| field.parse().ok()),
+        started: rest.get(19).and_then(|field| field.parse().ok()),
     })
+}
+
+/// A process's command line, its arguments joined by spaces.
+pub(crate) fn parse_cmdline(raw: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(raw);
+    let joined = text
+        .split('\0')
+        .filter(|argument| !argument.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!joined.is_empty()).then_some(joined)
 }
 
 /// What a `/proc/net/tcp{,6}` local address is bound to, when a tunnel can
@@ -168,6 +182,18 @@ impl super::Probe for Proc {
         }
         Ok(found)
     }
+
+    fn commands(
+        &self,
+        pids: &std::collections::HashSet<u32>,
+    ) -> std::collections::HashMap<u32, String> {
+        pids.iter()
+            .filter_map(|&pid| {
+                let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+                Some((pid, parse_cmdline(&raw)?))
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -180,7 +206,30 @@ mod tests {
         assert_eq!(row.pid, 4242);
         assert_eq!(row.ppid, 4100);
         assert_eq!(row.name.as_deref(), Some("npm run (dev)"));
+        assert_eq!(row.pgid, Some(4242));
+        // Too short to hold a start time.
+        assert_eq!(row.started, None);
         assert!(parse_stat("garbage").is_none());
+    }
+
+    #[test]
+    fn a_full_stat_line_has_the_group_and_the_start_time() {
+        let row = parse_stat(
+            "7001 (node) S 1 6990 6990 0 -1 4194304 3043 0 0 0 12 3 0 0 20 0 11 0 987654 1200000 9000 18446744073709551615",
+        )
+        .unwrap();
+        assert_eq!(row.ppid, 1);
+        assert_eq!(row.pgid, Some(6990));
+        assert_eq!(row.started, Some(987_654));
+    }
+
+    #[test]
+    fn a_command_line_joins_its_arguments() {
+        assert_eq!(
+            parse_cmdline(b"chrome\0--headless\0--remote-debugging-port=9222\0").as_deref(),
+            Some("chrome --headless --remote-debugging-port=9222")
+        );
+        assert_eq!(parse_cmdline(b""), None);
     }
 
     const TCP: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode

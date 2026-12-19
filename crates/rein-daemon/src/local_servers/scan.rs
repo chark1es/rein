@@ -3,10 +3,19 @@
 //! Pure: the platform modules read the process table and the listening
 //! sockets, and this module decides what a thread owns. A process belongs to
 //! a thread when it descends from the thread's harness session or from one of
-//! its terminals' shells. The harness process itself is left out: its own
-//! ports (OpenCode's server, a debugger) are the harness's, not something the
-//! agent started. A terminal's shell is kept, because `exec`-ing a server
-//! from the prompt replaces the shell with it.
+//! its terminals' shells, or when it is still in that launch's workload after
+//! leaving the tree (ADR-203): a cgroup, a Windows job, the processes the
+//! sampler saw, the launch's process group, or the launch's environment
+//! marker. `npm run dev &` from a shell that exits at once is reparented to
+//! init, so ancestry alone loses it. The harness process itself is left out:
+//! its own ports (OpenCode's server, a debugger) are the harness's, not
+//! something the agent started. A terminal's shell is kept, because
+//! `exec`-ing a server from the prompt replaces the shell with it.
+//!
+//! Two kinds of listener are never a thread's server (ADR-203): a browser's
+//! DevTools endpoint (`--remote-debugging-port=`, an automation browser), and
+//! an MCP server the harness itself started (in the harness's own process
+//! group, or its direct child, with an MCP server's command line).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -14,12 +23,17 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use rein_protocol::{LocalServer, LocalServerSource, ThreadId};
 
 /// One row of the process table.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ProcessRow {
     pub(crate) pid: u32,
     pub(crate) ppid: u32,
     /// The executable's short name, when the system reports it.
     pub(crate) name: Option<String>,
+    /// The process group, where the system has them (not Windows).
+    pub(crate) pgid: Option<u32>,
+    /// When it started, in a unit that only compares within one table
+    /// (Linux: clock ticks since boot; macOS: seconds since the epoch).
+    pub(crate) started: Option<u64>,
 }
 
 /// The address a listening socket is bound to, when the daemon can reach it
@@ -78,53 +92,238 @@ pub(crate) struct Root {
 /// id on Windows) or a fork bomb never stalls a scan.
 const MAX_OWNED: usize = 20_000;
 
+/// Who owns each process: the thread and what started it.
+pub(crate) type Owners = HashMap<u32, (ThreadId, LocalServerSource)>;
+
 /// Every process a thread owns, with the thread and what started it.
+///
+/// First each root's descendants by parent (terminals before agents, since a
+/// terminal is the more specific answer). Then what left the tree but stayed
+/// in the launch: each root's workload `members` (by root pid), and every
+/// process in the process group of a root or of a process already owned.
+/// Each of those brings its own descendants. A process two roots could claim
+/// keeps the first answer.
 ///
 /// `daemon_pid` is never owned: the daemon is not a dev server, and a root
 /// that names it (a test harness that runs in-process) must not claim the
-/// daemon's own ports.
+/// daemon's own ports. Neither is an agent root itself.
 pub(crate) fn owners(
     processes: &[ProcessRow],
     roots: &[Root],
+    members: &HashMap<u32, Vec<u32>>,
     daemon_pid: u32,
-) -> HashMap<u32, (ThreadId, LocalServerSource)> {
+) -> Owners {
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut groups: HashMap<u32, Vec<u32>> = HashMap::new();
     for row in processes {
         // A process that names itself as its parent (pid 0 on some systems)
         // would loop the walk.
         if row.pid != row.ppid {
             children.entry(row.ppid).or_default().push(row.pid);
         }
+        if let Some(pgid) = row.pgid.filter(|pgid| *pgid > 1 && *pgid != row.pid) {
+            groups.entry(pgid).or_default().push(row.pid);
+        }
     }
-    let mut owned: HashMap<u32, (ThreadId, LocalServerSource)> = HashMap::new();
+    let alive: HashSet<u32> = processes.iter().map(|row| row.pid).collect();
+    let mut owned: Owners = HashMap::new();
     let mut seen: HashSet<u32> = HashSet::new();
     // Terminals first: a shell's pid is its own root, and a terminal is the
     // more specific answer for a process both could reach.
     let mut ordered: Vec<&Root> = roots.iter().collect();
     ordered.sort_by_key(|root| matches!(root.source, LocalServerSource::Agent));
-    for root in ordered {
-        if root.pid == daemon_pid || !seen.insert(root.pid) {
-            continue;
-        }
-        let keep_root = !matches!(root.source, LocalServerSource::Agent);
-        if keep_root {
-            owned.insert(root.pid, (root.thread_id.clone(), root.source.clone()));
-        }
-        let mut queue: VecDeque<u32> = VecDeque::from([root.pid]);
+    let ordered: Vec<&Root> = ordered
+        .into_iter()
+        .filter(|root| root.pid != daemon_pid && seen.insert(root.pid))
+        .collect();
+    let walk = |root: &Root,
+                start: Vec<u32>,
+                owned: &mut Owners,
+                seen: &mut HashSet<u32>,
+                follow_groups: bool|
+     -> bool {
+        let mut queue: VecDeque<u32> = start.into();
         while let Some(pid) = queue.pop_front() {
-            for &child in children.get(&pid).map(Vec::as_slice).unwrap_or_default() {
-                if child == daemon_pid || !seen.insert(child) {
+            let group = follow_groups
+                .then(|| groups.get(&pid).map(Vec::as_slice))
+                .flatten()
+                .unwrap_or_default();
+            let kids = children.get(&pid).map(Vec::as_slice).unwrap_or_default();
+            for &next in kids.iter().chain(group) {
+                if next == daemon_pid || !seen.insert(next) {
                     continue;
                 }
                 if owned.len() >= MAX_OWNED {
-                    return owned;
+                    return false;
                 }
-                owned.insert(child, (root.thread_id.clone(), root.source.clone()));
-                queue.push_back(child);
+                owned.insert(next, (root.thread_id.clone(), root.source.clone()));
+                queue.push_back(next);
             }
+        }
+        true
+    };
+    // Pass 1: ancestry, as before.
+    for root in &ordered {
+        if !matches!(root.source, LocalServerSource::Agent) {
+            owned.insert(root.pid, (root.thread_id.clone(), root.source.clone()));
+        }
+        if !walk(root, vec![root.pid], &mut owned, &mut seen, false) {
+            return owned;
+        }
+    }
+    // Pass 2: what left the tree but stayed in the launch.
+    for root in &ordered {
+        let mut start: Vec<u32> = vec![root.pid];
+        for &member in members
+            .get(&root.pid)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            if member == daemon_pid || !alive.contains(&member) || !seen.insert(member) {
+                continue;
+            }
+            if owned.len() >= MAX_OWNED {
+                return owned;
+            }
+            owned.insert(member, (root.thread_id.clone(), root.source.clone()));
+            start.push(member);
+        }
+        // Everything this root owns, so its group members come along too.
+        start.extend(
+            owned
+                .iter()
+                .filter(|(_, (thread, source))| *thread == root.thread_id && *source == root.source)
+                .map(|(pid, _)| *pid),
+        );
+        if !walk(root, start, &mut owned, &mut seen, true) {
+            return owned;
         }
     }
     owned
+}
+
+/// Processes that may have left an agent launch before the sampler saw it,
+/// so their environment marker decides (ADR-203): not owned, not a root or
+/// the daemon, and started no earlier than the oldest agent root. Empty when
+/// a root's start time is unknown, rather than every process on the machine.
+pub(crate) fn late_strangers(
+    processes: &[ProcessRow],
+    roots: &[Root],
+    owners: &Owners,
+    daemon_pid: u32,
+) -> HashSet<u32> {
+    let agents: HashSet<u32> = roots
+        .iter()
+        .filter(|root| matches!(root.source, LocalServerSource::Agent))
+        .map(|root| root.pid)
+        .collect();
+    if agents.is_empty() {
+        return HashSet::new();
+    }
+    let mut oldest: Option<u64> = None;
+    for pid in &agents {
+        match processes.iter().find(|row| row.pid == *pid) {
+            Some(ProcessRow {
+                started: Some(started),
+                ..
+            }) => oldest = Some(oldest.map_or(*started, |oldest| oldest.min(*started))),
+            // A root that is gone claims nothing; one with no start time
+            // could make every process a candidate.
+            Some(_) => return HashSet::new(),
+            None => {}
+        }
+    }
+    let Some(oldest) = oldest else {
+        return HashSet::new();
+    };
+    processes
+        .iter()
+        .filter(|row| {
+            row.pid > 1
+                && row.pid != daemon_pid
+                && !agents.contains(&row.pid)
+                && !owners.contains_key(&row.pid)
+                && row.started.is_some_and(|started| started >= oldest)
+        })
+        .map(|row| row.pid)
+        .take(MAX_OWNED)
+        .collect()
+}
+
+/// A browser's DevTools endpoint: an automation browser, never a dev server.
+const DEVTOOLS_ARGUMENT: &str = "--remote-debugging-port=";
+
+/// Whether a command line names an MCP server: a program, script, package
+/// or package folder called `mcp`, `mcp-…`, `…-mcp` or `…mcp-server…`
+/// (`mcp-remote`, `@playwright/mcp@latest`, `colab-mcp`,
+/// `mcp-server-fetch`), or one from `@modelcontextprotocol/`.
+pub(crate) fn names_mcp_server(command: &str) -> bool {
+    command.split_whitespace().any(|token| {
+        let token = token
+            .trim_matches(|c| c == '"' || c == '\'')
+            .to_ascii_lowercase();
+        token.split(['/', '\\']).any(|part| {
+            if part == "@modelcontextprotocol" {
+                return true;
+            }
+            // `name@version`, then a script or binary extension.
+            let part = part.split('@').next().unwrap_or(part);
+            let part = [".exe", ".cmd", ".js", ".mjs", ".cjs", ".py"]
+                .iter()
+                .find_map(|ext| part.strip_suffix(ext))
+                .unwrap_or(part);
+            part == "mcp"
+                || part.starts_with("mcp-")
+                || part.starts_with("mcp_")
+                || part.ends_with("-mcp")
+                || part.ends_with("_mcp")
+                || part.contains("mcp-server")
+        })
+    })
+}
+
+/// The listening processes a thread does not own as servers (ADR-203):
+/// DevTools endpoints, and MCP servers its harness started. An MCP server
+/// counts as the harness's when it is in the harness's own process group
+/// (agents run each command in a group of its own, so a dev server the agent
+/// started is not) or is the harness's direct child, and its command line
+/// names an MCP server. `commands` holds the command lines of the listening
+/// processes the system would show.
+pub(crate) fn helpers(
+    processes: &[ProcessRow],
+    roots: &[Root],
+    owners: &Owners,
+    commands: &HashMap<u32, String>,
+) -> HashSet<u32> {
+    let rows: HashMap<u32, &ProcessRow> = processes.iter().map(|row| (row.pid, row)).collect();
+    let agents: HashMap<&ThreadId, Vec<u32>> = roots
+        .iter()
+        .filter(|root| matches!(root.source, LocalServerSource::Agent))
+        .fold(HashMap::new(), |mut agents, root| {
+            agents.entry(&root.thread_id).or_default().push(root.pid);
+            agents
+        });
+    commands
+        .iter()
+        .filter(|(pid, command)| {
+            if command.contains(DEVTOOLS_ARGUMENT) {
+                return true;
+            }
+            let Some((thread, LocalServerSource::Agent)) = owners.get(pid) else {
+                return false;
+            };
+            let Some(row) = rows.get(pid) else {
+                return false;
+            };
+            let harness_own = agents.get(thread).is_some_and(|harnesses| {
+                harnesses
+                    .iter()
+                    .any(|harness| row.pgid == Some(*harness) || row.ppid == *harness)
+            });
+            harness_own && names_mcp_server(command)
+        })
+        .map(|(pid, _)| *pid)
+        .collect()
 }
 
 /// What one scan found: each thread's servers, and the loopback addresses
@@ -230,7 +429,12 @@ mod tests {
             pid,
             ppid,
             name: Some(name.to_owned()),
+            ..ProcessRow::default()
         }
+    }
+
+    fn owners(processes: &[ProcessRow], roots: &[Root], daemon_pid: u32) -> Owners {
+        super::owners(processes, roots, &HashMap::new(), daemon_pid)
     }
 
     fn agent(thread: &str, pid: u32) -> Root {
@@ -351,6 +555,126 @@ mod tests {
         assert_eq!(t1.len(), 1);
         assert_eq!(t1[0].pid, 12);
         assert!(t1[0].all_interfaces);
+    }
+
+    #[test]
+    fn a_workload_member_that_left_the_tree_is_owned_with_its_children() {
+        // vite (40) was reparented to init when its shell exited; its worker
+        // (41) is still its child. postgres (30) is nobody's.
+        let mut table = table();
+        table.extend([row(40, 1, "node"), row(41, 40, "esbuild")]);
+        let members = HashMap::from([(10, vec![10, 11, 12, 40]), (99, vec![30])]);
+        let owners = super::owners(&table, &[agent("t1", 10)], &members, 1);
+        assert_eq!(owners[&40].0, ThreadId::new("t1"));
+        assert_eq!(owners[&41].0, ThreadId::new("t1"));
+        assert!(!owners.contains_key(&30), "another leader's members");
+        assert!(!owners.contains_key(&10), "the harness itself");
+    }
+
+    #[test]
+    fn a_process_in_the_harness_s_group_is_owned_after_its_parent_died() {
+        // `cmd &` from a shell that did not start a group of its own: the
+        // shell exited and the server (50) kept the harness's group.
+        let mut table = table();
+        table.push(ProcessRow {
+            pgid: Some(10),
+            ..row(50, 1, "python3")
+        });
+        // Another group's process under init is not.
+        table.push(ProcessRow {
+            pgid: Some(51),
+            ..row(51, 1, "nginx")
+        });
+        let owners = owners(&table, &[agent("t1", 10)], 1);
+        assert_eq!(owners[&50].0, ThreadId::new("t1"));
+        assert!(!owners.contains_key(&51));
+    }
+
+    #[test]
+    fn a_terminal_keeps_what_both_could_claim() {
+        let members = HashMap::from([(10, vec![10, 21])]);
+        let roots = [agent("t1", 10), terminal("t2", "term_1", 20)];
+        let owners = super::owners(&table(), &roots, &members, 1);
+        assert_eq!(owners[&21].0, ThreadId::new("t2"));
+    }
+
+    #[test]
+    fn strangers_are_only_processes_started_after_an_agent() {
+        let started = |pid: u32, ppid: u32, at: Option<u64>| ProcessRow {
+            started: at,
+            ..row(pid, ppid, "x")
+        };
+        let table = vec![
+            started(1, 0, Some(0)),
+            started(10, 1, Some(100)),
+            started(11, 10, Some(110)),
+            started(30, 1, Some(50)),
+            started(40, 1, Some(120)),
+        ];
+        let roots = [agent("t1", 10)];
+        let owners = owners(&table, &roots, 1);
+        let strangers = late_strangers(&table, &roots, &owners, 1);
+        assert_eq!(strangers, HashSet::from([40]));
+        // A root without a start time makes nobody a stranger.
+        let mut unknown = table.clone();
+        unknown[1].started = None;
+        assert!(late_strangers(&unknown, &roots, &owners, 1).is_empty());
+        // Terminals bring no strangers: their shells carry no marker.
+        assert!(late_strangers(&table, &[terminal("t1", "term_1", 10)], &owners, 1).is_empty());
+    }
+
+    #[test]
+    fn mcp_server_command_lines_are_recognised() {
+        for command in [
+            "npx -y mcp-remote http://127.0.0.1:4700/mcp",
+            "node /usr/lib/node_modules/@playwright/mcp/cli.js",
+            "npx @playwright/mcp@latest",
+            "uvx mcp-server-fetch",
+            "/home/me/.local/bin/colab-mcp --port 0",
+            "node C:\\npm\\node_modules\\@modelcontextprotocol\\server-filesystem\\dist\\index.js",
+            "python -m my_mcp",
+        ] {
+            assert!(names_mcp_server(command), "{command}");
+        }
+        for command in [
+            "node node_modules/.bin/vite",
+            "python3 -m http.server 8000",
+            "npm run dev",
+            "rails server -p 3000",
+        ] {
+            assert!(!names_mcp_server(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn helpers_are_devtools_and_the_harness_s_own_mcp_servers() {
+        let mut table = table();
+        table.extend([
+            ProcessRow {
+                pgid: Some(10),
+                ..row(60, 10, "node")
+            },
+            ProcessRow {
+                pgid: Some(61),
+                ..row(61, 11, "node")
+            },
+            ProcessRow {
+                pgid: Some(62),
+                ..row(62, 11, "chrome")
+            },
+        ]);
+        let roots = [agent("t1", 10)];
+        let owners = owners(&table, &roots, 1);
+        let commands = HashMap::from([
+            (60, "npx -y mcp-remote http://127.0.0.1:1/mcp".to_owned()),
+            // An MCP server the agent's shell started on purpose is a server
+            // the person asked for: not the harness's.
+            (61, "npx @playwright/mcp --port 8931".to_owned()),
+            (62, "chrome --remote-debugging-port=9222".to_owned()),
+            (12, "node vite".to_owned()),
+        ]);
+        let helpers = helpers(&table, &roots, &owners, &commands);
+        assert_eq!(helpers, HashSet::from([60, 62]));
     }
 
     #[test]

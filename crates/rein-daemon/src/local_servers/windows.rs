@@ -181,11 +181,76 @@ mod imp {
                     pid: entry.th32ProcessID,
                     ppid: entry.th32ParentProcessID,
                     name: exe_name(&entry.szExeFile),
+                    // Windows has no process groups, and a job lists what
+                    // left the tree.
+                    pgid: None,
+                    started: None,
                 });
                 more = Process32NextW(snapshot, &mut entry) != 0;
             }
             CloseHandle(snapshot);
             Ok(rows)
+        }
+    }
+
+    /// `pid`'s command line, when this user may read it.
+    pub(super) fn command_line(pid: u32) -> Option<String> {
+        use windows_sys::Wdk::System::Threading::{
+            NtQueryInformationProcess, ProcessCommandLineInformation,
+        };
+        use windows_sys::Win32::Foundation::UNICODE_STRING;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: plain calls on a handle this function owns and closes; the
+        // string is read only inside the buffer the kernel filled.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let mut needed: u32 = 0;
+            // The size query fails with STATUS_INFO_LENGTH_MISMATCH and says
+            // how much room the answer needs.
+            NtQueryInformationProcess(
+                handle,
+                ProcessCommandLineInformation,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+            let result = (needed as usize >= std::mem::size_of::<UNICODE_STRING>()
+                && needed <= 1 << 20)
+                .then(|| {
+                    let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
+                    let size = needed;
+                    let status = NtQueryInformationProcess(
+                        handle,
+                        ProcessCommandLineInformation,
+                        buffer.as_mut_ptr().cast(),
+                        size,
+                        &mut needed,
+                    );
+                    if status < 0 {
+                        return None;
+                    }
+                    let base = buffer.as_ptr() as usize;
+                    let text = &*buffer.as_ptr().cast::<UNICODE_STRING>();
+                    let start = text.Buffer as usize;
+                    let bytes = usize::from(text.Length);
+                    if text.Buffer.is_null()
+                        || start < base
+                        || start + bytes > base + size as usize
+                        || start % 2 != 0
+                    {
+                        return None;
+                    }
+                    let units = std::slice::from_raw_parts(text.Buffer, bytes / 2);
+                    Some(String::from_utf16_lossy(units))
+                })
+                .flatten();
+            CloseHandle(handle);
+            result.filter(|line| !line.trim().is_empty())
         }
     }
 }
@@ -201,6 +266,15 @@ impl super::Probe for IpHelper {
             return Ok(Vec::new());
         }
         imp::listening(pids)
+    }
+
+    fn commands(
+        &self,
+        pids: &std::collections::HashSet<u32>,
+    ) -> std::collections::HashMap<u32, String> {
+        pids.iter()
+            .filter_map(|&pid| Some((pid, imp::command_line(pid)?)))
+            .collect()
     }
 }
 

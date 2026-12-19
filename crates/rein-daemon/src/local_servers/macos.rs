@@ -9,28 +9,75 @@
 
 use super::scan::{Bind, Listening, ProcessRow};
 
-/// `ps -axo pid=,ppid=,comm=` output: one process per line, the command last
-/// (a path that may hold spaces).
-pub(crate) fn parse_ps(raw: &str) -> Vec<ProcessRow> {
+/// The columns `ps -axo` is asked for: the command last, since it is a path
+/// that may hold spaces.
+pub(crate) const PS_COLUMNS: &str = "pid=,ppid=,pgid=,etime=,comm=";
+
+/// `ps` elapsed time, `[[dd-]hh:]mm:ss`, in seconds.
+pub(crate) fn parse_etime(raw: &str) -> Option<u64> {
+    let (days, clock) = match raw.split_once('-') {
+        Some((days, clock)) => (days.parse::<u64>().ok()?, clock),
+        None => (0, raw),
+    };
+    let parts: Vec<u64> = clock
+        .split(':')
+        .map(|part| part.parse().ok())
+        .collect::<Option<_>>()?;
+    let (hours, minutes, seconds) = match parts.as_slice() {
+        [minutes, seconds] => (0, *minutes, *seconds),
+        [hours, minutes, seconds] => (*hours, *minutes, *seconds),
+        _ => return None,
+    };
+    Some(((days * 24 + hours) * 60 + minutes) * 60 + seconds)
+}
+
+/// The next whitespace-separated field of a padded `ps` line, and the rest.
+fn field(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim_start();
+    if line.is_empty() {
+        return None;
+    }
+    let end = line.find(char::is_whitespace).unwrap_or(line.len());
+    Some((&line[..end], &line[end..]))
+}
+
+/// `ps -axo pid=,ppid=,pgid=,etime=,comm=` output, read at `now` (seconds
+/// since the epoch): one process per line.
+pub(crate) fn parse_ps(raw: &str, now: u64) -> Vec<ProcessRow> {
     raw.lines()
         .filter_map(|line| {
-            let line = line.trim_start();
-            let (pid, rest) = line.split_once(char::is_whitespace)?;
-            let rest = rest.trim_start();
-            let (ppid, command) = match rest.split_once(char::is_whitespace) {
-                Some((ppid, command)) => (ppid, command.trim()),
-                None => (rest, ""),
-            };
+            let (pid, rest) = field(line)?;
+            let (ppid, rest) = field(rest)?;
+            let (pgid, rest) = field(rest).unwrap_or(("", ""));
+            let (elapsed, rest) = field(rest).unwrap_or(("", ""));
+            let pid = pid.parse().ok()?;
+            let ppid = ppid.parse().ok()?;
+            let pgid = pgid.parse().ok();
+            let elapsed = parse_etime(elapsed);
+            let command = rest.trim();
             let name = command
                 .rsplit('/')
                 .next()
                 .filter(|name| !name.is_empty())
                 .map(str::to_owned);
             Some(ProcessRow {
-                pid: pid.parse().ok()?,
-                ppid: ppid.parse().ok()?,
+                pid,
+                ppid,
                 name,
+                pgid,
+                started: elapsed.map(|elapsed| now.saturating_sub(elapsed)),
             })
+        })
+        .collect()
+}
+
+/// `ps -ww -o pid=,args=` output: each process's command line.
+pub(crate) fn parse_args(raw: &str) -> std::collections::HashMap<u32, String> {
+    raw.lines()
+        .filter_map(|line| {
+            let (pid, args) = line.trim_start().split_once(char::is_whitespace)?;
+            let args = args.trim();
+            (!args.is_empty()).then_some((pid.parse().ok()?, args.to_owned()))
         })
         .collect()
 }
@@ -122,8 +169,29 @@ fn run(program: &str, args: &[String]) -> std::io::Result<crate::process_tree::F
 #[cfg(target_os = "macos")]
 impl super::Probe for LsofProbe {
     fn processes(&self) -> std::io::Result<Vec<ProcessRow>> {
-        let finished = run("/bin/ps", &["-axo".into(), "pid=,ppid=,comm=".into()])?;
-        Ok(parse_ps(&String::from_utf8_lossy(&finished.stdout)))
+        let finished = run("/bin/ps", &["-axo".into(), PS_COLUMNS.into()])?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        Ok(parse_ps(&String::from_utf8_lossy(&finished.stdout), now))
+    }
+
+    fn commands(
+        &self,
+        pids: &std::collections::HashSet<u32>,
+    ) -> std::collections::HashMap<u32, String> {
+        if pids.is_empty() {
+            return std::collections::HashMap::new();
+        }
+        let list = pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let args = ["-ww", "-o", "pid=,args=", "-p", &list].map(str::to_owned);
+        run("/bin/ps", &args)
+            .map(|finished| parse_args(&String::from_utf8_lossy(&finished.stdout)))
+            .unwrap_or_default()
     }
 
     fn listening(&self, pids: &std::collections::HashSet<u32>) -> std::io::Result<Vec<Listening>> {
@@ -147,15 +215,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ps_rows_keep_the_executable_s_name() {
+    fn ps_rows_keep_the_executable_s_name_group_and_start() {
         let rows = parse_ps(
-            "    1     0 /sbin/launchd\n  512     1 /Applications/rein.app/Contents/MacOS/reind\n  640   512 /usr/local/bin/node\n  641   640 /Applications/Some App.app/Contents/MacOS/Some App\n bad line\n",
+            "    1     0     1 3-04:05:06 /sbin/launchd\n  512     1   512    01:02:03 /Applications/rein.app/Contents/MacOS/reind\n  640   512   640       00:10 /usr/local/bin/node\n  641   640   640       00:05 /Applications/Some App.app/Contents/MacOS/Some App\n bad line\n",
+            100_000,
         );
         assert_eq!(rows.len(), 4);
         assert_eq!(rows[2].pid, 640);
         assert_eq!(rows[2].ppid, 512);
+        assert_eq!(rows[2].pgid, Some(640));
         assert_eq!(rows[2].name.as_deref(), Some("node"));
+        assert_eq!(rows[2].started, Some(99_990));
         assert_eq!(rows[3].name.as_deref(), Some("Some App"));
+        assert_eq!(rows[3].pgid, Some(640));
+        assert_eq!(rows[1].started, Some(100_000 - 3723));
+        assert_eq!(
+            rows[0].started,
+            Some(100_000u64.saturating_sub(3 * 86_400 + 4 * 3600 + 5 * 60 + 6))
+        );
+    }
+
+    #[test]
+    fn elapsed_times_read_in_every_ps_form() {
+        assert_eq!(parse_etime("00:07"), Some(7));
+        assert_eq!(parse_etime("12:34"), Some(754));
+        assert_eq!(parse_etime("1:02:03"), Some(3723));
+        assert_eq!(parse_etime("2-00:00:01"), Some(172_801));
+        assert_eq!(parse_etime("soon"), None);
+        assert_eq!(parse_etime("1:2:3:4"), None);
+    }
+
+    #[test]
+    fn ps_args_keep_each_command_line() {
+        let args = parse_args(
+            "  700 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --remote-debugging-port=9222\n  701 node vite\n 702\n",
+        );
+        assert!(args[&700].ends_with("--remote-debugging-port=9222"));
+        assert_eq!(args[&701], "node vite");
+        assert!(!args.contains_key(&702));
     }
 
     #[test]
