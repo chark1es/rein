@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ThreadSummary } from "@/gen";
-import { tabTitle, unreadCount } from "./tabTitle";
+import { tabTitle, unreadCount, unreadCountOf, unreadCountStats } from "./tabTitle";
 
 function thread(fields: Partial<ThreadSummary>): ThreadSummary {
   return { unread: false, snoozed_until: null, ...fields } as ThreadSummary;
@@ -37,5 +37,33 @@ describe("unread count", () => {
       thread({ section: "active", unread: true, side_chat_of: "parent" }),
     ] as ThreadSummary[];
     expect(unreadCount(threads, now)).toBe(1);
+  });
+});
+
+describe("unread count of the thread map", () => {
+  const now = Date.parse("2026-12-07T12:00:00Z");
+
+  it("counts a map once, however often it is asked", () => {
+    const threads = {
+      a: thread({ section: "active", unread: true }),
+      b: thread({ section: "active", unread: false }),
+    };
+    const before = unreadCountStats.counted;
+    for (let index = 0; index < 50; index += 1) expect(unreadCountOf(threads, now + index)).toBe(1);
+    expect(unreadCountStats.counted).toBe(before + 1);
+    // A changed summary is a new map: counted again.
+    expect(unreadCountOf({ ...threads, b: thread({ section: "active", unread: true }) }, now)).toBe(
+      2,
+    );
+    expect(unreadCountStats.counted).toBe(before + 2);
+  });
+
+  it("counts again once a snooze wakes, with the same map", () => {
+    const threads = {
+      a: thread({ section: "active", unread: true, snoozed_until: "2026-12-07T12:05:00Z" }),
+    };
+    expect(unreadCountOf(threads, now)).toBe(0);
+    expect(unreadCountOf(threads, now + 60_000)).toBe(0);
+    expect(unreadCountOf(threads, now + 5 * 60_000)).toBe(1);
   });
 });
