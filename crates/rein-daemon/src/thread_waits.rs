@@ -47,8 +47,11 @@ const WAKEUP_GRACE: Duration = Duration::minutes(2);
 /// thread waiting on a time in the past.
 const SCHEDULED_WAKEUP_GRACE: Duration = Duration::minutes(5);
 /// The longest the harness's scheduled jobs keep an idle session alive,
-/// counted from the newest job (ADR-228). A forgotten `/loop` would
-/// otherwise pin a Claude process, and its memory, for days (ADR-123).
+/// counted from the newest job (ADR-228), so a job the tracker over-holds (a
+/// recurring job the CLI already expired) cannot pin a Claude process and its
+/// memory for days (ADR-123). It bounds only the hold: a loop that fires more
+/// often than the idle timeout keeps the session through its own turns, and
+/// for that one Claude's own expiry of recurring jobs is the bound.
 pub const CRON_HOLD_CEILING: Duration = Duration::hours(24);
 
 /// The harness's own background work, as one session generation reported it.

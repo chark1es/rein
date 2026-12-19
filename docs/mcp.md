@@ -520,8 +520,9 @@ Claude Code runs background agents, background commands, Monitors and its schedu
 its own process, so ending the process ends them. rein keeps that in mind:
 
 - **Changing effort keeps the process.** An effort change is applied to the running Claude process
-  (the CLI's `apply_flag_settings` request), as a model or mode change already was. Only clearing
-  the effort, or an older Claude Code that cannot take it in place, needs a new session.
+  (the CLI's `apply_flag_settings` request), as a model or mode change already was, and counts
+  as applied once the process reports it running that effort. Only clearing the effort, or a
+  Claude Code that does not take it in place, needs a new session.
 - **A change that needs a new session waits for the work.** While the thread is Waiting on a
   background agent, a marked task or a wake-up, rein keeps the session and refuses your next
   message with: wait for the work to finish, or press Stop, then send again. Stop releases the
@@ -534,9 +535,13 @@ its own process, so ending the process ends them. rein keeps that in mind:
 - **Scheduled jobs keep an idle session.** A `CronCreate` job or `/loop` lives only in the Claude
   process. rein reads them from the calls (a `CronCreate` result adds one, a `CronDelete` result
   removes it, a one-time job is spent once it fires) and does not end an idle or settled thread's
-  session while one remains, for at most 24 hours after the newest job. They are not waits: the
-  thread does not read as Waiting, and Stop leaves them alone. When a session that kept jobs ends
-  anyway (the 24 hours passed, a settings change, an update), the thread says how many stopped.
+  session while one remains, for up to 24 hours after the newest job. A loop that fires more often
+  than the idle timeout keeps the session alive through its own turns anyway, so for those
+  Claude's own expiry of recurring jobs is the real limit. A `durable` job is saved to
+  `.claude/scheduled_tasks.json`, outlives the process and is not counted. They are not waits:
+  the thread does not read as Waiting, and Stop leaves them alone. They do not block a fresh
+  session when the context is full. When a session that kept jobs ends anyway (the 24 hours
+  passed, a full context, a settings change, an update), the thread says how many stopped.
 
 ## Tests
 

@@ -105,7 +105,14 @@
       "contextApproval": "El contexto se llenó. Responde a la solicitud pendiente o descártala antes de volver a intentarlo.",
       "contextBusy": "El contexto se llenó. Espera a que terminen las tareas en segundo plano o detenlas antes de volver a intentarlo.",
       "routedWithoutModel": "Este harness ahora pasa por {{profile}}; elige uno de sus modelos.",
-      "routedWithoutModelHint": "Elige un modelo en el selector de modelos del hilo y vuelve a enviar."
+      "routedWithoutModelHint": "Elige un modelo en el selector de modelos del hilo y vuelve a enviar.",
+      "cronsEnded_one": "La sesión del agente terminó y la tarea programada (CronCreate o /loop) que tenía se detuvo con ella.",
+      "cronsEnded_many": "La sesión del agente terminó y las {{count, number}} tareas programadas (CronCreate o /loop) que tenía se detuvieron con ella.",
+      "cronsEnded_other": "La sesión del agente terminó y las {{count, number}} tareas programadas (CronCreate o /loop) que tenía se detuvieron con ella.",
+      "cronsEndedCeiling_one": "La sesión inactiva del agente se cerró después de {{hours, number}} horas y la tarea programada (CronCreate o /loop) que tenía se detuvo con ella.",
+      "cronsEndedCeiling_many": "La sesión inactiva del agente se cerró después de {{hours, number}} horas y las {{count, number}} tareas programadas (CronCreate o /loop) que tenía se detuvieron con ella.",
+      "cronsEndedCeiling_other": "La sesión inactiva del agente se cerró después de {{hours, number}} horas y las {{count, number}} tareas programadas (CronCreate o /loop) que tenía se detuvieron con ella.",
+      "cronsEndedHint": "Solo existían en esa sesión. Pide al agente que las vuelva a programar si todavía las necesitas."
     },
     "failed": "El turno falló. No se ejecutó nada después.",
     "interrupted": "El turno se interrumpió. No se ejecutó nada después.",

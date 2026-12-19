@@ -15852,10 +15852,13 @@ Decisions:
 
 - **Effort is applied in place.** `ClaudeCodeSession::set_reasoning_effort` sends the
   `apply_flag_settings` control request with `settings.effortLevel` (checked against Claude Code
-  2.1.353), and Claude's `switch_effort` is now true. A refusal of the value itself
-  (`unrecognized effortLevel`) is refused to the person; any other refusal or no answer (an older
-  CLI) is `Deferred`, so the next session applies it as before. Clearing an effort is not sent: the
-  launch flag stays in force on a live process.
+  2.1.353), and Claude's `switch_effort` is now true. The CLI answers `success` even for a value it
+  ignores (2.1.353 does so for an effort it does not know), so the change counts as applied only once
+  `get_settings` reports it in `applied.effort`. A refusal, no answer, a CLI without the request or
+  without an `applied` block, or a different reported effort is `Deferred`, and the next session
+  applies it as before. Clearing an effort is not sent in place: on 2.1.353 `effortLevel: null`
+  sets the live process to `medium`, which need not be what a session started without `--effort`
+  runs, so clearing takes a fresh session.
 - **A change that needs a new session waits for waited work.** `stale_session` keeps a session
   whose settings differ while it runs work the thread is Waiting on (`runs_waited_work`: a
   background agent, a task the agent marked, a harness wake-up), exactly the set the person sees as
@@ -15866,7 +15869,9 @@ Decisions:
   wait for. Two cases still replace the session, because keeping it is unsafe: a revoked tool token,
   and a capped turn whose session is more permissive than its cap.
 - **Stop is unchanged.** Stop on a Waiting thread still releases the hold (ADR-078) and does not end
-  the work itself; whether it should is an open product question, left out of this change.
+  the work itself: the background work runs until the session ends. Making Stop also end the work
+  (Claude's `stop_task` for each task, or ending the session) was considered and declined, since a
+  Stop pressed only to stop waiting would then kill a long build or agent.
 - **A limit after Stop records, but does not arm.** `apply_limit_hit` treats a limit as one that
   follows Stop when the active turn's dispatch is being stopped, or when no turn is active and the
   last turn the person stopped is the latest (`stopped_since_turn`, set at settlement, cleared when
@@ -15875,12 +15880,17 @@ Decisions:
 - **Cron jobs hold the session, bounded.** rein drives the bare CLI, which has no Stop hook to report
   `session_crons`, so the background tracker reads the calls: a `CronCreate` result adds a job
   (keyed by the id Claude returns), a `CronDelete` result removes it, a one-time job is spent when
-  Claude starts a turn within two minutes of its time or two minutes after it. They travel on
-  `HarnessEvent::BackgroundWork.crons` and make `holds_session` true for at most
-  `CRON_HOLD_CEILING` (24 hours) after the newest job, so a forgotten `/loop` cannot pin a process
-  for days (ADR-123). They are not waits: the thread does not read as Waiting, and Stop keeps their
-  hold. When a session that kept jobs leaves the slot for any reason, the record's next append says
-  in the thread how many stopped.
+  Claude starts a turn within two minutes of its time or two minutes after it. A `durable: true`
+  job is persisted to `.claude/scheduled_tasks.json` and outlives the process, so it is not
+  tracked. The jobs travel on `HarnessEvent::BackgroundWork.crons` and make `holds_session` true
+  for at most `CRON_HOLD_CEILING` (24 hours) after the newest job. That ceiling only bounds the
+  hold itself: a loop that fires more often than the idle timeout keeps the session alive through
+  its own turns, as before this change, and for those Claude's own expiry of recurring jobs is
+  the real bound. They are not waits: the thread does not read as Waiting, and Stop keeps their
+  hold. Context-full recovery ignores them (`holds_session_for_work`): a full context cannot run
+  them either, and the person cannot ask the agent to cancel them. When a session that kept jobs
+  leaves the slot for any reason, the record's next append says in the thread how many stopped;
+  only the idle reaper and a settle say the 24 hours were why.
 
 Consequences: an effort change no longer costs a background agent on a current CLI; an older CLI
 or a cleared effort makes the person wait for, or Stop, the work first. A cron job read only from

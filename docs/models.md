@@ -74,8 +74,8 @@ restores the workspace's configured `model_reasoning_effort`. An edited schedule
 stored model while the field is untouched.
 
 A Claude Code thread takes a new effort on its running process (`apply_flag_settings`), so its
-background agents and commands keep running; clearing the effort, or an older CLI, waits for the
-next session (ADR-228, see [mcp.md](mcp.md#the-session-lives-as-long-as-its-work-adr-228)).
+background agents and commands keep running, once the process reports the new effort applied;
+clearing the effort, or a CLI that does not take it in place, waits for the next session (ADR-228, see [mcp.md](mcp.md#the-session-lives-as-long-as-its-work-adr-228)).
 
 The thread row keeps the selection (`model`, `reasoning_effort`) apart from what a session
 reports running (`reported_model`, shown by the picker and used for pricing). Only the selection
