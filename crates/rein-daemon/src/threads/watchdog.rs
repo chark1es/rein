@@ -475,6 +475,7 @@ mod tests {
             &HarnessEvent::BackgroundWork {
                 tasks: Vec::new(),
                 wakeup_at: None,
+                crons: Vec::new(),
             },
             later,
         );
