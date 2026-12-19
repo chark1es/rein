@@ -301,7 +301,12 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
             if page > LINKED_PAGES {
                 return Err(incomplete());
             }
-            let response = self.http.request(Method::GET, &current, None, true).await?;
+            // Unconditional: a 304 carries no `Link` header, so a cached page
+            // would read as the last one and hide the rows after it.
+            let response = self
+                .http
+                .request(Method::GET, &current, None, false)
+                .await?;
             next = next_link(&response.headers);
             let value = match self.http.json(response) {
                 Ok(value) => value,

@@ -14804,8 +14804,10 @@ every resolved thread as open.
    404 combined status or Bitbucket status list, GitLab jobs the token may not list (the pipeline
    row stands in), and a 403 or 404 on a rule source or on the workflow runs. A 5xx, a rate limit
    or a malformed answer from any of them fails the read. A page cap is sized from the stated
-   total where the forge gives one (Gitea's status history: up to 5,000 rows), and reaching any
-   cap while rows remain is an error. The
+   total where the forge gives one (Gitea's status history and GitLab's jobs: up to 5,000 rows
+   each), and reaching any cap while rows remain is an error. Lists paged by `Link: next`
+   (GitHub's rulesets and workflow runs) are read without ETag revalidation, because a 304 has
+   no `Link` header and a cached first page would read as the last. The
    watch treats the error as a failed read and keeps its baseline. No `partial` flag is added: no
    consumer can use a partial list safely, and the UI checks poller already keeps the last good
    answer on a failed poll.

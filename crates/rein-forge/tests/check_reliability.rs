@@ -9,7 +9,7 @@
 use rein_forge::{BitbucketClient, Forge, ForgeError, GitHubClient, GitLabClient, GiteaClient};
 use rein_protocol::{ForgeCheckStatus, ForgeChecksState, ForgeKind, ForgeRepoRef};
 use serde_json::{Value, json};
-use wiremock::matchers::{method, path, path_regex, query_param};
+use wiremock::matchers::{header_exists, method, path, path_regex, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const GH_PR: &str = include_str!("fixtures/github_pr_42.json");
@@ -1291,4 +1291,154 @@ async fn gitlab_malformed_pipeline_list_is_an_error_not_no_pipeline() {
             assert!(matches!(result, Err(ForgeError::Parse(_))), "{result:?}");
         }
     }
+}
+
+#[tokio::test]
+async fn github_a_revalidated_rules_page_still_reads_the_pages_after_it() {
+    // GitHub's 304 carries no `Link` header. If the rules pager sent
+    // conditional requests, a revalidated page one would read as the last
+    // page and the required rule on page two would vanish for one poll.
+    let server = github_server(
+        ok(r#"{"total_count":0,"check_runs":[]}"#),
+        ok(GH_STATUS_VERCEL),
+    )
+    .await;
+    let other: Vec<Value> = (0..100)
+        .map(|id| json!({"type": "pull_request", "ruleset_id": id, "parameters": {}}))
+        .collect();
+    let next = format!(
+        "<{}{GH_BASE}/rules/branches/main?per_page=100&page=2>; rel=\"next\"",
+        server.uri()
+    );
+    Mock::given(method("GET"))
+        .and(path(format!("{GH_BASE}/rules/branches/main")))
+        .and(query_param("per_page", "100"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!(other))
+                .insert_header("etag", "\"rules-page-1\"")
+                .insert_header("link", next.as_str()),
+        )
+        .mount(&server)
+        .await;
+    // A conditional request for page one answers 304, with no `Link`.
+    Mock::given(method("GET"))
+        .and(path(format!("{GH_BASE}/rules/branches/main")))
+        .and(header_exists("if-none-match"))
+        .respond_with(ResponseTemplate::new(304).insert_header("etag", "\"rules-page-1\""))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+    github_rules_page(
+        &server,
+        2,
+        json!([{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"test"}]}}]),
+        false,
+    )
+    .mount(&server)
+    .await;
+
+    let client = GitHubClient::new(&server.uri(), "ghp_test", 120).unwrap();
+    let repo = repo(ForgeKind::GitHub, &server.uri());
+    for poll in 1..=2 {
+        let checks = client.list_checks(&repo, 42).await.unwrap();
+        assert_eq!(
+            checks.state,
+            ForgeChecksState::Pending,
+            "poll {poll}: {:?}",
+            checks.checks
+        );
+        assert!(
+            checks
+                .checks
+                .iter()
+                .any(|c| c.name == "test" && c.expected == Some(true)),
+            "poll {poll}: {:?}",
+            checks.checks
+        );
+    }
+}
+
+fn gitlab_job(id: usize, status: &str) -> Value {
+    json!({"id": id, "name": format!("job-{id}"), "status": status, "allow_failure": false,
+           "web_url": null, "started_at": null, "finished_at": null, "duration": null,
+           "failure_reason": null})
+}
+
+/// Serves pipeline 77's jobs as `pages` pages of 100, each stating the total
+/// `totals[page - 1]` and linking the next page.
+async fn gitlab_paged_jobs(pages: usize, totals: &[u64], last_status: &str) -> MockServer {
+    let server = gitlab_server(ResponseTemplate::new(404)).await;
+    for page in 1..=pages {
+        let jobs: Vec<Value> = (0..100)
+            .map(|row| {
+                let id = (page - 1) * 100 + row + 1;
+                let status = if page == pages && row == 99 {
+                    last_status
+                } else {
+                    "success"
+                };
+                gitlab_job(id, status)
+            })
+            .collect();
+        let total = totals[page - 1];
+        let mut response = ResponseTemplate::new(200)
+            .set_body_json(jobs)
+            .insert_header("x-total", total.to_string().as_str())
+            .insert_header("x-total-pages", total.div_ceil(100).to_string().as_str());
+        if page < pages {
+            let next = format!(
+                "<{}/api/v4/projects/acme%2Fwidget/pipelines/77/jobs?per_page=100&page={}>; rel=\"next\"",
+                server.uri(),
+                page + 1
+            );
+            response = response.insert_header("link", next.as_str());
+        }
+        let mock = Mock::given(method("GET")).and(path_regex(r"/pipelines/77/jobs$"));
+        let mock = if page == 1 {
+            mock.and(query_param("per_page", "100"))
+                .respond_with(response)
+                .with_priority(2)
+        } else {
+            mock.and(query_param("page", page.to_string()))
+                .respond_with(response)
+                .with_priority(1)
+        };
+        mock.mount(&server).await;
+    }
+    server
+}
+
+#[tokio::test]
+async fn gitlab_pipeline_with_more_than_500_jobs_is_read_in_full() {
+    // 700 jobs over seven pages; the only failure is the very last job.
+    let server = gitlab_paged_jobs(7, &[700; 7], "failed").await;
+    let checks = gitlab_checks(&server).await.unwrap();
+    assert_eq!(checks.total, 700);
+    assert_eq!(checks.failed, 1);
+    assert_eq!(checks.state, ForgeChecksState::Failing);
+
+    let server = gitlab_paged_jobs(7, &[700; 7], "success").await;
+    assert_eq!(
+        gitlab_checks(&server).await.unwrap().state,
+        ForgeChecksState::Passing
+    );
+}
+
+#[tokio::test]
+async fn gitlab_changing_or_oversized_job_total_is_an_error() {
+    // A job added between pages: the total moves from 600 to 601.
+    let server = gitlab_paged_jobs(6, &[600, 600, 601, 601, 601, 601], "success").await;
+    let result = gitlab_checks(&server).await;
+    assert!(matches!(result, Err(ForgeError::Parse(_))), "{result:?}");
+
+    // A list that ends before its stated total.
+    let server = gitlab_paged_jobs(6, &[650; 6], "success").await;
+    let result = gitlab_checks(&server).await;
+    assert!(matches!(result, Err(ForgeError::Parse(_))), "{result:?}");
+
+    // More jobs than rein reads fails on page one.
+    let server = gitlab_paged_jobs(1, &[5_001], "success").await;
+    let result = gitlab_checks(&server).await;
+    assert!(matches!(result, Err(ForgeError::Parse(_))), "{result:?}");
 }

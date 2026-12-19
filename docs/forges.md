@@ -551,7 +551,10 @@ Each `ForgeCheck` carries `details_url` (the page that shows the log; the UI's
   (`.../protection/required_status_checks`) or a ruleset
   (`/rules/branches/{branch}`) names it. If neither can be read with the token
   the field is `null`. Rulesets are read in full (100 rules a page, following
-  `Link: next` for up to ten pages; more is an error). Only a 403 or 404 on
+  `Link: next` for up to ten pages; more is an error). These pages, like the
+  workflow runs below, are always fetched fresh, never revalidated: GitHub's
+  `304` carries no `Link` header, so a cached first page would read as the
+  last one. Only a 403 or 404 on
   the first page of a source means "no access"; any other failure reading
   either source fails the check list, so a required check cannot disappear
   during an outage.
@@ -560,7 +563,11 @@ Each `ForgeCheck` carries `details_url` (the page that shows the log; the UI's
   to fail (the usual manual deploy), read as `neutral`, as GitLab passes the
   pipeline "with warnings"; they neither fail the PR nor keep it pending. A
   blocking manual job stays `action_required`. A `canceling` job stays in
-  progress until cleanup finishes and GitLab reports `canceled`.
+  progress until cleanup finishes and GitLab reports `canceled`. The jobs are
+  read to the total GitLab states in `x-total` (and `x-total-pages`), up to
+  5,000 jobs at 100 a page; a larger total, a total that changes between
+  pages, a list that ends before its total, or (without a total) more than
+  five pages is an error.
 - **Gitea/Forgejo:** from the status-check contexts of the base branch's rule,
   read from `/branches/{branch}` (read access is enough) and, on a server whose
   branch answer predates those fields, from `/branch_protections/{branch}`
@@ -848,6 +855,8 @@ against the forge's own limits:
 - `x-ratelimit-reset` is used when `retry-after` is absent.
 - GitHub responses with an `etag` are cached in memory and revalidated with
   `if-none-match`; a `304` serves the cached body without counting as new data.
+  Lists paged by `Link: next` are fetched without revalidation, because a `304`
+  has no `Link` header to say whether more pages follow.
 - Pagination follows `link: rel="next"` when present and otherwise the
   page/`limit` contract, with a hard cap so a misbehaving server cannot loop.
 
