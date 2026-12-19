@@ -110,7 +110,9 @@ export function focusedComputerName(state: {
 // Scoped thread ids
 // ---------------------------------------------------------------------------
 
-const SCOPE = "@@";
+/** What joins a thread id to its computer in a scoped id. */
+export const SCOPE_SEPARATOR = "@@";
+const SCOPE = SCOPE_SEPARATOR;
 
 /** A thread of a computer not in front, as the merged list names it. */
 export function scopedThreadId(machine: MachineKey, threadId: string): string {

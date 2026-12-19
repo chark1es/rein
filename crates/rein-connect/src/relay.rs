@@ -2938,7 +2938,13 @@ async fn dispatch(
                     None => false,
                 };
                 if !muted {
-                    state.alerts.ingest(authed.user.id, activity).await;
+                    // The machine comes from the daemon's own link, so the
+                    // tap opens the thread on the computer that sent it
+                    // (ADR-221).
+                    state
+                        .alerts
+                        .ingest_from(authed.user.id, authed.device.machine_id, activity)
+                        .await;
                 }
             }
             Ok(())

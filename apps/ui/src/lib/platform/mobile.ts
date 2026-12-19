@@ -34,7 +34,14 @@ import {
 } from "@/lib/client/secure";
 import { i18n } from "@/lib/i18n";
 import { isAppProtocol } from "@/lib/legacy";
-import { openThread, pushToast } from "@/lib/store/appStore";
+import {
+  openLinkedThread,
+  pushToast,
+  setAppAway,
+  type ThreadLinkTarget,
+} from "@/lib/store/appStore";
+import { SCOPE_SEPARATOR } from "@/lib/store/machines";
+import { watchAppAway } from "./appAway";
 import { markDelivered, takeUndelivered } from "./deliveredLinks";
 import { hostedPageCannotOpen, isHostedWeb } from "./hosted";
 import { directLinkOffer, offerPairingLink } from "./linkOffer";
@@ -89,25 +96,41 @@ export function normaliseDaemon(raw: string): string {
 }
 
 /**
- * Parses the notification deep link `rein://thread/<id>`.
+ * Parses the notification deep link: `rein://thread/<machine>/<thread>` from
+ * a newer Connect, which names the computer the thread is on (ADR-221), or
+ * the bare `rein://thread/<thread>` an older one sends. Each part is one
+ * percent-encoded path segment.
  *
+ * The bare form also carries a scoped id from a glance widget row
+ * (`<thread>@@machine:<key>`), as it did before; the two-part form never does.
  * A tapped alert opens exactly one thread; returns null for every other link.
  */
-export function parseThreadUrl(raw: string): string | null {
+export function parseThreadUrl(raw: string): ThreadLinkTarget | null {
   try {
     const url = new URL(raw);
     if (!isAppProtocol(url.protocol)) return null;
     if (url.hostname !== "thread") return null;
-    const id = decodeURIComponent(url.pathname.replace(/^\/+/, "").replace(/\/+$/, ""));
-    return id.length > 0 ? id : null;
+    const parts = url.pathname
+      .split("/")
+      .filter((part) => part.length > 0)
+      .map((part) => decodeURIComponent(part));
+    if (parts.some((part) => part.length === 0)) return null;
+    if (parts.length === 1) return { threadId: parts[0] as string, machineId: null };
+    if (parts.length === 2) {
+      // Each part names one plain id: a scoped thread id (`t@@machine:B`)
+      // would otherwise bring a third computer to the front.
+      if (parts.some((part) => part.includes(SCOPE_SEPARATOR))) return null;
+      return { threadId: parts[1] as string, machineId: parts[0] as string };
+    }
+    return null;
   } catch {
     return null;
   }
 }
 
 /** Opens a thread once the shell has rendered, for a cold-start tap. */
-function openThreadLink(threadId: string): void {
-  window.setTimeout(() => openThread(threadId), 0);
+function openThreadLink(target: ThreadLinkTarget): void {
+  window.setTimeout(() => openLinkedThread(target), 0);
 }
 
 /**
@@ -532,6 +555,10 @@ export async function preparePlatform(): Promise<void> {
   await adoptBootPairing();
   if (!isMobileShell) return;
   watchDeepLinks();
+  // Android keeps the page running once the app is put away; iOS suspends it.
+  if (/Android/i.test(window.navigator.userAgent)) {
+    watchAppAway({ document, window, setAway: setAppAway });
+  }
   await boot();
 }
 
