@@ -24,6 +24,7 @@ import { SecretCard } from "@/features/secrets/SecretCard";
 import { placeSubagentLines } from "@/features/subagents/subagentRows";
 import { useRevealedTool } from "@/features/threadFind/store";
 import type { AgentState, PlanStep, ProviderRetry, ThreadSummary } from "@/gen";
+import { useNow } from "@/hooks/use-now";
 import { useSmoothText } from "@/hooks/use-smooth-text";
 import { agentStateIsActive, glyphForAgentState } from "@/lib/agent";
 import { harnessLabel } from "@/lib/entities";
@@ -217,7 +218,11 @@ export function LimitItemView({
   autoResume: boolean;
 }) {
   const { t } = useTranslation("thread");
-  const time = untilReset(resetAt);
+  // Its own minute clock: the memoised turn around it no longer redraws on
+  // every summary change, which is what used to move the countdown.
+  const then = resetAt ? Date.parse(resetAt) : Number.NaN;
+  const now = useNow(Number.isFinite(then) && then > Date.now() ? 60_000 : null);
+  const time = untilReset(resetAt, Math.max(now, Date.now()));
   return (
     <div className="q-banner" style={{ margin: "0 0 12px" }}>
       <span className="ic q-warn">

@@ -1,17 +1,20 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { Profiler } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Sidebar } from "@/components/shell/Sidebar";
 import type { Event, ThreadSummary } from "@/gen";
 import { ReinClient } from "@/lib/client/client";
 import type { TransportHandlers } from "@/lib/client/types";
+import { closeThreadFind, openThreadFind, revealToolForFind } from "@/features/threadFind/store";
 import { ensureNamespaces } from "@/lib/i18n";
 import { applyEvent, getState, store, useApp } from "@/lib/store/appStore";
 import { createThreadLog, foldEvents } from "@/lib/store/projection";
+import { setThreadToolCallMode } from "@/lib/toolCallMode";
 import { longThreadEvents } from "@/test/longThread";
 import { installPopupStubs } from "@/test/popups";
+import { resetOpenRows } from "./ToolCard";
 import { ThreadStream } from "./ThreadStream";
 
 await ensureNamespaces(["composer", "ide"]);
@@ -118,6 +121,9 @@ beforeAll(installPopupStubs);
 afterEach(() => {
   cleanup();
   store.setState(initial);
+  resetOpenRows();
+  closeThreadFind();
+  setThreadToolCallMode("a", null);
 });
 
 /**
@@ -330,5 +336,94 @@ describe("streaming render budget", () => {
     }
     // Ten state changes, each redrawing the one turn with a live line.
     expect(counts.turnRenders).toBe(10);
+  });
+});
+
+/** A tool call event for thread "a"'s live turn. */
+function toolCall(id: string, extra: Record<string, unknown> = {}): Event {
+  return {
+    type: "tool_call",
+    thread_id: "a",
+    turn_id: "turn_live",
+    tool_call: {
+      tool_call_id: id,
+      name: "Read",
+      status: "completed",
+      summary: `Read ${id}.ts`,
+      input: { path: `/work/${id}.ts` },
+      output: `output of ${id}`,
+      started_at: "2026-11-20T10:00:00Z",
+      completed_at: "2026-11-20T10:00:01Z",
+      ...extra,
+    },
+  } as Event;
+}
+
+/** Thread "a" with one running turn: a reply, a run of tool calls, a reply. */
+function toolTurn(calls: Event[]): void {
+  store.setState({
+    ...getState(),
+    threads: { a: summary("a", "Tools") },
+    logs: { a: { ...createThreadLog(), loaded: true } },
+    ui: { ...getState().ui, route: { kind: "thread", threadId: "a" } },
+  });
+  deliver({
+    type: "turn_started",
+    thread_id: "a",
+    turn_id: "turn_live",
+    started_at: "2026-11-20T10:00:00Z",
+  });
+  deliver({
+    type: "item_completed",
+    thread_id: "a",
+    turn_id: "turn_live",
+    item: { kind: "message", item_id: "m1", role: "assistant", text: "Looking.", attachments: [] },
+  } as Event);
+  for (const call of calls) deliver(call);
+  deliver(delta("a", "turn_live", "Still going"));
+}
+
+/** The memo on rows and turns keeps nothing stale that an event changed. */
+describe("memoised rows still update", () => {
+  it("shows a late tool result in a folded group", () => {
+    toolTurn([
+      toolCall("call_1"),
+      toolCall("call_2", { status: "running", output: null, completed_at: null }),
+    ]);
+    render(<Stream threadId="a" />);
+    fireEvent.click(screen.getByRole("button", { name: /^2 tool calls/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Read call_2\.ts/ }));
+    const detail = screen.getByRole("region", { name: /Read call_2\.ts/ });
+    expect(detail.textContent).not.toContain("late output");
+
+    act(() => deliver(toolCall("call_2", { output: "late output" })));
+    expect(screen.getByRole("region", { name: /Read call_2\.ts/ }).textContent).toContain(
+      "late output",
+    );
+  });
+
+  it("hides and shows tool calls when the thread's tool-call mode changes", () => {
+    toolTurn([toolCall("call_1"), toolCall("call_2")]);
+    const { container } = render(<Stream threadId="a" />);
+    expect(container.textContent).toContain("2 tool calls");
+    act(() => setThreadToolCallMode("a", "hide-all"));
+    expect(container.textContent).not.toContain("tool calls");
+    act(() => setThreadToolCallMode("a", "all"));
+    expect(container.textContent).toContain("2 tool calls");
+  });
+
+  it("shows the call find reveals in a group whose calls changed after it drew", () => {
+    toolTurn([toolCall("call_1")]);
+    setThreadToolCallMode("a", "hide-all");
+    const { container } = render(<Stream threadId="a" />);
+    expect(container.textContent).not.toContain("needle");
+    // The group gets a new array of calls, then find reveals the new one.
+    act(() => deliver(toolCall("call_2", { summary: "Read needle.ts", output: "the needle" })));
+    expect(container.textContent).not.toContain("needle");
+    act(() => {
+      openThreadFind("a", "needle");
+      revealToolForFind("call_2");
+    });
+    expect(container.textContent).toContain("needle");
   });
 });

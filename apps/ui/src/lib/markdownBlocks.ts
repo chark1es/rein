@@ -194,30 +194,154 @@ function scan(text: string, base: Checkpoint | null): string[] | null {
   return blocks;
 }
 
-/** A block longer than this is never parsed: its text shows as it is. */
+/** A block longer than this is never parsed: it shows as text and code wells. */
 export const PLAIN_BLOCK_CHARS = 200_000;
 /** The open block of a streaming reply is parsed on every flush up to this. */
 export const PLAIN_OPEN_BLOCK_CHARS = 32_000;
 /**
- * Brackets in one block past which it is shown as text. Each `]` makes the
- * Markdown parser look back for its `[`, so thousands of them (minified
- * JSON or logs pasted as prose) cost far more than their length.
+ * Brackets outside code in the open block past which it shows as text until
+ * it finishes. Each `]` makes the Markdown parser look back for its `[`; the
+ * micromark patch keeps that linear, but thousands of them (minified JSON or
+ * logs pasted as prose) still cost a parse on every flush. A finished block
+ * is parsed once and kept, so it is never held back for its brackets.
  */
 export const PLAIN_BLOCK_BRACKETS = 4_000;
+
+/**
+ * A fence line, also inside a list item or a quote. Looser than CommonMark
+ * (any indent): it only decides which text is code for the plain view and the
+ * bracket count, never how a block is parsed.
+ */
+const LOOSE_FENCE = /^([ \t>]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*)(`{3,}|~{3,})(.*)$/;
+
+/** The fence a line closes, given the one that is open. */
+function closesFence(line: string, open: string): boolean {
+  const match = LOOSE_FENCE.exec(line);
+  return (
+    !!match &&
+    match[2]?.[0] === open[0] &&
+    (match[2]?.length ?? 0) >= open.length &&
+    (match[3] ?? "").trim() === ""
+  );
+}
+
+/** A line's opening fence and its info string, or null. */
+function opensFence(line: string): { prefix: string; fence: string; info: string } | null {
+  const match = LOOSE_FENCE.exec(line);
+  if (!match) return null;
+  const fence = match[2] ?? "";
+  const info = (match[3] ?? "").trim();
+  // A backtick fence's info string cannot hold a backtick.
+  if (fence[0] === "`" && info.includes("`")) return null;
+  return { prefix: match[1] ?? "", fence, info };
+}
+
+/** `[` and `]` in one line, leaving out inline code spans. */
+function lineBrackets(line: string): number {
+  let count = 0;
+  let index = 0;
+  while (index < line.length) {
+    const code = line.charCodeAt(index);
+    if (code === 96) {
+      let run = 1;
+      while (line.charCodeAt(index + run) === 96) run += 1;
+      const ticks = "`".repeat(run);
+      // The span ends at the next run of exactly as many backticks.
+      let close = line.indexOf(ticks, index + run);
+      while (close >= 0 && line.charCodeAt(close + run) === 96) {
+        let end = close;
+        while (line.charCodeAt(end) === 96) end += 1;
+        close = line.indexOf(ticks, end);
+      }
+      index = close >= 0 ? close + run : index + run;
+      continue;
+    }
+    if (code === 91 || code === 93) count += 1;
+    index += 1;
+  }
+  return count;
+}
 
 /** Whether a block should show as plain text instead of being parsed. */
 export function plainBlock(text: string, open: boolean): boolean {
   if (text.length > PLAIN_BLOCK_CHARS) return true;
-  if (open && text.length > PLAIN_OPEN_BLOCK_CHARS) return true;
-  // Code in a fence is not parsed for links.
-  if (text.length <= PLAIN_BLOCK_BRACKETS || FENCE.test(text)) return false;
+  // A finished block is parsed once and memoised; the micromark patch keeps
+  // even a long run of brackets linear.
+  if (!open) return false;
+  if (text.length > PLAIN_OPEN_BLOCK_CHARS) return true;
+  if (text.length <= PLAIN_BLOCK_BRACKETS) return false;
+  // Code in a fence or a code span is not parsed for links.
   let brackets = 0;
-  for (let index = 0; index < text.length; index += 1) {
-    const code = text.charCodeAt(index);
-    if (code === 91 || code === 93) {
-      brackets += 1;
-      if (brackets > PLAIN_BLOCK_BRACKETS) return true;
+  let fence: string | null = null;
+  for (const line of text.split("\n")) {
+    if (fence !== null) {
+      if (closesFence(line, fence)) fence = null;
+      continue;
     }
+    const opened = opensFence(line);
+    if (opened) {
+      fence = opened.fence;
+      continue;
+    }
+    brackets += lineBrackets(line);
+    if (brackets > PLAIN_BLOCK_BRACKETS) return true;
   }
   return false;
+}
+
+/** A piece of a block shown without parsing: prose, or the code of a fence. */
+export type PlainSegment =
+  | { kind: "text"; text: string }
+  | { kind: "code"; text: string; language: string | null };
+
+/**
+ * A block that is not parsed, cut into its prose and its fenced code, so the
+ * code still reads as a code well with its language rather than as text with
+ * ``` markers. A fence still open at the end runs to the end.
+ */
+export function plainSegments(text: string): PlainSegment[] {
+  const segments: PlainSegment[] = [];
+  const lines = text.split("\n");
+  let prose: string[] = [];
+  let code: string[] = [];
+  let fence: { prefix: string; fence: string; language: string | null } | null = null;
+  const flushProse = () => {
+    if (prose.length > 0 && prose.some((line) => line.trim() !== "")) {
+      segments.push({ kind: "text", text: prose.join("\n") });
+    }
+    prose = [];
+  };
+  for (const line of lines) {
+    if (fence !== null) {
+      if (closesFence(line, fence.fence)) {
+        segments.push({ kind: "code", text: code.join("\n"), language: fence.language });
+        fence = null;
+        code = [];
+      } else {
+        // Code inside a list item or a quote loses the prefix its fence had.
+        const indent = fence.prefix.length;
+        const strip = /^[ \t>]*/.exec(line)?.[0].length ?? 0;
+        code.push(line.slice(Math.min(indent, strip)));
+      }
+      continue;
+    }
+    const opened = opensFence(line);
+    if (opened) {
+      flushProse();
+      fence = {
+        prefix: opened.prefix.replace(/[^ \t>]/g, " "),
+        fence: opened.fence,
+        language: /^[\w+-]+/.exec(opened.info)?.[0] ?? null,
+      };
+      continue;
+    }
+    prose.push(line);
+  }
+  if (fence !== null) {
+    // The newline a streaming fence's last line ended with is not code yet.
+    if (code.length > 1 && code[code.length - 1] === "") code.pop();
+    segments.push({ kind: "code", text: code.join("\n"), language: fence.language });
+  }
+  flushProse();
+  return segments;
 }

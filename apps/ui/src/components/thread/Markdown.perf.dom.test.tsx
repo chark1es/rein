@@ -46,12 +46,43 @@ describe("Markdown on big or pathological input", () => {
     expect(container.querySelector("pre code")?.textContent).toContain("const v4999 = 4999;");
   });
 
-  it("shows a bracket-heavy block as its text instead of parsing it", () => {
+  it("shows a bracket-heavy open block as its text, and parses it once it finishes", () => {
     const text = `${"[a".repeat(3_000)}${"]".repeat(3_000)}`;
-    const { container } = render(<Markdown text={text} />);
+    const { container, rerender } = render(<Markdown text={text} streaming />);
     const plain = container.querySelector("p");
     expect(plain?.style.whiteSpace).toBe("pre-wrap");
     expect(plain?.textContent).toBe(text);
+    rerender(<Markdown text={text} />);
+    expect(container.querySelector("p")?.style.whiteSpace).toBe("");
+  });
+
+  // ~50 KB of minified JSON, over 4,000 brackets, in a fence that is not the
+  // block's first line.
+  const json = JSON.stringify(
+    Array.from({ length: 1_400 }, (_, index) => ({ id: index, tags: ["a", "b"], v: [index] })),
+  );
+  it.each([
+    ["inside a list item", `1. Response:\n\n   \`\`\`json\n   ${json}\n   \`\`\``],
+    ["right after a prose line", `Here is the response:\n\`\`\`json\n${json}\n\`\`\``],
+  ])("renders a big JSON fence %s as a code block once finished", async (_where, text) => {
+    expect(json.length).toBeGreaterThan(48_000);
+    const { container } = render(<Markdown text={text} />);
+    await settle();
+    expect(container.textContent).not.toContain("```");
+    const code = container.querySelector("pre code");
+    expect(code?.textContent).toContain(json.slice(0, 200));
+    expect(container.textContent).toContain("json");
+  });
+
+  it("shows a huge open fence as a code well with its language, not raw markers", () => {
+    const text = `Here it is:\n\n\`\`\`json\n${json}\n`;
+    const { container, rerender } = render(<Markdown text={text} streaming />);
+    expect(container.textContent).not.toContain("```");
+    expect(container.querySelector("pre code")?.textContent).toBe(json);
+    expect(container.textContent).toContain("json");
+    rerender(<Markdown text={`${text}\`\`\``} />);
+    expect(container.textContent).not.toContain("```");
+    expect(container.querySelector("pre code")?.textContent).toBe(json);
   });
 
   it("keeps a huge open block plain while it streams, and parses it once it is done", () => {

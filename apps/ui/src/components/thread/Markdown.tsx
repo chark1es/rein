@@ -7,7 +7,7 @@ import { previewLinkOpens, previewPathFromLink } from "@/features/preview/previe
 import { isLocalLink, openLocalLink } from "@/lib/browserLinks";
 import { keepLocalUrls, parseLocalRef, remarkKeepWindowsPaths } from "@/lib/fileRefs";
 import { cachedHighlight, rememberHighlight } from "@/lib/highlightCache";
-import { plainBlock, splitMarkdownBlocks } from "@/lib/markdownBlocks";
+import { plainBlock, plainSegments, splitMarkdownBlocks } from "@/lib/markdownBlocks";
 import { copyMath, mayContainMath, useMathRendering } from "@/lib/math/detect";
 import { openPreview, resolvedTheme, useApp } from "@/lib/store/appStore";
 import { codeThemeFor, useAppearance } from "@/lib/theme/appearance";
@@ -203,6 +203,26 @@ const mathBlock = lazyChunk(() => import("./MathMarkdownBlock").then((module) =>
 /** How a block treats math: not at all, typeset, or kept as its source. */
 type MathMode = "none" | "typeset" | "source";
 
+/** A block shown without parsing: prose as it is, fenced code in its well. */
+function PlainBlock({ text }: { text: string }) {
+  return (
+    <>
+      {plainSegments(text).map((segment, index) =>
+        segment.kind === "code" ? (
+          // A segment only grows at the end while its block streams.
+          // biome-ignore lint/suspicious/noArrayIndexKey: see above
+          <CodeBlock key={index} code={segment.text} language={segment.language} />
+        ) : (
+          // biome-ignore lint/suspicious/noArrayIndexKey: see above
+          <p key={index} style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+            {segment.text}
+          </p>
+        ),
+      )}
+    </>
+  );
+}
+
 /** One block of a message; a finished block is parsed once and kept. */
 const MarkdownBlock = memo(function MarkdownBlock({
   text,
@@ -221,11 +241,10 @@ const MarkdownBlock = memo(function MarkdownBlock({
 }) {
   const remarkPlugins = thread ? THREAD_REMARK_PLUGINS : REMARK_PLUGINS;
   const open = useContext(StreamingBlock);
-  // A block too big or too bracket-heavy to parse on every flush reads as
-  // its plain text (ADR-114); a finished one is parsed again once it is not.
-  if (plainBlock(text, open)) {
-    return <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{text}</p>;
-  }
+  // An open block too big or too bracket-heavy to parse on every flush (or
+  // any block past the hard cap) reads as its text, its fences as code wells
+  // (ADR-114); the open block is parsed once it finishes.
+  if (plainBlock(text, open)) return <PlainBlock text={text} />;
   const plain = (
     <ReactMarkdown
       remarkPlugins={remarkPlugins}

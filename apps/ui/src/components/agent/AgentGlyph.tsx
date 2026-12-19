@@ -41,14 +41,24 @@ function OrbCanvas({
 }) {
   const ref = useRef<HTMLCanvasElement>(null);
   const reduced = usePrefersReducedMotion();
-  // Bumped when a theme attribute or the system scheme changes; the ink is
-  // read from the page when the orb is set up, so its first frame is right.
-  const [themeChanges, setThemeChanges] = useState(0);
+  // The ink, set when a theme attribute or the system scheme change gives the
+  // orb a different one; null until then, so the first frame reads it from
+  // the page. A class change elsewhere in the app leaves it as it is, so the
+  // orb is not set up again.
+  const [dark, setDark] = useState<boolean | null>(null);
+  const drawnDark = useRef<boolean | null>(null);
   const optsKey = opts ? JSON.stringify(opts) : "";
 
-  useEffect(() => onOrbThemeChange(() => setThemeChanges((count) => count + 1)), []);
+  useEffect(
+    () =>
+      onOrbThemeChange(() => {
+        const next = orbIsDark(ref.current);
+        if (next !== drawnDark.current) setDark(next);
+      }),
+    [],
+  );
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `optsKey` stands for `opts`, a new object each render, and `themeChanges` re-reads the ink
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `optsKey` stands for `opts`, a new object each render
   useEffect(() => {
     const canvas = ref.current;
     if (!canvas) return;
@@ -57,7 +67,8 @@ function OrbCanvas({
     canvas.height = Math.round(ORB_DESIGN * dpr);
     const context = canvas.getContext("2d");
     if (!context) return;
-    const dark = orbIsDark(canvas);
+    const ink = dark ?? orbIsDark(canvas);
+    drawnDark.current = ink;
     const preset = resolvePreset(state, ORB_DESIGN);
     const frameOpts = opts ? { ...preset.opts, ...opts } : preset.opts;
     const frameAt = MODE_FRAMES[preset.mode];
@@ -65,7 +76,7 @@ function OrbCanvas({
     const draw = (seconds: number) => {
       context.setTransform(dpr, 0, 0, dpr, 0, 0);
       context.clearRect(0, 0, ORB_DESIGN, ORB_DESIGN);
-      paintFrame(context, frameAt(ORB_DESIGN, seconds, frameOpts), dark);
+      paintFrame(context, frameAt(ORB_DESIGN, seconds, frameOpts), ink);
     };
     if (reduced) {
       draw(0.6);
@@ -76,7 +87,7 @@ function OrbCanvas({
       return;
     }
     return animateOrb(canvas, (seconds) => draw(seconds * rate));
-  }, [state, speed, paused, reduced, themeChanges, optsKey]);
+  }, [state, speed, paused, reduced, dark, optsKey]);
 
   return (
     <canvas

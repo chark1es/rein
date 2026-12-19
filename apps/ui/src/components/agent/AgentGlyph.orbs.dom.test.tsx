@@ -123,6 +123,26 @@ describe("thinking orbs", () => {
       document.documentElement.classList.add("dark");
     });
     expect([...paints.values()]).toEqual([2]);
-    document.documentElement.classList.remove("dark");
+    await act(async () => {
+      document.documentElement.classList.remove("dark");
+    });
+    expect([...paints.values()]).toEqual([3]);
+  });
+
+  it("is not set up again when a class changes elsewhere without changing its ink", async () => {
+    const getContext = vi.mocked(HTMLCanvasElement.prototype.getContext);
+    const other = document.createElement("div");
+    document.body.append(other);
+    render(<AgentGlyph glyph={working} />);
+    expect(animatedOrbCount()).toBe(1);
+    const setups = getContext.mock.calls.length;
+    await act(async () => {
+      other.classList.add("open");
+      document.documentElement.setAttribute("class", "app-ready");
+    });
+    expect(getContext.mock.calls.length).toBe(setups);
+    expect(animatedOrbCount()).toBe(1);
+    other.remove();
+    document.documentElement.removeAttribute("class");
   });
 });

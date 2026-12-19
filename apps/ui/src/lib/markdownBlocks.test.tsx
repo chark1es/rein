@@ -5,6 +5,10 @@ import { beforeEach, describe, expect, it } from "vitest";
 
 import {
   markdownLinesRead,
+  PLAIN_BLOCK_BRACKETS,
+  PLAIN_BLOCK_CHARS,
+  plainBlock,
+  plainSegments,
   resetMarkdownBlockCheckpoints,
   splitMarkdownBlocks,
   splitMarkdownBlocksFresh,
@@ -149,4 +153,44 @@ describe("Markdown parsing on pathological text", () => {
     html("]".repeat(50_000));
     expect(performance.now() - started).toBeLessThan(5_000);
   }, 60_000);
+});
+
+describe("plainBlock", () => {
+  const brackets = "[a]".repeat(PLAIN_BLOCK_BRACKETS);
+
+  it("never holds back a finished block for its brackets or its length under the cap", () => {
+    expect(plainBlock(brackets, false)).toBe(false);
+    expect(plainBlock(`- item\n\n  ${"x".repeat(100_000)}`, false)).toBe(false);
+    expect(plainBlock("x".repeat(PLAIN_BLOCK_CHARS + 1), false)).toBe(true);
+  });
+
+  it("shows a bracket-heavy open block as text", () => {
+    expect(plainBlock(brackets, true)).toBe(true);
+  });
+
+  it("does not count brackets in a fence anywhere in the open block, or in code spans", () => {
+    const fenced = (body: string) => `1. Response:\n\n   \`\`\`json\n   ${body}\n   \`\`\``;
+    expect(plainBlock(fenced(brackets), true)).toBe(false);
+    expect(plainBlock(`Prose line\n~~~\n${brackets}\n~~~`, true)).toBe(false);
+    expect(plainBlock(`Inline \`${brackets}\` and \`\`${brackets}\`\` end`, true)).toBe(false);
+    // An unclosed code span is literal backticks: its brackets count.
+    expect(plainBlock(`Inline \`\`${brackets}\` end`, true)).toBe(true);
+  });
+});
+
+describe("plainSegments", () => {
+  it("cuts prose from fenced code, keeping the language and dropping the markers", () => {
+    expect(plainSegments("Intro\n\n```ts\nconst a = 1;\n```\nAfter")).toEqual([
+      { kind: "text", text: "Intro\n" },
+      { kind: "code", text: "const a = 1;", language: "ts" },
+      { kind: "text", text: "After" },
+    ]);
+  });
+
+  it("runs a fence still open to the end, and strips a list item's indent", () => {
+    expect(plainSegments("1. Out:\n\n   ```json\n   {\"a\": [1]}\n   [2]")).toEqual([
+      { kind: "text", text: "1. Out:\n" },
+      { kind: "code", text: '{"a": [1]}\n[2]', language: "json" },
+    ]);
+  });
 });
