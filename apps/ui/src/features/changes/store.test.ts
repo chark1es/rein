@@ -8,6 +8,7 @@ import {
   latestTurn,
   loadDiffsBounded,
   loadTurnChanges,
+  revertBlock,
   revertDeletes,
   revertFile,
   revertFiles,
@@ -460,6 +461,23 @@ describe("revertDeletes", () => {
     expect(
       revertDeletes({ ...file, before_etag: null, after_etag: null, baseline: "absent" }),
     ).toBe(false);
+  });
+});
+
+describe("revertBlock", () => {
+  test("only restorable bytes or a proven creation qualify", () => {
+    expect(revertBlock(file)).toBeNull();
+    expect(revertBlock({ ...file, before_etag: null, baseline: "absent" })).toBeNull();
+    // A file the turn created, without a checkpoint to prove it: no Revert.
+    expect(revertBlock({ ...file, before_etag: null, baseline: "unavailable" })).toBe("noCopy");
+    // Modified, but first seen after the turn changed it.
+    expect(revertBlock({ ...file, baseline: "unavailable" })).toBe("noCopy");
+    expect(revertBlock({ ...file, before_etag: null, baseline: "present" })).toBe("noCopy");
+    expect(
+      revertBlock({ ...file, before_etag: null, after_etag: null, baseline: "absent" }),
+    ).toBe("gone");
+    const { baseline: _, ...legacy } = file;
+    expect(revertBlock(legacy)).toBe("update");
   });
 });
 

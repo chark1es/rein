@@ -86,12 +86,22 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
-- **Revert in Changes checks the selected turn and computer.** Even in the HEAD view,
-  Revert uses the checkpoint from before the turn. It deletes a file only when the
-  checkpoint proves it was absent. It skips files without a reliable checkpoint and
-  explains why. It refuses linked paths, files changed after review and computers that
-  need an update. Confirmation warns that later edits already in the list will be lost.
-  Diffs load a few at a time while the view is open (ADR-222).
+- **Revert in Changes checks the selected turn and computer, and only offers what it can undo.**
+  Even in the HEAD view, Revert puts back the state from before the selected turn.
+  - Modified files: it restores a file the turn changed when rein holds a copy from before the
+    turn. That is the case when the agent's tools first looked at the file before anything in the
+    turn had changed it. It writes back exactly the text the diff shows, and only while the file
+    still matches the list.
+  - Files the turn created: Revert deletes them only when a checkpoint proves they didn't exist
+    before. That needs Labs › Rewind files with Edit from here, in a rein worktree.
+  - Everything else: for a file a shell command changed before any tool looked at it, a new file
+    without that checkpoint, or a computer that needs an update, the file's Revert button is off
+    and says why. Revert all counts and changes only the files that qualify, and is off when none
+    do.
+  - It refuses linked paths (OneDrive and other cloud placeholders on Windows aren't links), files
+    changed after review, and a path that has reappeared since the list loaded.
+  - Confirmation warns that later edits already in the list will be lost. Diffs load a few at a
+    time while the view is open (ADR-222).
 - **One part failing to draw no longer blanks the whole app.** The sidebar, the right panel, the
   main view, dialogs, banners and the phone's panel sheet each recover on their own with Try
   again, and anything else shows Try again, Reload and Copy details instead of an empty window.

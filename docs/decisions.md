@@ -14722,7 +14722,26 @@ t3code fixed the same classes of problem (#19775, #49179, #20522, #25345, #46084
    failed lookups, oversized or lost blobs and legacy manifests yield `"unavailable"`.
    Without positive proof of absence the daemon refuses a Revert delete. A null etag alone
    proves nothing. File rewind currently records checkpoints for linked worktrees with the
-   Labs switch on. Other turns can still show observed diffs and explain why Revert skipped them.
+   Labs switch on, so only those turns can revert a file the turn created.
+   - **Writes without a checkpoint (amended 2026-12-18).** Every dispatched turn, Labs or not,
+     first opens its snapshot manifest (`turn_opened`, stamped before the prompt leaves). A first
+     tool observation of an existing file whose mtime is at least two seconds older than that
+     stamp is `pre_turn`, and `review_entries` keeps that flag only for a manifest opened at
+     dispatch, bound to the same canonical root, thread and turn, and for a path with no alias.
+     Such an entry reports `baseline: "present"` and Revert may **write** its bytes back (never
+     delete) through the same direct path, link refusal, reviewed-text match and `FileVersion`
+     etag check as a checkpoint write. A manifest the first observation created (older daemons,
+     provider-started turns), a file first seen after the turn changed it, and a missing file
+     stay `"unavailable"`. An mtime a tool preserved (`cp -p`, `tar`) can make a mid-turn
+     observation look pre-turn. The write still puts back only the text the diff showed and is
+     refused if the file changed since the list loaded, so it cannot remove anything the person
+     did not review.
+   - **The panel offers only what Revert can do.** A file qualifies with `"present"` and a
+     `before_etag`, or with `"absent"` while it still exists. Other rows keep a disabled
+     (`aria-disabled`) Revert button whose tooltip says why (no pre-turn copy, or an update is
+     needed), a note under the list counts them, and Revert all is disabled when nothing
+     qualifies. The confirmation's plan and count hold only qualifying files.
+   - Empty dispatch markers take no slot in the per-thread snapshot retention.
 2. **Revert checks the plan and the current file.** A loaded list belongs to one client,
    workspace, thread and surviving turn. Opening confirmation freezes that computer's
    `MachineRef`, turn, paths and displayed etags. Every request uses that client, even if
@@ -14733,7 +14752,10 @@ t3code fixed the same classes of problem (#19775, #49179, #20522, #25345, #46084
      deletes. It asks for an upgrade if support is missing. The daemon verifies the
      checkpoint and refuses redirected components, including Windows reparse points.
    - Writes restore the original blob after matching the reviewed text and current etag.
-     Restoring a missing file uses exclusive creation. A delete streams the hash from an
+     Restoring a missing file uses exclusive creation; a path that reappeared is the same
+     conflict as an etag mismatch. On Windows only name-surrogate reparse points (symlinks,
+     junctions, mount points) count as links, so Cloud Files placeholders and deduplicated files
+     are not refused; a reparse tag std cannot read fails the metadata call and so refuses. A delete streams the hash from an
      open handle and checks file identity, size and modification time before and after
      moving it to trash. A mismatch is restored without overwriting a concurrent save,
      or kept in trash with the recovery location reported.

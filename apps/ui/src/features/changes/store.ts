@@ -154,6 +154,28 @@ export function revertDeletes(file: FsTurnFile): boolean {
   return file.baseline === "absent" && file.after_etag !== null;
 }
 
+/**
+ * Why Revert cannot act on a listed file, or `null` when it can.
+ *
+ * A file qualifies when the daemon has bytes it will write back
+ * (`baseline: "present"`: the checkpoint's copy, or a first look at a file the
+ * turn had not yet touched) or proof the turn created it
+ * (`baseline: "absent"`, only from a File rewind checkpoint). The panel
+ * disables the rest instead of offering a Revert that would skip them.
+ */
+export type RevertBlock = "update" | "noCopy" | "gone";
+
+export function revertBlock(file: FsTurnFile): RevertBlock | null {
+  if (file.baseline == null) return "update";
+  if (file.baseline === "absent") return file.after_etag === null ? "gone" : null;
+  if (file.baseline === "present" && file.before_etag !== null) return null;
+  return "noCopy";
+}
+
+export function canRevert(file: FsTurnFile): boolean {
+  return revertBlock(file) === null;
+}
+
 /** Whether the list can show the file as new (for the badge, not for a revert). */
 export function shownAsNew(file: FsTurnFile): boolean {
   return file.baseline != null ? file.baseline === "absent" : file.before_etag === null;

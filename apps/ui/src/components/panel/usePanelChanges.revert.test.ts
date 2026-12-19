@@ -273,16 +273,35 @@ it("clears a picked turn removed by a conversation rewind and rejects its open p
   }
 });
 
-it("names unavailable and legacy files and explains why they were skipped", async () => {
+it("plans only the files Revert can act on, and nothing when none qualifies", async () => {
+  const { baseline: _, ...legacy } = turnA.files[0] as FsTurnChanges["files"][number];
+  const unavailable = { ...legacy, path: "b", baseline: "unavailable" as const };
+  const modified = { ...legacy, path: "c", before_etag: "e-before", baseline: "present" as const };
+  const created = { ...legacy, path: "d", baseline: "absent" as const };
+  const gone = { ...created, path: "e", after_etag: null };
+  mock.lists.turn_b = async () =>
+    list("turn_b", [legacy, unavailable, modified, created, gone]);
+  const { result } = renderHook(() => usePanelChanges(thread, "none"));
+  await waitFor(() => expect(result.current.actionable).toBe(true));
+  // The count the person confirms is the count that will change.
+  expect(result.current.planRevert()?.files.map((file) => file.path)).toEqual(["c", "d"]);
+  expect(result.current.planRevert("b")).toBeNull();
+  expect(result.current.planRevert("foo.ts")).toBeNull();
+  expect(result.current.planRevert("e")).toBeNull();
+  expect(result.current.planRevert("c")?.files.map((file) => file.path)).toEqual(["c"]);
+  const plan = result.current.planRevert();
+  if (!plan) throw new Error("Missing reviewed plan");
+  await act(async () => result.current.runRevert(plan));
+  expect(mock.toast.mock.calls[0]?.[0].title).toBe("Reverted 2 files.");
+  expect(mock.sent.filter((r) => r.type === "fs_write" || r.type === "fs_delete")).toHaveLength(2);
+});
+
+it("offers no Revert when no listed file qualifies", async () => {
   const { baseline: _, ...legacy } = turnA.files[0] as FsTurnChanges["files"][number];
   mock.lists.turn_b = async () =>
     list("turn_b", [legacy, { ...legacy, path: "b", baseline: "unavailable" }]);
   const { result } = renderHook(() => usePanelChanges(thread, "none"));
   await waitFor(() => expect(result.current.actionable).toBe(true));
-  const plan = result.current.planRevert();
-  if (!plan) throw new Error("Missing reviewed plan");
-  await act(async () => result.current.runRevert(plan));
-  const description = mock.toast.mock.calls[0]?.[0].description;
-  expect(description).toContain("Update rein");
-  expect(description).toContain("left alone");
+  expect(result.current.planRevert()).toBeNull();
+  expect(result.current.planRevert("b")).toBeNull();
 });

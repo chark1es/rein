@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   againstFor,
   CHANGES_SELECT_EVENT,
+  canRevert,
   type FileRevert,
   loadDiffsBounded,
   loadFileDiff,
@@ -53,9 +54,9 @@ export type PanelChanges = {
    */
   actionable: boolean;
   /**
-   * Freezes what a confirmation shows (one file, or every listed file) so
-   * the revert runs on exactly that, whatever the panel loads meanwhile.
-   * `null` while the panel is not actionable.
+   * Freezes what a confirmation shows (one file, or every listed file Revert
+   * can act on) so the revert runs on exactly that, whatever the panel loads
+   * meanwhile. `null` while the panel is not actionable or no file qualifies.
    */
   planRevert: (path?: string) => RevertPlan | null;
   runRevert: (plan: RevertPlan) => Promise<void>;
@@ -247,8 +248,11 @@ export function usePanelChanges(
         machineRef(owner.machine)?.client !== owner.client
       )
         return null;
-      const files =
-        path === undefined ? listed.files : listed.files.filter((file) => file.path === path);
+      // Only files Revert can act on: the count the person confirms is the
+      // count that will change.
+      const files = listed.files.filter(
+        (file) => canRevert(file) && (path === undefined || file.path === path),
+      );
       if (files.length === 0) return null;
       return {
         owner,

@@ -16,7 +16,14 @@ import {
 import { SegmentedControl, SegmentedControlItem } from "@/components/ui/segmented-control";
 import { LoadingState, Skeleton } from "@/components/ui/skeleton";
 import { Tip } from "@/components/ui/tooltip";
-import { type RevertPlan, revertDeletes, shownAsNew } from "@/features/changes/store";
+import {
+  canRevert,
+  type RevertBlock,
+  type RevertPlan,
+  revertBlock,
+  revertDeletes,
+  shownAsNew,
+} from "@/features/changes/store";
 import type { ThreadSummary } from "@/gen";
 import { harnessLabel, harnessSeed } from "@/lib/entities";
 import { absoluteTime } from "@/lib/format";
@@ -48,6 +55,8 @@ export function ChangesSection({
   const hostName = useApp((state) => state.hosts[thread.host]?.name ?? thread.host);
   const { mode, setMode, turns, turnId, changes: turnChanges, diffs, loading, error } = changes;
   const files = turnChanges?.files ?? [];
+  const revertable = files.filter(canRevert).length;
+  const blocked = files.length - revertable;
   const turnLabel = pickedLabel(turns, turnId, t("changes.noTurns"));
   // The confirmation holds a frozen plan, so it reverts exactly what it
   // describes even if the list reloads or another turn is picked meanwhile.
@@ -152,6 +161,7 @@ export function ChangesSection({
             <div className="q-flist">
               {files.map((file) => {
                 const { directory, name } = splitPath(file.path);
+                const block = revertBlock(file);
                 return (
                   <div key={file.path} style={{ display: "flex", alignItems: "center", gap: 2 }}>
                     <button
@@ -175,13 +185,25 @@ export function ChangesSection({
                         {file.removed > 0 ? <span className="q-del"> −{file.removed}</span> : null}
                       </span>
                     </button>
-                    <Tip label={t("changes.revertFile", { name: file.path })}>
+                    <Tip
+                      label={
+                        block
+                          ? blockLabel(block, t)
+                          : t("changes.revertFile", { name: file.path })
+                      }
+                    >
                       <button
                         type="button"
                         className="q-ibtn"
                         aria-label={t("changes.revertFile", { name })}
                         disabled={!changes.actionable}
-                        onClick={() => askToRevert(file.path)}
+                        // aria-disabled, not disabled: the reason stays
+                        // reachable as a tooltip.
+                        aria-disabled={block ? true : undefined}
+                        aria-description={block ? blockLabel(block, t) : undefined}
+                        onClick={() => {
+                          if (!block) askToRevert(file.path);
+                        }}
                       >
                         <RotateCcwIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
                       </button>
@@ -190,6 +212,13 @@ export function ChangesSection({
                 );
               })}
             </div>
+            {blocked > 0 ? (
+              <p className="q-rp-note">
+                {revertable === 0
+                  ? t("changes.cannotRevert.none")
+                  : t("changes.cannotRevert.some", { count: blocked })}
+              </p>
+            ) : null}
             {ide ? (
               <p className="q-rp-note">{t("changes.ideNote")}</p>
             ) : (
@@ -213,7 +242,7 @@ export function ChangesSection({
         <button
           type="button"
           className="q-btn ghost q-inline-start"
-          disabled={files.length === 0 || !changes.actionable}
+          disabled={revertable === 0 || !changes.actionable}
           onClick={() => askToRevert()}
         >
           {t("changes.revertAll")}
@@ -278,6 +307,17 @@ function confirmBody(
     t("changes.confirm.keepsLater"),
     mode === "head" ? t("changes.confirm.headNote") : null,
   ]);
+}
+
+function blockLabel(block: RevertBlock, t: TFunction<["thread", "common"]>): string {
+  switch (block) {
+    case "update":
+      return t("changes.cannotRevert.update");
+    case "gone":
+      return t("changes.errors.alreadyGone");
+    case "noCopy":
+      return t("changes.cannotRevert.noCopy");
+  }
 }
 
 function pickedLabel(
