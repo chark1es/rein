@@ -589,3 +589,542 @@ pub(super) fn history_end(messages: &[Value], since_ms: Option<i64>) -> Option<H
         text: parts.join("\n\n"),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use rein_protocol::{NativeSubagentStatus, TurnStatus};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    const OWN: &str = "ses_own";
+
+    /// How the fake `opencode serve` answers one request.
+    enum Reply {
+        Json(u16, Value),
+        /// Event-stream headers, then these events; `hold` keeps the
+        /// connection open (and silent) afterwards, else it closes.
+        Events {
+            events: Vec<Value>,
+            hold: bool,
+        },
+        /// Accepts the request and never answers.
+        Hang,
+    }
+
+    type Handler = Arc<dyn Fn(&str, usize) -> Reply + Send + Sync>;
+
+    struct Fake {
+        url: String,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Fake {
+        fn count(&self, prefix: &str) -> usize {
+            lock(&self.log)
+                .iter()
+                .filter(|line| line.starts_with(prefix))
+                .count()
+        }
+    }
+
+    /// Serves `handler(path, nth request to that path)` on a loopback port.
+    async fn fake(handler: Handler) -> Fake {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let counts = Arc::new(Mutex::new(std::collections::HashMap::<String, usize>::new()));
+        let served = log.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let handler = handler.clone();
+                let log = served.clone();
+                let counts = counts.clone();
+                tokio::spawn(async move {
+                    let mut buffer = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let end = loop {
+                        let Ok(read) = socket.read(&mut chunk).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        buffer.extend_from_slice(&chunk[..read]);
+                        if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break end;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buffer[..end]).to_string();
+                    let target = head
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let path = target.split('?').next().unwrap_or_default().to_owned();
+                    let nth = {
+                        let mut counts = lock(&counts);
+                        let n = counts.entry(path.clone()).or_default();
+                        *n += 1;
+                        *n
+                    };
+                    lock(&log).push(target);
+                    match handler(&path, nth) {
+                        Reply::Json(status, body) => {
+                            let body = body.to_string();
+                            let head = format!(
+                                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = socket.write_all(head.as_bytes()).await;
+                            let _ = socket.write_all(body.as_bytes()).await;
+                        }
+                        Reply::Events { events, hold } => {
+                            let _ = socket
+                                .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n")
+                                .await;
+                            for event in events {
+                                let _ = socket
+                                    .write_all(format!("data: {event}\n\n").as_bytes())
+                                    .await;
+                            }
+                            let _ = socket.flush().await;
+                            if hold {
+                                std::future::pending::<()>().await;
+                            }
+                        }
+                        Reply::Hang => std::future::pending::<()>().await,
+                    }
+                });
+            }
+        });
+        Fake { url, log }
+    }
+
+    fn timing() -> StreamTiming {
+        StreamTiming {
+            headers: Duration::from_millis(300),
+            silence: Duration::from_millis(400),
+            retry: Duration::from_millis(20),
+            retry_max: Duration::from_millis(50),
+            attempts: 3,
+            settle: Duration::from_millis(30),
+        }
+    }
+
+    struct Running {
+        parser: Arc<Mutex<OpenCodeParser>>,
+        rx: mpsc::Receiver<HarnessEvent>,
+        subscribed: oneshot::Receiver<()>,
+        _task: tokio::task::JoinHandle<()>,
+    }
+
+    /// A stream for session `OWN` with a turn rein sent at `since`.
+    fn follow(url: &str, since: Option<i64>) -> Running {
+        let parser = Arc::new(Mutex::new(OpenCodeParser::new()));
+        lock(&parser).adopt_session(OWN);
+        if let Some(since) = since {
+            lock(&parser).begin_send(since);
+        }
+        let (events_tx, rx) = mpsc::channel(256);
+        let (subscribed_tx, subscribed) = oneshot::channel();
+        let task = EventStream {
+            ctx: StreamContext {
+                http: reqwest::Client::new(),
+                base_url: url.to_owned(),
+                password: "pw".into(),
+                parser: parser.clone(),
+                subagents: Arc::default(),
+                timing: timing(),
+            },
+            workload: Weak::new(),
+            events_tx,
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            subscribed: Some(subscribed_tx),
+        }
+        .spawn();
+        Running {
+            parser,
+            rx,
+            subscribed,
+            _task: task,
+        }
+    }
+
+    /// Events until `done` holds for one of them, or `within` passes.
+    async fn collect(
+        rx: &mut mpsc::Receiver<HarnessEvent>,
+        within: Duration,
+        done: impl Fn(&HarnessEvent) -> bool,
+    ) -> Vec<HarnessEvent> {
+        let mut events = Vec::new();
+        let deadline = tokio::time::Instant::now() + within;
+        while let Ok(Some(event)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+            let stop = done(&event);
+            events.push(event);
+            if stop {
+                break;
+            }
+        }
+        events
+    }
+
+    fn now() -> i64 {
+        chrono::Utc::now().timestamp_millis()
+    }
+
+    fn ev(event_type: &str, data: Value) -> Value {
+        json!({ "id": "evt", "created": now(), "type": event_type, "data": data })
+    }
+
+    fn own(event_type: &str) -> Value {
+        ev(event_type, json!({ "sessionID": OWN }))
+    }
+
+    fn connected() -> Value {
+        json!({ "id": "evt", "type": "server.connected", "data": {} })
+    }
+
+    fn page(messages: Vec<Value>) -> Reply {
+        Reply::Json(200, json!({ "data": messages, "cursor": {} }))
+    }
+
+    fn idle(outcome: &str, created: i64) -> Value {
+        json!({ "id": "msg_idle", "type": "idle", "time": { "created": created }, "outcome": outcome })
+    }
+
+    fn ended(events: &[HarnessEvent]) -> Vec<TurnStatus> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::TurnCompleted { status, .. } => Some(*status),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn errors(events: &[HarnessEvent]) -> Vec<(String, bool)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::Error { message, retryable } => Some((message.clone(), *retryable)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn is_end(event: &HarnessEvent) -> bool {
+        matches!(event, HarnessEvent::TurnCompleted { .. })
+    }
+
+    /// t3code #39134: the end OpenCode sent while the stream was down is
+    /// read back from history after the resubscribe, with the reply the
+    /// stream never carried, and the reconnect itself raises nothing.
+    #[tokio::test]
+    async fn an_end_lost_in_a_reconnect_settles_from_history_without_an_error() {
+        let since = now() - 1_000;
+        let fake = fake(Arc::new(move |path, nth| match path {
+            "/api/event" if nth == 1 => Reply::Events {
+                events: vec![connected(), own("session.execution.started")],
+                hold: false,
+            },
+            "/api/event" => Reply::Events { events: vec![connected()], hold: true },
+            "/api/session/active" => Reply::Json(200, json!({ "data": {} })),
+            "/api/session/ses_own/message" => page(vec![
+                idle("succeeded", since + 500),
+                json!({ "id": "msg_a", "type": "assistant", "time": { "created": since + 200 },
+                        "content": [{ "type": "text", "text": "All done." }] }),
+                json!({ "id": "msg_u", "type": "user", "time": { "created": since + 100 }, "text": "go" }),
+            ]),
+            "/api/session/ses_own/permission" => Reply::Json(200, json!({ "data": [] })),
+            _ => Reply::Json(404, json!({})),
+        }))
+        .await;
+        let mut running = follow(&fake.url, Some(since));
+        let events = collect(&mut running.rx, Duration::from_secs(5), is_end).await;
+        assert_eq!(ended(&events), [TurnStatus::Completed], "{events:?}");
+        assert!(
+            errors(&events).is_empty(),
+            "a reconnect raises nothing: {events:?}"
+        );
+        assert!(
+            events.iter().any(
+                |event| matches!(event, HarnessEvent::TextDelta { text } if text == "All done.")
+            )
+        );
+        assert!(lock(&running.parser).turn_probe().is_none());
+    }
+
+    /// A permission OpenCode asked during the gap is raised; one shown that
+    /// OpenCode no longer has is withdrawn. A running session's turn stays
+    /// open.
+    #[tokio::test]
+    async fn a_reconnect_raises_missed_permissions_and_withdraws_stale_ones() {
+        let fake = fake(Arc::new(|path, nth| match path {
+            "/api/event" if nth == 1 => Reply::Events {
+                events: vec![
+                    connected(),
+                    own("session.execution.started"),
+                    ev("permission.asked", json!({ "id": "per_old", "sessionID": OWN, "action": "shell", "resources": ["ls"] })),
+                ],
+                hold: false,
+            },
+            "/api/event" => Reply::Events { events: vec![connected()], hold: true },
+            "/api/session/active" => {
+                Reply::Json(200, json!({ "data": { OWN: { "type": "running" } } }))
+            }
+            "/api/session/ses_own/permission" => Reply::Json(200, json!({ "data": [
+                { "id": "per_new", "sessionID": OWN, "action": "edit", "resources": ["a.rs"] },
+            ] })),
+            _ => Reply::Json(404, json!({})),
+        }))
+        .await;
+        let mut running = follow(&fake.url, Some(now() - 1_000));
+        let events = collect(&mut running.rx, Duration::from_secs(5), |event| {
+            matches!(event, HarnessEvent::ApprovalWithdrawn { .. })
+        })
+        .await;
+        let asked: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::ApprovalRequested { approval_id, .. } => Some(approval_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked, ["per_old", "per_new"], "{events:?}");
+        assert!(events.iter().any(|event| matches!(
+            event,
+            HarnessEvent::ApprovalWithdrawn { approval_id } if approval_id == "per_old"
+        )));
+        assert!(ended(&events).is_empty());
+        assert!(lock(&running.parser).turn_probe().is_some());
+    }
+
+    /// Two failed subscriptions are a blip, not a failure.
+    #[tokio::test]
+    async fn failed_resubscribes_below_the_limit_stay_quiet() {
+        let fake = fake(Arc::new(|path, nth| match path {
+            "/api/event" if nth <= 2 => Reply::Json(503, json!({})),
+            "/api/event" => Reply::Events {
+                events: vec![connected()],
+                hold: true,
+            },
+            _ => Reply::Json(404, json!({})),
+        }))
+        .await;
+        let mut running = follow(&fake.url, None);
+        tokio::time::timeout(Duration::from_secs(5), &mut running.subscribed)
+            .await
+            .expect("the stream starts")
+            .unwrap();
+        let events = collect(&mut running.rx, Duration::from_millis(200), |_| false).await;
+        assert!(errors(&events).is_empty(), "{events:?}");
+        assert_eq!(fake.count("/api/event"), 3);
+    }
+
+    /// An outage is reported once, when it reaches the limit, however long
+    /// it lasts.
+    #[tokio::test]
+    async fn a_lasting_outage_is_reported_once() {
+        let fake = fake(Arc::new(|_, _| Reply::Json(503, json!({})))).await;
+        let mut running = follow(&fake.url, None);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while fake.count("/api/event") < 6 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let events = collect(&mut running.rx, Duration::from_millis(100), |_| false).await;
+        let errors = errors(&events);
+        assert_eq!(errors.len(), 1, "{events:?}");
+        assert!(errors[0].0.contains("503") && errors[0].1, "{errors:?}");
+    }
+
+    /// A refused subscription will not fix itself: it is reported at once.
+    #[tokio::test]
+    async fn a_refused_subscription_is_reported_at_once() {
+        let fake = fake(Arc::new(|_, _| Reply::Json(401, json!({})))).await;
+        let mut running = follow(&fake.url, None);
+        let events = collect(&mut running.rx, Duration::from_secs(5), |event| {
+            matches!(event, HarnessEvent::Error { .. })
+        })
+        .await;
+        assert_eq!(fake.count("/api/event"), 1);
+        let errors = errors(&events);
+        assert!(errors[0].0.contains("401") && !errors[0].1, "{errors:?}");
+    }
+
+    /// t3code #30201: a server that takes the connection but never answers
+    /// is given up on and subscribed again.
+    #[tokio::test]
+    async fn a_subscription_without_headers_is_retried() {
+        let fake = fake(Arc::new(|path, nth| match path {
+            "/api/event" if nth == 1 => Reply::Hang,
+            "/api/event" => Reply::Events {
+                events: vec![connected()],
+                hold: true,
+            },
+            _ => Reply::Json(404, json!({})),
+        }))
+        .await;
+        let mut running = follow(&fake.url, None);
+        tokio::time::timeout(Duration::from_secs(3), &mut running.subscribed)
+            .await
+            .expect("resubscribed past the header deadline")
+            .unwrap();
+        assert_eq!(fake.count("/api/event"), 2);
+    }
+
+    /// A stream with no heartbeat for the silence limit is stuck: it is
+    /// dropped and subscribed again.
+    #[tokio::test]
+    async fn a_silent_stream_is_resubscribed() {
+        let fake = fake(Arc::new(|path, _| match path {
+            "/api/event" => Reply::Events {
+                events: vec![connected()],
+                hold: true,
+            },
+            "/api/session/active" => Reply::Json(200, json!({ "data": {} })),
+            _ => Reply::Json(404, json!({})),
+        }))
+        .await;
+        let _running = follow(&fake.url, None);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while fake.count("/api/event") < 2 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            fake.count("/api/event") >= 2,
+            "the silent stream was replaced"
+        );
+    }
+
+    /// Idle after a started execution whose end never came: the end is read
+    /// from history.
+    #[tokio::test]
+    async fn idle_without_an_end_settles_from_history() {
+        let since = now() - 1_000;
+        let fake = fake(Arc::new(move |path, _| match path {
+            "/api/event" => Reply::Events {
+                events: vec![
+                    connected(),
+                    own("session.execution.started"),
+                    own("session.idle"),
+                ],
+                hold: true,
+            },
+            "/api/session/active" => Reply::Json(200, json!({ "data": {} })),
+            "/api/session/ses_own/message" => page(vec![json!({
+                "id": "msg_idle", "type": "idle", "time": { "created": since + 500 },
+                "outcome": "failed", "error": { "message": "provider overloaded", "status": 529 },
+            })]),
+            "/api/session/ses_own/permission" => Reply::Json(200, json!({ "data": [] })),
+            _ => Reply::Json(404, json!({})),
+        }))
+        .await;
+        let mut running = follow(&fake.url, Some(since));
+        let events = collect(&mut running.rx, Duration::from_secs(5), is_end).await;
+        assert_eq!(ended(&events), [TurnStatus::Failed], "{events:?}");
+        assert!(errors(&events)[0].0.contains("provider overloaded"));
+    }
+
+    /// Without a definite end newer than the turn, nothing is guessed: the
+    /// turn stays open.
+    #[tokio::test]
+    async fn an_older_end_in_history_does_not_settle_the_turn() {
+        let since = now();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = reads.clone();
+        let fake = fake(Arc::new(move |path, _| match path {
+            "/api/event" => Reply::Events {
+                events: vec![
+                    connected(),
+                    own("session.execution.started"),
+                    own("session.idle"),
+                ],
+                hold: true,
+            },
+            "/api/session/active" => Reply::Json(200, json!({ "data": {} })),
+            "/api/session/ses_own/message" => {
+                counted.fetch_add(1, Ordering::SeqCst);
+                page(vec![idle("succeeded", since - 60_000)])
+            }
+            "/api/session/ses_own/permission" => Reply::Json(200, json!({ "data": [] })),
+            _ => Reply::Json(404, json!({})),
+        }))
+        .await;
+        let mut running = follow(&fake.url, Some(since));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while fake.count("/api/session/ses_own/permission") < 1
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let events = collect(&mut running.rx, Duration::from_millis(100), |_| false).await;
+        assert_eq!(reads.load(Ordering::SeqCst), HISTORY_READS);
+        assert!(ended(&events).is_empty(), "{events:?}");
+        assert!(lock(&running.parser).turn_probe().is_some());
+    }
+
+    /// A subagent whose end was lost is finished from its own history.
+    #[tokio::test]
+    async fn a_subagents_lost_end_is_read_from_its_history() {
+        const CHILD: &str = "ses_child";
+        let fake = fake(Arc::new(|path, nth| match path {
+            "/api/event" if nth == 1 => Reply::Events {
+                events: vec![
+                    connected(),
+                    ev(
+                        "session.created",
+                        json!({ "sessionID": CHILD, "parentID": OWN }),
+                    ),
+                ],
+                hold: false,
+            },
+            "/api/event" => Reply::Events {
+                events: vec![connected()],
+                hold: true,
+            },
+            "/api/session/active" => Reply::Json(200, json!({ "data": {} })),
+            "/api/session/ses_child/message" => page(vec![idle("succeeded", now())]),
+            "/api/session/ses_own/permission" => Reply::Json(200, json!({ "data": [] })),
+            _ => Reply::Json(404, json!({})),
+        }))
+        .await;
+        let mut running = follow(&fake.url, None);
+        let events = collect(&mut running.rx, Duration::from_secs(5), |event| {
+            matches!(event, HarnessEvent::NativeSubagent { subagent }
+                if subagent.status == NativeSubagentStatus::Completed)
+        })
+        .await;
+        assert!(
+            events.iter().any(
+                |event| matches!(event, HarnessEvent::NativeSubagent { subagent }
+                if subagent.task_id == CHILD && subagent.status == NativeSubagentStatus::Completed)
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn history_end_reads_the_newest_idle_and_this_turns_reply() {
+        let messages = vec![
+            idle("interrupted", 300),
+            json!({ "type": "assistant", "time": { "created": 250 }, "content": [
+                { "type": "reasoning", "text": "hmm" }, { "type": "text", "text": "second" } ] }),
+            json!({ "type": "assistant", "time": { "created": 200 }, "content": [
+                { "type": "text", "text": "first" } ] }),
+            json!({ "type": "assistant", "time": { "created": 50 }, "content": [
+                { "type": "text", "text": "an earlier turn" } ] }),
+            idle("succeeded", 40),
+        ];
+        let end = history_end(&messages, Some(100)).expect("an end");
+        assert_eq!(end.outcome, "interrupted");
+        assert_eq!(end.text, "first\n\nsecond");
+        assert_eq!(history_end(&messages, Some(400)), None);
+        assert_eq!(history_end(&messages[2..4], None), None);
+    }
+}
