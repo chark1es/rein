@@ -1926,7 +1926,7 @@ where
     // when it lost it.
     let setup_client = handlers::harness_setup::setup_client(&state.devices, &origin);
     let state_browser_connection = state.browser_agent.connection_id();
-    let mut connection = Connection {
+    let connection = Connection {
         state,
         hello_done: false,
         topics,
@@ -1958,35 +1958,68 @@ where
     ));
     let service_forwards = handlers::spawn_forwarders(&connection);
 
-    // Requests run to completion in order: a handler owns steps that must not
-    // be abandoned half-way (a turn marked active before its journal append,
-    // a thread created before its session starts). Work that must outlive the
-    // socket — a guest submission, Send or Dismiss — spawns its own task, so
-    // closing the peer never cancels it.
-    while let Some(message) = stream.next().await {
-        let Ok(message) = message else {
-            break;
-        };
-        match message {
-            Message::Text(text) => {
-                let Some(reply) = connection.handle_text(&text).await else {
-                    continue;
+    // Requests run to completion in order, on their own lane: a handler owns
+    // steps that must not be abandoned half-way (a turn marked active before
+    // its journal append, a thread created before its session starts). Work
+    // that must outlive the socket — a guest submission, Send or Dismiss —
+    // spawns its own task, so closing the peer never cancels it. This loop
+    // only reads: a `ping` is answered here, ahead of whatever request the
+    // lane is running, so a slow request never makes a live link look dead
+    // (ADR-204). Everything else goes to the lane in the order it arrived.
+    let pings = PingLane {
+        state: connection.state.clone(),
+        origin: connection.origin.clone(),
+        hello: Arc::new(AtomicBool::new(false)),
+        frame_limit: connection.frame_limit(),
+    };
+    let (lane_tx, lane_rx) = mpsc::channel::<Message>(ORDERED_LANE_CAPACITY);
+    let mut lane = tokio::spawn(ordered_lane(connection, lane_rx, Arc::clone(&pings.hello)));
+    let mut finished = None;
+    loop {
+        tokio::select! {
+            // The lane stops once a reply can no longer be written.
+            joined = &mut lane => {
+                finished = Some(joined);
+                break;
+            }
+            message = stream.next() => {
+                let Some(Ok(message)) = message else {
+                    break;
                 };
-                if connection.send(Outbound::Text(reply)).await.is_err() {
+                let pong = match &message {
+                    Message::Close(_) => break,
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    Message::Text(text) => pings.answer(text),
+                    Message::Binary(_) => None,
+                };
+                let sent = match pong {
+                    Some(reply) => tx.send(Outbound::Text(reply)).await.is_ok(),
+                    None => lane_tx.send(message).await.is_ok(),
+                };
+                if !sent {
                     break;
                 }
             }
-            Message::Binary(bytes) => {
-                if let Some(reply) = connection.handle_binary(&bytes) {
-                    if connection.send(reply).await.is_err() {
-                        break;
-                    }
-                }
-            }
-            Message::Close(_) => break,
-            Message::Ping(_) | Message::Pong(_) => {}
         }
     }
+    // What the lane already holds still runs to completion, as frames read
+    // before a close always did.
+    drop(lane_tx);
+    let joined = match finished {
+        Some(joined) => joined,
+        None => lane.await,
+    };
+    let mut connection = match joined {
+        Ok(connection) => connection,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) => {
+            journal_forward.abort();
+            for handle in service_forwards {
+                handle.abort();
+            }
+            return;
+        }
+    };
 
     journal_forward.abort();
     for handle in service_forwards {
@@ -2020,6 +2053,76 @@ where
     drop(connection);
     drop(tx);
     let _ = writer.await;
+}
+
+/// Frames a connection's reader may hold for the ordered lane before it
+/// stops reading. A ping is answered only while the reader is reading, so
+/// this is how many requests can wait behind a slow one before pings wait
+/// too.
+const ORDERED_LANE_CAPACITY: usize = 64;
+
+/// The longest frame read as a possible ping. A ping frame is a few dozen
+/// bytes; anything longer is left to the lane without being parsed twice.
+const PING_FRAME_MAX: usize = 128;
+
+/// Runs a connection's requests one at a time, in the order they arrived,
+/// and hands the connection back when its reader is done or a reply can no
+/// longer be written.
+async fn ordered_lane(
+    mut connection: Connection,
+    mut frames: mpsc::Receiver<Message>,
+    hello: Arc<AtomicBool>,
+) -> Connection {
+    while let Some(message) = frames.recv().await {
+        let reply = match message {
+            Message::Text(text) => connection.handle_text(&text).await.map(Outbound::Text),
+            Message::Binary(bytes) => connection.handle_binary(&bytes),
+            _ => None,
+        };
+        // Before the hello's answer is written: a ping sent after it is read
+        // by a reader that already knows.
+        if connection.hello_done {
+            hello.store(true, Ordering::Release);
+        }
+        if let Some(reply) = reply
+            && connection.send(reply).await.is_err()
+        {
+            break;
+        }
+    }
+    connection
+}
+
+/// Answers `ping` from a connection's reader, ahead of its ordered lane
+/// (ADR-204).
+struct PingLane {
+    state: AppState,
+    origin: SessionOrigin,
+    /// Set once the lane completed this connection's hello.
+    hello: Arc<AtomicBool>,
+    frame_limit: Option<usize>,
+}
+
+impl PingLane {
+    /// The reply to `text` when it is a ping this connection may send now.
+    ///
+    /// Anything else, including a ping before the hello or from a device
+    /// without the scope, goes to the lane, which answers it in order as
+    /// before.
+    fn answer(&self, text: &str) -> Option<String> {
+        if text.len() > PING_FRAME_MAX
+            || !text.contains("\"ping\"")
+            || !self.hello.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let frame: ClientFrame = serde_json::from_str(text).ok()?;
+        if !matches!(frame.body, ClientRequest::Ping) {
+            return None;
+        }
+        crate::remote::authorize_scopes(&self.state.devices, &self.origin, &frame.body).ok()?;
+        Some(response_frame(frame.id, ResponseBody::Ack, self.frame_limit))
+    }
 }
 
 impl Connection {
@@ -2445,6 +2548,7 @@ impl Connection {
                             secrets: true,
                             guarded_delete: true,
                             guarded_revert: true,
+                            ping: true,
                         })
                     }
                 }
@@ -2500,12 +2604,22 @@ impl Connection {
                         )),
                     }
                 }
+                // Normally answered by the reader (`PingLane`); one sent
+                // before the hello finished lands here, in order.
+                ClientRequest::Ping => Ok(ResponseBody::Ack),
                 ClientRequest::ListHosts => Ok(ResponseBody::Hosts {
                     hosts: self.state.hosts.client_summaries(),
                 }),
-                ClientRequest::ListThreads { filter } => Ok(ResponseBody::Threads {
-                    threads: self.state.manager.list_threads(&filter).await,
-                }),
+                ClientRequest::ListThreads { filter } => {
+                    // The head first: every event at or below it is in the
+                    // summaries read after, so a client can keep the rows it
+                    // holds from a later event (ADR-204).
+                    let head_seq = self.state.manager.journal_head().await.ok();
+                    Ok(ResponseBody::Threads {
+                        threads: self.state.manager.list_threads(&filter).await,
+                        head_seq,
+                    })
+                }
                 ClientRequest::SearchThreads {
                     query,
                     before_seq,
@@ -4400,6 +4514,7 @@ mod tests {
             7,
             ResponseBody::Threads {
                 threads: vec![summary],
+                head_seq: None,
             },
             None,
         );
@@ -4411,7 +4526,7 @@ mod tests {
         match decoded {
             ServerFrame::Response {
                 id: 7,
-                result: Ok(ResponseBody::Threads { threads }),
+                result: Ok(ResponseBody::Threads { threads, .. }),
             } => assert_eq!(threads[0].title.len(), 600 * 1024),
             other => panic!("unexpected frame: {other:?}"),
         }
@@ -4780,6 +4895,224 @@ mod tests {
             .await
             .expect("create thread");
         (data, state, thread.thread_id)
+    }
+
+    /// A socket in memory for [`handle_socket`]: the test writes client
+    /// frames into `inbound` and reads the daemon's from `outbound`.
+    struct MemorySocket {
+        inbound: mpsc::UnboundedReceiver<Message>,
+        outbound: mpsc::UnboundedSender<Message>,
+    }
+
+    impl Stream for MemorySocket {
+        type Item = Result<Message, std::io::Error>;
+
+        fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.get_mut().inbound.poll_recv(cx).map(|message| message.map(Ok))
+        }
+    }
+
+    impl Sink<Message> for MemorySocket {
+        type Error = std::io::Error;
+
+        fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            self.get_mut()
+                .outbound
+                .send(item)
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A local connection served by [`handle_socket`] that has said hello.
+    struct LiveSocket {
+        to_daemon: mpsc::UnboundedSender<Message>,
+        from_daemon: mpsc::UnboundedReceiver<Message>,
+        task: JoinHandle<()>,
+    }
+
+    impl LiveSocket {
+        async fn open(state: &AppState) -> Self {
+            let (to_daemon, inbound) = mpsc::unbounded_channel();
+            let (outbound, from_daemon) = mpsc::unbounded_channel();
+            let task = tokio::spawn(handle_socket(
+                MemorySocket { inbound, outbound },
+                state.clone(),
+                SessionOrigin::local_authenticated(),
+            ));
+            let mut socket = Self {
+                to_daemon,
+                from_daemon,
+                task,
+            };
+            socket.send(
+                1,
+                ClientRequest::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    device: DeviceInfo {
+                        device_id: rein_protocol::DeviceId::new("dev_ping"),
+                        name: "ping test".into(),
+                        platform: "linux".into(),
+                        app_version: "0.0.0".into(),
+                    },
+                },
+            );
+            match socket.reply(1).await {
+                Ok(ResponseBody::Hello { ping, .. }) => assert!(ping, "the hello offers ping"),
+                other => panic!("expected the hello, got {other:?}"),
+            }
+            socket
+        }
+
+        fn send(&self, id: u64, body: ClientRequest) {
+            let text = serde_json::to_string(&ClientFrame { id, body }).expect("frame");
+            self.to_daemon
+                .send(Message::Text(text.into()))
+                .expect("socket open");
+        }
+
+        /// The next response on the socket, which must answer `id`; events
+        /// in between are skipped.
+        async fn reply(&mut self, id: u64) -> Result<ResponseBody, ProtoError> {
+            loop {
+                let message = self.from_daemon.recv().await.expect("socket open");
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                if let Ok(ServerFrame::Response { id: got, result }) =
+                    serde_json::from_str::<ServerFrame>(&text)
+                {
+                    assert_eq!(got, id, "replies came out of order");
+                    return result;
+                }
+            }
+        }
+    }
+
+    /// ADR-204: a ping is answered from the reader while the ordered lane
+    /// runs a slow request, so a busy daemon never looks dead.
+    #[tokio::test]
+    async fn a_ping_is_answered_while_a_slow_request_holds_the_lane() {
+        let (_data, state, _thread) = replay_fixture().await;
+        let mut socket = LiveSocket::open(&state).await;
+        // A subscribe waits for the append lock, which the test holds: the
+        // lane is stuck behind it, as behind a slow forge call.
+        let held = state.manager.lock_append().await;
+        socket.send(
+            2,
+            ClientRequest::Subscribe {
+                topics: vec![Topic::All],
+                since_seq: None,
+                accepts_snapshot: false,
+                thread_ids: None,
+            },
+        );
+        socket.send(3, ClientRequest::Ping);
+        let pong = tokio::time::timeout(Duration::from_secs(2), socket.reply(3))
+            .await
+            .expect("the ping is answered while the lane is busy");
+        assert_eq!(pong, Ok(ResponseBody::Ack));
+        drop(held);
+        assert!(matches!(
+            socket.reply(2).await,
+            Ok(ResponseBody::Subscribed { .. })
+        ));
+        socket.task.abort();
+    }
+
+    /// The control case: anything but a ping still waits its turn.
+    #[tokio::test]
+    async fn other_requests_still_wait_their_turn_on_the_lane() {
+        let (_data, state, _thread) = replay_fixture().await;
+        let mut socket = LiveSocket::open(&state).await;
+        let held = state.manager.lock_append().await;
+        socket.send(
+            2,
+            ClientRequest::Subscribe {
+                topics: vec![Topic::All],
+                since_seq: None,
+                accepts_snapshot: false,
+                thread_ids: None,
+            },
+        );
+        socket.send(3, ClientRequest::ListHosts);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), socket.from_daemon.recv())
+                .await
+                .is_err(),
+            "nothing may overtake the request ahead of it"
+        );
+        drop(held);
+        assert!(matches!(
+            socket.reply(2).await,
+            Ok(ResponseBody::Subscribed { .. })
+        ));
+        assert!(matches!(socket.reply(3).await, Ok(ResponseBody::Hosts { .. })));
+        socket.task.abort();
+    }
+
+    /// A ping before the hello is refused in order, like any request.
+    #[tokio::test]
+    async fn a_ping_before_the_hello_is_refused() {
+        let (_data, state, _thread) = replay_fixture().await;
+        let (connection, _rx) = replay_connection(&state, 8);
+        let mut connection = connection;
+        connection.hello_done = false;
+        let text = serde_json::to_string(&ClientFrame {
+            id: 4,
+            body: ClientRequest::Ping,
+        })
+        .expect("frame");
+        let reply = connection.handle_text(&text).await.expect("a reply");
+        assert!(reply.contains("unauthorized"), "{reply}");
+        let pings = PingLane {
+            state: state.clone(),
+            origin: SessionOrigin::local(),
+            hello: Arc::new(AtomicBool::new(false)),
+            frame_limit: None,
+        };
+        assert!(pings.answer(&text).is_none(), "no fast answer before the hello");
+        pings.hello.store(true, Ordering::Release);
+        assert!(pings.answer(&text).is_some());
+    }
+
+    /// ADR-204: the list names the journal head it was read at, read before
+    /// the summaries, so a client can keep rows from later events.
+    #[tokio::test]
+    async fn a_thread_list_names_the_journal_head_it_was_read_at() {
+        let (_data, state, thread) = replay_fixture().await;
+        let (mut connection, _rx) = replay_connection(&state, 8);
+        let head = state.manager.journal_head().await.expect("head");
+        assert!(head > 0, "the fixture journaled its thread");
+        let text = serde_json::to_string(&ClientFrame {
+            id: 5,
+            body: ClientRequest::ListThreads {
+                filter: Default::default(),
+            },
+        })
+        .expect("frame");
+        let reply = connection.handle_text(&text).await.expect("a reply");
+        match serde_json::from_str::<ServerFrame>(&reply).expect("frame") {
+            ServerFrame::Response {
+                result: Ok(ResponseBody::Threads { threads, head_seq }),
+                ..
+            } => {
+                assert_eq!(head_seq, Some(head));
+                assert!(threads.iter().any(|summary| summary.thread_id == thread));
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
     }
 
     /// A connection whose outbound queue holds `capacity` frames.
