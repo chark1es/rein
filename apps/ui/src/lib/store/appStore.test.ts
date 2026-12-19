@@ -587,6 +587,65 @@ describe("forkThread", () => {
     expect(getState().ui.route).toEqual({ kind: "thread", threadId: "thread_fork" });
   });
 
+  /** A fork request the test answers when it chooses. */
+  function holdFork(threadId = "thread_fork") {
+    const fork = threadSummary({ threadId, host: "fork_host" });
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    fake.request.mockImplementation(async (raw: unknown) => {
+      const request = raw as { type: string };
+      if (request.type === "fork_thread") {
+        await held;
+        return { type: "thread_forked", thread_id: threadId, summary: fork };
+      }
+      if (request.type === "get_thread") {
+        return { type: "thread", summary: fork, events: [], next_seq: 0, more: false };
+      }
+      return { type: "ack" };
+    });
+    return () => release();
+  }
+
+  it("leaves the person where they went when the fork arrives late, and offers it", async () => {
+    navigate({ kind: "thread", threadId: "thread_source" });
+    const release = holdFork();
+    const forking = forkThread("thread_source", "turn_1");
+    // The person opens another thread while the fork is still being made.
+    navigate({ kind: "thread", threadId: "thread_other" });
+    release();
+    expect(await forking).toBe(true);
+
+    expect(getState().ui.route).toEqual({ kind: "thread", threadId: "thread_other" });
+    // The fork is in the list, and a toast opens it.
+    expect(getState().threads.thread_fork).toBeDefined();
+    const entry = toast.getHistory().at(-1) as {
+      title?: unknown;
+      action?: { label: string; onClick: () => void };
+    };
+    expect(entry.title).toBe("Fork ready");
+    entry.action?.onClick();
+    expect(getState().ui.route).toEqual({ kind: "thread", threadId: "thread_fork" });
+  });
+
+  it("makes one fork for a double press", async () => {
+    navigate({ kind: "thread", threadId: "thread_source" });
+    const release = holdFork();
+    const first = forkThread("thread_source", "turn_1");
+    const second = forkThread("thread_source", "turn_1");
+    release();
+    expect(await first).toBe(true);
+    expect(await second).toBe(false);
+    const forks = fake.request.mock.calls.filter(
+      (call) => (call[0] as { type: string }).type === "fork_thread",
+    );
+    expect(forks).toHaveLength(1);
+    // Once it is made, the same turn can be forked again.
+    holdFork("thread_fork_2")();
+    expect(await forkThread("thread_source", "turn_1")).toBe(true);
+  });
+
   it("names the problem when the turn is still running", async () => {
     fake.request.mockRejectedValueOnce(new Error("This turn is still running."));
 

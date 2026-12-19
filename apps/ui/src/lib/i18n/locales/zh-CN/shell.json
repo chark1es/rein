@@ -76,7 +76,9 @@
     "ignoredMore_other": "另外 {{count, number}} 个"
   },
   "fork": {
-    "failed": "无法从这个回合分叉。"
+    "failed": "无法从这个回合分叉。",
+    "ready": "分叉已就绪",
+    "open": "打开"
   },
   "mcp": {
     "saveFailed": "无法保存 {{name}}。",

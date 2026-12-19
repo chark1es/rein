@@ -615,6 +615,8 @@
   },
   "sideChat": {
     "pick": "Chat lateral",
+    "ready": "Chat lateral listo",
+    "open": "Abrir",
     "newQuestion": "Nueva pregunta aparte",
     "none": "Aún no hay chats laterales",
     "openAsThread": "Abrir como hilo",

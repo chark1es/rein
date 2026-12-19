@@ -217,6 +217,23 @@ vi.mock("@/hooks/use-media-query", () => ({
   useIsPhone: () => mock.state.ui.phone,
 }));
 
+/** `/btw` side chats: the real handling unless a test holds the start. */
+const sideChat = vi.hoisted(() => ({ hold: null as Promise<"asked" | "kept"> | null, calls: 0 }));
+
+vi.mock("@/features/sideChats/composerSideChat", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/features/sideChats/composerSideChat")>();
+  return {
+    ...actual,
+    sendAsSideChat: (...args: Parameters<typeof actual.sendAsSideChat>) => {
+      if (sideChat.hold && args[1].startsWith("/btw")) {
+        sideChat.calls += 1;
+        return sideChat.hold;
+      }
+      return actual.sendAsSideChat(...args);
+    },
+  };
+});
+
 // Dictation stands in as a button that adds spoken words after the box's text,
 // the way a finished transcript lands through the button's onChange.
 vi.mock("@/features/voice/DictationButton", () => ({
@@ -1239,6 +1256,46 @@ describe("Composer drafts and history", () => {
     expect(textarea().value).toBe("second thread draft");
     expect(readThreadDraft(HOST, secondThread)).toBe("second thread draft");
     expect(readThreadDraft(HOST, THREAD)).toBe("");
+  });
+
+  it("does not clear the next thread's box when a late /btw side chat starts", async () => {
+    let finish: (side: "asked" | "kept") => void = () => undefined;
+    sideChat.hold = new Promise((resolve) => {
+      finish = resolve;
+    });
+    sideChat.calls = 0;
+    const secondThread = "thread_ui_two";
+    writeThreadDraft(HOST, secondThread, "second thread draft");
+    flushDrafts();
+
+    try {
+      const view = renderComposer();
+      fireEvent.change(textarea(), { target: { value: "/btw what does this flag do?" } });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      // A second press while the side chat starts asks nothing more.
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      await waitFor(() => expect(sideChat.calls).toBe(1));
+
+      // The pane switches threads while the side chat is still starting.
+      view.rerender(
+        <WorkspaceFilesContext.Provider value={fileLister}>
+          <Composer summary={{ ...summary, thread_id: secondThread }} />
+        </WorkspaceFilesContext.Provider>,
+      );
+      await waitFor(() => expect(textarea().value).toBe("second thread draft"));
+
+      await act(async () => {
+        finish("asked");
+      });
+
+      expect(sideChat.calls).toBe(1);
+      expect(textarea().value).toBe("second thread draft");
+      expect(readThreadDraft(HOST, secondThread)).toBe("second thread draft");
+      // The asked question leaves its own thread's draft.
+      expect(readThreadDraft(HOST, THREAD)).toBe("");
+    } finally {
+      sideChat.hold = null;
+    }
   });
 
   it("takes a sent file out of its own thread's tray when the send lands after a switch", async () => {

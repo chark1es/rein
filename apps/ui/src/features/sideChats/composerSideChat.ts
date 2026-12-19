@@ -6,7 +6,7 @@
 import { startSideChat } from "@/features/threads/extras";
 import type { ThreadSummary } from "@/gen";
 import { i18n } from "@/lib/i18n";
-import { getState } from "@/lib/store/appStore";
+import { getState, openWhereStarted, screenMark } from "@/lib/store/appStore";
 import { pushToast } from "@/lib/toast";
 import { openSideChatAsk, showSideChat } from "./sideChatStore";
 import { parseSideChatCommand, sideChatStart } from "./sideChats";
@@ -46,8 +46,15 @@ export async function sendAsSideChat(
     pushToast({ variant: "error", title: i18n.t("thread:sideChat.noFinishedTurn") });
     return "kept";
   }
+  // A person who opened something else while it started stays there.
+  const mark = screenMark();
   const id = await startSideChat(thread.thread_id, start, question);
   if (!id) return "kept";
-  showSideChat(thread.thread_id, id);
+  openWhereStarted(
+    mark,
+    id,
+    { title: i18n.t("thread:sideChat.ready"), openLabel: i18n.t("thread:sideChat.open") },
+    () => showSideChat(thread.thread_id, id),
+  );
   return "asked";
 }

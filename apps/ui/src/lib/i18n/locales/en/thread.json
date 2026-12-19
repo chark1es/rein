@@ -592,6 +592,8 @@
   },
   "sideChat": {
     "pick": "Side chat",
+    "ready": "Side chat ready",
+    "open": "Open",
     "newQuestion": "New side question",
     "none": "No side chats yet",
     "openAsThread": "Open as a thread",

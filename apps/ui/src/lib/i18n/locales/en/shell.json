@@ -77,7 +77,9 @@
     "ignoredMore_other": "{{count, number}} more"
   },
   "fork": {
-    "failed": "Couldn't fork that turn."
+    "failed": "Couldn't fork that turn.",
+    "ready": "Fork ready",
+    "open": "Open"
   },
   "mcp": {
     "saveFailed": "Couldn't save {{name}}.",

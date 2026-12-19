@@ -40,6 +40,7 @@ import {
 import { isModelPlaceholder, shownModel } from "@/features/models/modelChoice";
 import { useHarnessModels } from "@/features/models/modelStore";
 import { sendAsSideChat } from "@/features/sideChats/composerSideChat";
+import { parseSideChatCommand } from "@/features/sideChats/sideChats";
 import {
   clampToLines,
   placeholderHeight,
@@ -168,8 +169,9 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
   const text = box.text;
   const [sending, setSending] = useState(false);
   /**
-   * A `/goal …` send waiting for its computer (ADR-144). A ref, so a second
-   * Enter pressed before the re-render that disables the box is refused too.
+   * A `/goal …` send (ADR-144) or a `/btw` side chat start waiting for its
+   * computer. A ref, so a second Enter pressed before the re-render that
+   * disables the box is refused too.
    */
   const goalSending = useRef(false);
   /**
@@ -832,9 +834,36 @@ export function Composer({ summary }: { summary: ThreadSummary }) {
       if (goal !== "none") return;
     }
     // `/btw <question>` and `/side <question>` ask in a side chat (ADR-112).
-    if (attachments.attachments.length === 0 && references.length === 0) {
-      const side = await sendAsSideChat(summary, typed, threadExtras);
-      if (side === "asked") update("");
+    // Guarded like `/goal`: one start per press, and only the draft that was
+    // sent is cleared, in its own thread, so a switch while the side chat
+    // starts leaves the thread now shown (and words typed meanwhile) alone.
+    if (
+      attachments.attachments.length === 0 &&
+      references.length === 0 &&
+      parseSideChatCommand(typed) !== null
+    ) {
+      editor.closeMenu(false);
+      flushDrafts();
+      goalSending.current = true;
+      setSending(true);
+      let side: Awaited<ReturnType<typeof sendAsSideChat>>;
+      try {
+        side = await sendAsSideChat(summary, typed, threadExtras);
+      } finally {
+        goalSending.current = false;
+        setSending(false);
+      }
+      if (side === "asked") {
+        const cleared = clearThreadDraftIfRevision(submittedHost, submittedThread, submitted);
+        const stillShowing =
+          shownThread.current.host === submittedHost &&
+          shownThread.current.threadId === submittedThread;
+        if (cleared && stillShowing) {
+          revision.current = null;
+          box.show("");
+          requestAnimationFrame(autosize);
+        }
+      }
       if (side !== "none") return;
     }
     editor.closeMenu(false);

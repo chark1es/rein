@@ -569,6 +569,8 @@
   },
   "sideChat": {
     "pick": "旁聊",
+    "ready": "旁聊已就绪",
+    "open": "打开",
     "newQuestion": "新的旁支问题",
     "none": "还没有旁聊",
     "openAsThread": "作为会话打开",

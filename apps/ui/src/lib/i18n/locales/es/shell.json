@@ -78,7 +78,9 @@
     "ignoredMore_other": "{{count, number}} más"
   },
   "fork": {
-    "failed": "No se pudo bifurcar ese turno."
+    "failed": "No se pudo bifurcar ese turno.",
+    "ready": "Bifurcación lista",
+    "open": "Abrir"
   },
   "mcp": {
     "saveFailed": "No se pudo guardar {{name}}.",

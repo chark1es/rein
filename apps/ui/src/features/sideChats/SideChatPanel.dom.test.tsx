@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadSummary } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
-import { getState, store, visitThread } from "@/lib/store/appStore";
+import { getState, navigate, store, visitThread } from "@/lib/store/appStore";
 import { createThreadLog, type StreamTurn, type TurnItem } from "@/lib/store/projection";
 import { setThreadToolCallMode } from "@/lib/toolCallMode";
 
@@ -352,6 +352,34 @@ describe("/btw in a thread's composer", () => {
     seed([summary()], { parent: parentTurns });
     expect(await sendAsSideChat(summary(), "/btw why is CI red?", true)).toBe("asked");
     expect(extras.startSideChat).toHaveBeenCalledWith("parent", "t1", "why is CI red?");
+  });
+
+  it("leaves the person where they went when the side chat starts late", async () => {
+    seed([summary(), summary({ thread_id: "other", title: "Another thread" })], {
+      parent: parentTurns,
+    });
+    navigate({ kind: "thread", threadId: "parent" });
+    let release: (id: string) => void = () => undefined;
+    extras.startSideChat.mockImplementationOnce(
+      () =>
+        new Promise<string | null>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const asking = sendAsSideChat(summary(), "/btw why is CI red?", true);
+    // The person opens another thread while the side chat starts.
+    navigate({ kind: "thread", threadId: "other" });
+    release("side_new");
+    expect(await asking).toBe("asked");
+
+    expect(getState().ui.route).toEqual({ kind: "thread", threadId: "other" });
+    const shown = toasts.pushToast.mock.calls.at(-1)?.[0] as {
+      title: string;
+      action?: { onClick: () => void };
+    };
+    expect(shown.title).toBe("Side chat ready");
+    act(() => shown.action?.onClick());
+    expect(selectedSideChat("parent")).toBe("side_new");
   });
 
   it("opens the ask dialog for a bare /side", async () => {

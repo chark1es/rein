@@ -76,7 +76,9 @@
     "ignoredMore_other": "ほか {{count, number}} 件"
   },
   "fork": {
-    "failed": "そのターンからフォークできませんでした。"
+    "failed": "そのターンからフォークできませんでした。",
+    "ready": "フォークの準備ができました",
+    "open": "開く"
   },
   "mcp": {
     "saveFailed": "{{name}} を保存できませんでした。",
