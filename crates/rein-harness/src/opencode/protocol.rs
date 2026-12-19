@@ -16,14 +16,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde_json::json;
-
 use chrono::{DateTime, Utc};
 use rein_protocol::{
     AgentState, ApprovalDecision, ApprovalKind, ApprovalOption, ToolCall, ToolCallStatus,
     TurnStatus, Usage,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::limit;
 use crate::tool_summary::{input_summary, one_line};
@@ -279,8 +277,9 @@ impl OpenCodeParser {
     /// Opens a turn for a prompt rein is about to send. Returns the turn's
     /// generation, for [`Self::abandon_send`].
     pub(super) fn begin_send(&mut self, now_ms: i64) -> u64 {
-        self.turn_done = false;
-        self.turn_text = false;
+        // A new prompt is a new turn, even if its `execution.started` is
+        // lost: nothing of the last turn carries into it.
+        self.reset_turn();
         self.execution_seen = false;
         self.open_turn(now_ms)
     }
@@ -290,6 +289,7 @@ impl OpenCodeParser {
         if self.turn_open && self.turn_generation == generation && !self.execution_seen {
             self.turn_open = false;
             self.turn_done = true;
+            self.state = AgentState::Idle;
         }
     }
 
