@@ -1,8 +1,92 @@
 import { Check, CircleCheck, CircleX, Clock, Hourglass, Pause, WifiOff } from "lucide-react";
-import { ThinkingOrb } from "thinking-orbs";
+import { useEffect, useRef, useState } from "react";
+import {
+  MODE_FRAMES,
+  type ModeOpts,
+  type OrbState,
+  paintFrame,
+  resolvePreset,
+} from "thinking-orbs/engine";
 
+import { usePrefersReducedMotion } from "@/hooks/use-media-query";
 import type { AgentGlyphSpec } from "@/lib/agent";
 import { cn } from "@/lib/utils";
+import { animateOrb, onOrbThemeChange, orbIsDark } from "./orbTicker";
+
+/** The orb's tuned design: drawn at 20 px and shown at the glyph's size. */
+const ORB_DESIGN = 20;
+
+/**
+ * `thinking-orbs`' orb, drawn with its engine on rein's shared clock
+ * (orbTicker.ts) instead of a repaint loop of its own per orb. Reduced motion
+ * and a paused orb show one still frame, as the package's component does.
+ */
+function OrbCanvas({
+  state,
+  speed = 1,
+  paused = false,
+  opts,
+  size,
+  label,
+  title,
+}: {
+  state: OrbState;
+  speed?: number | undefined;
+  paused?: boolean | undefined;
+  opts?: ModeOpts | undefined;
+  size: number;
+  /** Set when no adjacent word names the state. */
+  label?: string | undefined;
+  title: string;
+}) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  const reduced = usePrefersReducedMotion();
+  // Bumped when a theme attribute or the system scheme changes; the ink is
+  // read from the page when the orb is set up, so its first frame is right.
+  const [themeChanges, setThemeChanges] = useState(0);
+  const optsKey = opts ? JSON.stringify(opts) : "";
+
+  useEffect(() => onOrbThemeChange(() => setThemeChanges((count) => count + 1)), []);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `optsKey` stands for `opts`, a new object each render, and `themeChanges` re-reads the ink
+  useEffect(() => {
+    const canvas = ref.current;
+    if (!canvas) return;
+    const dpr = Math.min(2, (typeof devicePixelRatio !== "undefined" && devicePixelRatio) || 1);
+    canvas.width = Math.round(ORB_DESIGN * dpr);
+    canvas.height = Math.round(ORB_DESIGN * dpr);
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    const dark = orbIsDark(canvas);
+    const preset = resolvePreset(state, ORB_DESIGN);
+    const frameOpts = opts ? { ...preset.opts, ...opts } : preset.opts;
+    const frameAt = MODE_FRAMES[preset.mode];
+    const rate = preset.speed * speed;
+    const draw = (seconds: number) => {
+      context.setTransform(dpr, 0, 0, dpr, 0, 0);
+      context.clearRect(0, 0, ORB_DESIGN, ORB_DESIGN);
+      paintFrame(context, frameAt(ORB_DESIGN, seconds, frameOpts), dark);
+    };
+    if (reduced) {
+      draw(0.6);
+      return;
+    }
+    if (paused) {
+      draw((performance.now() / 1_000) * rate);
+      return;
+    }
+    return animateOrb(canvas, (seconds) => draw(seconds * rate));
+  }, [state, speed, paused, reduced, themeChanges, optsKey]);
+
+  return (
+    <canvas
+      ref={ref}
+      {...(label !== undefined ? { role: "img", "aria-label": label } : {})}
+      title={title}
+      style={{ width: size, height: size, display: "block" }}
+    />
+  );
+}
 
 type AgentGlyphProps = {
   glyph: AgentGlyphSpec;
@@ -41,14 +125,13 @@ export function AgentGlyph({
         style={{ width: size, height: size }}
         aria-hidden={labelled ? undefined : true}
       >
-        <ThinkingOrb
+        <OrbCanvas
           state={glyph.state}
-          size={20}
-          {...(glyph.speed !== undefined ? { speed: glyph.speed } : {})}
-          {...(glyph.paused !== undefined ? { paused: glyph.paused } : {})}
-          {...(glyph.opts !== undefined ? { opts: glyph.opts } : {})}
-          style={{ width: size, height: size }}
-          {...(labelled ? { "aria-label": title ?? glyph.label } : {})}
+          speed={glyph.speed}
+          paused={glyph.paused}
+          opts={glyph.opts}
+          size={size}
+          label={labelled ? (title ?? glyph.label) : undefined}
           title={title ?? glyph.label}
         />
       </span>
