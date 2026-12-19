@@ -4,18 +4,18 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { Profiler } from "react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Sidebar } from "@/components/shell/Sidebar";
+import { closeThreadFind, openThreadFind, revealToolForFind } from "@/features/threadFind/store";
 import type { Event, ThreadSummary } from "@/gen";
 import { ReinClient } from "@/lib/client/client";
 import type { TransportHandlers } from "@/lib/client/types";
-import { closeThreadFind, openThreadFind, revealToolForFind } from "@/features/threadFind/store";
 import { ensureNamespaces } from "@/lib/i18n";
 import { applyEvent, getState, store, useApp } from "@/lib/store/appStore";
 import { createThreadLog, foldEvents } from "@/lib/store/projection";
 import { setThreadToolCallMode } from "@/lib/toolCallMode";
 import { longThreadEvents } from "@/test/longThread";
 import { installPopupStubs } from "@/test/popups";
-import { resetOpenRows } from "./ToolCard";
 import { ThreadStream } from "./ThreadStream";
+import { resetOpenRows } from "./ToolCard";
 
 await ensureNamespaces(["composer", "ide"]);
 

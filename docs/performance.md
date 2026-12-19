@@ -14,7 +14,7 @@ is a test or a CI check that fails when a change makes it worse (ADR-114).
 | Markdown while streaming | `apps/ui/src/lib/markdownBlocks.test.tsx` | Splitting a reply into blocks renders anything different from the whole reply, at any point of a stream; a split resumed from its checkpoint differs from a full one, character by character; a delta re-reads lines it already read; or a run of 50,000 `]` takes 5 s to parse. |
 | Streaming reveal | `apps/ui/src/hooks/use-smooth-text.dom.test.tsx` | A streaming reply hands Markdown a new text more than 30 times a second on a 120 Hz display, or a big open block is typed out instead of shown as it arrives. |
 | Thinking orbs | `apps/ui/src/components/agent/AgentGlyph.orbs.dom.test.tsx` | An orb repaints more than 24 times a second, orbs use more than one timer or any animation frame, or one keeps painting while the page is hidden or with reduced motion. |
-| Big code and text | `apps/ui/src/components/thread/Markdown.perf.dom.test.tsx`, `apps/ui/src/lib/theme/codeTheme.test.ts` | A code block past 1,500 lines or 200 KB is sent to Shiki, a long block is highlighted in one go or differently from one pass, or a huge or bracket-heavy block is parsed as Markdown. |
+| Big code and text | `apps/ui/src/components/thread/Markdown.perf.dom.test.tsx`, `apps/ui/src/lib/theme/codeTheme.test.ts` | A code block past 1,500 lines or 200 KB is sent to Shiki, a long block is highlighted in one go or differently from one pass, or a huge or bracket-heavy streaming block is parsed as Markdown on every flush, or a finished one is not parsed. |
 | Daemon write path | `crates/rein-daemon/src/threads/tests/write_path.rs` | A reply streamed as 10,000 chunks costs over 100 journal commits, 20 thread-row writes or 20 summaries, or the journaled text differs from what was streamed (ADR-124). |
 | Idle threads on the tick | `write_path.rs` (`a_quiet_settled_thread_is_left_to_the_slow_lane`) | A settled thread that waits on nothing is re-checked on a tick between slow-lane passes. |
 | Journal storage | `crates/rein-core/src/store/sqlite.rs`, `crates/rein-daemon/src/journal.rs` tests | The journal opens without write-ahead logging, an unchanged thread row is rewritten, a replaced summary below the horizon survives compaction, or the auto-resume check decodes finished schedules. |
@@ -86,9 +86,12 @@ otherwise load it lazily (see below).
   motion and a paused orb draw one still frame.
 - **Big input stays cheap.** A code block over 1,500 lines or 200 KB is shown plain with its
   language; one over 300 lines is highlighted 300 lines at a time in idle moments, carrying the
-  grammar's state between batches. A block over 200 KB (32 KB while it streams), or with more
-  than 4,000 brackets outside a code fence, shows as plain text. `micromark-extension-gfm-footnote`
-  is patched (`patches/`) so a long run of `]` parses in linear time.
+  grammar's state between batches. A block over 200 KB, or a block still streaming that is over
+  32 KB or has more than 4,000 brackets outside code fences and code spans, is not parsed: its
+  prose shows as text and its fences as code wells with their language. A finished block is
+  parsed once whatever its brackets. `micromark-extension-gfm-footnote` is patched (`patches/`,
+  which every `bun install` needs, the site image included) so a long run of `]` parses in linear
+  time.
 - **Large screens, dialogs and non-startup translations load on first use.** Everything not needed
   to paint the app shell and thread list is split out of the startup bundle
   (`components/shell/lazyPanes.tsx`, `components/shell/lazyDialogs.tsx`,

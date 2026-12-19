@@ -188,7 +188,7 @@ describe("plainSegments", () => {
   });
 
   it("runs a fence still open to the end, and strips a list item's indent", () => {
-    expect(plainSegments("1. Out:\n\n   ```json\n   {\"a\": [1]}\n   [2]")).toEqual([
+    expect(plainSegments('1. Out:\n\n   ```json\n   {"a": [1]}\n   [2]')).toEqual([
       { kind: "text", text: "1. Out:\n" },
       { kind: "code", text: '{"a": [1]}\n[2]', language: "json" },
     ]);
