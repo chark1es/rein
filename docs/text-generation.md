@@ -79,9 +79,15 @@ tag stays inside the block.
 
 ## How Claude Code is isolated
 
-Claude Code runs once in an empty directory under the **system temp directory** — never inside the
-daemon data directory, so it is not beside `keys/` or the generator files — and the directory is
-removed afterwards. A **30-second deadline** covers version discovery, the stdin write, the run and
+Claude Code runs in one empty, owner-only directory under the **system temp directory**
+(`rein-text-generation-<user id>` on macOS and Linux) — never inside the daemon data directory, so it
+is not beside `keys/` or the generator files. Every title and commit-message run shares that
+directory: Claude Code keeps a project folder under `~/.claude/projects` for each directory it runs
+in, so a new directory per run left one behind every time (t3code #44872). rein removes the empty
+project folders earlier `rein-title-*` runs left, once per daemon start. If the shared directory is
+a link or belongs to someone else, the run uses a one-off directory that is removed afterwards. The
+run starts without the variables of a Claude Code session that may have launched the daemon. A
+**30-second deadline** covers version discovery, the stdin write, the run and
 the cleanup. A run that overruns is killed, and the first-line title stays.
 
 The flags are exactly:
@@ -170,8 +176,8 @@ a reply that is not a title; anything shorter is cut to 60 characters. Wrapping 
 ## Storage
 
 The generator list and the title setting are two JSON files under `text-generation/` in the daemon
-data directory. A title run's empty working directory is created in the **system temp directory**
-instead, never beside `keys/`. Every read-modify-write holds one lock through the save, the file is
+data directory. A title run's empty working directory is in the **system temp directory** instead,
+never beside `keys/`. Every read-modify-write holds one lock through the save, the file is
 written to a unique temporary file, fsynced and renamed, and a new configuration is published in
 memory only after that write has landed. A crash therefore leaves the old file or the new one,
 never half of either, and concurrent saves lose nothing.

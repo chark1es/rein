@@ -86,6 +86,18 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Claude Code threads show what they cost.** Claude Code reports a running total for its
+  process (and, from 2.1.280, for a resumed session), and rein added it up turn after turn, so a
+  thread's cost, the Usage page and the Usage Limits spend grew far past the real spend. Each turn
+  now counts only what it added; a turn whose share rein cannot know is priced from its tokens.
+  Turns recorded before this fix keep their old figures. See
+  [docs/metering.md](docs/metering.md#cost-provenance).
+- **Claude title and commit-message runs no longer fill `~/.claude/projects`.** Every run used
+  a new temp folder, and Claude Code kept an empty project for each. Runs now share one private
+  folder, and the empty projects earlier runs left are removed.
+- **Agents started from a daemon launched inside Claude Code no longer join that session.**
+  Claude, ACP and title runs drop the session id, messaging token, task list and effort a Claude
+  Code terminal exports.
 - **One agent killed for using too much memory no longer takes every session down with it.**
   On Linux and WSL, the kernel kills an agent that hits rein's memory budget. Where the service's
   OOM policy was `stop` (an older systemd, or a `DefaultOOMPolicy=` set that way), systemd
