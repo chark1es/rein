@@ -20,6 +20,7 @@ import { ApprovalCard } from "@/components/thread/ApprovalCard";
 import { Markdown } from "@/components/thread/Markdown";
 import { ToolGroup } from "@/components/thread/ToolCard";
 import { LimitItemView } from "@/components/thread/TurnBlock";
+import { VisitWhileViewed } from "@/components/thread/VisitWhileViewed";
 import { Textarea } from "@/components/ui/textarea";
 import { Tip } from "@/components/ui/tooltip";
 import { citeIntoComposer } from "@/features/composer/cite";
@@ -27,7 +28,7 @@ import { startSideChat, useThreadExtras } from "@/features/threads/extras";
 import type { ThreadSummary } from "@/gen";
 import { glyphForThread, isTurnRunning } from "@/lib/agent";
 import { isUnread } from "@/lib/inbox";
-import { ensureThread, openThread, sendMessage, useApp, visitThread } from "@/lib/store/appStore";
+import { ensureThread, openThread, sendMessage, useApp } from "@/lib/store/appStore";
 import type { StreamTurn, ToolItem } from "@/lib/store/projection";
 import { pushToast } from "@/lib/toast";
 import { type ToolCallMode, useThreadToolCallMode, visibleTurnItems } from "@/lib/toolCallMode";
@@ -187,11 +188,9 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
   }, [side.thread_id]);
 
   // A side chat on screen is seen, like an open thread: an answer that lands
-  // while the panel shows it is recorded as visited, not left unread.
+  // while the panel shows it (in a shown, focused window) is recorded as
+  // visited, not left unread (`VisitWhileViewed`).
   const unread = isUnread(side);
-  useEffect(() => {
-    if (unread) visitThread(side.thread_id);
-  }, [side.thread_id, unread]);
 
   // A new turn scrolls into view; the count is the trigger, not a value read.
   const turnCount = own.length;
@@ -217,6 +216,7 @@ function SideChatView({ parent, side }: { parent: ThreadSummary; side: ThreadSum
 
   return (
     <>
+      <VisitWhileViewed threadId={side.thread_id} unread={unread} />
       <div className="q-rp-body q-scroll q-side-chat">
         {own.map((turn) => {
           const answer = turn.status !== "running" ? lastReplyText(turn) : null;
