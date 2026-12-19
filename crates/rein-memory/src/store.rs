@@ -556,13 +556,13 @@ impl MemoryStore {
             std::fs::create_dir_all(parent)
                 .map_err(|error| MemoryError::Store(error.to_string()))?;
         }
-        let options = SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(true)
-            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-            .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
-            .busy_timeout(std::time::Duration::from_secs(5))
-            .foreign_keys(true);
+        let options = rein_core::wal_store_options(
+            SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true)
+                .busy_timeout(std::time::Duration::from_secs(5))
+                .foreign_keys(true),
+        );
         let pool = SqlitePoolOptions::new()
             .max_connections(4)
             .connect_with(options)
@@ -572,6 +572,8 @@ impl MemoryStore {
             .run(&pool)
             .await
             .map_err(|error| MemoryError::Store(format!("could not migrate memory.db: {error}")))?;
+        // Refresh the planner's statistics once per open (ADR-209).
+        rein_core::optimize_sqlite_on_open(&pool).await;
         Ok(Self {
             pool,
             path: Some(path.to_path_buf()),
@@ -1740,4 +1742,24 @@ pub(crate) async fn live_duplicate(
         .map(row_to_memory)
         .transpose()
         .map(|found| found.map(|(memory, _)| memory))
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::MemoryStore;
+
+    #[tokio::test]
+    async fn the_file_store_bounds_its_log_and_syncs_checkpoints_fully() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::open(dir.path().join("memory.db"))
+            .await
+            .unwrap();
+        for (name, value) in rein_core::WAL_STORE_PRAGMAS {
+            let found = rein_core::read_pragma(&store.pool, name).await.unwrap();
+            assert_eq!(
+                found, value,
+                "{name}: WAL, NORMAL, full checkpoint syncs, a capped log"
+            );
+        }
+    }
 }

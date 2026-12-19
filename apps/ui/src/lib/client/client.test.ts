@@ -1242,6 +1242,36 @@ describe("ReinClient", () => {
     client.stop();
   });
 
+  it("answers a search cancel itself for a daemon that cannot parse it (ADR-209)", async () => {
+    const hellos: Reply[] = [];
+    const { client, transports } = harness(
+      () =>
+        new FakeTransport((frame, reply) => {
+          if (frame.body.type !== "hello") return false;
+          hellos.push(reply);
+          return true;
+        }),
+    );
+    client.start();
+    const queued = client.request({ type: "fs_search_cancel", search_id: "search-1" });
+    await settle();
+    // An older daemon: its hello says nothing about cancelling searches.
+    hellos[0]?.({
+      type: "hello",
+      protocol_version: 1,
+      server_version: "2.7.0",
+      device_id: "dev_test",
+      daemon_machine_id: null,
+      local_host: "host_test",
+      hosts: [],
+      daemon_timezone: "UTC",
+    });
+    await expect(queued).resolves.toEqual({ type: "ack" });
+    const sent = (transports[0]?.sent ?? []).map((frame) => frame.body.type);
+    expect(sent).not.toContain("fs_search_cancel");
+    client.stop();
+  });
+
   it("never sends a revert's guarded delete to a daemon that ignores the etag (ADR-222)", async () => {
     const { client, transports } = harness(
       () =>

@@ -8,7 +8,11 @@
 //! A file-backed store runs in write-ahead-log mode with `synchronous=NORMAL`
 //! (ADR-124): a commit appends to the log and does not wait for the disk, and
 //! the log is synced at each checkpoint. A power cut can lose the last commits
-//! (never corrupt the file); a crash of the daemon alone loses nothing. Reads
+//! (never corrupt the file); a crash of the daemon alone loses nothing. On
+//! macOS that promise needs `checkpoint_fullfsync`, since a plain `fsync` there
+//! leaves the data in the drive's cache; every rein store sets it through
+//! [`wal_store_options`], with a cap on the log's size between checkpoints.
+//! Reads
 //! that only look (replays, pages, searches) can use a small pool of their own,
 //! so they never queue behind a write.
 
@@ -80,6 +84,78 @@ pub const WRITER_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// How many read-only connections a file-backed store keeps for reads.
 const READ_CONNECTIONS: u32 = 4;
 
+/// The size a store's write-ahead log is cut back to after a checkpoint.
+///
+/// A checkpoint restarts the log from its beginning but never shrinks the
+/// file, so without a limit one burst (an index build, a big import, a replay
+/// that held a reader while a long reply streamed) leaves a log of hundreds of
+/// megabytes for the rest of a run that lasts weeks. 128 MiB, as t3code
+/// settled on (#13684, #31804): a smaller cap costs write throughput.
+pub const JOURNAL_SIZE_LIMIT_BYTES: u64 = 128 * 1024 * 1024;
+
+/// The settings every file-backed rein SQLite store shares.
+///
+/// - Write-ahead logging with `synchronous=NORMAL`: a commit appends to the log
+///   and does not wait for the disk; the log is synced at each checkpoint. A
+///   power cut can lose the last commits, never corrupt the file.
+/// - `checkpoint_fullfsync`: on macOS a checkpoint syncs with `F_FULLFSYNC`, so
+///   the database pages really are on the disk before the log is reset (t3code
+///   #19304). Other platforms ignore it. Ordinary commits stay cheap, since
+///   `fullfsync` stays off.
+/// - `journal_size_limit`: the log shrinks back to [`JOURNAL_SIZE_LIMIT_BYTES`]
+///   after a checkpoint.
+///
+/// Each of these is per connection, so every connection gets them, readers
+/// included (the last connection to close checkpoints).
+pub fn wal_store_options(options: SqliteConnectOptions) -> SqliteConnectOptions {
+    options
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal)
+        .pragma("checkpoint_fullfsync", "ON")
+        .pragma("journal_size_limit", JOURNAL_SIZE_LIMIT_BYTES.to_string())
+}
+
+/// What every store built with [`wal_store_options`] reports, as
+/// `(pragma, value)` pairs [`read_pragma`] returns: the log mode, NORMAL (1),
+/// full checkpoint syncs and the log size cap.
+pub const WAL_STORE_PRAGMAS: [(&str, &str); 4] = [
+    ("journal_mode", "wal"),
+    ("synchronous", "1"),
+    ("checkpoint_fullfsync", "1"),
+    ("journal_size_limit", "134217728"),
+];
+
+/// Reads a connection setting as text (`PRAGMA <name>`), for diagnostics and
+/// tests. `name` must be a pragma name, never outside input.
+pub async fn read_pragma(pool: &SqlitePool, name: &str) -> Result<String, sqlx::Error> {
+    use sqlx::Row;
+    let row = sqlx::query(&format!("PRAGMA {name}"))
+        .fetch_one(pool)
+        .await?;
+    row.try_get::<String, _>(0)
+        .or_else(|_| row.try_get::<i64, _>(0).map(|value| value.to_string()))
+}
+
+/// Updates the planner's statistics where they are missing or stale, as SQLite
+/// advises when a long-lived connection opens (t3code #18471).
+///
+/// rein never ran `ANALYZE`, so the planner had no statistics for its partial
+/// indexes. SQLite (3.46+) limits the work of each table's analysis, so this is
+/// quick even on a large database. Best effort: a store that could not update
+/// its statistics still works, so a failure is ignored.
+pub async fn optimize_sqlite_on_open(pool: &SqlitePool) {
+    // 0x10000: look at every table, not only those this connection used;
+    // 0x0002: plus the default work.
+    let _ = sqlx::query("PRAGMA optimize=0x10002").execute(pool).await;
+}
+
+/// Refreshes the planner's statistics on a store that has been open for a
+/// while (SQLite advises every few hours). Best effort, like
+/// [`optimize_sqlite_on_open`].
+pub async fn optimize_sqlite(pool: &SqlitePool) {
+    let _ = sqlx::query("PRAGMA optimize").execute(pool).await;
+}
+
 /// Durable SQLite-backed event log.
 #[derive(Debug, Clone)]
 pub struct SqliteEventStore {
@@ -103,6 +179,7 @@ impl SqliteEventStore {
             .connect_with(options.clone())
             .await?;
         Self::migrate(&pool).await?;
+        optimize_sqlite_on_open(&pool).await;
         // Created after the migrations, so a reader never sees a half-built
         // schema. `query_only` makes a write sent here by mistake fail loudly
         // instead of racing the writer.
@@ -174,16 +251,16 @@ impl SqliteEventStore {
     }
 }
 
-/// Connection settings for a database file: write-ahead logging, a commit
-/// that does not wait for the disk, and a bounded wait for the write lock.
+/// Connection settings for a database file: the shared store settings
+/// ([`wal_store_options`]) and a bounded wait for the write lock.
 fn file_options(path: &Path) -> SqliteConnectOptions {
-    SqliteConnectOptions::new()
-        .filename(path)
-        .create_if_missing(true)
-        .foreign_keys(true)
-        .journal_mode(SqliteJournalMode::Wal)
-        .synchronous(SqliteSynchronous::Normal)
-        .busy_timeout(BUSY_TIMEOUT)
+    wal_store_options(
+        SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .busy_timeout(BUSY_TIMEOUT),
+    )
 }
 
 #[async_trait]
@@ -317,14 +394,7 @@ mod tests {
     }
 
     async fn pragma(pool: &SqlitePool, name: &str) -> String {
-        let row = sqlx::query(&format!("PRAGMA {name}"))
-            .fetch_one(pool)
-            .await
-            .unwrap();
-        use sqlx::Row;
-        row.try_get::<String, _>(0)
-            .or_else(|_| row.try_get::<i64, _>(0).map(|value| value.to_string()))
-            .unwrap()
+        read_pragma(pool, name).await.unwrap()
     }
 
     #[tokio::test]
@@ -339,10 +409,56 @@ mod tests {
         assert_eq!(pragma(store.pool(), "busy_timeout").await, "5000");
         assert_eq!(pragma(store.reader(), "journal_mode").await, "wal");
         assert_eq!(pragma(store.reader(), "query_only").await, "1");
+        for pool in [store.pool(), store.reader()] {
+            // On macOS a checkpoint really reaches the disk (t3code #19304),
+            // and the log shrinks back after a burst (t3code #13684).
+            for (name, value) in WAL_STORE_PRAGMAS {
+                assert_eq!(pragma(pool, name).await, value, "{name}");
+            }
+        }
         assert_eq!(
             store.pool().options().get_acquire_timeout(),
             WRITER_ACQUIRE_TIMEOUT,
             "a long one-time job on the writer makes appends wait, not fail"
+        );
+    }
+
+    /// Whether the planner has statistics for the database at `path`.
+    async fn has_statistics(path: &Path) -> bool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(SqliteConnectOptions::new().filename(path))
+            .await
+            .unwrap();
+        let found: Option<String> = sqlx::query_scalar(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        found.is_some()
+    }
+
+    #[tokio::test]
+    async fn opening_a_store_gives_the_planner_statistics() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.db");
+        {
+            let store = SqliteEventStore::connect(&path).await.unwrap();
+            for index in 0..40 {
+                let thread = ThreadId::new(format!("th_stats_{index}"));
+                store.append(&thread, &events()).await.unwrap();
+            }
+            store.pool().close().await;
+            store.reader().close().await;
+        }
+        let store = SqliteEventStore::connect(&path).await.unwrap();
+        store.pool().close().await;
+        store.reader().close().await;
+        assert!(
+            has_statistics(&path).await,
+            "a store opened with data analyses its tables (t3code #18471)"
         );
     }
 

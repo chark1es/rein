@@ -46,6 +46,7 @@ const mock = vi.hoisted(() => {
       against?: unknown;
       base?: unknown;
       turn_id?: TurnId;
+      search_id?: string;
     }>,
     phone: false,
     /** What the editor surface was last drawn with. */
@@ -87,6 +88,7 @@ vi.mock("@/lib/store/appStore", async () => {
         against?: unknown;
         base?: unknown;
         turn_id?: TurnId;
+        search_id?: string;
       }) => {
         mock.requests.push(request);
         if (mock.hold && mock.hold.type === request.type) {
@@ -139,6 +141,10 @@ vi.mock("@/lib/store/appStore", async () => {
               type: "fs_branches",
               branches: { branches: ["main", "release"], default_base: "main" },
             };
+          case "fs_search":
+            return { type: "fs_search_started", search_id: "search-1" };
+          case "fs_search_cancel":
+            return { type: "ack" };
           default:
             throw new Error(`unexpected request ${request.type}`);
         }
@@ -1523,5 +1529,29 @@ describe("the status bar names the workspace's real branch", () => {
     await mount();
     expect(statusBar().textContent).not.toContain("main");
     expect(statusBar().querySelector("svg")).toBeNull();
+  });
+});
+
+describe("the search panel (ADR-209)", () => {
+  it("closing it stops the search that is still running", async () => {
+    await mount();
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true, shiftKey: true });
+    const input = await screen.findByRole("textbox", { name: "Find in workspace" });
+    fireEvent.change(input, { target: { value: "needle" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() =>
+      expect(mock.requests.some((request) => request.type === "fs_search")).toBe(true),
+    );
+    await settle();
+    expect(mock.requests.some((request) => request.type === "fs_search_cancel")).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Close search" }));
+    await waitFor(() =>
+      expect(
+        mock.requests
+          .filter((request) => request.type === "fs_search_cancel")
+          .map((request) => request.search_id),
+      ).toEqual(["search-1"]),
+    );
   });
 });

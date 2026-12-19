@@ -452,6 +452,9 @@ impl DaemonBuilder {
         // Guest links share the journal database, so take its pool before the
         // manager owns the trait object (ADR-044).
         let guest_pool = journal.sql_pool().cloned();
+        if let Some(pool) = journal.sql_pool().cloned() {
+            spawn_sqlite_optimize(pool);
+        }
 
         let mut inventory = HostInventory::detect(Arc::clone(&catalog));
         if let Some((id, name)) = self.local_host {
@@ -2818,6 +2821,28 @@ impl crate::host_load::AgentSource for ManagerAgents {
     async fn live_agents(&self) -> Vec<crate::host_load::agents::Root> {
         self.0.live_agents().await
     }
+}
+
+/// How often the journal refreshes its planner statistics. The daemon runs
+/// for weeks, and SQLite advises `PRAGMA optimize` every few hours on a
+/// long-lived connection (t3code #18471).
+const SQLITE_OPTIMIZE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+/// Runs `PRAGMA optimize` on `pool` every [`SQLITE_OPTIMIZE_INTERVAL`] until it
+/// closes.
+fn spawn_sqlite_optimize(pool: sqlx::SqlitePool) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(SQLITE_OPTIMIZE_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            if pool.is_closed() {
+                break;
+            }
+            rein_core::optimize_sqlite(&pool).await;
+        }
+    });
 }
 
 #[cfg(test)]

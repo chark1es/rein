@@ -413,6 +413,15 @@ pub struct FsSearchBatch {
     pub truncated: bool,
 }
 
+/// One path in a batch of watcher changes (`fs_changed_batch`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FsChange {
+    /// Workspace-relative path that changed.
+    pub path: String,
+    /// What happened last to it within the batch.
+    pub change: FsChangeKind,
+}
+
 /// A filesystem change reported by the watcher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
