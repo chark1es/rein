@@ -7,8 +7,12 @@
 //!   a tool, so a daemon with twenty configured servers starts none at boot;
 //! - **health**: a ready server is pinged on the hub's background tick and a
 //!   failed ping restarts it;
-//! - **restart with backoff**: failures double from 500 ms up to 30 s, and a
-//!   successful handshake resets the counter. After
+//! - **restart with backoff**: failures double from 500 ms up to 30 s. A
+//!   handshake alone does not reset the counter: a connection resets it once
+//!   it has proved itself (it answered a health ping or a call, or stayed up
+//!   [`PROVEN_AFTER`]). One that closes before that counts as a failed start,
+//!   so a server that crashes right after `initialize` backs off and is given
+//!   up on like one that never starts. After
 //!   [`MAX_BACKGROUND_STARTS`] failed starts in a row the background tick
 //!   stops restarting it (it stays in `error` with its last message); an
 //!   agent using it, or a change to its settings, tries again;
@@ -144,6 +148,10 @@ pub struct UpstreamLimits {
 /// server on its own (ADR-125). A broken command or URL would otherwise
 /// spawn a process every 30 s for as long as the daemon runs.
 pub const MAX_BACKGROUND_STARTS: u32 = 5;
+
+/// How long a connection must stay up, without a ping or call answering, to
+/// count as a good start (WP44). Until then a close counts as a failed start.
+pub const PROVEN_AFTER: Duration = Duration::from_secs(60);
 
 impl Default for UpstreamLimits {
     fn default() -> Self {
@@ -678,6 +686,11 @@ struct ManagedState {
     status: McpServerStatusKind,
     last_error: Option<String>,
     attempts: u32,
+    /// When the live connection finished its handshake.
+    connected_at: Option<Instant>,
+    /// Whether the live connection proved itself: it answered a ping or a
+    /// call, or stayed up [`PROVEN_AFTER`]. Only then is `attempts` reset.
+    proven: bool,
     next_retry: Option<Instant>,
     tools: Vec<ToolDefinition>,
     tools_loaded: bool,
@@ -767,9 +780,7 @@ impl UpstreamManager {
             }
             stale
         };
-        for entry in stale {
-            entry.stop().await;
-        }
+        stop_all(stale).await;
     }
 
     /// Adds or replaces one server.
@@ -1090,7 +1101,9 @@ impl UpstreamManager {
                         // implement `ping`.
                         Ok(Ok(_)) => true,
                     };
-                if !healthy {
+                if healthy {
+                    entry.mark_proven(&upstream).await;
+                } else {
                     entry
                         .mark_failure_of(self, &upstream, "the health check failed")
                         .await;
@@ -1104,9 +1117,41 @@ impl UpstreamManager {
     /// Stops every server.
     pub async fn shutdown(&self) {
         let entries: Vec<Arc<Managed>> = self.entries.read().await.values().cloned().collect();
-        for entry in entries {
-            entry.stop().await;
-        }
+        stop_all(entries).await;
+    }
+}
+
+/// Stops entries together: a stdio tree may take its whole stop grace to
+/// exit (a container ignoring SIGTERM), so stopping one after another made a
+/// reload or a daemon shutdown that grace times the server count slower.
+async fn stop_all(entries: impl IntoIterator<Item = Arc<Managed>>) {
+    futures::future::join_all(
+        entries
+            .into_iter()
+            .map(|entry| async move { entry.stop().await }),
+    )
+    .await;
+}
+
+impl ManagedState {
+    /// Whether the live connection proved itself, counting time up; clears
+    /// the record of it either way, since the connection is going away.
+    fn take_proven(&mut self) -> bool {
+        let proven = self.proven
+            || self
+                .connected_at
+                .is_some_and(|at| at.elapsed() >= PROVEN_AFTER);
+        self.proven = false;
+        self.connected_at = None;
+        proven
+    }
+
+    /// Counts one failed start and schedules the next after the backoff.
+    fn count_failed_start(&mut self, limits: &UpstreamLimits, message: &str) {
+        self.status = McpServerStatusKind::Error;
+        self.last_error = Some(message.to_owned());
+        self.attempts = self.attempts.saturating_add(1);
+        self.next_retry = Some(Instant::now() + restart_delay(limits, self.attempts));
     }
 }
 
@@ -1123,6 +1168,8 @@ impl Managed {
                 status: McpServerStatusKind::Stopped,
                 last_error: None,
                 attempts: 0,
+                connected_at: None,
+                proven: false,
                 next_retry: None,
                 tools: Vec::new(),
                 tools_loaded: false,
@@ -1189,16 +1236,30 @@ impl Managed {
             let closed = state.upstream.as_ref().is_some_and(|live| live.is_closed());
             if closed {
                 // The server went away between uses (it crashed, was killed,
-                // or its stream ended): start a new one now. It was healthy
-                // until then, so no backoff applies to this first restart.
+                // or its stream ended). One that had proved itself starts
+                // again now with no backoff; one that closed before that
+                // counts as a failed start and waits out the backoff.
                 if let Some(dead) = state.upstream.take() {
                     tokio::spawn(async move { dead.shutdown().await });
                 }
-                state.last_error = Some(format!("\"{}\" stopped; restarting it", self.name));
                 state.tools_loaded = false;
                 state.resources_loaded = false;
                 state.prompts_loaded = false;
-                tracing::info!(server = %self.name, "an MCP server stopped; restarting it");
+                if state.take_proven() {
+                    state.last_error = Some(format!("\"{}\" stopped; restarting it", self.name));
+                    tracing::info!(server = %self.name, "an MCP server stopped; restarting it");
+                } else {
+                    let message = format!("\"{}\" stopped right after it started", self.name);
+                    state.count_failed_start(&manager.limits, &message);
+                    let tool_count = state.tools.len() as u32;
+                    self.emit(
+                        manager,
+                        McpServerStatusKind::Error,
+                        tool_count,
+                        Some(message),
+                    );
+                    tracing::info!(server = %self.name, "an MCP server stopped right after it started");
+                }
             }
             if let Some(upstream) = &state.upstream {
                 return Ok(Arc::clone(upstream));
@@ -1264,7 +1325,9 @@ impl Managed {
                     McpServerStatusKind::Ready
                 };
                 state.last_error = None;
-                state.attempts = 0;
+                // Not reset yet: see `proven`.
+                state.connected_at = Some(Instant::now());
+                state.proven = false;
                 state.next_retry = None;
                 state.summary = connected.summary;
                 let tool_count = state.tools.len() as u32;
@@ -1303,6 +1366,22 @@ impl Managed {
         }
     }
 
+    /// Records that `live` answered (a ping or a call), which resets the
+    /// failed-start count. A no-op once it has, or if `live` was replaced.
+    async fn mark_proven(&self, live: &Arc<dyn Upstream>) {
+        let mut state = self.state.lock().await;
+        if state.proven
+            || !state
+                .upstream
+                .as_ref()
+                .is_some_and(|current| same_upstream(current, live))
+        {
+            return;
+        }
+        state.proven = true;
+        state.attempts = 0;
+    }
+
     /// Whether the background tick gave up restarting this server.
     async fn gave_up(&self) -> bool {
         let state = self.state.lock().await;
@@ -1330,10 +1409,11 @@ impl Managed {
         if let Some(upstream) = state.upstream.take() {
             tokio::spawn(async move { upstream.shutdown().await });
         }
-        state.status = McpServerStatusKind::Error;
-        state.last_error = Some(message.to_owned());
-        state.attempts = state.attempts.saturating_add(1);
-        state.next_retry = Some(Instant::now() + restart_delay(&manager.limits, state.attempts));
+        if state.take_proven() {
+            // A healthy run ended: this is the first failure of a new count.
+            state.attempts = 0;
+        }
+        state.count_failed_start(&manager.limits, message);
         let tool_count = state.tools.len() as u32;
         state.tools_loaded = false;
         state.resources_loaded = false;
@@ -1412,7 +1492,10 @@ impl Managed {
             _ = context.cancel.cancelled() => return Err(UpstreamError::Cancelled),
             result = tokio::time::timeout(manager.limits.tool_timeout, call) => {
                 match result {
-                    Ok(Ok(result)) => result,
+                    Ok(Ok(result)) => {
+                        self.mark_proven(&upstream).await;
+                        result
+                    }
                     Ok(Err(error)) => {
                         if upstream.is_closed() {
                             // The connection is gone (a dead child, a broken

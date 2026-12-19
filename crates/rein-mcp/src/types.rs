@@ -185,6 +185,16 @@ impl Content {
             }
         }
     }
+
+    /// Bytes of text only: a text block or a text resource. Image, audio,
+    /// blob and link blocks count as 0.
+    pub fn text_size_bytes(&self) -> usize {
+        match self {
+            Self::Text { text } => text.len(),
+            Self::Resource { resource } => resource.text.as_ref().map(String::len).unwrap_or(0),
+            _ => 0,
+        }
+    }
 }
 
 /// The result of a tool call.
@@ -265,6 +275,53 @@ impl CallToolResult {
             self.content.push(Content::text(format!(
                 "[rein: output truncated at {limit} bytes]"
             )));
+        }
+        truncated
+    }
+
+    /// Bytes of text in the result: text blocks and text resources. Image,
+    /// audio and blob blocks are left out (see [`Self::cap_text_output`]).
+    pub fn text_bytes(&self) -> usize {
+        self.content.iter().map(Content::text_size_bytes).sum()
+    }
+
+    /// Cuts the result's text to `limit` bytes and appends `note` once when
+    /// anything was cut.
+    ///
+    /// Only text blocks and text resources count and are cut. Image, audio
+    /// and blob blocks stay whole: they have their own size limits where they
+    /// are made, and a base64 payload cut short is a corrupt file that a model
+    /// API refuses (ADR-224). Text past the limit is cut on a UTF-8 boundary;
+    /// later text blocks are dropped, binary blocks after them are kept.
+    pub fn cap_text_output(&mut self, limit: usize, note: &str) -> bool {
+        let mut remaining = limit;
+        let mut truncated = false;
+        self.content.retain_mut(|content| {
+            let size = content.text_size_bytes();
+            if size <= remaining {
+                remaining -= size;
+                return true;
+            }
+            truncated = true;
+            match content {
+                Content::Text { text } => {
+                    truncate_utf8(text, remaining);
+                    remaining = 0;
+                    !text.is_empty()
+                }
+                Content::Resource { resource } => {
+                    if let Some(text) = &mut resource.text {
+                        truncate_utf8(text, remaining);
+                    }
+                    remaining = 0;
+                    true
+                }
+                // Not counted, so never over the limit.
+                _ => true,
+            }
+        });
+        if truncated {
+            self.content.push(Content::text(note));
         }
         truncated
     }

@@ -18,7 +18,10 @@
 //! returns the request ids the client cancelled so far, `crash` exits
 //! without answering, `exit_after_reply` answers and then exits, and
 //! `spawn_grandchild` starts a long `sleep` in the fixture's process group
-//! and returns its pid (Unix), as `npx` leaves a `node` behind.
+//! and returns its pid (Unix), as `npx` leaves a `node` behind. With
+//! `--exit-after-discovery` it exits right after it answers `prompts/list`,
+//! the last request of the hub's discovery, like a server whose async
+//! API-key check fails just after the handshake.
 
 use std::io::{BufRead, Write};
 
@@ -29,6 +32,7 @@ fn main() {
         eprintln!("fixture starting with credential {secret}");
     }
     let apps = std::env::args().any(|arg| arg == "--apps");
+    let exit_after_discovery = std::env::args().any(|arg| arg == "--exit-after-discovery");
     let mut ui_client = false;
     let mut cancelled: Vec<Value> = Vec::new();
     let stdin = std::io::stdin();
@@ -101,6 +105,9 @@ fn main() {
         if let Some(response) = response {
             let _ = writeln!(stdout, "{response}");
             let _ = stdout.flush();
+        }
+        if exit_after_discovery && method == Some("prompts/list") {
+            std::process::exit(0);
         }
     }
 }

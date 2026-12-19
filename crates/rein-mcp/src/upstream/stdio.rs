@@ -12,8 +12,10 @@
 //! its own (ADR-224), and stopping the server ends the whole tree:
 //!
 //! - **Unix:** the child leads a new process group. A stop sends the group
-//!   SIGTERM (a `docker run` stops its container), waits up to
-//!   [`STOP_GRACE`] for the child, then sends SIGKILL to whatever is left.
+//!   SIGTERM, waits up to [`STOP_GRACE`] for the child, then sends SIGKILL
+//!   to whatever is left. A container is not in the tree: a `docker run`
+//!   CLI stops it only if it exits within the grace; otherwise the CLI is
+//!   killed and the container keeps running under `dockerd`.
 //!   The child also carries a random `REIN_AGENT_LAUNCH` marker and is
 //!   written in the daemon's agent ledger (ADR-202) when one is installed
 //!   ([`set_process_ledger`]), so a daemon that starts after a crash ends a

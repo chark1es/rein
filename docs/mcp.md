@@ -89,7 +89,9 @@ The registry persists stdio, streamable-HTTP and legacy HTTP+SSE servers in `mcp
 
 - **stdio** — command, args, cwd and environment. The child is started lazily on first use and
   its stderr is drained. It runs in a tree of its own, so stopping it also stops what it started
-  (`npx` starts `node`, `uvx` starts `python`, `docker run` a container): on Unix the child leads a
+  (`npx` starts `node`, `uvx` starts `python`; a `docker run` CLI stops its container only if the
+  container exits within the grace, otherwise the container keeps running under `dockerd`): on
+  Unix the child leads a
   new process group, and a stop sends the group SIGTERM, waits up to 2 s, then sends SIGKILL to
   what is left; it is also written in the agent ledger with a launch marker, so a daemon that
   starts after a crash ends a server the crashed one left running (ADR-202). On Windows the child
@@ -108,7 +110,10 @@ Shared behaviour:
   next use; a call that fails because its connection closed marks the server failed, and the health tick
   counts a broken connection or an unanswered ping as unhealthy (a JSON-RPC error still counts as
   an answer, since some servers do not implement `ping`);
-- health ticks and restart with exponential backoff (500 ms doubling to 30 s);
+- health ticks and restart with exponential backoff (500 ms doubling to 30 s); a handshake alone
+  does not reset the count: a connection that closes before it answers a ping or a call, or stays
+  up 60 s, counts as a failed start, so a server that exits right after starting is given up on in
+  the background after five starts;
 - `notifications/tools/list_changed`, `resources/list_changed` and `prompts/list_changed`
   invalidate the cache and are forwarded to sessions;
 - request and tool-call timeouts, plus output caps that cut on UTF-8 boundaries;
@@ -460,9 +465,10 @@ namespace, lists tools for a scope, and executes calls. The built-in `EchoProvid
 `rein__echo` (and `rein__server_info`); subagent, preview/render and forge tools plug in the same
 way without changing the hub, the HTTP layer or any adapter.
 
-A built-in tool's result is capped at 80 KiB, under what Claude Code accepts from one MCP call: a
-longer one loses its structured copy first, then its text is cut with a note that tells the agent
-to ask for less at a time (ADR-224).
+A built-in tool's text is capped at 80 KiB, under what Claude Code accepts from one MCP call: a
+longer one loses its structured copy first, then its text is cut with one note that tells the
+agent to ask for less at a time (ADR-224). Images, audio and blobs (a device or browser screenshot)
+are never counted or cut; they have their own limits where they are made.
 
 The thread-scoped PR tools and `thread_status` are the `AgentToolsProvider` in
 `crates/rein-daemon/src/mcp_server/agent_tools.rs`. The memory tools (`rein__memory_search`,

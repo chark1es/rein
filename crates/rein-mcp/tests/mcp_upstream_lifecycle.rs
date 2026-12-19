@@ -11,7 +11,10 @@ use std::time::Duration;
 
 use rein_mcp::provider::ToolCallContext;
 use rein_mcp::session::McpScope;
-use rein_mcp::upstream::{UpstreamConfig, UpstreamError, UpstreamLimits, UpstreamManager};
+use rein_mcp::upstream::{
+    ConnectedUpstream, DefaultUpstreamFactory, MAX_BACKGROUND_STARTS, UpstreamConfig,
+    UpstreamError, UpstreamEvent, UpstreamFactory, UpstreamLimits, UpstreamManager,
+};
 use rein_protocol::{HostId, McpServerStatusKind};
 use serde_json::{Value, json};
 
@@ -190,4 +193,90 @@ async fn a_stopped_call_is_cancelled_on_the_server() {
     }
     assert_eq!(ids.len(), 1, "the server heard of the cancel once: {ids:?}");
     assert!(ids[0].is_i64(), "it names the request: {ids:?}");
+}
+
+/// The real factory, counting starts.
+struct CountingFactory(std::sync::atomic::AtomicU32);
+
+#[async_trait::async_trait]
+impl UpstreamFactory for CountingFactory {
+    async fn connect(
+        &self,
+        name: &str,
+        config: &UpstreamConfig,
+        limits: &UpstreamLimits,
+        events: tokio::sync::broadcast::Sender<UpstreamEvent>,
+    ) -> Result<ConnectedUpstream, UpstreamError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        DefaultUpstreamFactory
+            .connect(name, config, limits, events)
+            .await
+    }
+}
+
+fn exits_after_discovery() -> UpstreamConfig {
+    UpstreamConfig::Stdio {
+        command: env!("CARGO_BIN_EXE_mcp-fixture").into(),
+        args: vec!["--exit-after-discovery".into()],
+        cwd: None,
+        env: BTreeMap::new(),
+    }
+}
+
+/// Regression (WP44 r1): every handshake reset the failed-start count, so a
+/// server that exits right after `initialize` (a failing API-key check, an
+/// OOM-killed container) was started again on every health tick forever,
+/// never backing off and never given up on. A connection that closes before
+/// it proves itself now counts as a failed start.
+#[tokio::test]
+async fn a_server_that_exits_after_its_handshake_is_given_up_on() {
+    use std::sync::atomic::Ordering;
+    let factory = Arc::new(CountingFactory(std::sync::atomic::AtomicU32::new(0)));
+    let manager = UpstreamManager::with_factory(factory.clone(), limits());
+    manager.upsert("fixture", exits_after_discovery()).await;
+    for _ in 0..(MAX_BACKGROUND_STARTS * 4) {
+        manager.health_tick().await;
+        // Let the reader see the exit.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        factory.0.load(Ordering::SeqCst),
+        MAX_BACKGROUND_STARTS,
+        "the background tick stops after {MAX_BACKGROUND_STARTS} starts"
+    );
+    let status = manager.status("fixture").await;
+    assert_eq!(status.status, McpServerStatusKind::Error);
+    assert_eq!(status.attempts, MAX_BACKGROUND_STARTS);
+}
+
+/// A call that finds such a server closed waits out the backoff instead of
+/// starting it again at once.
+#[tokio::test]
+async fn a_call_respects_the_backoff_of_a_server_that_exits_after_its_handshake() {
+    use std::sync::atomic::Ordering;
+    let factory = Arc::new(CountingFactory(std::sync::atomic::AtomicU32::new(0)));
+    let manager = UpstreamManager::with_factory(
+        factory.clone(),
+        UpstreamLimits {
+            restart_base: Duration::from_secs(60),
+            restart_max: Duration::from_secs(60),
+            ..UpstreamLimits::default()
+        },
+    );
+    manager.upsert("fixture", exits_after_discovery()).await;
+    manager
+        .ensure("fixture")
+        .await
+        .expect("the handshake works");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let again = manager.ensure("fixture").await;
+    assert!(
+        matches!(&again, Err(UpstreamError::Unavailable(message)) if message.contains("restarting in")),
+        "{:?}",
+        again.err()
+    );
+    assert_eq!(factory.0.load(Ordering::SeqCst), 1, "no second start yet");
+    let status = manager.status("fixture").await;
+    assert_eq!(status.status, McpServerStatusKind::Error);
+    assert_eq!(status.attempts, 1);
 }

@@ -30,6 +30,8 @@ use crate::types::ServerCapabilities;
 const SESSION_HEADER: &str = "mcp-session-id";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
 const ACCEPT_VALUE: &str = "application/json, text/event-stream";
+/// The most a `notifications/cancelled` sent after a dropped call may take.
+const CANCEL_NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn empty_capabilities() -> &'static ServerCapabilities {
     static EMPTY: std::sync::OnceLock<ServerCapabilities> = std::sync::OnceLock::new();
@@ -256,10 +258,15 @@ impl Attempt {
 
 impl StreamableHttpUpstream {
     /// Posts one message. Returns the response and the session id it was
-    /// sent with.
+    /// sent with. A `fresh` post (an `initialize`) is sent with no session
+    /// id, and its answer replaces the stored one, also with none: the stale
+    /// id is kept until then, so a restart dropped half way (a Stop, the
+    /// deadline) leaves the old id to be answered 404 and restarted again,
+    /// not no id at all (WP44).
     async fn post(
         &self,
         body: &Value,
+        fresh: bool,
     ) -> Result<(reqwest::Response, Option<String>), UpstreamError> {
         let mut request = self
             .client
@@ -271,19 +278,24 @@ impl StreamableHttpUpstream {
         for (key, value) in &self.headers {
             request = request.header(key, value);
         }
-        let sent = self.session_id.lock().await.clone();
+        let sent = if fresh {
+            None
+        } else {
+            self.session_id.lock().await.clone()
+        };
         if let Some(session) = &sent {
             request = request.header(SESSION_HEADER, session);
         }
         let response = request.send().await.map_err(|error| {
             UpstreamError::Transport(format!("HTTP request to \"{}\" failed: {error}", self.name))
         })?;
-        if let Some(session) = response
+        let session = response
             .headers()
             .get(SESSION_HEADER)
             .and_then(|value| value.to_str().ok())
-        {
-            *self.session_id.lock().await = Some(session.to_owned());
+            .map(str::to_owned);
+        if session.is_some() || (fresh && response.status().is_success()) {
+            *self.session_id.lock().await = session;
         }
         Ok((response, sent))
     }
@@ -305,7 +317,7 @@ impl StreamableHttpUpstream {
                     .map_err(|_| UpstreamError::Timeout)?,
             );
         }
-        let (response, sent) = tokio::time::timeout_at(deadline, self.post(body))
+        let (response, sent) = tokio::time::timeout_at(deadline, self.post(body, restarting))
             .await
             .map_err(|_| UpstreamError::Timeout)??;
         if response.status() == reqwest::StatusCode::NOT_FOUND
@@ -332,14 +344,12 @@ impl StreamableHttpUpstream {
         deadline: tokio::time::Instant,
     ) -> Result<(), UpstreamError> {
         let _gate = self.reinit.lock().await;
-        {
-            let mut session = self.session_id.lock().await;
-            if session.as_deref() != Some(stale) {
-                // Another call already started the new session.
-                return Ok(());
-            }
-            *session = None;
+        if self.session_id.lock().await.as_deref() != Some(stale) {
+            // Another call already started the new session.
+            return Ok(());
         }
+        // `stale` stays stored until the new id arrives: `initialize` is
+        // posted fresh, without it.
         tracing::info!(server = %self.name, "the MCP server forgot its session; starting a new one");
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let body = jsonrpc::request(id, "initialize", initialize_params());
@@ -417,12 +427,16 @@ impl Upstream for StreamableHttpUpstream {
             AbandonGuard::new(move || {
                 spawn_detached(async move {
                     if let Some(this) = this.upgrade() {
-                        let _ = this
-                            .notify(
+                        // Bounded: a hung server must not keep this task,
+                        // the upstream and a socket alive for good.
+                        let _ = tokio::time::timeout(
+                            CANCEL_NOTIFY_TIMEOUT,
+                            this.notify(
                                 "notifications/cancelled",
                                 cancelled_params(id, CANCELLED_REASON),
-                            )
-                            .await;
+                            ),
+                        )
+                        .await;
                     }
                 });
             })
@@ -452,7 +466,9 @@ impl Upstream for StreamableHttpUpstream {
     }
 
     async fn notify(&self, method: &str, params: Value) -> Result<(), UpstreamError> {
-        let (response, _) = self.post(&jsonrpc::notification(method, params)).await?;
+        let (response, _) = self
+            .post(&jsonrpc::notification(method, params), false)
+            .await?;
         if response.status().is_success() || response.status().as_u16() == 202 {
             return Ok(());
         }
@@ -704,12 +720,14 @@ impl Upstream for LegacySseUpstream {
                     };
                     this.pending.lock().await.remove(&id);
                     if !initialize && !this.closed.load(Ordering::SeqCst) {
-                        let _ = this
-                            .notify(
+                        let _ = tokio::time::timeout(
+                            CANCEL_NOTIFY_TIMEOUT,
+                            this.notify(
                                 "notifications/cancelled",
                                 cancelled_params(id, CANCELLED_REASON),
-                            )
-                            .await;
+                            ),
+                        )
+                        .await;
                     }
                 });
             })
@@ -1042,6 +1060,8 @@ mod tests {
     #[derive(Default)]
     struct Server {
         inits: std::sync::atomic::AtomicU32,
+        /// Never answer `initialize` while set.
+        hang_init: std::sync::atomic::AtomicBool,
         sessions: std::sync::Mutex<std::collections::HashSet<String>>,
         cancelled: std::sync::Mutex<Vec<Value>>,
     }
@@ -1054,6 +1074,9 @@ mod tests {
         use axum::response::IntoResponse;
         let method = message["method"].as_str().unwrap_or_default().to_owned();
         let id = message["id"].clone();
+        if method == "initialize" && server.hang_init.load(Ordering::SeqCst) {
+            return futures::future::pending().await;
+        }
         if method == "initialize" {
             let n = server.inits.fetch_add(1, Ordering::SeqCst) + 1;
             let session = format!("s{n}");
@@ -1186,6 +1209,35 @@ mod tests {
             assert!(result.is_ok(), "{result:?}");
         }
         assert_eq!(server.inits.load(Ordering::SeqCst), 3);
+        task.abort();
+    }
+
+    /// Regression (WP44 r1): a session restart cleared the stored id before
+    /// it sent `initialize`, so a call dropped in between (a Stop, the
+    /// deadline) left no id at all; later calls went out without one, were
+    /// answered 404 and, having sent no id, were never restarted.
+    #[tokio::test]
+    async fn a_session_restart_dropped_half_way_is_restarted_by_the_next_call() {
+        let (server, url, task) = http_server().await;
+        let upstream = connect(&url).await;
+        assert!(call(&*upstream, "echo").await.is_ok());
+
+        server.sessions.lock().unwrap().clear();
+        server.hang_init.store(true, Ordering::SeqCst);
+        let dropped = upstream
+            .request(
+                "tools/call",
+                serde_json::json!({"name": "echo", "arguments": {}}),
+                Duration::from_millis(300),
+            )
+            .await;
+        assert_eq!(dropped, Err(UpstreamError::Timeout));
+
+        server.hang_init.store(false, Ordering::SeqCst);
+        let result = call(&*upstream, "echo")
+            .await
+            .expect("the stale id is answered 404 and the session restarted");
+        assert_eq!(result["content"][0]["text"], "echo");
         task.abort();
     }
 

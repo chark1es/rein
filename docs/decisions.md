@@ -15188,14 +15188,19 @@ it was minted even while its agent kept using it.
 
 1. **A dead connection is replaced.** A transport reports `is_closed` once it can never answer (a
    stdio child's output ended, a legacy event stream ended). `ensure` drops a closed connection and
-   starts a new one at once; it was healthy until then, so no backoff applies to that first
-   restart. A tool call that fails because its connection closed (the child exited mid-call, a
+   starts a new one at once if that connection had proved itself: it answered a health ping or a
+   call, or stayed up 60 s. Only then is the failed-start count reset; a handshake alone does not
+   reset it. A connection that closes before it proves itself counts as a failed start, on the
+   health tick and in `ensure` alike, so a server that exits right after `initialize` backs off
+   and is given up on after five starts like one that never starts (ADR-125). A tool call that fails because its connection closed (the child exited mid-call, a
    write to it failed) marks the server failed (normal backoff), but only if that connection is
    still the current one; a server that answered with an error, or an HTTP error status, stays up. The health tick counts a closed
    connection, a transport error and a timed-out ping as unhealthy; a JSON-RPC error is still an
    answer, since some servers do not implement `ping`.
 2. **A forgotten HTTP session is started again.** A 404 to a request that carried an
-   `Mcp-Session-Id` clears the session, sends `initialize` and `notifications/initialized` again,
+   `Mcp-Session-Id` sends `initialize` without the id and `notifications/initialized` again (the
+   stale id stays stored until the new one arrives, so a restart dropped half way is answered 404
+   and started again by the next call),
    invalidates the cached tools, resources and prompts, and sends the request again once (the
    server never ran it, so this is safe for a tool call). Calls that hit the same stale session
    start one new session between them, and a call that starts meanwhile waits for it.
@@ -15204,17 +15209,22 @@ it was minted even while its agent kept using it.
    `notifications/cancelled` (never for `initialize`). An event-stream answer is read event by
    event and returns at the response for its id; named events other than `message` are skipped,
    and the content type is matched in any case.
-4. **A stdio server's tree is stopped as one.** On Unix the child leads a new process group, gets
+4. **A stdio server's tree is stopped as one.** Only processes in the tree are stopped: a
+   `docker run` CLI gets the SIGTERM and stops its container only if the container exits within
+   the grace; otherwise the CLI is killed and the container keeps running under `dockerd`. On Unix the child leads a new process group, gets
    a random `REIN_AGENT_LAUNCH` marker and is recorded in the agent ledger (the daemon installs it
    with `set_process_ledger`). A stop sends the group SIGTERM and SIGCONT, waits up to 2 s for the
    child without reaping it, then sends the group SIGKILL; a connection dropped without a stop
    kills the group. A daemon that starts after a crash ends recorded servers and their marked
    processes as it does agents. On Windows the child starts suspended inside a kill-on-close job
    object (without a console window), so a stop and the daemon's exit both end the whole tree. The
-   group stop happens outside the entry's state lock, so status reads never wait for it.
-5. **Built-in results fit a client.** A `rein__` tool result over 80 KiB loses its structured copy
-   first, then its text is cut on a UTF-8 boundary with a note that says to ask for less at a
-   time.
+   group stop happens outside the entry's state lock, so status reads never wait for it, and a
+   reload or shutdown stops its servers together, not one grace after another.
+5. **Built-in results fit a client.** Only text counts: a `rein__` tool result whose text and
+   structured copy pass 80 KiB loses its structured copy first, then its text is cut on a UTF-8
+   boundary with one note that says to ask for less at a time. Image, audio and blob blocks (a
+   device or browser screenshot) are never counted or cut: they have their own limits where they
+   are made, and a base64 image cut short is a corrupt file the model API refuses.
 6. **A working agent's token stays valid.** The 24-hour window slides: each authorized use and
    each turn delivered to the thread's session start it again. An unused token still lapses, an
    expired one is never revived, and revocation when the session ends is unchanged.
@@ -15223,8 +15233,9 @@ it was minted even while its agent kept using it.
 
 ### Consequences
 
-- A server that crashes on every call restarts once per call; a server that never starts still
-  stops being retried in the background after five failed starts (ADR-125).
+- A server that crashes on every call restarts once per call; a server that never starts, or
+  exits before it proves itself, stops being retried in the background after five failed starts
+  (ADR-125).
 - A token leaked while its agent is busy lives as long as it is used; it stays loopback-only and
   thread-bound.
 - A server that ignores SIGTERM takes up to 2 s longer to stop.
