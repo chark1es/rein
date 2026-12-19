@@ -31,8 +31,8 @@ use chrono::Utc;
 use futures::future::BoxFuture;
 use portable_pty::{PtySize, native_pty_system};
 use rein_protocol::{
-    DeviceInfo, HostId, ProtoError, ProtoErrorCode, TerminalId, TerminalInfo, TerminalShell,
-    ThreadId,
+    DeviceInfo, HostId, ProtoError, ProtoErrorCode, ResponseBody, TerminalId, TerminalInfo,
+    TerminalShell, ThreadId,
 };
 use rein_vt::{MAX_COLUMNS, MAX_ROWS, MIN_COLUMNS, MIN_ROWS};
 use tokio::sync::broadcast;
@@ -44,7 +44,6 @@ pub use session::{
     run_viewer,
 };
 
-use crate::server::Outbound;
 use session::{Session, lock};
 
 /// Everything the daemon needs to spawn one terminal.
@@ -81,6 +80,50 @@ pub struct Attached {
     pub viewer: Arc<Viewer>,
     /// Session the viewer belongs to.
     pub session: Arc<Session>,
+    /// Whether the snapshot is sent as binary parts after the reply.
+    pub parts: bool,
+}
+
+impl Attached {
+    /// The attach reply.
+    ///
+    /// Always report the captured sequence so the client can discard queued
+    /// output from an earlier viewer. Large snapshots follow in binary parts
+    /// for viewers that requested them (ADR-192).
+    pub(crate) fn response(&mut self) -> ResponseBody {
+        ResponseBody::TerminalAttached {
+            terminal: self.terminal.clone(),
+            snapshot: if self.parts {
+                String::new()
+            } else {
+                std::mem::take(&mut self.snapshot.ansi)
+            },
+            start_seq: self.snapshot.seq,
+            snapshot_follows: self.parts,
+        }
+    }
+
+    /// After queuing the reply, queue every promised part before accepting
+    /// another attach on this connection. A second attach closes this viewer
+    /// and may carry its own history inline, invisible to the first view.
+    pub(crate) async fn start(self, viewer_id: ViewerId) {
+        if self.parts
+            && !self
+                .viewer
+                .send_snapshot(self.session.stream_id(), &self.snapshot)
+                .await
+        {
+            self.session.remove_viewer_if(viewer_id, &self.viewer);
+            return;
+        }
+        tokio::spawn(run_viewer(
+            self.session,
+            viewer_id,
+            self.viewer,
+            self.output,
+            self.snapshot.seq,
+        ));
+    }
 }
 
 /// Terminal failures that map onto [`ProtoError`].
@@ -330,7 +373,7 @@ impl TerminalManager {
         &self,
         terminal_id: &TerminalId,
         viewer_id: ViewerId,
-        tx: tokio::sync::mpsc::Sender<Outbound>,
+        viewer: Viewer,
         cols: Option<u16>,
         rows: Option<u16>,
         reply_positions_v2: bool,
@@ -341,7 +384,7 @@ impl TerminalManager {
         let rows = clamp_rows(rows.unwrap_or(current.rows));
 
         let output = session.subscribe();
-        let viewer = Arc::new(Viewer::new(tx));
+        let viewer = Arc::new(viewer);
         session.add_viewer(
             viewer_id,
             cols,
@@ -349,16 +392,24 @@ impl TerminalManager {
             reply_positions_v2,
             Arc::clone(&viewer),
         );
-        let snapshot = session.snapshot();
-        // The snapshot replaces everything older, so the window starts empty.
-        viewer.reset_credit(snapshot.seq);
+        // The attach snapshot is never capped to one frame: inline it goes as
+        // JSON text, which the writer splits, and a viewer that takes parts
+        // gets it in binary parts.
+        let (terminal, captured) = session.capture_for_attach();
+        let snapshot = captured.render(rein_vt::MAX_SNAPSHOT_BYTES);
+        let parts = viewer.needs_parts(&snapshot);
+        if !parts {
+            // The snapshot replaces everything older, so the window starts empty.
+            viewer.reset_credit(snapshot.seq);
+        }
 
         Ok(Attached {
-            terminal: session.info(),
+            terminal,
             snapshot,
             output,
             viewer,
             session,
+            parts,
         })
     }
 

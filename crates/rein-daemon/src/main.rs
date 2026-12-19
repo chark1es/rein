@@ -43,6 +43,7 @@ async fn async_main(login_env_note: Option<String>) -> anyhow::Result<()> {
     // real process does this; tests never move a home folder.
     config.data_dir = rein_daemon::config::resolve_data_dir(explicit_data_dir.as_deref());
     init_tracing(&config.log_level);
+    rein_daemon::install_panic_hook();
     if let Some(note) = login_env_note {
         tracing::info!("{note}");
     }
