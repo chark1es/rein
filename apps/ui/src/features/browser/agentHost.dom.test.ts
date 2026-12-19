@@ -340,9 +340,7 @@ describe("hosting agents' tabs", () => {
     await settle();
     computer.answerLate(OPEN.callId);
     computer.call(OPEN);
-    await vi.waitFor(() =>
-      expect(computer.replies.at(-1)?.result).toMatchObject({ result: "ok" }),
-    );
+    await vi.waitFor(() => expect(computer.replies.at(-1)?.result).toMatchObject({ result: "ok" }));
     await settle();
     // The agent never got its id: no tab, no native page, no forward stays.
     expect(opened).toHaveLength(1);

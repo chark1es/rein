@@ -27,6 +27,7 @@
 
 import type { BrowserCallResult, BrowserOp } from "@/gen";
 import type { BrowserCall, ReinClient } from "@/lib/client/client";
+import { toProtoError } from "@/lib/client/errors";
 import {
   frontMachine,
   getClient,
@@ -34,7 +35,6 @@ import {
   onClientChange,
   setPanelTab,
 } from "@/lib/store/appStore";
-import { toProtoError } from "@/lib/client/errors";
 import type { MachineKey } from "@/lib/store/machines";
 import { onAgentSettingChange } from "./agentSetting";
 import { browserBridge, capture, closeTab, navigateTab, openTab, requestOf } from "./controller";
