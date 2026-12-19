@@ -37,6 +37,10 @@ const client = vi.hoisted(() => {
     /** Whether the computer refuses a watch instead. */
     rejects: false,
     tunnel: "available" as "available" | "turned_off",
+    /** Every Stop the list asked for. */
+    stops: [] as { thread_id: string | null | undefined; port: number | undefined }[],
+    /** Whether the computer refuses a Stop. */
+    stopFails: false,
   };
   const none = () => () => undefined;
   const fake = {
@@ -56,8 +60,14 @@ const client = vi.hoisted(() => {
     onSessionEnd: none,
     sendBinary: () => undefined,
     // A forwarded page keeps its thread's list watched (ADR-158).
-    request: (body: { request: { type: string; thread_id?: string | null } }) =>
-      state.rejects && body.request.type === "watch"
+    request: (body: { request: { type: string; thread_id?: string | null; port?: number } }) => {
+      if (body.request.type === "stop") {
+        state.stops.push({ thread_id: body.request.thread_id, port: body.request.port });
+        return state.stopFails
+          ? Promise.reject(new Error("the server could not be stopped"))
+          : Promise.resolve({ type: "ack" });
+      }
+      return state.rejects && body.request.type === "watch"
         ? Promise.reject(new Error("the computer could not list servers"))
         : state.answers && body.request.type === "watch" && body.request.thread_id
           ? Promise.resolve({
@@ -77,7 +87,8 @@ const client = vi.hoisted(() => {
                 tunnel: state.tunnel,
               },
             })
-          : new Promise(() => undefined),
+          : new Promise(() => undefined);
+    },
   };
   return Object.assign(state, { fake });
 });
@@ -196,6 +207,8 @@ beforeEach(() => {
   client.answers = false;
   client.rejects = false;
   client.tunnel = "available";
+  client.stops = [];
+  client.stopFails = false;
   browser.opened = [];
   shell.present = false;
   shell.next = 60000;
@@ -258,6 +271,34 @@ describe("ServersList", () => {
     expect(preview?.threadId).toBe("t1");
     expect(preview?.path).toBe("localhost:5173");
     expect(preview?.server).toEqual({ port: 5173, url: "http://localhost:5173/", via: "local" });
+  });
+
+  it("offers Stop only where the computer allows it, and asks it to stop that port", async () => {
+    const without = render(<ServersList threadId="t1" state={ready()} />);
+    expect(button(without, "Stop localhost:5173")).toBeUndefined();
+    const container = render(<ServersList threadId="t1" state={ready({ stoppable: true })} />);
+    const stop = button(container, "Stop localhost:5173");
+    expect(stop?.disabled).toBe(false);
+    await act(async () => {
+      stop?.click();
+    });
+    expect(client.stops).toEqual([{ thread_id: "t1", port: 5173 }]);
+    // The row stays until the computer reports the server gone.
+    expect(container.textContent).toContain("localhost:5173");
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("says why a Stop failed, and offers it even while the tunnel is off", async () => {
+    client.stopFails = true;
+    const container = render(
+      <ServersList threadId="t1" state={ready({ stoppable: true, tunnel: "turned_off" })} />,
+    );
+    await act(async () => {
+      button(container, "Stop localhost:5173")?.click();
+    });
+    await settle();
+    const words = errorWords(toProtoError(new Error("the server could not be stopped")));
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(words.message);
   });
 
   it("says why a server on another computer cannot open in a plain browser", () => {

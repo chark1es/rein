@@ -1065,6 +1065,16 @@ pub trait HarnessSession: Send {
         None
     }
 
+    /// The loopback TCP ports the harness itself serves on, where it knows
+    /// them: OpenCode's `opencode serve` port. The daemon never lists them as
+    /// a server the agent started, whichever process holds them, so a harness
+    /// started through a launcher (`opencode.cmd` → `cmd.exe` → `opencode`)
+    /// keeps its own server out of the thread's list, out of the idle
+    /// reaper's keep-alive and out of Stop's reach (ADR-203).
+    fn own_ports(&self) -> Vec<u16> {
+        Vec::new()
+    }
+
     /// The harness-native session id, once the harness reported it.
     ///
     /// Adapters that cannot report one keep the default (`None`); the daemon

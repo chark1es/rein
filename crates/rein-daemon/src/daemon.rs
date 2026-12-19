@@ -1731,6 +1731,11 @@ impl Daemon {
                     ),
                 );
                 service.start();
+                // The idle reaper keeps a session whose agent server listens
+                // (ADR-203).
+                self.manager.set_agent_servers(
+                    Arc::clone(&service) as Arc<dyn crate::threads::AgentServers>
+                );
                 service
             },
             browser_agent: Arc::clone(&self.browser_agent),

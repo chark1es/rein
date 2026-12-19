@@ -1,11 +1,12 @@
 /**
  * The Servers list in a thread's Preview tab (ADR-158): every port the
- * thread's agent or terminals listen on, with Open.
+ * thread's agent or terminals listen on, with Open, and Stop where the
+ * computer allows it (ADR-203).
  */
 
 import "./servers.css";
 
-import { ExternalLinkIcon } from "lucide-react";
+import { ExternalLinkIcon, SquareIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -56,10 +57,12 @@ function ServerRow({
   threadId,
   server,
   plan,
+  stoppable,
 }: {
   threadId: string;
   server: LocalServer;
   plan: OpenPlan;
+  stoppable: boolean;
 }) {
   const { t } = useTranslation("preview");
   const [busy, setBusy] = useState(false);
@@ -97,6 +100,23 @@ function ServerRow({
     }
   };
 
+  // The row leaves the list once the computer reports the server gone.
+  const stop = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await getClient().request({
+        type: "local_servers",
+        request: { type: "stop", thread_id: threadId, port: server.port },
+      });
+    } catch (caught) {
+      const words = errorWords(toProtoError(caught));
+      setError(words.hint ? `${words.message} ${words.hint}` : words.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   // A `localhost` link clicked in the thread opens its server here, at the
   // link's own page, when it may open (ADR-148): on mount, and on every
   // click while the list is already showing.
@@ -126,6 +146,19 @@ function ServerRow({
           </div>
         ) : null}
       </div>
+      {stoppable ? (
+        <Tip label={t("servers.stop")}>
+          <button
+            type="button"
+            className="q-ibtn q-srv-stop"
+            aria-label={t("servers.stopLabel", { server: label })}
+            disabled={busy}
+            onClick={() => void stop()}
+          >
+            <SquareIcon className="q-icon s12" strokeWidth={1.5} aria-hidden />
+          </button>
+        </Tip>
+      ) : null}
       {!phone && plan.kind !== "demo" && !blocked ? (
         <Tip label={t("servers.openInBrowser")}>
           <button
@@ -186,7 +219,13 @@ export function ServersList({ threadId, state }: { threadId: string; state: Serv
           ) : (
             <ul className="q-srv-list">
               {view.servers.map((server) => (
-                <ServerRow key={server.port} threadId={threadId} server={server} plan={plan} />
+                <ServerRow
+                  key={server.port}
+                  threadId={threadId}
+                  server={server}
+                  plan={plan}
+                  stoppable={view.stoppable === true}
+                />
               ))}
             </ul>
           )}
