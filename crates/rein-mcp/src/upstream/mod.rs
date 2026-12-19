@@ -327,6 +327,55 @@ pub trait Upstream: Send + Sync {
 
     /// Stops the transport. Idempotent.
     async fn shutdown(&self);
+
+    /// Whether the transport can never answer again: a stdio child that
+    /// exited, a legacy event stream that ended. The manager drops such a
+    /// connection and starts a new one instead of handing it out.
+    fn is_closed(&self) -> bool {
+        false
+    }
+}
+
+/// The `reason` a call dropped before its answer is cancelled with.
+pub(crate) const CANCELLED_REASON: &str = "cancelled";
+
+/// `notifications/cancelled` params for request `id`.
+pub(crate) fn cancelled_params(id: i64, reason: &str) -> Value {
+    json!({"requestId": id, "reason": reason})
+}
+
+/// Runs a cleanup when a request future is dropped before its answer: the
+/// caller stopped waiting (a Stop, the hub's tool deadline). A transport
+/// disarms it once the answer arrives. Without this, a cancelled call left
+/// its waiter in the pending map and the server kept working on it (t3code
+/// #37872).
+pub(crate) struct AbandonGuard(Option<Box<dyn FnOnce() + Send>>);
+
+impl AbandonGuard {
+    pub(crate) fn new(cleanup: impl FnOnce() + Send + 'static) -> Self {
+        Self(Some(Box::new(cleanup)))
+    }
+
+    /// The request finished; nothing to clean up.
+    pub(crate) fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AbandonGuard {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.0.take() {
+            cleanup();
+        }
+    }
+}
+
+/// Spawns `future` on the current runtime. A drop outside of one (the
+/// runtime is shutting down) has nothing left to tell.
+pub(crate) fn spawn_detached(future: impl std::future::Future<Output = ()> + Send + 'static) {
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn(future);
+    }
 }
 
 /// What a factory returns after a successful handshake and discovery.
@@ -552,6 +601,10 @@ impl Upstream for HeldUpstream {
 
     async fn shutdown(&self) {
         self.inner.shutdown().await;
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.is_closed()
     }
 }
 
@@ -1020,15 +1073,27 @@ impl UpstreamManager {
                 continue;
             }
             if let Some(upstream) = ready {
-                if tokio::time::timeout(
-                    self.limits.health_timeout,
-                    upstream.request("ping", json!({}), self.limits.health_timeout),
-                )
-                .await
-                .is_err()
-                {
-                    entry.mark_failure(self, "the health check failed").await;
-                    continue;
+                let healthy = !upstream.is_closed()
+                    && match tokio::time::timeout(
+                        self.limits.health_timeout,
+                        upstream.request("ping", json!({}), self.limits.health_timeout),
+                    )
+                    .await
+                    {
+                        Err(_) => false,
+                        // A dead child answers at once with a broken pipe;
+                        // a forgotten HTTP session with a 404.
+                        Ok(Err(error)) => {
+                            !is_connection_failure(&error) && error != UpstreamError::Timeout
+                        }
+                        // An RPC error is an answer: some servers do not
+                        // implement `ping`.
+                        Ok(Ok(_)) => true,
+                    };
+                if !healthy {
+                    entry
+                        .mark_failure_of(self, &upstream, "the health check failed")
+                        .await;
                 }
                 continue;
             }
@@ -1121,6 +1186,20 @@ impl Managed {
         let _gate = self.connect_gate.lock().await;
         let attempts = {
             let mut state = self.state.lock().await;
+            let closed = state.upstream.as_ref().is_some_and(|live| live.is_closed());
+            if closed {
+                // The server went away between uses (it crashed, was killed,
+                // or its stream ended): start a new one now. It was healthy
+                // until then, so no backoff applies to this first restart.
+                if let Some(dead) = state.upstream.take() {
+                    tokio::spawn(async move { dead.shutdown().await });
+                }
+                state.last_error = Some(format!("\"{}\" stopped; restarting it", self.name));
+                state.tools_loaded = false;
+                state.resources_loaded = false;
+                state.prompts_loaded = false;
+                tracing::info!(server = %self.name, "an MCP server stopped; restarting it");
+            }
             if let Some(upstream) = &state.upstream {
                 return Ok(Arc::clone(upstream));
             }
@@ -1230,6 +1309,28 @@ impl Managed {
         state.upstream.is_none() && state.attempts >= MAX_BACKGROUND_STARTS
     }
 
+    /// Takes `failed` out of service after a transport failure, unless it
+    /// was already replaced: a call that started on an old connection must
+    /// not stop the new one another caller just started.
+    async fn mark_failure_of(
+        &self,
+        manager: &UpstreamManager,
+        failed: &Arc<dyn Upstream>,
+        message: &str,
+    ) {
+        {
+            let state = self.state.lock().await;
+            let current = state
+                .upstream
+                .as_ref()
+                .is_some_and(|live| same_upstream(live, failed));
+            if !current {
+                return;
+            }
+        }
+        self.mark_failure(manager, message).await;
+    }
+
     async fn mark_failure(&self, manager: &UpstreamManager, message: &str) {
         let mut state = self.state.lock().await;
         if let Some(upstream) = state.upstream.take() {
@@ -1253,18 +1354,23 @@ impl Managed {
     }
 
     async fn stop(&self) {
-        let mut state = self.state.lock().await;
-        state.retired = true;
-        if let Some(upstream) = state.upstream.take() {
+        let upstream = {
+            let mut state = self.state.lock().await;
+            state.retired = true;
+            state.status = McpServerStatusKind::Stopped;
+            state.tools.clear();
+            state.resources.clear();
+            state.prompts.clear();
+            state.tools_loaded = false;
+            state.resources_loaded = false;
+            state.prompts_loaded = false;
+            state.upstream.take()
+        };
+        // Not under `state`: a stdio tree gets up to its stop grace to exit,
+        // and status reads must not wait for that.
+        if let Some(upstream) = upstream {
             upstream.shutdown().await;
         }
-        state.status = McpServerStatusKind::Stopped;
-        state.tools.clear();
-        state.resources.clear();
-        state.prompts.clear();
-        state.tools_loaded = false;
-        state.resources_loaded = false;
-        state.prompts_loaded = false;
     }
 
     async fn invalidate_tools(&self) {
@@ -1306,12 +1412,22 @@ impl Managed {
             json!({"name": tool, "arguments": arguments}),
         )?;
         let upstream = self.ensure(manager).await?;
+        // Dropping `call` (a Stop or the deadline) cancels it upstream.
         let call = upstream.request("tools/call", params, manager.limits.tool_timeout);
         let result = tokio::select! {
             _ = context.cancel.cancelled() => return Err(UpstreamError::Cancelled),
             result = tokio::time::timeout(manager.limits.tool_timeout, call) => {
                 match result {
-                    Ok(result) => result?,
+                    Ok(Ok(result)) => result,
+                    Ok(Err(error)) => {
+                        if is_connection_failure(&error) {
+                            // The connection is gone (a dead child, a broken
+                            // stream): the next use starts a new one.
+                            self.mark_failure_of(manager, &upstream, &error.to_string())
+                                .await;
+                        }
+                        return Err(error);
+                    }
                     Err(_) => return Err(UpstreamError::Timeout),
                 }
             }
@@ -1389,6 +1505,18 @@ impl Managed {
             .await?;
         parse_prompt_messages(&result).map_err(UpstreamError::Protocol)
     }
+}
+
+/// Whether `error` means the connection itself failed (as opposed to the
+/// server answering with an error or a call running long). Only these take
+/// a server out of service.
+fn is_connection_failure(error: &UpstreamError) -> bool {
+    matches!(error, UpstreamError::Transport(_))
+}
+
+/// Whether two handles are the same connection.
+fn same_upstream(left: &Arc<dyn Upstream>, right: &Arc<dyn Upstream>) -> bool {
+    std::ptr::addr_eq(Arc::as_ptr(left), Arc::as_ptr(right))
 }
 
 fn restart_delay(limits: &UpstreamLimits, attempts: u32) -> Duration {

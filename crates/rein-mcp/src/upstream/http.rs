@@ -9,8 +9,8 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -21,8 +21,8 @@ use tokio::sync::{Mutex, broadcast, oneshot};
 use tokio::task::JoinHandle;
 
 use super::{
-    ConnectedUpstream, MAX_MESSAGE_BYTES, Upstream, UpstreamError, UpstreamEvent, UpstreamLimits,
-    discover, initialize_params,
+    AbandonGuard, CANCELLED_REASON, ConnectedUpstream, MAX_MESSAGE_BYTES, Upstream, UpstreamError,
+    UpstreamEvent, UpstreamLimits, cancelled_params, discover, initialize_params, spawn_detached,
 };
 use crate::jsonrpc::{self, Incoming};
 use crate::types::ServerCapabilities;
@@ -52,6 +52,11 @@ pub struct SseEvent {
 #[derive(Default)]
 pub struct SseDecoder {
     buffer: String,
+    /// How much of `buffer` is already known to hold no event boundary. A
+    /// boundary is at most 4 bytes, so a search resumes 3 bytes before it:
+    /// a large event that arrives in small chunks is scanned once, not once
+    /// per chunk (t3code #38249).
+    scanned: usize,
 }
 
 impl SseDecoder {
@@ -59,12 +64,29 @@ impl SseDecoder {
     pub fn push(&mut self, chunk: &str) -> Vec<SseEvent> {
         self.buffer.push_str(chunk);
         let mut events = Vec::new();
-        while let Some((index, width)) = event_boundary(&self.buffer) {
-            let block = self.buffer[..index].to_owned();
-            self.buffer.drain(..index + width);
-            if let Some(event) = parse_block(&block) {
-                events.push(event);
+        let mut consumed = 0;
+        loop {
+            let from = floor_char_boundary(&self.buffer, self.scanned.saturating_sub(3));
+            let from = from.max(consumed);
+            match event_boundary(&self.buffer[from..]) {
+                Some((index, width)) => {
+                    let end = from + index;
+                    if let Some(event) = parse_block(&self.buffer[consumed..end]) {
+                        events.push(event);
+                    }
+                    consumed = end + width;
+                    self.scanned = consumed;
+                }
+                None => {
+                    self.scanned = self.buffer.len();
+                    break;
+                }
             }
+        }
+        if consumed > 0 {
+            // One shift per push, however many events it completed.
+            self.buffer.drain(..consumed);
+            self.scanned -= consumed;
         }
         events
     }
@@ -75,17 +97,31 @@ impl SseDecoder {
     }
 }
 
-fn event_boundary(buffer: &str) -> Option<(usize, usize)> {
-    let mut best: Option<(usize, usize)> = None;
-    for (needle, width) in [("\r\n\r\n", 4usize), ("\n\n", 2usize), ("\r\r", 2usize)] {
-        if let Some(index) = buffer.find(needle) {
-            best = Some(match best {
-                Some((current, _)) if current <= index => (current, best.unwrap().1),
-                _ => (index, width),
-            });
+/// The largest char boundary at or below `index`.
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// The first blank line in `text`: its offset and width. One pass over the
+/// bytes, so a search is linear in what it looks at.
+fn event_boundary(text: &str) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index + 1 < bytes.len() {
+        match (bytes[index], bytes[index + 1]) {
+            (b'\n', b'\n') => return Some((index, 2)),
+            (b'\r', b'\r') => return Some((index, 2)),
+            (b'\r', b'\n') if bytes.get(index + 2..index + 4) == Some(b"\r\n") => {
+                return Some((index, 4));
+            }
+            _ => index += 1,
         }
     }
-    best
+    None
 }
 
 fn parse_block(block: &str) -> Option<SseEvent> {
@@ -174,20 +210,57 @@ impl Utf8Stream {
 
 /// A streamable-HTTP connection.
 pub struct StreamableHttpUpstream {
+    /// This connection, for the best-effort cancel a dropped call sends.
+    this: Weak<Self>,
     name: String,
     url: String,
     headers: BTreeMap<String, String>,
     client: reqwest::Client,
     session_id: Mutex<Option<String>>,
+    /// Held while a session the server forgot is started again, so calls
+    /// that all saw the same 404 start one new session between them.
+    reinit: Mutex<()>,
     protocol_version: String,
     next_id: AtomicI64,
+    events: broadcast::Sender<UpstreamEvent>,
     server_info: std::sync::OnceLock<Option<String>>,
     capabilities: std::sync::OnceLock<ServerCapabilities>,
     instructions: std::sync::OnceLock<Option<String>>,
 }
 
+/// Why one HTTP round trip did not produce an answer.
+enum Attempt {
+    /// It failed for good.
+    Failed(UpstreamError),
+    /// The server answered HTTP 404 to a request that carried this session
+    /// id: it forgot the session (a restart, a deploy, an idle timeout).
+    SessionGone(String),
+}
+
+impl From<UpstreamError> for Attempt {
+    fn from(error: UpstreamError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl Attempt {
+    fn into_error(self) -> UpstreamError {
+        match self {
+            Self::Failed(error) => error,
+            Self::SessionGone(_) => UpstreamError::Transport(
+                "the upstream answered HTTP 404: it no longer knows this session".into(),
+            ),
+        }
+    }
+}
+
 impl StreamableHttpUpstream {
-    async fn post(&self, body: &Value) -> Result<reqwest::Response, UpstreamError> {
+    /// Posts one message. Returns the response and the session id it was
+    /// sent with.
+    async fn post(
+        &self,
+        body: &Value,
+    ) -> Result<(reqwest::Response, Option<String>), UpstreamError> {
         let mut request = self
             .client
             .post(&self.url)
@@ -198,7 +271,8 @@ impl StreamableHttpUpstream {
         for (key, value) in &self.headers {
             request = request.header(key, value);
         }
-        if let Some(session) = self.session_id.lock().await.as_ref() {
+        let sent = self.session_id.lock().await.clone();
+        if let Some(session) = &sent {
             request = request.header(SESSION_HEADER, session);
         }
         let response = request.send().await.map_err(|error| {
@@ -211,8 +285,104 @@ impl StreamableHttpUpstream {
         {
             *self.session_id.lock().await = Some(session.to_owned());
         }
-        Ok(response)
+        Ok((response, sent))
     }
+
+    /// One request and its answer, by `deadline`. Unless it is part of one,
+    /// it waits for a session restart in progress, so it is never sent in
+    /// the moment the old session is cleared and the new one not yet set.
+    async fn exchange(
+        &self,
+        body: &Value,
+        id: i64,
+        deadline: tokio::time::Instant,
+        restarting: bool,
+    ) -> Result<Value, Attempt> {
+        if !restarting {
+            drop(
+                tokio::time::timeout_at(deadline, self.reinit.lock())
+                    .await
+                    .map_err(|_| UpstreamError::Timeout)?,
+            );
+        }
+        let (response, sent) = tokio::time::timeout_at(deadline, self.post(body))
+            .await
+            .map_err(|_| UpstreamError::Timeout)??;
+        if response.status() == reqwest::StatusCode::NOT_FOUND
+            && let Some(sent) = sent
+        {
+            return Err(Attempt::SessionGone(sent));
+        }
+        // Returns at the response for `id`; dropping the rest of an event
+        // stream the server keeps open closes the connection.
+        Ok(
+            tokio::time::timeout_at(deadline, parse_http_response(response, id))
+                .await
+                .map_err(|_| UpstreamError::Timeout)??,
+        )
+    }
+
+    /// Starts a new session after the server forgot `stale` (MCP 2025-06-18:
+    /// a client that gets HTTP 404 for a request with a session id "MUST
+    /// start a new session by sending a new InitializeRequest without a
+    /// session ID").
+    async fn reinitialize(
+        &self,
+        stale: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), UpstreamError> {
+        let _gate = self.reinit.lock().await;
+        {
+            let mut session = self.session_id.lock().await;
+            if session.as_deref() != Some(stale) {
+                // Another call already started the new session.
+                return Ok(());
+            }
+            *session = None;
+        }
+        tracing::info!(server = %self.name, "the MCP server forgot its session; starting a new one");
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let body = jsonrpc::request(id, "initialize", initialize_params());
+        self.exchange(&body, id, deadline, true)
+            .await
+            .map_err(Attempt::into_error)?;
+        tokio::time::timeout_at(
+            deadline,
+            self.notify("notifications/initialized", Value::Null),
+        )
+        .await
+        .map_err(|_| UpstreamError::Timeout)??;
+        // The restarted server may offer other tools than the cached ones.
+        for event in [
+            UpstreamEvent::ToolsChanged {
+                server: self.name.clone(),
+            },
+            UpstreamEvent::ResourcesChanged {
+                server: self.name.clone(),
+            },
+            UpstreamEvent::PromptsChanged {
+                server: self.name.clone(),
+            },
+        ] {
+            let _ = self.events.send(event);
+        }
+        Ok(())
+    }
+}
+
+/// Whether a `Content-Type` names an event stream, in any letter case and
+/// with or without parameters.
+fn is_event_stream(content_type: &str) -> bool {
+    content_type
+        .split(';')
+        .next()
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
+/// Whether an SSE event carries a JSON-RPC message: the default event type
+/// or `message`. Other named events (`endpoint`, a server's own) are not.
+fn is_message_event(event: &SseEvent) -> bool {
+    event.event.as_deref().is_none_or(|name| name == "message")
 }
 
 #[async_trait]
@@ -237,16 +407,52 @@ impl Upstream for StreamableHttpUpstream {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, UpstreamError> {
+        let deadline = tokio::time::Instant::now() + timeout;
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let body = jsonrpc::request(id, method, params);
-        let response = tokio::time::timeout(timeout, self.post(&body))
-            .await
-            .map_err(|_| UpstreamError::Timeout)??;
-        parse_http_response(response, id, timeout).await
+        // A call dropped before its answer (a Stop, the hub's deadline) tells
+        // the server to stop working on it; `initialize` is never cancelled.
+        let guard = (method != "initialize").then(|| {
+            let this = self.this.clone();
+            AbandonGuard::new(move || {
+                spawn_detached(async move {
+                    if let Some(this) = this.upgrade() {
+                        let _ = this
+                            .notify(
+                                "notifications/cancelled",
+                                cancelled_params(id, CANCELLED_REASON),
+                            )
+                            .await;
+                    }
+                });
+            })
+        });
+        let restarting = method == "initialize";
+        let result = match self.exchange(&body, id, deadline, restarting).await {
+            // The server never ran a request it answered 404, so sending it
+            // again on the new session is safe, even for a tool call.
+            Err(Attempt::SessionGone(stale)) if method != "initialize" => {
+                match self.reinitialize(&stale, deadline).await {
+                    Ok(()) => self
+                        .exchange(&body, id, deadline, false)
+                        .await
+                        .map_err(Attempt::into_error),
+                    Err(error) => Err(error),
+                }
+            }
+            other => other.map_err(Attempt::into_error),
+        };
+        // A request that ran out of time is abandoned too: the guard fires.
+        if let Some(guard) = guard
+            && !matches!(result, Err(UpstreamError::Timeout))
+        {
+            guard.disarm();
+        }
+        result
     }
 
     async fn notify(&self, method: &str, params: Value) -> Result<(), UpstreamError> {
-        let response = self.post(&jsonrpc::notification(method, params)).await?;
+        let (response, _) = self.post(&jsonrpc::notification(method, params)).await?;
         if response.status().is_success() || response.status().as_u16() == 202 {
             return Ok(());
         }
@@ -274,11 +480,7 @@ impl Upstream for StreamableHttpUpstream {
     }
 }
 
-async fn parse_http_response(
-    response: reqwest::Response,
-    id: i64,
-    timeout: Duration,
-) -> Result<Value, UpstreamError> {
+async fn parse_http_response(response: reqwest::Response, id: i64) -> Result<Value, UpstreamError> {
     let status = response.status();
     if !status.is_success() {
         let body = read_body(response, 4 * 1024, true)
@@ -295,27 +497,10 @@ async fn parse_http_response(
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_owned();
-    if content_type.contains("text/event-stream") {
-        let text = tokio::time::timeout(timeout, read_body(response, MAX_MESSAGE_BYTES, false))
-            .await
-            .map_err(|_| UpstreamError::Timeout)??;
-        let mut decoder = SseDecoder::default();
-        for event in decoder.push(&text) {
-            let value: Value = match serde_json::from_str(&event.data) {
-                Ok(value) => value,
-                Err(_) => continue,
-            };
-            if let Some(outcome) = response_outcome(value, id) {
-                return outcome;
-            }
-        }
-        return Err(UpstreamError::Protocol(format!(
-            "the event stream ended without a response for request {id}"
-        )));
+    if is_event_stream(&content_type) {
+        return read_event_stream_response(response, id).await;
     }
-    let text = tokio::time::timeout(timeout, read_body(response, MAX_MESSAGE_BYTES, false))
-        .await
-        .map_err(|_| UpstreamError::Timeout)??;
+    let text = read_body(response, MAX_MESSAGE_BYTES, false).await?;
     let value: Value = serde_json::from_str(&text).map_err(|error| {
         UpstreamError::Protocol(format!("the upstream returned invalid JSON: {error}"))
     })?;
@@ -332,6 +517,43 @@ async fn parse_http_response(
     Err(UpstreamError::Protocol(format!(
         "the upstream returned no response for request {id}"
     )))
+}
+
+/// Reads a streamable-HTTP event stream event by event and returns as soon
+/// as the response for `id` arrives (t3code #37872). Closing the stream is
+/// only a SHOULD for the server; one that keeps it open after answering
+/// would otherwise hold every call until the tool deadline.
+async fn read_event_stream_response(
+    mut response: reqwest::Response,
+    id: i64,
+) -> Result<Value, UpstreamError> {
+    let mut chunks = SseChunks::default();
+    loop {
+        let chunk = response.chunk().await.map_err(|error| {
+            UpstreamError::Transport(format!("could not read the response body: {error}"))
+        })?;
+        let (events, ended) = match chunk {
+            Some(chunk) => (chunks.push(&chunk), false),
+            None => (chunks.finish(), true),
+        };
+        for event in events.into_iter().filter(is_message_event) {
+            let Ok(value) = serde_json::from_str::<Value>(&event.data) else {
+                continue;
+            };
+            if let Some(outcome) = response_outcome(value, id) {
+                return outcome;
+            }
+        }
+        if ended {
+            return Err(UpstreamError::Protocol(format!(
+                "the event stream ended without a response for request {id}"
+            )));
+        }
+        // An event that never ends would otherwise buffer without limit.
+        if chunks.decoder.pending().len() > MAX_MESSAGE_BYTES {
+            return Err(too_large(MAX_MESSAGE_BYTES));
+        }
+    }
 }
 
 fn response_outcome(value: Value, id: i64) -> Option<Result<Value, UpstreamError>> {
@@ -355,19 +577,22 @@ pub async fn connect_streamable(
     url: &str,
     headers: &BTreeMap<String, String>,
     limits: &UpstreamLimits,
-    _events: broadcast::Sender<UpstreamEvent>,
+    events: broadcast::Sender<UpstreamEvent>,
 ) -> Result<ConnectedUpstream, UpstreamError> {
     let client = reqwest::Client::builder().build().map_err(|error| {
         UpstreamError::Transport(format!("could not build an HTTP client: {error}"))
     })?;
-    let upstream = Arc::new(StreamableHttpUpstream {
+    let upstream = Arc::new_cyclic(|this| StreamableHttpUpstream {
+        this: this.clone(),
         name: name.to_owned(),
         url: url.to_owned(),
         headers: headers.clone(),
         client,
         session_id: Mutex::new(None),
+        reinit: Mutex::new(()),
         protocol_version: crate::LATEST_PROTOCOL_VERSION.to_owned(),
         next_id: AtomicI64::new(1),
+        events,
         server_info: std::sync::OnceLock::new(),
         capabilities: std::sync::OnceLock::new(),
         instructions: std::sync::OnceLock::new(),
@@ -401,13 +626,17 @@ type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, UpstreamErro
 
 /// A legacy HTTP+SSE connection.
 pub struct LegacySseUpstream {
+    /// This connection, for the best-effort cancel a dropped call sends.
+    this: Weak<Self>,
     name: String,
     post_url: String,
     headers: BTreeMap<String, String>,
     client: reqwest::Client,
     pending: Pending,
     next_id: AtomicI64,
-    closed: AtomicBool,
+    /// Set when the event stream ends or the connection is shut down: no
+    /// answer can arrive any more.
+    closed: Arc<AtomicBool>,
     reader: Mutex<Option<JoinHandle<()>>>,
     server_info: std::sync::OnceLock<Option<String>>,
     capabilities: std::sync::OnceLock<ServerCapabilities>,
@@ -463,21 +692,54 @@ impl Upstream for LegacySseUpstream {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (sender, receiver) = oneshot::channel();
         self.pending.lock().await.insert(id, sender);
+        // Dropped before its answer (a Stop, the hub's deadline, a timeout):
+        // the waiter leaves the pending map and the server is told to stop.
+        let guard = {
+            let this = self.this.clone();
+            let initialize = method == "initialize";
+            AbandonGuard::new(move || {
+                spawn_detached(async move {
+                    let Some(this) = this.upgrade() else {
+                        return;
+                    };
+                    this.pending.lock().await.remove(&id);
+                    if !initialize && !this.closed.load(Ordering::SeqCst) {
+                        let _ = this
+                            .notify(
+                                "notifications/cancelled",
+                                cancelled_params(id, CANCELLED_REASON),
+                            )
+                            .await;
+                    }
+                });
+            })
+        };
         if let Err(error) = self.post(&jsonrpc::request(id, method, params)).await {
+            guard.disarm();
             self.pending.lock().await.remove(&id);
             return Err(error);
         }
         match tokio::time::timeout(timeout, receiver).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(UpstreamError::Transport(format!(
-                "\"{}\" closed before answering",
-                self.name
-            ))),
+            Ok(Ok(result)) => {
+                guard.disarm();
+                result
+            }
+            Ok(Err(_)) => {
+                guard.disarm();
+                Err(UpstreamError::Transport(format!(
+                    "\"{}\" closed before answering",
+                    self.name
+                )))
+            }
             Err(_) => {
-                self.pending.lock().await.remove(&id);
+                drop(guard);
                 Err(UpstreamError::Timeout)
             }
         }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
     }
 
     async fn notify(&self, method: &str, params: Value) -> Result<(), UpstreamError> {
@@ -525,10 +787,12 @@ pub async fn connect_legacy_sse(
     }
 
     let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+    let closed = Arc::new(AtomicBool::new(false));
     let (endpoint_tx, endpoint_rx) = oneshot::channel();
     let reader = tokio::spawn(read_sse_stream(
         response,
         Arc::clone(&pending),
+        Arc::clone(&closed),
         url.to_owned(),
         name.to_owned(),
         events,
@@ -541,14 +805,15 @@ pub async fn connect_legacy_sse(
             UpstreamError::Protocol("the SSE stream closed before its endpoint event".into())
         })??;
 
-    let upstream = Arc::new(LegacySseUpstream {
+    let upstream = Arc::new_cyclic(|this| LegacySseUpstream {
+        this: this.clone(),
         name: name.to_owned(),
         post_url,
         headers: headers.clone(),
         client,
         pending,
         next_id: AtomicI64::new(1),
-        closed: AtomicBool::new(false),
+        closed,
         reader: Mutex::new(Some(reader)),
         server_info: std::sync::OnceLock::new(),
         capabilities: std::sync::OnceLock::new(),
@@ -648,6 +913,7 @@ fn too_large(max: usize) -> UpstreamError {
 async fn read_sse_stream(
     response: reqwest::Response,
     pending: Pending,
+    closed: Arc<AtomicBool>,
     base_url: String,
     name: String,
     events: broadcast::Sender<UpstreamEvent>,
@@ -692,7 +958,7 @@ async fn read_sse_stream(
                 }
                 _ => {}
             }
-            if event.event.as_deref() == Some("endpoint") || endpoint_tx.is_some() {
+            if !is_message_event(&event) || endpoint_tx.is_some() {
                 continue;
             }
             let Ok(value) = serde_json::from_str::<Value>(&event.data) else {
@@ -745,6 +1011,9 @@ async fn read_sse_stream(
             "the SSE stream closed before its endpoint event".into(),
         )));
     }
+    // No answer can arrive any more: the hub takes this connection out of
+    // service and starts a new one.
+    closed.store(true, Ordering::SeqCst);
     let mut pending = pending.lock().await;
     for (_, sender) in pending.drain() {
         let _ = sender.send(Err(UpstreamError::Transport(format!("\"{name}\" closed"))));
@@ -767,6 +1036,232 @@ fn resolve_endpoint(base_url: &str, endpoint: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A streamable-HTTP MCP server that forgets sessions on demand, keeps
+    /// an event stream open after answering, and never answers `hang`.
+    #[derive(Default)]
+    struct Server {
+        inits: std::sync::atomic::AtomicU32,
+        sessions: std::sync::Mutex<std::collections::HashSet<String>>,
+        cancelled: std::sync::Mutex<Vec<Value>>,
+    }
+
+    async fn serve_mcp(
+        axum::extract::State(server): axum::extract::State<Arc<Server>>,
+        headers: axum::http::HeaderMap,
+        axum::Json(message): axum::Json<Value>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let method = message["method"].as_str().unwrap_or_default().to_owned();
+        let id = message["id"].clone();
+        if method == "initialize" {
+            let n = server.inits.fetch_add(1, Ordering::SeqCst) + 1;
+            let session = format!("s{n}");
+            server.sessions.lock().unwrap().insert(session.clone());
+            let body = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {
+                "protocolVersion": crate::LATEST_PROTOCOL_VERSION,
+                "capabilities": {},
+                "serverInfo": {"name": "http-fixture"}
+            }});
+            return ([(SESSION_HEADER, session)], axum::Json(body)).into_response();
+        }
+        let known = headers
+            .get(SESSION_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|session| server.sessions.lock().unwrap().contains(session));
+        if !known {
+            return axum::http::StatusCode::NOT_FOUND.into_response();
+        }
+        if method == "notifications/cancelled" {
+            server
+                .cancelled
+                .lock()
+                .unwrap()
+                .push(message["params"]["requestId"].clone());
+        }
+        if method.starts_with("notifications/") {
+            return axum::http::StatusCode::ACCEPTED.into_response();
+        }
+        let reply = |text: &str| {
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {
+                "content": [{"type": "text", "text": text}]
+            }})
+        };
+        match message["params"]["name"].as_str() {
+            Some("open_stream") => {
+                // A named event that is not a message comes first, then the
+                // answer; the stream then stays open for good.
+                let events = format!(
+                    "event: progress\ndata: {}\n\nevent: message\ndata: {}\n\n",
+                    reply("not the answer"),
+                    reply("answered")
+                );
+                let stream = futures::stream::once(async move {
+                    Ok::<_, std::io::Error>(axum::body::Bytes::from(events))
+                })
+                .chain(futures::stream::pending());
+                (
+                    [(CONTENT_TYPE, "Text/Event-Stream; charset=utf-8")],
+                    axum::body::Body::from_stream(stream),
+                )
+                    .into_response()
+            }
+            Some("hang") => futures::future::pending().await,
+            _ => axum::Json(reply("echo")).into_response(),
+        }
+    }
+
+    async fn http_server() -> (Arc<Server>, String, tokio::task::JoinHandle<()>) {
+        let server = Arc::new(Server::default());
+        let app = axum::Router::new()
+            .route("/mcp", axum::routing::post(serve_mcp))
+            .with_state(Arc::clone(&server));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (server, url, task)
+    }
+
+    async fn connect(url: &str) -> Arc<dyn Upstream> {
+        let (events, _) = broadcast::channel(16);
+        connect_streamable(
+            "remote",
+            url,
+            &BTreeMap::new(),
+            &UpstreamLimits::default(),
+            events,
+        )
+        .await
+        .expect("connects")
+        .upstream
+    }
+
+    async fn call(upstream: &dyn Upstream, tool: &str) -> Result<Value, UpstreamError> {
+        upstream
+            .request(
+                "tools/call",
+                serde_json::json!({"name": tool, "arguments": {}}),
+                Duration::from_secs(30),
+            )
+            .await
+    }
+
+    /// Regression: an event-stream answer was read to the end of the stream
+    /// before it was parsed, so a server that answered and kept the stream
+    /// open (allowed by the spec) held every call until the 300 s deadline.
+    #[tokio::test]
+    async fn an_event_stream_left_open_returns_at_its_answer() {
+        let (_server, url, task) = http_server().await;
+        let upstream = connect(&url).await;
+        let result = tokio::time::timeout(Duration::from_secs(5), call(&*upstream, "open_stream"))
+            .await
+            .expect("returns as soon as the answer arrives")
+            .expect("answered");
+        assert_eq!(result["content"][0]["text"], "answered");
+        task.abort();
+    }
+
+    /// Regression: a server that forgot the session (a redeploy) answered
+    /// 404 to every call until the daemon restarted. The client now starts a
+    /// new session, as the spec requires, and sends the call again once.
+    #[tokio::test]
+    async fn a_forgotten_session_is_started_again_and_the_call_sent_again() {
+        let (server, url, task) = http_server().await;
+        let upstream = connect(&url).await;
+        assert!(call(&*upstream, "echo").await.is_ok());
+
+        server.sessions.lock().unwrap().clear();
+        let result = call(&*upstream, "echo").await.expect("retried on a new session");
+        assert_eq!(result["content"][0]["text"], "echo");
+        assert_eq!(server.inits.load(Ordering::SeqCst), 2);
+
+        // Several calls that all hit the same stale session start one.
+        server.sessions.lock().unwrap().clear();
+        let calls = (0..4).map(|_| call(&*upstream, "echo"));
+        for result in futures::future::join_all(calls).await {
+            assert!(result.is_ok(), "{result:?}");
+        }
+        assert_eq!(server.inits.load(Ordering::SeqCst), 3);
+        task.abort();
+    }
+
+    /// A call dropped before its answer (a Stop) tells the server.
+    #[tokio::test]
+    async fn a_dropped_call_is_cancelled_on_the_server() {
+        let (server, url, task) = http_server().await;
+        let upstream = connect(&url).await;
+        let hanging = {
+            let upstream = Arc::clone(&upstream);
+            tokio::spawn(async move { call(&*upstream, "hang").await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        hanging.abort();
+        let mut cancelled = Vec::new();
+        for _ in 0..100 {
+            cancelled = server.cancelled.lock().unwrap().clone();
+            if !cancelled.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(cancelled.len(), 1, "{cancelled:?}");
+        assert!(cancelled[0].is_i64());
+        task.abort();
+    }
+
+    #[test]
+    fn event_stream_content_types_match_in_any_case() {
+        assert!(is_event_stream("text/event-stream"));
+        assert!(is_event_stream("Text/Event-Stream; charset=utf-8"));
+        assert!(!is_event_stream("application/json"));
+        assert!(!is_event_stream("text/event-streamx"));
+    }
+
+    /// Regression (t3code #38249): every chunk rescanned the whole pending
+    /// buffer, so one large result in small chunks cost quadratic time and
+    /// held the reader (and every call behind it) for minutes.
+    #[test]
+    fn a_large_event_in_small_chunks_decodes_in_linear_time() {
+        let payload = "x".repeat(8 * 1024 * 1024);
+        let text = format!("event: message\ndata: {payload}\n\n");
+        let mut decoder = SseDecoder::default();
+        let started = std::time::Instant::now();
+        let mut events = Vec::new();
+        for chunk in text.as_bytes().chunks(1024) {
+            events.extend(decoder.push(std::str::from_utf8(chunk).unwrap()));
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data.len(), payload.len());
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "8 MiB in 1 KiB chunks took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_boundary_split_across_chunks_is_found() {
+        for boundary in ["\n\n", "\r\n\r\n", "\r\r"] {
+            let text = format!("data: one{boundary}data: two{boundary}");
+            for split in 0..=text.len() {
+                let mut decoder = SseDecoder::default();
+                let mut events = decoder.push(&text[..split]);
+                events.extend(decoder.push(&text[split..]));
+                let data: Vec<_> = events.into_iter().map(|event| event.data).collect();
+                assert_eq!(data, ["one", "two"], "{boundary:?} split at {split}");
+                assert_eq!(decoder.pending(), "");
+            }
+            // One byte at a time.
+            let mut decoder = SseDecoder::default();
+            let mut events = Vec::new();
+            for index in 0..text.len() {
+                events.extend(decoder.push(&text[index..index + 1]));
+            }
+            assert_eq!(events.len(), 2, "{boundary:?} byte by byte");
+        }
+    }
 
     #[tokio::test]
     async fn an_upstream_body_past_the_limit_is_refused_or_truncated() {

@@ -4,31 +4,83 @@
 //! per line, no framing header. The child gets the resolved environment and
 //! working directory, its stderr is drained (a full stderr pipe would deadlock
 //! a chatty server), and every outstanding request fails when the child exits
-//! so a caller never waits for a response that can no longer arrive.
+//! so a caller never waits for a response that can no longer arrive. A child
+//! that exited marks the connection closed, and the manager starts a new one.
+//!
+//! The server is often not the child itself: `npx` starts `node`, `uvx`
+//! starts `python`, `docker run` a container. So the child gets a tree of
+//! its own (ADR-224), and stopping the server ends the whole tree:
+//!
+//! - **Unix:** the child leads a new process group. A stop sends the group
+//!   SIGTERM (a `docker run` stops its container), waits up to
+//!   [`STOP_GRACE`] for the child, then sends SIGKILL to whatever is left.
+//!   The child also carries a random `REIN_AGENT_LAUNCH` marker and is
+//!   written in the daemon's agent ledger (ADR-202) when one is installed
+//!   ([`set_process_ledger`]), so a daemon that starts after a crash ends a
+//!   server the crashed one left running.
+//! - **Windows:** the child starts inside a job object that ends every
+//!   process in it when the job is closed: on a stop, or when the daemon
+//!   exits for any reason.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, broadcast, oneshot};
 use tokio::task::JoinHandle;
 
 use super::{
-    ConnectedUpstream, Upstream, UpstreamError, UpstreamEvent, UpstreamLimits, discover,
-    initialize_params,
+    AbandonGuard, CANCELLED_REASON, ConnectedUpstream, Upstream, UpstreamError, UpstreamEvent,
+    UpstreamLimits, cancelled_params, discover, initialize_params, spawn_detached,
 };
 use crate::jsonrpc::{self, Incoming};
 use crate::types::ServerCapabilities;
 
 type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, UpstreamError>>>>>;
+
+/// How long a stopped server's tree has to exit on SIGTERM before what is
+/// left of it is killed (Unix).
+pub const STOP_GRACE: Duration = Duration::from_secs(2);
+
+/// Where the daemon writes down each stdio server it starts, so the next
+/// daemon can end the ones a crash left running (ADR-202, ADR-224; Unix).
+/// The daemon's agent ledger implements it.
+pub trait ProcessLedger: Send + Sync {
+    /// Records `pid`, the leader of its own process group, launched with the
+    /// environment marker `marker`. Returns a key for
+    /// [`ProcessLedger::remove`], or `None` when nothing was recorded.
+    fn record(&self, pid: u32, marker: &str) -> Option<u64>;
+    /// Forgets a server once its tree has been ended.
+    fn remove(&self, key: u64);
+}
+
+static LEDGER: std::sync::OnceLock<Arc<dyn ProcessLedger>> = std::sync::OnceLock::new();
+
+/// Installs the process-wide ledger stdio servers are recorded in. Returns
+/// `false` when one was already installed (the first stays).
+pub fn set_process_ledger(ledger: Arc<dyn ProcessLedger>) -> bool {
+    LEDGER.set(ledger).is_ok()
+}
+
+/// One server's ledger entry: removed when it is dropped.
+struct LedgerEntry {
+    ledger: Arc<dyn ProcessLedger>,
+    key: u64,
+}
+
+impl Drop for LedgerEntry {
+    fn drop(&mut self) {
+        self.ledger.remove(self.key);
+    }
+}
 
 /// Spawns a stdio server, performs the MCP handshake and discovers its tools.
 pub async fn connect(
@@ -53,9 +105,53 @@ pub async fn connect(
     for (key, value) in env {
         process.env(key, value);
     }
-    let mut child = process.spawn().map_err(|error| {
-        UpstreamError::Transport(format!("could not start `{command}`: {error}"))
-    })?;
+    let start_error =
+        |error: std::io::Error| UpstreamError::Transport(format!("could not start `{command}`: {error}"));
+    #[cfg(unix)]
+    let marker = {
+        // A process group of its own, whose id is the child's pid.
+        process.process_group(0);
+        // Every process the server starts inherits the marker, so one that
+        // leaves the group can still be found after a crash (ADR-202).
+        let marker = format!("{:032x}", rand::random::<u128>());
+        process.env(rein_resources::launch::ENV, &marker);
+        marker
+    };
+    #[cfg(windows)]
+    let (mut child, job) = {
+        // No console window for each server the daemon starts.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        rein_resources::process_job::spawn_in_job(
+            true,
+            CREATE_NO_WINDOW,
+            &mut |flags| {
+                process.creation_flags(flags);
+                process.spawn()
+            },
+            &|child: &Child| Some((child.raw_handle()?, child.id()?)),
+            &mut |child: &mut Child| {
+                let _ = child.start_kill();
+            },
+        )
+        .map_err(start_error)?
+    };
+    #[cfg(not(windows))]
+    let mut child = process.spawn().map_err(start_error)?;
+    #[cfg(unix)]
+    let group = child
+        .id()
+        .and_then(|pid| libc::pid_t::try_from(pid).ok())
+        .filter(|pid| *pid > 1);
+    #[cfg(unix)]
+    let ledger = LEDGER.get().and_then(|ledger| {
+        let key = ledger.record(child.id()?, &marker)?;
+        Some(LedgerEntry {
+            ledger: Arc::clone(ledger),
+            key,
+        })
+    });
+    #[cfg(not(unix))]
+    let ledger: Option<LedgerEntry> = None;
 
     let stdin = child
         .stdin
@@ -68,10 +164,12 @@ pub async fn connect(
     let stderr = child.stderr.take();
 
     let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+    let closed = Arc::new(AtomicBool::new(false));
     let stdin = Arc::new(Mutex::new(stdin));
     let reader = tokio::spawn(read_stdout(
         stdout,
         Arc::clone(&pending),
+        Arc::clone(&closed),
         Arc::clone(&stdin),
         name.to_owned(),
         events,
@@ -83,13 +181,19 @@ pub async fn connect(
         tokio::spawn(read_stderr(stderr, name.to_owned(), held));
     }
 
-    let upstream = Arc::new(StdioUpstream {
+    let upstream = Arc::new_cyclic(|this| StdioUpstream {
+        this: this.clone(),
         name: name.to_owned(),
         child: Mutex::new(Some(child)),
+        #[cfg(unix)]
+        group,
+        #[cfg(windows)]
+        job,
+        ledger: std::sync::Mutex::new(ledger),
         stdin,
         pending,
         next_id: AtomicI64::new(1),
-        closed: AtomicBool::new(false),
+        closed,
         reader: Mutex::new(Some(reader)),
         server_info: std::sync::OnceLock::new(),
         capabilities: std::sync::OnceLock::new(),
@@ -124,12 +228,25 @@ pub async fn connect(
 
 /// A live child process.
 struct StdioUpstream {
+    /// This connection, for the best-effort cancel a dropped call sends.
+    this: Weak<Self>,
     name: String,
     child: Mutex<Option<Child>>,
+    /// The child's own process group (its pid), not reaped until the child
+    /// is: the id cannot name another group while this is set.
+    #[cfg(unix)]
+    group: Option<libc::pid_t>,
+    /// The job holding the child and everything it starts; closing it ends
+    /// them all.
+    #[cfg(windows)]
+    job: Option<rein_resources::process_job::Job>,
+    /// The ledger record, dropped once the tree is ended.
+    ledger: std::sync::Mutex<Option<LedgerEntry>>,
     stdin: Arc<Mutex<ChildStdin>>,
     pending: Pending,
     next_id: AtomicI64,
-    closed: AtomicBool,
+    /// Set when the child's stdout ends (it exited) or on shutdown.
+    closed: Arc<AtomicBool>,
     reader: Mutex<Option<JoinHandle<()>>>,
     server_info: std::sync::OnceLock<Option<String>>,
     capabilities: std::sync::OnceLock<ServerCapabilities>,
@@ -160,6 +277,95 @@ impl StdioUpstream {
             UpstreamError::Transport(format!("could not flush the child's stdin: {error}"))
         })
     }
+
+    /// Stops waiting for request `id` and, unless it was the handshake, asks
+    /// the server to stop working on it.
+    async fn cancel(&self, id: i64, reason: &str, notify: bool) {
+        self.pending.lock().await.remove(&id);
+        if notify && !self.closed.load(Ordering::SeqCst) {
+            let _ = self
+                .write_value(&jsonrpc::notification(
+                    "notifications/cancelled",
+                    cancelled_params(id, reason),
+                ))
+                .await;
+        }
+    }
+
+    /// Ends the child's whole tree and reaps the child.
+    async fn end_tree(&self, child: &mut Child) {
+        #[cfg(unix)]
+        if let Some(group) = self.group {
+            // SAFETY: killpg takes integer ids. The group is the child's own
+            // and the child is not reaped yet (an exited one stays a zombie
+            // until the wait below), so the id names no other group.
+            unsafe {
+                libc::killpg(group, libc::SIGTERM);
+                libc::killpg(group, libc::SIGCONT);
+            }
+            let deadline = tokio::time::Instant::now() + STOP_GRACE;
+            while !leader_exited(group) && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // SAFETY: as above; still not reaped.
+            unsafe {
+                libc::killpg(group, libc::SIGKILL);
+            }
+        }
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+
+    /// A guard that cancels request `id` if its caller stops waiting.
+    fn abandon_guard(&self, id: i64, notify: bool) -> AbandonGuard {
+        let this = self.this.clone();
+        AbandonGuard::new(move || {
+            spawn_detached(async move {
+                if let Some(this) = this.upgrade() {
+                    this.cancel(id, CANCELLED_REASON, notify).await;
+                }
+            });
+        })
+    }
+}
+
+impl Drop for StdioUpstream {
+    fn drop(&mut self) {
+        // Dropped without a shutdown: `kill_on_drop` reaches only the child,
+        // so the rest of its group is killed here, before it is reaped.
+        #[cfg(unix)]
+        if let (Some(group), Some(_)) = (self.group, self.child.get_mut().as_ref()) {
+            // SAFETY: the child is not reaped yet (see `end_tree`).
+            unsafe {
+                libc::killpg(group, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// Whether the child `pid` has exited, leaving it unreaped.
+#[cfg(unix)]
+fn leader_exited(pid: libc::pid_t) -> bool {
+    let Ok(id) = libc::id_t::try_from(pid) else {
+        return true;
+    };
+    // SAFETY: a zeroed siginfo_t is a valid out-parameter; WNOWAIT leaves the
+    // child waitable, WNOHANG returns at once.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let found = libc::waitid(
+            libc::P_PID,
+            id,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        );
+        // An error (no such child) also ends the wait.
+        found != 0 || info.si_pid() != 0
+    }
 }
 
 #[async_trait]
@@ -185,29 +391,31 @@ impl Upstream for StdioUpstream {
         timeout: Duration,
     ) -> Result<Value, UpstreamError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        // MCP: the handshake is never cancelled.
+        let notify = method != "initialize";
         let (sender, receiver) = oneshot::channel();
         self.pending.lock().await.insert(id, sender);
+        // Dropped before its answer (a Stop, the hub's deadline): the waiter
+        // leaves the pending map and the server is told to stop.
+        let guard = self.abandon_guard(id, notify);
         if let Err(error) = self
             .write_value(&jsonrpc::request(id, method, params))
             .await
         {
+            guard.disarm();
             self.pending.lock().await.remove(&id);
             return Err(error);
         }
-        match tokio::time::timeout(timeout, receiver).await {
+        let outcome = tokio::time::timeout(timeout, receiver).await;
+        guard.disarm();
+        match outcome {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(UpstreamError::Transport(format!(
                 "\"{}\" closed before answering",
                 self.name
             ))),
             Err(_) => {
-                self.pending.lock().await.remove(&id);
-                let _ = self
-                    .write_value(&jsonrpc::notification(
-                        "notifications/cancelled",
-                        json!({"requestId": id, "reason": "timeout"}),
-                    ))
-                    .await;
+                self.cancel(id, "timeout", notify).await;
                 Err(UpstreamError::Timeout)
             }
         }
@@ -224,10 +432,20 @@ impl Upstream for StdioUpstream {
             reader.abort();
         }
         if let Some(mut child) = self.child.lock().await.take() {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
+            self.end_tree(&mut child).await;
         }
+        // Forgotten only once its tree is gone.
+        drop(
+            self.ledger
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+        );
         fail_pending(&self.pending, "the server was stopped").await;
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
     }
 }
 
@@ -241,6 +459,7 @@ async fn fail_pending(pending: &Pending, reason: &str) {
 async fn read_stdout(
     stdout: tokio::process::ChildStdout,
     pending: Pending,
+    closed: Arc<AtomicBool>,
     stdin: Arc<Mutex<ChildStdin>>,
     name: String,
     events: broadcast::Sender<UpstreamEvent>,
@@ -309,6 +528,11 @@ async fn read_stdout(
             }
         }
     }
+    // The child is gone (or closed its stdout, which leaves it unusable):
+    // nothing written to it can be answered. The manager sees this and
+    // starts a new server instead of handing this one out.
+    closed.store(true, Ordering::SeqCst);
+    tracing::info!(server = %name, "an MCP server's output ended");
     fail_pending(&pending, &format!("\"{name}\" exited")).await;
 }
 
