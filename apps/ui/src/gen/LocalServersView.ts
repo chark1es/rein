@@ -23,4 +23,10 @@ discovery: LocalServerDiscovery,
 /**
  * Whether this connection may tunnel to them.
  */
-tunnel: TunnelAvailability, };
+tunnel: TunnelAvailability, 
+/**
+ * Whether this connection may stop them with
+ * [`LocalServersRequest::Stop`] (ADR-203): the daemon understands it and
+ * the device holds the `terminal` scope. An older daemon omits it.
+ */
+stoppable?: boolean, };

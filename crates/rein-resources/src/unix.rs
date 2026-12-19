@@ -739,7 +739,29 @@ impl Drop for Group {
     }
 }
 
+/// The pids in a `cgroup.procs` file, one per line.
+fn parse_pids(text: &str) -> Vec<u32> {
+    text.lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .filter(|pid| *pid > 0)
+        .collect()
+}
+
 impl Tree {
+    pub(super) fn group_members(&self) -> Vec<super::Member> {
+        match &self.group.path {
+            Some(path) => fs::read_to_string(path.join("cgroup.procs"))
+                .map(|text| {
+                    parse_pids(&text)
+                        .into_iter()
+                        .map(|pid| super::Member { pid, start: None })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            None => super::lock(&self.tracked).members(),
+        }
+    }
+
     /// Capture known descendants before a graceful hangup reparents them.
     /// Kernel groups already retain membership across reparenting.
     pub fn capture_descendants(&self) {
@@ -825,6 +847,114 @@ mod tests {
             .read_line(&mut line)
             .unwrap();
         (tree, child, line.trim().parse().unwrap())
+    }
+
+    /// Whether `pid` has finished exec-ing `program` (Linux; elsewhere the
+    /// caller polls for what it asserts instead). The new name is set before
+    /// the new stack is, and until then the environment reads back empty.
+    fn exec_done(pid: u32, program: &str) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            fs::read_to_string(format!("/proc/{pid}/comm"))
+                .is_ok_and(|comm| comm.trim_end() == program)
+                && fs::read(format!("/proc/{pid}/environ"))
+                    .is_ok_and(|environment| !environment.is_empty())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (pid, program);
+            false
+        }
+    }
+
+    #[test]
+    fn cgroup_procs_lists_one_pid_per_line() {
+        assert_eq!(parse_pids("12\n345\n\n0\nbad\n"), [12, 345]);
+        assert!(parse_pids("").is_empty());
+    }
+
+    #[test]
+    fn members_list_a_launch_s_processes_until_it_ends() {
+        let (tree, mut child, sleeper) = launch("members");
+        tree.capture_descendants();
+        let members = tree.members();
+        let pids: Vec<u32> = members.iter().map(|member| member.pid).collect();
+        assert!(pids.contains(&child.id()), "{members:?}");
+        assert!(pids.contains(&sleeper), "{members:?}");
+        // A sampled member carries the start time it was sampled with.
+        for member in &members {
+            if let Some(start) = member.start {
+                assert_eq!(crate::launch::start_time(member.pid), Some(start));
+            }
+        }
+        let by_leader = crate::members_by_leader(&[child.id(), u32::MAX]);
+        assert_eq!(by_leader.len(), 1);
+        assert!(
+            by_leader[&child.id()]
+                .iter()
+                .any(|member| member.pid == sleeper)
+        );
+        tree.end();
+        assert!(tree.members().is_empty());
+        assert!(crate::members_by_leader(&[child.id()]).is_empty());
+        let _ = child.wait();
+    }
+
+    /// `nohup … &` from a shell that exits at once: a cgroup still lists the
+    /// job, and a sampled launch finds it by its marker (ADR-203).
+    #[test]
+    fn a_job_that_left_the_tree_at_once_is_still_the_launch_s() {
+        let tree = Tree::prepare("members-detached").unwrap();
+        let marker = format!(
+            "members-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        );
+        tree.mark_launch(&marker);
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "sleep 8 >/dev/null 2>&1 & echo $!"])
+            .env(crate::launch::ENV, &marker)
+            .stdout(Stdio::piped());
+        tree.configure(&mut command).unwrap();
+        let mut child = command.spawn().unwrap();
+        tree.attach(child.id(), false).unwrap();
+        let leader = child.id();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let job: u32 = line.trim().parse().unwrap();
+        // The shell is gone, so the job was reparented.
+        let _ = child.wait();
+        let owned = || {
+            tree.members().iter().any(|member| member.pid == job)
+                || crate::marked_leader(job) == Some(leader)
+        };
+        // `$!` is known before the job has exec'd `sleep`, and until then its
+        // environment may not read back yet. The scan only asks about
+        // processes that listen, long after their exec, so wait for it: once
+        // the job runs `sleep`, it must be the launch's at once.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if exec_done(job, "sleep") {
+                assert!(owned(), "the detached job is not the launch's");
+                break;
+            }
+            if owned() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the detached job is not the launch's"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // A process that never carried the marker is nobody's.
+        assert_eq!(crate::marked_leader(std::process::id()), None);
+        tree.end();
     }
 
     #[cfg(target_os = "linux")]

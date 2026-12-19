@@ -258,6 +258,92 @@ pub fn shutdown() {
     }
 }
 
+/// One process in a launch's workload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Member {
+    pub pid: u32,
+    /// Its start time as the sampler saw it, in [`launch::start_time`]'s
+    /// unit, so a reader can tell a pid reused since the sample from the
+    /// process it was. `None` for a kernel group's member (a cgroup, a
+    /// Windows job), which the kernel drops the moment it exits.
+    pub start: Option<u64>,
+}
+
+/// The live launches whose leaders are `leaders`, each with the processes
+/// in its workload now (see [`Tree::members`]). A leader with no live launch
+/// is left out.
+pub fn members_by_leader(leaders: &[u32]) -> HashMap<u32, Vec<Member>> {
+    live_trees()
+        .into_iter()
+        .filter_map(|tree| {
+            let leader = tree.pid.load(Ordering::Acquire);
+            (leader != 0 && leaders.contains(&leader)).then(|| (leader, tree.members()))
+        })
+        .collect()
+}
+
+/// The leader of the live sampled launch whose environment marker `pid`
+/// carries (ADR-202): a job that left the launch's process tree before the
+/// sampler saw it, such as `npm run dev &` from a shell that exited at once.
+/// `None` when `pid` carries no live launch's marker, runs as another user,
+/// started before that launch's leader, or its environment cannot be read.
+/// Kernel groups (a cgroup, a Windows job) list such jobs in
+/// [`Tree::members`] already.
+pub fn marked_leader(pid: u32) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        let marked: Vec<(u32, String, u64)> = live_trees()
+            .into_iter()
+            .filter(|tree| tree.group.sampled())
+            .filter_map(|tree| {
+                let leader = tree.pid.load(Ordering::Acquire);
+                let tracked = lock(&tree.tracked);
+                let (marker, since) = tracked.marker()?;
+                (leader != 0).then(|| (leader, marker.to_owned(), since))
+            })
+            .collect();
+        let since = marked.iter().map(|(_, _, since)| *since).min()?;
+        let carried = launch::marker_of(pid, since)?;
+        let start = launch::start_time(pid)?;
+        marked
+            .into_iter()
+            .find(|(_, marker, since)| *marker == carried && start >= *since)
+            .map(|(leader, _, _)| leader)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Whether launches are tracked by sampling (macOS, or Linux without a
+/// delegated cgroup), so a job can leave a launch before it is seen and only
+/// [`marked_leader`] finds it.
+pub fn sampled() -> bool {
+    #[cfg(unix)]
+    {
+        matches!(DEVICE.get(), Some(Ok(device)) if device.group.sampled())
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Every launch that has started and not ended.
+fn live_trees() -> Vec<Arc<Tree>> {
+    let Some(Ok(device)) = DEVICE.get() else {
+        return Vec::new();
+    };
+    let live = lock(&device.live);
+    live.trees
+        .iter()
+        .filter_map(Weak::upgrade)
+        .filter(|tree| !tree.stopped.load(Ordering::Acquire))
+        .collect()
+}
+
 /// One launch. A guard must live until its leader is reaped.
 pub struct Tree {
     group: platform::Group,
@@ -355,6 +441,19 @@ impl Tree {
     #[cfg(unix)]
     pub fn mark_launch(&self, marker: &str) {
         lock(&self.tracked).mark(marker);
+    }
+
+    /// The processes in this launch's workload now, its leader included:
+    /// a cgroup's `cgroup.procs`, a Windows job's process list, or the
+    /// processes the sampler has seen in the tree. Kernel groups keep a
+    /// process that left the leader's tree (`setsid`, `nohup … &`); the
+    /// sampled set keeps one it saw before it was reparented. Empty once the
+    /// launch ended or when its group cannot be read.
+    pub fn members(&self) -> Vec<Member> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        self.group_members()
     }
 
     /// End the leaf promptly, even while a sampler has a reference.

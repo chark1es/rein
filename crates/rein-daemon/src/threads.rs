@@ -283,6 +283,17 @@ pub trait WorktreeHook: Send + Sync {
     async fn worktree_created(self: Arc<Self>, thread_id: &ThreadId, worktree: &Path);
 }
 
+/// Whether a thread's agent has a dev server listening (ADR-203). The idle
+/// reaper asks before it ends a session, since ending the session ends what
+/// its agent started, and the person may be previewing that page.
+#[async_trait::async_trait]
+pub(crate) trait AgentServers: Send + Sync {
+    /// Which of `threads` have a server their agent started listening now,
+    /// or `None` when that could not be read. Called outside every record
+    /// lock: answering reads each session's process.
+    async fn listening(&self, threads: &[ThreadId]) -> Option<HashSet<ThreadId>>;
+}
+
 /// What the auto-settle sweep needs to know about a thread's pull requests.
 #[async_trait::async_trait]
 pub trait LinkFactsSource: Send + Sync {
@@ -1150,7 +1161,7 @@ struct Inner {
     /// The harness process each live session runs as, with the session's
     /// generation, for the thread's dev-server list (ADR-158). An entry whose
     /// session has gone is dropped the next time it is read.
-    session_processes: std::sync::Mutex<HashMap<ThreadId, (u64, u32)>>,
+    session_processes: std::sync::Mutex<HashMap<ThreadId, (u64, SessionProcess)>>,
     /// Each subagent thread's parent, filled at restore and on every emit,
     /// so a thread family's root is found without locking another record
     /// (ADR-151: secret values are scoped to the family root).
@@ -1230,6 +1241,9 @@ struct Inner {
         std::sync::RwLock<Arc<crate::thread_lifecycle::ThreadLifecycleSettingsStore>>,
     /// Pull-request link facts for the sweep, installed once by the daemon.
     link_facts: std::sync::OnceLock<Arc<dyn LinkFactsSource>>,
+    /// Which threads' agents have a dev server listening, installed once by
+    /// the daemon; the idle reaper keeps those sessions (ADR-203).
+    agent_servers: std::sync::OnceLock<Arc<dyn AgentServers>>,
     /// Scheduled wake-ups, installed once by the daemon (ADR-078).
     wakeups: std::sync::OnceLock<Arc<dyn WakeupSource>>,
     /// How close each harness's account is to its limit, installed once by
@@ -1248,6 +1262,10 @@ struct Inner {
     /// manager's shutdown waits for them (bounded) so no agent process is
     /// left behind when the daemon stops (ADR-123).
     retiring_sessions: std::sync::Mutex<tokio::task::JoinSet<()>>,
+    /// The idle reaper's dev-server check, while one runs (ADR-203). It runs
+    /// off the tick, so a slow scan never holds up goals, waits or
+    /// settlement; one at a time.
+    reaper_check: std::sync::Mutex<Option<JoinHandle<()>>>,
     /// Threads whose wait the person ended with Stop, until the phone alert
     /// reads it.
     waits_stopped: std::sync::Mutex<HashSet<String>>,
@@ -1766,6 +1784,18 @@ const FORCE_STOP_GRACE: Duration = Duration::from_secs(3);
 /// How long a force stop that ended an agent's processes keeps turns off its
 /// session while the session's own exit handling takes it down.
 const FORCE_STOP_RELEASE_WAIT: Duration = Duration::from_secs(30);
+
+/// A live session's harness process and the ports it serves on itself, for
+/// the dev-server list (ADR-158, ADR-203).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionProcess {
+    /// The harness process's id.
+    pub pid: u32,
+    /// The loopback ports the harness reported as its own (OpenCode's
+    /// server): never a server the agent started, whichever process holds
+    /// them.
+    pub ports: Vec<u16>,
+}
 
 /// A live session's harness process (ADR-140).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3140,8 +3170,23 @@ const RETIRING_SESSION_WAIT: Duration = Duration::from_secs(10);
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SessionIdle {
     key: (u64, Option<TurnId>, DateTime<Utc>),
+    /// When the current stretch began: the first look, or the last time a
+    /// listening agent server kept the session (ADR-203).
     since: Instant,
+    /// When the session was first seen idle with this key; the ceiling
+    /// counts from here.
+    began: Instant,
+    /// Server checks in a row that could not be read.
+    failed_checks: u8,
 }
+
+/// The longest a listening agent server keeps an idle session (ADR-203): a
+/// server left running for a day is ended with its session.
+const AGENT_SERVER_CEILING: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Server checks in a row that may fail before an idle session is ended
+/// anyway (ADR-203): a scan that keeps failing must not keep it for a day.
+const MAX_FAILED_SERVER_CHECKS: u8 = 2;
 
 /// A session whose transport died between turns, detached from the slot for
 /// delivery but kept by its pump for the exit report.
@@ -5874,10 +5919,47 @@ impl ThreadRecord {
                 (now.saturating_duration_since(idle.since) >= timeout).then_some(generation)
             }
             Some(_) | None => {
-                self.session_idle = Some(SessionIdle { key, since: now });
+                self.session_idle = Some(SessionIdle {
+                    key,
+                    since: now,
+                    began: now,
+                    failed_checks: 0,
+                });
                 None
             }
         }
+    }
+
+    /// Whether the idle session has sat idle past [`AGENT_SERVER_CEILING`],
+    /// so a listening server no longer keeps it.
+    fn idle_past_ceiling(&self, now: Instant) -> bool {
+        self.session_idle
+            .as_ref()
+            .is_some_and(|idle| now.saturating_duration_since(idle.began) >= AGENT_SERVER_CEILING)
+    }
+
+    /// Keeps the idle session for another stretch after a server check:
+    /// always when an agent server listens, and for at most
+    /// [`MAX_FAILED_SERVER_CHECKS`] checks in a row that could not be read.
+    /// Returns whether it was kept.
+    fn keep_for_servers(&mut self, now: Instant, listening: Option<bool>) -> bool {
+        let Some(idle) = self.session_idle.as_mut() else {
+            return false;
+        };
+        let keep = match listening {
+            Some(listening) => {
+                idle.failed_checks = 0;
+                listening
+            }
+            None => {
+                idle.failed_checks = idle.failed_checks.saturating_add(1);
+                idle.failed_checks <= MAX_FAILED_SERVER_CHECKS
+            }
+        };
+        if keep {
+            idle.since = now;
+        }
+        keep
     }
 
     /// Detaches the idle session `generation` and marks it retiring: the
@@ -6883,12 +6965,14 @@ impl ThreadManager {
                 ),
             )),
             link_facts: std::sync::OnceLock::new(),
+            agent_servers: std::sync::OnceLock::new(),
             wakeups: std::sync::OnceLock::new(),
             limit_gauge: std::sync::OnceLock::new(),
             working_children: std::sync::Mutex::new(HashMap::new()),
             idle_session_timeout: std::sync::Mutex::new(Some(DEFAULT_IDLE_SESSION_TIMEOUT)),
             last_idle_check: std::sync::Mutex::new(None),
             retiring_sessions: std::sync::Mutex::new(tokio::task::JoinSet::new()),
+            reaper_check: std::sync::Mutex::new(None),
             waits_stopped: std::sync::Mutex::new(HashSet::new()),
             last_settlement_sweep: std::sync::Mutex::new(None),
             last_compaction: std::sync::Mutex::new(None),
@@ -7503,6 +7587,12 @@ impl ThreadManager {
     /// Names the source of pull-request link facts for the auto-settle sweep.
     pub fn set_link_facts_source(&self, source: Arc<dyn LinkFactsSource>) {
         let _ = self.inner.link_facts.set(source);
+    }
+
+    /// Installs the dev-server check the idle reaper asks before it ends a
+    /// session (ADR-203); later calls are ignored.
+    pub(crate) fn set_agent_servers(&self, servers: Arc<dyn AgentServers>) {
+        let _ = self.inner.agent_servers.set(servers);
     }
 
     /// Installs the scheduler's wake-ups; later calls are ignored.
@@ -8651,7 +8741,7 @@ impl ThreadManager {
 
     /// The harness process of every thread whose session is live, for the
     /// dev-server list (ADR-158).
-    pub async fn session_processes(&self) -> Vec<(ThreadId, u32)> {
+    pub async fn session_processes(&self) -> Vec<(ThreadId, SessionProcess)> {
         self.inner.session_processes().await
     }
 
@@ -16379,6 +16469,17 @@ impl ThreadManager {
         {
             handle.abort();
         }
+        // A dev-server check still running would only end idle sessions,
+        // which the shutdown ends anyway.
+        if let Some(handle) = self
+            .inner
+            .reaper_check
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
         // Idle sessions already being ended finish their own shutdown; the
         // daemon does not stop with an agent process still running.
         self.inner
@@ -17067,18 +17168,18 @@ impl Inner {
     /// or was replaced is dropped, so a recycled process id never names a
     /// thread. A record that is busy right now keeps its entry; the next read
     /// checks it.
-    async fn session_processes(&self) -> Vec<(ThreadId, u32)> {
-        let entries: Vec<(ThreadId, (u64, u32))> = self
+    async fn session_processes(&self) -> Vec<(ThreadId, SessionProcess)> {
+        let entries: Vec<(ThreadId, (u64, SessionProcess))> = self
             .session_processes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
-            .map(|(thread, entry)| (thread.clone(), *entry))
+            .map(|(thread, entry)| (thread.clone(), entry.clone()))
             .collect();
         let handles = self.threads.lock().await;
         let mut live = Vec::with_capacity(entries.len());
         let mut gone = Vec::new();
-        for (thread_id, (generation, pid)) in entries {
+        for (thread_id, (generation, process)) in entries {
             let Some(handle) = handles.get(thread_id.as_str()) else {
                 gone.push((thread_id, generation));
                 continue;
@@ -17096,7 +17197,7 @@ impl Inner {
             if current == Some(false) {
                 gone.push((thread_id, generation));
             } else {
-                live.push((thread_id, pid));
+                live.push((thread_id, process));
             }
         }
         drop(handles);
@@ -20437,6 +20538,7 @@ impl Inner {
             pid,
             identity: self.agent_killer().identify(pid),
         });
+        let own_ports = session.own_ports();
         let session: SharedSession = Arc::new(SessionAccess {
             steer_mode: session.steer_mode(),
             interrupt: session.interrupt_handle(),
@@ -20477,7 +20579,16 @@ impl Inner {
                 self.session_processes
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(thread_id.clone(), (generation, pid));
+                    .insert(
+                        thread_id.clone(),
+                        (
+                            generation,
+                            SessionProcess {
+                                pid,
+                                ports: own_ports.clone(),
+                            },
+                        ),
+                    );
             }
             record.native_memory = native_memory.take();
             // A new session that names a catalogue replaces the last one; a
@@ -26316,7 +26427,14 @@ impl Inner {
     /// after the detach finds no session and starts one that resumes the
     /// conversation; a Send that got the lock first made the session busy,
     /// and it is kept. Looks at most every [`IDLE_SESSION_CHECK_INTERVAL`].
-    async fn reap_idle_sessions(&self, handles: &[ThreadHandle]) {
+    ///
+    /// Ending a session ends what its agent started, so a session whose
+    /// agent has a dev server listening is kept for another stretch, up to
+    /// [`AGENT_SERVER_CEILING`] (ADR-203). That is asked once per look for
+    /// every session due, outside every record lock and off the tick (one
+    /// check at a time), and each answer is used only if the session is
+    /// still idle in the same way afterwards.
+    async fn reap_idle_sessions(self: &Arc<Self>, handles: &[ThreadHandle]) {
         let Some(timeout) = self.idle_session_timeout() else {
             return;
         };
@@ -26333,6 +26451,11 @@ impl Inner {
             }
             *last = Some(now);
         }
+        // While a check runs, sessions it would cover are left for the next
+        // look rather than retired without one.
+        let checked = self.agent_servers.get().cloned();
+        let servers = checked.clone().filter(|_| !self.reaper_check_running());
+        let mut due: Vec<(ThreadHandle, ThreadId, u64)> = Vec::new();
         for handle in handles {
             if self.closed.load(Ordering::Relaxed) {
                 return;
@@ -26340,12 +26463,95 @@ impl Inner {
             let retired = {
                 let mut record = handle.lock().await;
                 let working = self.working_children_of(&record.meta.thread_id);
-                record
-                    .observe_idle(working, now, timeout)
-                    .and_then(|generation| record.retire_idle_session(generation))
-                    .map(|retired| (record.meta.thread_id.clone(), retired))
+                match record.observe_idle(working, now, timeout) {
+                    Some(generation) if checked.is_some() && !record.idle_past_ceiling(now) => {
+                        if servers.is_some() {
+                            due.push((
+                                Arc::clone(handle),
+                                record.meta.thread_id.clone(),
+                                generation,
+                            ));
+                        }
+                        None
+                    }
+                    Some(generation) => record
+                        .retire_idle_session(generation)
+                        .map(|retired| (record.meta.thread_id.clone(), retired)),
+                    None => None,
+                }
             };
             if let Some((thread_id, (session, done))) = retired {
+                tracing::info!(thread = %thread_id, "ended an idle agent session; the next message resumes it");
+                self.retire_in_background(thread_id, session, done);
+            }
+        }
+        let Some(servers) = servers.filter(|_| !due.is_empty()) else {
+            return;
+        };
+        let inner = Arc::clone(self);
+        let task = tokio::spawn(async move {
+            inner.check_idle_servers(servers, due, now, timeout).await;
+        });
+        *self
+            .reaper_check
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(task);
+    }
+
+    /// Waits for the idle reaper's dev-server check, if one runs (tests).
+    #[cfg(test)]
+    async fn finish_reaper_check(&self) {
+        let task = self
+            .reaper_check
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(task) = task {
+            let _ = task.await;
+        }
+    }
+
+    /// Whether the idle reaper's dev-server check is still running.
+    fn reaper_check_running(&self) -> bool {
+        self.reaper_check
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+    }
+
+    /// Asks which `due` sessions' agents have a server listening, then keeps
+    /// or retires each one still idle in the same way (ADR-203).
+    async fn check_idle_servers(
+        &self,
+        servers: Arc<dyn AgentServers>,
+        due: Vec<(ThreadHandle, ThreadId, u64)>,
+        now: Instant,
+        timeout: Duration,
+    ) {
+        let threads: Vec<ThreadId> = due.iter().map(|(_, thread, _)| thread.clone()).collect();
+        let listening = servers.listening(&threads).await;
+        for (handle, thread_id, generation) in due {
+            if self.closed.load(Ordering::Relaxed) {
+                return;
+            }
+            let retired = {
+                let mut record = handle.lock().await;
+                let working = self.working_children_of(&thread_id);
+                // Anything the session did meanwhile started a new stretch.
+                if record.observe_idle(working, now, timeout) != Some(generation) {
+                    continue;
+                }
+                let answer = listening
+                    .as_ref()
+                    .map(|listening| listening.contains(&thread_id));
+                if record.keep_for_servers(now, answer) {
+                    tracing::debug!(thread = %thread_id, listening = ?answer, "kept an idle agent session: a server its agent started may still be in use");
+                    continue;
+                }
+                record.retire_idle_session(generation)
+            };
+            if let Some((session, done)) = retired {
                 tracing::info!(thread = %thread_id, "ended an idle agent session; the next message resumes it");
                 self.retire_in_background(thread_id, session, done);
             }
@@ -41844,6 +42050,197 @@ mod tests {
         manager.settle_thread(&thread_id).await.expect("settle");
         assert!(session_is_live(&manager, &thread_id).await);
         assert_eq!(shutdowns.get(), 0);
+    }
+
+    /// A dev-server check that answers what a test sets, and notes whether
+    /// it was asked while the thread's record lock was free.
+    #[derive(Default)]
+    struct FixedAgentServers {
+        answer: std::sync::Mutex<Option<HashSet<ThreadId>>>,
+        asked: AtomicUsize,
+        watched: std::sync::Mutex<Option<ThreadHandle>>,
+        asked_under_lock: AtomicBool,
+        /// While set, an answer waits until the test notifies it.
+        gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+    }
+
+    impl FixedAgentServers {
+        fn answer(&self, answer: Option<&[&ThreadId]>) {
+            *self.answer.lock().unwrap() =
+                answer.map(|threads| threads.iter().map(|thread| (*thread).clone()).collect());
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AgentServers for FixedAgentServers {
+        async fn listening(&self, _threads: &[ThreadId]) -> Option<HashSet<ThreadId>> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let gate = self.gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            if let Some(handle) = self.watched.lock().unwrap().as_ref()
+                && handle.try_lock().is_err()
+            {
+                self.asked_under_lock.store(true, Ordering::SeqCst);
+            }
+            self.answer.lock().unwrap().clone()
+        }
+    }
+
+    /// One tick, then the dev-server check it started, if any.
+    async fn reap(manager: &ThreadManager) {
+        manager.inner.tick().await;
+        manager.inner.finish_reaper_check().await;
+    }
+
+    async fn with_agent_servers(
+        manager: &ThreadManager,
+        thread_id: &ThreadId,
+    ) -> Arc<FixedAgentServers> {
+        let servers = Arc::new(FixedAgentServers::default());
+        *servers.watched.lock().unwrap() =
+            Some(manager.inner.handle(thread_id).await.expect("handle"));
+        manager.set_agent_servers(Arc::clone(&servers) as Arc<dyn AgentServers>);
+        servers
+    }
+
+    #[tokio::test]
+    async fn a_listening_agent_server_keeps_an_idle_session_until_it_stops() {
+        let (harness, shutdowns) = FakeHarness::new()
+            .with_resumable_sessions()
+            .with_shutdown_count();
+        let (manager, clock, thread_id, _workspace) = idle_session_manager(harness).await;
+        let servers = with_agent_servers(&manager, &thread_id).await;
+        servers.answer(Some(&[&thread_id]));
+        reap(&manager).await;
+        clock.advance(chrono::Duration::minutes(9));
+        reap(&manager).await;
+        assert_eq!(
+            servers.asked.load(Ordering::SeqCst),
+            0,
+            "nothing is asked before the timeout"
+        );
+        clock.advance(chrono::Duration::minutes(2));
+        reap(&manager).await;
+        assert!(
+            session_is_live(&manager, &thread_id).await,
+            "a session whose agent server listens is kept"
+        );
+        assert_eq!(servers.asked.load(Ordering::SeqCst), 1);
+        assert!(
+            !servers.asked_under_lock.load(Ordering::SeqCst),
+            "the check runs outside the record lock"
+        );
+        // The kept session starts a whole new stretch.
+        clock.advance(chrono::Duration::minutes(9));
+        reap(&manager).await;
+        assert_eq!(servers.asked.load(Ordering::SeqCst), 1);
+        assert!(session_is_live(&manager, &thread_id).await);
+        // The server stopped: the next look past the timeout ends it.
+        servers.answer(Some(&[]));
+        clock.advance(chrono::Duration::minutes(2));
+        reap(&manager).await;
+        assert!(!session_is_live(&manager, &thread_id).await);
+        shutdowns.wait_for(1).await;
+    }
+
+    #[tokio::test]
+    async fn a_listening_agent_server_keeps_an_idle_session_for_a_day_at_most() {
+        let (harness, shutdowns) = FakeHarness::new()
+            .with_resumable_sessions()
+            .with_shutdown_count();
+        let (manager, clock, thread_id, _workspace) = idle_session_manager(harness).await;
+        let servers = with_agent_servers(&manager, &thread_id).await;
+        servers.answer(Some(&[&thread_id]));
+        reap(&manager).await;
+        clock.advance(chrono::Duration::minutes(11));
+        reap(&manager).await;
+        assert!(session_is_live(&manager, &thread_id).await);
+        clock.advance(chrono::Duration::hours(24));
+        reap(&manager).await;
+        assert!(
+            !session_is_live(&manager, &thread_id).await,
+            "past the ceiling the server no longer keeps it"
+        );
+        shutdowns.wait_for(1).await;
+        assert_eq!(
+            servers.asked.load(Ordering::SeqCst),
+            1,
+            "past the ceiling nothing is asked"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_check_that_keeps_failing_keeps_an_idle_session_only_briefly() {
+        let (harness, shutdowns) = FakeHarness::new()
+            .with_resumable_sessions()
+            .with_shutdown_count();
+        let (manager, clock, thread_id, _workspace) = idle_session_manager(harness).await;
+        let servers = with_agent_servers(&manager, &thread_id).await;
+        servers.answer(None);
+        reap(&manager).await;
+        for _ in 0..MAX_FAILED_SERVER_CHECKS {
+            clock.advance(chrono::Duration::minutes(11));
+            reap(&manager).await;
+            assert!(session_is_live(&manager, &thread_id).await);
+        }
+        clock.advance(chrono::Duration::minutes(11));
+        reap(&manager).await;
+        assert!(!session_is_live(&manager, &thread_id).await);
+        shutdowns.wait_for(1).await;
+    }
+
+    #[tokio::test]
+    async fn a_slow_server_check_never_holds_up_the_tick() {
+        let (harness, shutdowns) = FakeHarness::new()
+            .with_resumable_sessions()
+            .with_shutdown_count();
+        let (manager, clock, thread_id, _workspace) = idle_session_manager(harness).await;
+        let servers = with_agent_servers(&manager, &thread_id).await;
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *servers.gate.lock().unwrap() = Some(Arc::clone(&gate));
+        servers.answer(Some(&[]));
+        manager.inner.tick().await;
+        clock.advance(chrono::Duration::minutes(11));
+        // The check hangs, yet the tick returns.
+        tokio::time::timeout(Duration::from_secs(5), manager.inner.tick())
+            .await
+            .expect("the tick did not wait for the server check");
+        // The spawned check runs once this task yields; wait until it has
+        // asked and hangs at the gate.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while servers.asked.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the server check never started");
+        assert!(manager.inner.reaper_check_running());
+        assert!(session_is_live(&manager, &thread_id).await);
+        // Another look while it runs asks nothing more and ends nothing.
+        clock.advance(chrono::Duration::seconds(10));
+        manager.inner.tick().await;
+        assert_eq!(servers.asked.load(Ordering::SeqCst), 1);
+        assert!(session_is_live(&manager, &thread_id).await);
+        // Its answer (nothing listens) then ends the session.
+        gate.notify_one();
+        manager.inner.finish_reaper_check().await;
+        assert!(!session_is_live(&manager, &thread_id).await);
+        shutdowns.wait_for(1).await;
+    }
+
+    #[tokio::test]
+    async fn settling_ends_a_session_even_while_its_agent_server_listens() {
+        let (harness, shutdowns) = FakeHarness::new()
+            .with_resumable_sessions()
+            .with_shutdown_count();
+        let (manager, _clock, thread_id, _workspace) = idle_session_manager(harness).await;
+        let servers = with_agent_servers(&manager, &thread_id).await;
+        servers.answer(Some(&[&thread_id]));
+        manager.settle_thread(&thread_id).await.expect("settle");
+        assert!(!session_is_live(&manager, &thread_id).await);
+        shutdowns.wait_for(1).await;
     }
 
     #[tokio::test]
