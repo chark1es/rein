@@ -1173,7 +1173,9 @@ mod tests {
         assert!(call(&*upstream, "echo").await.is_ok());
 
         server.sessions.lock().unwrap().clear();
-        let result = call(&*upstream, "echo").await.expect("retried on a new session");
+        let result = call(&*upstream, "echo")
+            .await
+            .expect("retried on a new session");
         assert_eq!(result["content"][0]["text"], "echo");
         assert_eq!(server.inits.load(Ordering::SeqCst), 2);
 

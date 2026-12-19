@@ -1311,28 +1311,22 @@ impl Managed {
 
     /// Takes `failed` out of service after a transport failure, unless it
     /// was already replaced: a call that started on an old connection must
-    /// not stop the new one another caller just started.
+    /// not stop the new one another caller just started. Checked under the
+    /// same lock that takes it out.
     async fn mark_failure_of(
         &self,
         manager: &UpstreamManager,
         failed: &Arc<dyn Upstream>,
         message: &str,
     ) {
-        {
-            let state = self.state.lock().await;
-            let current = state
-                .upstream
-                .as_ref()
-                .is_some_and(|live| same_upstream(live, failed));
-            if !current {
-                return;
-            }
-        }
-        self.mark_failure(manager, message).await;
-    }
-
-    async fn mark_failure(&self, manager: &UpstreamManager, message: &str) {
         let mut state = self.state.lock().await;
+        if !state
+            .upstream
+            .as_ref()
+            .is_some_and(|live| same_upstream(live, failed))
+        {
+            return;
+        }
         if let Some(upstream) = state.upstream.take() {
             tokio::spawn(async move { upstream.shutdown().await });
         }
@@ -1420,9 +1414,10 @@ impl Managed {
                 match result {
                     Ok(Ok(result)) => result,
                     Ok(Err(error)) => {
-                        if is_connection_failure(&error) {
+                        if upstream.is_closed() {
                             // The connection is gone (a dead child, a broken
-                            // stream): the next use starts a new one.
+                            // stream): the next use starts a new one. A
+                            // server that answered with an error stays up.
                             self.mark_failure_of(manager, &upstream, &error.to_string())
                                 .await;
                         }
@@ -1507,9 +1502,9 @@ impl Managed {
     }
 }
 
-/// Whether `error` means the connection itself failed (as opposed to the
-/// server answering with an error or a call running long). Only these take
-/// a server out of service.
+/// Whether a ping's `error` means the connection itself failed (as opposed
+/// to the server answering with an error): the health check then takes the
+/// server out of service.
 fn is_connection_failure(error: &UpstreamError) -> bool {
     matches!(error, UpstreamError::Transport(_))
 }

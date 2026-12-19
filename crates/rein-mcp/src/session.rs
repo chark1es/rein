@@ -483,7 +483,10 @@ mod tests {
         }
         // 800 ms after the mint, twice the window; now left idle.
         std::thread::sleep(Duration::from_millis(600));
-        assert!(registry.authorize(&issued.token).is_none(), "an idle one lapses");
+        assert!(
+            registry.authorize(&issued.token).is_none(),
+            "an idle one lapses"
+        );
     }
 
     #[test]
@@ -499,7 +502,10 @@ mod tests {
         assert_eq!(registry.touch_thread(&ThreadId::new("th_1")), 1);
         std::thread::sleep(Duration::from_millis(300));
         assert!(registry.authorize(&issued.token).is_some(), "touched");
-        assert!(registry.authorize(&other.token).is_none(), "another thread's");
+        assert!(
+            registry.authorize(&other.token).is_none(),
+            "another thread's"
+        );
 
         // Touching never brings an expired token back.
         std::thread::sleep(Duration::from_millis(700));

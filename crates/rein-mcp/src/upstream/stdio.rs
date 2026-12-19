@@ -71,6 +71,7 @@ pub fn set_process_ledger(ledger: Arc<dyn ProcessLedger>) -> bool {
 }
 
 /// One server's ledger entry: removed when it is dropped.
+#[cfg_attr(not(unix), allow(dead_code))]
 struct LedgerEntry {
     ledger: Arc<dyn ProcessLedger>,
     key: u64,
@@ -105,8 +106,9 @@ pub async fn connect(
     for (key, value) in env {
         process.env(key, value);
     }
-    let start_error =
-        |error: std::io::Error| UpstreamError::Transport(format!("could not start `{command}`: {error}"));
+    let start_error = |error: std::io::Error| {
+        UpstreamError::Transport(format!("could not start `{command}`: {error}"))
+    };
     #[cfg(unix)]
     let marker = {
         // A process group of its own, whose id is the child's pid.
@@ -270,12 +272,20 @@ impl StdioUpstream {
             .map_err(|error| UpstreamError::Protocol(error.to_string()))?;
         line.push('\n');
         let mut stdin = self.stdin.lock().await;
-        stdin.write_all(line.as_bytes()).await.map_err(|error| {
-            UpstreamError::Transport(format!("could not write to the child: {error}"))
-        })?;
-        stdin.flush().await.map_err(|error| {
-            UpstreamError::Transport(format!("could not flush the child's stdin: {error}"))
-        })
+        let written = match stdin.write_all(line.as_bytes()).await {
+            Ok(()) => stdin.flush().await.map_err(|error| {
+                UpstreamError::Transport(format!("could not flush the child's stdin: {error}"))
+            }),
+            Err(error) => Err(UpstreamError::Transport(format!(
+                "could not write to the child: {error}"
+            ))),
+        };
+        if written.is_err() {
+            // A child that no longer reads its input (it exited) can never
+            // answer: the manager replaces it.
+            self.closed.store(true, Ordering::SeqCst);
+        }
+        written
     }
 
     /// Stops waiting for request `id` and, unless it was the handshake, asks

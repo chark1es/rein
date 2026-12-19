@@ -90,7 +90,10 @@ async fn stopping_a_server_ends_the_processes_it_started() {
     let (key, pid, marker) = ledger.live.lock().unwrap()[0].clone();
     assert_eq!(marker.len(), 32);
     let expected = format!("REIN_AGENT_LAUNCH={marker}");
-    assert!(environment(pid).contains(&expected), "the server has the marker");
+    assert!(
+        environment(pid).contains(&expected),
+        "the server has the marker"
+    );
     assert!(
         environment(grandchild).contains(&expected),
         "and so does what it started"
@@ -101,7 +104,10 @@ async fn stopping_a_server_ends_the_processes_it_started() {
     while running(grandchild) && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(!running(grandchild), "the grandchild was ended with the server");
+    assert!(
+        !running(grandchild),
+        "the grandchild was ended with the server"
+    );
     assert!(!running(pid), "and so was the server");
     assert_eq!(
         *ledger.removed.lock().unwrap(),

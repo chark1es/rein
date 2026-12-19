@@ -3023,7 +3023,12 @@ mod tests {
         let message = "é".repeat(PROVIDER_MAX_OUTPUT_BYTES);
         let context = ToolCallContext::new(scope(), "rein", Duration::from_secs(30));
         let result = hub
-            .call_tool(&scope(), "rein__echo", json!({"message": message}), &context)
+            .call_tool(
+                &scope(),
+                "rein__echo",
+                json!({"message": message}),
+                &context,
+            )
             .await
             .unwrap();
         let size: usize = result
@@ -3034,7 +3039,10 @@ mod tests {
         assert!(size <= PROVIDER_MAX_OUTPUT_BYTES + 512, "{size} bytes");
         let text = result.text_output();
         assert!(text.starts_with("éé"), "the start is kept");
-        assert!(text.contains("Ask for less at a time"), "and says how to read on");
+        assert!(
+            text.contains("Ask for less at a time"),
+            "and says how to read on"
+        );
 
         // A short one is untouched.
         let short = hub
