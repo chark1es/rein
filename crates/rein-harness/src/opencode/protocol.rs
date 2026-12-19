@@ -110,6 +110,9 @@ pub struct OpenCodeParser {
     /// Every approval id raised so far, so a reconcile never asks twice.
     seen_approvals: HashSet<String>,
     limit_seen: bool,
+    /// Paces the proof of life sent for reasoning, which rein does not show
+    /// (ADR-201).
+    progress: crate::progress::ProgressThrottle,
     /// Context windows from OpenCode's model catalogue, by `provider/model`.
     windows: HashMap<String, u64>,
 }
@@ -156,6 +159,7 @@ impl OpenCodeParser {
             seen_approvals: HashSet::new(),
             admission: Default::default(),
             limit_seen: false,
+            progress: crate::progress::ProgressThrottle::default(),
             windows: HashMap::new(),
         }
     }
@@ -474,11 +478,13 @@ impl OpenCodeParser {
             }
             "session.text.delta" => self.on_text_delta(data),
             "session.text.ended" => self.on_text_ended(data),
+            "session.reasoning.delta" | "session.compaction.delta" => {
+                self.state = AgentState::Thinking;
+                self.progress.tick().into_iter().collect()
+            }
             "session.reasoning.started"
-            | "session.reasoning.delta"
             | "session.reasoning.ended"
             | "session.compaction.started"
-            | "session.compaction.delta"
             | "session.compaction.ended" => {
                 self.state = AgentState::Thinking;
                 Vec::new()
@@ -937,7 +943,18 @@ impl OpenCodeParser {
         }
 
         self.state = AgentState::Scheduled;
-        Vec::new()
+        // OpenCode counts the first request as attempt 1, so its first retry
+        // is attempt 2 (t3code's v2 adapter shows it as 1).
+        let attempt = data["attempt"]
+            .as_u64()
+            .and_then(|attempt| u32::try_from(attempt.saturating_sub(1)).ok())
+            .filter(|attempt| *attempt > 0);
+        vec![opencode_retry(
+            error["message"].as_str().or_else(|| error.as_str()),
+            attempt,
+            reset_at,
+            now,
+        )]
     }
 
     fn on_status(&mut self, data: &Value) -> Vec<HarnessEvent> {
@@ -971,7 +988,16 @@ impl OpenCodeParser {
                     }];
                 }
                 self.state = AgentState::Scheduled;
-                Vec::new()
+                let attempt = status["attempt"]
+                    .as_u64()
+                    .and_then(|attempt| u32::try_from(attempt).ok())
+                    .filter(|attempt| *attempt > 0);
+                vec![opencode_retry(
+                    Some(message).filter(|message| !message.is_empty()),
+                    attempt,
+                    limit::event_clock(&status["next"]),
+                    now,
+                )]
             }
             _ => Vec::new(),
         }
@@ -1284,6 +1310,25 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     truncated
 }
 
+/// The event an OpenCode retry raises (ADR-201): shown on the turn, and it
+/// restarts the turn's request window with the wait before the retry.
+fn opencode_retry(
+    detail: Option<&str>,
+    attempt: Option<u32>,
+    next: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> HarnessEvent {
+    HarnessEvent::ProviderRetry {
+        message: crate::progress::retry_message("OpenCode", detail),
+        attempt,
+        max_attempts: None,
+        delay_ms: next
+            .and_then(|next| (next - now).to_std().ok())
+            .and_then(|delay| u64::try_from(delay.as_millis()).ok())
+            .filter(|delay| *delay > 0),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1463,10 +1508,66 @@ mod tests {
                 .any(|event| matches!(event, HarnessEvent::Error { .. })),
             "a retried step raises no failure: {events:?}"
         );
+        // The retry is shown on the turn and restarts its request window
+        // (ADR-201).
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                HarnessEvent::ProviderRetry { message, .. }
+                    if message == "OpenCode is retrying a failed request: upstream 502"
+            )),
+            "{events:?}"
+        );
         let Some(HarnessEvent::TurnCompleted { usage, .. }) = events.last() else {
             panic!("the turn ends last");
         };
         assert_eq!(usage.input_tokens, 30, "the failed step's usage counts");
+    }
+
+    /// A scheduled retry names its attempt (OpenCode counts the first request
+    /// as 1) and when it fires; the legacy status form names both too
+    /// (ADR-201).
+    #[test]
+    fn a_retry_carries_its_attempt_and_wait() {
+        let mut parser = OpenCodeParser::new();
+        let at = (Utc::now() + chrono::Duration::seconds(30)).timestamp_millis();
+        let events = parser.push_value(&serde_json::json!({
+            "id": "evt", "created": 1_000, "type": "session.retry.scheduled",
+            "data": { "sessionID": "ses_1", "attempt": 3, "at": at, "error": { "message": "overloaded" } },
+        }));
+        let [HarnessEvent::ProviderRetry { message, attempt, max_attempts, delay_ms }] = &events[..]
+        else {
+            panic!("one retry: {events:?}");
+        };
+        assert_eq!(message, "OpenCode is retrying a failed request: overloaded");
+        assert_eq!((*attempt, *max_attempts), (Some(2), None));
+        assert!(
+            delay_ms.is_some_and(|delay| (20_000..=30_000).contains(&delay)),
+            "{delay_ms:?}"
+        );
+        let events = run(&[(
+            "session.status",
+            serde_json::json!({ "sessionID": "ses_1", "status": { "type": "retry", "attempt": 2, "message": "upstream 503" } }),
+        )]);
+        assert!(
+            matches!(
+                &events[..],
+                [HarnessEvent::ProviderRetry { attempt: Some(2), delay_ms: None, .. }]
+            ),
+            "{events:?}"
+        );
+    }
+
+    /// Reasoning is not shown, but it keeps the turn's request window open
+    /// with a throttled proof of life (ADR-201).
+    #[test]
+    fn reasoning_is_reported_as_progress_at_most_once_per_interval() {
+        let delta = serde_json::json!({ "sessionID": "ses_1", "delta": "hmm" });
+        let events = run(&[
+            ("session.reasoning.delta", delta.clone()),
+            ("session.reasoning.delta", delta),
+        ]);
+        assert_eq!(events, vec![HarnessEvent::Progress]);
     }
 
     /// Recorded from OpenCode: a Stop fails the running step, then

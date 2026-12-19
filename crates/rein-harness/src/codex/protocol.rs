@@ -58,6 +58,9 @@ pub struct CodexParser {
     last_total: Option<Usage>,
     limit_seen: bool,
     error_seen: bool,
+    /// Paces the proof of life sent for reasoning, which rein does not show
+    /// (ADR-201).
+    progress: crate::progress::ProgressThrottle,
 }
 
 #[derive(Clone, Debug)]
@@ -94,6 +97,34 @@ fn rejects_saved_history(error: &Value, message: &str) -> bool {
                     .as_str()
                     .is_some_and(|value| value.contains(CODE))
             })
+        })
+}
+
+
+/// The event a `willRetry` notice raises (ADR-201). Codex writes the count
+/// into its message ("Reconnecting... 2/5"), so it is read from there.
+fn retry_event(error: &Value) -> HarnessEvent {
+    let detail = crate::context::provider_error(error, "");
+    let (attempt, max_attempts) = attempt_count(&detail).unzip();
+    HarnessEvent::ProviderRetry {
+        message: crate::progress::retry_message(
+            "Codex",
+            Some(&truncate_chars(&detail, OUTPUT_PREVIEW_CHARS)),
+        ),
+        attempt,
+        max_attempts,
+        delay_ms: None,
+    }
+}
+
+/// The first `n/m` count in a retry notice, when it has one.
+fn attempt_count(text: &str) -> Option<(u32, u32)> {
+    text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ':' | '[' | ']'))
+        .find_map(|word| {
+            let (attempt, max) = word.split_once('/')?;
+            let attempt = attempt.parse::<u32>().ok().filter(|n| *n > 0)?;
+            let max = max.parse::<u32>().ok().filter(|n| *n >= attempt)?;
+            Some((attempt, max))
         })
 }
 
@@ -142,6 +173,7 @@ impl CodexParser {
             last_total: None,
             limit_seen: false,
             error_seen: false,
+            progress: crate::progress::ProgressThrottle::default(),
         }
     }
 
@@ -288,7 +320,7 @@ impl CodexParser {
             | "item/reasoning/summaryPartAdded"
             | "item/plan/delta" => {
                 self.state = AgentState::Thinking;
-                Vec::new()
+                self.progress.tick().into_iter().collect()
             }
             "item/started" => self.on_item(params, false),
             "item/completed" => self.on_item(params, true),
@@ -407,9 +439,11 @@ impl CodexParser {
     fn on_error(&mut self, params: &Value) -> Vec<HarnessEvent> {
         if params["willRetry"] == true {
             // Codex owns the retry. Only a terminal refusal can pause or
-            // fail this turn, and its message must still be shown.
+            // fail this turn, and its message must still be shown. The notice
+            // is shown on the turn and restarts its request window, so a
+            // retry Codex never comes back from still ends (ADR-201).
             tracing::info!("Codex is retrying the provider request");
-            return Vec::new();
+            return vec![retry_event(&params["error"])];
         }
         let error = &params["error"];
         let message = crate::context::provider_error(error, "codex reported an error");
@@ -1772,12 +1806,44 @@ mod session_tests {
         let mut parser = CodexParser::new();
         for message in ["429 Too Many Requests", "reconnecting"] {
             let events = parser.push_value(&json!({"method":"error","params":{"willRetry":true,"error":{"message":message,"codexErrorInfo":"usageLimitExceeded"}}}));
-            assert!(events.is_empty(), "{events:?}");
+            assert!(
+                matches!(&events[..], [HarnessEvent::ProviderRetry { .. }]),
+                "a retry is only a retry notice: {events:?}"
+            );
         }
         let events = parser.push_value(&json!({"method":"turn/completed","params":{"turn":{"status":"failed","error":{"message":"terminal"}}}}));
         assert!(
             matches!(&events[..], [HarnessEvent::Error {message,..},HarnessEvent::TurnCompleted{status:TurnStatus::Failed,..}] if message == "terminal")
         );
+    }
+
+    /// A retry notice is shown on the turn with Codex's own count and words,
+    /// and restarts the turn's request window (ADR-201).
+    #[test]
+    fn a_retry_notice_carries_codex_s_count_and_words() {
+        let mut parser = CodexParser::new();
+        let events = parser.push_value(&json!({"method":"error","params":{"willRetry":true,"error":{"message":"Reconnecting... 2/5 (stream disconnected before completion)"}}}));
+        assert_eq!(
+            events,
+            vec![HarnessEvent::ProviderRetry {
+                message: "Codex is retrying a failed request: Reconnecting... 2/5 (stream disconnected before completion)".into(),
+                attempt: Some(2),
+                max_attempts: Some(5),
+                delay_ms: None,
+            }]
+        );
+        assert_eq!(attempt_count("offset 4290 of 2/1"), None);
+        assert_eq!(attempt_count("Reconnecting... 10/10"), Some((10, 10)));
+    }
+
+    /// Reasoning is not shown, but it keeps the turn's request window open
+    /// with a throttled proof of life (ADR-201).
+    #[test]
+    fn reasoning_is_reported_as_progress_at_most_once_per_interval() {
+        let mut parser = CodexParser::new();
+        let delta = json!({"method":"item/reasoning/textDelta","params":{"delta":"thinking"}});
+        assert_eq!(parser.push_value(&delta), vec![HarnessEvent::Progress]);
+        assert!(parser.push_value(&delta).is_empty());
     }
 
     #[test]

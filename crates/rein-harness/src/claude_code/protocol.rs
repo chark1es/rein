@@ -49,9 +49,10 @@ const OVERLOADED_MESSAGE: &str = "Claude's API is overloaded (529). Try again sh
 
 /// One `system/api_retry` frame: the CLI is retrying a failed API request.
 ///
-/// Recorded as data only, for a stall watchdog to read; it raises no row,
-/// because a retry that succeeds is not a failure. The turn's result clears
-/// it.
+/// It raises no row, because a retry that succeeds is not a failure: it is
+/// reported as a [`HarnessEvent::ProviderRetry`], which the daemon shows on
+/// the running turn and uses to restart the turn's request window (ADR-201).
+/// The turn's result clears it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApiRetry {
     /// Which attempt this is, from 1.
@@ -64,6 +65,23 @@ pub struct ApiRetry {
     pub error_status: Option<u16>,
     /// The CLI's name for the error (`server_error`, `rate_limit`, ...).
     pub error: Option<String>,
+}
+
+/// The event an `api_retry` frame raises (ADR-201).
+fn api_retry_event(retry: &ApiRetry) -> HarnessEvent {
+    let detail = match (retry.error_status, retry.error.as_deref()) {
+        (Some(status), Some(error)) => Some(format!("HTTP {status}, {error}")),
+        (Some(status), None) => Some(format!("HTTP {status}")),
+        (None, Some(error)) => Some(format!("connection error, {error}")),
+        (None, None) => None,
+    };
+    let positive = |value: u64| u32::try_from(value).ok().filter(|value| *value > 0);
+    HarnessEvent::ProviderRetry {
+        message: crate::progress::retry_message("Claude", detail.as_deref()),
+        attempt: positive(retry.attempt),
+        max_attempts: positive(retry.max_retries),
+        delay_ms: (retry.retry_delay_ms > 0).then_some(retry.retry_delay_ms),
+    }
 }
 
 /// Normalised summary of one completed Claude Code turn.
@@ -291,6 +309,9 @@ pub struct ClaudeStreamParser {
     stray_lines: u32,
     /// The CLI's last `api_retry` in this turn.
     api_retry: Option<ApiRetry>,
+    /// Paces the proof of life sent for thinking, which rein does not show
+    /// (ADR-201).
+    progress: crate::progress::ProgressThrottle,
     /// This turn's assistant frame reported `authentication_failed`.
     auth_failed: bool,
     /// The CLI's running cost total, so each turn reports only its own
@@ -438,6 +459,7 @@ impl ClaudeStreamParser {
             auto_answers: Vec::new(),
             stray_lines: 0,
             api_retry: None,
+            progress: crate::progress::ProgressThrottle::default(),
             auth_failed: false,
             cost: super::cost::CostLedger::fresh(),
             resumed: false,
@@ -838,8 +860,9 @@ impl ClaudeStreamParser {
                 }
             }
             "api_retry" => {
-                // Data only: a retry that succeeds is not a failure, so no row
-                // is raised. A stall watchdog reads it from the session.
+                // A retry that succeeds is not a failure, so no row is raised:
+                // the daemon shows it on the turn and restarts the turn's
+                // request window with the retry's delay (ADR-201).
                 let retry = ApiRetry {
                     attempt: frame.attempt.unwrap_or(0),
                     max_retries: frame.max_retries.unwrap_or(0),
@@ -862,6 +885,7 @@ impl ClaudeStreamParser {
                     error = retry.error.as_deref().unwrap_or("-"),
                     "Claude is retrying an API request"
                 );
+                events.push(api_retry_event(&retry));
                 self.api_retry = Some(retry);
             }
             _ => {}
@@ -1150,7 +1174,10 @@ impl ClaudeStreamParser {
                                 events.push(HarnessEvent::TextDelta { text });
                             }
                         }
-                        Some("thinking_delta") => self.state = AgentState::Thinking,
+                        Some("thinking_delta") => {
+                            self.state = AgentState::Thinking;
+                            events.extend(self.progress.tick());
+                        }
                         _ => {}
                     }
                 }

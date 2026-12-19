@@ -536,16 +536,24 @@ fn a_rejected_window_without_overage_is_a_limit() {
 }
 
 // ---------------------------------------------------------------------------
-// `system/api_retry` is data (the watchdog that uses it comes later)
+// `system/api_retry` is a provider retry, never a failure row (ADR-201)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn an_api_retry_is_recorded_and_raises_nothing() {
+fn an_api_retry_is_recorded_and_reported_as_a_provider_retry() {
     let mut parser = turn_parser();
     let events = parser.push_line(
         r#"{"type":"system","subtype":"api_retry","attempt":3,"max_retries":10,"retry_delay_ms":2400,"error_status":529,"error":"server_error","session_id":"s","uuid":"u"}"#,
     );
-    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(
+        events,
+        vec![HarnessEvent::ProviderRetry {
+            message: "Claude is retrying a failed request: HTTP 529, server_error".into(),
+            attempt: Some(3),
+            max_attempts: Some(10),
+            delay_ms: Some(2400),
+        }]
+    );
     assert_eq!(
         parser.last_api_retry(),
         Some(&ApiRetry {
@@ -557,8 +565,16 @@ fn an_api_retry_is_recorded_and_raises_nothing() {
         })
     );
     // A connection error has no HTTP status.
-    parser.push_line(
+    let events = parser.push_line(
         r#"{"type":"system","subtype":"api_retry","attempt":4,"max_retries":10,"retry_delay_ms":4800.0,"error_status":null,"error":"unknown"}"#,
+    );
+    assert!(
+        matches!(
+            events.as_slice(),
+            [HarnessEvent::ProviderRetry { message, attempt: Some(4), .. }]
+                if message.ends_with("connection error, unknown")
+        ),
+        "{events:?}"
     );
     let retry = parser.last_api_retry().expect("retry");
     assert_eq!((retry.attempt, retry.error_status), (4, None));
@@ -746,4 +762,16 @@ fn cancellation_words_do_not_hide_typed_api_failures() {
         let events = turn_parser().push_line(&format!(r#"{{"type":"result","is_error":true,{marker},"errors":["Upstream cancelled the request"]}}"#));
         assert_eq!(errors(&events), [("Upstream cancelled the request", true)]);
     }
+}
+
+/// Thinking is not shown, but it is the model working: it keeps the turn's
+/// request window open with a throttled proof of life (ADR-201).
+#[test]
+fn thinking_is_reported_as_progress_at_most_once_per_interval() {
+    let mut parser = turn_parser();
+    let thinking = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}}"#;
+    let first = parser.push_line(thinking);
+    assert_eq!(first, vec![HarnessEvent::Progress]);
+    let second = parser.push_line(thinking);
+    assert!(second.is_empty(), "throttled: {second:?}");
 }
