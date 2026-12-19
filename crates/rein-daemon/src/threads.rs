@@ -21745,37 +21745,14 @@ impl Inner {
             let checkpoint = (linked && self.file_rewind.load(std::sync::atomic::Ordering::SeqCst))
                 .then_some((workspace, thread));
             if let Some((workspace, thread)) = checkpoint {
-                let turn = dispatch.turn_id.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    // Pin the same root for Git and the recorded checkpoint,
-                    // even if a project alias is retargeted while Git runs.
-                    let Ok(workspace) = workspace.canonicalize() else {
-                        return;
-                    };
-                    let git_root = crate::worktrees::git::norm(&workspace);
-                    match crate::worktrees::git::checkpoint_commit(&git_root) {
-                        Ok(Some(checkpoint)) => {
-                            let _ = store.record_checkpoint(
-                                &workspace,
-                                &thread,
-                                &turn,
-                                &checkpoint.tree,
-                                &checkpoint.ignored,
-                            );
-                        }
-                        // The repository could not be captured at all: there is
-                        // no complete checkpoint, and the restore says so.
-                        Ok(None) => {}
-                        // The capture itself cannot be complete (more ignored
-                        // paths than a checkpoint records). Keep the reason so
-                        // the restore names it instead of a generic refusal.
-                        Err(reason) => {
-                            let _ = store
-                                .record_checkpoint_incomplete(&workspace, &thread, &turn, &reason);
-                        }
-                    }
-                })
-                .await;
+                // Bounded (ADR-223): a checkout too slow to capture sends the
+                // prompt without a checkpoint, and the turn's rewind says why.
+                let outcome = store
+                    .capture_turn_checkpoint(workspace, thread, dispatch.turn_id.clone())
+                    .await;
+                if outcome == crate::fs::snapshots::CheckpointOutcome::TooSlow {
+                    tracing::info!("the file checkpoint took too long; the prompt went without it");
+                }
             }
         }
         // Another computer's grant is confirmed before the session is locked
