@@ -86,6 +86,14 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Credentials stay on their own server, and opening a project never runs its commands.** An MCP
+  server's configured headers (an API key, a bearer token) are no longer sent to another host when
+  the server redirects, and a legacy SSE server that names a message endpoint on another host is
+  refused with a clear error instead of receiving them. Opening a folder whose `.git/config` sets
+  `core.fsmonitor` no longer runs that command when rein shows file badges, status or the review
+  pane. Preview and MCP App pages carry their sandbox in the page itself, and the desktop window
+  never leaves the app for another page. An operator's `REIN_PAIRING_PSK` is removed from the
+  daemon's environment at startup, so agents, terminals and dev servers never see it (ADR-231).
 - **A PR's checks never read as passed while CI is still running.** A check read that fails or
   is rate limited part-way now fails as a whole instead of showing what was left (often one green
   deploy status), so a PR watch no longer tells the agent "the required checks passed" early or
