@@ -1298,6 +1298,83 @@ describe("every computer at once (ADR-115)", () => {
     expect(store.machineInUse(state)).toBe(LAPTOP);
   });
 
+  describe("a tapped phone alert opens its thread on its own computer (ADR-221)", () => {
+    it("brings the alert's computer to the front instead of asking the one in front", async () => {
+      const local = clientNamed("local");
+      const laptop = clientNamed("laptop");
+      expect(store.getState().focus).toBe("local");
+      store.openLinkedThread({ threadId: "t_1", machineId: "m_laptop" });
+      await settle();
+      const state = store.getState();
+      expect(state.focus).toBe(LAPTOP);
+      expect(state.ui.route).toEqual({ kind: "thread", threadId: "t_1" });
+      expect(state.threads.t_1?.title).toBe("On the laptop");
+      expect(
+        laptop.requests.some((body) => body.type === "get_thread" && body.thread_id === "t_1"),
+      ).toBe(true);
+      expect(local.requests.some((body) => body.type === "get_thread")).toBe(false);
+    });
+
+    it("opens on the computer in front when the alert names it", async () => {
+      // The desktop's own daemon is machine m_desk on the account.
+      store.openLinkedThread({ threadId: "t_1", machineId: "m_desk" });
+      await settle();
+      const state = store.getState();
+      expect(state.focus).toBe("local");
+      expect(state.ui.route).toEqual({ kind: "thread", threadId: "t_1" });
+      expect(state.threads.t_1?.title).toBe("On the desktop");
+    });
+
+    it("opens an older alert with no computer on the computer in front", async () => {
+      store.openLinkedThread({ threadId: "t_1", machineId: null });
+      await settle();
+      expect(store.getState().focus).toBe("local");
+      expect(store.getState().ui.route).toEqual({ kind: "thread", threadId: "t_1" });
+    });
+
+    it("waits for a computer that is not kept yet, then opens there", async () => {
+      const route = store.getState().ui.route;
+      store.openLinkedThread({ threadId: "t_s", machineId: "m_studio" });
+      await settle();
+      // Nothing is asked of the computer in front meanwhile.
+      expect(store.getState().ui.route).toEqual(route);
+      expect(store.getState().focus).toBe("local");
+      await keepStudio();
+      const state = store.getState();
+      expect(state.focus).toBe(STUDIO);
+      expect(state.ui.route).toEqual({ kind: "thread", threadId: "t_s" });
+    });
+
+    it("gives up waiting once the person opens another thread", async () => {
+      store.openLinkedThread({ threadId: "t_s", machineId: "m_studio" });
+      store.openThread("t_1");
+      await keepStudio();
+      const state = store.getState();
+      expect(state.focus).toBe("local");
+      expect(state.ui.route).toEqual({ kind: "thread", threadId: "t_1" });
+    });
+
+    it("says quietly that a computer never connected here is not on this device", async () => {
+      const { shownToasts } = await import("@/test/toasts");
+      vi.useFakeTimers();
+      try {
+        const before = shownToasts().length;
+        const route = store.getState().ui.route;
+        store.openLinkedThread({ threadId: "t_x", machineId: "m_elsewhere" });
+        vi.advanceTimersByTime(store.LINKED_COMPUTER_WAIT_MS - 1);
+        expect(shownToasts().slice(before)).toHaveLength(0);
+        vi.advanceTimersByTime(1);
+        const raised = shownToasts().slice(before);
+        expect(raised).toHaveLength(1);
+        expect(raised[0]?.variant).toBe("info");
+        expect(store.getState().ui.route).toEqual(route);
+        expect(store.getState().focus).toBe("local");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   /** A third computer, kept in the background with one thread. */
   async function keepStudio(): Promise<FakeClient> {
     fake.lists.studio = [thread("t_s", "host_studio", "On the studio")];

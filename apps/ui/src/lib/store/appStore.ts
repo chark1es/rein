@@ -763,6 +763,102 @@ export function openThread(threadId: ThreadId): void {
   if (opened) visitThread(own);
 }
 
+/** A thread a tapped phone alert names: its id and, from a newer Connect, its computer. */
+export type ThreadLinkTarget = { threadId: ThreadId; machineId: string | null };
+
+/**
+ * How long a tapped alert waits for its computer to be connected, on a cold
+ * start that has not kept the account's computers yet (ADR-221).
+ */
+export const LINKED_COMPUTER_WAIT_MS = 20_000;
+
+/** The tapped alert waiting for its computer, if any. */
+let waitingLink: { timer: ReturnType<typeof setTimeout>; unsubscribe: () => void } | null = null;
+
+function stopWaitingForLink(): void {
+  if (!waitingLink) return;
+  clearTimeout(waitingLink.timer);
+  waitingLink.unsubscribe();
+  waitingLink = null;
+}
+
+/**
+ * The connected computer a rein-connect machine id names: its account
+ * connection, or this device's own way in when that daemon is the machine
+ * (a direct pairing to the same computer). Null when none is kept yet.
+ */
+export function connectedKeyOfMachine(
+  machineId: string,
+  state: AppState = getState(),
+): MachineKey | null {
+  const keys = connectedMachines(state);
+  const account = machineKeyFor(machineId);
+  if (keys.includes(account)) return account;
+  for (const key of keys) {
+    const slice = key === state.focus ? state : state.elsewhere[key];
+    if (slice?.daemonMachineId === machineId) return key;
+  }
+  return null;
+}
+
+function openedThreadOf(route: Route): string | null {
+  return route.kind === "thread" ? route.threadId : null;
+}
+
+/** Opens the linked thread on its own computer, if that computer is kept. */
+function openOnItsComputer(target: ThreadLinkTarget & { machineId: string }): boolean {
+  const state = getState();
+  const key = connectedKeyOfMachine(target.machineId, state);
+  if (key === null) return false;
+  openThread(key === state.focus ? target.threadId : scopedThreadId(key, target.threadId));
+  return true;
+}
+
+/**
+ * Opens the thread a tapped phone alert names (ADR-221).
+ *
+ * Thread ids are per daemon, so an alert from a newer Connect also names the
+ * computer: the thread opens there, bringing that computer to the front, and
+ * the computer in front is never asked for a thread it does not have. On a
+ * cold start the account's computers may not be kept yet, so the tap waits
+ * for its computer, up to {@link LINKED_COMPUTER_WAIT_MS}, and gives up if
+ * the person opens something else meanwhile. A computer this device never
+ * connects to says so quietly instead of opening an empty thread. An older
+ * alert with no computer opens on the computer in front, as before.
+ */
+export function openLinkedThread(target: ThreadLinkTarget): void {
+  stopWaitingForLink();
+  const { machineId } = target;
+  if (machineId === null) {
+    openThread(target.threadId);
+    return;
+  }
+  const linked = { threadId: target.threadId, machineId };
+  if (openOnItsComputer(linked)) return;
+  const tappedOn = openedThreadOf(getState().ui.route);
+  const unsubscribe = store.subscribe(() => {
+    if (!waitingLink) return;
+    // The person opened a thread themselves: the tap no longer applies.
+    const now = openedThreadOf(getState().ui.route);
+    if (now !== null && now !== tappedOn) {
+      stopWaitingForLink();
+      return;
+    }
+    if (connectedKeyOfMachine(machineId) === null) return;
+    stopWaitingForLink();
+    openOnItsComputer(linked);
+  });
+  const timer = setTimeout(() => {
+    stopWaitingForLink();
+    pushToast({
+      variant: "info",
+      title: i18n.t("shell:threadLink.otherComputer"),
+      description: i18n.t("shell:threadLink.otherComputerDescription"),
+    });
+  }, LINKED_COMPUTER_WAIT_MS);
+  waitingLink = { timer, unsubscribe };
+}
+
 /**
  * Tells the daemon the person opened a thread, which clears `unread` there
  * for every device. An older daemon has no visits; a refusal (a view-only

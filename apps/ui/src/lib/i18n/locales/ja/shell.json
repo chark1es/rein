@@ -753,5 +753,9 @@
   "localDaemon": {
     "newerDataTitle": "このコンピュータで rein を起動できません",
     "newerDataBody": "データは新しいバージョンの rein で保存されています。そのバージョン以降をもう一度インストールしてから、rein を開き直してください。"
+  },
+  "threadLink": {
+    "otherComputer": "このスレッドはこのデバイスにありません",
+    "otherComputerDescription": "この通知は、このスマートフォンが接続していないコンピュータから届きました。"
   }
 }

@@ -774,5 +774,9 @@
   "localDaemon": {
     "newerDataTitle": "rein can’t start on this computer",
     "newerDataBody": "Its data was saved by a newer version of rein. Install that version or a newer one again, then reopen rein."
+  },
+  "threadLink": {
+    "otherComputer": "This thread isn’t on this device",
+    "otherComputerDescription": "The alert came from a computer this phone isn’t connected to."
   }
 }

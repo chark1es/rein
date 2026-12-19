@@ -795,5 +795,9 @@
   "localDaemon": {
     "newerDataTitle": "rein no puede iniciarse en este equipo",
     "newerDataBody": "Sus datos los guardó una versión más reciente de rein. Vuelve a instalar esa versión u otra más reciente y abre rein de nuevo."
+  },
+  "threadLink": {
+    "otherComputer": "Este hilo no está en este dispositivo",
+    "otherComputerDescription": "El aviso llegó de un equipo al que este teléfono no está conectado."
   }
 }
