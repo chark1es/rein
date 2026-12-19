@@ -1,5 +1,6 @@
 package dev.spwnd.rein
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -38,5 +39,30 @@ class ActivityRulesTest {
     assertFalse(wake.blockedChanged(true))
     assertTrue(wake.blockedChanged(false))
     assertFalse(wake.blockedChanged(false))
+  }
+
+  @Test
+  fun memoryIsReleasedWhenTheSystemRunsLowAndOnlyTrimmedOnATripAway() {
+    val release = ActivityRules.MemoryAction.RELEASE
+    val trim = ActivityRules.MemoryAction.TRIM
+    val none = ActivityRules.MemoryAction.NONE
+    assertEquals(release, ActivityRules.memoryAction(ActivityRules.TRIM_MEMORY_RUNNING_LOW))
+    assertEquals(release, ActivityRules.memoryAction(ActivityRules.TRIM_MEMORY_RUNNING_CRITICAL))
+    // Before Android 14 only: well down the kill list.
+    assertEquals(release, ActivityRules.memoryAction(ActivityRules.TRIM_MEMORY_MODERATE))
+    assertEquals(release, ActivityRules.memoryAction(ActivityRules.TRIM_MEMORY_COMPLETE))
+    // Android 14+ sends this after an ordinary trip away: keep opened logs.
+    assertEquals(trim, ActivityRules.memoryAction(ActivityRules.TRIM_MEMORY_BACKGROUND))
+    assertEquals(none, ActivityRules.memoryAction(ActivityRules.TRIM_MEMORY_UI_HIDDEN))
+    assertEquals(none, ActivityRules.memoryAction(ActivityRules.TRIM_MEMORY_RUNNING_MODERATE))
+  }
+
+  @Test
+  fun aGoneRendererRelaunchesOnlyAnAppInFrontThatRanAWhile() {
+    val up = ActivityRules.RELAUNCH_AFTER_UPTIME_MS
+    assertEquals(ActivityRules.RendererGone.RELAUNCH, ActivityRules.afterRendererGone(true, up))
+    assertEquals(ActivityRules.RendererGone.EXIT, ActivityRules.afterRendererGone(false, up * 10))
+    // Gone right after start: a relaunch would only loop.
+    assertEquals(ActivityRules.RendererGone.EXIT, ActivityRules.afterRendererGone(true, up - 1))
   }
 }

@@ -48,12 +48,14 @@ tauri::ios_plugin_binding!(init_plugin_rein_glance);
 /// The DOM event the UI's client treats as a wake (`APP_RESUMED_EVENT` in
 /// `apps/ui/src/lib/client/client.ts`), with how long the app was away.
 ///
-/// `pausedMs` is null when the shell does not know: the launch's own resume,
-/// and every iOS resume, which iOS only sends after a real trip to the
-/// background, when it may already have suspended the sockets. The client
-/// then resumes in full, as it always did. A known short trip on Android (the
-/// photo picker, a permission dialog, the sign-in browser) only gets a cheap
-/// liveness check instead of a replacement dial to every computer (ADR-221).
+/// `pausedMs` is null when the shell does not know, such as the launch's own
+/// resume. The client then resumes in full, as it always did. A known short
+/// trip (the photo picker, a permission dialog, the sign-in browser, a code
+/// copied from another app) only gets a cheap liveness check instead of a
+/// replacement dial to every computer (ADR-221). iOS reports it too: leaving
+/// the app starts a short background task (`ReinAppLife.swift`), so a trip
+/// of a few seconds no longer suspends the app; if the sockets died anyway,
+/// the liveness check finds out and reconnects.
 #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
 fn app_resumed_script(paused_ms: Option<u128>) -> String {
     let paused = paused_ms.map_or_else(|| "null".to_string(), |ms| ms.to_string());
@@ -62,25 +64,30 @@ fn app_resumed_script(paused_ms: Option<u128>) -> String {
     )
 }
 
-/// When the Android activity last paused, in [`boot_time_ms`], for the next
+/// When the app last left the foreground, in [`boot_time_ms`], for the next
 /// resume's `pausedMs`.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 static PAUSED_AT: std::sync::Mutex<Option<u128>> = std::sync::Mutex::new(None);
 
 /// Milliseconds since boot, deep sleep included.
 ///
-/// `std::time::Instant` is CLOCK_MONOTONIC on Android, which stops while the
-/// phone sleeps, so minutes in a pocket would read as a few seconds and get
-/// only the cheap liveness check. CLOCK_BOOTTIME keeps counting, and unlike
-/// wall time it never jumps when the clock is changed.
-#[cfg(target_os = "android")]
+/// `std::time::Instant` is CLOCK_MONOTONIC on Android and CLOCK_UPTIME_RAW on
+/// iOS, both of which stop while the phone sleeps, so minutes in a pocket
+/// would read as a few seconds and get only the cheap liveness check.
+/// Android's CLOCK_BOOTTIME and Apple's CLOCK_MONOTONIC keep counting, and
+/// unlike wall time they never jump when the clock is changed.
+#[cfg(any(target_os = "android", target_os = "ios"))]
 fn boot_time_ms() -> Option<u128> {
+    #[cfg(target_os = "android")]
+    const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
+    #[cfg(target_os = "ios")]
+    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
     let mut now = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     // SAFETY: `now` is a valid, writable timespec for the whole call.
-    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) } != 0 {
+    if unsafe { libc::clock_gettime(CLOCK, &mut now) } != 0 {
         return None;
     }
     let secs = u128::try_from(now.tv_sec).ok()?;
@@ -90,7 +97,7 @@ fn boot_time_ms() -> Option<u128> {
 
 /// How long the app was away, or None (a full resume) when either reading is
 /// missing or they run backwards.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
 fn paused_ms_between(paused_at: Option<u128>, now: Option<u128>) -> Option<u128> {
     now?.checked_sub(paused_at?)
 }
@@ -679,13 +686,18 @@ async fn ota_check(ota: tauri::State<'_, Arc<ota::Ota>>) -> Result<OtaCheckResul
 }
 
 /// "Restart to update": serves the staged interface now and reloads the page.
+///
+/// `automatic` is the interface applying an update on its own at a safe
+/// return to the app; it leaves an update that once failed to start staged
+/// until its cooldown is over. An interface without the argument is a tap.
 #[tauri::command]
 fn ota_apply_now(
     app: tauri::AppHandle,
     ota: tauri::State<'_, Arc<ota::Ota>>,
+    automatic: Option<bool>,
 ) -> Result<(), String> {
     use tauri::Manager as _;
-    ota.apply_now()?;
+    ota.apply_now(automatic.unwrap_or(false))?;
     let window = app
         .get_webview_window("main")
         .ok_or_else(|| "the main window is gone".to_string())?;
@@ -914,15 +926,21 @@ pub fn run() {
     // slept (ADR-092). A DOM event needs no Tauri JS package in the UI.
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let builder = builder.on_window_event(|window, event| {
-        #[cfg(target_os = "android")]
         if matches!(event, tauri::WindowEvent::Suspended) {
             *PAUSED_AT
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner()) = boot_time_ms();
+            // An unconfirmed interface update counts its time in front, so a
+            // glance ended later in the background is no strike (ADR-120).
+            if let Some(ota) = window.app_handle().try_state::<Arc<ota::Ota>>() {
+                ota.note_suspended();
+            }
         }
         if matches!(event, tauri::WindowEvent::Resumed) {
-            // Only Android says how long it was away; see `app_resumed_script`.
-            #[cfg(target_os = "android")]
+            if let Some(ota) = window.app_handle().try_state::<Arc<ota::Ota>>() {
+                ota.note_resumed();
+            }
+            // How long the app was away; see `app_resumed_script`.
             let paused = paused_ms_between(
                 PAUSED_AT
                     .lock()
@@ -930,13 +948,33 @@ pub fn run() {
                     .take(),
                 boot_time_ms(),
             );
-            #[cfg(not(target_os = "android"))]
-            let paused = None;
             if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
                 let _ = webview.eval(app_resumed_script(paused));
             }
             // At most once an hour (ADR-120).
             spawn_automatic_ota_check(window.app_handle());
+        }
+        // On iOS, tao sends `Suspended` on willResignActive but `Resumed`
+        // only on willEnterForeground, so pulling down Control Center or
+        // Notification Center, peeking at the app switcher or answering a
+        // system prompt ends with only `Focused(true)` (didBecomeActive).
+        // Count the app as back in front then too; on a real return both
+        // arrive and `note_resumed` is idempotent.
+        if matches!(event, tauri::WindowEvent::Focused(true)) {
+            if let Some(ota) = window.app_handle().try_state::<Arc<ota::Ota>>() {
+                ota.note_resumed();
+            }
+            // The app never left the foreground, so the next real return
+            // must not measure its time away from that earlier `Suspended`.
+            // A real return sends `Resumed` before `Focused(true)` and has
+            // already taken the mark. Android always pairs onPause with
+            // onResume, and its focus can come first, so it keeps the mark.
+            #[cfg(target_os = "ios")]
+            {
+                *PAUSED_AT
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner()) = None;
+            }
         }
     });
 

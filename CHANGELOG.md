@@ -90,6 +90,31 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A big paste into a busy terminal no longer freezes the connection.** Terminal input now waits
+  in a queue per terminal, so a program that is not reading (a running install, a hung command) can
+  no longer stall every thread and terminal on that connection. Past 1 MiB of waiting input, more
+  is refused until the program catches up. Terminals also start clean: they no longer inherit the
+  tmux, screen or zellij session `reind` was started from, or rein's pairing secret (agents don't
+  either), and an AppImage install no longer leaks its bundled libraries into agents and
+  terminals. fish no longer waits 10 seconds at startup, a shell that exits while a background job
+  is still running reports its exit right away, macOS terminals start bash and zsh as login shells
+  with a UTF-8 locale, Windows PowerShell and Command Prompt use UTF-8, and quitting rein closes all
+  terminals at once. See [docs/terminal.md](docs/terminal.md) (ADR-206).
+- **The phone survives running short of memory.** On Android, a WebView renderer the system kills
+  for memory (or that crashes) restarts the app instead of crashing it; when the system says it is
+  short of memory, on Android or iOS, the app lets go of kept threads it can read again and of
+  cached code highlighting. Kept threads also have a size budget (24 MB on the phone), not only a
+  count, so a few very long agent threads can no longer fill the WebView.
+- **Interface updates reach the phone sooner and are no longer lost to one bad start.** A
+  downloaded interface whose start was cut short (the system reclaiming memory, the app swiped
+  away) falls back for that start and is tried once more after ten minutes; only a second failed
+  start blocks it, and a start that never loaded it does not count. A staged update now also
+  applies when you come back to the app after five minutes away, unless you are typing, uploading,
+  signing in or arriving through a link or an alert, instead of waiting for a cold start. A
+  glance of a few seconds before the system closes the app in the background is not a failed start.
+- **On iOS, a few seconds in another app no longer drops the connection** (pending a device check):
+  leaving the app starts a short background task, and a short trip only checks the connection
+  instead of replacing it.
 - **Credentials stay on their own server, and opening a project never runs its commands.** An MCP
   server's configured headers (an API key, a bearer token) are no longer sent to another host when
   the server redirects, and a legacy SSE server that names a message endpoint on another host is

@@ -512,6 +512,67 @@ pub async fn detect() -> Vec<TerminalShell> {
     detected.unwrap_or_else(|_| finish(&fallback, Vec::new(), ToOwned::to_owned))
 }
 
+/// The platform a shell's startup arguments are chosen for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    /// macOS.
+    MacOs,
+    /// Linux and other Unix hosts.
+    OtherUnix,
+    /// Windows.
+    Windows,
+}
+
+impl Platform {
+    /// The platform this daemon runs on.
+    pub fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::OtherUnix
+        }
+    }
+}
+
+/// The PowerShell statement that switches an interactive session to UTF-8.
+///
+/// A console starts with the OEM code page, so UTF-8 that PowerShell captures
+/// from a native command (`$log = git log`) becomes mojibake (t3code #37376).
+/// The encoding has no byte-order mark, which a native command would read as
+/// part of its input.
+const POWERSHELL_UTF8: &str = "[Console]::InputEncoding=[Console]::OutputEncoding=\
+                               [Text.UTF8Encoding]::new($false);\
+                               $OutputEncoding=[Console]::OutputEncoding";
+
+/// Arguments for an interactive terminal of `shell` when the request names
+/// none, so it starts the way the platform's own terminal starts it.
+///
+/// - macOS: bash and zsh start as login shells, as Terminal.app starts them,
+///   so `~/.bash_profile` or `~/.zprofile` (Homebrew's `brew shellenv`, the
+///   user's `PATH` and prompt) are read (t3code #22295).
+/// - Windows: PowerShell and cmd switch the console to UTF-8 first
+///   (t3code #37376); cmd with `chcp 65001`.
+///
+/// A request with its own arguments (a project action's command, or a shell
+/// the picker lists with arguments, like Git Bash or a WSL distro) is used as
+/// it is, so this applies only when the list is empty.
+pub fn interactive_args(shell: &str, platform: Platform) -> Vec<String> {
+    let name = shell_name(shell).to_ascii_lowercase();
+    let owned = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect();
+    match (platform, name.as_str()) {
+        (Platform::MacOs, "bash" | "zsh") => owned(&["-l"]),
+        (Platform::Windows, "powershell" | "pwsh") => {
+            owned(&["-NoLogo", "-NoExit", "-Command", POWERSHELL_UTF8])
+        }
+        // Separate words with no space or quote, so the PTY never quotes
+        // them and cmd's own quote rules never apply.
+        (Platform::Windows, "cmd") => owned(&["/K", "chcp", "65001>nul"]),
+        _ => Vec::new(),
+    }
+}
+
 #[cfg(not(windows))]
 mod unix {
     use std::path::Path;
@@ -1115,5 +1176,50 @@ mod tests {
         assert_eq!(decode_wsl_list(b"Ubuntu\nArch\n"), vec!["Ubuntu", "Arch"]);
         assert!(decode_wsl_list(&[]).is_empty());
         assert!(decode_wsl_list(&utf16("\r\n", true)).is_empty());
+    }
+
+    #[test]
+    fn macos_bash_and_zsh_start_as_login_shells() {
+        for shell in ["/bin/bash", "/bin/zsh", "/opt/homebrew/bin/bash", "zsh"] {
+            assert_eq!(interactive_args(shell, Platform::MacOs), ["-l"], "{shell}");
+        }
+        for shell in ["/bin/sh", "/opt/homebrew/bin/fish", "/usr/local/bin/nu"] {
+            assert!(
+                interactive_args(shell, Platform::MacOs).is_empty(),
+                "{shell}"
+            );
+        }
+        for shell in ["/bin/bash", "/usr/bin/zsh"] {
+            assert!(
+                interactive_args(shell, Platform::OtherUnix).is_empty(),
+                "Linux terminals keep interactive non-login shells: {shell}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_powershell_and_cmd_switch_to_utf8() {
+        for shell in [
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            r"C:\Program Files\PowerShell\7\pwsh.exe",
+            "pwsh",
+        ] {
+            let args = interactive_args(shell, Platform::Windows);
+            assert_eq!(args[..3], ["-NoLogo", "-NoExit", "-Command"], "{shell}");
+            assert!(args[3].contains("[Console]::OutputEncoding"), "{shell}");
+            assert!(args[3].contains("$OutputEncoding"), "{shell}");
+            assert!(
+                !args[3].contains([' ', '"']),
+                "the command is one word the PTY never quotes"
+            );
+        }
+        assert_eq!(
+            interactive_args(r"C:\Windows\system32\cmd.exe", Platform::Windows),
+            ["/K", "chcp", "65001>nul"]
+        );
+        assert!(
+            interactive_args(r"C:\Program Files\Git\bin\bash.exe", Platform::Windows).is_empty()
+        );
+        assert!(interactive_args(r"C:\Windows\System32\wsl.exe", Platform::Windows).is_empty());
     }
 }
