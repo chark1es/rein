@@ -738,6 +738,11 @@ impl McpHub {
         self.sessions.revoke_thread(thread_id)
     }
 
+    /// Keeps a thread's tokens alive: it just started a turn (ADR-224).
+    pub fn touch_thread(&self, thread_id: &rein_protocol::ThreadId) -> usize {
+        self.sessions.touch_thread(thread_id)
+    }
+
     /// Rebuilds the upstream manager from the registry and remote bindings.
     pub async fn reload(&self) {
         let records = match self.registry.list().await {
@@ -1744,13 +1749,15 @@ impl McpHub {
                 let provider = self
                     .provider(namespace, *index)
                     .ok_or_else(|| HubError::NotFound(namespace.clone()))?;
-                match provider.call_tool(&tool.tool, arguments, context).await {
-                    Ok(result) => Ok((result, None)),
-                    Err(error) if error.is_tool_error => {
-                        Ok((CallToolResult::error(error.message), None))
-                    }
+                let result = match provider.call_tool(&tool.tool, arguments, context).await {
+                    Ok(result) => Ok(result),
+                    Err(error) if error.is_tool_error => Ok(CallToolResult::error(error.message)),
                     Err(error) => Err(HubError::Tool(error)),
-                }
+                };
+                result.map(|mut result| {
+                    cap_provider_output(&mut result);
+                    (result, None)
+                })
             }
             ToolSource::Upstream(server) => self
                 .upstreams
@@ -2945,6 +2952,34 @@ fn import_input(name: &str, server: &ImportedServer, origin: Option<String>) -> 
     }
 }
 
+/// The most a built-in `rein__` tool hands a client in one result (ADR-224).
+/// Claude Code refuses an MCP result over about 25,000 tokens, so a long
+/// subagent report or thread read became an error the agent could not read,
+/// and asking again returned the same error. 80 KiB stays under that.
+pub const PROVIDER_MAX_OUTPUT_BYTES: usize = 80 * 1024;
+
+/// Fits a built-in tool's text in [`PROVIDER_MAX_OUTPUT_BYTES`]. Only text
+/// and the structured copy count: image, audio and blob blocks (a
+/// `device_screenshot` or browser screenshot) have their own limits where
+/// they are made and are never cut, because a base64 image cut short is a
+/// corrupt file the model API refuses. The structured copy usually repeats
+/// the text, so it goes first; the text is then cut with one note that says
+/// how to read the rest.
+fn cap_provider_output(result: &mut CallToolResult) {
+    let structured = result.structured_content.as_ref().map_or(0, |value| {
+        serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+    });
+    if structured.saturating_add(result.text_bytes()) <= PROVIDER_MAX_OUTPUT_BYTES {
+        return;
+    }
+    result.structured_content = None;
+    result.cap_text_output(
+        PROVIDER_MAX_OUTPUT_BYTES,
+        "[rein: this result was too long to send whole. Ask for less at a time \
+         (a smaller page, a later offset or a narrower question) to read the rest.]",
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2976,6 +3011,128 @@ mod tests {
             HostId::new("host_a"),
             Some(ThreadId::new("th_1")),
         )
+    }
+
+    /// Regression: built-in tool results had no size cap, so a long one
+    /// went to the harness whole and Claude Code refused it as too large.
+    #[tokio::test]
+    async fn a_long_built_in_tool_result_is_cut_with_a_note() {
+        let hub = hub().await;
+        let message = "é".repeat(PROVIDER_MAX_OUTPUT_BYTES);
+        let context = ToolCallContext::new(scope(), "rein", Duration::from_secs(30));
+        let result = hub
+            .call_tool(
+                &scope(),
+                "rein__echo",
+                json!({"message": message}),
+                &context,
+            )
+            .await
+            .unwrap();
+        let size: usize = result
+            .content
+            .iter()
+            .map(crate::types::Content::size_bytes)
+            .sum();
+        assert!(size <= PROVIDER_MAX_OUTPUT_BYTES + 512, "{size} bytes");
+        let text = result.text_output();
+        assert!(text.starts_with("éé"), "the start is kept");
+        assert!(
+            text.contains("Ask for less at a time"),
+            "and says how to read on"
+        );
+
+        // A short one is untouched.
+        let short = hub
+            .call_tool(&scope(), "rein__echo", json!({"message": "hi"}), &context)
+            .await
+            .unwrap();
+        assert_eq!(short.text_output(), "hi");
+    }
+
+    /// Regression (WP44 r1 P0): the cap counted and cut image data, so a
+    /// `device_screenshot` JPEG became a corrupt base64 prefix and its
+    /// "W×H pixels" text was dropped.
+    #[test]
+    fn images_are_never_cut_and_their_text_survives() {
+        let image = "A".repeat(200 * 1024);
+        let mut result = CallToolResult {
+            content: vec![
+                crate::types::Content::Image {
+                    data: image.clone(),
+                    mime_type: "image/jpeg".into(),
+                },
+                crate::types::Content::text("1280×720 pixels"),
+            ],
+            structured_content: None,
+            is_error: false,
+            meta: None,
+        };
+        let before = result.clone();
+        cap_provider_output(&mut result);
+        assert_eq!(result, before, "nothing to cut: the text is small");
+        match &result.content[0] {
+            crate::types::Content::Image { data, .. } => assert_eq!(data, &image),
+            other => panic!("image moved: {other:?}"),
+        }
+        assert_eq!(result.text_output(), "1280×720 pixels");
+    }
+
+    #[test]
+    fn huge_text_is_cut_on_a_char_boundary_with_one_note_and_images_kept() {
+        let image = "B".repeat(200 * 1024);
+        let mut result = CallToolResult {
+            content: vec![
+                crate::types::Content::text("é".repeat(PROVIDER_MAX_OUTPUT_BYTES)),
+                crate::types::Content::Image {
+                    data: image.clone(),
+                    mime_type: "image/png".into(),
+                },
+                crate::types::Content::text("dropped"),
+            ],
+            structured_content: None,
+            is_error: false,
+            meta: None,
+        };
+        cap_provider_output(&mut result);
+        let texts: Vec<&str> = result
+            .content
+            .iter()
+            .filter_map(crate::types::Content::as_text)
+            .collect();
+        assert_eq!(texts.len(), 2, "the cut text and ONE note: {texts:?}");
+        assert!(texts[0].len() <= PROVIDER_MAX_OUTPUT_BYTES);
+        assert!(texts[0].chars().all(|c| c == 'é'), "cut on a char boundary");
+        assert!(texts[1].contains("Ask for less at a time"));
+        assert!(!texts.iter().any(|t| t.contains("truncated at")));
+        assert!(
+            result
+                .content
+                .iter()
+                .any(|c| matches!(c, crate::types::Content::Image { data, .. } if data == &image))
+        );
+    }
+
+    #[test]
+    fn a_long_structured_copy_is_left_out_first() {
+        let mut result = CallToolResult {
+            content: vec![crate::types::Content::text("summary")],
+            structured_content: Some(json!({"report": "x".repeat(PROVIDER_MAX_OUTPUT_BYTES)})),
+            is_error: false,
+            meta: None,
+        };
+        cap_provider_output(&mut result);
+        assert!(result.structured_content.is_none());
+        assert_eq!(result.text_output(), "summary", "the text fit, so no note");
+
+        let mut small = CallToolResult {
+            content: vec![crate::types::Content::text("summary")],
+            structured_content: Some(json!({"n": 1})),
+            is_error: false,
+            meta: None,
+        };
+        cap_provider_output(&mut small);
+        assert_eq!(small.structured_content, Some(json!({"n": 1})));
     }
 
     #[tokio::test]

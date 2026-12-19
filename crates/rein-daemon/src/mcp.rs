@@ -1125,6 +1125,10 @@ impl McpSessionProvider for McpService {
         self.hub.revoke_thread(thread_id)
     }
 
+    fn touch_thread(&self, thread_id: &ThreadId) {
+        self.hub.touch_thread(thread_id);
+    }
+
     fn take_app_call(
         &self,
         thread_id: &ThreadId,
