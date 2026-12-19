@@ -7,7 +7,7 @@ import { previewLinkOpens, previewPathFromLink } from "@/features/preview/previe
 import { isLocalLink, openLocalLink } from "@/lib/browserLinks";
 import { keepLocalUrls, parseLocalRef, remarkKeepWindowsPaths } from "@/lib/fileRefs";
 import { cachedHighlight, rememberHighlight } from "@/lib/highlightCache";
-import { splitMarkdownBlocks } from "@/lib/markdownBlocks";
+import { plainBlock, splitMarkdownBlocks } from "@/lib/markdownBlocks";
 import { copyMath, mayContainMath, useMathRendering } from "@/lib/math/detect";
 import { openPreview, resolvedTheme, useApp } from "@/lib/store/appStore";
 import { codeThemeFor, useAppearance } from "@/lib/theme/appearance";
@@ -28,6 +28,24 @@ function languageOf(className: string | undefined): string | null {
  */
 const StreamingBlock = createContext(false);
 
+/**
+ * Past this a block stays plain text with its language label: Shiki on a
+ * 2,000-line file or a large JSON dump holds the main thread for seconds.
+ */
+export const HIGHLIGHT_MAX_LINES = 1_500;
+export const HIGHLIGHT_MAX_CHARS = 200_000;
+
+/** Whether a code block is small enough to colour. */
+export function canHighlight(code: string): boolean {
+  if (code.length > HIGHLIGHT_MAX_CHARS) return false;
+  let lines = 1;
+  for (let index = code.indexOf("\n"); index >= 0; index = code.indexOf("\n", index + 1)) {
+    lines += 1;
+    if (lines > HIGHLIGHT_MAX_LINES) return false;
+  }
+  return true;
+}
+
 function CodeBlock({ code, language }: { code: string; language: string | null }) {
   const theme = useApp((state) => state.ui.theme);
   // Follows the theme too (ADR-150): High contrast uses GitHub's
@@ -43,7 +61,7 @@ function CodeBlock({ code, language }: { code: string; language: string | null }
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
-    if (!language) {
+    if (!language || !canHighlight(code)) {
       setHtml(null);
       return;
     }
@@ -60,7 +78,8 @@ function CodeBlock({ code, language }: { code: string; language: string | null }
     void (async () => {
       try {
         const { highlightCode } = await import("@/lib/theme/codeTheme");
-        const output = await highlightCode(code, language, shikiTheme);
+        const output = await highlightCode(code, language, shikiTheme, () => cancelled);
+        if (output === null) return;
         rememberHighlight(code, language, shikiTheme, output);
         if (!cancelled) setHtml(output);
       } catch {
@@ -201,6 +220,12 @@ const MarkdownBlock = memo(function MarkdownBlock({
   math: MathMode;
 }) {
   const remarkPlugins = thread ? THREAD_REMARK_PLUGINS : REMARK_PLUGINS;
+  const open = useContext(StreamingBlock);
+  // A block too big or too bracket-heavy to parse on every flush reads as
+  // its plain text (ADR-114); a finished one is parsed again once it is not.
+  if (plainBlock(text, open)) {
+    return <p style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{text}</p>;
+  }
   const plain = (
     <ReactMarkdown
       remarkPlugins={remarkPlugins}

@@ -193,3 +193,31 @@ function scan(text: string, base: Checkpoint | null): string[] | null {
   blocks.push(text.slice(blockStart));
   return blocks;
 }
+
+/** A block longer than this is never parsed: its text shows as it is. */
+export const PLAIN_BLOCK_CHARS = 200_000;
+/** The open block of a streaming reply is parsed on every flush up to this. */
+export const PLAIN_OPEN_BLOCK_CHARS = 32_000;
+/**
+ * Brackets in one block past which it is shown as text. Each `]` makes the
+ * Markdown parser look back for its `[`, so thousands of them (minified
+ * JSON or logs pasted as prose) cost far more than their length.
+ */
+export const PLAIN_BLOCK_BRACKETS = 4_000;
+
+/** Whether a block should show as plain text instead of being parsed. */
+export function plainBlock(text: string, open: boolean): boolean {
+  if (text.length > PLAIN_BLOCK_CHARS) return true;
+  if (open && text.length > PLAIN_OPEN_BLOCK_CHARS) return true;
+  // Code in a fence is not parsed for links.
+  if (text.length <= PLAIN_BLOCK_BRACKETS || FENCE.test(text)) return false;
+  let brackets = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code === 91 || code === 93) {
+      brackets += 1;
+      if (brackets > PLAIN_BLOCK_BRACKETS) return true;
+    }
+  }
+  return false;
+}

@@ -1,5 +1,6 @@
+import { codeToHtml } from "shiki";
 import { describe, expect, it } from "vitest";
-import { CODE_TOKEN_COLORS, highlightCode } from "./codeTheme";
+import { CODE_TOKEN_COLORS, HIGHLIGHT_BATCH_LINES, highlightCode } from "./codeTheme";
 import { contrast, parseColor } from "./color";
 import {
   BUILT_IN_THEMES,
@@ -88,4 +89,37 @@ describe("code blocks read on the theme's own surface (council r2)", () => {
       expect(pair?.[2], name).toBe(TEXT_FLOOR);
     }
   });
+});
+
+describe("highlighting a long block", () => {
+  // A block comment and a template literal that run across the batch
+  // boundaries, so a batch that forgot the grammar's state would colour them
+  // as code.
+  const longCode = () => {
+    const lines: string[] = [];
+    for (let index = 0; lines.length < HIGHLIGHT_BATCH_LINES * 2 + 40; index += 1) {
+      lines.push(`const value${index} = ${index} + "text"; // note ${index}`);
+      if (lines.length === HIGHLIGHT_BATCH_LINES - 2)
+        lines.push("/* a comment", "that spans", "batches */");
+      if (lines.length === HIGHLIGHT_BATCH_LINES * 2 - 1)
+        lines.push("const t = `open", "still a string`;");
+    }
+    return lines.join("\n");
+  };
+
+  it("colours it in batches exactly as one pass would", async () => {
+    const code = longCode();
+    const whole = await codeToHtml(code, { lang: "ts", theme: "github-dark" });
+    expect(await highlightCode(code, "ts", "github-dark")).toBe(whole);
+  }, 30_000);
+
+  it("stops between batches once its block is gone", async () => {
+    let batches = 0;
+    const output = await highlightCode(longCode(), "ts", "github-dark", () => {
+      batches += 1;
+      return batches > 1;
+    });
+    expect(output).toBeNull();
+    expect(batches).toBe(2);
+  }, 30_000);
 });

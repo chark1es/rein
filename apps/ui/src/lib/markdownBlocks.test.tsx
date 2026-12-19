@@ -140,3 +140,13 @@ describe("splitMarkdownBlocks while a reply streams", () => {
     expect(markdownLinesRead()).toBeLessThan(lines + 829 * 2);
   });
 });
+
+describe("Markdown parsing on pathological text", () => {
+  it("parses a long run of ']' in linear time (micromark-extension-gfm-footnote patch)", () => {
+    // Unpatched, each `]` walked back over every event before it: 32,000
+    // took over 13 s here, and 50,000 far longer.
+    const started = performance.now();
+    html("]".repeat(50_000));
+    expect(performance.now() - started).toBeLessThan(5_000);
+  }, 60_000);
+});
