@@ -116,15 +116,65 @@ fn end_marked_with(
     scan
 }
 
-/// A process can disappear between enumeration and inspection. Only
-/// ESRCH rules out a live candidate when its details are unreadable.
+/// A process can disappear between enumeration and inspection. When its
+/// details are unreadable, only ESRCH or a kernel report that it can no
+/// longer run (a zombie, or no address space left) rules it out.
 fn confirmed_exit(pid: u32) -> bool {
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
+    let Ok(raw) = libc::pid_t::try_from(pid) else {
         return false;
     };
     // SAFETY: a signal-zero probe of a positive pid from the process table.
-    (unsafe { libc::kill(pid, 0) == -1 })
-        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    let probe = unsafe { libc::kill(raw, 0) };
+    if probe == -1 {
+        return std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    }
+    // A signal still reaches an unreaped zombie, whose environment Linux
+    // hides behind root-owned /proc files.
+    defunct(pid)
+}
+
+#[cfg(target_os = "linux")]
+fn defunct(pid: u32) -> bool {
+    std::fs::read(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| defunct_stat(&stat))
+        .unwrap_or(false)
+}
+
+/// Whether a /proc/<pid>/stat line shows a task that runs no more user
+/// code: a zombie or dead task, or one that has released its memory map
+/// while exiting (a zero `vsize`; kernel threads never reach this check).
+#[cfg(any(target_os = "linux", test))]
+fn defunct_stat(stat: &[u8]) -> Option<bool> {
+    let end = stat.iter().rposition(|byte| *byte == b')')?;
+    let mut fields = std::str::from_utf8(&stat[end + 1..])
+        .ok()?
+        .split_whitespace();
+    let state = fields.next()?;
+    let vsize = fields.nth(19)?.parse::<u64>().ok()?;
+    Some(matches!(state, "Z" | "X" | "x") || vsize == 0)
+}
+
+#[cfg(target_os = "macos")]
+fn defunct(pid: u32) -> bool {
+    const SZOMB: u32 = 5; // <sys/proc.h>
+    let Ok(pid) = libc::c_int::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: a zeroed plain struct the call fills.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let Ok(size) = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()) else {
+        return false;
+    };
+    // SAFETY: an out buffer of exactly the size given.
+    let read =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    read == size && info.pbi_status == SZOMB
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn defunct(_pid: u32) -> bool {
+    false
 }
 
 /// Whether `pid` runs as this process's effective user.
@@ -461,6 +511,41 @@ mod tests {
         let mut child = Command::new("true").spawn().unwrap();
         child.wait().unwrap();
         assert!(confirmed_exit(child.id()));
+    }
+
+    #[test]
+    fn a_zombie_or_unmapped_task_is_defunct() {
+        let stat = |state: &str, vsize: u64| {
+            format!(
+                "42 (a (b) c) {state} 1 42 42 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 9999 {vsize} 0"
+            )
+        };
+        assert_eq!(defunct_stat(stat("S", 4096).as_bytes()), Some(false));
+        assert_eq!(defunct_stat(stat("R", 0).as_bytes()), Some(true));
+        assert_eq!(defunct_stat(stat("Z", 4096).as_bytes()), Some(true));
+        assert_eq!(defunct_stat(stat("X", 4096).as_bytes()), Some(true));
+        assert_eq!(defunct_stat(b"42 (truncated) S 1"), None);
+    }
+
+    /// An exited but unreaped marked process has an unreadable environment
+    /// yet still answers signal zero. It must not make the scan incomplete.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_unreaped_marked_child_does_not_leave_the_scan_incomplete() {
+        let ours = format!("zombie-{}", std::process::id());
+        let mut child = Command::new("true").env(ENV, &ours).spawn().expect("true");
+        let since = start_time(child.id()).unwrap_or(0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !defunct(child.id()) {
+            assert!(std::time::Instant::now() < deadline, "child never exited");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_ne!(carries(child.id(), &ours), Some(true));
+        assert!(confirmed_exit(child.id()));
+        let scan = end_marked_with(&ours, since, Listeners::End, None, |_| false);
+        child.wait().expect("wait");
+        assert!(scan.attempts.is_empty(), "{scan:?}");
+        assert!(scan.complete, "{scan:?}");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
