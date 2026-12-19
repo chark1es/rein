@@ -385,6 +385,22 @@ function ensureTurn(draft: Draft, turnId: TurnId, startedAt: string): StreamTurn
   return turn;
 }
 
+/**
+ * Drops the in-flight rows a rebuilt log already holds: a row whose own item
+ * id is in the transcript (ADR-093). A row still sending or waiting has no
+ * journaled item, so it always stays. A row for a daemon that names its own
+ * ids (`legacy`) stays too: a rebuild folds every message at the time of the
+ * fold, so equal words cannot tell this send from an earlier one, and its
+ * item clears it when it arrives.
+ */
+export function withoutDeliveredPending(log: ThreadLog): ThreadLog {
+  if (log.pending.length === 0) return log;
+  const pending = log.pending.filter(
+    (message) => message.sending || message.legacy === true || !messageExists(log, message.id),
+  );
+  return pending.length === log.pending.length ? log : { ...log, pending };
+}
+
 function messageExists(log: ThreadLog, itemId: string): boolean {
   return log.turns.some((turn) =>
     turn.items.some((item) => item.kind === "message" && item.itemId === itemId),
@@ -605,7 +621,16 @@ function foldInto(draft: Draft, event: Event, at: string): void {
       const imported = event.at != null;
       if (item.kind === "message") {
         if (item.role === "user") {
-          if (messageExists(draft.log, item.item_id)) return;
+          if (messageExists(draft.log, item.item_id)) {
+            // A repeat of an item already folded (a rebuild's page and its
+            // held copy) still clears the in-flight row with its id, or that
+            // row would stay below the transcript as a second copy for good.
+            const own = draft.log.pending.findIndex((message) => message.id === item.item_id);
+            if (own >= 0) {
+              writable(draft).pending = draft.log.pending.filter((_, index) => index !== own);
+            }
+            return;
+          }
           // A row sent with a client message id carries the item id the
           // daemon journals it under (ADR-093). A keyed item replaces only the
           // row with its id: never a different reply with the same words, or

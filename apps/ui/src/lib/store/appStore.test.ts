@@ -386,6 +386,64 @@ describe("loadThread", () => {
       .flatMap((item) => (item.kind === "message" ? [item.text] : []));
     expect(texts).toEqual(["first page", "second page"]);
   });
+
+  it("shows a send accepted during a rebuild once, not again below the transcript", async () => {
+    const threadId = "rebuilt_thread";
+    const summary = threadSummary({ threadId, host: "page_host" });
+    const sent = {
+      seq: 4,
+      event: {
+        type: "item_completed",
+        thread_id: threadId,
+        turn_id: "turn-4",
+        item: {
+          kind: "message",
+          item_id: "item_client_sent",
+          role: "user",
+          text: "ship it",
+          attachments: [],
+        },
+      },
+    };
+    // On screen: the accepted send, and its live event held during the load.
+    store.setState({
+      ...getState(),
+      logs: {
+        ...getState().logs,
+        [threadId]: {
+          ...createThreadLog(),
+          loaded: true,
+          pending: [
+            {
+              id: "item_client_sent",
+              text: "ship it",
+              attachments: [],
+              at: "2026-12-19T10:00:00.000Z",
+              sending: false,
+            },
+          ],
+          held: [sent as never],
+        },
+      },
+    });
+    // The page already carries the journaled message.
+    fake.request.mockResolvedValueOnce({
+      type: "thread",
+      summary,
+      events: [sent],
+      next_seq: 4,
+      more: false,
+    });
+
+    await loadThread(threadId, 0, { fresh: true });
+
+    const log = getState().logs[threadId];
+    expect(log?.pending).toEqual([]);
+    const copies = (log?.turns ?? [])
+      .flatMap((turn) => turn.items)
+      .filter((item) => item.kind === "message" && item.text === "ship it");
+    expect(copies).toHaveLength(1);
+  });
 });
 
 describe("a create reply and a generated title in either order", () => {

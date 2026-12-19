@@ -141,6 +141,7 @@ import {
   type PendingMessage,
   type StreamTurn,
   type ThreadLog,
+  withoutDeliveredPending,
 } from "./projection";
 import { forgetStreamPlaces } from "./streamPlaces";
 import { mergeThreadList } from "./threadList";
@@ -4562,8 +4563,9 @@ export async function loadThread(
       if (!page.more || pages > 10_000) {
         const current = getState();
         const onScreen = current.logs[threadId];
-        // A fresh log keeps the sends this device still has in flight.
-        if (fresh && onScreen) log = { ...log, pending: onScreen.pending };
+        // A fresh log keeps the sends this device still has in flight, but
+        // not one its pages already carried: that would show it twice.
+        if (fresh && onScreen) log = withoutDeliveredPending({ ...log, pending: onScreen.pending });
         const held = [...(onScreen?.held ?? [])].sort((left, right) => left.seq - right.seq);
         log = foldEvents(log, held);
         // More arrived than were held: what the log has is right but may stop
