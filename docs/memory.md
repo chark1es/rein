@@ -30,6 +30,11 @@ Everything is in `memory.db` in the daemon's data directory (SQLite, WAL), separ
 thread journal, plus `memory-settings.json` for the settings. Nothing is uploaded: a memory leaves
 the machine only inside a turn, as part of what the harness sends its model provider.
 
+Writes go one at a time. Each one takes SQLite's write lock as it starts (`BEGIN IMMEDIATE`), so
+a write that finds the lock held, by a write that just failed and is still being rolled back or by
+another program with `memory.db` open, waits up to five seconds instead of failing with
+"database is locked".
+
 ## Scopes and kinds
 
 | Scope | Visible to | Kinds |

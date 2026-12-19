@@ -1146,6 +1146,58 @@ async fn credentials_are_refused_in_every_stored_text() {
     }
 }
 
+/// A write that finds SQLite's write lock held by another connection waits
+/// for it (`busy_timeout`) instead of failing with "database is locked". The
+/// lock here is held the way a refused write leaves it for a moment: its
+/// transaction is dropped and the rollback is still queued on that
+/// connection. A deferred `BEGIN` read first and then got `SQLITE_BUSY` at
+/// once when it tried to write, which made
+/// `credentials_are_refused_in_every_stored_text` flaky.
+#[tokio::test]
+async fn a_write_waits_for_a_write_lock_held_elsewhere() {
+    use sqlx::{ConnectOptions, Connection};
+    // `other` holds the write lock until the spawned task rolls back.
+    let (dir, store) = file_store().await;
+    let saved = store
+        .insert(
+            new(MemoryScopeKind::Project, "git:a", "Run make test", ""),
+            &Actor::User,
+            "",
+        )
+        .await
+        .unwrap();
+    let mut other = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(dir.path().join("memory.db"))
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut other)
+        .await
+        .unwrap();
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        sqlx::query("ROLLBACK").execute(&mut other).await.unwrap();
+        other.close().await.unwrap();
+    });
+    let updated = store
+        .update(
+            &saved.id,
+            Change {
+                body: Some("run make check".into()),
+                ..Change::default()
+            },
+            &Actor::User,
+            "",
+            None,
+        )
+        .await;
+    release.await.unwrap();
+    let updated = updated.unwrap();
+    assert_eq!(updated.body, "run make check");
+    assert_eq!(updated.revision, 2);
+}
+
 #[tokio::test]
 async fn deleting_a_memory_removes_the_suggestions_about_it() {
     let (_dir, store) = file_store().await;
