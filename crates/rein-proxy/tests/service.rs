@@ -48,6 +48,7 @@ async fn enable_all(service: &ProxyService, id: &ProxyProfileId) {
 fn spec_for(applied: &AppliedOverride) -> SessionSpec {
     SessionSpec {
         session_instructions: None,
+        stable_instructions: None,
         prompt_suggestions: None,
         effort_named: false,
         workspace: PathBuf::from("/tmp"),

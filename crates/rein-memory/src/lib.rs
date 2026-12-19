@@ -11,6 +11,7 @@
 #![deny(missing_docs)]
 
 pub mod budget;
+pub mod layers;
 pub mod model;
 pub mod project;
 pub mod rank;

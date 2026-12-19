@@ -441,6 +441,8 @@ pub struct FakeHarness {
     session_starts: Option<SessionStarts>,
     /// Every startup's session instructions, when a test asked for them.
     session_instructions: Option<SessionInstructions>,
+    /// Every startup's instruction block (ADR-242), when a test asked.
+    stable_instructions: Option<StableInstructionsLog>,
     /// Every startup's suggested-prompt gate, when a test asked for them.
     suggestion_gates: Option<SuggestionGates>,
     /// Sessions start without their instructions, as Claude Code does when
@@ -821,6 +823,21 @@ impl SessionInstructions {
     }
 }
 
+/// The instruction block (ADR-242) each startup of one fake harness
+/// carried, in order (`None` for a startup without one).
+#[derive(Clone, Debug, Default)]
+pub struct StableInstructionsLog(Arc<Mutex<Vec<Option<crate::StableInstructions>>>>);
+
+impl StableInstructionsLog {
+    /// Every startup so far, oldest first.
+    pub fn get(&self) -> Vec<Option<crate::StableInstructions>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
 /// Failure to simulate on the first native handoff only.
 #[derive(Clone, Copy, Debug)]
 pub enum HistoryFailure {
@@ -1072,6 +1089,7 @@ impl Default for FakeHarness {
             session_models: None,
             session_starts: None,
             session_instructions: None,
+            stable_instructions: None,
             suggestion_gates: None,
             drop_session_instructions: false,
             sent_prompts: None,
@@ -1600,6 +1618,13 @@ impl FakeHarness {
     pub fn with_session_instructions(mut self) -> (Self, SessionInstructions) {
         let log = SessionInstructions::default();
         self.session_instructions = Some(log.clone());
+        (self, log)
+    }
+
+    /// Records each startup's instruction block (ADR-242).
+    pub fn with_stable_instructions(mut self) -> (Self, StableInstructionsLog) {
+        let log = StableInstructionsLog::default();
+        self.stable_instructions = Some(log.clone());
         (self, log)
     }
 
@@ -2306,6 +2331,16 @@ impl Harness for FakeHarness {
                     spec.session_instructions.clone()
                 });
         }
+        if let Some(log) = &self.stable_instructions {
+            log.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(if self.drop_session_instructions {
+                    None
+                } else {
+                    spec.stable_instructions.clone()
+                });
+        }
         if let Some(gates) = &self.suggestion_gates {
             gates
                 .0
@@ -2545,8 +2580,12 @@ impl Harness for FakeHarness {
         let delay = self.send_delay.unwrap_or(env_delay);
 
         let names_session = !(self.text_without_session_started && spec.native_fork);
-        let instructions_applied =
-            spec.session_instructions.is_some() && !self.drop_session_instructions;
+        // Like the real adapters: only a Claude Code session has a channel
+        // for instructions (ADR-242); every other kind answers `false` and
+        // gets them in a user message.
+        let instructions_applied = self.kind == HarnessKind::ClaudeCode
+            && (spec.session_instructions.is_some() || spec.stable_instructions.is_some())
+            && !self.drop_session_instructions;
         Ok(Box::new(FakeSession {
             instructions_applied,
             kind: self.kind,
@@ -2833,7 +2872,7 @@ impl HarnessSession for FakeSession {
         self.process_id
     }
 
-    fn session_instructions_applied(&self) -> bool {
+    fn instruction_channel_applied(&self) -> bool {
         self.instructions_applied
     }
 
@@ -3666,6 +3705,7 @@ fn uuid_like(path: &std::path::Path) -> String {
 pub fn test_spec() -> SessionSpec {
     SessionSpec {
         session_instructions: None,
+        stable_instructions: None,
         prompt_suggestions: None,
         effort_named: false,
         workspace: PathBuf::from("/tmp/rein-workspace"),

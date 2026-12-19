@@ -445,6 +445,7 @@ impl ThreadManager {
             group: conversation.group,
             goal: None,
             goal_controls: Vec::new(),
+            instructions: Default::default(),
             moves: crate::journal::ThreadMoves {
                 project: Some(project.to_owned()),
                 ..Default::default()

@@ -49,6 +49,7 @@ mod host_load;
 mod host_update;
 mod ids;
 pub mod import;
+pub mod instructions;
 pub mod issues;
 pub mod legacy;
 pub mod library_sync;
@@ -161,6 +162,13 @@ pub use import::{
     ImportEvent, ImportProgress, ImportProject, ImportScan, ImportSource, ImportedSource,
     migrated_claim_key, path_keyed_source_fingerprint, path_keyed_source_key,
     path_keyed_source_size, path_source_key, source_key,
+};
+pub use instructions::{
+    EffectiveInstructions, INSTRUCTION_LAYER_MAX_BYTES, INSTRUCTION_LAYERS_TOTAL_MAX_BYTES,
+    InstructionBlock, InstructionBlockState, InstructionChannel, InstructionLayer,
+    InstructionLayerRef, InstructionProject, InstructionPutOutcome, InstructionRefusal,
+    InstructionRevision, InstructionSecretKind, InstructionSource, InstructionsRequest,
+    ThreadInstructionStatus, ThreadInstructions,
 };
 pub use issues::*;
 pub use local_servers::{

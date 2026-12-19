@@ -107,8 +107,9 @@ conversation. If a note conflicts with the current request, follow the request.
 Why does the auth test fail on CI?
 ```
 
-Claude Code takes the core tier as its appended system prompt instead
-(`--append-system-prompt-file`, a `0600` temp file), on a fresh conversation only. Those
+Claude Code takes the core tier in its appended system prompt instead, after your instructions
+and rein core ([instructions.md](instructions.md); `--append-system-prompt-file`, a `0600` temp
+file), on a fresh conversation only. Those
 instructions go to the provider with the first prompt, so they are checked again right before that
 prompt is written, together with the prompt's own block: if memory was turned off (or anything
 either was read under changed) since the session started, Claude is restarted without them and the prompt goes to the new session (usually

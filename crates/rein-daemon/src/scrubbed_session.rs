@@ -165,8 +165,8 @@ impl HarnessSession for ScrubbedSession {
         self.scrub(result)
     }
 
-    fn session_instructions_applied(&self) -> bool {
-        self.inner.session_instructions_applied()
+    fn instruction_channel_applied(&self) -> bool {
+        self.inner.instruction_channel_applied()
     }
 
     fn provider_turn(&self) -> ProviderTurn {

@@ -68,6 +68,7 @@ pub mod host_load;
 pub mod host_update;
 pub mod hosts;
 pub mod import;
+pub mod instructions;
 pub mod issue_links;
 pub mod journal;
 pub mod legacy;

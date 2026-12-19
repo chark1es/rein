@@ -1055,6 +1055,17 @@ impl DaemonBuilder {
         outside.set_memory(Arc::clone(&memory));
         memory.start();
 
+        // The person's instruction layers (ADR-242) live in memory.db and are
+        // read whether or not memory is switched on.
+        let instructions = Arc::new(
+            crate::instructions::InstructionService::open(
+                rein_memory::layers::LayerStore::new(memory.store().clone()),
+                hosts.local_id().as_str().to_owned(),
+            )
+            .await,
+        );
+        manager.set_instructions(Arc::clone(&instructions));
+
         // Agents using a desktop app's built-in browser (ADR-148): the tools
         // list only while Labs → Agent browser access is on.
         let browser_agent =
@@ -1297,6 +1308,7 @@ impl DaemonBuilder {
             guest,
             schedules,
             memory,
+            instructions,
             workflows,
             browser_agent,
             device_hub,
@@ -1359,6 +1371,8 @@ pub struct Daemon {
     schedules: Arc<ScheduleService>,
     /// Cross-harness memory (ADR-085).
     memory: Arc<crate::memory::MemoryService>,
+    /// The person's instruction layers (ADR-242).
+    instructions: Arc<crate::instructions::InstructionService>,
     /// Durable workflows (ADR-152).
     workflows: Arc<crate::workflows::WorkflowService>,
     /// Agents using a desktop app's built-in browser (ADR-148).
@@ -1527,6 +1541,11 @@ impl Daemon {
     /// Cross-harness memory (tests and diagnostics).
     pub fn memory(&self) -> Arc<crate::memory::MemoryService> {
         Arc::clone(&self.memory)
+    }
+
+    /// The person's instruction layers (tests and diagnostics).
+    pub fn instructions(&self) -> Arc<crate::instructions::InstructionService> {
+        Arc::clone(&self.instructions)
     }
 
     /// Durable workflows (tests and diagnostics).
@@ -1722,6 +1741,7 @@ impl Daemon {
             ),
             schedules: Arc::clone(&self.schedules),
             memory: Arc::clone(&self.memory),
+            instructions: Arc::clone(&self.instructions),
             workflows: Arc::clone(&self.workflows),
             device_hub: Arc::clone(&self.device_hub),
             uptime: Arc::clone(&uptime),

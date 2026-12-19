@@ -16485,3 +16485,61 @@ secret or a command could reach something the person never chose.
   watcher) alone, as it already does the Windows launcher variable, so an operator's secret survives
   an update. An embedder that never calls it keeps reading the variable as before. The terminal
   blocklist (WP17) stays as a second layer.
+
+## ADR-242: Your instructions for every harness: two layers, rein core last, a fingerprint per conversation
+
+**Status:** Accepted. First package of the system prompt, memory and compaction program (ADR-240..249).
+Amends ADR-087 (the session-instructions channel and `session_instructions_applied`) and ADR-128
+(the display guidance now rides inside rein core).
+
+People wanted to tell every agent the same standing things once ("answer briefly", "use pnpm in
+this repository") instead of repeating them per harness, and rein had no place for it: Claude Code
+got rein's display guidance in its appended system prompt, other harnesses got nothing, and a
+resumed Claude conversation keeps the system prompt its first request recorded
+(`--system-prompt-snapshot`), so an appended file only reaches fresh conversations.
+
+- **Two layers the person writes, rein core last.** Settings → Instructions edits one layer for all
+  projects and one per project (memory's project id, ADR-086); a project layer can drop the first
+  (`inherit_global: false`). They are composed as `<rein_instructions scope=…>` blocks, the
+  person's text escaped against `<rein_`, followed by `<rein_core>`: a scope sentence, the display
+  guidance, the precedence rules (project over global, the person over CLAUDE.md/AGENTS.md, the
+  current message over everything) and what rein's in-message blocks are, with empty slots for
+  the memory and recall sections later packages fill. No variables, no computer or thread layers.
+- **Rows in `memory.db`, opened whether or not memory is on.** Migration 0005 adds
+  `prompt_layers`, `prompt_layer_revisions` and `instruction_snapshots`. A save names its base
+  revision (`stale` otherwise), is cleaned of NUL, bidi and zero-width controls, and is refused
+  over 8 KiB per layer or 16 KiB together, or when it looks like a credential (only the kind is
+  named). Layer writes never move the memory content generation. Rows, not files: a file edited in
+  two places loses an update, and "Open in my editor" on the desktop is a private temp file whose
+  Apply goes through the same revision check.
+- **Composition never fails or truncates.** When the context window is known and the layers would
+  take more than 5% of it, the all-projects layer is left out whole first; a layer that now looks
+  like a credential is left out too; the thread is told once per block.
+- **A fingerprint per conversation, and the live session decides the channel.** `fp = blake3`
+  of the block alone (P1 memory, which still rides Claude's append beside it, is outside it, so a
+  memory edit never sends an instruction update). The thread row records `launch_fp`,
+  `effective_fp`, `channel_sent_fp`, `fallback_sent_fp` and the update sent per session key,
+  cleared whenever the provider conversation is replaced. `session_instructions_applied()` is
+  renamed `instruction_channel_applied()` and answered per live session; the static
+  `HarnessCapabilities::session_instructions` is gone. Claude answers `true` when its append file
+  was written; every other adapter answers `false` until it has a channel (WP05).
+- **Rules for the next plain message.** Channel applied: when the conversation's record
+  (`effective_fp`) differs from the current block, the message opens with
+  `<rein_instructions_update>` carrying the full block (empty layers explicit, rein core
+  included), once per session key. No channel: a block with content goes once as
+  `<rein_instructions>`, and every later change, an emptied block included, as an update. A thread
+  from before this ADR (no fp) gets one only when the block has content. Never on steers or `/`
+  commands; the journaled text stays the person's. After Claude's `compact_boundary`,
+  `effective_fp = launch_fp` (VT-12). Adapters report their own deliveries with
+  `HarnessEvent::InstructionsDelivered { fp, via }`.
+- **Native channels only for content (DL-56).** `SessionSpec::stable_instructions` goes to a
+  non-Claude adapter only when the block is meaningful or the conversation already holds one, so
+  an upgrade with nothing configured turns on no experimental API anywhere. Claude always gets it.
+- **Effective prompt view and thread chip.** `instructions.effective` lists each block with its
+  source, state, bytes, tokens and channel, the harness base prompt and the repository files the
+  harness loads; with a thread it says whether an update is pending and returns the text last sent
+  (kept 30 days after last use). Text generation never sees the layers.
+
+Consequences: Claude's appended prompt grows by rein core's scope and precedence lines (about
+1 KB) for everyone. Non-Claude harnesses get the person's layers in a user message until WP05
+gives them native channels. Layers are per computer until vault sync (WP10).
