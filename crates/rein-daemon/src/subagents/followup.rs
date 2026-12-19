@@ -328,6 +328,8 @@ impl Inner {
             record.turns_started = 0;
             record.turns_completed = 0;
             record.cancel_requested = false;
+            // A new run owes its own news; the last run's is moot.
+            record.wake_owed = false;
             record.budget_error = None;
             record.last_error = None;
             record.view.state = SubagentState::Running;

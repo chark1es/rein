@@ -6,9 +6,11 @@
 //! for, or cancelled from the thread that owns the token. The tools therefore
 //! never take a parent thread from the model.
 //!
-//! Waits are clamped below the hub's tool timeout ([`MAX_RESULT_WAIT`]) so a
-//! healthy `get_subagent_result` always answers instead of the transport
-//! timing out underneath it; the caller polls again when the child is slow.
+//! Waits are clamped ([`MAX_RESULT_WAIT`]) below the strictest harness MCP
+//! client deadline, so a healthy `get_subagent_result` always answers instead
+//! of the transport timing out underneath it; the caller polls again when the
+//! child is slow. A long answer is paged ([`RESULT_PAGE_BYTES`]) so it always
+//! fits the hub's output cap.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,8 +29,19 @@ use super::{SubagentError, SubagentManager};
 
 /// Default bounded wait for [`SubagentProvider`]'s result tool.
 const DEFAULT_RESULT_WAIT: Duration = Duration::from_secs(30);
-/// Longest wait the result tool accepts, kept below the hub's 300s call cap.
-const MAX_RESULT_WAIT: Duration = Duration::from_secs(180);
+/// Longest wait the result tool accepts.
+///
+/// OpenCode's MCP client gives up on a tool call after 60 seconds, and a call
+/// that times out there returns nothing: the agent sees a transport error and
+/// may spawn the child again. 45 seconds answers every harness in time, with
+/// "still running", so the agent polls again (as T3 Code bounds its waits).
+const MAX_RESULT_WAIT: Duration = Duration::from_secs(45);
+/// How much of a child's answer one `get_subagent_result` returns. The page
+/// travels three times (as text, and as `result` both beside and inside the
+/// structured view, which older readers expect), and together they stay below
+/// the hub's cap on built-in tool output; were escaping to push them over,
+/// the hub drops the structured copy and the text page still fits whole.
+const RESULT_PAGE_BYTES: usize = 24 * 1024;
 
 /// The `rein` subagent tool set.
 pub struct SubagentProvider {
@@ -176,10 +189,13 @@ impl ToolProvider for SubagentProvider {
             ),
             read_only_tool(
                 "get_subagent_result",
-                "Wait up to wait_secs for a subagent you started to finish, then return its \
-                 handoff: result text, usage and changed files. A question or approval it raises \
-                 shows on this thread for the person. A timed-out wait says wait_timed_out and \
-                 does not stop the child; call again to keep waiting.",
+                "Wait up to wait_secs (at most 45) for a subagent you started to finish, then \
+                 return its handoff: result text, usage and changed files. A question or approval \
+                 it raises shows on this thread for the person. A timed-out wait says \
+                 wait_timed_out and does not stop the child; call again to keep waiting. When it \
+                 finishes while this thread is idle, this thread is told, so you can also end \
+                 your turn instead of polling. A long result comes in pages: call again with \
+                 next_offset to read on.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -187,8 +203,13 @@ impl ToolProvider for SubagentProvider {
                         "wait_secs": {
                             "type": "integer",
                             "minimum": 0,
-                            "maximum": 180,
-                            "description": "Bounded wait in seconds (default 30, max 180)."
+                            "maximum": 45,
+                            "description": "Bounded wait in seconds (default 30, max 45)."
+                        },
+                        "offset": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Where to start reading a long result text, in bytes: the next_offset of the previous page (default 0)."
                         }
                     },
                     "required": ["subagent_id"],
@@ -344,6 +365,10 @@ impl ToolProvider for SubagentProvider {
             "get_subagent_result" => {
                 let id = subagent_id(&arguments)?;
                 let wait = result_wait(&arguments)?;
+                let offset = arguments
+                    .get("offset")
+                    .and_then(Value::as_u64)
+                    .map_or(0, |offset| usize::try_from(offset).unwrap_or(usize::MAX));
                 context
                     .report_progress(
                         0.0,
@@ -357,7 +382,12 @@ impl ToolProvider for SubagentProvider {
                     .await
                     .map_err(to_tool_error)?;
                 ensure_parent(&view, &parent)?;
-                Ok(result_view(&view))
+                // The parent agent has the result now: the child's end does
+                // not wake it again.
+                if view.is_terminal() {
+                    self.manager().note_result_read(&id).await;
+                }
+                Ok(result_view(&view, offset))
             }
             "cancel_subagent" => {
                 let id = subagent_id(&arguments)?;
@@ -660,38 +690,99 @@ fn views_result(views: &[SubagentView]) -> CallToolResult {
     result_with(structured, lines.join("\n"), false)
 }
 
-fn result_view(view: &SubagentView) -> CallToolResult {
+fn result_view(view: &SubagentView, offset: usize) -> CallToolResult {
     // As T3 Code's wait: a timed-out wait says so, and the child keeps going.
+    let page = view
+        .result
+        .as_ref()
+        .map(|result| page_of(&result.text, offset));
+    let mut paged = view.clone();
+    if let (Some(result), Some(page)) = (paged.result.as_mut(), page.as_ref()) {
+        result.text = page.text.to_owned();
+    }
     let structured = json!({
-        "subagent": view,
+        "subagent": paged,
         "wait_timed_out": !view.is_terminal(),
-        "result": view.result,
+        "result": paged.result,
+        "text_offset": page.as_ref().map(|page| page.start),
+        "text_bytes": view.result.as_ref().map(|result| result.text.len()),
+        "next_offset": page.as_ref().and_then(|page| page.next),
     });
-    let text = match view.result.as_ref() {
-        Some(result) if view.state == rein_protocol::SubagentState::Completed => {
+    let text = match (view.result.as_ref(), page.as_ref()) {
+        (Some(result), Some(page)) if view.state == rein_protocol::SubagentState::Completed => {
             if result.text.trim().is_empty() {
                 format!("{} completed without a text result", view.subagent_id)
             } else {
-                result.text.clone()
+                page.with_footer(result.text.len())
             }
         }
-        Some(result) if result.error.is_some() => format!(
+        (Some(result), _) if result.error.is_some() => format!(
             "{} finished as {:?}: {}",
             view.subagent_id,
             view.state,
             result.error.as_deref().unwrap_or("no detail")
         ),
-        Some(_) => format!(
+        (Some(_), _) => format!(
             "{} finished as {:?} with no text result",
             view.subagent_id, view.state
         ),
-        None => format!(
+        _ => format!(
             "{} is still {:?}; the wait timed out and it keeps running. Do other work, or call \
              get_subagent_result again to keep waiting",
             view.subagent_id, view.state
         ),
     };
     result_with(structured, text, false)
+}
+
+/// One page of a child's answer.
+struct Page<'a> {
+    text: &'a str,
+    start: usize,
+    next: Option<usize>,
+}
+
+impl Page<'_> {
+    /// The page, with where to read on when more follows.
+    fn with_footer(&self, total: usize) -> String {
+        match self.next {
+            Some(next) => format!(
+                "{}\n\n[rein: bytes {}–{} of {total}. Call get_subagent_result with offset={next} \
+                 to read on.]",
+                self.text, self.start, next
+            ),
+            None if self.start > 0 => format!(
+                "{}\n\n[rein: bytes {}–{total} of {total}, the end of the result.]",
+                self.text, self.start
+            ),
+            None => self.text.to_owned(),
+        }
+    }
+}
+
+/// The [`RESULT_PAGE_BYTES`] of `text` from `offset`, both ends moved back to
+/// a character boundary. An offset past the end reads as an empty last page.
+fn page_of(text: &str, offset: usize) -> Page<'_> {
+    let floor = |mut at: usize| {
+        at = at.min(text.len());
+        while !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
+    };
+    let start = floor(offset);
+    let mut end = floor(start.saturating_add(RESULT_PAGE_BYTES));
+    if end == start && start < text.len() {
+        // A page always moves forward, even past one wide character.
+        end = (start + 1..=text.len())
+            .find(|at| text.is_char_boundary(*at))
+            .unwrap_or(text.len());
+    }
+    Page {
+        text: &text[start..end],
+        start,
+        next: (end < text.len()).then_some(end),
+    }
 }
 
 fn result_with(structured: Value, text: String, is_error: bool) -> CallToolResult {
@@ -749,5 +840,82 @@ mod tests {
         let wait = result_wait(&json!({"wait_secs": 10_000})).unwrap();
         assert_eq!(wait, MAX_RESULT_WAIT);
         assert_eq!(result_wait(&json!({})).unwrap(), DEFAULT_RESULT_WAIT);
+    }
+
+    #[test]
+    fn a_result_wait_answers_inside_opencodes_sixty_second_deadline() {
+        // OpenCode cuts an MCP tool call at 60 s and the agent then sees a
+        // transport error instead of "still running".
+        let wait = result_wait(&json!({"wait_secs": 180})).unwrap();
+        assert!(wait <= Duration::from_secs(45), "waits {wait:?}");
+    }
+
+    fn finished_view(text: String) -> SubagentView {
+        let mut view = SubagentView {
+            subagent_id: SubagentId::new("sa_1"),
+            parent_thread_id: ThreadId::new("th_parent"),
+            child_thread_id: Some(ThreadId::new("th_child")),
+            task: "t".into(),
+            harness: HarnessKind::Codex,
+            host: HostId::new("host_local"),
+            model: "m".into(),
+            isolation: SubagentIsolation::Shared,
+            workspace_path: "/tmp".into(),
+            branch: None,
+            depth: 1,
+            state: rein_protocol::SubagentState::Completed,
+            agent_state: rein_protocol::AgentState::Done,
+            progress: Default::default(),
+            budget: Default::default(),
+            context: Default::default(),
+            credential: rein_protocol::SubagentCredential {
+                label: "parent".into(),
+                shared_with_parent: true,
+            },
+            created_at: chrono::Utc::now(),
+            started_at: None,
+            finished_at: None,
+            result: None,
+            remote: None,
+            nested: None,
+        };
+        view.result = Some(rein_protocol::SubagentResult {
+            text,
+            ..Default::default()
+        });
+        view
+    }
+
+    #[test]
+    fn a_long_result_comes_in_pages_that_fit_the_hub_cap() {
+        let text = "é".repeat(RESULT_PAGE_BYTES + 7); // two pages and a bit, in bytes
+        let view = finished_view(text.clone());
+        let mut read = String::new();
+        let mut offset = 0;
+        for _ in 0..6 {
+            let result = result_view(&view, offset);
+            let structured = result.structured_content.clone().expect("structured");
+            let page = structured["result"]["text"]
+                .as_str()
+                .expect("page")
+                .to_owned();
+            let size = serde_json::to_vec(&structured).unwrap().len() + result.text_bytes();
+            assert!(
+                size <= rein_mcp::hub::PROVIDER_MAX_OUTPUT_BYTES,
+                "a page of {size} bytes would be cut"
+            );
+            read.push_str(&page);
+            match structured["next_offset"].as_u64() {
+                Some(next) => {
+                    assert!(result.text_output().contains(&format!("offset={next}")));
+                    offset = next as usize;
+                }
+                None => break,
+            }
+        }
+        assert_eq!(read, text, "the pages add up to the whole result");
+        // A short result reads whole, with no footer.
+        let short = result_view(&finished_view("done".into()), 0);
+        assert_eq!(short.text_output(), "done");
     }
 }

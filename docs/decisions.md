@@ -15458,6 +15458,69 @@ it was minted even while its agent kept using it.
   timer that re-touches during a long turn is a follow-up.
 
 
+## ADR-225: Subagents wake their idle parent and survive restarts; schedules keep time through sleep
+
+**Status:** Accepted (2026-12-19). Extends ADR-038 (subagents), ADR-078 (thread waits), ADR-117
+(continue after restart), ADR-152 (workflow steps) and the scheduled-task runner. Ports t3code
+#32573, #23542, #51994 (wake and delivery), #15323 (restarts keep delegated tasks), #15622 and
+#35032 (bounded result waits), #46465 (workflow deadlines) and #47722 (clock steps).
+
+**Problem.** A parent agent that started a subagent, checked once and ended its turn never heard
+the result: the child's end only appended a display row, so in an unattended run the work stopped.
+A daemon restart, which every update is, folded each running local subagent into `failed`, even
+though rein continues every other cut-short turn. `get_subagent_result` waited up to 180 s, past
+OpenCode's 60 s MCP tool deadline, so an OpenCode parent got a transport error instead of "still
+running". A workflow agent step's timeout started again at full length after each restart. The
+scheduler slept until the next slot on tokio's monotonic clock, which stops while Linux and macOS
+are suspended, so a daily 09:00 task fired hours late after a night asleep. And a wall clock that
+stepped back between a slot's admission and its run (WSL2 after host sleep) re-armed the same slot.
+
+### Decision
+
+1. **A finished child wakes its idle parent, once.** A run that ends completed, failed or over
+   budget sets `wake_owed` on its record (stored, `#[serde(default)]`, so an older row never wakes
+   anyone after an upgrade), under the same records lock that makes it terminal. The parent's own
+   `get_subagent_result` that returns the terminal result clears it under that lock, so a read and
+   a wake never both deliver. The supervisor's tick sends what is owed, as one
+   `send_automatic_message` per parent naming every owed child (answers inline up to 16,000 bytes,
+   else where to read them, worded like t3code's delegated-completion wake), only when the parent
+   is not busy (`thread_is_busy`: no turn running, queued or paused on a limit), and only 2 s after
+   the child ended, so a polling parent reads first and children that end together share a turn. A
+   stop (`cancelled`) is not news. A parent that is gone, settled, or is itself a subagent child
+   whose own run is over drops the debt. A child on another computer is told the same way from
+   its finish row (`finish_remote`); a child running here for another computer is not (that
+   computer's link carries it). A send that fails is logged and not retried on every tick.
+2. **A restart continues a running local subagent.** `restart_mark` now marks a child of a thread
+   here like any thread; a child another computer asked for (subagent id, no parent here) is still
+   never marked (ADR-157). On restore, a non-terminal local record whose child thread rein will
+   continue on its own (`restart_continuation`, the same `automatic_continue_block` ADR-117 uses)
+   stays `running`, and its continuation turn, which is the cut-short turn going on, is not counted
+   again against `max_turns`. If the continuation has not started within 3 minutes the record ends
+   `failed` with the restart reason. When rein will not continue it, the record ends `failed` as
+   before and the child's mark is dropped, so nothing continues it behind the failed record.
+3. **Result waits answer within 45 s, and long results are paged.** `get_subagent_result` clamps
+   `wait_secs` to 45 for every harness (one rule instead of per-harness limits), below the
+   strictest client deadline. Its text comes in 24 KiB pages (`offset`, `next_offset`,
+   `text_bytes`), so with the structured copies it fits ADR-224's 80 KiB cap on built-in tools.
+4. **Workflow agent steps keep their deadline.** The wait gets `timeout − (now − started_at)` from
+   the step's stored start, at least zero; downtime counts, and a clock that stepped back never
+   stretches it.
+5. **The scheduler sleeps in slices of at most 60 s** and re-reads the wall clock after each, so a
+   slot due during a suspend fires within a minute of waking. The workflow runner already caps its
+   sleep at 60 s.
+6. **The next slot is counted from the later of the slot and the clock**, in the run's record and
+   in admission's computability check, so `next_after`'s strict "after" never returns the slot
+   that just fired. The persisted `next_run_at` is the fired-slot guard across restarts.
+
+### Consequences
+
+- An idle parent gets an extra turn per finished batch, which costs tokens; there is no per-spawn
+  opt-out yet. A child's open *question* does not wake the parent: rein has no tool for a parent
+  agent to answer a child's question, so the person answers it on the parent's card as before.
+- A child continued after a restart is told "rein restarted while you were working" like any
+  continued thread, and its answer is the record's result.
+- An idle scheduler wakes once a minute while a slot is armed; each pass reads only memory.
+
 ## ADR-226: A PR's check list is complete or an error, and lists required checks that have not reported
 
 **Status:** Accepted (2026-12-18). Extends ADR-112 (PR rows and the watch). Ports t3code #32620,

@@ -2514,18 +2514,19 @@ pub(crate) fn resume_item_id(turn_id: &TurnId) -> String {
 }
 
 /// The mark a restart leaves on the turn it cut short (ADR-117), or `None`
-/// for a subagent's child thread: its parent hears that the child stopped and
-/// decides, so the child is never continued behind its back. That includes a
-/// child another computer asked for (ADR-157), which has a subagent id but no
-/// parent here: its run is never continued or resumed after a restart, and
-/// its record ends failed with the reason, which that computer sees.
+/// for a child another computer asked for (ADR-157), which has a subagent id
+/// but no parent here: its run is never continued or resumed after a restart,
+/// and its record ends failed with the reason, which that computer sees. A
+/// child of a thread here is continued like any thread, and its subagent
+/// record keeps running through it (ADR-225); when rein will not continue it,
+/// the supervisor drops the mark and ends the record failed.
 fn restart_mark(
     record: &ThreadRecord,
     turn_id: &TurnId,
     cause: crate::journal::RestartCause,
     at: DateTime<Utc>,
 ) -> Option<crate::journal::InterruptedTurn> {
-    if record.meta.parent_thread_id.is_some() || record.meta.subagent_id.is_some() {
+    if record.meta.parent_thread_id.is_none() && record.meta.subagent_id.is_some() {
         return None;
     }
     // A continuation that is itself cut short is the same work, one restart
@@ -14437,6 +14438,22 @@ impl ThreadManager {
                 Err(error)
             }
         }
+    }
+
+    /// The turn the last restart cut short on `thread_id`, and whether rein
+    /// continues it on its own (ADR-117). `None` without a mark. A subagent
+    /// whose child is continued keeps running through it (ADR-225).
+    pub async fn restart_continuation(&self, thread_id: &ThreadId) -> Option<(TurnId, bool)> {
+        let enabled = self
+            .thread_lifecycle_settings()
+            .await
+            .continue_after_restart;
+        let handle = self.inner.handle(thread_id).await.ok()?;
+        let record = handle.lock().await;
+        let mark = record.meta.restart.interrupted.as_ref()?;
+        let blocked =
+            automatic_continue_block(&record, enabled, &self.inner.options.settings, self.now());
+        Some((mark.turn_id.clone(), blocked.is_none()))
     }
 
     /// The person's **Continue** for a turn a restart cut short (ADR-117).

@@ -86,6 +86,18 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A subagent's result reaches its parent agent even after the parent stopped waiting.** When a
+  child finishes while its parent thread is idle, rein sends the parent one message with the
+  result, which starts its next turn, as T3 Code does; a result the parent already read is not
+  sent again (ADR-225).
+- **Updating rein no longer fails running subagents.** A daemon restart continues a running
+  subagent's child like any other thread, and the subagent finishes normally (ADR-225).
+- **OpenCode parents no longer time out waiting for a subagent.** `get_subagent_result` answers
+  within 45 seconds ("still running" when the child is slow), and a long result comes in pages.
+- **A scheduled task fires on time after the computer sleeps.** A slot that came due during sleep
+  runs within a minute of waking instead of hours later, and a clock that steps back (WSL after the
+  host sleeps) never runs a slot twice.
+- **A workflow agent step's time limit holds across restarts** instead of starting over each time.
 - **A big paste into a busy terminal no longer freezes the connection.** Terminal input now waits
   in a queue per terminal, so a program that is not reading (a running install, a hung command) can
   no longer stall every thread and terminal on that connection. Past 1 MiB of waiting input, more

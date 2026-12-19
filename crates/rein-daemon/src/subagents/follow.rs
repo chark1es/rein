@@ -538,6 +538,8 @@ impl Inner {
                     run_grant: None,
                     sent_family: admission.grant.as_ref().map(|grant| grant.family.clone()),
                     run_from: None,
+                    wake_owed: false,
+                    continuing_until: None,
                 },
             );
         }
@@ -763,6 +765,7 @@ impl Inner {
             record.view.state = SubagentState::Starting;
             record.view.agent_state = AgentState::Queued;
             record.view.finished_at = None;
+            record.wake_owed = false;
             // A stop asked for the earlier run (perhaps while that computer
             // was offline) belongs to that run: the new one starts unstopped,
             // or its computer's confirmation of the grant would be refused.
@@ -1093,12 +1096,16 @@ impl Inner {
     /// its hands come down.
     async fn finish_remote(&self, id: &SubagentId) {
         let view = {
-            let records = self.records.lock().await;
-            let Some(record) = records.get(id.as_str()) else {
+            let mut records = self.records.lock().await;
+            let Some(record) = records.get_mut(id.as_str()) else {
                 return;
             };
+            // Its idle parent here is told, as for a child on this computer
+            // (ADR-225).
+            record.wake_owed = record.origin.is_none() && super::owes_wake(record.view.state);
             record.view.clone()
         };
+        self.persist_id(id.as_str()).await;
         let parent = view.parent_thread_id.clone();
         if !descendants_active(&view) {
             let _ = self.threads.sync_remote_approvals(&parent, id, &[]).await;
@@ -1734,6 +1741,8 @@ mod tests {
                 run_grant: None,
                 sent_family: Some(family.to_owned()),
                 run_from: None,
+                wake_owed: false,
+                continuing_until: None,
             },
         );
         id

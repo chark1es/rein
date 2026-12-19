@@ -1091,6 +1091,8 @@ impl Inner {
                     run_grant: family.clone(),
                     sent_family: None,
                     run_from: None,
+                    wake_owed: false,
+                    continuing_until: None,
                 },
             );
         }
@@ -1577,6 +1579,8 @@ mod tests {
                 run_grant: None,
                 sent_family: None,
                 run_from: None,
+                wake_owed: false,
+                continuing_until: None,
             },
         );
         assert!(manager.inner.state_for_peer(&studio, &id).await.is_ok());

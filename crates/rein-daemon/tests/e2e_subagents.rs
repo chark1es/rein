@@ -2006,6 +2006,194 @@ async fn subagent_records_survive_a_daemon_restart() {
     second.stop().await;
 }
 
+/// The wake messages a parent got for its finished subagents (ADR-225).
+async fn wake_messages(daemon: &TestDaemon, parent: &ThreadId) -> Vec<String> {
+    daemon
+        .manager
+        .get_thread(parent, 0)
+        .await
+        .expect("parent")
+        .events
+        .into_iter()
+        .filter_map(|wire| match wire.event {
+            Event::ItemCompleted {
+                item:
+                    Item::Message {
+                        role: rein_protocol::MessageRole::User,
+                        text,
+                        ..
+                    },
+                ..
+            } if text.starts_with("[rein] ") && text.contains("finished while this thread") => {
+                Some(text)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+async fn until_idle(daemon: &TestDaemon, thread: &ThreadId) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while daemon.manager.turn_in_flight(thread).await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{thread} never went idle"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// t3code #32573/#23542: a child that finishes after its parent's turn ended
+/// wakes the parent once, with the result, instead of leaving it unread.
+#[tokio::test]
+async fn a_finished_subagent_wakes_its_idle_parent_once() {
+    let repo = git_repo();
+    let daemon = boot().await;
+    let parent = create_parent(&daemon, repo.path()).await;
+    until_idle(&daemon, &parent).await;
+    let hub = HubClient::new(&daemon, &parent);
+    let id = subagent_id(
+        &hub.spawn(json!({"task": "reply with pong", "harness": "codex"}))
+            .await,
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let wakes = loop {
+        let wakes = wake_messages(&daemon, &parent).await;
+        if !wakes.is_empty() {
+            break wakes;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the idle parent was never told its child finished"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(wakes[0].contains(id.as_str()), "{}", wakes[0]);
+    assert!(wakes[0].contains("[completed]"), "{}", wakes[0]);
+    assert!(
+        wakes[0].contains("echo: reply with pong"),
+        "the result is inline: {}",
+        wakes[0]
+    );
+    // The wake started a parent turn, and nothing wakes it a second time.
+    until_idle(&daemon, &parent).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        wake_messages(&daemon, &parent).await.len(),
+        1,
+        "one wake per result"
+    );
+    let stored = daemon.subagents.get(&id).await.expect("record");
+    assert_eq!(stored.state, SubagentState::Completed);
+    daemon.stop().await;
+}
+
+/// A parent that reads the result in its own running turn already has it:
+/// no wake follows when that turn ends.
+#[tokio::test]
+async fn a_result_read_inside_the_parents_turn_does_not_wake_it() {
+    let repo = git_repo();
+    let (claude, gate) = FakeHarness::new().with_completion_gate();
+    let mut catalog = StaticHarnessCatalog::new();
+    catalog.register(Arc::new(claude));
+    catalog.register(Arc::new(FakeHarness::new().with_kind(HarnessKind::Codex)));
+    let daemon = boot_with_catalog(Arc::new(catalog)).await;
+    let parent = create_parent(&daemon, repo.path()).await;
+    assert!(
+        daemon.manager.turn_in_flight(&parent).await,
+        "the parent works"
+    );
+    let hub = HubClient::new(&daemon, &parent);
+    let id = subagent_id(
+        &hub.spawn(json!({"task": "reply with pong", "harness": "codex"}))
+            .await,
+    );
+    let read = hub
+        .call(
+            "rein__get_subagent_result",
+            json!({"subagent_id": id, "wait_secs": 10}),
+        )
+        .await;
+    assert_eq!(
+        read["structuredContent"]["subagent"]["state"], "completed",
+        "{read}"
+    );
+    // Ticks pass while the parent still works: nothing is sent into it.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    gate.release();
+    until_idle(&daemon, &parent).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        wake_messages(&daemon, &parent).await.is_empty(),
+        "the parent read the result itself"
+    );
+    daemon.stop().await;
+}
+
+/// t3code #15323: a daemon restart (every update is one) continues a running
+/// local subagent's child instead of failing it, and its end still reaches
+/// the parent.
+#[tokio::test]
+async fn a_restart_continues_a_running_subagent_instead_of_failing_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().to_path_buf();
+    let repo = git_repo();
+    let (codex, _gate) = FakeHarness::new()
+        .with_kind(HarnessKind::Codex)
+        .with_completion_gate();
+    let mut gated = StaticHarnessCatalog::new();
+    gated.register(Arc::new(FakeHarness::new()));
+    gated.register(Arc::new(codex));
+    let first = boot_in(data_dir.clone(), Arc::new(gated)).await;
+    let parent = create_parent(&first, repo.path()).await;
+    until_idle(&first, &parent).await;
+    let hub = HubClient::new(&first, &parent);
+    let spawned = hub
+        .spawn(json!({"task": "a long job", "harness": "codex"}))
+        .await;
+    let id = subagent_id(&spawned);
+    let child = ThreadId::new(spawned["child_thread_id"].as_str().expect("child"));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !first.manager.turn_in_flight(&child).await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the child never started"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    first.stop().await;
+
+    let second = boot_in(data_dir, catalog()).await;
+    let view = second
+        .subagents
+        .wait(&id, Duration::from_secs(20))
+        .await
+        .expect("record");
+    assert_eq!(
+        view.state,
+        SubagentState::Completed,
+        "the continued child finished its run: {view:?}"
+    );
+    let result = view.result.expect("result");
+    assert!(result.error.is_none(), "{result:?}");
+    assert!(
+        result
+            .text
+            .contains("rein restarted while you were working"),
+        "the continuation's answer is the result: {result:?}"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while wake_messages(&second, &parent).await.is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the parent was never told"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    second.stop().await;
+}
+
 /// Real cross-harness delegation: Claude Code drives the `rein__*` tools and a
 /// Codex child answers. Ignored by default; it spawns both binaries and spends
 /// tokens.
