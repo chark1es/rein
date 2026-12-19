@@ -58,11 +58,11 @@ import { lastToast, shownToasts } from "@/test/toasts";
 import {
   applyEvent,
   createThread,
-  enqueueEventForTests,
-  flushEvents,
   discardUnsentMessage,
   dropThread,
   editQueuedMessage,
+  enqueueEventForTests,
+  flushEvents,
   forkThread,
   getState,
   loadThread,
@@ -245,7 +245,7 @@ describe("loadThreads", () => {
     seedHosts(["head_host"]);
     const working = {
       ...threadSummary({ threadId: "head_done", host: "head_host" }),
-      agent_state: "working" as const,
+      agent_state: "thinking" as const,
     };
     const done = { ...working, agent_state: "idle" as const, title: "finished" };
     // The turn finished at seq 12, while the daemon read its list at head 10.

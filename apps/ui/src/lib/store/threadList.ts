@@ -67,8 +67,7 @@ export function mergeThreadList(
   headSeq: number | undefined,
   keep: readonly ThreadId[] = [],
 ): Record<ThreadId, ThreadSummary> {
-  const newer = (threadId: ThreadId) =>
-    headSeq !== undefined && (seqs[threadId] ?? 0) > headSeq;
+  const newer = (threadId: ThreadId) => headSeq !== undefined && (seqs[threadId] ?? 0) > headSeq;
   const next: Record<ThreadId, ThreadSummary> = {};
   for (const summary of listed) {
     const threadId = summary.thread_id;
@@ -77,8 +76,8 @@ export function mergeThreadList(
     else next[threadId] = summary;
   }
   if (headSeq !== undefined) {
-    for (const threadId of Object.keys(current)) {
-      if (!(threadId in next) && newer(threadId)) next[threadId] = current[threadId];
+    for (const [threadId, held] of Object.entries(current)) {
+      if (!(threadId in next) && newer(threadId)) next[threadId] = held;
     }
   }
   for (const threadId of keep) {

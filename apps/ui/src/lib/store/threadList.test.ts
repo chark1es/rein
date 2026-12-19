@@ -30,7 +30,7 @@ describe("sameJson", () => {
 
 describe("mergeThreadList (ADR-204)", () => {
   it("keeps rows from events above the head, listed or not", () => {
-    const live = row("a", { agent_state: "working" });
+    const live = row("a", { agent_state: "thinking" });
     const fresh = row("b");
     const current = { a: live, b: fresh, c: row("c") };
     const seqs = { a: 12, b: 11, c: 4 };
@@ -48,11 +48,17 @@ describe("mergeThreadList (ADR-204)", () => {
   });
 
   it("returns the same map when nothing changed, and the same objects for equal rows", () => {
-    const current = { a: row("a"), b: row("b", { limit: { harness: null, reset_at: null, message: "x" } }) };
+    const current = {
+      a: row("a"),
+      b: row("b", { limit: { harness: null, reset_at: null, message: "x" } }),
+    };
     const listed = JSON.parse(JSON.stringify(Object.values(current))) as ThreadSummary[];
     expect(mergeThreadList(current, {}, listed, 3)).toBe(current);
     expect(mergeThreadList(current, {}, listed, undefined)).toBe(current);
-    const changed = [listed[0] as ThreadSummary, row("b", { limit: { harness: null, reset_at: null, message: "y" } })];
+    const changed = [
+      listed[0] as ThreadSummary,
+      row("b", { limit: { harness: null, reset_at: null, message: "y" } }),
+    ];
     const merged = mergeThreadList(current, {}, changed, 3);
     expect(merged).not.toBe(current);
     expect(merged.a).toBe(current.a);
