@@ -1607,6 +1607,36 @@ describe("watcher batches and searches (ADR-209)", () => {
     expect(cancels()).toEqual(["search-1", "search-2"]);
   });
 
+  it("clearing the query and searching again leaves no spinner", async () => {
+    await mount();
+    const run = (query: string) =>
+      act(async () => {
+        await latest?.runSearch({ query, regex: false, caseSensitive: false, glob: null });
+      });
+    await run("foo");
+    expect(latest?.state.search.running).toBe(true);
+    // Esc clears the query, then Enter runs the empty search.
+    await run("");
+    expect(latest?.state.search.running).toBe(false);
+    expect(latest?.state.search.searchId).toBeNull();
+    expect(latest?.state.search.results).toEqual([]);
+  });
+
+  it("coming back to a workspace left mid-search shows no stuck spinner", async () => {
+    const home = workspace.path;
+    await mount();
+    await act(async () => {
+      await latest?.runSearch({ query: "foo", regex: false, caseSensitive: false, glob: null });
+    });
+    expect(latest?.state.search.running).toBe(true);
+    await switchWorkspace(`${home}-away`);
+    await switchWorkspace(home);
+    expect(latest?.state.workspaceKey).toBe(`host_1\u0000${home}`);
+    expect(latest?.state.search.query).toBe("foo");
+    expect(latest?.state.search.running).toBe(false);
+    expect(latest?.state.search.searchId).toBeNull();
+  });
+
   it("cancels a replaced search when its late start arrives, and keeps the newer one", async () => {
     await mount();
     let release!: () => void;

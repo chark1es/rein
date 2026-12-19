@@ -1213,7 +1213,9 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
       if (input.query.trim().length === 0) {
         setState((current) => ({
           ...current,
-          search: { ...current.search, ...input, results: [] },
+          // The cancelled search's own `done` is dropped now, so clear its
+          // spinner here.
+          search: { ...current.search, ...input, results: [], running: false, searchId: null },
         }));
         return;
       }
@@ -1335,6 +1337,9 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
         ...cached,
         ...idle,
         ...stale,
+        // A search still running when the workspace was left was cancelled
+        // then, and its `done` will never land here.
+        search: { ...cached.search, running: false, searchId: null },
         workspaceKey,
         restoredTabs: cached.tabs.tabs.length,
         treeLoading: cached.listings[""] === undefined,

@@ -202,12 +202,25 @@ impl WatcherHub {
     /// the lock: it fails if the setup failed. A dropped lease never waits.
     /// Callers run this on the blocking pool.
     pub fn ensure(&self, root: &Path) -> Result<WatchLease, FsError> {
+        self.ensure_with(root, start_watcher)
+    }
+
+    /// [`Self::ensure`] with the setup step passed in, so tests can make it
+    /// fail or panic.
+    fn ensure_with(
+        &self,
+        root: &Path,
+        start: impl FnOnce(
+            tokio::sync::broadcast::Sender<FsChange>,
+            &Path,
+        ) -> Result<Arc<Mutex<RecommendedWatcher>>, FsError>,
+    ) -> Result<WatchLease, FsError> {
         let lease = |generation| WatchLease {
             roots: Arc::downgrade(&self.roots),
             root: root.to_path_buf(),
             generation,
         };
-        let generation = {
+        let (generation, setup) = {
             let mut roots = self.lock_roots();
             if let Some(entry) = roots.get_mut(root) {
                 entry.leases += 1;
@@ -227,20 +240,30 @@ impl WatcherHub {
             let generation = self
                 .generations
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let setup = Arc::<Setup>::default();
             roots.insert(
                 root.to_path_buf(),
                 Root {
                     _watcher: None,
                     leases: 1,
                     generation,
-                    setup: Arc::default(),
+                    setup: Arc::clone(&setup),
                 },
             );
-            generation
+            (generation, setup)
         };
         // This lease is counted on the placeholder, so the entry stays until
-        // the watcher is attached or the setup fails.
-        let started = start_watcher(self.sender.clone(), root);
+        // the watcher is attached or the setup fails. If the setup panics,
+        // the guard takes the placeholder away and fails the leases waiting
+        // on it, so the next `ensure` starts over instead of waiting forever.
+        let guard = SetupGuard {
+            roots: &self.roots,
+            root,
+            generation,
+            setup: &setup,
+        };
+        let started = start(self.sender.clone(), root);
+        std::mem::forget(guard);
         let mut roots = self.lock_roots();
         let current = roots
             .get_mut(root)
@@ -252,9 +275,14 @@ impl WatcherHub {
                 Ok(lease(generation))
             }
             (Ok(watcher), None) => {
+                // Unreachable while this lease holds the placeholder; if the
+                // entry is gone anyway, nobody keeps the watcher, so fail
+                // this call and any waiting on it.
                 drop(roots);
                 drop(watcher);
-                Ok(lease(generation))
+                let error = "watcher stopped during setup".to_string();
+                setup.finish(Err(error.clone()));
+                Err(FsError::Io(error))
             }
             (Err(error), current) => {
                 // Leases waiting on the placeholder fail with this setup; the
@@ -273,6 +301,36 @@ impl WatcherHub {
         self.roots
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Undoes a root's placeholder when its setup unwinds; forgotten once the
+/// setup returns.
+struct SetupGuard<'a> {
+    roots: &'a Roots,
+    root: &'a Path,
+    generation: u64,
+    setup: &'a Setup,
+}
+
+impl Drop for SetupGuard<'_> {
+    fn drop(&mut self) {
+        let removed = {
+            let mut roots = self
+                .roots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let matches = roots
+                .get(self.root)
+                .is_some_and(|entry| entry.generation == self.generation);
+            if matches {
+                roots.remove(self.root)
+            } else {
+                None
+            }
+        };
+        drop(removed);
+        self.setup.finish(Err("watcher setup panicked".to_string()));
     }
 }
 
@@ -787,6 +845,47 @@ mod tests {
         task.abort();
         let _ = task.await;
         assert_eq!(hub.watched_roots(), 0);
+    }
+
+    #[test]
+    fn a_panicking_setup_fails_its_joiners_and_frees_the_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let hub = WatcherHub::new().expect("hub");
+        let leases = || hub.lock_roots().get(root).map_or(0, |entry| entry.leases);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let hub = &hub;
+            let first = scope.spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    hub.ensure_with(root, |_, _| {
+                        release_rx.recv().expect("release");
+                        panic!("setup blew up");
+                    })
+                }))
+            });
+            while leases() != 1 {
+                std::thread::yield_now();
+            }
+            let joiner = scope.spawn(|| hub.ensure(root));
+            while leases() != 2 {
+                std::thread::yield_now();
+            }
+            release_tx.send(()).expect("release");
+            assert!(
+                first.join().expect("first thread").is_err(),
+                "setup panicked"
+            );
+            let joined = joiner.join().expect("joiner thread");
+            match joined {
+                Err(FsError::Io(message)) => assert!(message.contains("panicked"), "{message}"),
+                Err(other) => panic!("unexpected error: {other:?}"),
+                Ok(_) => panic!("the joiner must fail with the setup"),
+            }
+        });
+        assert_eq!(hub.watched_roots(), 0, "the placeholder is gone");
+        let _lease = hub.ensure(root).expect("a later watch starts over");
+        assert_eq!(hub.watched_roots(), 1);
     }
 
     #[cfg(target_os = "linux")]
