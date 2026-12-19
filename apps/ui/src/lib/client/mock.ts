@@ -3530,6 +3530,7 @@ class MockDaemon {
             seq: this.seq + 1,
             queued_message_id: message.message_id,
             unrecorded: false,
+            steer_pending: false,
           });
           this.emit(body.thread_id, { type: "thread_upserted", ...entry.summary });
           return;
@@ -3540,6 +3541,7 @@ class MockDaemon {
           turn_id: turnId,
           seq: this.seq + 1,
           unrecorded: false,
+          steer_pending: false,
         });
         entry.summary = {
           ...entry.summary,
@@ -4062,6 +4064,7 @@ class MockDaemon {
               total: queued.length,
               revision: entry.queueRevision ?? 0,
               seq: this.seq + 1,
+              steer_declined: false,
             });
             if (moved) {
               this.later(120, () =>
@@ -4080,6 +4083,7 @@ class MockDaemon {
           total: queued.length,
           revision: entry.queueRevision ?? 0,
           seq: this.seq + 1,
+          steer_declined: false,
         });
         this.emit(body.thread_id, { type: "thread_upserted", ...entry.summary });
         return;

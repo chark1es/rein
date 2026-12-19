@@ -652,6 +652,15 @@ pub enum ResponseBody {
         /// the turn twice.
         #[serde(default)]
         unrecorded: bool,
+        /// A steer the agent has not read yet (ADR-183).
+        ///
+        /// The transport took it, and the agent reads it at its next step:
+        /// `queued_message_id` names the row that shows it until then. The
+        /// row leaves the queue when the agent reads it into the turn, or
+        /// moves to the front if the agent declines it. It is not a fallback
+        /// to the queue. Older daemons never set it.
+        #[serde(default)]
+        steer_pending: bool,
     },
     /// A thread's queue changed.
     ///
@@ -671,6 +680,11 @@ pub enum ResponseBody {
         /// Durable daemon-global sequence of the summary event.
         #[ts(type = "number")]
         seq: u64,
+        /// The harness declined the steer this request asked for, and the
+        /// message is first in the queue instead (ADR-183). Older daemons
+        /// answered that with a conflict error.
+        #[serde(default)]
+        steer_declined: bool,
     },
     /// One page of a thread's queue.
     ThreadQueue {

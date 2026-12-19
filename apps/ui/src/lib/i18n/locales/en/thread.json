@@ -34,6 +34,7 @@
     "inbox": "Inbox",
     "panels": "Changes and subagents",
     "stop": "Stop",
+    "stopping": "Stopping…",
     "menu": {
       "rename": "Rename…",
       "fork": "Fork from latest turn",

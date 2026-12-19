@@ -543,7 +543,17 @@ queued_message_id?: QueuedMessageId,
  * does not resend it, because a resend would put the same words into
  * the turn twice.
  */
-unrecorded: boolean, } | { "type": "queue_updated", 
+unrecorded: boolean, 
+/**
+ * A steer the agent has not read yet (ADR-183).
+ *
+ * The transport took it, and the agent reads it at its next step:
+ * `queued_message_id` names the row that shows it until then. The
+ * row leaves the queue when the agent reads it into the turn, or
+ * moves to the front if the agent declines it. It is not a fallback
+ * to the queue. Older daemons never set it.
+ */
+steer_pending: boolean, } | { "type": "queue_updated", 
 /**
  * Thread whose queue changed.
  */
@@ -564,7 +574,13 @@ revision: number,
 /**
  * Durable daemon-global sequence of the summary event.
  */
-seq: number, } | { "type": "thread_queue", 
+seq: number, 
+/**
+ * The harness declined the steer this request asked for, and the
+ * message is first in the queue instead (ADR-183). Older daemons
+ * answered that with a conflict error.
+ */
+steer_declined: boolean, } | { "type": "thread_queue", 
 /**
  * Thread whose queue was read.
  */
