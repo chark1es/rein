@@ -147,6 +147,13 @@ pub enum LocalServersRequest {
         /// The thread, or `None` to stop.
         #[serde(default)]
         thread_id: Option<ThreadId>,
+        /// Nobody is looking (the app's window is hidden): the list is kept
+        /// current at a slow pace instead of every couple of seconds, until
+        /// the thread is watched again without it (ADR-205). Older daemons
+        /// ignore it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        background: bool,
     },
     /// Stop following one thread's servers on this connection. Answered with
     /// [`crate::ResponseBody::Ack`], also for a thread it did not follow.
@@ -203,7 +210,8 @@ mod tests {
         let thread = || ThreadId::new("t1");
         assert_eq!(
             LocalServersRequest::Watch {
-                thread_id: Some(thread())
+                thread_id: Some(thread()),
+                background: false,
             }
             .required_scope(),
             PairScope::View

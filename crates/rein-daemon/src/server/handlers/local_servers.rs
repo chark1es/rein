@@ -28,8 +28,10 @@ pub(in crate::server) fn defers_reply(request: &ClientRequest) -> bool {
     matches!(
         request,
         ClientRequest::LocalServers {
-            request: LocalServersRequest::Watch { thread_id: Some(_) }
-                | LocalServersRequest::OpenTunnel { .. }
+            request: LocalServersRequest::Watch {
+                thread_id: Some(_),
+                ..
+            } | LocalServersRequest::OpenTunnel { .. }
         }
     )
 }
@@ -74,7 +76,9 @@ pub(super) async fn handle(
     };
     let service = &conn.state.local_servers;
     match request {
-        LocalServersRequest::Watch { thread_id: None } => {
+        LocalServersRequest::Watch {
+            thread_id: None, ..
+        } => {
             conn.local_servers.end_watches();
             Ok(ResponseBody::Ack)
         }
@@ -139,9 +143,10 @@ pub(in crate::server) fn spawn_deferred(id: u64, request: ClientRequest, deferre
     match request {
         LocalServersRequest::Watch {
             thread_id: Some(thread_id),
+            background,
         } => match deferred.servers.begin_watch(&thread_id) {
             Ok(stopped) => {
-                tokio::spawn(follow(id, thread_id, stopped, deferred));
+                tokio::spawn(follow(id, thread_id, background, stopped, deferred));
             }
             Err(error) => {
                 tokio::spawn(async move {
@@ -179,6 +184,7 @@ pub(in crate::server) fn spawn_deferred(id: u64, request: ClientRequest, deferre
 async fn follow(
     id: u64,
     thread_id: ThreadId,
+    background: bool,
     mut stopped: tokio::sync::oneshot::Receiver<()>,
     deferred: Deferred,
 ) {
@@ -193,8 +199,9 @@ async fn follow(
     // The follower must not keep the connection's state alive: its stop
     // sender drops with it, which is what ends this task.
     drop(servers);
-    // Held for as long as this follows: the scanner runs while it is.
-    let (_guard, mut snapshots) = service.watch();
+    // Held for as long as this follows: the scanner runs while it is, at
+    // the slow pace when nobody looks (ADR-205).
+    let (_guard, mut snapshots) = service.watch_as(background);
     let mut tunnel = service.tunnel_watch();
     let first = service.fresh(&thread_id).await;
     snapshots.borrow_and_update();
@@ -294,6 +301,7 @@ mod tests {
         let watch = |thread: &str| ClientRequest::LocalServers {
             request: LocalServersRequest::Watch {
                 thread_id: Some(ThreadId::new(thread)),
+                background: false,
             },
         };
         // The panel's thread and a forwarded page's thread, side by side.
@@ -389,14 +397,16 @@ mod tests {
         let thread = || ThreadId::new("t1");
         let request = |request| ClientRequest::LocalServers { request };
         assert!(defers_reply(&request(LocalServersRequest::Watch {
-            thread_id: Some(thread())
+            thread_id: Some(thread()),
+            background: true,
         })));
         assert!(defers_reply(&request(LocalServersRequest::OpenTunnel {
             thread_id: thread(),
             port: 5173
         })));
         assert!(!defers_reply(&request(LocalServersRequest::Watch {
-            thread_id: None
+            thread_id: None,
+            background: false,
         })));
         assert!(!defers_reply(&request(LocalServersRequest::Unwatch {
             thread_id: thread()

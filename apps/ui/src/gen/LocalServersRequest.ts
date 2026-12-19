@@ -8,7 +8,14 @@ export type LocalServersRequest = { "type": "watch",
 /**
  * The thread, or `None` to stop.
  */
-thread_id: ThreadId | null, } | { "type": "unwatch", 
+thread_id: ThreadId | null, 
+/**
+ * Nobody is looking (the app's window is hidden): the list is kept
+ * current at a slow pace instead of every couple of seconds, until
+ * the thread is watched again without it (ADR-205). Older daemons
+ * ignore it.
+ */
+background?: boolean, } | { "type": "unwatch", 
 /**
  * The thread.
  */

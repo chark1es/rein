@@ -44,6 +44,11 @@ pub const PREVIEW_TUNNEL_FILE: &str = "preview-tunnel.json";
 /// How often a watched computer is scanned.
 const SCAN_INTERVAL: Duration = Duration::from_secs(2);
 
+/// The pace while every watch is in the background: nobody is looking, but a
+/// forward kept for the system browser still hears when its server is gone
+/// (ADR-205). A tunnel that opens checks its port again on its own.
+const BACKGROUND_SCAN_INTERVAL: Duration = Duration::from_secs(30);
+
 /// Longest one scan may take before its answer is dropped.
 const SCAN_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -171,11 +176,18 @@ fn write_tunnel_enabled(data_dir: &Path, enabled: bool) -> anyhow::Result<()> {
 /// Keeps the scanner running while held.
 pub(crate) struct WatchGuard {
     service: Arc<LocalServerService>,
+    background: bool,
 }
 
 impl Drop for WatchGuard {
     fn drop(&mut self) {
-        self.service.watchers.fetch_sub(1, Ordering::SeqCst);
+        if self.background {
+            self.service
+                .background_watchers
+                .fetch_sub(1, Ordering::SeqCst);
+        } else {
+            self.service.watchers.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -191,6 +203,8 @@ pub struct LocalServerService {
     /// after it asked and know whether it worked.
     scans: watch::Sender<ScanMark>,
     watchers: AtomicUsize,
+    /// Watches held while nobody looks; they keep a slow pace (ADR-205).
+    background_watchers: AtomicUsize,
     rescan: AtomicBool,
     wake: Notify,
     tunnel: watch::Sender<bool>,
@@ -235,6 +249,7 @@ impl LocalServerService {
             snapshot: watch::channel(Arc::default()).0,
             scans: watch::channel(ScanMark::default()).0,
             watchers: AtomicUsize::new(0),
+            background_watchers: AtomicUsize::new(0),
             rescan: AtomicBool::new(false),
             wake: Notify::new(),
             tunnel: watch::channel(enabled).0,
@@ -258,8 +273,14 @@ impl LocalServerService {
                 service.wait_for_work().await;
                 service.scan_once().await;
                 // A watcher that arrives or a fresh request ends the wait
-                // early; otherwise the next scan follows the interval.
-                let _ = tokio::time::timeout(SCAN_INTERVAL, service.wake.notified()).await;
+                // early; otherwise the next scan follows the interval, slow
+                // while only background watches hold it.
+                let interval = if service.watchers.load(Ordering::SeqCst) > 0 {
+                    SCAN_INTERVAL
+                } else {
+                    BACKGROUND_SCAN_INTERVAL
+                };
+                let _ = tokio::time::timeout(interval, service.wake.notified()).await;
             }
         }));
     }
@@ -274,7 +295,9 @@ impl LocalServerService {
     async fn wait_for_work(&self) {
         loop {
             let wake = self.wake.notified();
-            if self.watchers.load(Ordering::SeqCst) > 0 || self.rescan.swap(false, Ordering::SeqCst)
+            if self.watchers.load(Ordering::SeqCst) > 0
+                || self.background_watchers.load(Ordering::SeqCst) > 0
+                || self.rescan.swap(false, Ordering::SeqCst)
             {
                 return;
             }
@@ -283,6 +306,10 @@ impl LocalServerService {
     }
 
     async fn scan_once(&self) {
+        // This scan answers every request made before it starts: a wake-up
+        // they left would only start a second scan right after (ADR-205).
+        self.rescan.store(false, Ordering::SeqCst);
+        let _ = futures::FutureExt::now_or_never(self.wake.notified());
         let started = Instant::now();
         let roots = (self.roots)().await;
         let probe = self.probe.clone();
@@ -333,12 +360,26 @@ impl LocalServerService {
     }
 
     /// Follows the snapshot; the scanner runs while the guard is held.
+    #[cfg(test)]
     pub(crate) fn watch(self: &Arc<Self>) -> (WatchGuard, watch::Receiver<Snapshot>) {
-        self.watchers.fetch_add(1, Ordering::SeqCst);
+        self.watch_as(false)
+    }
+
+    /// [`Self::watch`], at the slow pace when `background` (ADR-205).
+    pub(crate) fn watch_as(
+        self: &Arc<Self>,
+        background: bool,
+    ) -> (WatchGuard, watch::Receiver<Snapshot>) {
+        if background {
+            self.background_watchers.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.watchers.fetch_add(1, Ordering::SeqCst);
+        }
         self.wake.notify_one();
         (
             WatchGuard {
                 service: Arc::clone(self),
+                background,
             },
             self.snapshot.subscribe(),
         )
@@ -474,9 +515,20 @@ pub(crate) struct ConnectionServers {
 }
 
 impl ConnectionServers {
+    /// Tunnels whose bytes share the main queue (tests and helpers).
+    #[cfg(test)]
     pub(crate) fn new(tx: tokio::sync::mpsc::Sender<crate::server::Outbound>) -> Self {
+        Self::with_lane(tx.clone(), tx)
+    }
+
+    /// Tunnel bytes go to `lane`, a queue of their own that the writer
+    /// drains after `tx` (ADR-205).
+    pub(crate) fn with_lane(
+        tx: tokio::sync::mpsc::Sender<crate::server::Outbound>,
+        lane: tokio::sync::mpsc::Sender<crate::server::Outbound>,
+    ) -> Self {
         Self {
-            tunnels: tunnel::ConnectionTunnels::new(tx),
+            tunnels: tunnel::ConnectionTunnels::with_lane(tx, lane),
             watches: Mutex::default(),
         }
     }
@@ -705,6 +757,45 @@ pub(crate) mod tests {
         service.start();
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(probe.reads.load(Ordering::SeqCst), 0);
+        service.stop();
+    }
+
+    #[tokio::test]
+    async fn a_new_watch_scans_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = vite_probe(5173);
+        let service = service_with(dir.path(), Arc::clone(&probe), vec![agent_root("t1")]);
+        service.start();
+        // What a watch request does: hold a watch, then answer from a scan
+        // that starts after it. Before ADR-205 the two wake-ups it left
+        // started two or three scans back to back.
+        let (_guard, _rx) = service.watch();
+        assert_eq!(service.fresh(&ThreadId::new("t1")).await.len(), 1);
+        tokio::time::sleep(SCAN_INTERVAL / 2).await;
+        assert_eq!(probe.reads.load(Ordering::SeqCst), 1);
+        service.stop();
+    }
+
+    #[tokio::test]
+    async fn background_watches_keep_a_slow_pace_until_someone_looks() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = vite_probe(5173);
+        let service = service_with(dir.path(), Arc::clone(&probe), vec![agent_root("t1")]);
+        service.start();
+        let (background, _rx) = service.watch_as(true);
+        service.fresh(&ThreadId::new("t1")).await;
+        let reads = probe.reads.load(Ordering::SeqCst);
+        tokio::time::sleep(SCAN_INTERVAL + Duration::from_millis(500)).await;
+        assert_eq!(
+            probe.reads.load(Ordering::SeqCst),
+            reads,
+            "no scheduled scan"
+        );
+        // Someone looks again: the usual pace is back.
+        let (_foreground, _rx) = service.watch();
+        tokio::time::sleep(SCAN_INTERVAL + Duration::from_millis(500)).await;
+        assert!(probe.reads.load(Ordering::SeqCst) >= reads + 2);
+        drop(background);
         service.stop();
     }
 
