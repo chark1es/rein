@@ -51,6 +51,8 @@ in the [root README](../README.md).
 - [rewind.md](rewind.md): edit an earlier prompt and rewind the thread (and optionally the files).
 - [provider-switch.md](provider-switch.md): move a thread to another harness between turns.
 - [models.md](models.md): where model lists come from and why rein never names a model itself.
+- [opencode.md](opencode.md): how rein runs OpenCode, catches up after a dropped event stream,
+  and decides when an OpenCode turn has ended.
 - [import.md](import.md): turn conversations Claude Code and Codex already saved into threads.
 - [thread-move.md](thread-move.md) explains how to continue a thread and its Git work on another computer (Labs).
 - [subagents.md](subagents.md): child threads, delegation and the subagent tree.

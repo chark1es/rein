@@ -95,32 +95,7 @@ export function PlanBody({ approval }: { approval: ApprovalItem }) {
   );
 }
 
-/** What the person wants changed before the plan is approved; optional. */
-export function PlanFeedback({
-  value,
-  onChange,
-  disabled,
-  onKeepPlanning,
-}: {
-  value: string;
-  onChange: (value: string) => void;
-  disabled: boolean;
-  onKeepPlanning: () => void;
-}) {
-  const { t } = useTranslation("thread");
-  return (
-    <input
-      className="q-input q-ask-q-in"
-      value={value}
-      disabled={disabled}
-      placeholder={t("approval.planFeedback")}
-      aria-label={t("approval.planFeedback")}
-      onChange={(event) => onChange(event.target.value)}
-      onKeyDown={(event) => {
-        if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
-        event.preventDefault();
-        if (!disabled && value.trim()) onKeepPlanning();
-      }}
-    />
-  );
-}
+// The plan's feedback field is small and has no fallback of its own to need:
+// it ships with the card (`PlanFeedback.tsx`), and is re-exported here so this
+// module still offers every answer part.
+export { PlanFeedback } from "./PlanFeedback";

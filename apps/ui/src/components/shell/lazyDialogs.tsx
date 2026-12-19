@@ -1,4 +1,13 @@
-import { type ComponentProps, Suspense, useEffect, useState } from "react";
+import {
+  Component,
+  type ComponentProps,
+  type ErrorInfo,
+  Fragment,
+  type ReactNode,
+  Suspense,
+  useEffect,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 
 import {
@@ -20,6 +29,7 @@ import {
   useAppUpdate,
 } from "@/features/updates/appUpdateStore";
 import type { Namespace } from "@/lib/i18n";
+import { noteRenderCrash } from "@/lib/renderHealth";
 import {
   closeAddProject,
   closeNewThreadChooser,
@@ -29,6 +39,7 @@ import {
   useApp,
 } from "@/lib/store/appStore";
 import { activeThread } from "@/lib/thread-selection";
+import { RegionBoundary } from "./ErrorBoundaries";
 
 /*
  * Dialogs, sheets and overlays that are never open on first paint. Each
@@ -252,11 +263,18 @@ export function LazyTransientOverlay<P extends object>({
   props,
   title,
   onClose,
+  fallbackBody,
 }: {
   pane: LazyPane<P>;
   props: P;
   title?: string | undefined;
   onClose: () => void;
+  /**
+   * What stands in for the overlay when its code did not load or it failed
+   * to draw, inside the same frame. A sheet that must stay usable (a pending
+   * approval) passes a plain form here; others get the load-failed note.
+   */
+  fallbackBody?: ((retry: () => void, retrying: boolean) => ReactNode) | undefined;
 }) {
   const { t } = useTranslation("common");
   const heading = title ?? t("loading");
@@ -275,12 +293,16 @@ export function LazyTransientOverlay<P extends object>({
     pane.reset();
     onClose();
   };
-  return (
+  const overlay = (
     <PaneLoadBoundary
       retry={pane.retry}
       failed={(retry, retrying) => (
         <PendingModalFrame title={heading} onClose={dismissError} opener={opener}>
-          <ModalLoadFailed retry={retry} retrying={retrying} />
+          {fallbackBody ? (
+            fallbackBody(retry, retrying)
+          ) : (
+            <ModalLoadFailed retry={retry} retrying={retrying} />
+          )}
         </PendingModalFrame>
       )}
     >
@@ -297,6 +319,20 @@ export function LazyTransientOverlay<P extends object>({
         </Suspense>
       )}
     </PaneLoadBoundary>
+  );
+  if (!fallbackBody) return overlay;
+  // A render error (not a missing chunk, which the boundary inside handles)
+  // gets the same plain body, so the sheet stays usable.
+  return (
+    <OverlayDrawBoundary
+      fallback={(retry) => (
+        <PendingModalFrame title={heading} onClose={onClose} opener={opener}>
+          {fallbackBody(retry, false)}
+        </PendingModalFrame>
+      )}
+    >
+      {overlay}
+    </OverlayDrawBoundary>
   );
 }
 
@@ -426,11 +462,13 @@ export function HarnessSwitchCommand() {
 
   if (!open || !thread) return null;
   return (
-    <LazyTransientOverlay
-      pane={harnessSwitchSheet}
-      props={{ summary: thread, onClose: () => setOpen(false) }}
-      onClose={() => setOpen(false)}
-    />
+    <RegionBoundary region="harness-switch-sheet" fallback="hidden" onFail={() => setOpen(false)}>
+      <LazyTransientOverlay
+        pane={harnessSwitchSheet}
+        props={{ summary: thread, onClose: () => setOpen(false) }}
+        onClose={() => setOpen(false)}
+      />
+    </RegionBoundary>
   );
 }
 
@@ -463,8 +501,53 @@ export function PhonePanelSheet(props: ComponentProps<typeof phonePanelSheet.cur
   return <LazyTransientOverlay pane={phonePanelSheet} props={props} onClose={props.onClose} />;
 }
 
-export function PhoneApprovalSheet(props: ComponentProps<typeof phoneApprovalSheet.current>) {
-  return <LazyTransientOverlay pane={phoneApprovalSheet} props={props} onClose={props.onClose} />;
+/**
+ * The phone's approval sheet. `fallbackBody` is a plain answer form from the
+ * thread's own chunk, so a pending approval can be answered even when the
+ * sheet's code does not load or the sheet fails to draw.
+ */
+export function PhoneApprovalSheet({
+  fallbackBody,
+  ...props
+}: ComponentProps<typeof phoneApprovalSheet.current> & {
+  fallbackBody?: (retry: () => void, retrying: boolean) => ReactNode;
+}) {
+  const { t } = useTranslation("thread");
+  return (
+    <LazyTransientOverlay
+      pane={phoneApprovalSheet}
+      title={t("approval.label")}
+      props={props}
+      onClose={props.onClose}
+      fallbackBody={fallbackBody}
+    />
+  );
+}
+
+type DrawProps = { fallback: (retry: () => void) => ReactNode; children: ReactNode };
+type DrawState = { error: Error | null; attempt: number };
+
+/** Catches an overlay that failed to draw and shows its plain body; Retry draws it again. */
+class OverlayDrawBoundary extends Component<DrawProps, DrawState> {
+  override state: DrawState = { error: null, attempt: 0 };
+
+  static getDerivedStateFromError(error: unknown): Partial<DrawState> {
+    return { error: error instanceof Error ? error : new Error(String(error)) };
+  }
+
+  override componentDidCatch(error: Error, info: ErrorInfo): void {
+    noteRenderCrash();
+    // i18n-ignore-next-line: a developer log, not shown to the person
+    console.error("An overlay failed to draw", error, info.componentStack);
+  }
+
+  private readonly retry = () =>
+    this.setState((state) => ({ error: null, attempt: state.attempt + 1 }));
+
+  override render(): ReactNode {
+    if (this.state.error) return this.props.fallback(this.retry);
+    return <Fragment key={this.state.attempt}>{this.props.children}</Fragment>;
+  }
 }
 
 export function RewindDialog(props: ComponentProps<typeof rewindDialog.current>) {

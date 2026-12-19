@@ -1,11 +1,15 @@
 import { describe, expect, test } from "vitest";
 
 import type { ClientRequest, FsDiff, FsTurnFile, ResponseBody, ThreadSummary } from "@/gen";
+import { ReinRequestError } from "@/lib/client/errors";
 
 import {
   againstFor,
   latestTurn,
+  loadDiffsBounded,
   loadTurnChanges,
+  revertBlock,
+  revertDeletes,
   revertFile,
   revertFiles,
   totalLines,
@@ -25,6 +29,7 @@ const file: FsTurnFile = {
   added: 4,
   removed: 1,
   before_etag: "before",
+  baseline: "present",
   after_etag: "after",
 };
 
@@ -115,38 +120,97 @@ describe("loadTurnChanges", () => {
   });
 });
 
+const turnDiff: FsDiff = {
+  ...modified,
+  against: { kind: "agent_turn", thread_id: "thr_1", turn_id: "turn_2" },
+  label: "Turn 2",
+};
+
+const written = (path: string): ResponseBody => ({
+  type: "fs_written",
+  result: { path, etag: "new", size_bytes: 4, modified_at: null, conflict: null },
+});
+
 describe("revertFile", () => {
-  test("writes the pre-turn bytes with the current etag as the base", async () => {
+  test("writes the pre-turn bytes with the listed etag as the base", async () => {
     const seen: ClientRequest[] = [];
     const result = await revertFile(
       async (request) => {
         seen.push(request);
-        return {
-          type: "fs_written",
-          result: {
-            path: "tests/setup.ts",
-            etag: "new",
-            size_bytes: 4,
-            modified_at: null,
-            conflict: null,
-          },
-        };
+        return written("tests/setup.ts");
       },
       thread,
+      "turn_2",
       file,
-      modified,
-      { kind: "head" },
+      turnDiff,
     );
     expect(result.outcome).toBe("reverted");
+    expect(seen).toHaveLength(1);
     expect(seen[0]).toMatchObject({
       type: "fs_write",
+      revert: turnDiff.against,
       path: "tests/setup.ts",
       content: "old\n",
       base_etag: "after",
     });
   });
 
-  test("deletes a file the turn created", async () => {
+  test("with the vs HEAD view shown, reverts to the turn's snapshot, not HEAD", async () => {
+    // Turn 1 created foo.ts (never committed); turn 2 edited it. HEAD has no
+    // foo.ts, so a HEAD-based revert deleted turn 1's work too.
+    const foo: FsTurnFile = {
+      path: "foo.ts",
+      added: 1,
+      removed: 0,
+      before_etag: "after-turn-1",
+      baseline: "present",
+      after_etag: "after-turn-2",
+    };
+    const headView: FsDiff = {
+      ...modified,
+      path: "foo.ts",
+      against: { kind: "head" },
+      before: null,
+      after: "turn 1\nturn 2\n",
+    };
+    const seen: ClientRequest[] = [];
+    const result = await revertFile(
+      async (request) => {
+        seen.push(request);
+        if (request.type === "fs_diff") {
+          return {
+            type: "fs_diff",
+            diff: { ...turnDiff, path: "foo.ts", before: "turn 1\n", after: "turn 1\nturn 2\n" },
+          };
+        }
+        return written("foo.ts");
+      },
+      thread,
+      "turn_2",
+      foo,
+      headView,
+    );
+    expect(result.outcome).toBe("reverted");
+    expect(seen.map((request) => request.type)).toEqual(["fs_diff", "fs_write"]);
+    expect(seen[0]).toMatchObject({
+      against: { kind: "agent_turn", thread_id: "thr_1", turn_id: "turn_2" },
+    });
+    expect(seen[1]).toMatchObject({
+      type: "fs_write",
+      content: "turn 1\n",
+      base_etag: "after-turn-2",
+    });
+    expect(seen.some((request) => request.type === "fs_delete")).toBe(false);
+  });
+
+  const created: FsTurnFile = {
+    ...file,
+    path: "tests/new.ts",
+    before_etag: null,
+    baseline: "absent",
+  };
+
+  test("deletes a file the turn created, guarded by the listed etag, with no pre-read", async () => {
     const seen: ClientRequest[] = [];
     const result = await revertFile(
       async (request) => {
@@ -157,12 +221,159 @@ describe("revertFile", () => {
         };
       },
       thread,
-      { ...file, path: "tests/new.ts", before_etag: null },
-      { ...modified, path: "tests/new.ts", before: null },
-      { kind: "agent_turn", thread_id: "thr_1", turn_id: "turn_1" },
+      "turn_2",
+      created,
+      null,
     );
     expect(result.outcome).toBe("deleted");
-    expect(seen[0]).toMatchObject({ type: "fs_delete", path: "tests/new.ts" });
+    // The daemon's own check is the only one that counts: a client read
+    // first would leave a gap for another save and cannot hash a big file.
+    expect(seen.map((request) => request.type)).toEqual(["fs_delete"]);
+    expect(seen[0]).toMatchObject({
+      type: "fs_delete",
+      revert: turnDiff.against,
+      path: "tests/new.ts",
+      base_etag: "after",
+    });
+  });
+
+  test("never deletes an existing file too large to snapshot (null before_etag)", async () => {
+    // The daemon writes a null `before_etag` for a file over 8 MiB that
+    // existed before the turn; only `baseline: "absent"` proves creation.
+    for (const baseline of ["unavailable", "present"] as const) {
+      const seen: ClientRequest[] = [];
+      const result = await revertFile(
+        async (request) => {
+          seen.push(request);
+          return { type: "ack" };
+        },
+        thread,
+        "turn_2",
+        { ...file, path: "data/big.bin", before_etag: null, baseline },
+        null,
+      );
+      expect(result.outcome).toBe("skipped");
+      expect(result.message).toContain("did not keep");
+      expect(seen).toEqual([]);
+    }
+  });
+
+  test("never deletes on an older daemon's list, which cannot prove creation", async () => {
+    const seen: ClientRequest[] = [];
+    const result = await revertFile(
+      async (request) => {
+        seen.push(request);
+        return { type: "ack" };
+      },
+      thread,
+      "turn_2",
+      { path: "tests/new.ts", before_etag: null, after_etag: "e", added: 1, removed: 0 },
+      null,
+    );
+    expect(result.outcome).toBe("skipped");
+    expect(result.message).toContain("too old");
+    expect(seen).toEqual([]);
+  });
+
+  test("reports a daemon that cannot check the etag as an update, not a delete", async () => {
+    // The client refuses the frame for a daemon without `guarded_delete`.
+    const result = await revertFile(
+      async () => {
+        throw new ReinRequestError({
+          code: "unsupported",
+          message: "This computer can't safely delete a file a turn created yet.",
+          hint: "Update rein on that computer, then revert again. Nothing was deleted.",
+        });
+      },
+      thread,
+      "turn_2",
+      created,
+      null,
+    );
+    expect(result.outcome).toBe("failed");
+    expect(result.message).toContain("Update rein");
+  });
+
+  test("keeps the link explanation when the daemon refuses a revert", async () => {
+    const result = await revertFile(
+      async () => {
+        throw new ReinRequestError({
+          code: "conflict",
+          message: "Folder is a link. Check its target.",
+          hint: null,
+        });
+      },
+      thread,
+      "turn_2",
+      created,
+      null,
+    );
+    expect(result.message).toContain("link");
+  });
+
+  test("reports the daemon's own etag refusal as a change, not a crash", async () => {
+    const result = await revertFile(
+      async () => {
+        throw new ReinRequestError({
+          code: "conflict",
+          message: "changed after review",
+          hint: null,
+        });
+      },
+      thread,
+      "turn_2",
+      created,
+      null,
+    );
+    expect(result.outcome).toBe("failed");
+    expect(result.message).toContain("changed after");
+  });
+
+  test("skips a created file that is already gone", async () => {
+    const seen: ClientRequest[] = [];
+    const result = await revertFile(
+      async (request) => {
+        seen.push(request);
+        throw new ReinRequestError({ code: "not_found", message: "gone", hint: null });
+      },
+      thread,
+      "turn_2",
+      created,
+      null,
+    );
+    expect(result.outcome).toBe("skipped");
+    expect(result.message).toContain("already gone");
+  });
+
+  test("never deletes a file that existed before the turn, even with no saved bytes", async () => {
+    const seen: ClientRequest[] = [];
+    const result = await revertFile(
+      async (request) => {
+        seen.push(request);
+        return { type: "fs_diff", diff: { ...turnDiff, before: null } };
+      },
+      thread,
+      "turn_2",
+      file,
+      null,
+    );
+    expect(result.outcome).toBe("skipped");
+    expect(seen.map((request) => request.type)).toEqual(["fs_diff"]);
+  });
+
+  test("restores a file the turn deleted only while it is still gone", async () => {
+    const seen: ClientRequest[] = [];
+    await revertFile(
+      async (request) => {
+        seen.push(request);
+        return written("tests/setup.ts");
+      },
+      thread,
+      "turn_2",
+      { ...file, after_etag: null },
+      turnDiff,
+    );
+    expect(seen[0]).toMatchObject({ type: "fs_write", content: "old\n", base_etag: null });
   });
 
   test("reports a write conflict instead of pretending the revert worked", async () => {
@@ -183,9 +394,9 @@ describe("revertFile", () => {
         },
       }),
       thread,
+      "turn_2",
       file,
-      modified,
-      { kind: "head" },
+      turnDiff,
     );
     expect(result.outcome).toBe("failed");
     expect(result.message).toContain("changed");
@@ -199,36 +410,27 @@ describe("revertFile", () => {
         return { type: "ack" };
       },
       thread,
+      "turn_2",
       file,
-      { ...modified, binary: true },
-      { kind: "head" },
+      { ...turnDiff, binary: true },
     );
     expect(result.outcome).toBe("skipped");
     expect(seen).toHaveLength(0);
   });
 
-  test("fetches a diff when the caller has not loaded one", async () => {
+  test("fetches the turn's diff when the caller has not loaded one", async () => {
     const seen: ClientRequest[] = [];
     const result = await revertFile(
       async (request) => {
         seen.push(request);
         return request.type === "fs_diff"
-          ? { type: "fs_diff", diff: modified }
-          : {
-              type: "fs_written",
-              result: {
-                path: "tests/setup.ts",
-                etag: "x",
-                size_bytes: 4,
-                modified_at: null,
-                conflict: null,
-              },
-            };
+          ? { type: "fs_diff", diff: turnDiff }
+          : written("tests/setup.ts");
       },
       thread,
-      { ...file, before_etag: "before" },
+      "turn_2",
+      file,
       null,
-      { kind: "head" },
     );
     expect(seen[0]?.type).toBe("fs_diff");
     expect(result.outcome).toBe("reverted");
@@ -239,21 +441,88 @@ describe("revertFile", () => {
       async (request) =>
         request.type === "fs_write" && request.path === "tests/setup.ts"
           ? { type: "ack" }
-          : {
-              type: "fs_written",
-              result: {
-                path: "b",
-                etag: "x",
-                size_bytes: 1,
-                modified_at: null,
-                conflict: null,
-              },
-            },
+          : written("b"),
       thread,
+      "turn_2",
       [file, { ...file, path: "b" }],
-      { "tests/setup.ts": modified, b: { ...modified, path: "b" } },
-      { kind: "head" },
+      { "tests/setup.ts": turnDiff, b: { ...turnDiff, path: "b" } },
     );
     expect(results.map((item) => item.outcome)).toEqual(["failed", "reverted"]);
+  });
+});
+
+describe("revertDeletes", () => {
+  test("only a recorded absence that is still there is a delete", () => {
+    expect(revertDeletes({ ...file, before_etag: null, baseline: "absent" })).toBe(true);
+    expect(revertDeletes(file)).toBe(false);
+    // Too large to snapshot, or an older daemon: never a delete.
+    expect(revertDeletes({ ...file, before_etag: null, baseline: "unavailable" })).toBe(false);
+    expect(revertDeletes({ ...file, before_etag: null })).toBe(false);
+    expect(
+      revertDeletes({ ...file, before_etag: null, after_etag: null, baseline: "absent" }),
+    ).toBe(false);
+  });
+});
+
+describe("revertBlock", () => {
+  test("only restorable bytes or a proven creation qualify", () => {
+    expect(revertBlock(file)).toBeNull();
+    expect(revertBlock({ ...file, before_etag: null, baseline: "absent" })).toBeNull();
+    // A file the turn created, without a checkpoint to prove it: no Revert.
+    expect(revertBlock({ ...file, before_etag: null, baseline: "unavailable" })).toBe("noCopy");
+    // Modified, but first seen after the turn changed it.
+    expect(revertBlock({ ...file, baseline: "unavailable" })).toBe("noCopy");
+    expect(revertBlock({ ...file, before_etag: null, baseline: "present" })).toBe("noCopy");
+    expect(revertBlock({ ...file, before_etag: null, after_etag: null, baseline: "absent" })).toBe(
+      "gone",
+    );
+    const { baseline: _, ...legacy } = file;
+    expect(revertBlock(legacy)).toBe("update");
+  });
+});
+
+describe("loadDiffsBounded", () => {
+  test("never has more than the limit in flight, and keeps list order", async () => {
+    let inFlight = 0;
+    let most = 0;
+    const started: string[] = [];
+    const landed: string[] = [];
+    const paths = Array.from({ length: 12 }, (_, index) => `f${index}.ts`);
+    await loadDiffsBounded(
+      paths,
+      async (path) => {
+        started.push(path);
+        inFlight += 1;
+        most = Math.max(most, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        inFlight -= 1;
+        if (path === "f3.ts") throw new Error("one diff failed");
+        return { ...modified, path };
+      },
+      (path, diff) => landed.push(`${path}:${diff ? "ok" : "none"}`),
+      () => false,
+      4,
+    );
+    expect(most).toBe(4);
+    expect(started).toEqual(paths);
+    expect(landed).toHaveLength(12);
+    expect(landed).toContain("f3.ts:none");
+  });
+
+  test("stops asking once cancelled", async () => {
+    let cancelled = false;
+    const started: string[] = [];
+    await loadDiffsBounded(
+      ["a", "b", "c", "d"],
+      async (path) => {
+        started.push(path);
+        cancelled = true;
+        return null;
+      },
+      () => {},
+      () => cancelled,
+      1,
+    );
+    expect(started).toEqual(["a"]);
   });
 });

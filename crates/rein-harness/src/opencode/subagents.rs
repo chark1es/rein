@@ -117,6 +117,28 @@ impl OpenCodeSubagentTracker {
             .is_some_and(|child| child.view.is_some())
     }
 
+    /// The subagent sessions still running or waiting.
+    pub(crate) fn live_children(&self) -> Vec<String> {
+        self.children
+            .iter()
+            .filter(|(_, child)| {
+                child
+                    .view
+                    .as_ref()
+                    .is_some_and(|view| !view.status.is_terminal())
+            })
+            .map(|(session, _)| session.clone())
+            .collect()
+    }
+
+    /// The subagents' open approvals, as `(approval, session)`.
+    pub(crate) fn open_approvals(&self) -> Vec<(String, String)> {
+        self.approvals
+            .iter()
+            .map(|(id, session)| (id.clone(), session.clone()))
+            .collect()
+    }
+
     /// The child session an approval belongs to, while it is open.
     pub(crate) fn approval_session(&self, approval_id: &str) -> Option<&str> {
         self.approvals.get(approval_id).map(String::as_str)

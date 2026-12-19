@@ -102,9 +102,12 @@ to a pre-release, so none of them can pick an `ota-*` release.
    update is ready", with **Restart**. It is not shown again for that update.
 5. **Apply.** The next cold start runs it. **Restart** runs it at once: the
    shell switches the folder it serves and reloads the page.
-6. **Confirm.** A new bundle is on probation until the app shell has rendered
-   and the core thread view chunk has evaluated (`ota_mark_healthy`, called once
-   `preloadPanes.thread()` resolves after the first render).
+6. **Confirm.** A new bundle is on probation until the app shell has rendered,
+   the core thread view chunk has evaluated, and then five seconds have passed
+   without any error boundary catching a render error (`ota_mark_healthy`,
+   called by `phoneOtaReady` in `App.tsx`; ADR-222). A bundle that draws its
+   first screen and then fails as data arrives stays on probation, so the next
+   start rolls it back.
 
 The app serves files through its own asset provider (`ota/assets.rs`), so a
 downloaded interface has the same origin, IPC, capabilities and

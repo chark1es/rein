@@ -24,6 +24,8 @@ import {
 type Katex = typeof import("@/lib/math/katexRender");
 let katexModule: Katex | null = null;
 let katexLoad: Promise<Katex> | null = null;
+/** Fetches KaTeX's chunk; replaced in tests. */
+export const katexLoader = { load: (): Promise<Katex> => import("@/lib/math/katexRender") };
 
 /** KaTeX, loaded the first time a formula is typeset. */
 function useKatex(): Katex | null {
@@ -31,13 +33,23 @@ function useKatex(): Katex | null {
   useEffect(() => {
     if (module) return;
     let live = true;
-    katexLoad ??= import("@/lib/math/katexRender").then((loaded) => {
-      katexModule = loaded;
-      return loaded;
-    });
-    void katexLoad.then((loaded) => {
-      if (live) setModule(loaded);
-    });
+    if (!katexLoad) {
+      katexLoad = katexLoader.load().then((loaded) => {
+        katexModule = loaded;
+        return loaded;
+      });
+    }
+    const load = katexLoad;
+    load.then(
+      (loaded) => {
+        if (live) setModule(loaded);
+      },
+      () => {
+        // A failed fetch is not kept: formulas show their source, and the
+        // next one to mount asks for KaTeX again.
+        if (katexLoad === load) katexLoad = null;
+      },
+    );
     return () => {
       live = false;
     };

@@ -2450,6 +2450,8 @@ impl Connection {
                             machine_appearance: true,
                             appearance: self.state.machine_appearance.get(),
                             secrets: true,
+                            guarded_delete: true,
+                            guarded_revert: true,
                         })
                     }
                 }
@@ -3058,6 +3060,7 @@ impl Connection {
                     workspace,
                     path,
                     content,
+                    revert,
                     base_etag,
                 } => {
                     if let Some(error) = self.local_host_error(&host) {
@@ -3068,12 +3071,13 @@ impl Connection {
                     let audit_path = path.clone();
                     let audit_workspace = workspace.clone();
                     let written = fs_block(fs, move |fs| {
-                        fs.write(
+                        fs.write_checked(
                             &workspace,
                             &path,
                             &content,
                             base_etag.as_deref(),
                             device.as_deref(),
+                            revert.as_ref(),
                         )
                     })
                     .await;
@@ -3125,6 +3129,8 @@ impl Connection {
                     host,
                     workspace,
                     path,
+                    revert,
+                    base_etag,
                 } => {
                     if let Some(error) = self.local_host_error(&host) {
                         return Some(error_frame(id, error));
@@ -3132,7 +3138,13 @@ impl Connection {
                     let fs = Arc::clone(&self.state.fs);
                     let device = self.device_id().map(|id| id.as_str().to_owned());
                     fs_block(fs, move |fs| {
-                        fs.delete(&workspace, &path, device.as_deref())
+                        fs.delete_checked(
+                            &workspace,
+                            &path,
+                            base_etag.as_deref(),
+                            device.as_deref(),
+                            revert.as_ref(),
+                        )
                     })
                     .await
                     .map(|result| ResponseBody::FsDeleted { result })

@@ -1,14 +1,5 @@
 import { CheckIcon, CopyIcon } from "lucide-react";
-import {
-  createContext,
-  lazy,
-  memo,
-  Suspense,
-  useContext,
-  useEffect,
-  useMemo,
-  useState,
-} from "react";
+import { createContext, memo, Suspense, useContext, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import ReactMarkdown, { type Components, type Options } from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -21,6 +12,8 @@ import { copyMath, mayContainMath, useMathRendering } from "@/lib/math/detect";
 import { openPreview, resolvedTheme, useApp } from "@/lib/store/appStore";
 import { codeThemeFor, useAppearance } from "@/lib/theme/appearance";
 import { cn } from "@/lib/utils";
+import { BlockBoundary, ChunkBoundary } from "./ChunkBoundary";
+import { lazyChunk } from "./lazyChunk";
 import { FileReference, MessageGallery, MessageImage } from "./MessageMedia";
 
 function languageOf(className: string | undefined): string | null {
@@ -187,7 +180,7 @@ const THREAD_REMARK_PLUGINS: NonNullable<Options["remarkPlugins"]> = [
  * KaTeX and the formula scanner (ADR-149). Their chunk loads the first time a
  * block could hold math, never at startup.
  */
-const MathMarkdownBlock = lazy(() => import("./MathMarkdownBlock"));
+const mathBlock = lazyChunk(() => import("./MathMarkdownBlock").then((module) => module?.default));
 /** How a block treats math: not at all, typeset, or kept as its source. */
 type MathMode = "none" | "typeset" | "source";
 
@@ -219,18 +212,22 @@ const MarkdownBlock = memo(function MarkdownBlock({
     </ReactMarkdown>
   );
   if (math === "none" || !mayContainMath(text)) return plain;
-  // Until the chunk arrives the block reads as it did before math existed.
+  // Until the chunk arrives the block reads as it did before math existed,
+  // and it stays that way if the chunk cannot be fetched; the next block to
+  // mount asks for it again.
   return (
-    <Suspense fallback={plain}>
-      <MathMarkdownBlock
-        text={text}
-        typeset={math === "typeset"}
-        remarkPlugins={remarkPlugins}
-        rehypePlugins={rehypePlugins}
-        components={components}
-        {...(thread ? { urlTransform: keepLocalUrls } : {})}
-      />
-    </Suspense>
+    <ChunkBoundary reset={mathBlock.reset} fallback={() => plain}>
+      <Suspense fallback={plain}>
+        <mathBlock.Component
+          text={text}
+          typeset={math === "typeset"}
+          remarkPlugins={remarkPlugins}
+          rehypePlugins={rehypePlugins}
+          components={components}
+          {...(thread ? { urlTransform: keepLocalUrls } : {})}
+        />
+      </Suspense>
+    </ChunkBoundary>
   );
 });
 
@@ -283,13 +280,15 @@ export function Markdown({
           key={index}
           value={streaming && index === parts.length - 1}
         >
-          <MarkdownBlock
-            text={part}
-            components={components}
-            rehypePlugins={rehypePlugins}
-            thread={interceptHtmlLinks}
-            math={mathMode}
-          />
+          <BlockBoundary text={part}>
+            <MarkdownBlock
+              text={part}
+              components={components}
+              rehypePlugins={rehypePlugins}
+              thread={interceptHtmlLinks}
+              math={mathMode}
+            />
+          </BlockBoundary>
         </StreamingBlock.Provider>
       ))}
     </div>
