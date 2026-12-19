@@ -11,8 +11,14 @@
 //! with `forward_write`, naming the forward and connection in headers. The
 //! body is raw bytes on the desktop and iOS; Android's IPC always carries
 //! JSON, so there the same bytes arrive as an array of numbers (base64 text
-//! is accepted too). Every command runs off the main thread: a socket write
-//! can block.
+//! is accepted too). A view that heard `text` from `forward_listen` sends
+//! base64 and asks `forward_next` for base64 (ADR-205): a third of the bytes
+//! and one string to parse on the phone's UI thread. Every command runs off
+//! the main thread: a socket write can block.
+//!
+//! A forward takes the dev server's own port when nothing here serves it on
+//! any loopback name, so `localhost:<port>` is the same page on both
+//! machines (`localhost` in the answer says the view may load it so).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -20,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rein_port_forward::{
-    Forward, MAX_WRITE, bytes_from_base64, bytes_from_json_array, encode_events,
+    Forward, MAX_WRITE, bytes_from_base64, bytes_from_json_array, encode_base64, encode_events,
 };
 use serde::Serialize;
 
@@ -53,7 +59,15 @@ impl Forwards {
 pub struct Listening {
     forward: u32,
     port: u16,
+    /// Nothing here serves `port` on IPv6 either, so `localhost` reaches only
+    /// this forward on it.
+    localhost: bool,
+    /// This shell's IPC carries only JSON: bodies go as base64 text.
+    text: bool,
 }
+
+/// Whether this platform's IPC carries only JSON.
+const TEXT_IPC: bool = cfg!(target_os = "android");
 
 fn header_u32(request: &tauri::ipc::Request<'_>, name: &str) -> Result<u32, String> {
     request
@@ -88,13 +102,17 @@ async fn blocking<T: Send + 'static>(
         .map_err(|error| error.to_string())
 }
 
-/// Starts a forward.
+/// Starts a forward, on `prefer` (the dev server's port, or the one this
+/// forward had before) when nothing here serves it.
 #[tauri::command]
-pub async fn forward_listen(state: tauri::State<'_, Forwards>) -> Result<Listening, String> {
+pub async fn forward_listen(
+    prefer: Option<u16>,
+    state: tauri::State<'_, Forwards>,
+) -> Result<Listening, String> {
     if state.open.lock().unwrap_or_else(|p| p.into_inner()).len() >= MAX_FORWARDS {
         return Err("too many forwards are open".into());
     }
-    let forward = blocking(Forward::listen)
+    let forward = blocking(move || Forward::listen_on(prefer))
         .await?
         .map_err(|error| error.to_string())?;
     let port = forward.port();
@@ -104,18 +122,32 @@ pub async fn forward_listen(state: tauri::State<'_, Forwards>) -> Result<Listeni
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .insert(id, Arc::new(forward));
-    Ok(Listening { forward: id, port })
+    Ok(Listening {
+        forward: id,
+        port,
+        localhost: true,
+        text: TEXT_IPC,
+    })
 }
 
-/// The forward's next events, as raw bytes; empty after a quiet wait.
+/// The forward's next events, as raw bytes, or as base64 text when the view
+/// asks for `text`; empty after a quiet wait.
 #[tauri::command]
 pub async fn forward_next(
     forward: u32,
+    text: Option<bool>,
     state: tauri::State<'_, Forwards>,
 ) -> Result<tauri::ipc::Response, String> {
     let forward = state.get(forward)?;
     let events = blocking(move || forward.next_events(POLL_WAIT)).await?;
-    Ok(tauri::ipc::Response::new(encode_events(&events)))
+    let encoded = encode_events(&events);
+    if text.unwrap_or(false) {
+        let json = serde_json::to_string(&encode_base64(&encoded)).map_err(|e| e.to_string())?;
+        return Ok(tauri::ipc::Response::new(
+            tauri::ipc::InvokeResponseBody::Json(json),
+        ));
+    }
+    Ok(tauri::ipc::Response::new(encoded))
 }
 
 /// Writes the server's bytes to one connection. The body is the bytes (raw,

@@ -12,7 +12,10 @@ import {
   watchedThreads,
 } from "./serversStore";
 
-type Request = { type: string; request: { type: string; thread_id?: string | null } };
+type Request = {
+  type: string;
+  request: { type: string; thread_id?: string | null; background?: boolean };
+};
 
 function fakeClient(name: string) {
   const ready = new Set<() => void>();
@@ -141,6 +144,43 @@ describe("switching computers", () => {
     expect(watches(before)).toEqual(["watch t1", "unwatch t1"]);
     expect(watches(after)).toEqual(["watch t1"]);
     expect(seen?.status).toBe("ready");
+  });
+});
+
+describe("a hidden window", () => {
+  const show = (state: "hidden" | "visible") => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
+    document.dispatchEvent(new Event("visibilitychange"));
+  };
+  afterEach(() => show("visible"));
+
+  it("keeps its watches in the background and watches again when shown", async () => {
+    const a = fakeClient("a");
+    app.current = a;
+    act(() => root?.render(<Probe threadId="t1" />));
+    await flush();
+    const release = holdServers(a as never, "t2", () => undefined);
+    await flush();
+    const paces = () =>
+      a.request.mock.calls
+        .map(([body]) => body.request)
+        .filter((request) => request.type === "watch")
+        .map((request) => `${request.thread_id} ${request.background ? "bg" : "fg"}`);
+    expect(paces()).toEqual(["t1 fg", "t2 fg"]);
+    act(() => show("hidden"));
+    await flush();
+    expect(paces().slice(2).sort()).toEqual(["t1 bg", "t2 bg"]);
+    // A thread watched while hidden starts in the background too.
+    const third = holdServers(a as never, "t3", () => undefined);
+    await flush();
+    expect(paces().at(-1)).toBe("t3 bg");
+    act(() => show("visible"));
+    await flush();
+    expect(paces().slice(5).sort()).toEqual(["t1 fg", "t2 fg", "t3 fg"]);
+    // The list stays on screen throughout.
+    expect(seen?.status).toBe("ready");
+    release();
+    third();
   });
 });
 
