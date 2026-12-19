@@ -88,3 +88,7 @@
   flex: none;
   height: 26px;
 }
+/* Filled, the media stop glyph: an outlined square reads as a checkbox. */
+.q-srv-stop .q-icon {
+  fill: currentColor;
+}
