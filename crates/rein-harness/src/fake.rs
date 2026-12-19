@@ -387,6 +387,22 @@ pub struct FakeHarness {
     /// before it reports a session, the way a real adapter's bad `--resume`
     /// fails after `start_session` returned `Ok`.
     resume_death: Option<String>,
+    /// A test-only message: a startup asked to resume fails with
+    /// [`HarnessError::ResumeGone`], the way Codex, ACP and OpenCode refuse a
+    /// conversation they no longer have (ADR-200).
+    resume_gone: Option<String>,
+    /// A test-only message: a startup asked to resume reports
+    /// [`HarnessEvent::ResumeGone`] and dies before it reports a session, the
+    /// way Claude Code answers a dead `--resume` on stderr.
+    resume_gone_after_start: Option<String>,
+    /// A test-only message: a startup asked to resume reports its session,
+    /// then answers the first prompt with [`HarnessEvent::ResumeGone`] and a
+    /// failed result and exits, the way Claude Code's error result does.
+    resume_gone_result: Option<String>,
+    /// A test-only message: the first prompt any session of this harness gets
+    /// is refused with [`HarnessEvent::NativeHistoryRejected`], the way Codex
+    /// refuses a thread whose encrypted history it cannot verify.
+    history_rejection: Option<(String, Arc<AtomicBool>)>,
     /// A test-only message: a startup asked to fork a native session starts
     /// and then dies before it reports a new session, the way a provider that
     /// cannot find the source conversation fails after the spawn.
@@ -1037,6 +1053,10 @@ impl Default for FakeHarness {
             start_failure: None,
             resume_failure: None,
             resume_death: None,
+            resume_gone: None,
+            resume_gone_after_start: None,
+            resume_gone_result: None,
+            history_rejection: None,
             native_fork_death: None,
             native_fork_failure_result: None,
             text_without_session_started: false,
@@ -1495,6 +1515,33 @@ impl FakeHarness {
     /// only report the daemon sees is the transport death.
     pub fn with_resume_death(mut self, message: impl Into<String>) -> Self {
         self.resume_death = Some(message.into());
+        self
+    }
+
+    /// A startup asked to resume fails with [`HarnessError::ResumeGone`].
+    pub fn with_resume_gone(mut self, message: impl Into<String>) -> Self {
+        self.resume_gone = Some(message.into());
+        self
+    }
+
+    /// A startup asked to resume reports [`HarnessEvent::ResumeGone`], then
+    /// dies before it reports a session.
+    pub fn with_resume_gone_after_start(mut self, message: impl Into<String>) -> Self {
+        self.resume_gone_after_start = Some(message.into());
+        self
+    }
+
+    /// A startup asked to resume reports its session, then answers the first
+    /// prompt with [`HarnessEvent::ResumeGone`] and a failed result.
+    pub fn with_resume_gone_result(mut self, message: impl Into<String>) -> Self {
+        self.resume_gone_result = Some(message.into());
+        self
+    }
+
+    /// The first prompt this harness gets is refused with
+    /// [`HarnessEvent::NativeHistoryRejected`] and a failed turn.
+    pub fn with_history_rejection(mut self, message: impl Into<String>) -> Self {
+        self.history_rejection = Some((message.into(), Arc::new(AtomicBool::new(false))));
         self
     }
 
@@ -2292,6 +2339,14 @@ impl Harness for FakeHarness {
                 message: message.clone(),
             });
         }
+        if let Some(message) = &self.resume_gone
+            && spec.resume_id.is_some()
+        {
+            return Err(HarnessError::ResumeGone {
+                harness: self.kind,
+                message: message.clone(),
+            });
+        }
         let (sender, receiver): (EventSink, BoxStream<'static, HarnessEvent>) =
             match self.event_queue_capacity {
                 Some(capacity) => {
@@ -2328,8 +2383,32 @@ impl Harness for FakeHarness {
         });
         let mut deferred_fork = None;
         let mut deferred_fork_failure = None;
+        let deferred_resume_gone = self
+            .resume_gone_result
+            .clone()
+            .filter(|_| spec.resume_id.is_some() && !spec.native_fork);
         let mut output_gate = None;
-        if let Some(message) = &dies_on_start {
+        let gone_on_start = self
+            .resume_gone_after_start
+            .as_ref()
+            .filter(|_| spec.resume_id.is_some() && dies_on_start.is_none());
+        if let Some(message) = gone_on_start {
+            // The CLI said the conversation is gone, then exited before it
+            // reported a session.
+            sender
+                .send(HarnessEvent::ResumeGone {
+                    message: message.clone(),
+                })
+                .await;
+            sender
+                .send(HarnessEvent::TransportClosed {
+                    message: format!("claude exited with exit status: 1: {message}"),
+                    retryable: false,
+                    kind: TransportCloseKind::Exit,
+                    reset_at: None,
+                })
+                .await;
+        } else if let Some(message) = &dies_on_start {
             // The adapter returned `Ok` and the agent then exited before it
             // reported a session. Its stream carries only that death and then
             // ends, exactly like a child that failed to resume.
@@ -2513,6 +2592,8 @@ impl Harness for FakeHarness {
             native_sessions: self.native_sessions.clone(),
             deferred_fork,
             deferred_fork_failure,
+            deferred_resume_gone,
+            history_rejection: self.history_rejection.clone(),
             output_gate,
             echoed_env: self.agent_env.as_ref().map(|configured| {
                 configured
@@ -2650,6 +2731,11 @@ pub struct FakeSession {
     /// A native fork's first prompt fails with this message, after which the
     /// session's stream ends as its process exits.
     deferred_fork_failure: Option<String>,
+    /// A resumed session's first prompt is answered with the conversation
+    /// gone and a failed result, after which its stream ends.
+    deferred_resume_gone: Option<String>,
+    /// The harness-wide history rejection, and whether a prompt spent it.
+    history_rejection: Option<(String, Arc<AtomicBool>)>,
     /// Holds a turn's output until the startup's session report goes out.
     ///
     /// A provider that has not reported the session it is preparing cannot show
@@ -2880,6 +2966,51 @@ impl HarnessSession for FakeSession {
                         .await;
                 }
                 // Dropping the last sender ends the process's stream.
+            });
+            return Ok(());
+        }
+        if let Some(message) = self.deferred_resume_gone.take() {
+            // Like the fork failure above: the answer arrives after the daemon
+            // accepted the prompt, and the process exits behind it.
+            let sender = self.sender.take();
+            self.closed = true;
+            tokio::spawn(async move {
+                tokio::time::sleep(FORK_FAILURE_REPORT_DELAY).await;
+                if let Some(sender) = sender {
+                    sender
+                        .send(HarnessEvent::ResumeGone {
+                            message: message.clone(),
+                        })
+                        .await;
+                    sender
+                        .send(HarnessEvent::Error {
+                            message,
+                            retryable: true,
+                        })
+                        .await;
+                    sender
+                        .send(HarnessEvent::TurnCompleted {
+                            status: TurnStatus::Failed,
+                            usage: Usage::default(),
+                        })
+                        .await;
+                }
+            });
+            return Ok(());
+        }
+        if let Some((message, spent)) = &self.history_rejection
+            && !spent.swap(true, Ordering::SeqCst)
+        {
+            self.emit(HarnessEvent::NativeHistoryRejected {
+                message: message.clone(),
+            });
+            self.emit(HarnessEvent::Error {
+                message: message.clone(),
+                retryable: true,
+            });
+            self.emit(HarnessEvent::TurnCompleted {
+                status: TurnStatus::Failed,
+                usage: Usage::default(),
             });
             return Ok(());
         }

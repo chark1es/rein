@@ -1190,6 +1190,16 @@ async fn handshake(
                     harness: kind,
                     message: format!("opencode session lookup failed: {error}"),
                 })?;
+            // OpenCode answers 404 for a session it no longer has (deleted, or
+            // made under another project or data directory). The daemon then
+            // continues on a fresh session with the history (ADR-200); every
+            // other failure keeps the stored session for the next try.
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                return Err(HarnessError::ResumeGone {
+                    harness: kind,
+                    message: format!("opencode has no session {resume_id}"),
+                });
+            }
             let value = ensure_success(response, "session lookup", kind).await?;
             let value: Value = value.json().await.map_err(|error| HarnessError::Protocol {
                 harness: kind,
@@ -2279,6 +2289,56 @@ mod tests {
             Err(LaunchError::Other(error)) => panic!("not classified as locked: {error}"),
             Ok(_) => panic!("the script never serves"),
         }
+    }
+
+    /// Runs the handshake for a stored session against a server that answers
+    /// the lookup with `reply`.
+    async fn resume_handshake(reply: &'static [u8]) -> (Result<(), HarnessError>, String) {
+        let (base_url, server) = one_reply_server(reply).await;
+        let parser = Arc::new(Mutex::new(OpenCodeParser::new()));
+        let (events_tx, _events_rx) = mpsc::channel(8);
+        let mut spec = spec();
+        spec.resume_id = Some("ses_gone".into());
+        let http = reqwest::Client::new();
+        let result = handshake(&http, &base_url, "test-password", &spec, &parser, &events_tx).await;
+        let request = server.await.expect("the fake server");
+        (result, request.path)
+    }
+
+    /// A session OpenCode answers 404 for is gone: the daemon continues on a
+    /// fresh session with the history (ADR-200).
+    #[tokio::test]
+    async fn a_session_lookup_404_means_the_conversation_is_gone() {
+        let (result, path) = resume_handshake(
+            b"HTTP/1.1 404 Not Found\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+        )
+        .await;
+        assert_eq!(path, "/api/session/ses_gone");
+        match result {
+            Err(HarnessError::ResumeGone { message, .. }) => {
+                assert!(message.contains("ses_gone"), "{message}")
+            }
+            other => panic!("expected ResumeGone, got {other:?}"),
+        }
+    }
+
+    /// Any other failed lookup keeps the stored session: a server error or a
+    /// dropped connection says nothing about the conversation.
+    #[tokio::test]
+    async fn a_failed_session_lookup_keeps_the_conversation() {
+        let (server_error, _) = resume_handshake(
+            b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+        )
+        .await;
+        assert!(
+            !matches!(server_error, Err(HarnessError::ResumeGone { .. }) | Ok(())),
+            "a 500 is an ordinary failure: {server_error:?}"
+        );
+        let (dropped, _) = resume_handshake(b"").await;
+        assert!(
+            !matches!(dropped, Err(HarnessError::ResumeGone { .. }) | Ok(())),
+            "a dropped connection is an ordinary failure: {dropped:?}"
+        );
     }
 
     #[tokio::test]

@@ -1534,6 +1534,22 @@ impl ClaudeStreamParser {
             });
 
         let mut events = Vec::new();
+        // A `--resume` whose conversation is gone can be answered with an
+        // error result naming the session (t3code #37610). It is reported
+        // ahead of the failure, so the daemon continues the turn on a fresh
+        // session with the thread's history instead of failing it (ADR-200).
+        if is_error
+            && let Some(gone) = frame
+                .errors
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .find(|error| error.starts_with(super::CONVERSATION_NOT_FOUND))
+        {
+            events.push(HarnessEvent::ResumeGone {
+                message: truncate_chars(gone, OUTPUT_PREVIEW_CHARS),
+            });
+        }
         let pending = self
             .pending_limit
             .take()

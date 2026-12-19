@@ -315,3 +315,105 @@ async fn an_undeliverable_control_reply_preserves_parsed_events_before_close() {
         })
     ));
 }
+
+// ---------------------------------------------------------------------------
+// A conversation gone on resume (t3code #37610, #19637; ADR-200)
+// ---------------------------------------------------------------------------
+
+/// The CLI's own answer to a dead `--resume`, on stderr before any output, is
+/// reported as gone ahead of the exit, so the daemon can continue the turn on
+/// a fresh session.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_dead_resume_on_stderr_reports_the_conversation_gone() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let install = stray_cli(
+        workspace.path(),
+        r#"echo "No conversation found with session ID: sess-dead" >&2
+exit 1"#,
+    );
+    let harness = ClaudeCodeHarness::with_install(install);
+    let mut session = harness
+        .start_session(spec(workspace.path(), Some("sess-dead")))
+        .await
+        .expect("the CLI is spawned");
+    let events = drain(&mut session).await;
+    let gone = events
+        .iter()
+        .position(|event| matches!(event, HarnessEvent::ResumeGone { .. }))
+        .unwrap_or_else(|| panic!("no ResumeGone in {events:?}"));
+    let exit = events
+        .iter()
+        .position(|event| {
+            matches!(
+                event,
+                HarnessEvent::TransportClosed {
+                    kind: TransportCloseKind::Exit,
+                    ..
+                }
+            )
+        })
+        .expect("the exit is still reported");
+    assert!(gone < exit, "the cause comes before the death: {events:?}");
+    session.shutdown().await.expect("shutdown");
+}
+
+/// The same text after the CLI already spoke on stdout, or any other failed
+/// exit, says nothing certain about the conversation.
+#[cfg(unix)]
+#[tokio::test]
+async fn other_failed_exits_keep_the_conversation() {
+    for body in [
+        r#"echo '{"type":"system","subtype":"init","session_id":"sess-1"}'
+echo "No conversation found with session ID: sess-1" >&2
+exit 1"#,
+        r#"echo "API Error: 500" >&2
+exit 1"#,
+    ] {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let harness = ClaudeCodeHarness::with_install(stray_cli(workspace.path(), body));
+        let mut session = harness
+            .start_session(spec(workspace.path(), Some("sess-1")))
+            .await
+            .expect("the CLI is spawned");
+        let events = drain(&mut session).await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, HarnessEvent::ResumeGone { .. })),
+            "{events:?}"
+        );
+        session.shutdown().await.expect("shutdown");
+    }
+}
+
+/// A transcript that holds no message cannot be resumed: the start refuses
+/// before it spawns anything.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_empty_transcript_is_gone_before_the_spawn() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let config = tempfile::tempdir().expect("config");
+    let project = config.path().join("projects").join("-somewhere");
+    std::fs::create_dir_all(&project).expect("project");
+    std::fs::write(project.join("sess-empty.jsonl"), "{\"type\":\"summary\"}\n").expect("file");
+    let marker = workspace.path().join("spawned");
+    let install = stray_cli(
+        workspace.path(),
+        &format!("touch '{}'\nexit 1", marker.display()),
+    );
+    let harness = ClaudeCodeHarness::with_install(install);
+    let mut resumed = spec(workspace.path(), Some("sess-empty"));
+    resumed.env_overrides.insert(
+        "CLAUDE_CONFIG_DIR".into(),
+        config.path().display().to_string(),
+    );
+    match harness.start_session(resumed).await {
+        Err(HarnessError::ResumeGone { message, .. }) => {
+            assert!(message.contains("sess-empty"), "{message}")
+        }
+        Err(other) => panic!("expected ResumeGone, got {other:?}"),
+        Ok(_) => panic!("an empty transcript was resumed"),
+    }
+    assert!(!marker.exists(), "nothing was spawned");
+}

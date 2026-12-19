@@ -537,7 +537,7 @@ impl CodexSession {
             params["threadId"] = Value::String(resume_id.to_string());
         }
         bound_thread_open(spec, method, &mut params);
-        let result = self.request(method, params).await?;
+        let result = self.open_thread(method, params, carries_thread_id).await?;
 
         let thread_id = result["thread"]["id"]
             .as_str()
@@ -630,6 +630,49 @@ impl CodexSession {
             });
         }
         Ok(())
+    }
+
+    /// Sends the thread-open request, recovering what a stored thread can.
+    ///
+    /// A thread archived outside rein (`codex archive`) is unarchived once and
+    /// opened again: its history is still on disk (t3code #15389). A thread
+    /// whose rollout is gone becomes [`HarnessError::ResumeGone`], so the
+    /// daemon continues on a fresh thread with the history instead of failing
+    /// every send on the same id (ADR-200). Any other failure is unchanged.
+    async fn open_thread(
+        &mut self,
+        method: &str,
+        params: Value,
+        carries_thread_id: bool,
+    ) -> Result<Value, HarnessError> {
+        let thread_id = params["threadId"].as_str().map(str::to_owned);
+        let Some(thread_id) = thread_id.filter(|_| carries_thread_id) else {
+            return self.request(method, params).await;
+        };
+        let first = self.request(method, params.clone()).await;
+        let reply = match first {
+            Err(HarnessError::Protocol { ref message, .. }) if thread_is_archived(message) => {
+                tracing::info!(
+                    target: "rein_harness::codex",
+                    "the stored Codex thread is archived; unarchiving it once"
+                );
+                match self
+                    .request("thread/unarchive", json!({ "threadId": thread_id }))
+                    .await
+                {
+                    Ok(_) => self.request(method, params).await,
+                    // The archived refusal says more than the unarchive's own.
+                    Err(_) => first,
+                }
+            }
+            other => other,
+        };
+        reply.map_err(|error| match error {
+            HarnessError::Protocol { harness, message } if rollout_is_gone(&message) => {
+                HarnessError::ResumeGone { harness, message }
+            }
+            other => other,
+        })
     }
 
     /// The `model_reasoning_effort` Codex's config sets as seen from
@@ -1747,6 +1790,33 @@ fn id_key(id: &Value) -> String {
 /// The app-server method that opens this session, and whether it names a
 /// `threadId`.
 ///
+/// Whether Codex refused to open a thread because its rollout is gone.
+///
+/// Codex says "no rollout found for thread id <id>" when the stored file was
+/// deleted, or `CODEX_HOME` changed. Only that exact phrase counts: a broader
+/// match ("not found") would throw away a conversation that could have been
+/// resumed (a missing model, a missing MCP server).
+fn rollout_is_gone(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("no rollout found")
+}
+
+/// Whether Codex refused to open a thread because it is archived.
+///
+/// Codex names the session and the fix: "session <id> is archived" and
+/// "run `codex unarchive`" (t3code #15389).
+fn thread_is_archived(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    if message.contains("codex unarchive") {
+        return true;
+    }
+    let words: Vec<&str> = message.split_whitespace().collect();
+    words.windows(4).any(|window| {
+        window[0] == "session"
+            && window[2] == "is"
+            && window[3].trim_end_matches(|c: char| !c.is_ascii_alphanumeric()) == "archived"
+    })
+}
+
 /// `thread/fork` is Codex's own fork: it loads the named thread from disk,
 /// copies it into a new one, and leaves the source untouched. `native_fork`
 /// only applies to a resume, because a fresh thread has nothing to fork.
@@ -2604,6 +2674,143 @@ done
         );
         let mut session = session;
         let _ = session.shutdown().await;
+    }
+
+    /// Starts a resume of `thread-x` against a fake app-server that answers
+    /// `thread/resume` through `resume` (a shell `case` body) and logs every
+    /// frame.
+    #[cfg(unix)]
+    async fn resume_against(resume: &str) -> (Result<(), HarnessError>, Vec<serde_json::Value>) {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let log = workspace.path().join("frames.log");
+        let state = workspace.path().join("unarchived");
+        let path = workspace.path().join("codex");
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s
+' "$line" >> "{log}"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"id":%s,"result":{{}}}}\n' "$id" ;;
+    *'"method":"thread/unarchive"'*)
+      touch "{state}"
+      printf '{{"id":%s,"result":{{}}}}\n' "$id" ;;
+    *'"method":"thread/resume"'*)
+      {resume} ;;
+    *'"method":"model/list"'*)
+      printf '{{"id":%s,"result":{{"data":[]}}}}\n' "$id" ;;
+    *'"method":"config/read"'*)
+      printf '{{"id":%s,"result":{{"config":{{}}}}}}\n' "$id" ;;
+  esac
+done
+"#,
+            log = log.display(),
+            state = state.display(),
+        );
+        crate::test_scripts::write_script(&path, &script);
+        let harness = CodexHarness::with_install(HarnessInstall {
+            path,
+            version: "0.0.0-fake".into(),
+        });
+        let mut spec = crate::test_spec();
+        spec.workspace = workspace.path().to_path_buf();
+        spec.model = "gpt-6.1".into();
+        spec.resume_id = Some("thread-x".into());
+        spec.mcp_endpoint = None;
+        let result = match harness.start_session(spec).await {
+            Ok(mut session) => {
+                let _ = session.shutdown().await;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        };
+        let frames = std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        (result, frames)
+    }
+
+    /// A thread whose rollout is gone can never be resumed: the daemon gets
+    /// the typed signal and continues on a fresh thread (ADR-200).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_missing_rollout_means_the_conversation_is_gone() {
+        let (result, _) = resume_against(
+            r#"printf '{"id":%s,"error":{"code":-32600,"message":"no rollout found for thread id thread-x"}}\n' "$id""#,
+        )
+        .await;
+        match result {
+            Err(HarnessError::ResumeGone { message, .. }) => {
+                assert!(message.contains("no rollout found"), "{message}")
+            }
+            other => panic!("expected ResumeGone, got {other:?}"),
+        }
+    }
+
+    /// An archived thread is unarchived once and resumed with its history.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_archived_thread_is_unarchived_and_resumed() {
+        let (result, frames) = resume_against(
+            r#"if [ -e "$(dirname "$0")/unarchived" ]; then
+        printf '{"id":%s,"result":{"thread":{"id":"thread-x","model":"gpt-6.1"}}}\n' "$id"
+      else
+        printf '{"id":%s,"error":{"code":-32600,"message":"session thread-x is archived. Run `codex unarchive thread-x` first."}}\n' "$id"
+      fi"#,
+        )
+        .await;
+        result.expect("the unarchived thread resumes");
+        let methods: Vec<&str> = frames
+            .iter()
+            .filter_map(|frame| frame["method"].as_str())
+            .filter(|method| method.starts_with("thread/"))
+            .collect();
+        assert_eq!(
+            methods,
+            ["thread/resume", "thread/unarchive", "thread/resume"],
+            "{frames:?}"
+        );
+        let unarchive = frames
+            .iter()
+            .find(|frame| frame["method"] == "thread/unarchive")
+            .expect("unarchive sent");
+        assert_eq!(unarchive["params"]["threadId"], "thread-x");
+    }
+
+    /// Any other refusal keeps the stored thread, and is not retried.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn another_resume_failure_keeps_the_conversation() {
+        let (result, frames) = resume_against(
+            r#"printf '{"id":%s,"error":{"code":-32600,"message":"model gpt-6.1 not found"}}\n' "$id""#,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(HarnessError::Protocol { .. })),
+            "{result:?}"
+        );
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| frame["method"] == "thread/unarchive"),
+            "{frames:?}"
+        );
+    }
+
+    #[test]
+    fn only_codex_s_exact_answers_are_recognised() {
+        assert!(rollout_is_gone(
+            "codex thread/resume failed: no rollout found for thread id 019a"
+        ));
+        assert!(!rollout_is_gone("codex thread/resume failed: model not found"));
+        assert!(thread_is_archived("session 019a is archived."));
+        assert!(thread_is_archived("run `codex unarchive 019a` to restore it"));
+        assert!(!thread_is_archived("the session archive is busy"));
+        assert!(!thread_is_archived("session 019a is not archived yet? no: is active"));
     }
 
     /// Runs one turn against a fake app-server of `version` that samples

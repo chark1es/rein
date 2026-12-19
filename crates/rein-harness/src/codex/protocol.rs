@@ -68,6 +68,25 @@ struct ToolMeta {
     started_at: DateTime<Utc>,
 }
 
+/// What the person reads when Codex rejected the thread's saved history.
+const HISTORY_REJECTED_MESSAGE: &str = "Codex could not verify this thread's saved conversation history. Send the message again to continue in a fresh session with this thread's history.";
+
+/// Whether a Codex failure is the provider rejecting the thread's stored
+/// encrypted history (`invalid_encrypted_content`).
+///
+/// The code can travel as the error's own code, inside Codex's error info, or
+/// only in the wrapped provider message, so each is read. The code is
+/// specific enough that a plain substring match cannot misfire.
+fn rejects_saved_history(error: &Value, message: &str) -> bool {
+    const CODE: &str = "invalid_encrypted_content";
+    message.contains(CODE)
+        || [error, &error["data"], &error["error"]].iter().any(|part| {
+            ["code", "type", "codexErrorInfo", "additionalDetails", "message"]
+                .iter()
+                .any(|key| part[*key].as_str().is_some_and(|value| value.contains(CODE)))
+        })
+}
+
 fn is_unauthorized(info: &Value, message: &str) -> bool {
     if info == "unauthorized"
         || info.as_object().is_some_and(|fields| {
@@ -411,6 +430,21 @@ impl CodexParser {
         }
         self.error_seen = true;
         self.state = AgentState::Error;
+        // The provider can no longer verify the encrypted reasoning this
+        // thread saved, and it refuses every later turn the same way (t3code
+        // #36643). The daemon drops the native thread, so the next send starts
+        // fresh with the history (ADR-200).
+        if rejects_saved_history(error, message) {
+            return vec![
+                HarnessEvent::NativeHistoryRejected {
+                    message: truncate_chars(message, OUTPUT_PREVIEW_CHARS),
+                },
+                HarnessEvent::Error {
+                    message: HISTORY_REJECTED_MESSAGE.into(),
+                    retryable: true,
+                },
+            ];
+        }
         let message = if unauthorized {
             let detail = crate::models::stderr_summary(message)
                 .unwrap_or_else(|| "Codex authentication failed.".into());
@@ -1673,6 +1707,51 @@ mod session_tests {
         assert_eq!(messages.len(), 2);
         assert!(messages[0].contains("hub") && messages[1].contains("other"));
         assert!(!messages.join("").contains("private detail"));
+    }
+
+    /// A turn the provider refused for the thread's saved encrypted history
+    /// marks that history rejected ahead of the failure (ADR-200).
+    #[test]
+    fn a_rejected_saved_history_is_reported_once_per_turn() {
+        for error in [
+            json!({"message":"Invalid request","codexErrorInfo":"invalid_encrypted_content"}),
+            json!({"message":"{\"error\":{\"code\":\"invalid_encrypted_content\",\"message\":\"The encrypted content could not be verified.\"}}"}),
+            json!({"message":"Bad request","additionalDetails":"invalid_encrypted_content: could not decrypt"}),
+        ] {
+            let mut parser = CodexParser::new();
+            let mut events = parser.push_value(
+                &json!({"method":"error","params":{"willRetry":false,"error":error.clone()}}),
+            );
+            events.extend(parser.push_value(&json!({"method":"turn/completed","params":{"turn":{"status":"failed","error":error}}})));
+            let rejected = events
+                .iter()
+                .filter(|event| matches!(event, HarnessEvent::NativeHistoryRejected { .. }))
+                .count();
+            assert_eq!(rejected, 1, "{events:?}");
+            assert!(
+                matches!(events.first(), Some(HarnessEvent::NativeHistoryRejected { .. })),
+                "{events:?}"
+            );
+            assert!(
+                events.iter().any(|event| matches!(event, HarnessEvent::Error { message, .. } if message.contains("fresh session"))),
+                "{events:?}"
+            );
+            assert!(matches!(
+                events.last(),
+                Some(HarnessEvent::TurnCompleted {
+                    status: TurnStatus::Failed,
+                    ..
+                })
+            ));
+        }
+        let mut parser = CodexParser::new();
+        let events = parser.push_value(&json!({"method":"turn/completed","params":{"turn":{"status":"failed","error":{"message":"invalid request"}}}}));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, HarnessEvent::NativeHistoryRejected { .. })),
+            "{events:?}"
+        );
     }
 
     #[test]

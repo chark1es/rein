@@ -318,6 +318,38 @@ fn an_errors_only_result_shows_its_first_real_error() {
     assert_eq!(statuses(&events), [TurnStatus::Failed]);
 }
 
+/// A result naming a gone `--resume` conversation is reported as gone ahead
+/// of the failure, so the daemon can continue on a fresh session (ADR-200).
+#[test]
+fn a_result_for_a_gone_conversation_reports_it_first() {
+    let mut parser = turn_parser();
+    let events = parser.push_line(
+        r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found with session ID: 3f1c-dead"]}"#,
+    );
+    match events.first() {
+        Some(HarnessEvent::ResumeGone { message }) => {
+            assert!(message.contains("3f1c-dead"), "{message}")
+        }
+        other => panic!("expected ResumeGone first, got {other:?}"),
+    }
+    assert_eq!(statuses(&events), [TurnStatus::Failed]);
+}
+
+/// Any other failed result says nothing about the conversation.
+#[test]
+fn an_unrelated_failed_result_keeps_the_conversation() {
+    let mut parser = turn_parser();
+    let events = parser.push_line(
+        r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["Tool execution failed: No conversation found with session ID"]}"#,
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, HarnessEvent::ResumeGone { .. })),
+        "{events:?}"
+    );
+}
+
 /// An `api_error` result with nothing else to say still fails, with a reason.
 #[test]
 fn a_bare_api_error_result_fails_with_a_reason() {

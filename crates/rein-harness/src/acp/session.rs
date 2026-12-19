@@ -235,7 +235,7 @@ impl AcpSession {
                     client
                         .load_session(session_id, workspace, &servers)
                         .await
-                        .map_err(|error| map_acp_error(error, policy.harness))?
+                        .map_err(|error| map_resume_error(error, policy.harness))?
                 }
                 // `session/resume` is a different method, not a synonym for
                 // `session/load`: an agent that only advertises resume has no
@@ -246,7 +246,7 @@ impl AcpSession {
                     client
                         .resume_session(session_id, workspace, &servers)
                         .await
-                        .map_err(|error| map_acp_error(error, policy.harness))?
+                        .map_err(|error| map_resume_error(error, policy.harness))?
                 }
                 // A stored id from an agent that can neither load nor resume
                 // means the agent changed (or never supported either). Starting
@@ -580,6 +580,30 @@ fn mcp_servers(spec: &SessionSpec, capabilities: &AgentCapabilities) -> Vec<AcpM
 }
 
 /// Maps one client error to the adapter's typed error.
+/// ACP's JSON-RPC code for "authentication required".
+const ACP_AUTH_REQUIRED: i64 = -32000;
+
+/// Maps a failed `session/load` or `session/resume` (ADR-200).
+///
+/// The agent answering the request with a JSON-RPC error is its own word that
+/// it cannot continue this conversation (an upgrade or a profile reset lost
+/// it, or it was made under another project path): that is
+/// [`HarnessError::ResumeGone`], and the daemon continues the thread on a
+/// fresh session with its history. A refusal for missing sign-in is not about
+/// the conversation, so it keeps its ordinary mapping, and so do a timeout and
+/// a dead transport: the conversation may still be there on the next try.
+pub(crate) fn map_resume_error(error: AcpError, harness: HarnessKind) -> HarnessError {
+    match error {
+        AcpError::Rpc { code, message, .. } if code != ACP_AUTH_REQUIRED => {
+            HarnessError::ResumeGone {
+                harness,
+                message: format!("agent error {code}: {message}"),
+            }
+        }
+        other => map_acp_error(other, harness),
+    }
+}
+
 pub(crate) fn map_acp_error(error: AcpError, harness: HarnessKind) -> HarnessError {
     match error {
         AcpError::Spawn { message, .. } => HarnessError::Spawn { harness, message },
@@ -4190,6 +4214,104 @@ mod tests {
             }
             other => panic!("expected ResumeUnconfirmed, got {other:?}"),
         }
+    }
+
+    /// Starts a resume against an agent that answers its load (or resume)
+    /// request with `reply`, or closes the transport when `reply` is `None`.
+    async fn start_resume_answered(
+        capabilities: Value,
+        method: &'static str,
+        reply: Option<Value>,
+    ) -> HarnessError {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (client, mut reader, mut writer) = acp_pair(workspace.path());
+        let agent = tokio::spawn(async move {
+            let initialize = next_frame(&mut reader).await;
+            send_frame(
+                &mut writer,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": initialize["id"],
+                    "result": {"protocolVersion": 1, "agentCapabilities": capabilities}
+                }),
+            )
+            .await;
+            let request = next_frame(&mut reader).await;
+            assert_eq!(request["method"], method);
+            match reply {
+                Some(error) => {
+                    send_frame(
+                        &mut writer,
+                        json!({"jsonrpc": "2.0", "id": request["id"], "error": error}),
+                    )
+                    .await;
+                }
+                // The agent died before it answered.
+                None => drop(writer),
+            }
+        });
+        let mut spec = acp_spec(workspace.path());
+        spec.resume_id = Some("s-gone".into());
+        let error = AcpSession::start(&client, &spec, policy(), workspace.path())
+            .await
+            .err()
+            .expect("the resume fails");
+        agent.await.expect("agent");
+        error
+    }
+
+    /// An agent that refuses `session/load` with an RPC error no longer has
+    /// the conversation: the daemon continues on a fresh session (ADR-200).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_session_load_means_the_conversation_is_gone() {
+        let error = start_resume_answered(
+            json!({"loadSession": true}),
+            "session/load",
+            Some(json!({"code": -32603, "message": "Session not found: s-gone"})),
+        )
+        .await;
+        match error {
+            HarnessError::ResumeGone { message, .. } => {
+                assert!(message.contains("Session not found"), "{message}")
+            }
+            other => panic!("expected ResumeGone, got {other:?}"),
+        }
+    }
+
+    /// The same holds for an agent that only advertises `session/resume`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_session_resume_means_the_conversation_is_gone() {
+        let error = start_resume_answered(
+            json!({"sessionCapabilities": {"resume": {}}}),
+            "session/resume",
+            Some(json!({"code": -32602, "message": "unknown session"})),
+        )
+        .await;
+        assert!(
+            matches!(error, HarnessError::ResumeGone { .. }),
+            "expected ResumeGone, got {error:?}"
+        );
+    }
+
+    /// A sign-in refusal is not about the conversation, and a transport that
+    /// died before answering proves nothing: both keep the stored session.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_resume_that_fails_for_other_reasons_keeps_the_conversation() {
+        let auth = start_resume_answered(
+            json!({"loadSession": true}),
+            "session/load",
+            Some(json!({"code": -32000, "message": "Authentication required"})),
+        )
+        .await;
+        assert!(
+            matches!(auth, HarnessError::Protocol { .. }),
+            "sign-in refusal: {auth:?}"
+        );
+        let closed = start_resume_answered(json!({"loadSession": true}), "session/load", None).await;
+        assert!(
+            matches!(closed, HarnessError::Transport { .. }),
+            "dead transport: {closed:?}"
+        );
     }
 
     /// Full access is the one mode no native mode can exceed, so a resumed
