@@ -2682,3 +2682,175 @@ async fn terminals_nobody_views_are_closed_after_their_grace() {
     assert_eq!(ids(&manager), vec![viewed.terminal_id.clone()]);
     manager.shutdown().await;
 }
+
+/// Waits for `terminal`'s exit, for at most `limit`.
+async fn exit_within(
+    manager: &TerminalManager,
+    terminal: &TerminalInfo,
+    limit: Duration,
+) -> Option<rein_protocol::TerminalExit> {
+    let mut exit = manager
+        .exit_watch(&terminal.terminal_id)
+        .expect("the terminal exists");
+    tokio::time::timeout(limit, exit.wait_for(Option::is_some))
+        .await
+        .ok()
+        .and_then(|exit| exit.ok().and_then(|exit| exit.clone()))
+}
+
+/// A paste into a program that is not reading its input must not freeze the
+/// connection: the input is queued, and a full queue is refused at once
+/// instead of blocking the caller until the program reads (t3code #37103).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paste_into_a_program_that_is_not_reading_never_blocks_the_connection() {
+    let manager = Arc::new(TerminalManager::new(
+        HostId::new("host_test"),
+        Arc::new(TracingAudit),
+    ));
+    // Raw mode, so the line discipline keeps every byte for a reader that
+    // never comes instead of discarding an overlong line.
+    let terminal = open_bare(
+        &manager,
+        vec!["-c".into(), "stty raw -echo; exec sleep 30".into()],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (viewer_id, _rx, attached) = attach_viewer(&manager, &terminal, false);
+
+    let writer = {
+        let manager = Arc::clone(&manager);
+        let stream_id = terminal.stream_id;
+        tokio::task::spawn_blocking(move || {
+            let chunk = vec![b'x'; 64 * 1024];
+            // 1 MiB and then some, more than any PTY input buffer holds.
+            for _ in 0..24 {
+                if let Err(error) =
+                    manager.input_by_stream(stream_id, viewer_id, &chunk, QueryReply::No)
+                {
+                    return Some(error.into_proto().code);
+                }
+            }
+            None
+        })
+    };
+    let refused = tokio::time::timeout(Duration::from_secs(5), writer)
+        .await
+        .expect("input must never wait for the program to read")
+        .expect("the writer task");
+    assert_eq!(
+        refused,
+        Some(rein_protocol::ProtoErrorCode::RateLimited),
+        "a full input queue is refused with backpressure"
+    );
+    // The terminal still answers while its writer is stuck.
+    assert_eq!(manager.list(None).len(), 1);
+
+    drop(attached);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        manager.close(&terminal.terminal_id),
+    )
+    .await
+    .expect("closing a terminal with stuck input finishes")
+    .expect("close");
+    manager.shutdown().await;
+}
+
+/// A shell that exits while a job it started still holds the terminal
+/// reports its exit at once: before, the exit waited for the PTY to close,
+/// which the job kept open (t3code #54308).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shell_that_leaves_a_job_running_reports_its_exit_promptly() {
+    let manager = Arc::new(TerminalManager::new(
+        HostId::new("host_test"),
+        Arc::new(TracingAudit),
+    ));
+    let terminal = open_bare(&manager, vec!["-c".into(), "sleep 30 & exit 3".into()]).await;
+    let exit = exit_within(&manager, &terminal, Duration::from_millis(1500))
+        .await
+        .expect("the exit is reported within a second");
+    assert_eq!(exit.status, 3);
+    assert!(!manager.list(None)[0].alive);
+    manager.shutdown().await;
+}
+
+/// A query a program sends before any viewer attached is answered by the
+/// daemon, so the program does not wait for a reply that never comes (fish
+/// waits about 10 s, t3code #19685).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_startup_query_is_answered_before_any_viewer_attaches() {
+    let manager = Arc::new(TerminalManager::new(
+        HostId::new("host_test"),
+        Arc::new(TracingAudit),
+    ));
+    // Ask for the device attributes, read the 7-byte answer, show it without
+    // its ESC, and exit.
+    let script = r#"stty raw -echo; printf '\033[c'; reply=$(dd bs=1 count=7 2>/dev/null | tr -d '\033'); printf 'got<%s>' "$reply""#;
+    let terminal = open_bare(&manager, vec!["-c".into(), script.into()]).await;
+    exit_within(&manager, &terminal, Duration::from_secs(5))
+        .await
+        .expect("the program got its answer and exited");
+    let viewer_id = manager.next_viewer_id();
+    let (tx, _rx) = mpsc::channel::<Outbound>(4);
+    let attached = manager
+        .attach(
+            &terminal.terminal_id,
+            viewer_id,
+            Viewer::new(tx),
+            Some(80),
+            Some(24),
+            true,
+        )
+        .expect("attach");
+    assert!(
+        attached.snapshot.ansi.contains("got<[?1;2c>"),
+        "the daemon answered as xterm.js does: {:?}",
+        attached.snapshot.ansi
+    );
+    drop(attached);
+    manager.shutdown().await;
+}
+
+/// A terminal names itself, tells fish not to query the terminal at startup,
+/// and has a UTF-8 locale even when the daemon has none.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_terminal_starts_with_rein_s_environment() {
+    let manager = Arc::new(TerminalManager::new(
+        HostId::new("host_test"),
+        Arc::new(TracingAudit),
+    ));
+    let script = r#"printf 'env<%s|%s|%s>' "$TERM_PROGRAM" "$fish_features" "${LC_ALL:-${LC_CTYPE:-$LANG}}""#;
+    let terminal = open_bare(&manager, vec!["-c".into(), script.into()]).await;
+    exit_within(&manager, &terminal, Duration::from_secs(5))
+        .await
+        .expect("the script exits");
+    let viewer_id = manager.next_viewer_id();
+    let (tx, _rx) = mpsc::channel::<Outbound>(4);
+    let attached = manager
+        .attach(
+            &terminal.terminal_id,
+            viewer_id,
+            Viewer::new(tx),
+            Some(120),
+            Some(24),
+            true,
+        )
+        .expect("attach");
+    let snapshot = &attached.snapshot.ansi;
+    let start = snapshot.find("env<").expect("the script's output");
+    let shown = &snapshot[start..];
+    assert!(shown.starts_with("env<rein|"), "{shown:?}");
+    assert!(shown.contains("no-query-term"), "{shown:?}");
+    let locale = shown
+        .rsplit('|')
+        .next()
+        .and_then(|rest| rest.split('>').next())
+        .unwrap_or("");
+    assert!(!locale.is_empty(), "some locale is always set: {shown:?}");
+    drop(attached);
+    manager.shutdown().await;
+}

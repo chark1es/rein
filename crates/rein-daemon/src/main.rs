@@ -17,14 +17,21 @@ fn main() -> anyhow::Result<()> {
     // login shell's PATH and friends (ADR-220). SAFETY: no other thread
     // exists yet.
     let login_env_note = unsafe { rein_daemon::service::apply_login_shell_env() };
+    // Started from the Linux AppImage: drop the AppImage runtime's variables
+    // so no agent, terminal or tool loads the bundle's libraries instead of
+    // the system's (ADR-206). SAFETY: no other thread exists yet.
+    let appimage_cleaned = unsafe { rein_daemon::terminal::env::clean_appimage_env() };
     rein_daemon::install_tls_crypto_provider();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(async_main(login_env_note))
+        .block_on(async_main(login_env_note, appimage_cleaned))
 }
 
-async fn async_main(login_env_note: Option<String>) -> anyhow::Result<()> {
+async fn async_main(
+    login_env_note: Option<String>,
+    appimage_cleaned: Vec<String>,
+) -> anyhow::Result<()> {
     // Finish an interrupted update before doing anything else: a Windows
     // replace moves the running binary aside and a rollback moves the current
     // one aside, so the install path may be missing. This holds the same
@@ -46,6 +53,9 @@ async fn async_main(login_env_note: Option<String>) -> anyhow::Result<()> {
     rein_daemon::install_panic_hook();
     if let Some(note) = login_env_note {
         tracing::info!("{note}");
+    }
+    if !appimage_cleaned.is_empty() {
+        tracing::info!(variables = ?appimage_cleaned, "removed the AppImage runtime from the environment child processes inherit");
     }
     rein_daemon::legacy::log_startup_notices();
     let result = rein_daemon::run(config, command).await;

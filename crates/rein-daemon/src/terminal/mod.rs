@@ -16,6 +16,7 @@
 //! process and scrollback until the daemon stopped.
 
 pub mod audit;
+pub mod env;
 pub mod session;
 pub mod shells;
 mod workload;
@@ -149,6 +150,10 @@ pub enum TerminalError {
     /// Input could not be written to the PTY.
     #[error("could not write terminal input: {0}")]
     Input(String),
+    /// The terminal's input queue is full: the program is not reading its
+    /// input as fast as it arrives.
+    #[error("the terminal's input queue is full")]
+    Backpressure,
 }
 
 impl TerminalError {
@@ -179,6 +184,13 @@ impl TerminalError {
                 ProtoErrorCode::Conflict,
                 format!("the terminal is no longer accepting input: {message}"),
                 "The process exited; open a new terminal",
+            ),
+            // An existing code, so clients that predate this case still read
+            // the error.
+            Self::Backpressure => ProtoError::new(
+                ProtoErrorCode::RateLimited,
+                "the program in this terminal is not reading its input, so this input was not sent",
+                "Wait for the program to catch up and send it again, or close the terminal",
             ),
         }
     }
@@ -217,6 +229,10 @@ pub struct TerminalManager {
     /// across a detection, so concurrent callers wait for that one run
     /// instead of starting their own.
     shells: tokio::sync::Mutex<Option<(Instant, Vec<TerminalShell>)>>,
+    /// How many terminal closes are still ending their shells. A close runs
+    /// in its own task, so it finishes even when its caller goes away, and
+    /// [`Self::shutdown`] waits for every one before the daemon exits.
+    closing: tokio::sync::watch::Sender<usize>,
 }
 
 impl std::fmt::Debug for TerminalManager {
@@ -241,6 +257,7 @@ impl TerminalManager {
             next_viewer: AtomicU64::new(0),
             detect_shells: Arc::new(|| Box::pin(shells::detect())),
             shells: tokio::sync::Mutex::new(None),
+            closing: tokio::sync::watch::Sender::new(0),
         }
     }
 
@@ -307,6 +324,13 @@ impl TerminalManager {
             Some(shell) if !shell.trim().is_empty() => shell,
             _ => default_shell(),
         };
+        // A request with no arguments is an interactive terminal: start the
+        // shell the way the platform's own terminal does.
+        let args = if spec.args.is_empty() {
+            shells::interactive_args(&shell, shells::Platform::current())
+        } else {
+            spec.args
+        };
         let cols = clamp_cols(spec.cols);
         let rows = clamp_rows(spec.rows);
 
@@ -320,7 +344,7 @@ impl TerminalManager {
                 .to_string(),
             None => "unattached-terminals".to_owned(),
         };
-        let spawned = spawn_shell(family, &shell, &spec.args, &spec.env, &cwd, cols, rows).await?;
+        let spawned = spawn_shell(family, &shell, &args, &spec.env, &cwd, cols, rows).await?;
         let stream_id = session::next_stream_id(&self.next_stream);
         let id = TerminalId::new_uuid_v7();
         let session = Arc::new(Session::new(
@@ -431,8 +455,13 @@ impl TerminalManager {
         Ok(())
     }
 
-    /// Writes raw input to a terminal selected by its binary stream id, on
+    /// Queues raw input for a terminal selected by its binary stream id, on
     /// behalf of one connection.
+    ///
+    /// This never waits for the PTY: the session's writer thread writes the
+    /// queue in order (see [`Session::write_viewer_input`]). A program that
+    /// is not reading its input therefore cannot stall the connection, and a
+    /// full queue is refused with [`TerminalError::Backpressure`].
     ///
     /// The connection must have an attached viewer on that terminal. A stream
     /// id alone is not a capability: ids are sequential and guessable, so a
@@ -460,6 +489,7 @@ impl TerminalManager {
             .write_viewer_input(viewer_id, data, reply)
             .map_err(|error| match error {
                 session::ViewerInputError::NotAttached => not_found(),
+                session::ViewerInputError::Backpressure => TerminalError::Backpressure,
                 session::ViewerInputError::Io(error) => TerminalError::Input(error.to_string()),
             })
     }
@@ -561,9 +591,25 @@ impl TerminalManager {
             let mut streams = lock(&self.stream_ids);
             streams.retain(|_, id| id != terminal_id);
         }
-        session.close_viewers();
-        session.kill_with_grace().await;
+        let _ = self.spawn_close(session).await;
         Ok(())
+    }
+
+    /// Ends a terminal already removed from the map, in a task of its own.
+    ///
+    /// The task finishes even when the caller's future is dropped (a
+    /// connection that closed while its close request ran), and it is
+    /// counted in [`Self::closing`] until the shell is ended, so a shutdown
+    /// that starts meanwhile waits for it instead of leaving the shell's
+    /// jobs behind.
+    fn spawn_close(&self, session: Arc<Session>) -> tokio::task::JoinHandle<()> {
+        self.closing.send_modify(|count| *count += 1);
+        let guard = ClosingGuard(self.closing.clone());
+        tokio::spawn(async move {
+            let _guard = guard;
+            session.close_viewers();
+            session.kill_with_grace().await;
+        })
     }
 
     /// Closes the terminals nobody has viewed for their grace period at `now`
@@ -585,7 +631,7 @@ impl TerminalManager {
             .filter(|session| unviewed(session))
             .map(|session| session.id().clone())
             .collect();
-        let mut closed = 0;
+        let mut closes = Vec::new();
         for terminal_id in due {
             let session = {
                 let mut sessions = lock(&self.sessions);
@@ -599,10 +645,12 @@ impl TerminalManager {
             };
             lock(&self.stream_ids).retain(|_, id| *id != terminal_id);
             tracing::info!(terminal = %terminal_id, alive = session.is_alive(), "closed a terminal nobody viewed");
-            session.close_viewers();
-            session.kill_with_grace().await;
-            closed += 1;
+            // Every due terminal is ended at once: each close may wait for
+            // its shell's hangup, and those waits overlap.
+            closes.push(self.spawn_close(session));
         }
+        let closed = closes.len();
+        futures::future::join_all(closes).await;
         closed
     }
 
@@ -645,6 +693,11 @@ impl TerminalManager {
     }
 
     /// Kills every terminal process group (daemon shutdown).
+    ///
+    /// Every terminal is ended at the same time rather than one after
+    /// another: each close can wait up to its hangup grace for the shell, and
+    /// the desktop gives the whole daemon a few seconds to quit. Closes that
+    /// were already running when shutdown began are waited for too.
     pub async fn shutdown(&self) {
         let sessions: Vec<Arc<Session>> = {
             let mut sessions = lock(&self.sessions);
@@ -652,9 +705,10 @@ impl TerminalManager {
         };
         lock(&self.stream_ids).clear();
         for session in sessions {
-            session.close_viewers();
-            session.kill_with_grace().await;
+            drop(self.spawn_close(session));
         }
+        let mut closing = self.closing.subscribe();
+        let _ = closing.wait_for(|count| *count == 0).await;
     }
 
     fn session(&self, terminal_id: &TerminalId) -> Result<Arc<Session>, TerminalError> {
@@ -662,6 +716,15 @@ impl TerminalManager {
             .get(terminal_id)
             .cloned()
             .ok_or_else(|| TerminalError::NotFound(terminal_id.clone()))
+    }
+}
+
+/// Counts one running close in [`TerminalManager::closing`] until dropped.
+struct ClosingGuard(tokio::sync::watch::Sender<usize>);
+
+impl Drop for ClosingGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count = count.saturating_sub(1));
     }
 }
 
@@ -703,11 +766,9 @@ async fn spawn_shell(
             command.arg(arg);
         }
         command.cwd(&cwd);
-        command.env("TERM", "xterm-256color");
-        command.env("COLORTERM", "truecolor");
-        for (key, value) in &env {
-            command.env(key, value);
-        }
+        // The daemon's multiplexer session and secrets stay out, and the
+        // request's own variables are set last (ADR-206).
+        crate::terminal::env::apply(&mut command, &env);
 
         let mut child = pair
             .slave
