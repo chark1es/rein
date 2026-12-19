@@ -19,19 +19,20 @@ import type { Memory, MemoryRevision } from "@/gen";
 import { useIsPhone } from "@/hooks/use-media-query";
 import { errorWords, toProtoError } from "@/lib/client/errors";
 import { harnessLabel } from "@/lib/entities";
-import { formatAge, formatDateTime, formatNumber } from "@/lib/i18n";
+import { formatAge, formatDateTime } from "@/lib/i18n";
 import { navigate, pushToast } from "@/lib/store/appStore";
-import { categoryLabel, originLabel, scopeLabel, verificationLabel } from "./labels";
+import { awaitsAcceptance, kindLabel, originLabel, scopeLabel } from "./labels";
 import { MemoryEditor } from "./MemoryEditor";
 import { openMemory } from "./routes";
 import {
+  acceptMemory,
   deleteMemory,
+  keepConflictSide,
   loadMemory,
   loadRevisions,
   reviewMemory,
   setMemoryArchived,
   setMemoryPinned,
-  updateMemory,
   useMemory,
   useMemoryCanWrite,
 } from "./store";
@@ -186,18 +187,23 @@ function Actions({ memory }: { memory: Memory }) {
 
 function Loaded({ memory }: { memory: Memory }) {
   const { t } = useTranslation(["memory", "common"]);
-  const disputed = memory.status === "active" && memory.verification === "disputed";
+  const conflict =
+    memory.status === "active" && memory.conflicts_with ? memory.conflicts_with : null;
   return (
     <article className="q-mem-article">
       <h2 className="q-mem-title">{memory.title}</h2>
       <p className="q-mem-prov">
         <span>{scopeLabel(t, memory)}</span>
-        <span>{categoryLabel(t, memory.category)}</span>
+        <span>{kindLabel(t, memory.kind)}</span>
         <span>{originLabel(t, memory)}</span>
         <span>{t("detail.updated", { age: formatAge(memory.updated_at) })}</span>
       </p>
       {memory.status === "suggested" ? <Suggestion memory={memory} /> : null}
-      {disputed ? <Disputed memory={memory} /> : null}
+      {conflict ? <ConflictPair memory={memory} otherId={conflict} /> : null}
+      {!conflict && awaitsAcceptance(memory) ? <AcceptNote memory={memory} /> : null}
+      {memory.files_missing_at ? (
+        <p className="q-banner q-mem-stale">{t("detail.outOfDate")}</p>
+      ) : null}
       {memory.status === "archived" || memory.status === "superseded" ? (
         <p className="q-mem-state">{t(`detail.${memory.status}`)}</p>
       ) : null}
@@ -295,36 +301,82 @@ function Suggestion({ memory }: { memory: Memory }) {
   );
 }
 
-function Disputed({ memory }: { memory: Memory }) {
+/**
+ * Two thread lineages wrote different versions within a week (ADR-240).
+ * Only the newer is sent to agents; the person keeps one, and the other is
+ * replaced by it.
+ */
+function ConflictPair({ memory, otherId }: { memory: Memory; otherId: string }) {
   const { t } = useTranslation("memory");
-  const pending = useMemory((state) => Boolean(state.pending[`${memory.id}:update`]));
+  const other = useMemory((state) => state.items[otherId] ?? null);
+  const pending = useMemory(
+    (state) =>
+      Boolean(state.pending[`${memory.id}:keep`]) || Boolean(state.pending[`${otherId}:keep`]),
+  );
   const canWrite = useMemoryCanWrite();
+  useEffect(() => {
+    loadMemory(otherId).catch(() => undefined);
+  }, [otherId]);
+  const keep = (keepId: string, dropId: string) => {
+    keepConflictSide(keepId, dropId)
+      .then((kept) => {
+        if (kept && kept.id !== memory.id) openMemory(kept.id);
+      })
+      .catch((error) =>
+        pushToast({ title: errorWords(toProtoError(error)).message, variant: "error" }),
+      );
+  };
+  const sides = other ? [memory, other] : [memory];
   return (
-    <div className="q-banner q-mem-disputed">
-      <span className="msg">{t("detail.disputed")}</span>
+    <section className="q-mem-review q-mem-pair" aria-label={t("conflict.label")}>
+      <p className="lead">{t("conflict.lead")}</p>
+      {canWrite ? null : <p className="rsn">{t("detail.readOnly")}</p>}
+      <ul className="q-mem-pair-sides">
+        {sides.map((side) => (
+          <li key={side.id}>
+            <span className="k">
+              {side.id === memory.id ? t("conflict.thisVersion") : t("conflict.otherVersion")}
+              {" · "}
+              {originLabel(t, side)}
+              {" · "}
+              {formatAge(side.updated_at)}
+            </span>
+            <span className="stl">{side.title}</span>
+            {side.body ? <span className="sbd">{side.body}</span> : null}
+            <Button
+              variant="secondary"
+              hidden={!canWrite}
+              disabled={pending || !other}
+              onClick={() => keep(side.id, side.id === memory.id ? otherId : memory.id)}
+            >
+              {t("conflict.keep")}
+            </Button>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+/** An agent's note in use that the person has not stood behind yet. */
+function AcceptNote({ memory }: { memory: Memory }) {
+  const { t } = useTranslation("memory");
+  const pending = useMemory((state) => Boolean(state.pending[`${memory.id}:accept`]));
+  const canWrite = useMemoryCanWrite();
+  if (!canWrite) return null;
+  return (
+    <div className="q-banner q-mem-accept">
+      <span className="msg">{t("detail.notAccepted")}</span>
       <Button
-        hidden={!canWrite}
         variant="ghost"
         disabled={pending}
         onClick={() =>
-          void updateMemory(
-            memory.id,
-            {
-              title: null,
-              body: null,
-              category: null,
-              tags: null,
-              importance: null,
-              priority: null,
-              verification: "verified",
-            },
-            memory.revision,
-          ).catch((error) =>
+          void acceptMemory(memory.id).catch((error) =>
             pushToast({ title: errorWords(toProtoError(error)).message, variant: "error" }),
           )
         }
       >
-        {t("detail.markVerified")}
+        {t("detail.accept")}
       </Button>
     </div>
   );
@@ -333,10 +385,15 @@ function Disputed({ memory }: { memory: Memory }) {
 function Facts({ memory }: { memory: Memory }) {
   const { t } = useTranslation("memory");
   const rows: [string, React.ReactNode][] = [
-    [t("facts.category"), categoryLabel(t, memory.category)],
+    [t("facts.kind"), kindLabel(t, memory.kind)],
     [t("facts.scope"), scopeLabel(t, memory)],
     [t("facts.origin"), originLabel(t, memory)],
+    [
+      t("facts.accepted"),
+      memory.author === "person" || memory.accepted ? t("facts.yes") : t("facts.no"),
+    ],
   ];
+  if (memory.local_only) rows.push([t("facts.sync"), t("facts.localOnly")]);
   if (memory.source_thread_id) {
     const threadId = memory.source_thread_id;
     rows.push([
@@ -352,7 +409,6 @@ function Facts({ memory }: { memory: Memory }) {
     ]);
   }
   rows.push(
-    [t("facts.verification"), verificationLabel(t, memory.verification)],
     [t("facts.created"), formatDateTime(memory.created_at)],
     [t("facts.updated"), formatDateTime(memory.updated_at)],
     [
@@ -362,14 +418,8 @@ function Facts({ memory }: { memory: Memory }) {
         : t("facts.neverUsed"),
     ],
   );
-  if (memory.useful_count + memory.not_useful_count > 0) {
-    rows.push([
-      t("facts.feedback"),
-      t("facts.feedbackCounts", {
-        useful: formatNumber(memory.useful_count),
-        notUseful: formatNumber(memory.not_useful_count),
-      }),
-    ]);
+  if (memory.last_used_at) {
+    rows.push([t("facts.lastUsed"), formatAge(memory.last_used_at)]);
   }
   return (
     <dl className="q-mem-facts">
@@ -432,6 +482,8 @@ const KNOWN_REASONS = {
   archived: "archived",
   restored: "restored",
   accepted: "accepted",
+  "kept in a conflict": "kept",
+  "the other side of a conflict was kept": "replacedInConflict",
   "edited before accepting": "editedBeforeAccepting",
   "remembered by an agent": "remembered",
   "proposed by an outside agent": "outside",

@@ -35,14 +35,17 @@
     "reviews_other": "確認が必要なメモリ {{count, number}} 件",
     "both": "{{suggestions}}と{{reviews}}があなたを待っています。",
     "suggestionsWait_other": "エージェントからの提案 {{count, number}} 件があなたを待っています。",
-    "reviewsWait_other": "エージェントが {{count, number}} 件のメモリを誤りまたは古いと報告しました。",
-    "review": "確認する"
+    "review": "確認する",
+    "reviewsWait_other": "{{count, number}} 件のメモに対応が必要です：変更の提案、または選ぶべき2つの版があります。"
   },
   "filters": {
     "scope": "範囲",
     "allScopes": "すべての範囲",
-    "category": "種類",
-    "allCategories": "すべての種類"
+    "kind": "種類",
+    "allKinds": "すべての種類",
+    "author": "作成元",
+    "allAuthors": "すべて",
+    "outOfDate": "古い可能性あり"
   },
   "errors": {
     "list": "メモリを読み込めませんでした",
@@ -60,7 +63,7 @@
     },
     "review": {
       "title": "確認するものはありません",
-      "body": "エージェントが誤りまたは古いと報告したメモリは、あなたが確認するまでここで待ちます。"
+      "body": "あなたが承認したメモへのエージェントの変更提案と、2つのスレッドで食い違ったメモがここで待ちます。"
     },
     "archived": {
       "title": "アーカイブはありません",
@@ -74,35 +77,26 @@
     "suggestedBy": "{{agent}} の提案",
     "suggestedOutside": "外部エージェントの提案",
     "yours": "あなたが作成",
-    "disputed": "誤りと報告あり"
-  },
-  "category": {
-    "personal": "個人",
-    "project": "プロジェクト",
-    "experiential": "経験",
-    "working": "スレッドのメモ"
+    "outside": "外部エージェントから",
+    "accepted": "承認済み",
+    "notAccepted": "未承認",
+    "conflict": "2つの版",
+    "outOfDate": "古い可能性あり",
+    "localOnly": "このコンピューターのみ"
   },
   "scope": {
-    "global": "すべて",
+    "global": "あなたについて",
     "project": "プロジェクト",
     "thread": "スレッド",
     "machine": "このマシン",
     "threadNamed": "スレッド: {{title}}"
   },
-  "verification": {
-    "user_stated": "あなたの発言",
-    "verified": "確認済み",
-    "unverified": "未確認",
-    "disputed": "誤りまたは古いと報告あり"
-  },
   "origin": {
     "user_authored": "あなたが作成",
     "user_requested": "あなたの依頼",
-    "consolidated": "ほかのメモリから統合",
-    "inferredBy": "{{agent}} の作業から推定",
-    "inferred": "スレッドから推定",
     "savedBy": "{{agent}} が保存",
-    "outside": "外部エージェントの提案"
+    "outside": "外部エージェントの提案",
+    "agent": "エージェントが保存"
   },
   "status": {
     "active": "使用中",
@@ -119,7 +113,7 @@
     "yours": "あなたが作成",
     "keyword": "キーワード: {{terms}}",
     "scope": {
-      "global": "すべて",
+      "global": "あなたについて",
       "project": "このプロジェクト",
       "thread": "このスレッド",
       "machine": "このマシン"
@@ -138,9 +132,7 @@
     "whereLabel": "表示先",
     "where": {
       "global": "すべて",
-      "globalHint": "すべてのスレッドとプロジェクト",
-      "machine": "このマシン",
-      "machineHint": "このマシンで動くスレッド"
+      "globalHint": "すべてのスレッドとプロジェクト"
     },
     "kind": "種類",
     "pin": "ピン留め",
@@ -148,7 +140,9 @@
     "secretsNote": "rein はキー、トークン、パスワードを含むメモを保存しません。",
     "reviewUpdateNote": "承認すると、対象のメモリのタイトルと本文だけが変わります。",
     "create": "メモリを保存",
-    "acceptEdited": "承認"
+    "acceptEdited": "承認",
+    "localOnly": "このコンピューターのみ",
+    "localOnlyHint": "ほかのコンピューターには同期しません"
   },
   "detail": {
     "gone": "このメモリはもうありません",
@@ -158,9 +152,10 @@
     "superseded": "新しいメモリに置き換えられました。エージェントには送られません。",
     "noBody": "メモはなく、タイトルだけです。",
     "tags": "タグ",
-    "disputed": "エージェントがこのメモリを誤りまたは古いと報告しました。送信は続きますが、順位は下がります。",
-    "markVerified": "確認済みにする",
-    "readOnly": "このデバイスではメモリを表示できますが、変更はできません。"
+    "readOnly": "このデバイスではメモリを表示できますが、変更はできません。",
+    "outOfDate": "このメモが指すファイルがなくなっているため、古い可能性があります。警告付きで表示されます。",
+    "notAccepted": "エージェントが保存したメモです。承認すると毎回のセッション開始時に送られ、以後エージェントは変更前に確認します。",
+    "accept": "承認"
   },
   "actions": {
     "pin": "ピン留め",
@@ -187,19 +182,22 @@
     "acceptForget": "削除する"
   },
   "facts": {
-    "category": "種類",
     "scope": "表示先",
     "origin": "出所",
     "source": "スレッド",
     "sourceThread": "スレッドを開く",
-    "verification": "信頼度",
     "created": "保存日時",
     "updated": "変更日時",
     "used": "エージェントへの送信",
     "usedCount_other": "{{count, number}} 回",
     "neverUsed": "まだありません",
-    "feedback": "エージェントの評価",
-    "feedbackCounts": "役立った {{useful}} · 役立たなかった {{notUseful}}"
+    "kind": "種類",
+    "accepted": "承認",
+    "yes": "はい",
+    "no": "まだ",
+    "sync": "同期",
+    "localOnly": "このコンピューターのみ",
+    "lastUsed": "最後に参照された日"
   },
   "history": {
     "title": "履歴",
@@ -217,7 +215,9 @@
       "editedBeforeAccepting": "承認前に編集",
       "remembered": "エージェントが保存",
       "outside": "外部エージェントの提案",
-      "unused": "使われなかったためアーカイブ"
+      "unused": "使われなかったためアーカイブ",
+      "kept": "もう一方の版より残された",
+      "replacedInConflict": "残した版に置き換えられた"
     }
   },
   "thread": {
@@ -276,7 +276,7 @@
     "workingHint": "スレッドが整理されてからこの期間後に削除",
     "days_other": "{{count, number}} 日",
     "archive": "使われていないエージェントのメモ",
-    "archiveHint": "誰にも役立たず、変更もされなかった場合にアーカイブ",
+    "archiveHint": "この期間、だれにも承認・参照されなかったらアーカイブ",
     "never": "残す",
     "after_other": "{{count, number}} 日後にアーカイブ",
     "storage": "保存容量",
@@ -296,5 +296,36 @@
     "deleted_other": "{{count, number}} 件のメモリを削除しました。",
     "lastError": "直近の問題: {{error}}（{{when}}）",
     "openHintOn": "使用中のコンピューター {{computer}} のメモリーを閲覧・編集・確認します"
+  },
+  "kind": {
+    "preference": "好み",
+    "convention": "規約",
+    "fact": "事実",
+    "lesson": "教訓",
+    "legacy": "スレッドのメモ"
+  },
+  "kindHint": {
+    "preference": "あなたの作業スタイル",
+    "convention": "プロジェクトのルールや使えるコマンド",
+    "fact": "どこに何があるか、どう動くか、決定とその理由",
+    "lesson": "何が起きて、どう直したか"
+  },
+  "author": {
+    "person": "あなた",
+    "agent": "エージェント",
+    "outside": "外部エージェント"
+  },
+  "conflict": {
+    "label": "2つの版",
+    "lead": "今週、2つのスレッドがこのメモの異なる版を書きました。どちらかを残すまで、エージェントには新しい方が届きます。",
+    "thisVersion": "この版",
+    "otherVersion": "もう一方の版",
+    "keep": "こちらを残す"
+  },
+  "toolRow": {
+    "saved": "メモリーに保存：",
+    "suggested": "確認待ちでメモリーに送信：",
+    "undo": "元に戻す",
+    "undone": "メモリーから削除："
   }
 }
