@@ -468,19 +468,25 @@ fn command(dir: &Path) -> Command {
 /// Its stdin is empty unless the caller pipes one: git must never inherit
 /// the daemon's own stdin, which is the desktop app's control channel
 /// (ADR-099).
+///
+/// Every daemon git built here carries [`NO_MONITOR_CONFIG`], so no status,
+/// diff, commit-input read, thread move or subagent finalize can run a
+/// repository's own filesystem-monitor command.
 pub(crate) fn git_command() -> Command {
     let mut command = Command::new(program());
     sanitize(&mut command);
-    command.stdin(Stdio::null());
+    command.stdin(Stdio::null()).args(NO_MONITOR_CONFIG);
     command
 }
 
-/// Config for every [`read_command`]: a repository's own `core.fsmonitor`
-/// is a command git runs on each `status` and `diff`, so opening a folder
-/// unpacked from an archive or a shared drive would run whatever its
-/// `.git/config` names (t3code #1873). Neither setting changes what git
-/// reports, only how it finds out, so reads still agree with the terminal.
-const READ_CONFIG: [&str; 4] = [
+/// Config for every daemon git, whichever constructor built it
+/// ([`git_command`], [`command`], [`read_command`]): a repository's own
+/// `core.fsmonitor` is a command git runs on each `status`, `diff` and
+/// `ls-files`, so opening a folder unpacked from an archive or a shared drive
+/// would run whatever its `.git/config` names (t3code #1873). Neither setting
+/// changes what git reports, only how it finds out, so reads still agree with
+/// the terminal. [`SAFETY_CONFIG`] repeats them; a repeat is harmless.
+pub(crate) const NO_MONITOR_CONFIG: [&str; 4] = [
     "-c",
     "core.fsmonitor=false",
     "-c",
@@ -491,7 +497,7 @@ const READ_CONFIG: [&str; 4] = [
 /// agree with what the person's own terminal shows: no forced safety config
 /// or C locale, just an empty stdin (ADR-099), no prompt, and no optional
 /// locks, so a status never takes `index.lock` from the person's own git.
-/// The one config it forces ([`READ_CONFIG`]) keeps the repository from
+/// The one config it forces ([`NO_MONITOR_CONFIG`]) keeps the repository from
 /// running its own filesystem-monitor command.
 pub(crate) fn read_command(dir: &Path) -> Command {
     let mut command = Command::new(program());
@@ -499,7 +505,7 @@ pub(crate) fn read_command(dir: &Path) -> Command {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
-        .args(READ_CONFIG)
+        .args(NO_MONITOR_CONFIG)
         .arg("-C")
         .arg(dir);
     command

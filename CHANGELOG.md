@@ -90,10 +90,12 @@ All notable changes to rein are recorded here. The format follows
   server's configured headers (an API key, a bearer token) are no longer sent to another host when
   the server redirects, and a legacy SSE server that names a message endpoint on another host is
   refused with a clear error instead of receiving them. Opening a folder whose `.git/config` sets
-  `core.fsmonitor` no longer runs that command when rein shows file badges, status or the review
-  pane. Preview and MCP App pages carry their sandbox in the page itself, and the desktop window
-  never leaves the app for another page. An operator's `REIN_PAIRING_PSK` is removed from the
-  daemon's environment at startup, so agents, terminals and dev servers never see it (ADR-231).
+  `core.fsmonitor` no longer runs that command from any of rein's git reads (file badges, the Git
+  panel's status, commit messages, the review pane). Preview and MCP App pages carry their sandbox
+  in the page itself, and the desktop window refuses to navigate away from the app and replaces
+  any other top-level page that loads. An operator's `REIN_PAIRING_PSK` is removed from the
+  daemon's environment at startup, so agents, terminals and dev servers no longer inherit it
+  (ADR-231).
 - **Revert in Changes checks the selected turn and computer, and only offers what it can undo.**
   Even in the HEAD view, Revert puts back the state from before the selected turn.
   - Modified files: it restores a file the turn changed when rein holds a copy from before the

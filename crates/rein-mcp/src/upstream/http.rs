@@ -88,6 +88,25 @@ fn http_client() -> Result<reqwest::Client, UpstreamError> {
         })
 }
 
+/// A reqwest error for a message, without its URL: reqwest's `Display` appends
+/// ` for url (<full url>)`, which would repeat a token kept in a configured
+/// URL's query. The error's causes (a refused connection, a DNS failure)
+/// follow, since they say what actually went wrong.
+fn describe(error: reqwest::Error) -> String {
+    let error = error.without_url();
+    let mut text = error.to_string();
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        if !cause_text.is_empty() && !text.ends_with(&cause_text) {
+            text.push_str(": ");
+            text.push_str(&cause_text);
+        }
+        source = cause.source();
+    }
+    text
+}
+
 /// Fails a response that is a redirect the client did not follow, which means
 /// it pointed at another origin.
 fn refuse_redirect(name: &str, response: &reqwest::Response) -> Result<(), UpstreamError> {
@@ -279,7 +298,11 @@ impl StreamableHttpUpstream {
             request = request.header(SESSION_HEADER, session);
         }
         let response = request.send().await.map_err(|error| {
-            UpstreamError::Transport(format!("HTTP request to \"{}\" failed: {error}", self.name))
+            UpstreamError::Transport(format!(
+                "HTTP request to \"{}\" failed: {}",
+                self.name,
+                describe(error)
+            ))
         })?;
         refuse_redirect(&self.name, &response)?;
         if let Some(session) = response
@@ -501,7 +524,11 @@ impl LegacySseUpstream {
             request = request.header(key, value);
         }
         let response = request.send().await.map_err(|error| {
-            UpstreamError::Transport(format!("HTTP request to \"{}\" failed: {error}", self.name))
+            UpstreamError::Transport(format!(
+                "HTTP request to \"{}\" failed: {}",
+                self.name,
+                describe(error)
+            ))
         })?;
         refuse_redirect(&self.name, &response)?;
         if response.status().is_success() {
@@ -591,7 +618,9 @@ pub async fn connect_legacy_sse(
     let response = tokio::time::timeout(limits.request_timeout, request.send())
         .await
         .map_err(|_| UpstreamError::Timeout)?
-        .map_err(|error| UpstreamError::Transport(format!("SSE connect failed: {error}")))?;
+        .map_err(|error| {
+            UpstreamError::Transport(format!("SSE connect failed: {}", describe(error)))
+        })?;
     refuse_redirect(name, &response)?;
     if !response.status().is_success() {
         return Err(UpstreamError::Transport(format!(
@@ -700,7 +729,10 @@ async fn read_body(
     }
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|error| {
-        UpstreamError::Transport(format!("could not read the response body: {error}"))
+        UpstreamError::Transport(format!(
+            "could not read the response body: {}",
+            describe(error)
+        ))
     })? {
         if body.len() + chunk.len() > max {
             if truncate {
@@ -749,7 +781,7 @@ async fn read_sse_stream(
             }
             Some(Err(error)) => {
                 if let Some(sender) = endpoint_tx.take() {
-                    let _ = sender.send(Err(UpstreamError::Transport(error.to_string())));
+                    let _ = sender.send(Err(UpstreamError::Transport(describe(error))));
                 }
                 break;
             }
@@ -1082,6 +1114,112 @@ mod tests {
         );
         origin_server.abort();
         other_server.abort();
+    }
+
+    /// Only the host differs (`127.0.0.1` against `localhost`, one port, one
+    /// server): the redirect is still another origin, so the configured
+    /// header never reaches it.
+    #[tokio::test]
+    async fn configured_headers_never_follow_a_redirect_to_another_host() {
+        use axum::response::IntoResponse as _;
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let record = Arc::clone(&seen);
+        let port: Arc<std::sync::OnceLock<u16>> = Arc::default();
+        let port_for_app = Arc::clone(&port);
+        let app = axum::Router::new().fallback(move |headers: axum::http::HeaderMap| {
+            let record = Arc::clone(&record);
+            let port = *port_for_app.get().expect("the port is known");
+            async move {
+                let host = headers
+                    .get(axum::http::header::HOST)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                if host.starts_with("127.0.0.1") {
+                    return (
+                        axum::http::StatusCode::TEMPORARY_REDIRECT,
+                        [(
+                            axum::http::header::LOCATION,
+                            format!("http://localhost:{port}/mcp"),
+                        )],
+                    )
+                        .into_response();
+                }
+                if let Some(value) = headers.get("x-api-key") {
+                    record
+                        .lock()
+                        .unwrap()
+                        .push(value.to_str().unwrap().to_owned());
+                }
+                axum::http::StatusCode::NOT_FOUND.into_response()
+            }
+        });
+        let (address, server) = recording_server(app).await;
+        port.set(address.port()).unwrap();
+        let secret = format!("key-{}", std::process::id());
+        let (events, _) = broadcast::channel(4);
+        let limits = UpstreamLimits::default();
+
+        let error = connect_streamable(
+            "rehosted",
+            &format!("http://127.0.0.1:{}/mcp", address.port()),
+            &secret_headers(&secret),
+            &limits,
+            events.clone(),
+        )
+        .await
+        .err()
+        .expect("a cross-host redirect fails the connect");
+        assert!(error.to_string().contains("redirected"), "{error}");
+        assert!(error.to_string().contains("localhost"), "{error}");
+
+        let error = connect_legacy_sse(
+            "rehosted",
+            &format!("http://127.0.0.1:{}/sse", address.port()),
+            &secret_headers(&secret),
+            &limits,
+            events,
+        )
+        .await
+        .err()
+        .expect("a cross-host redirect fails the SSE connect");
+        assert!(error.to_string().contains("redirected"), "{error}");
+
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "the other host must never receive the configured header"
+        );
+        server.abort();
+    }
+
+    /// A failed request names the server, never its URL: a token in the
+    /// query string must not reach the error text.
+    #[tokio::test]
+    async fn a_failed_request_never_repeats_the_url() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let token = format!("tok-{}-secret", std::process::id());
+        let (events, _) = broadcast::channel(4);
+        let limits = UpstreamLimits::default();
+        let url = format!("http://127.0.0.1:{port}/mcp?access_token={token}");
+
+        let error = connect_streamable("closed", &url, &BTreeMap::new(), &limits, events.clone())
+            .await
+            .err()
+            .expect("nothing listens there");
+        let text = error.to_string();
+        assert!(text.contains("\"closed\""), "{text}");
+        assert!(!text.contains(&token), "{text}");
+        assert!(!text.contains("access_token"), "{text}");
+
+        let error = connect_legacy_sse("closed", &url, &BTreeMap::new(), &limits, events)
+            .await
+            .err()
+            .expect("nothing listens there");
+        let text = error.to_string();
+        assert!(text.contains("SSE connect failed"), "{text}");
+        assert!(!text.contains(&token), "{text}");
     }
 
     #[tokio::test]

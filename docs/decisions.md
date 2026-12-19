@@ -15218,13 +15218,16 @@ secret or a command could reach something the person never chose.
   later `POST` goes there with all headers, `Authorization` included, and an explicit request
   strips nothing. A server that deliberately posts elsewhere stops working; the SDK refuses it
   too.
-- **Read-only git never runs `core.fsmonitor`.** `read_command` (the editor's badges, status,
-  `ls-files` and the review pane's `diff --name-status`/`--numstat`) passes
-  `-c core.fsmonitor=false -c core.untrackedCache=false`, so a folder unpacked from an archive with
+- **Daemon git never runs `core.fsmonitor`.** Every daemon git passes
+  `-c core.fsmonitor=false -c core.untrackedCache=false` from its constructor (`NO_MONITOR_CONFIG`
+  in `git_command`, which the tracker, Git actions, thread move and subagent worktrees all build
+  on, and in `read_command` for the editor's badges, status, `ls-files` and the review pane's
+  `diff --name-status`/`--numstat`; the memory crate's project probe passes it too), so the thread
+  Git status read on every focus, a commit-message input read and the review pane alike a folder unpacked from an archive with
   `core.fsmonitor = ./x.sh` in its `.git/config` cannot run `x.sh` when rein merely shows it (t3code
   #1873). Neither setting changes what git reports, so ADR-099's "agree with the terminal" holds;
   very large repositories lose fsmonitor's speed-up in rein's badges, within the existing 30 s
-  limit. Checked on git 2.47: `--numstat` and `--name-status` run neither `diff.external` nor
+  limit; the tracker's safety reads (`SAFETY_CONFIG`) already forced it. Checked on git 2.47: `--numstat` and `--name-status` run neither `diff.external` nor
   textconv, and output goes to a pipe, so `core.pager` is not involved; reads run no hooks. Clean
   and smudge filters (`filter.<x>.clean` with a `.gitattributes` entry) can still run during a
   status that re-reads a racily clean file: a follow-up.
@@ -15240,13 +15243,22 @@ secret or a command could reach something the person never chose.
   only about top-level navigations, so Windows refuses everything else. WKWebView and WebKitGTK ask
   about every frame without saying which, so there the guard also lets through what the view's own
   frames load (`rein-preview:`, `http(s):` for dev servers and MCP App frames, `blob:`, `data:`,
-  `about:srcdoc`) and refuses every other scheme; and since Tauri reports page loads only for the
-  top-level page, a top-level load that is not the app is replaced by the app at once (at most once
-  every 2 s, so a failing page cannot spin it). Browser tabs keep their own policy (ADR-148).
+  `about:srcdoc`) and refuses every other scheme. Tauri reports page loads only for the top-level
+  page, so a top-level page that is not the app is replaced by the URL bootstrap loaded (with its
+  daemon endpoint and WSL query; the origin before bootstrap). On macOS and Linux this is
+  best-effort: wry reports the load when the page *commits*, so the foreign document is already
+  live and its scripts run until the replacement commits. It fails closed: a second foreign page
+  within 2 s of a return is replaced by `about:blank` at once, and the return to the app is
+  scheduled for when the 2 s end, so no foreign page is ever left in the view (the decision is the
+  pure, tested `on_started`). The structural fix, a follow-up, is binding app commands to the app's
+  origin (Tauri capability / AppManifest scopes) so a foreign top-level page gets no commands even
+  while it runs. Browser tabs keep their own policy (ADR-148).
 - **`REIN_PAIRING_PSK` leaves the environment at startup.** `main` calls `capture_pairing_psk`
   before the runtime starts any thread: the secret (and the 1.x `H4RN_PAIRING_PSK`, which legacy
-  promotion leaves set) is read once, kept in memory (zeroized on drop) for `secure_from_env`, and
-  removed, so no agent, terminal or dev server inherits it. An in-place restart after a remote
+  promotion leaves set) is read once, kept in memory for `secure_from_env`, and removed, so agents,
+  terminals and dev servers started by the daemon no longer inherit it. This stops inheritance, not
+  reading: the process's initial environment block (`/proc/<pid>/environ`, `ps eww`) still shows it
+  to a process of the same user, and the copy in memory lives for the process's lifetime. An in-place restart after a remote
   update (ADR-161) hands it back to the restarted `reind` (and its watcher) alone, as it already
   does the Windows launcher variable, so an operator's secret survives an update. An embedder that
   never calls it keeps reading the variable as before. The terminal blocklist (WP17) stays as a

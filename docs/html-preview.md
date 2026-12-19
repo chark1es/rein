@@ -19,8 +19,10 @@ without leaving rein. This page describes what it shows and how it keeps the pag
 - The desktop and mobile shells serve the prepared document from their own `rein-preview` origin
   with that policy as a response header, led by a CSP `sandbox allow-scripts` (an MCP App's,
   `sandbox allow-scripts allow-forms`) matching the frame's attribute. The document has an opaque
-  origin however it is opened, and the desktop's main window refuses to navigate to it, or
-  anywhere but the app, as its top-level page (ADR-231). A `srcdoc` frame would inherit the window's
+  origin however it is opened. The desktop's main window refuses to navigate to it, or anywhere
+  but the app, as its top-level page; on macOS and Linux, where the navigation hook cannot tell a
+  frame from the page, a foreign top-level page is replaced after it commits (best-effort, see
+  ADR-231). A `srcdoc` frame would inherit the window's
   `script-src 'self'`, so page scripts would never run in a packaged build. The browser build has
   no such origin (and no CSP that blocks inline scripts), so it keeps `srcdoc`. The shell returns
   only the URL; the bridge token is the one already written into the document, so a frame has one
