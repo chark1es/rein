@@ -448,7 +448,13 @@ guarded_revert?: boolean,
  * daemon omits it: it cannot parse the request, so a client does not
  * send it there.
  */
-fs_search_cancel?: boolean, } | { "type": "host_update", 
+fs_search_cancel?: boolean, 
+/**
+ * The daemon answers [`crate::ClientRequest::Ping`] ahead of
+ * running requests (ADR-204). An older daemon omits it, and a
+ * client keeps probing with `list_hosts`.
+ */
+ping?: boolean, } | { "type": "host_update", 
 /**
  * Why the request was refused; absent when it was accepted.
  */
@@ -460,7 +466,15 @@ hosts: Array<HostSummary>, } | { "type": "threads",
 /**
  * Matching threads.
  */
-threads: Array<ThreadSummary>, } | { "type": "thread_search", 
+threads: Array<ThreadSummary>, 
+/**
+ * The journal head, read before the summaries (ADR-204).
+ *
+ * Every event at or below it is in the list; a client keeps any row
+ * it holds from a later event instead of the list's copy. An older
+ * daemon omits it, and a client then takes the list as it is.
+ */
+head_seq?: number, } | { "type": "thread_search", 
 /**
  * One entry per thread: its pull request, or else its newest matching
  * message.

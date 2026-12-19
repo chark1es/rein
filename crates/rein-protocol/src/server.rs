@@ -552,6 +552,12 @@ pub enum ResponseBody {
         #[serde(default)]
         #[ts(as = "Option<bool>", optional)]
         fs_search_cancel: bool,
+        /// The daemon answers [`crate::ClientRequest::Ping`] ahead of
+        /// running requests (ADR-204). An older daemon omits it, and a
+        /// client keeps probing with `list_hosts`.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        ping: bool,
     },
     /// Answer to `PrepareHostUpdate`, `CommitHostUpdate` and
     /// `CancelHostUpdate`: accepted, or why not.
@@ -568,6 +574,14 @@ pub enum ResponseBody {
     Threads {
         /// Matching threads.
         threads: Vec<ThreadSummary>,
+        /// The journal head, read before the summaries (ADR-204).
+        ///
+        /// Every event at or below it is in the list; a client keeps any row
+        /// it holds from a later event instead of the list's copy. An older
+        /// daemon omits it, and a client then takes the list as it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(type = "number", optional)]
+        head_seq: Option<u64>,
     },
     /// Answer to `SearchThreads`: matching threads, pull requests first, then
     /// newest messages first.

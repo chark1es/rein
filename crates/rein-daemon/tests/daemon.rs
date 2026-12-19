@@ -956,7 +956,7 @@ async fn creates_streams_and_moves_between_active_pinned_and_settled() {
         .await
         .expect("list");
     match threads {
-        ResponseBody::Threads { threads } => {
+        ResponseBody::Threads { threads, .. } => {
             assert_eq!(threads.len(), 1);
             assert_eq!(threads[0].thread_id, thread_id);
             assert_eq!(threads[0].tab, ThreadTab::Settled);
@@ -1941,7 +1941,7 @@ async fn snooze_hides_a_thread_and_the_ticker_wakes_it() {
         .await
         .expect("list");
     match listed {
-        ResponseBody::Threads { threads } => {
+        ResponseBody::Threads { threads, .. } => {
             assert!(
                 threads.iter().all(|thread| thread.thread_id != thread_id),
                 "a snoozed thread is outside the three tabs by default"
@@ -2253,7 +2253,7 @@ async fn list_threads_filters_by_tab_and_search() {
         .await
         .expect("list by search");
     match by_search {
-        ResponseBody::Threads { threads } => {
+        ResponseBody::Threads { threads, .. } => {
             assert_eq!(threads.len(), 1);
             assert_eq!(threads[0].thread_id, first.thread_id);
         }
@@ -2270,7 +2270,7 @@ async fn list_threads_filters_by_tab_and_search() {
         .await
         .expect("list working");
     match by_tab {
-        ResponseBody::Threads { threads } => {
+        ResponseBody::Threads { threads, .. } => {
             assert!(
                 threads
                     .iter()
@@ -2392,7 +2392,7 @@ async fn a_resent_start_id_never_makes_a_second_thread() {
     assert_eq!(refused.code, ProtoErrorCode::InvalidRequest);
 
     let count = |response: ResponseBody| match response {
-        ResponseBody::Threads { threads } => threads.len(),
+        ResponseBody::Threads { threads, .. } => threads.len(),
         other => panic!("unexpected ListThreads response: {other:?}"),
     };
     let listed = reconnected
@@ -2523,7 +2523,7 @@ async fn restored_threads_replay_after_a_daemon_restart() {
         .await
         .expect("list after restart");
     match listed {
-        ResponseBody::Threads { threads } => {
+        ResponseBody::Threads { threads, .. } => {
             assert_eq!(threads.len(), 1);
             assert_eq!(threads[0].thread_id, thread_id);
         }
@@ -2835,7 +2835,7 @@ async fn a_thread_runs_in_its_new_worktree_and_the_tracker_shows_the_thread() {
         .await
         .expect("list threads after the deletion")
     {
-        ResponseBody::Threads { threads } => assert!(
+        ResponseBody::Threads { threads, .. } => assert!(
             threads.iter().all(|thread| thread.thread_id != thread_id),
             "the thread was deleted: {threads:?}"
         ),
@@ -2957,7 +2957,7 @@ async fn a_named_branch_checked_out_elsewhere_is_refused() {
         .await
         .expect("list threads")
     {
-        ResponseBody::Threads { threads } => assert!(threads.is_empty()),
+        ResponseBody::Threads { threads, .. } => assert!(threads.is_empty()),
         other => panic!("unexpected list response: {other:?}"),
     }
 

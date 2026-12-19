@@ -1218,6 +1218,12 @@ export class ReinClient {
   private guardedRevertSupported = false;
   /** Whether the daemon answers `fs_search_cancel` (`hello.fs_search_cancel`, ADR-209). */
   private fsSearchCancelSupported = false;
+  /**
+   * Whether the daemon answers `ping` ahead of running requests
+   * (`hello.ping`, ADR-204). Without it the probe asks `list_hosts`, which
+   * waits behind whatever request the daemon is running.
+   */
+  private pingSupported = false;
   private snapshot: ConnectionSnapshot;
   private readonly transportFactory: (context: {
     url: string;
@@ -2134,6 +2140,7 @@ export class ReinClient {
       this.guardedDeleteSupported = hello.guarded_delete ?? false;
       this.guardedRevertSupported = hello.guarded_revert ?? false;
       this.fsSearchCancelSupported = hello.fs_search_cancel ?? false;
+      this.pingSupported = hello.ping ?? false;
 
       const reconnected = this.everReady;
       this.everReady = true;
@@ -3127,7 +3134,7 @@ export class ReinClient {
     // transport's own rtt) must survive this one failing.
     const readingAt = this.latencyAt;
     try {
-      await this.request({ type: "list_hosts" }, { timeoutMs: 5_000 });
+      await this.request(this.probeRequest(), { timeoutMs: 5_000 });
       const latencyMs = Date.now() - started;
       this.latencyAt = Date.now();
       this.patchSnapshot({ latencyMs });
@@ -3298,7 +3305,7 @@ export class ReinClient {
     if (redialBefore) transport.redialNow?.();
     const redialed = afterRedial || (redialBefore && transport.redialNow !== undefined);
     const started = Date.now();
-    this.dispatch({ type: "list_hosts" }, { timeoutMs: Math.max(1, deadlineMs) }).then(
+    this.dispatch(this.probeRequest(), { timeoutMs: Math.max(1, deadlineMs) }).then(
       () => {
         if (this.transport !== transport) return;
         this.probing = false;
@@ -3332,6 +3339,15 @@ export class ReinClient {
         this.dropDeadLink();
       },
     );
+  }
+
+  /**
+   * The cheapest question that proves the daemon is there: `ping`, which a
+   * daemon that reports it answers ahead of a slow request (ADR-204), or
+   * `list_hosts` for an older one.
+   */
+  private probeRequest(): Extract<ClientRequest, { type: "ping" | "list_hosts" }> {
+    return this.pingSupported ? { type: "ping" } : { type: "list_hosts" };
   }
 
   /** Authenticated control packets can still arrive while a daemon request
