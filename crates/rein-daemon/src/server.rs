@@ -2215,6 +2215,13 @@ impl Connection {
                     servers: Arc::clone(&self.local_servers),
                     tx: self.tx.clone(),
                     frame_limit: self.frame_limit(),
+                    audit: {
+                        let state = self.state.clone();
+                        let origin = self.origin.clone();
+                        Arc::new(move |action: &str, metadata: serde_json::Value| {
+                            record_audit(&state, &origin, action, None, None, metadata);
+                        })
+                    },
                 },
             );
             return None;

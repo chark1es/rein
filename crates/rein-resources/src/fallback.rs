@@ -208,6 +208,23 @@ impl Tracked {
         self.1.marker = Some(marker.to_owned());
     }
 
+    /// The processes sampled as this launch's, its leader included, with
+    /// the start time each had when it was sampled.
+    pub(super) fn members(&self) -> Vec<super::Member> {
+        self.0
+            .values()
+            .map(|process| super::Member {
+                pid: process.pid,
+                start: Some(process.start),
+            })
+            .collect()
+    }
+
+    /// The launch's marker and its leader's start time, once both are known.
+    pub(super) fn marker(&self) -> Option<(&str, u64)> {
+        Some((self.1.marker.as_deref()?, self.1.since?))
+    }
+
     fn update(&mut self, table: &[Process]) -> (u64, u64) {
         let mut next: HashMap<_, _> = table
             .iter()
@@ -261,10 +278,16 @@ impl Tracked {
         }
         // Return the expensive marker search separately. The caller can
         // release the tree lock and schedule the scan on a blocking thread.
+        //
+        // A job serving on a port is ended like any other (ADR-203): ending a
+        // launch ends all of it, as a cgroup or a Windows job does. What keeps
+        // a dev server the person is previewing alive is the idle reaper,
+        // which leaves the session (and so this tree) running while an agent
+        // server listens.
         let marker = self.1.marker?;
         let since = self.1.since?;
         Some(move || {
-            super::launch::end_marked(&marker, since, super::launch::Listeners::Spare, None);
+            super::launch::end_marked(&marker, since, super::launch::Listeners::End, None);
         })
     }
 }
@@ -389,5 +412,60 @@ mod tests {
         std::thread::spawn(scan).join().unwrap();
         assert!(!leader.wait().expect("wait").success());
         assert!(!escaped.wait().expect("wait").success());
+    }
+
+    /// Ending a launch ends its jobs that serve on a port too, as a cgroup
+    /// or a Windows job does: the idle reaper, not the tree's end, is what
+    /// keeps a previewed dev server alive (ADR-203).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ending_a_launch_ends_a_detached_job_that_serves_on_a_port() {
+        use std::io::BufRead as _;
+        use std::process::{Command, Stdio};
+        let Some(python) = std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+            .map(|dir| dir.join("python3"))
+            .find(|candidate| candidate.is_file())
+        else {
+            eprintln!("python3 not found; skipped");
+            return;
+        };
+        let marker = format!(
+            "fallback-listener-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        );
+        let mut leader = Command::new("sleep")
+            .arg("30")
+            .env(super::super::launch::ENV, &marker)
+            .spawn()
+            .expect("sleep");
+        let mut tracked = Tracked::default();
+        tracked.mark(&marker);
+        tracked.start(leader.id());
+        // Outside the leader's tree, serving on a port.
+        let mut server = Command::new(python)
+            .args([
+                "-c",
+                "import socket,time\ns=socket.socket()\ns.bind(('127.0.0.1',0))\ns.listen()\nprint('up',flush=True)\ntime.sleep(30)",
+            ])
+            .env(super::super::launch::ENV, &marker)
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("python3");
+        let mut line = String::new();
+        std::io::BufReader::new(server.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("up");
+        let scan = tracked.end().expect("a separate marker scan");
+        std::thread::spawn(scan).join().unwrap();
+        assert!(!leader.wait().expect("wait").success());
+        assert!(
+            !server.wait().expect("wait").success(),
+            "the listening job was ended with its launch"
+        );
     }
 }

@@ -30,10 +30,16 @@ pub fn start_time(pid: u32) -> Option<u64> {
 /// Whether ending a launch leaves its processes that serve on a port alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Listeners {
-    /// Leave a process that holds a listening socket running: a dev server
-    /// the person may still be previewing when a session ends on its own.
+    /// Leave a process that holds a listening socket running, or one whose
+    /// sockets cannot all be checked.
+    ///
+    /// No production caller since ADR-203: a sampled launch now ends like a
+    /// cgroup or a Windows job, listeners and all, and the idle reaper keeps
+    /// a session whose agent server listens instead. Kept, with its test, for
+    /// a caller that must spare listeners again.
     Spare,
-    /// End them too: the daemon that owned the launch is gone.
+    /// End them too: every launch end (a session that ended, the daemon's
+    /// shutdown, a startup sweep after a crash).
     End,
 }
 
@@ -227,6 +233,28 @@ fn uid(pid: u32) -> Option<libc::uid_t> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn uid(_pid: u32) -> Option<libc::uid_t> {
     None
+}
+
+/// The launch marker `pid` carries, when it runs as this user, started no
+/// earlier than `since` and its environment can be read.
+pub(crate) fn marker_of(pid: u32, since: u64) -> Option<String> {
+    if pid <= 1 || pid == std::process::id() || !owned_by_me(pid) {
+        return None;
+    }
+    let start = start_time(pid)?;
+    if start < since {
+        return None;
+    }
+    let environment = environment(pid)?;
+    let prefix = format!("{ENV}=");
+    let value = environment
+        .split(|byte| *byte == 0)
+        .find_map(|entry| entry.strip_prefix(prefix.as_bytes()))?;
+    // Still the same process: its pid was not given to another meanwhile.
+    (start_time(pid) == Some(start))
+        .then(|| String::from_utf8(value.to_vec()).ok())
+        .flatten()
+        .filter(|marker| !marker.is_empty())
 }
 
 /// Whether `pid`'s environment holds exactly `REIN_AGENT_LAUNCH=<marker>`.
@@ -667,6 +695,16 @@ mod tests {
             .spawn()
             .unwrap();
         let start = start_time(child.id()).unwrap();
+        // `spawn` returns while the exec is still setting up the new stack,
+        // and until then the environment reads back empty.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while carries(child.id(), &ours) != Some(true) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the marker never became readable"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let scan = end_marked_with(&ours, start, Listeners::End, None, |_| false);
         child.kill().unwrap();
         child.wait().unwrap();

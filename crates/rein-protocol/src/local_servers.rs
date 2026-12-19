@@ -102,6 +102,12 @@ pub struct LocalServersView {
     pub discovery: LocalServerDiscovery,
     /// Whether this connection may tunnel to them.
     pub tunnel: TunnelAvailability,
+    /// Whether this connection may stop them with
+    /// [`LocalServersRequest::Stop`] (ADR-203): the daemon understands it and
+    /// the device holds the `terminal` scope. An older daemon omits it.
+    #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
+    pub stoppable: bool,
 }
 
 /// The computer's preview tunnel setting.
@@ -176,6 +182,18 @@ pub enum LocalServersRequest {
         /// The new setting.
         enabled: bool,
     },
+    /// Stop the server the thread's list names on this port (ADR-203). The
+    /// daemon checks again that the thread owns it, never signals the
+    /// harness or itself, and ends the server's process group: SIGTERM, then
+    /// SIGKILL after 3 s (Windows: `taskkill /T`, then `/F`). Answered with
+    /// [`crate::ResponseBody::Ack`] once it has gone, also when it was gone
+    /// already. Sent only to a daemon whose view says `stoppable`.
+    Stop {
+        /// The thread whose list names the port.
+        thread_id: ThreadId,
+        /// The port.
+        port: u16,
+    },
 }
 
 impl LocalServersRequest {
@@ -187,7 +205,8 @@ impl LocalServersRequest {
         use crate::connect::PairScope::{Admin, Terminal, View};
         match self {
             Self::Watch { .. } | Self::Unwatch { .. } | Self::GetSettings => View,
-            Self::OpenTunnel { .. } | Self::CloseTunnel { .. } => Terminal,
+            // Stopping a server is what a terminal could do with `kill`.
+            Self::OpenTunnel { .. } | Self::CloseTunnel { .. } | Self::Stop { .. } => Terminal,
             Self::SetTunnelEnabled { .. } => Admin,
         }
     }
@@ -231,6 +250,26 @@ mod tests {
             LocalServersRequest::SetTunnelEnabled { enabled: false }.required_scope(),
             PairScope::Admin
         );
+        assert_eq!(
+            LocalServersRequest::Stop {
+                thread_id: thread(),
+                port: 5173
+            }
+            .required_scope(),
+            PairScope::Terminal
+        );
+    }
+
+    #[test]
+    fn a_view_from_an_older_daemon_cannot_stop() {
+        let json = serde_json::json!({
+            "thread_id": "t1",
+            "servers": [],
+            "discovery": "on",
+            "tunnel": "available"
+        });
+        let view: LocalServersView = serde_json::from_value(json).unwrap();
+        assert!(!view.stoppable);
     }
 
     #[test]

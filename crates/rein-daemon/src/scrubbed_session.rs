@@ -87,6 +87,10 @@ fn scrub_error(error: HarnessError, guard: &LiveGuard) -> HarnessError {
             harness,
             feature: scrub_text(feature, guard),
         },
+        HarnessError::ResumeGone { harness, message } => HarnessError::ResumeGone {
+            harness,
+            message: scrub_text(message, guard),
+        },
         other @ HarnessError::NotDetected { .. } => other,
     }
 }
@@ -208,6 +212,10 @@ impl HarnessSession for ScrubbedSession {
 
     fn process_id(&self) -> Option<u32> {
         self.inner.process_id()
+    }
+
+    fn own_ports(&self) -> Vec<u16> {
+        self.inner.own_ports()
     }
 
     fn session_id(&self) -> Option<String> {

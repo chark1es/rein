@@ -14994,6 +14994,84 @@ rein does not show OpenCode forms yet.
 - rein's MCP hub already answered any notification, `notifications/roots/list_changed` included,
   with `202`; a test now holds it to that (t3code #36439).
 
+## ADR-200: A saved native conversation that is gone continues on a fresh session
+
+**Status:** Accepted (2026-12-19). Widens ADR-045's handoff fallback from imported and forked threads
+to every thread. Ports t3code #37610, #19637, #6671, #15389, #36643 and #44172.
+
+**Problem.** rein resumes a thread's native conversation whenever its session starts again, and the
+idle reaper makes that routine. When the harness no longer had that conversation (Claude Code's
+transcript cleanup or another `CLAUDE_CONFIG_DIR`, a deleted Codex rollout or another `CODEX_HOME`, an
+agy upgrade or profile reset, a deleted OpenCode session), only an imported or forked thread, a
+pending native rewind or an unconfirmed resume fell back to a handoff. Every other thread kept
+`resume_id`, so the turn failed and so did every later send, on the same dead id, until the person
+found "send fresh". Since ADR-199 this includes an ordinary Antigravity thread whose `session/load`
+fails. A Claude CLI stopped between `system/init` and saving the first prompt (a daemon restart)
+left a metadata-only transcript that can never be resumed. A Codex thread archived outside rein and
+a Codex thread whose encrypted history the provider rejects on every turn were also stuck.
+
+**Decision.**
+
+1. **One typed signal, raised only on the harness's exact word.** `HarnessError::ResumeGone` for a
+   start that fails, `HarnessEvent::ResumeGone` for an adapter that learns it after `start_session`
+   returned (Claude). It is never raised for a timeout, a closed transport or any other failure: the
+   conversation may still be there.
+   - Claude Code: `No conversation found with session ID` on stderr when the CLI exits having written
+     nothing on stdout (the supervisor waits up to 500 ms for stderr to drain), or as the start of a
+     failed result's `errors[]` entry, only from a resumed process that has not yet completed a
+     turn or streamed assistant output. The event goes out ahead of the exit or the failed
+     completion it explains.
+   - Claude Code, before the spawn: the transcript `<config>/projects/*/<id>.jsonl` exists, in every
+     project folder it is found in, and holds no `user` or `assistant` line. `<config>` is the
+     session's `CLAUDE_CONFIG_DIR`, the daemon's, then `~/.claude`. A missing file is left to the CLI,
+     and an unreadable one is never treated as empty.
+   - Codex: the `thread/resume` (or `thread/fork`) error names "no rollout found". An error that says
+     the session is archived (`session <id> is archived`, `codex unarchive`) gets one
+     `thread/unarchive` and one more open; a failed unarchive returns the original refusal.
+   - ACP (Antigravity and generic agents): a JSON-RPC error answer to `session/load` or
+     `session/resume`, except `-32000` (authentication required).
+   - OpenCode: `404` from `GET /api/session/{id}`, with the stored id percent-encoded as one path
+     segment so it cannot name another resource.
+2. **The daemon treats it like a spent native origin.** At start, `fall_back_to_handoff` takes a
+   `HandoffReason` (`NativeOrigin`, `ResumeUnconfirmed`, `ResumeGone`); the last two apply on any
+   thread. In the pump, `HarnessEvent::ResumeGone` retries the active turn at once (unless a Stop
+   took it or it is a provider-started turn) and shuts the refused session down, so the failed
+   completion or exit behind it is never applied. The pump acts on it only while its session has
+   completed no turn: after one, the same words cannot be a dead resume, and the failure behind
+   them is applied as reported instead of sending a turn the provider may have run again. Either way `retry_with_handoff` clears
+   `resume_id` and the fingerprint, sets `handoff_pending`, spends any import or fork origin,
+   persists that before the retry, and runs the same turn once on a fresh session whose prompt
+   carries the handoff. When no retry can run (a Stop won the race, no turn of rein's), the dead id
+   is still dropped durably, so the next send starts fresh instead of failing the same way. Only
+   the id that startup resumed is dropped, under the provider switch it ran: an id a newer session
+   or a switch recorded since stays.
+3. **The person is told, quietly.** A successful retry journals one `Event::Error` row with no hint
+   and `retryable: false`, the same shape ADR-199 uses for notices: "The agent no longer had this
+   thread's saved conversation, so rein continued in a new session with the conversation so far."
+   The turn keeps its own outcome. No protocol change.
+4. **A rejected history retires its session.** Codex reports `invalid_encrypted_content` (as the
+   error's code, its error info or details, or inside the provider message) as
+   `HarnessEvent::NativeHistoryRejected` ahead of the failure, whose row now says to send again for
+   a fresh session. The daemon clears `resume_id` durably, sets `handoff_pending`, stops adopting the
+   live session's id, and detaches that session when its turn settles. The turn is not retried:
+   it reached the provider, and t3code also recovers on the next send. The provider's own text is
+   logged at debug level, scrubbed like the transcript.
+
+**Consequences.**
+
+- A fresh session costs the prompt cache and any native state the old conversation held (tool
+  history, compaction); the handoff carries the visible conversation within `REIN_HANDOFF_BYTES`.
+- Matching is deliberately narrow. A harness that words its refusal differently still fails the
+  ordinary way, with the stored id kept; widening the match needs the provider's real text.
+- An ACP agent that answers a transient failure of `session/load` with an RPC error loses its
+  native conversation. The ACP spec gives no code for "session not found", and t3code #54810 treats
+  every load failure this way.
+- agy's stream-json transport (`--conversation <id>`, used only without ACP) is not classified; a
+  dead id there still fails the ordinary way.
+- An imported thread whose native resume was already spent and whose CLI now reports the
+  conversation gone also hands off, from the journaled messages, which include the turns made in
+  rein. A death without that evidence keeps the stored id, as before.
+
 ## ADR-202: An agent ledger ends what a crashed daemon left running
 
 **Status:** accepted · 2026-12-18
@@ -15068,6 +15146,96 @@ scans must finish before an exec restart replaces the process. A job hidden behi
 non-dumpable process can outlive the third start after a crash; it is never signalled without a
 readable marker. A pid can be reused between reading its start time and signalling it; the
 window is a few microseconds and the start time is read again just before the signal.
+
+## ADR-203: Agent dev servers are found by workload, keep an idle session alive, and can be stopped
+
+**Status:** Accepted. Amends ADR-158 (servers are a thread's by ancestry only), ADR-123 (the idle
+reaper ignores listeners) and ADR-202 (a sampled launch's end spares a marked process that serves
+on a port).
+
+**Problem.** "The page went dead ten minutes into a review." An agent starts a dev server with
+`npm run dev > log 2>&1 &`; the Bash call's shell exits and the server is re-parented to init.
+Two things then went wrong. The Servers list walked parent ids only, so the server was not listed
+and the preview tunnel refused its port. And the idle reaper (ADR-123) retired the session after
+10 minutes, which ends the launch's workload (a cgroup's `cgroup.kill`, a Windows job, the sampled
+tree's kill and the marker scan), so the server the person was previewing died. The list also
+showed the agent's own MCP servers and automation browsers' DevTools ports. t3code fixed the same
+in #50037 (idle release postponed while an agent server listens), #22542 (servers a thread started,
+with Stop), #51796 (stdio MCP servers in the CLI's own group) and #40728 (DevTools ports).
+
+### Decision
+
+- **Workload attribution.** After the ancestry walk, `local_servers::scan::owners` also gives a
+  root each process in its launch's workload: `rein_resources::Tree::members()` (a cgroup leaf's
+  `cgroup.procs`, a Windows job's `JobObjectBasicProcessIdList`, or the sampler's tracked set,
+  which keeps identities across reparenting), found by leader pid with `members_by_leader`; and
+  every process in the process group of a root or of a process it already owns (`/proc/<pid>/stat`
+  field 5, `ps -o pgid=` on macOS). Each brings its descendants. Terminals keep precedence.
+- **The marker for what the sampler never saw.** Where launches are sampled (macOS, Linux without
+  a delegated cgroup), a job that leaves at once is in no set. Processes started no earlier than
+  the oldest agent root and owned by nobody have their sockets read in a second, separate pass (so
+  they never crowd owned processes out of the bounded walk); for each one that listens,
+  `rein_resources::marked_leader` reads its `REIN_AGENT_LAUNCH` marker (same user, started after
+  the leader, start time rechecked) and names the live launch it belongs to. Claude Code's Bash
+  tool runs each command in a session of its own (checked on Linux: `pgid = sid = bash`), so the
+  process group alone does not catch `cmd &`, contrary to the research's first step.
+- **Not servers.** Command lines are read only for listening processes (`/proc/<pid>/cmdline`,
+  `ps -ww -o args=`, `NtQueryInformationProcess(ProcessCommandLineInformation)`). A listener with
+  `--remote-debugging-port=` is left out. So is one in an agent root's own process group or its
+  direct child whose command line names an MCP server (`mcp`, `mcp-…`, `…-mcp`, `…mcp-server…` as
+  a program, package or package folder, or `@modelcontextprotocol/`); on Windows, with no groups,
+  one started through `cmd`/`npx`/`node` launchers only (Claude's `cmd /c npx …`) counts as the
+  harness's child. Requiring both the harness's group or parenthood and the MCP name keeps a dev
+  server listed even under a harness that left it in its own group, and an MCP server the agent's
+  shell started on purpose.
+- **The harness, behind a launcher too.** A harness's own server is never an agent server, or the
+  reaper would keep its session for a day and Stop would kill it mid-thread. Each session reports
+  its own ports (`HarnessSession::own_ports`: OpenCode's `base_url` port), left out whichever
+  process holds them. And `scan::harnesses` treats the session's process as a launcher when it is
+  `cmd`, `node`, `npx` or another package runner, following its single child (not a shell, on
+  Unix in the same process group, and started within 5 s of the session's process) down to the
+  first real program: `opencode.cmd` → `cmd.exe` → `node` shim → `opencode`. The time limit keeps
+  an agent's later `bash -c "npx vite"` that bash `exec`-ed into `node` from being taken for the
+  harness when it is a Node harness's one child in its group (Windows tables carry no start time;
+  there the shell checks alone apply). Those processes' ports are left out of the list and the reaper check,
+  a Stop of one is refused, and the processes are in Stop's never-signal set.
+- **The idle reaper keeps a session whose agent server listens.** `reap_idle_sessions` collects
+  the sessions past the timeout, then asks `AgentServers::listening` once for all of them, outside
+  every record lock (the scan reads each session's process through `session_processes`). The
+  daemon installs `LocalServerService` as that check. Each answer is used only if the session is
+  still idle with the same key afterwards; a listening agent server restarts the stretch, a failed
+  scan keeps it for at most `MAX_FAILED_SERVER_CHECKS` (2) stretches in a row, and past
+  `AGENT_SERVER_CEILING` (24 h since the stretch's first look) the session ends without asking.
+  Terminal servers do not count. Settle, archive and force stop are unchanged and end everything.
+- **One rule when a launch ends.** Since the reaper is what keeps a previewed server, ending a
+  launch now ends all of it on every platform: the sampled tree's end runs its marker scan with
+  `Listeners::End` too (ADR-202 spared marked listeners, but only those the sampler had missed,
+  while a cgroup or job ended them anyway).
+- **Stop.** `LocalServersRequest::Stop { thread_id, port }` needs the `terminal` scope and is
+  answered off the connection loop. The daemon scans again (a failed scan refuses), finds the
+  thread's server on that port (none: already stopped, `Ack`), and on a blocking thread: never a
+  harness, the daemon, pid 0 or 1; the server's process group unless it is the daemon's, a
+  harness's or a terminal shell's that the server does not lead (then the process alone); SIGTERM,
+  a 3 s grace polled every 100 ms, then SIGKILL; each pid signal only while its start time is the
+  one the listing scan saw (`Found::identities`: the process table's on Linux, the sampler's for a
+  sampled member, which also drops a member whose pid was reused, else `host_load::kill::identify`
+  at scan time). A live pid the OS will not identify (no start time readable) is not signalled
+  and the stop answers an error the row shows, never a silent `Ack`. Windows: `taskkill /T`, then
+  the verified
+  `taskkill /T /F` of ADR-140. The view's new `stoppable` (`#[serde(default)]`) says the daemon
+  understands Stop and the connection holds `terminal`; an older daemon omits it, so the UI shows
+  no Stop. The stop is audited as `local_server.stop`.
+
+### Consequences
+
+An agent's server keeps its harness process (and its memory) alive until the server stops, the
+thread settles, or a day passes. Each reaper pass with sessions due costs one scan, run off the
+tick (one at a time; sessions due while one runs wait for the next look), so goals, waits and
+settlement never wait for it; a kept session is asked again only after another full timeout. On sampled
+platforms each scan also reads the sockets of processes started after the oldest live agent, and
+the environment of those that listen. An MCP server that serves a UI on purpose and was started by
+the harness itself is no longer listed. A Linux server bound only inside another network namespace
+is still not seen.
 
 ## ADR-206: Terminal input is queued per terminal; terminals start clean and report their exit promptly
 
