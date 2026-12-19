@@ -9,6 +9,7 @@ description = "Durable token and cost ledger (ADR-024)"
 
 [dependencies]
 chrono.workspace = true
+rein-core.workspace = true
 rein-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true

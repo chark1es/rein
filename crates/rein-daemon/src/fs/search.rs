@@ -9,7 +9,7 @@
 use std::io;
 use std::path::PathBuf;
 
-use grep_regex::RegexMatcherBuilder;
+use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{BinaryDetection, SearcherBuilder, Sink, SinkMatch};
 use rein_protocol::FsSearchMatch;
 use tokio::sync::mpsc;
@@ -18,6 +18,14 @@ use super::paths::FsError;
 
 /// How many matches travel in one batch.
 const BATCH: usize = 50;
+
+/// Files larger than this are not searched: a minified bundle or a log that
+/// is not ignored would otherwise be read whole (t3code #52888).
+const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The most memory the searcher may use for one line. A longer line ends the
+/// search of its file instead of growing the buffer without bound.
+const HEAP_LIMIT: usize = 2 * 1024 * 1024;
 
 /// One search request after the service has authorised the root.
 #[derive(Clone, Debug)]
@@ -39,109 +47,135 @@ pub struct SearchOptions {
 /// Builds the matcher and starts the worker thread.
 ///
 /// A malformed regular expression is rejected here, before any work starts, so
-/// the client gets an error response rather than an empty result set.
+/// the client gets an error response rather than an empty result set. The
+/// worker stops at the next file once the receiver is dropped: the search was
+/// cancelled, replaced, or its connection closed.
 pub fn spawn(
     search_id: &str,
     options: SearchOptions,
 ) -> Result<mpsc::Receiver<rein_protocol::FsSearchBatch>, FsError> {
-    let matcher = RegexMatcherBuilder::new()
-        .case_insensitive(!options.case_sensitive)
-        .fixed_strings(!options.regex)
-        .build(&options.query)
-        .map_err(|error| FsError::Invalid(format!("invalid search pattern: {error}")))?;
+    let matcher = matcher(&options)?;
     let (tx, rx) = mpsc::channel(32);
     let id = search_id.to_owned();
 
     std::thread::Builder::new()
         .name("rein-fssearch".into())
         .spawn(move || {
-            let mut builder = ignore::WalkBuilder::new(&options.workspace);
-            builder
-                .hidden(false)
-                .git_ignore(true)
-                .git_global(true)
-                .git_exclude(true)
-                .parents(true)
-                .filter_entry(|entry| entry.file_name() != ".git");
-            if let Some(glob) = options.glob.as_deref() {
-                match ignore::overrides::OverrideBuilder::new(&options.workspace).add(glob) {
-                    Ok(overrides) => {
-                        if let Ok(built) = overrides.build() {
-                            builder.overrides(built);
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!(pattern = glob, %error, "ignoring invalid search glob");
-                    }
-                }
-            }
-
-            let mut searcher = SearcherBuilder::new()
-                .line_number(true)
-                .binary_detection(BinaryDetection::quit(b'\0'))
-                .build();
-            let mut batch = Vec::with_capacity(BATCH);
-            let mut total = 0usize;
-            let mut truncated = false;
-
-            for entry in builder.build() {
-                if truncated {
-                    break;
-                }
-                let Ok(entry) = entry else { continue };
-                if !entry.file_type().is_some_and(|kind| kind.is_file()) {
-                    continue;
-                }
-                let path = entry.path();
-                let relative = path
-                    .strip_prefix(&options.workspace)
-                    .unwrap_or(path)
-                    .components()
-                    .map(|component| component.as_os_str().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                let mut sink = MatchSink {
-                    relative: relative.clone(),
-                    query: options.query.clone(),
-                    regex: options.regex,
-                    case_sensitive: options.case_sensitive,
-                    matches: Vec::new(),
-                };
-                if searcher.search_path(&matcher, path, &mut sink).is_err() {
-                    continue;
-                }
-                for found in sink.matches {
-                    if total >= options.max_results {
-                        truncated = true;
-                        break;
-                    }
-                    total += 1;
-                    batch.push(found);
-                    if batch.len() >= BATCH
-                        && tx
-                            .blocking_send(rein_protocol::FsSearchBatch {
-                                search_id: id.clone(),
-                                results: std::mem::take(&mut batch),
-                                done: false,
-                                truncated: false,
-                            })
-                            .is_err()
-                    {
-                        return;
-                    }
-                }
-            }
-
-            let _ = tx.blocking_send(rein_protocol::FsSearchBatch {
-                search_id: id,
-                results: batch,
-                done: true,
-                truncated,
-            });
+            run(&id, &options, &matcher, &tx);
         })
         .map_err(|error| FsError::Io(format!("spawn search worker: {error}")))?;
 
     Ok(rx)
+}
+
+fn matcher(options: &SearchOptions) -> Result<RegexMatcher, FsError> {
+    RegexMatcherBuilder::new()
+        .case_insensitive(!options.case_sensitive)
+        .fixed_strings(!options.regex)
+        .build(&options.query)
+        .map_err(|error| FsError::Invalid(format!("invalid search pattern: {error}")))
+}
+
+/// Walks and searches the workspace, sending batches to `tx`. Returns how
+/// many walk entries it looked at.
+fn run(
+    id: &str,
+    options: &SearchOptions,
+    matcher: &RegexMatcher,
+    tx: &mpsc::Sender<rein_protocol::FsSearchBatch>,
+) -> usize {
+    let mut builder = ignore::WalkBuilder::new(&options.workspace);
+    builder
+        .hidden(false)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .parents(true)
+        .max_filesize(Some(MAX_FILE_BYTES))
+        .filter_entry(|entry| entry.file_name() != ".git");
+    if let Some(glob) = options.glob.as_deref() {
+        match ignore::overrides::OverrideBuilder::new(&options.workspace).add(glob) {
+            Ok(overrides) => {
+                if let Ok(built) = overrides.build() {
+                    builder.overrides(built);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(pattern = glob, %error, "ignoring invalid search glob");
+            }
+        }
+    }
+
+    let mut searcher = SearcherBuilder::new()
+        .line_number(true)
+        .binary_detection(BinaryDetection::quit(b'\0'))
+        .heap_limit(Some(HEAP_LIMIT))
+        .build();
+    let mut batch = Vec::with_capacity(BATCH);
+    let mut total = 0usize;
+    let mut truncated = false;
+    let mut visited = 0usize;
+
+    for entry in builder.build() {
+        // Nobody listens any more: stop before the next file, not after
+        // the next full batch (which a rare query may never fill).
+        if truncated || tx.is_closed() {
+            break;
+        }
+        visited += 1;
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        let relative = path
+            .strip_prefix(&options.workspace)
+            .unwrap_or(path)
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        let mut sink = MatchSink {
+            relative,
+            query: options.query.clone(),
+            regex: options.regex,
+            case_sensitive: options.case_sensitive,
+            matches: Vec::new(),
+            // One more than the cap allows, so reaching the cap is known.
+            budget: options.max_results.saturating_sub(total).saturating_add(1),
+        };
+        if searcher.search_path(matcher, path, &mut sink).is_err() {
+            continue;
+        }
+        for found in sink.matches {
+            if total >= options.max_results {
+                truncated = true;
+                break;
+            }
+            total += 1;
+            batch.push(found);
+            if batch.len() >= BATCH
+                && tx
+                    .blocking_send(rein_protocol::FsSearchBatch {
+                        search_id: id.to_owned(),
+                        results: std::mem::take(&mut batch),
+                        done: false,
+                        truncated: false,
+                    })
+                    .is_err()
+            {
+                return visited;
+            }
+        }
+    }
+
+    let _ = tx.blocking_send(rein_protocol::FsSearchBatch {
+        search_id: id.to_owned(),
+        results: batch,
+        done: true,
+        truncated,
+    });
+    visited
 }
 
 struct MatchSink {
@@ -150,6 +184,8 @@ struct MatchSink {
     regex: bool,
     case_sensitive: bool,
     matches: Vec<FsSearchMatch>,
+    /// How many matches this file may still add before the search is full.
+    budget: usize,
 }
 
 impl Sink for MatchSink {
@@ -162,7 +198,7 @@ impl Sink for MatchSink {
     ) -> Result<bool, Self::Error> {
         let bytes = mat.bytes();
         let Some(text) = std::str::from_utf8(bytes).ok() else {
-            return Ok(true);
+            return Ok(self.matches.len() < self.budget);
         };
         let trimmed = text.trim_end_matches(['\n', '\r']);
         let preview = truncate(trimmed, 240);
@@ -177,8 +213,8 @@ impl Sink for MatchSink {
             column,
             preview,
         });
-        // Keep collecting; the worker enforces the global cap.
-        Ok(true)
+        // Stop reading this file once the search cannot take more.
+        Ok(self.matches.len() < self.budget)
     }
 }
 
@@ -200,4 +236,90 @@ fn truncate(text: &str, max_chars: usize) -> String {
     let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(workspace: &std::path::Path, query: &str, max_results: usize) -> SearchOptions {
+        SearchOptions {
+            workspace: workspace.to_path_buf(),
+            query: query.to_owned(),
+            regex: false,
+            case_sensitive: true,
+            glob: None,
+            max_results,
+        }
+    }
+
+    fn collect(mut rx: mpsc::Receiver<rein_protocol::FsSearchBatch>) -> (Vec<FsSearchMatch>, bool) {
+        let mut found = Vec::new();
+        while let Some(batch) = rx.blocking_recv() {
+            found.extend(batch.results);
+            if batch.done {
+                return (found, batch.truncated);
+            }
+        }
+        panic!("the search ended without a final batch");
+    }
+
+    #[test]
+    fn a_huge_file_is_skipped_and_small_ones_are_searched() {
+        let dir = tempfile::tempdir().unwrap();
+        // One 9 MB line with the needle in it, like a minified bundle.
+        let mut huge = "x".repeat(9 * 1024 * 1024);
+        huge.push_str(" needle\n");
+        std::fs::write(dir.path().join("bundle.min.js"), huge).unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "a needle here\n").unwrap();
+        let rx = spawn("s1", options(dir.path(), "needle", 100)).unwrap();
+        let (found, truncated) = collect(rx);
+        let paths: Vec<_> = found.iter().map(|found| found.path.as_str()).collect();
+        assert_eq!(paths, vec!["notes.txt"], "the bundle is not read");
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn a_file_stops_being_read_once_the_search_is_full() {
+        let matcher = matcher(&options(std::path::Path::new("."), "hit", 5)).unwrap();
+        let text = "hit\n".repeat(100_000);
+        let mut sink = MatchSink {
+            relative: "many.txt".into(),
+            query: "hit".into(),
+            regex: false,
+            case_sensitive: true,
+            matches: Vec::new(),
+            budget: 6,
+        };
+        SearcherBuilder::new()
+            .line_number(true)
+            .build()
+            .search_slice(&matcher, text.as_bytes(), &mut sink)
+            .unwrap();
+        assert_eq!(sink.matches.len(), 6, "one past the cap, not every line");
+    }
+
+    #[test]
+    fn a_capped_search_reports_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("many.txt"), "hit\n".repeat(1_000)).unwrap();
+        let rx = spawn("s2", options(dir.path(), "hit", 10)).unwrap();
+        let (found, truncated) = collect(rx);
+        assert_eq!(found.len(), 10);
+        assert!(truncated);
+    }
+
+    #[test]
+    fn a_search_nobody_listens_to_stops_at_the_next_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..200 {
+            std::fs::write(dir.path().join(format!("f{index}.txt")), "nothing\n").unwrap();
+        }
+        let options = options(dir.path(), "absent", 100);
+        let matcher = matcher(&options).unwrap();
+        let (tx, rx) = mpsc::channel(32);
+        drop(rx);
+        let visited = run("s3", &options, &matcher, &tx);
+        assert_eq!(visited, 0, "a closed search walks nothing");
+    }
 }

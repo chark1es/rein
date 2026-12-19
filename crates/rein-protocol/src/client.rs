@@ -982,7 +982,8 @@ pub enum ClientRequest {
     /// Subscribe this connection to filesystem changes in one workspace.
     ///
     /// An empty `paths` list watches the whole tree. Changes arrive as
-    /// transient `fs_changed` events.
+    /// transient `fs_changed` events, or with `batch` as `fs_changed_batch`
+    /// events (ADR-209).
     FsWatch {
         /// Host that owns the filesystem.
         host: HostId,
@@ -990,6 +991,21 @@ pub enum ClientRequest {
         workspace: String,
         /// Workspace-relative files or directories to report.
         paths: Vec<String>,
+        /// Gather changes into `fs_changed_batch` events: about 100 ms of
+        /// changes per event, one entry per path, and a `rescan` flag when
+        /// some were lost. An older daemon ignores it and sends one
+        /// `fs_changed` per change.
+        #[serde(default)]
+        #[ts(as = "Option<bool>", optional)]
+        batch: bool,
+    },
+    /// Stop a search started by `FsSearch` on this connection (ADR-209).
+    ///
+    /// Sent only to a daemon whose hello reports `fs_search_cancel`. An
+    /// unknown or finished search is not an error.
+    FsSearchCancel {
+        /// The id `FsSearchStarted` returned.
+        search_id: String,
     },
     /// Stop sending filesystem changes for this connection.
     FsUnwatch {
@@ -3132,6 +3148,7 @@ impl ClientRequest {
             | Self::FsRestore { .. }
             | Self::FsSearch { .. }
             | Self::FsWatch { .. }
+            | Self::FsSearchCancel { .. }
             | Self::FsUnwatch { .. }
             | Self::FsDiff { .. }
             | Self::FsTurnChanges { .. }
@@ -3274,6 +3291,25 @@ mod tests {
     use super::*;
     use crate::common::DeviceInfo;
     use crate::ids::DeviceId;
+
+    #[test]
+    fn an_older_clients_watch_asks_for_single_changes() {
+        // ADR-209: only a client that asks gets `fs_changed_batch`.
+        let older = serde_json::json!({
+            "type": "fs_watch", "host": "host_a", "workspace": "/w", "paths": []
+        });
+        match serde_json::from_value::<ClientRequest>(older).unwrap() {
+            ClientRequest::FsWatch { batch, .. } => assert!(!batch),
+            other => panic!("unexpected request: {other:?}"),
+        }
+        let newer = serde_json::json!({
+            "type": "fs_watch", "host": "host_a", "workspace": "/w", "paths": [], "batch": true
+        });
+        match serde_json::from_value::<ClientRequest>(newer).unwrap() {
+            ClientRequest::FsWatch { batch, .. } => assert!(batch),
+            other => panic!("unexpected request: {other:?}"),
+        }
+    }
 
     #[test]
     fn a_subscribe_that_can_reload_is_still_read_by_an_older_shape() {

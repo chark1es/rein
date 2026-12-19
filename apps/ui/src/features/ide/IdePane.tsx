@@ -197,6 +197,12 @@ export function IdePane() {
   useEffect(() => () => setIdeActivePath(null), []);
 
   const [panel, setPanel] = useState<"search" | "diff" | null>(null);
+  // Closing the search panel stops its search on the daemon (ADR-209).
+  const searchOpen = panel === "search";
+  const { stopSearch } = session;
+  useEffect(() => {
+    if (!searchOpen) stopSearch();
+  }, [searchOpen, stopSearch]);
   const [terminalMounted, setTerminalMounted] = useState(terminalOpen);
   // Anything that opens the terminal through the store (a project action's
   // "Show output", the shortcut) mounts the panel, not only the header button.

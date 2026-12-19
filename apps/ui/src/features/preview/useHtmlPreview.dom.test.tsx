@@ -248,3 +248,46 @@ describe("useHtmlPreview recovery", () => {
     }
   });
 });
+
+describe("useHtmlPreview with batched file changes (ADR-209)", () => {
+  async function reloadsAfter(event: Record<string, unknown>): Promise<boolean> {
+    vi.useFakeTimers();
+    try {
+      state.read = (path) => htmlFile(path, "<p>one</p>");
+      render("reports/page.html");
+      await flush();
+      const before = state.requests.length;
+      expect(before).toBeGreaterThan(0);
+      act(() => {
+        appEvent({ seq: 3, event, replayed: false } as EventEnvelope);
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(250);
+      });
+      await flush();
+      return state.requests.length > before;
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+
+  const batch = (paths: string[], rescan: boolean) => ({
+    type: "fs_changed_batch",
+    workspace: "/work",
+    changes: paths.map((path) => ({ path, change: "modified" })),
+    rescan,
+    at: "2026-12-19T00:00:00Z",
+  });
+
+  it("reloads when a batch names the file", async () => {
+    expect(await reloadsAfter(batch(["other.css", "reports/page.html"], false))).toBe(true);
+  });
+
+  it("reloads after a rescan, since the file may have changed", async () => {
+    expect(await reloadsAfter(batch([], true))).toBe(true);
+  });
+
+  it("stays put when a batch names only other files", async () => {
+    expect(await reloadsAfter(batch(["other.css", "reports/other.html"], false))).toBe(false);
+  });
+});

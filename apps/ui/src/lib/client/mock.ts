@@ -3308,6 +3308,7 @@ class MockDaemon {
           secrets: true,
           guarded_delete: true,
           guarded_revert: true,
+          fs_search_cancel: true,
           ping: true,
         });
         return;

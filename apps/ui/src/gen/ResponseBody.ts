@@ -444,6 +444,12 @@ guarded_delete?: boolean,
  */
 guarded_revert?: boolean, 
 /**
+ * Whether the daemon answers `FsSearchCancel` (ADR-209). An older
+ * daemon omits it: it cannot parse the request, so a client does not
+ * send it there.
+ */
+fs_search_cancel?: boolean, 
+/**
  * The daemon answers [`crate::ClientRequest::Ping`] ahead of
  * running requests (ADR-204). An older daemon omits it, and a
  * client keeps probing with `list_hosts`.

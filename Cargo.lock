@@ -3551,6 +3551,7 @@ dependencies = [
  "keyring",
  "libc",
  "rand 0.9.5",
+ "rein-core",
  "rein-protocol",
  "rein-resources",
  "rein-transport",
@@ -3576,6 +3577,7 @@ version = "2.7.0"
 dependencies = [
  "blake3",
  "chrono",
+ "rein-core",
  "rein-protocol",
  "serde",
  "serde_json",
@@ -3592,6 +3594,7 @@ name = "rein-meter"
 version = "2.7.0"
 dependencies = [
  "chrono",
+ "rein-core",
  "rein-protocol",
  "serde",
  "serde_json",
@@ -3678,6 +3681,7 @@ dependencies = [
  "hex",
  "libc",
  "notify",
+ "rein-core",
  "rein-protocol",
  "serde",
  "serde_json",

@@ -34,6 +34,7 @@ type Request = {
   against?: FsDiff["against"];
   content?: string;
   base_etag?: string | null;
+  search_id?: string;
 };
 
 const state = vi.hoisted(() => ({
@@ -70,6 +71,8 @@ vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({
     request: async (request: Request) => {
       state.requests.push(request);
+      // Numbered when sent, so a held start still answers with its own id.
+      const sent = state.requests.filter((entry) => entry.type === request.type).length;
       const held = state.holds.findIndex((hold) => hold.type === request.type);
       if (held >= 0) {
         const heldRequest = state.holds[held];
@@ -96,6 +99,13 @@ vi.mock("@/lib/store/appStore", () => ({
           return { type: "fs_branches", branches: state.branches };
         case "fs_turn_changes":
           return { type: "fs_turn_changes", changes: changes() };
+        case "fs_search":
+          return {
+            type: "fs_search_started",
+            search_id: `search-${sent}`,
+          };
+        case "fs_search_cancel":
+          return { type: "ack" };
         case "fs_write":
           state.files[request.path ?? ""] = request.content ?? "";
           return {
@@ -1510,5 +1520,187 @@ describe("a file keeps its own line endings", () => {
     await waitFor(() => tab("a.ts")?.content === "one\r\nagent\r\n");
     expect(latest?.state.external["a.ts"]).toBeUndefined();
     expect(isDirtyTab(tab("a.ts") ?? null)).toBe(false);
+  });
+});
+
+describe("watcher batches and searches (ADR-209)", () => {
+  function tab(path: string) {
+    return latest?.state.tabs.tabs.find((entry) => entry.path === path);
+  }
+
+  function emit(event: unknown): void {
+    for (const listener of state.listeners) listener({ event });
+  }
+
+  function batch(changes: Array<{ path: string; change: string }>, rescan: boolean) {
+    return {
+      type: "fs_changed_batch",
+      workspace: workspace.path,
+      changes,
+      rescan,
+      at: "2026-12-19T00:00:00Z",
+    };
+  }
+
+  async function openA(content: string): Promise<void> {
+    state.files["a.ts"] = content;
+    await mount();
+    await waitFor(() => tab("a.ts")?.loading === false);
+  }
+
+  it("re-reads an open file named in a batch", async () => {
+    await openA("one\n");
+    state.files["a.ts"] = "two\n";
+    await act(async () =>
+      emit(
+        batch(
+          [
+            { path: "elsewhere.ts", change: "created" },
+            { path: "a.ts", change: "modified" },
+          ],
+          false,
+        ),
+      ),
+    );
+    await waitFor(() => tab("a.ts")?.content === "two\n");
+  });
+
+  it("marks an edited file named in a batch as changed outside", async () => {
+    await openA("one\n");
+    await act(async () => latest?.setTabContent("a.ts", "mine\n"));
+    await act(async () => emit(batch([{ path: "a.ts", change: "deleted" }], false)));
+    await waitFor(() => latest?.state.external["a.ts"] === "deleted");
+    expect(tab("a.ts")?.content).toBe("mine\n");
+  });
+
+  it("re-reads open files after a rescan and leaves an edited one alone", async () => {
+    await openA("one\n");
+    state.files["a.ts"] = "two\n";
+    await act(async () => emit(batch([], true)));
+    await waitFor(() => tab("a.ts")?.content === "two\n");
+
+    await act(async () => latest?.setTabContent("a.ts", "mine\n"));
+    state.files["a.ts"] = "three\n";
+    const reads = state.requests.filter((request) => request.type === "fs_read").length;
+    await act(async () => emit(batch([], true)));
+    await flush();
+    expect(state.requests.filter((request) => request.type === "fs_read")).toHaveLength(reads);
+    expect(tab("a.ts")?.content).toBe("mine\n");
+    expect(latest?.state.external["a.ts"]).toBeUndefined();
+  });
+
+  it("a new search cancels the one still running, and so does leaving", async () => {
+    await mount();
+    const search = (query: string) =>
+      act(async () => {
+        await latest?.runSearch({ query, regex: false, caseSensitive: false, glob: null });
+      });
+    await search("first");
+    await search("second");
+    const cancels = () =>
+      state.requests
+        .filter((request) => request.type === "fs_search_cancel")
+        .map((request) => request.search_id);
+    expect(cancels()).toEqual(["search-1"]);
+
+    await switchWorkspace("/elsewhere");
+    expect(cancels()).toEqual(["search-1", "search-2"]);
+  });
+
+  it("clearing the query and searching again leaves no spinner", async () => {
+    await mount();
+    const run = (query: string) =>
+      act(async () => {
+        await latest?.runSearch({ query, regex: false, caseSensitive: false, glob: null });
+      });
+    await run("foo");
+    expect(latest?.state.search.running).toBe(true);
+    // Esc clears the query, then Enter runs the empty search.
+    await run("");
+    expect(latest?.state.search.running).toBe(false);
+    expect(latest?.state.search.searchId).toBeNull();
+    expect(latest?.state.search.results).toEqual([]);
+  });
+
+  it("coming back to a workspace left mid-search shows no stuck spinner", async () => {
+    const home = workspace.path;
+    await mount();
+    await act(async () => {
+      await latest?.runSearch({ query: "foo", regex: false, caseSensitive: false, glob: null });
+    });
+    expect(latest?.state.search.running).toBe(true);
+    await switchWorkspace(`${home}-away`);
+    await switchWorkspace(home);
+    expect(latest?.state.workspaceKey).toBe(`host_1\u0000${home}`);
+    expect(latest?.state.search.query).toBe("foo");
+    expect(latest?.state.search.running).toBe(false);
+    expect(latest?.state.search.searchId).toBeNull();
+  });
+
+  it("cancels a replaced search when its late start arrives, and keeps the newer one", async () => {
+    await mount();
+    let release!: () => void;
+    state.holds.push({
+      type: "fs_search",
+      promise: new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+    });
+    const run = (query: string) =>
+      latest?.runSearch({ query, regex: false, caseSensitive: false, glob: null });
+    let first: Promise<void> | undefined;
+    await act(async () => {
+      first = run("first");
+    });
+    await act(async () => {
+      await run("second");
+    });
+    expect(latest?.state.search.searchId).toBe("search-2");
+    await act(async () => {
+      release();
+      await first;
+    });
+    const cancels = state.requests
+      .filter((request) => request.type === "fs_search_cancel")
+      .map((request) => request.search_id);
+    expect(cancels).toEqual(["search-1"]);
+    expect(latest?.state.search.searchId).toBe("search-2");
+    expect(latest?.state.search.running).toBe(true);
+  });
+
+  it("stopping a search cancels it, or its start when that arrives, and stops running", async () => {
+    await mount();
+    const run = (query: string) =>
+      latest?.runSearch({ query, regex: false, caseSensitive: false, glob: null });
+    const cancels = () =>
+      state.requests
+        .filter((request) => request.type === "fs_search_cancel")
+        .map((request) => request.search_id);
+    await act(async () => {
+      await run("first");
+    });
+    await act(async () => latest?.stopSearch());
+    expect(cancels()).toEqual(["search-1"]);
+    expect(latest?.state.search.running).toBe(false);
+
+    let release!: () => void;
+    state.holds.push({
+      type: "fs_search",
+      promise: new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+    });
+    let second: Promise<void> | undefined;
+    await act(async () => {
+      second = run("second");
+    });
+    await act(async () => latest?.stopSearch());
+    expect(latest?.state.search.running).toBe(false);
+    await act(async () => {
+      release();
+      await second;
+    });
+    expect(cancels()).toEqual(["search-1", "search-2"]);
+    expect(latest?.state.search.running).toBe(false);
   });
 });

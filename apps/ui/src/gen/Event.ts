@@ -7,6 +7,7 @@ import type { ApprovalQuestion } from "./ApprovalQuestion";
 import type { DeviceId } from "./DeviceId";
 import type { ForgeChecks } from "./ForgeChecks";
 import type { ForgeRepoRef } from "./ForgeRepoRef";
+import type { FsChange } from "./FsChange";
 import type { FsChangeKind } from "./FsChangeKind";
 import type { FsSearchMatch } from "./FsSearchMatch";
 import type { FsTurnChanges } from "./FsTurnChanges";
@@ -338,6 +339,23 @@ path: string,
 change: FsChangeKind, 
 /**
  * When the daemon observed it.
+ */
+at: string, } | { "type": "fs_changed_batch", 
+/**
+ * Canonical workspace root.
+ */
+workspace: string, 
+/**
+ * The changed paths, each with its last change.
+ */
+changes: Array<FsChange>, 
+/**
+ * Some changes were lost (the daemon fell behind a burst): the
+ * client re-reads what it shows from this workspace.
+ */
+rescan: boolean, 
+/**
+ * When the daemon sent the batch.
  */
 at: string, } | { "type": "fs_search_batch", 
 /**

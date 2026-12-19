@@ -145,6 +145,7 @@ export type * from "./ForgeReviewState";
 export type * from "./ForgeReviewThread";
 export type * from "./ForkRef";
 export type * from "./FsBranchList";
+export type * from "./FsChange";
 export type * from "./FsChangeKind";
 export type * from "./FsCreateKind";
 export type * from "./FsDeleteResult";
