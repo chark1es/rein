@@ -505,6 +505,13 @@ All notable changes to rein are recorded here. The format follows
   network drop or server error is a failure you can retry, and a conversation the model no longer
   accepts continues on a fresh session with the thread's history. If agy's record can't be read,
   rein behaves as before. See [docs/acp.md](docs/acp.md#antigravity-failures) (ADR-213).
+- **The sidebar stays quiet while agents and terminals work.** A thread row now redraws only when
+  its own thread changes: streamed replies, terminal output and another computer's activity redraw
+  no row, one thread's change redraws one row, and the thread list no longer redraws for another
+  computer's streaming at all. Saving threads on this device now encodes only the summaries that
+  changed, and a thread whose turn is running is saved when the turn ends or the app is put away
+  instead of every 5 seconds. The browser tab's unread count is no longer recounted on every
+  update.
 
 ## 2.7.0 — 2026-12-15
 

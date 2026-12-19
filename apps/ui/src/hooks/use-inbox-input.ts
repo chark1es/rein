@@ -1,4 +1,5 @@
-import { useCallback, useMemo } from "react";
+import { useMemo } from "react";
+import { useTranslation } from "react-i18next";
 import type { MachineColor, ThreadSummary } from "@/gen";
 import { i18n } from "@/lib/i18n";
 import type { InboxInput } from "@/lib/inbox";
@@ -18,16 +19,13 @@ import {
  * under their own ids, the others' under scoped ids.
  */
 export function useInboxInput(): InboxInput {
-  const threads = useApp((state) => state.threads);
-  const elsewhere = useApp((state) => state.elsewhere);
+  // The merged rows, not `elsewhere`: another computer's slice changes with
+  // every event its open threads stream, its thread list does not, and
+  // `mergedRows` keeps its answer while every list and host map is the same.
+  const merged = useApp(mergedRows);
   const dropOverlay = useApp((state) => state.dropOverlay);
-  const hosts = useApp((state) => state.hosts);
   const query = useApp((state) => state.ui.query);
   const filter = useApp((state) => state.ui.filter);
-  const merged = useMemo(
-    () => mergedRows({ threads, hosts, elsewhere }),
-    [threads, hosts, elsewhere],
-  );
   return useMemo(
     () => ({ threads: merged.threads, dropOverlay, hosts: merged.hosts, ui: { query, filter } }),
     [merged, dropOverlay, query, filter],
@@ -60,22 +58,31 @@ export function useRowMachine(): (thread: ThreadSummary) => RowMachine | null {
       ? state.daemonMachineId
       : (state.elsewhere[LOCAL_MACHINE]?.daemonMachineId ?? null),
   );
-  return useCallback(
-    (thread: ThreadSummary) => {
+  // "This computer" is said in the app's language.
+  const language = useTranslation().i18n.language;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: language re-words "This computer"
+  return useMemo(() => {
+    // One object per computer, kept while nothing it shows changes: a
+    // memoised row compares it by identity (ADR-114).
+    const known = new Map<MachineKey, RowMachine>();
+    return (thread: ThreadSummary) => {
       if (count < 2) return null;
       const key = machineOfRow(thread.thread_id, focus);
       if (key === null) return null;
-      const seed = machineIdOf(key) ?? own ?? key;
-      return {
-        key,
-        name: machineName(key, machines[key]?.name),
-        seed,
-        hostName: machines[key]?.hostName ?? null,
-        color: machines[key]?.color ?? null,
-      };
-    },
-    [count, focus, machines, own],
-  );
+      let machine = known.get(key);
+      if (!machine) {
+        machine = {
+          key,
+          name: machineName(key, machines[key]?.name),
+          seed: machineIdOf(key) ?? own ?? key,
+          hostName: machines[key]?.hostName ?? null,
+          color: machines[key]?.color ?? null,
+        };
+        known.set(key, machine);
+      }
+      return machine;
+    };
+  }, [count, focus, machines, own, language]);
 }
 
 /** A computer's name: Connect's, the daemon's own host name, or "This computer". */
