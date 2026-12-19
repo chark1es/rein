@@ -22,7 +22,11 @@ export type BootConfig = {
   theme: "light" | "dark" | "system" | null;
   /** Use the Noise/multipath transport instead of plaintext `/ws`. */
   secure: boolean;
-  /** Raw `rein://pair?...` URI from `?pair=`. */
+  /**
+   * The stored direct pairing URI the client pairs with. Never the `?pair=`
+   * the page was opened with: that is only offered (ADR-230), and stored
+   * once the person says yes.
+   */
   pairing: string | null;
   /** Optional relay standby endpoint from `?relay=`. */
   relay: string | null;
@@ -91,16 +95,15 @@ export function readBootConfig(): BootConfig {
       wslPrimary: null,
     };
   }
-  // The hosted web app (ADR-098) selects only a pairing in the store, which
-  // `preparePlatform()` put there after decoding it the way Add a computer
-  // does; it never reads one straight from the address bar. It has no
+  // Only a pairing in the store is selected, which the person put there with
+  // a yes on Add a computer. A `?pair=` is never read straight from the
+  // address bar: any web page can link here with one for its own computer,
+  // so boot only offers it (ADR-230). The hosted web app (ADR-098) has no
   // plaintext local-daemon mode either: it never takes a `?token=` or
   // `?daemon=`, nor the token another page saved.
   const hosted = isHostedWeb();
-  const pairing =
-    [hosted ? null : params.get("pair"), peekSecret(PAIRING_URI_KEY)].find(
-      (uri) => uri !== null && !hostedRefusesPairing(uri),
-    ) ?? null;
+  const stored = peekSecret(PAIRING_URI_KEY);
+  const pairing = stored !== null && !hostedRefusesPairing(stored) ? stored : null;
   const active = readActiveRemote();
   const token = hosted ? null : (peekSecret(TOKEN_KEY) ?? params.get("token"));
   const daemonUrl = hosted ? null : readDaemonUrl(params.get("daemon"));

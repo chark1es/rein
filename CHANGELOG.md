@@ -90,6 +90,16 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A browser link with `?pair=` no longer pairs by itself.** Opening the page your computer
+  serves, or the web app at `/app/`, with a `?pair=` link used to store that pairing and connect to
+  it. Any web page could link there with a pairing for its own computer. Now it opens Add a
+  computer with the same card as a tapped link on the phone, naming the computer and its address,
+  and nothing changes until you choose **Connect**. A link that isn't a complete pairing link
+  shows no card, and the app says why (ADR-230). A pairing link pasted without encoding no longer
+  leaves its one-time secret in the address bar or browser history.
+- **A pairing link is offered again if the phone app was killed before you answered.** Opening
+  the same link again used to do nothing, because the app treated it as handled. It now counts as
+  handled only once you answer its card (ADR-230).
 - **A turn that finishes while its window is hidden stays unread.** The open thread (or side chat)
   was marked read on every device even when its window was minimised, behind another app, in a
   background browser tab or on a phone that was put away, so the Unread dot never showed. It is now
@@ -505,13 +515,20 @@ All notable changes to rein are recorded here. The format follows
   network drop or server error is a failure you can retry, and a conversation the model no longer
   accepts continues on a fresh session with the thread's history. If agy's record can't be read,
   rein behaves as before. See [docs/acp.md](docs/acp.md#antigravity-failures) (ADR-213).
+- **The sidebar stays quiet while agents and terminals work.** A thread row now redraws only when
+  its own thread changes: streamed replies, terminal output and another computer's activity redraw
+  no row, one thread's change redraws one row, and the thread list no longer redraws for another
+  computer's streaming at all. Saving threads on this device now encodes only the summaries that
+  changed, and a thread whose turn is running is saved when the turn ends or the app is put away
+  instead of every 5 seconds. The browser tab's unread count is no longer recounted on every
+  update.
 - **A streamed reply no longer restyles much of the window on each new block.** Two chrome
   rules asked the window's root whether the sidebar or right panel was open (`.q-app:has(…)`), so
   every paragraph, list item or code block an agent added made the browser restyle each sidebar
-  row's title and time, every button and every tooltip trigger in the thread, more as the thread
-  grew. The app now marks those states itself, and a new block restyles only itself (about 2
-  elements instead of 24 on desktop and 28 on a phone in a short thread, measured in Chromium). The
-  window looks the same.
+  row's title and time, every button and every tooltip trigger in the thread, more as the reply
+  grew. The app now marks those states itself, and a new block restyles only itself (about 3
+  elements instead of 25 on desktop and 28 to 66 on a phone, measured in Chromium). The window
+  looks the same.
 
 ## 2.7.0 — 2026-12-15
 

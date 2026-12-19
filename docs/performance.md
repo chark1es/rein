@@ -10,6 +10,7 @@ is a test or a CI check that fails when a change makes it worse (ADR-114).
 | --- | --- | --- |
 | Folding a thread's journal | `apps/ui/src/lib/store/projection.perf.test.ts` | Folding 64,000 events (800 turns) one at a time takes over 1.5 s, or a streamed token changes any turn or item other than its own. |
 | Streaming render | `apps/ui/src/components/thread/streamRenders.dom.test.tsx` | A token redraws the sidebar, another turn's message, or anything for a thread that is not on screen. |
+| Sidebar rows | `apps/ui/src/components/inbox/ThreadRow.renders.dom.test.tsx` | Any thread row redraws for 20 tokens and 100 terminal chunks through the client or for another computer's stream, the sidebar redraws for that stream, or one thread's change or a selection change redraws a row it does not concern. |
 | Markdown while streaming | `apps/ui/src/lib/markdownBlocks.test.tsx` | Splitting a reply into blocks renders anything different from the whole reply, at any point of a stream. |
 | Daemon write path | `crates/rein-daemon/src/threads/tests/write_path.rs` | A reply streamed as 10,000 chunks costs over 100 journal commits, 20 thread-row writes or 20 summaries, or the journaled text differs from what was streamed (ADR-124). |
 | Idle threads on the tick | `write_path.rs` (`a_quiet_settled_thread_is_left_to_the_slow_lane`) | A settled thread that waits on nothing is re-checked on a tick between slow-lane passes. |
@@ -22,6 +23,8 @@ is a test or a CI check that fails when a change makes it worse (ADR-114).
 | Hidden-window event queue | `apps/ui/src/lib/store/appStore.flush.test.ts` | A hidden window waits for an animation frame to fold live events, or its queue passes 512 events. |
 | Unclaimed binary frames | `apps/ui/src/features/attachments/frames.test.ts` | Terminal output is held for no listener, or held frames pass 2,048 frames, 32 MB or 10 seconds per connection. |
 | Saving a streaming thread | `apps/ui/src/lib/store/cache/threadCache.test.ts` | A save redacts more than the turns that changed, or its byte count differs from the saved JSON. |
+| Saving the thread list | `threadCache.test.ts` (`saving a list`), `appStore.cache.test.ts` (`saving a live view`) | A list save encodes a summary that did not change, its byte count differs from the saved JSON, or the timed save writes a log whose turn is still running. |
+| Per-update store work | `appStore.cache.test.ts` (`works the followed set out again…`), `features/notifications/tabTitle.test.ts` | A store update that leaves the logs alone works out the followed thread set again, or one that leaves the thread map alone recounts unread threads for the tab title. |
 | Fork lookup | `apps/ui/src/lib/fork.test.ts` | Finding the newest forkable turn reads each row more than a fixed number of times. |
 | Secure transport tick | `apps/ui/src/lib/client/secure.test.ts` | A quiet connection ticks faster than every 250 ms (500 ms hidden), or traffic does not bring the 50 ms tick back. |
 | Startup bundle | `apps/ui/scripts/bundle-report.mjs`, budget (520 KB gzip) and `forbiddenInStartup` module-ID / startup-i18n / per-screen namespace guards in `apps/ui/scripts/bundle-budget.json`; tested by `apps/ui/src/test/bundleReport.test.ts` | What `index.html` loads before the app draws passes the 520 KB gzip budget, a forbidden heavy module or lazy locale catalogue leaks into the static startup graph, a startup module references a non-startup i18n namespace, a lazy screen reads a namespace its loader does not await, or the report could not find the files it names. |
@@ -54,6 +57,15 @@ otherwise load it lazily (see below).
   whole state); the inbox reads through `useInboxInput`.
   The client tracks the last incoming frame privately and publishes latency in whole milliseconds.
   The sidebar budget sends 20 text updates and 100 binary frames through the client.
+- **Sidebar rows are memoised too.** A row takes its thread, host and computer by identity and opens
+  or reads ahead by its own thread id, and a list's drag handlers are one stable object, so one
+  thread's change redraws one row and a selection change redraws two. The inbox reads the merged
+  rows (`mergedRows`), not `elsewhere`, so another computer streaming into its open threads does not
+  redraw the sidebar at all.
+- **Saving costs what changed.** The saved list is sized from each summary's remembered size, so a
+  save encodes only the summaries that changed and never the whole list. A thread whose turn is
+  still running is saved when the turn ends, or when the app is put away, a computer switched or the
+  connection rebuilt, not on every timed save.
 - **A streaming reply parses only its open tail.** `splitMarkdownBlocks` cuts a reply at blank lines
   that close every block; finished blocks render once. Code in the block still being written is
   highlighted once it stops changing, and highlighted code is kept (`highlightCache.ts`), so a row
@@ -190,6 +202,17 @@ phone's WebView is slower in absolute terms; the ratios hold.
 | Render per flush, 15.6 KB reply streaming | 40 ms | 3.3 ms |
 | Startup bundle (gzip, ADR-114) | 1,100.6 KB | 843.7 KB |
 | Startup bundle (gzip, startup bundle diet) | 896.4 KB | 448.3 KB |
+
+Sidebar and saving, measured by their budget tests (7 rows listed; 100 summaries saved):
+
+| | Before | After |
+| --- | --- | --- |
+| Row renders: 20 tokens + 100 terminal chunks + another computer streaming 20 events | 140 | 0 |
+| Sidebar commits for that stream | 20 | 0 |
+| Row renders when one thread's state changes | 7 | 1 |
+| Rows redrawn when the selection moves | 7 | 2 or fewer |
+| Summaries encoded by one list save | 200 | 100 (first save), 1 (after one summary changed) |
+| Running thread's log written by four timed saves | 4 | 0 (written once when the turn ends) |
 
 Git spawned, measured by ADR-125's tests (a repository with three linked worktrees, one thread in
 each; the status repository has an `origin`):
