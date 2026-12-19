@@ -17,6 +17,12 @@ pub fn pick<'a>(
     }
 }
 
+/// Whether an asset key is the bundle's page, which every start loads
+/// first (Tauri also answers unknown paths with it).
+pub fn is_page(key: &str) -> bool {
+    key.trim_start_matches('/') == "index.html"
+}
+
 /// Maps an asset key (`/assets/a.js`) to a file under `dir`, refusing any key
 /// that could leave it.
 pub fn bundle_path(dir: &Path, key: &str) -> Option<PathBuf> {
@@ -130,5 +136,14 @@ mod tests {
             resolve(None, "/index.html", embedded).as_deref(),
             Some(&b"built-in"[..])
         );
+    }
+
+    #[test]
+    fn only_the_page_counts_as_the_page() {
+        assert!(is_page("index.html"));
+        assert!(is_page("/index.html"));
+        assert!(!is_page("/assets/index.html"));
+        assert!(!is_page("/assets/a.js"));
+        assert!(!is_page("/"));
     }
 }

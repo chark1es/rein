@@ -7934,6 +7934,19 @@ the four gestures are a few hundred lines of tested geometry.
 
 **Status:** Accepted (2026-12-08). Details and the runbook: [`docs/mobile-ota.md`](mobile-ota.md).
 
+**Amended 2026-12-19 (WP39, PR #315).** A start that finds the active bundle unconfirmed no longer
+blocks it at once, which differs from the rollback rule below. The asset provider records when it
+served the unconfirmed bundle's `index.html` (`activeServed`), and the shell adds up that start's
+foreground time from `Suspended`/`Resumed` (`servedForegroundMs`, `servedInFront`). A start that
+never served the page, or one that ended in the background after less than 10 s in front (a
+glance, then iOS jetsam), is no strike: the bundle stays on probation. A start that died in front,
+or after at least 10 s there, is a strike: the phone falls back to the previous confirmed bundle
+(or the built-in one) and stages the bundle again, to be tried after a 10-minute cooldown
+(**Restart** tries it at once). A second strike blocks it. Besides a cold start and **Restart**, a
+staged bundle is now also applied on its own at a safe return to the app (`otaSafeApply.ts`: away
+at least 5 min, no upload, no typed text in focus, no sign-in browser, picker, link or
+notification tap with the return); that apply passes `automatic`, which respects the cooldown.
+
 **Problem.** An interface fix for the phone waited for App Store and Play review, even though the
 interface is the same web bundle the desktop and hosted web app run. The phone app is Tauri v2,
 so expo-updates and EAS Update do not apply, and Tauri's updater plugin is desktop only.

@@ -46,7 +46,12 @@ export const OTA_STAGED_EVENT = "rein-ota-staged";
 export type OtaBridge = {
   status(): Promise<OtaStatus>;
   check(): Promise<{ outcome: OtaOutcome; status: OtaStatus }>;
-  applyNow(): Promise<void>;
+  /**
+   * Switches to the staged interface and reloads. `automatic` is the
+   * interface's own switch at a safe return to the app, which leaves an
+   * update that once failed to start staged until its cooldown is over.
+   */
+  applyNow(options?: { automatic?: boolean }): Promise<void>;
   markHealthy(): Promise<void>;
 };
 
@@ -58,7 +63,8 @@ export function phoneOtaBridge(): OtaBridge | null {
   return {
     status: () => shell.invoke<OtaStatus>("ota_status"),
     check: () => shell.invoke<{ outcome: OtaOutcome; status: OtaStatus }>("ota_check"),
-    applyNow: () => shell.invoke<void>("ota_apply_now"),
+    applyNow: (options) =>
+      shell.invoke<void>("ota_apply_now", options?.automatic ? { automatic: true } : undefined),
     markHealthy: () => shell.invoke<void>("ota_mark_healthy"),
   };
 }
