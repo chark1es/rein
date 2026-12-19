@@ -54,7 +54,9 @@ the adapter:
 | Antigravity | ACP `mcpServers` over HTTP when advertised, `mcp-remote` stdio otherwise |
 
 The token never appears in argv. It is minted per thread (`rein_mcp_` prefix), stored only as a
-BLAKE3 digest, expires after 24 hours, and is revoked when the thread's session ends.
+BLAKE3 digest, and revoked when the thread's session ends. It expires after 24 hours without use:
+each call it authorizes and each turn rein hands the session starts the 24 hours again, so an agent
+that works for days keeps its tools while a forgotten token still lapses (ADR-224).
 
 ## Scopes
 
@@ -85,20 +87,33 @@ before the upstream call.
 
 The registry persists stdio, streamable-HTTP and legacy HTTP+SSE servers in `mcp.db`:
 
-- **stdio** — command, args, cwd and environment. The child is started lazily on first use, its
-  stderr is drained, and it is killed when the hub stops.
+- **stdio** — command, args, cwd and environment. The child is started lazily on first use and
+  its stderr is drained. It runs in a tree of its own, so stopping it also stops what it started
+  (`npx` starts `node`, `uvx` starts `python`, `docker run` a container): on Unix the child leads a
+  new process group, and a stop sends the group SIGTERM, waits up to 2 s, then sends SIGKILL to
+  what is left; it is also written in the agent ledger with a launch marker, so a daemon that
+  starts after a crash ends a server the crashed one left running (ADR-202). On Windows the child
+  runs in a job object that ends every process in it on a stop or when the daemon exits.
 - **streamable HTTP** — `POST` with `Accept: application/json, text/event-stream`; both plain JSON
-  and short SSE responses are decoded; `Mcp-Session-Id` and `MCP-Protocol-Version` are handled.
+  and SSE responses are decoded, and an SSE response returns as soon as the answer arrives even if
+  the server keeps the stream open; `Mcp-Session-Id` and `MCP-Protocol-Version` are handled. A
+  server that forgot the session (HTTP 404, often after a redeploy) gets a new session and the call
+  is sent again once, as the spec asks.
 - **legacy SSE** — one `GET` stream plus the announced message endpoint.
 
 Shared behaviour:
 
 - lazy start and capability caching;
+- a server that went away (a stdio child exited, a legacy stream ended) is started again on its
+  next use; a call that fails because its connection closed marks the server failed, and the health tick
+  counts a broken connection or an unanswered ping as unhealthy (a JSON-RPC error still counts as
+  an answer, since some servers do not implement `ping`);
 - health ticks and restart with exponential backoff (500 ms doubling to 30 s);
 - `notifications/tools/list_changed`, `resources/list_changed` and `prompts/list_changed`
   invalidate the cache and are forwarded to sessions;
 - request and tool-call timeouts, plus output caps that cut on UTF-8 boundaries;
-- cancellation via `notifications/cancelled`;
+- cancellation via `notifications/cancelled`: a Stop, or a call that runs out of time, tells the
+  server to stop working on it;
 - upstream errors are redacted before they reach a view or a log line.
 
 The manager keeps one status per server (`stopped`, `starting`, `running`, `error`) with a cached
@@ -445,6 +460,10 @@ namespace, lists tools for a scope, and executes calls. The built-in `EchoProvid
 `rein__echo` (and `rein__server_info`); subagent, preview/render and forge tools plug in the same
 way without changing the hub, the HTTP layer or any adapter.
 
+A built-in tool's result is capped at 80 KiB, under what Claude Code accepts from one MCP call: a
+longer one loses its structured copy first, then its text is cut with a note that tells the agent
+to ask for less at a time (ADR-224).
+
 The thread-scoped PR tools and `thread_status` are the `AgentToolsProvider` in
 `crates/rein-daemon/src/mcp_server/agent_tools.rs`. The memory tools (`rein__memory_search`,
 `_get`, `_list`, `_remember`, `_update`, `_forget`, `_feedback`, `_context`) are the
@@ -487,6 +506,10 @@ and subagents until they are stopped, so a thread waiting only on those offers n
 
 - `crates/rein-mcp/tests/mcp_stdio.rs` starts a real stdio MCP fixture process behind the HTTP hub
   and covers auth, negotiation, namespacing, tool calls, resources, prompts and token scopes.
+- `crates/rein-mcp/tests/mcp_upstream_lifecycle.rs` crashes and exits the fixture to check the
+  server is started again, and stops a hanging call to check the server hears of the cancel;
+  `crates/rein-mcp/tests/mcp_stdio_tree.rs` (Linux) checks a stop ends a process the server
+  started and the ledger record.
 - `crates/rein-mcp/tests/mcp_apps.rs` runs the fixture with `--apps` and covers `_meta`
   forwarding, app-only tools, remembering a call per thread, the document in parts, which tools an
   app may call, and the per-server switch.

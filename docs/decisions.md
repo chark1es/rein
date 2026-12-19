@@ -14992,6 +14992,72 @@ made the shell's logging panic.
   rewrites its plist. launchd's `KeepAlive` still restarts a service that exits 78; only the
   desktop stops. The systemd unit does not read the login shell yet.
 
+## ADR-224: The MCP hub recovers crashed and forgetful servers, stops tools for real, and keeps a working agent's token
+
+**Status:** Accepted (2026-12-18). Extends ADR-006 (the hub), ADR-046 (session tokens), ADR-125
+(restart give-up) and ADR-202 (the agent ledger). Ports t3code #19322, #33767, #37872, #38025,
+#38249, #33455, #19491 and #18552, and the MCP spec's session rule for HTTP 404.
+
+**Problem.** A stdio MCP server that crashed stayed "Ready": its health ping failed at once with a
+broken pipe, which counted as an answer, and nothing else took a failed connection out of service,
+so every call failed until the person changed its settings or restarted the daemon. A hosted
+streamable-HTTP server that forgot its session after a redeploy answered 404 forever the same way.
+A Stop dropped the hub's wait but never told the server, so a long tool kept running, and its
+waiter stayed in the pending map. An event-stream answer was read to the end of the stream, so a
+server that answered and kept the stream open (allowed) held each call for the 300 s deadline.
+Stopping an `npx`, `uvx` or `docker run` server killed only the wrapper; the real server kept
+running after every stop, restart and settings change, and after a daemon crash. A built-in tool
+result had no size cap, so a long subagent report became an error Claude Code refused. The legacy
+SSE decoder rescanned its whole buffer on each chunk. And a session's token expired 24 hours after
+it was minted even while its agent kept using it.
+
+### Decision
+
+1. **A dead connection is replaced.** A transport reports `is_closed` once it can never answer (a
+   stdio child's output ended, a legacy event stream ended). `ensure` drops a closed connection and
+   starts a new one at once; it was healthy until then, so no backoff applies to that first
+   restart. A tool call that fails because its connection closed (the child exited mid-call, a
+   write to it failed) marks the server failed (normal backoff), but only if that connection is
+   still the current one; a server that answered with an error, or an HTTP error status, stays up. The health tick counts a closed
+   connection, a transport error and a timed-out ping as unhealthy; a JSON-RPC error is still an
+   answer, since some servers do not implement `ping`.
+2. **A forgotten HTTP session is started again.** A 404 to a request that carried an
+   `Mcp-Session-Id` clears the session, sends `initialize` and `notifications/initialized` again,
+   invalidates the cached tools, resources and prompts, and sends the request again once (the
+   server never ran it, so this is safe for a tool call). Calls that hit the same stale session
+   start one new session between them, and a call that starts meanwhile waits for it.
+3. **A dropped call is cancelled.** Every transport holds a guard while it waits: dropped before
+   the answer (a Stop, the hub's deadline, a timeout), it removes the waiter and sends
+   `notifications/cancelled` (never for `initialize`). An event-stream answer is read event by
+   event and returns at the response for its id; named events other than `message` are skipped,
+   and the content type is matched in any case.
+4. **A stdio server's tree is stopped as one.** On Unix the child leads a new process group, gets
+   a random `REIN_AGENT_LAUNCH` marker and is recorded in the agent ledger (the daemon installs it
+   with `set_process_ledger`). A stop sends the group SIGTERM and SIGCONT, waits up to 2 s for the
+   child without reaping it, then sends the group SIGKILL; a connection dropped without a stop
+   kills the group. A daemon that starts after a crash ends recorded servers and their marked
+   processes as it does agents. On Windows the child starts suspended inside a kill-on-close job
+   object (without a console window), so a stop and the daemon's exit both end the whole tree. The
+   group stop happens outside the entry's state lock, so status reads never wait for it.
+5. **Built-in results fit a client.** A `rein__` tool result over 80 KiB loses its structured copy
+   first, then its text is cut on a UTF-8 boundary with a note that says to ask for less at a
+   time.
+6. **A working agent's token stays valid.** The 24-hour window slides: each authorized use and
+   each turn delivered to the thread's session start it again. An unused token still lapses, an
+   expired one is never revived, and revocation when the session ends is unchanged.
+7. **Linear SSE decoding.** The decoder remembers how far it searched and resumes 3 bytes before
+   that, so a large event that arrives in small chunks is scanned once.
+
+### Consequences
+
+- A server that crashes on every call restarts once per call; a server that never starts still
+  stops being retried in the background after five failed starts (ADR-125).
+- A token leaked while its agent is busy lives as long as it is used; it stays loopback-only and
+  thread-bound.
+- A server that ignores SIGTERM takes up to 2 s longer to stop.
+- A turn that runs for more than a day without calling any rein tool can still lose its token; a
+  timer that re-touches during a long turn is a follow-up.
+
 ## ADR-226: A PR's check list is complete or an error, and lists required checks that have not reported
 
 **Status:** Accepted (2026-12-18). Extends ADR-112 (PR rows and the watch). Ports t3code #32620,

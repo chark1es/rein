@@ -272,6 +272,15 @@ All notable changes to rein are recorded here. The format follows
   exited, and never ends a process it cannot read. When a session ends normally, the search spares jobs whose sockets it cannot check. See
   [docs/load-warnings.md](docs/load-warnings.md#agents-stop-when-the-daemon-dies) (ADR-021,
   ADR-202).
+- **MCP servers come back after they crash, and Stop stops their tools.** A stdio MCP server
+  that crashed or was killed, or a hosted server that forgot its session after a redeploy, used to
+  fail every call (while Settings still showed it as running) until you changed it or restarted
+  rein; now rein starts it again on the next call or health check. Stopping a turn now tells the
+  MCP server to stop the tool too, a server that answers but keeps its stream open no longer holds
+  the call for five minutes, and stopping or restarting an `npx`, `uvx` or `docker run` server
+  ends the real server instead of leaving it running. Long results from rein's own tools are cut
+  with a note instead of being refused by Claude Code, and an agent that works for more than a day
+  keeps its rein tools. See [docs/mcp.md](docs/mcp.md) (ADR-224).
 
 ## 2.7.0 — 2026-12-15
 
