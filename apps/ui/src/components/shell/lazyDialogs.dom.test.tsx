@@ -136,6 +136,17 @@ function TransientOverlayHost({ pane }: { pane: LazyPane<{ onClose: () => void }
   );
 }
 
+/** An overlay that throws while drawing until `fragile.broken` is false. */
+const fragile = { broken: true };
+function Fragile({ onClose }: { onClose: () => void }) {
+  if (fragile.broken) throw new Error("bad data");
+  return (
+    <button type="button" data-testid="fragile-ok" onClick={onClose}>
+      ok
+    </button>
+  );
+}
+
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
@@ -346,5 +357,32 @@ describe("LazyTransientOverlay (used by LazyMedia and phone sheets)", () => {
     fail = false;
     fireEvent.click(screen.getByRole("button", { name: "view" }));
     expect(await screen.findByTestId("viewer-loaded")).toBeTruthy();
+  });
+  it("shows its plain body when the loaded overlay fails to draw, and Retry draws it again", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    fragile.broken = true;
+    const pane = lazyPane<{ onClose: () => void }>(async () => Fragile);
+    const { resetRenderHealthForTests, renderCrashCount } = await import("@/lib/renderHealth");
+    resetRenderHealthForTests();
+    render(
+      <LazyTransientOverlay
+        pane={pane}
+        props={{ onClose: () => {} }}
+        title="Approval"
+        onClose={() => {}}
+        fallbackBody={(retry) => (
+          <button type="button" onClick={retry}>
+            plain retry
+          </button>
+        )}
+      />,
+    );
+    const plain = await screen.findByRole("button", { name: "plain retry" });
+    // Still inside the dialog frame, and counted for the phone's OTA check.
+    expect(screen.getByRole("dialog", { name: "Approval" }).contains(plain)).toBe(true);
+    expect(renderCrashCount()).toBe(1);
+    fragile.broken = false;
+    fireEvent.click(plain);
+    expect(await screen.findByTestId("fragile-ok")).toBeTruthy();
   });
 });

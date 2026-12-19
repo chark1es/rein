@@ -14992,6 +14992,100 @@ made the shell's logging panic.
   rewrites its plist. launchd's `KeepAlive` still restarts a service that exits 78; only the
   desktop stops. The systemd unit does not read the login shell yet.
 
+## ADR-222: Revert targets the turn and checks what was shown; render errors stay in their region
+
+**Status:** Accepted (2026-12-17).
+
+### Context
+
+The Changes panel's Revert computed its target from whatever comparison was on screen. With
+"vs HEAD", a file an earlier turn created read as new and was deleted, and a modified file got
+HEAD's bytes, discarding every uncommitted change rather than one turn's. `fs_delete` carried no
+etag, so a delete also took edits made after the list loaded. Separately, a render error anywhere
+outside the thread pane unmounted the whole app (a blank window), the phone confirmed a
+downloaded interface right after its first frame, and the thread view's lazily loaded parts
+(math, a question's answer fields, a plan) had no fallback when their chunk did not arrive.
+t3code fixed the same classes of problem (#19775, #49179, #20522, #25345, #46084, #52925).
+
+### Decision
+
+1. **The complete pre-turn checkpoint decides what Revert can do.** “vs HEAD” changes
+   only the view. A tool observation identifies a path and can supply a display diff. A shell
+   command may already have changed the file by then. Only a successful lookup in the complete
+   Git checkpoint taken before dispatch establishes `baseline: "absent"`; `"present"` also
+   comes from a pre-turn observation (see the amendment below).
+   Capture binds the tree and its ignored paths to the canonical workspace root. We check the
+   root again on list, diff and mutation, and reject case and Unicode aliases. Ignored paths,
+   failed lookups, oversized or lost blobs and legacy manifests yield `"unavailable"`.
+   Without positive proof of absence the daemon refuses a Revert delete. A null etag alone
+   proves nothing. File rewind currently records checkpoints for linked worktrees with the
+   Labs switch on, so only those turns can revert a file the turn created.
+   - **Writes without a checkpoint (amended 2026-12-18).** Every dispatched turn, Labs or not,
+     first opens its snapshot manifest (`turn_opened`, stamped before the prompt leaves). A first
+     tool observation of an existing file whose mtime is at least two seconds older than that
+     stamp is `pre_turn`, and `review_entries` keeps that flag only for a manifest opened at
+     dispatch, bound to the same canonical root, thread and turn, and for a path with no alias.
+     Such an entry reports `baseline: "present"` and Revert may **write** its bytes back (never
+     delete) through the same direct path, link refusal, reviewed-text match and `FileVersion`
+     etag check as a checkpoint write. A manifest the first observation created (older daemons,
+     provider-started turns), a file first seen after the turn changed it, and a missing file
+     stay `"unavailable"`. An mtime a tool preserved (`cp -p`, `tar`) can make a mid-turn
+     observation look pre-turn. The write still puts back only the text the diff showed and is
+     refused if the file changed since the list loaded, so it cannot remove anything the person
+     did not review.
+   - **The panel offers only what Revert can do.** A file qualifies with `"present"` and a
+     `before_etag`, or with `"absent"` while it still exists. Other rows keep a disabled
+     (`aria-disabled`) Revert button whose tooltip says why (no pre-turn copy, or an update is
+     needed), a note under the list counts them, and Revert all is disabled when nothing
+     qualifies. The confirmation's plan and count hold only qualifying files.
+   - Empty dispatch markers take no slot in the per-thread snapshot retention.
+2. **Revert checks the plan and the current file.** A loaded list belongs to one client,
+   workspace, thread and surviving turn. Opening confirmation freezes that computer's
+   `MachineRef`, turn, paths and displayed etags. Every request uses that client, even if
+   focus moves. Losing the client or rewinding away the turn stops further mutations.
+   Confirming discards later edits already shown in the list, including the person's own.
+   - The optional `revert` field on `fs_write` and `fs_delete` identifies the turn. The
+     client requires `hello.guarded_revert` for both and `hello.guarded_delete` for etag
+     deletes. It asks for an upgrade if support is missing. The daemon verifies the
+     checkpoint and refuses redirected components, including Windows reparse points.
+   - Writes restore the original blob after matching the reviewed text and current etag.
+     Restoring a missing file uses exclusive creation; a path that reappeared is the same
+     conflict as an etag mismatch. On Windows only name-surrogate reparse points (symlinks,
+     junctions, mount points) count as links, so Cloud Files placeholders and deduplicated files
+     are not refused; a reparse tag std cannot read fails the metadata call and so refuses. A delete streams the hash from an
+     open handle and checks file identity, size and modification time before and after
+     moving it to trash. A mismatch is restored without overwriting a concurrent save,
+     or kept in trash with the recovery location reported.
+3. **Diffs load only for a view that draws them**, at most four at a time: all files for the
+   desktop stream, one for the phone sheet, none for other tabs or the IDE.
+4. **Render errors are contained per region.** `AppErrorBoundary` wraps the shell (plain markup
+   through the module `i18n`, no store hooks: Try again, Reload, Copy details).
+   `RegionBoundary` wraps the sidebar, right panel, main view (reset by route), each dialog,
+   the banners and the phone panel sheet; overlays fall back to nothing plus a toast. Message
+   blocks get a `BlockBoundary` that shows the block's text; lazily loaded thread parts use
+   `lazyChunk` + `ChunkBoundary` with plain fallbacks (Markdown for math, one field per
+   question with its choices by id and a Send for a one-tap question, the plan's text) and Retry
+   without a page reload; the subagent hover card and MCP App frame use the same. The phone's
+   approval sheet has a plain answer form from the thread chunk, shown if the sheet's code does not
+   load or it fails to draw. The form shows who asked, the computer and folder, and scrolls
+   inside the phone sheet. Failed dialogs close and reset on the next opening. A hidden region's toast shows at most once a minute per region. Copy details
+   confirms in place, or shows the details as selectable text without a clipboard. Every app,
+   region, overlay or thread-screen catch is logged and counted in `renderHealth`.
+5. **The phone confirms an OTA bundle after a quiet period.** `ota_mark_healthy` waits for the
+   thread chunk and then five seconds with no app or region catch (amends ADR-120).
+6. Lookup tables keyed by file extensions, URL segments or daemon ids use own-property checks.
+
+### Consequences
+
+- A turn-2 revert of a file turn 1 created restores turn 1's bytes; deleting needs the turn that
+  created it. A stale panel gets a clear "changed after the list loaded" refusal instead of
+  silently losing edits.
+- A region failure can hide a bug in a test, so each catch is logged with `console.error`.
+- Older clients can still send ordinary file-tree mutations. Update both sides for these
+  Revert protections.
+- The in-app "use the built-in interface" action on the phone needs a shell command and is left
+  as a follow-up (a restart already rolls back a bundle on probation).
+
 ## ADR-226: A PR's check list is complete or an error, and lists required checks that have not reported
 
 **Status:** Accepted (2026-12-18). Extends ADR-112 (PR rows and the watch). Ports t3code #32620,
