@@ -23,7 +23,14 @@ pub const PREVIEW_SCHEME: &str = "rein-preview";
 
 /// The policy the document is served with. The page may run scripts and load
 /// images, styles, scripts and fonts over `https:`; nothing talks to rein.
-const PREVIEW_CSP: &str = "default-src 'none'; img-src data: https:; media-src data: https:; object-src data:; style-src 'unsafe-inline' https:; script-src 'unsafe-inline' https:; font-src data: https:; connect-src https:";
+///
+/// It opens with a CSP `sandbox` matching the frame's `sandbox` attribute
+/// (`PREVIEW_SANDBOX` in the UI), so the document has an opaque origin however
+/// it is opened. The shell counts this scheme as a local origin that may call
+/// app commands, and only the iframe attribute kept agent-written HTML from
+/// them; with the sandbox in the response, a frame that lost its attribute or
+/// a top-level load still cannot reach the app (t3code #42999).
+const PREVIEW_CSP: &str = "sandbox allow-scripts; default-src 'none'; img-src data: https:; media-src data: https:; object-src data:; style-src 'unsafe-inline' https:; script-src 'unsafe-inline' https:; font-src data: https:; connect-src https:";
 
 /// The header policy for an MCP App's document (ADR-149).
 ///
@@ -32,8 +39,9 @@ const PREVIEW_CSP: &str = "default-src 'none'; img-src data: https:; media-src d
 /// first element of the document the UI builds, allows only the origins the
 /// app declared (`connectDomains` over `wss:`/`http:` too, `frameDomains`,
 /// `blob:` images and media) and stays in control. `'self'` (the preview
-/// origin) is never allowed, and forms post nowhere.
-const MCP_APP_CSP: &str = "default-src 'none'; script-src 'unsafe-inline' https: http:; style-src 'unsafe-inline' https: http:; img-src data: blob: https: http:; font-src data: https: http:; media-src data: blob: https: http:; connect-src https: http: wss: ws:; frame-src blob: https: http:; object-src 'none'; base-uri https: http:; form-action 'none'";
+/// origin) is never allowed, and forms post nowhere. Like the preview policy
+/// it opens with a CSP `sandbox` matching the frame's (`APP_SANDBOX`).
+const MCP_APP_CSP: &str = "sandbox allow-scripts allow-forms; default-src 'none'; script-src 'unsafe-inline' https: http:; style-src 'unsafe-inline' https: http:; img-src data: blob: https: http:; font-src data: https: http:; media-src data: blob: https: http:; connect-src https: http: wss: ws:; frame-src blob: https: http:; object-src 'none'; base-uri https: http:; form-action 'none'";
 
 /// Which policy a prepared document is served with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,6 +309,71 @@ mod tests {
         assert!(policy.contains("object-src 'none'") && policy.contains("form-action 'none'"));
         assert_eq!(DocumentKind::parse(None), Ok(DocumentKind::Preview));
         assert!(DocumentKind::parse(Some("other")).is_err());
+    }
+
+    /// The flags of a policy's `sandbox` directive.
+    fn sandbox_flags(policy: &str) -> Vec<&str> {
+        let directive = policy
+            .split(';')
+            .map(str::trim)
+            .find(|part| part.split_whitespace().next() == Some("sandbox"))
+            .unwrap_or_else(|| panic!("no sandbox directive in {policy}"));
+        let mut flags: Vec<&str> = directive.split_whitespace().skip(1).collect();
+        flags.sort_unstable();
+        flags
+    }
+
+    /// The flags of a `NAME = "…"` constant in a UI source file.
+    fn ui_sandbox(source: &str, name: &str) -> Vec<String> {
+        let start = source
+            .find(&format!("{name} = \""))
+            .unwrap_or_else(|| panic!("{name} not found"))
+            + name.len()
+            + 4;
+        let end = start + source[start..].find('"').expect("closing quote");
+        let mut flags: Vec<String> = source[start..end]
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        flags.sort_unstable();
+        flags
+    }
+
+    #[test]
+    fn every_document_is_served_in_a_csp_sandbox_matching_its_frame() {
+        let store = PreviewStore::default();
+        for (kind, source, name) in [
+            (
+                DocumentKind::Preview,
+                include_str!("../../../ui/src/features/preview/htmlPreview.ts"),
+                "PREVIEW_SANDBOX",
+            ),
+            (
+                DocumentKind::McpApp,
+                include_str!("../../../ui/src/features/mcpApps/document.ts"),
+                "APP_SANDBOX",
+            ),
+        ] {
+            let prepared = store.insert("<p>x</p>".into(), kind).expect("store");
+            let response = respond(&store, &request(&format!("/{}", token_of(&prepared))));
+            let policy = response
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|value| value.to_str().ok())
+                .expect("a policy")
+                .to_owned();
+            let flags = sandbox_flags(&policy);
+            assert_eq!(flags, ui_sandbox(source, name), "{kind:?}");
+            // An opaque origin: never same-origin, popups or top navigation.
+            for forbidden in [
+                "allow-same-origin",
+                "allow-top-navigation",
+                "allow-popups",
+                "allow-popups-to-escape-sandbox",
+            ] {
+                assert!(!flags.contains(&forbidden), "{kind:?}: {forbidden}");
+            }
+        }
     }
 
     #[test]

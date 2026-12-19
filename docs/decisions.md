@@ -15484,3 +15484,68 @@ Not covered: a browser page opened with `?pair=` (the daemon-served page stores 
 hosted app stores it after decoding, ADR-098) has the same shape and is a follow-up. An offer is
 not kept across a restart, and a launch link already delivered is not offered again
 (`deliveredLinks.ts`), so a person whose app was killed before answering opens the link again.
+
+## ADR-231: Credentials stay on their host, reads never run repository commands, and preview pages are sandboxed by their response
+
+**Status:** Accepted. Amends ADR-099 (read-only git forces no config) and ADR-149 (MCP App
+documents).
+
+Four small gaps from the t3code security round (findings-r4 §3, §6, §7, §8), each a place where a
+secret or a command could reach something the person never chose.
+
+- **MCP HTTP headers stay on the server's origin.** Every request to an HTTP upstream carries the
+  server's configured headers, and reqwest strips only `Authorization`, `Cookie` and their proxy
+  kin on a cross-host redirect, so `X-API-Key` and friends followed any redirect. Both transports
+  now build their client with a policy that follows a redirect only on the same scheme, host and
+  port (up to 10) and stops otherwise; `refuse_redirect` turns the stopped 3xx into an error that
+  names only the target's origin. A legacy SSE `endpoint` event is resolved against the stream URL
+  and refused unless it is on the same origin, as the official MCP TypeScript SDK does: every
+  later `POST` goes there with all headers, `Authorization` included, and an explicit request
+  strips nothing. A server that deliberately posts elsewhere stops working; the SDK refuses it
+  too.
+- **Daemon git never runs `core.fsmonitor`.** Every daemon git passes
+  `-c core.fsmonitor=false -c core.untrackedCache=false` from its constructor (`NO_MONITOR_CONFIG`
+  in `git_command`, which the tracker, Git actions, thread move and subagent worktrees all build on,
+  and in `read_command` for the editor's badges, status, `ls-files` and the review pane's
+  `diff --name-status`/`--numstat`; the memory crate's project probe passes it too), so neither the
+  thread Git status (read on every focus), a commit-message input read nor the review pane can run
+  `x.sh` when a folder unpacked from an archive sets `core.fsmonitor = ./x.sh` in its `.git/config`
+  and rein merely shows it (t3code #1873). Neither setting changes what git reports, so ADR-099's
+  "agree with the terminal" holds; very large repositories lose fsmonitor's speed-up in rein's
+  badges, within the existing 30 s limit; the tracker's safety reads (`SAFETY_CONFIG`) already
+  forced it. Checked on git 2.47: `--numstat` and `--name-status` run neither `diff.external` nor
+  textconv, and output goes to a pipe, so `core.pager` is not involved; reads run no hooks. Clean
+  and smudge filters (`filter.<x>.clean` with a `.gitattributes` entry) can still run during a
+  status that re-reads a racily clean file: a follow-up.
+- **Preview documents carry their sandbox.** Tauri counts every registered scheme as a local
+  origin that may call app commands, and only the iframe's `sandbox` attribute kept agent HTML on
+  `rein-preview` from them. Both shells now serve a preview with `sandbox allow-scripts` and an MCP
+  App with `sandbox allow-scripts allow-forms` at the head of the response CSP (t3code #42999), the
+  same flags as the frames (`PREVIEW_SANDBOX`, `APP_SANDBOX`; a shell test reads both from the UI
+  source), so the document has an opaque origin however it is opened.
+- **The desktop's main view stays on the app.** A small plugin (`navigation_guard.rs`) refuses main
+  view navigations to anything but the packaged origin (`tauri://localhost`,
+  `http(s)://tauri.localhost`), the dev server in a debug build and `about:blank`. WebView2 asks
+  only about top-level navigations, so Windows refuses everything else. WKWebView and WebKitGTK ask
+  about every frame without saying which, so there the guard also lets through what the view's own
+  frames load (`rein-preview:`, `http(s):` for dev servers and MCP App frames, `blob:`, `data:`,
+  `about:srcdoc`) and refuses every other scheme. Tauri reports page loads only for the top-level
+  page, so a top-level page that is not the app is replaced by the URL bootstrap loaded (with its
+  daemon endpoint and WSL query; the origin before bootstrap). On macOS and Linux this is
+  best-effort: wry reports the load when the page *commits*, so the foreign document is already
+  live and its scripts run until the replacement commits. It fails closed: a second foreign page
+  within 2 s of a return is replaced by `about:blank` at once, and the return to the app is
+  scheduled for when the 2 s end, so no foreign page is ever left in the view (the decision is the
+  pure, tested `on_started`). The structural fix, a follow-up, is binding app commands to the app's
+  origin (Tauri capability / AppManifest scopes) so a foreign top-level page gets no commands even
+  while it runs. Browser tabs keep their own policy (ADR-148).
+- **`REIN_PAIRING_PSK` leaves the environment at startup.** `main` calls `capture_pairing_psk`
+  before the runtime starts any thread: the secret (and the 1.x `H4RN_PAIRING_PSK`, which legacy
+  promotion leaves set) is read once, kept in memory for `secure_from_env`, and removed, so agents,
+  terminals and dev servers started by the daemon no longer inherit it. This stops inheritance, not
+  reading: the process's initial environment block (`/proc/<pid>/environ`, `ps eww`) still shows it
+  to a process of the same user, and the copy in memory lives for the process's lifetime. An
+  in-place restart after a remote update (ADR-161) hands it back to the restarted `reind` (and its
+  watcher) alone, as it already does the Windows launcher variable, so an operator's secret survives
+  an update. An embedder that never calls it keeps reading the variable as before. The terminal
+  blocklist (WP17) stays as a second layer.
