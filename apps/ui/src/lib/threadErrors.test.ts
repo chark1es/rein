@@ -50,6 +50,46 @@ describe("localizeThreadError", () => {
     }
   });
 
+  it("translates the notice that scheduled jobs ended with their session", async () => {
+    const hint =
+      "They lived only in that session. Ask the agent to schedule them again if you still need them.";
+    expect(
+      localizeThreadError(
+        "The agent's session ended, and the 1 scheduled job (CronCreate or /loop) it kept stopped with it",
+        hint,
+        t,
+      ),
+    ).toEqual({
+      message:
+        "The agent's session ended, and the scheduled job (CronCreate or /loop) it kept stopped with it.",
+      hint,
+    });
+    expect(
+      localizeThreadError(
+        "The agent's idle session was ended after 24 hours, and the 3 scheduled jobs (CronCreate or /loop) it kept stopped with it",
+        hint,
+        t,
+      ).message,
+    ).toBe(
+      "The agent's idle session was ended after 24 hours, and the 3 scheduled jobs (CronCreate or /loop) it kept stopped with it.",
+    );
+    const previous = localePreference();
+    try {
+      await setLocalePreference("ja");
+      await ensureNamespaces(["thread"]);
+      const ja = i18n.getFixedT("ja", "thread");
+      const localized = localizeThreadError(
+        "The agent's session ended, and the 2 scheduled jobs (CronCreate or /loop) it kept stopped with it",
+        hint,
+        ja,
+      );
+      expect(localized.message).toContain("2 件");
+      expect(localized.hint).toBe(ja("turn.errors.cronsEndedHint"));
+    } finally {
+      await setLocalePreference(previous);
+    }
+  });
+
   it("passes any other row through", () => {
     expect(localizeThreadError("Claude Code transport failed: boom", null, t)).toEqual({
       message: "Claude Code transport failed: boom",

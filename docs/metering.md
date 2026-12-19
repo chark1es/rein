@@ -349,6 +349,12 @@ a too-old CLI), and pushes each report as an `AccountLimitsChanged` frame
 - **Unknown reset**: capped exponential backoff
   `min(30 s × 2^attempt, 15 min, max_wait)`; the reason says the provider did
   not report a reset. rein never invents a provider reset it did not observe.
+- **A limit that lands after Stop**: recorded, but nothing is scheduled. A
+  limit can already be on its way when you press Stop (the agent sat in a
+  rate-limit retry, and its last frames still carry the reset). It belongs to the
+  work you stopped, so the thread does not restart it at the reset; Resume at
+  reset is still yours to press. This holds while the Stop is on its way and
+  after the stopped turn ends, until the next turn starts (ADR-228).
 
 Schedules are persisted in SQLite and replayed after a daemon restart. While a
 schedule is armed the thread stays in Working, queued input is held, and the

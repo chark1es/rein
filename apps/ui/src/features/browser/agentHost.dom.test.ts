@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { BrowserAgentSettings, BrowserCallResult, ClientRequest } from "@/gen";
+import type { BrowserAgentSettings, BrowserCallResult, ClientRequest, ProtoError } from "@/gen";
 import type { BrowserCall, ReinClient } from "@/lib/client/client";
+import { ReinRequestError } from "@/lib/client/errors";
 import { BrowserDaemon } from "@/test/browserDaemon";
 
 /** The computer in front (its client) and who hears when another comes forward. */
@@ -68,6 +69,8 @@ function fakeClient(on: { value: boolean }) {
   /** Answers to `host` held until the test lets them go. */
   const hostAnswers: (() => void)[] = [];
   let holdHost = false;
+  /** Calls whose reply comes after the computer stopped waiting. */
+  const late = new Set<number>();
   const client = {
     browserAgent: true,
     request: async (body: ClientRequest) => {
@@ -79,6 +82,14 @@ function fakeClient(on: { value: boolean }) {
       }
       if (request.type === "reply") {
         replies.push({ callId: Number(request.call_id), result: request.result });
+        if (late.has(Number(request.call_id))) {
+          throw new ReinRequestError({
+            code: "not_found",
+            message: "no agent call is waiting for this reply",
+            hint: "",
+            retryable: false,
+          } as ProtoError);
+        }
       }
       if (request.type === "host" && request.enabled && holdHost) {
         await new Promise<void>((resolve) => hostAnswers.push(resolve));
@@ -106,6 +117,7 @@ function fakeClient(on: { value: boolean }) {
     client: client as unknown as ReinClient,
     sent,
     replies,
+    answerLate: (callId: number) => late.add(callId),
     holdHostAnswers: () => {
       holdHost = true;
     },
@@ -318,6 +330,27 @@ describe("hosting agents' tabs", () => {
     expect(opened).toHaveLength(1);
     expect(closed).toContain(opened[0]);
     expect(computer.replies.at(-1)?.result).toMatchObject({ result: "err", code: "no_tab" });
+  });
+
+  it("closes a tab whose open the computer stopped waiting for", async () => {
+    const { bridge, opened, closed } = nativeBridge({ loads: true });
+    setBrowserBridgeForTests(bridge);
+    const computer = fakeClient({ value: true });
+    stop = hostForTests(computer.client, "box");
+    await settle();
+    computer.answerLate(OPEN.callId);
+    computer.call(OPEN);
+    await vi.waitFor(() => expect(computer.replies.at(-1)?.result).toMatchObject({ result: "ok" }));
+    await settle();
+    // The agent never got its id: no tab, no native page, no forward stays.
+    expect(opened).toHaveLength(1);
+    expect(closed).toContain(opened[0]);
+    expect(getTabs().tabs).toEqual([]);
+    // A reply that arrives in time keeps its tab.
+    computer.call({ ...OPEN, callId: 9 });
+    await vi.waitFor(() => expect(getTabs().tabs).toHaveLength(1));
+    await settle();
+    expect(getTabs().tabs).toHaveLength(1);
   });
 
   it("tells the computer when the person closes an agent's tab", async () => {

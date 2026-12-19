@@ -12,6 +12,11 @@
  *   acknowledged, and the first ack (0) tells the daemon the stream id is
  *   known here, so no byte arrives before its stream.
  *
+ * Acknowledgements are batched (ADR-205): a page's writes are acknowledged
+ * once its queue of writes drains, or every [`ACK_EVERY`] bytes, and only one
+ * credit call per connection is in flight in the shell at a time, the latest
+ * total going next.
+ *
  * A daemon connection that ends takes its tunnels with it: they close in the
  * shell at once, and a page that retries opens new ones on the next
  * connection. A `degraded` path that keeps the same encrypted session is not
@@ -69,14 +74,26 @@ type Connection = {
   pendingEof: boolean;
   /** Server bytes written to the page, for the ack. */
   written: number;
+  /** The total last acknowledged to the daemon. */
+  acked: number;
+  /** Writes queued for the page and not finished. */
+  queued: number;
   /** Keeps writes to the page in order. */
   writes: Promise<void>;
+  /** The newest credit the daemon gave, and whether a credit call is out. */
+  credit: number;
+  crediting: boolean;
   closed: boolean;
 };
+
+/** Bytes written to the page that are acknowledged even while more wait. */
+export const ACK_EVERY = 128 * 1024;
 
 /** One forward: its local port, and how to stop it. */
 export type ActiveForward = {
   localPort: number;
+  /** Where its page loads: `http://localhost:<port>` when the shell checked IPv6 too. */
+  origin: string;
   stop(): void;
   /** Open page connections, for tests and the forward's label. */
   connections(): number;
@@ -84,19 +101,25 @@ export type ActiveForward = {
 
 /**
  * Starts a forward of `threadId`'s server on `port`. Resolves once the shell
- * listens; the page can be opened at `http://127.0.0.1:<localPort>/`.
+ * listens; the page can be opened at its `origin`.
  */
 export async function startForward({
   link,
   bridge,
   threadId,
   port,
+  prefer = port,
   onRefused,
+  onLost,
 }: {
   link: TunnelLink;
   bridge: ForwardBridge;
   threadId: string;
   port: number;
+  /** The local port to ask for: the server's own, or the one it had before. */
+  prefer?: number;
+  /** The shell's listener is gone; the forward has stopped itself. */
+  onLost?: () => void;
   /**
    * The computer refused a tunnel outright (`forbidden`): the port is not
    * listed for the thread right now (a server restarting on save, or gone),
@@ -105,7 +128,9 @@ export async function startForward({
    */
   onRefused?: () => void;
 }): Promise<ActiveForward> {
-  const { forward, port: localPort } = await bridge.listen();
+  const listening = await bridge.listen(prefer);
+  const { forward, port: localPort } = listening;
+  const origin = `http://${listening.localhost ? "localhost" : "127.0.0.1"}:${localPort}`;
   const byConn = new Map<number, Connection>();
   const byStream = new Map<number, Connection>();
   let stopped = false;
@@ -140,6 +165,36 @@ export async function startForward({
       // The connection is down; its tunnel went with it.
       drop(connection, { tellDaemon: false });
     }
+  };
+
+  /** Hands the daemon's newest credit to the shell, one call at a time. */
+  const credit = (connection: Connection) => {
+    if (connection.crediting || connection.closed) return;
+    connection.crediting = true;
+    const total = connection.credit;
+    void bridge
+      .credit(forward, connection.conn, total)
+      .catch(() => undefined)
+      .then(() => {
+        connection.crediting = false;
+        if (connection.credit > total) credit(connection);
+      });
+  };
+
+  const ack = (connection: Connection) => {
+    const streamId = connection.streamId;
+    if (streamId === null || connection.written === connection.acked) return;
+    connection.acked = connection.written;
+    guard(connection, () =>
+      link.send(
+        encodeBinaryFrame({
+          kind: BinaryKind.TunnelAck,
+          streamId,
+          seq: connection.written,
+          payload: new Uint8Array(),
+        }),
+      ),
+    );
   };
 
   const opened = async (connection: Connection) => {
@@ -178,11 +233,21 @@ export async function startForward({
         pending: [],
         pendingEof: false,
         written: 0,
+        acked: 0,
+        queued: 0,
         writes: Promise.resolve(),
+        credit: 0,
+        crediting: false,
         closed: false,
       };
       byConn.set(event.conn, connection);
       void opened(connection);
+      return;
+    }
+    if (event.kind === "lost") {
+      // Nothing more reaches this listener: its owner makes a new forward.
+      active.stop();
+      onLost?.();
       return;
     }
     const connection = byConn.get(event.conn);
@@ -209,31 +274,27 @@ export async function startForward({
     const connection = byStream.get(frame.streamId);
     if (!connection || connection.closed) return;
     if (frame.kind === BinaryKind.TunnelAck) {
-      void bridge.credit(forward, connection.conn, frame.seq).catch(() => undefined);
+      connection.credit = Math.max(connection.credit, frame.seq);
+      credit(connection);
       return;
     }
     const payload = frame.payload;
+    connection.queued += 1;
     connection.writes = connection.writes.then(async () => {
+      connection.queued -= 1;
       if (connection.closed) return;
       try {
         if (payload.length === 0) {
+          ack(connection);
           await bridge.eof(forward, connection.conn);
           return;
         }
         await bridge.write(forward, connection.conn, payload);
         connection.written += payload.length;
-        const streamId = connection.streamId;
-        if (streamId === null) return;
-        guard(connection, () =>
-          link.send(
-            encodeBinaryFrame({
-              kind: BinaryKind.TunnelAck,
-              streamId,
-              seq: connection.written,
-              payload: new Uint8Array(),
-            }),
-          ),
-        );
+        // The last write of a burst, or a long burst's every ACK_EVERY bytes.
+        if (connection.queued === 0 || connection.written - connection.acked >= ACK_EVERY) {
+          ack(connection);
+        }
       } catch {
         drop(connection, { tellDaemon: true });
       }
@@ -262,10 +323,9 @@ export async function startForward({
       for (const event of events) handle(event);
     }
   };
-  void poll();
-
-  return {
+  const active: ActiveForward = {
     localPort,
+    origin,
     connections: () => byConn.size,
     stop() {
       if (stopped) return;
@@ -277,4 +337,6 @@ export async function startForward({
       void bridge.stop(forward).catch(() => undefined);
     },
   };
+  void poll();
+  return active;
 }

@@ -95,7 +95,9 @@ pub fn thread_controls(kind: HarnessKind) -> ThreadControls {
             fast: false,
             switch_mode: true,
             switch_model: true,
-            switch_effort: false,
+            // Applied to the live process with `apply_flag_settings`
+            // (ADR-228); a CLI that cannot defers it to the next session.
+            switch_effort: true,
             switch_fast: false,
         },
         HarnessKind::Codex => ThreadControls {
@@ -262,8 +264,8 @@ mod tests {
         assert!(claude.offers_effort("xhigh"));
         assert!(!claude.fast);
         assert!(
-            !claude.switch_effort,
-            "Claude Code restarts for an effort change"
+            claude.switch_effort,
+            "Claude Code takes an effort change on the live process (ADR-228)"
         );
         let codex = thread_controls(HarnessKind::Codex);
         assert!(codex.offers_effort("ultra"));
