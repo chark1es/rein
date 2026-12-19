@@ -1229,11 +1229,16 @@ describe("reading ahead (ADR-101, round 1)", () => {
     expect(await cache.loadLog("journal:jrn_a", "w0")).toBeNull();
 
     app.openThread("w0");
-    // A change to the log after the open is saved like any opened thread's.
+    // A change to the log after the open is saved like any opened thread's
+    // (once its turn ends: a running turn waits for that).
     live(app, { seq: 50, event: started("w0", "u9") } as EventEnvelope);
+    live(app, {
+      seq: 51,
+      event: { type: "turn_completed", thread_id: "w0", turn_id: "u9", status: "completed" },
+    } as EventEnvelope);
     await vi.advanceTimersByTimeAsync(5_000);
     await flush();
-    expect((await cache.loadLog("journal:jrn_a", "w0"))?.nextSeq).toBe(50);
+    expect((await cache.loadLog("journal:jrn_a", "w0"))?.nextSeq).toBe(51);
   });
 
   it("follows a page's next_seq past the last event it carried", async () => {
