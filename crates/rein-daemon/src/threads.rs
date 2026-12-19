@@ -2937,6 +2937,27 @@ fn is_held_lifecycle(event: &HarnessEvent) -> bool {
     )
 }
 
+/// Tags the pump's held output with the dispatch and write attempt it waits on.
+///
+/// An owner already set for the same dispatch is kept: the first event held
+/// decides the attempt. A session started for this turn holds its first report
+/// for the write about to begin; an event read after its completion (when the
+/// session has finished a turn) would otherwise re-tag the whole hold to the
+/// current attempt, which that write leaves behind, and drop the report.
+fn keep_held_owner(
+    owner: &mut Option<(Arc<TurnDispatch>, u64)>,
+    dispatch: Arc<TurnDispatch>,
+    attempt: u64,
+) {
+    if owner
+        .as_ref()
+        .is_some_and(|(held, _)| Arc::ptr_eq(held, &dispatch))
+    {
+        return;
+    }
+    *owner = Some((dispatch, attempt));
+}
+
 /// Where a prompt goes after the session that claimed it was detached.
 enum DeliveryRetarget {
     /// No session: a fresh startup takes the prompt.
@@ -24013,11 +24034,15 @@ impl Inner {
             if record.holds_promoted_write() {
                 let counted = !is_held_lifecycle(&event);
                 if counted || !held.is_empty() {
+                    // A session started for this turn that has finished no
+                    // turn reports on this turn before its write, exactly as
+                    // on a person's Send: what it says is held for the write
+                    // about to begin, not dropped with the current attempt.
                     let (dispatch, attempt) = {
                         let active = record.active.as_ref().expect("a held write");
                         (
                             Arc::clone(&active.dispatch),
-                            active.dispatch.write_attempt(),
+                            active.dispatch.hold_attempt(generation, finished_a_turn),
                         )
                     };
                     drop(record);
@@ -24047,7 +24072,7 @@ impl Inner {
                     }
                     #[cfg(test)]
                     dispatch.note_held_event();
-                    held_owner = Some((dispatch, attempt));
+                    keep_held_owner(&mut held_owner, dispatch, attempt);
                     continue;
                 }
             }
@@ -24086,7 +24111,7 @@ impl Inner {
                 held.push_back(event);
                 #[cfg(test)]
                 dispatch.note_held_event();
-                held_owner = Some((dispatch, attempt));
+                keep_held_owner(&mut held_owner, dispatch, attempt);
                 continue;
             }
             // A turn whose prompt is not on the wire yet cannot own this

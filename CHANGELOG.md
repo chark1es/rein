@@ -122,10 +122,13 @@ All notable changes to rein are recorded here. The format follows
   failed request by itself the turn says **Retrying (2/10)** instead of failing; tap it to read the
   provider's words. Set `REIN_TURN_STALL_MINUTES` to change the wait, or `0` to turn it off
   (ADR-201).
-- **A thread whose agent hits its usage limit as it starts no longer stays Working forever.** An
-  agent that is already out of quota can report the limit and end its turn before rein has written
-  the first prompt to it. The limit was applied but the turn's end was dropped, so the thread kept
-  spinning; it now ends failed with the limit shown, as when the report comes after the prompt.
+- **A turn whose new agent session ends it before rein writes the prompt now ends instead of
+  staying Working.** rein claims a turn's prompt and then writes it. A session started for that
+  turn that reported usage, a limit and the turn's end in between had its end and usage dropped as
+  an earlier turn's late output while the limit was applied, so the thread kept spinning. This
+  covers a person's Send and a queued message that starts on a fresh session. The test agent
+  triggers it; no shipping agent is known to report before its first prompt, so this is a
+  robustness fix in the daemon.
 - **rein's databases stay small and survive a power cut on a Mac.** Every database rein keeps
   (threads, attachments, worktrees, subagents, skills, usage, memory, workflows, MCP servers) now
   shrinks its write-ahead log back to 128 MB after a burst instead of keeping its peak size for

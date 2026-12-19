@@ -116,3 +116,347 @@ async fn a_limit_reported_between_the_claim_and_the_first_write_ends_the_turn() 
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     manager.shutdown().await;
 }
+
+/// Installs a delivery pause on `manager`'s next first-prompt write.
+fn install_pause(manager: &ThreadManager) -> Arc<DeliveryPause> {
+    let pause = Arc::new(DeliveryPause::default());
+    *manager
+        .inner
+        .deliver_pause
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pause.clone());
+    pause
+}
+
+/// Removes the delivery pause.
+fn remove_pause(manager: &ThreadManager) {
+    *manager
+        .inner
+        .deliver_pause
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+/// The start-up report of a session out of quota: usage, the limit with no
+/// reset, then the failed end of the turn.
+fn emit_startup_limit(injector: &rein_harness::EventInjector) {
+    injector.emit(HarnessEvent::Usage {
+        usage: Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            ..Usage::default()
+        },
+    });
+    injector.emit(HarnessEvent::LimitHit {
+        reset_at: None,
+        auto_resume: false,
+    });
+    injector.emit(HarnessEvent::TurnCompleted {
+        status: TurnStatus::Failed,
+        usage: Usage::default(),
+    });
+}
+
+/// Waits until the active turn's dispatch holds output the pump read.
+async fn wait_for_held(handle: &ThreadHandle) {
+    assert!(
+        wait_until(|| handle.try_lock().is_ok_and(|record| {
+            record
+                .active
+                .as_ref()
+                .is_some_and(|active| active.dispatch.held_holds() > 0)
+        }))
+        .await,
+        "the pump read the report while the write was pending"
+    );
+}
+
+/// The turn `turn_id` ends with the limit published; returns its status.
+async fn limited_end(
+    events: &mut broadcast::Receiver<WireEvent>,
+    thread_id: &ThreadId,
+    turn_id: &TurnId,
+) -> TurnStatus {
+    let (mut limited, mut status) = (false, None);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while status.is_none() {
+            let wire = next_event(events).await;
+            match wire.event {
+                Event::UsageLimitHit { thread_id: id, .. } if &id == thread_id => limited = true,
+                Event::TurnCompleted {
+                    turn_id: id,
+                    status: s,
+                    ..
+                } if &id == turn_id => status = Some(s),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the turn the session reported on never completed");
+    assert!(limited, "the limit is published");
+    status.expect("a status")
+}
+
+/// The turn that starts next whose id is not one of `known`.
+async fn next_started_turn(
+    events: &mut broadcast::Receiver<WireEvent>,
+    known: &[&TurnId],
+) -> TurnId {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let wire = next_event(events).await;
+            if let Event::TurnStarted { turn_id, .. } = wire.event
+                && !known.contains(&&turn_id)
+            {
+                return turn_id;
+            }
+        }
+    })
+    .await
+    .expect("the queued message never started")
+}
+
+/// A queued message the settlement promotes onto a fresh session (the agent
+/// that ran the turn before it exited) is reported on before its write, the
+/// same way. The promoted-write hold used to tag that report with the current
+/// write attempt; the write then started the next one and dropped it all, the
+/// usage, the limit and the completion, so the turn stayed Working forever.
+#[tokio::test]
+async fn a_promoted_turn_on_a_fresh_session_ends_on_its_startup_limit() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_test");
+    let (harness, injector) = FakeHarness::with_events(Vec::new()).with_event_injector();
+    let (harness, sends) = harness.with_send_count();
+    let manager = open_test_manager(harness, host.clone()).await;
+    let mut events = manager.subscribe();
+
+    let created = manager
+        .create_thread(new_thread(host, workspace.path(), "first"))
+        .await
+        .expect("create thread");
+    tokio::time::timeout(Duration::from_secs(10), sends.wait_for(1))
+        .await
+        .expect("the first prompt was never written");
+    manager
+        .send_message(&created.thread_id, "queued".into(), Vec::new())
+        .await
+        .expect("queue");
+    let handle = manager
+        .inner
+        .handle(&created.thread_id)
+        .await
+        .expect("thread handle");
+    assert_eq!(handle.lock().await.meta.queued.len(), 1, "it waits");
+
+    // The first turn's agent ends the turn and exits. The completion detaches
+    // the dead session and promotes the queued message onto a fresh one.
+    let pause = install_pause(&manager);
+    injector.close_transport();
+    injector.emit(HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        usage: Usage::default(),
+    });
+    let promoted = next_started_turn(&mut events, &[&created.turn_id]).await;
+    reached(&pause.checked, "the promoted claim").await;
+    pause.resume.notify_one();
+    reached(&pause.claimed, "the promoted write").await;
+    {
+        let record = handle.lock().await;
+        let active = record.active.as_ref().expect("the promoted turn");
+        assert_eq!(active.turn_id, promoted);
+        assert!(active.promoted, "the queue's message is a promoted turn");
+        assert!(
+            active.dispatch.started_generation().is_some(),
+            "a session was started for it"
+        );
+    }
+
+    emit_startup_limit(&injector);
+    wait_for_held(&handle).await;
+    pause.write.notify_one();
+
+    let status = limited_end(&mut events, &created.thread_id, &promoted).await;
+    assert_eq!(status, TurnStatus::Failed);
+    let record = handle.lock().await;
+    assert!(record.active.is_none(), "no turn is left running");
+    assert_eq!(
+        (
+            record.meta.usage.input_tokens,
+            record.meta.usage.output_tokens
+        ),
+        (10, 5),
+        "the usage the fresh session reported first is counted once"
+    );
+    drop(record);
+
+    remove_pause(&manager);
+    manager.shutdown().await;
+}
+
+/// A Send on an idle thread with no live session whose queue front becomes
+/// the turn: that turn is promoted and runs on a session started for it, so
+/// its start-up report ends it too.
+#[tokio::test]
+async fn an_idle_send_whose_queue_front_runs_ends_on_its_startup_limit() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_test");
+    let (harness, injector) = FakeHarness::with_events(Vec::new()).with_event_injector();
+    let (harness, sends) = harness.with_send_count();
+    let manager = open_test_manager(harness, host.clone()).await;
+    let mut events = manager.subscribe();
+
+    let created = manager
+        .create_thread(new_thread(host, workspace.path(), "first"))
+        .await
+        .expect("create thread");
+    tokio::time::timeout(Duration::from_secs(10), sends.wait_for(1))
+        .await
+        .expect("the first prompt was never written");
+    // The agent ends the turn and exits: the thread is idle with no session.
+    injector.close_transport();
+    injector.emit(HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        usage: Usage::default(),
+    });
+    let handle = manager
+        .inner
+        .handle(&created.thread_id)
+        .await
+        .expect("thread handle");
+    let idle = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            {
+                let record = handle.lock().await;
+                if record.active.is_none() && record.live_session().is_none() {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(idle.is_ok(), "the first turn never ended with its session");
+    // A row left in the queue (as a restart leaves one): the next Send starts
+    // that row and waits behind it.
+    handle
+        .lock()
+        .await
+        .meta
+        .queued
+        .push(crate::journal::StoredQueuedMessage {
+            message: QueuedMessage {
+                message_id: QueuedMessageId::new_uuid_v7(),
+                text: "left in the queue".into(),
+                attachments: Vec::new(),
+                queued_at: Utc::now(),
+                steerable: false,
+                delivery_unknown: false,
+            },
+            ceiling: None,
+            grant: None,
+            item_id: None,
+            automatic: false,
+            replaces_binding: false,
+        });
+
+    let pause = install_pause(&manager);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        manager.send_message(&created.thread_id, "typed".into(), Vec::new()),
+    )
+    .await
+    .expect("the send returns")
+    .expect("send");
+    reached(&pause.checked, "the front's claim").await;
+    pause.resume.notify_one();
+    reached(&pause.claimed, "the front's write").await;
+    let front = {
+        let record = tokio::time::timeout(Duration::from_secs(10), handle.lock())
+            .await
+            .expect("the record is free while the write waits");
+        let active = record.active.as_ref().expect("the queue front's turn");
+        assert!(active.promoted, "the queue's front is a promoted turn");
+        assert!(
+            active.dispatch.started_generation().is_some(),
+            "a session was started for it"
+        );
+        active.turn_id.clone()
+    };
+
+    emit_startup_limit(&injector);
+    wait_for_held(&handle).await;
+    pause.write.notify_one();
+
+    let status = limited_end(&mut events, &created.thread_id, &front).await;
+    assert_eq!(status, TurnStatus::Failed);
+    let record = handle.lock().await;
+    assert_ne!(
+        record.active.as_ref().map(|active| &active.turn_id),
+        Some(&front),
+        "the front's turn is not left running"
+    );
+    assert_eq!(
+        (
+            record.meta.usage.input_tokens,
+            record.meta.usage.output_tokens
+        ),
+        (10, 5),
+        "the usage the fresh session reported first is counted once"
+    );
+    drop(record);
+
+    // The typed message waited behind the front and starts now; its own
+    // delivery may be parked on the pause, which would hold the shutdown.
+    remove_pause(&manager);
+    pause.resume.notify_one();
+    manager.shutdown().await;
+}
+
+/// The same report read before the claim, while the turn is still pending,
+/// ends the turn directly: the session was started for it and has run no
+/// other turn, so the turn fails with the limit and its prompt is not written.
+#[tokio::test]
+async fn a_limit_reported_before_the_claim_ends_the_turn_unwritten() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let host = HostId::new("host_test");
+    let (harness, injector) = FakeHarness::with_events(Vec::new()).with_event_injector();
+    let (harness, sends) = harness.with_send_count();
+    let manager = open_test_manager(harness, host.clone()).await;
+    let mut events = manager.subscribe();
+
+    let pause = install_pause(&manager);
+    let created = manager
+        .create_thread(new_thread(host, workspace.path(), "do the thing"))
+        .await
+        .expect("create thread");
+    // The liveness check passed; the prompt is not claimed yet.
+    reached(&pause.checked, "its claim").await;
+    emit_startup_limit(&injector);
+    let status = limited_end(&mut events, &created.thread_id, &created.turn_id).await;
+    assert_eq!(status, TurnStatus::Failed);
+    pause.resume.notify_one();
+
+    let handle = manager
+        .inner
+        .handle(&created.thread_id)
+        .await
+        .expect("thread handle");
+    let record = handle.lock().await;
+    assert!(record.active.is_none(), "no turn is left running");
+    assert_eq!(
+        (
+            record.meta.usage.input_tokens,
+            record.meta.usage.output_tokens
+        ),
+        (10, 5),
+        "the usage the session reported first is the turn's"
+    );
+    drop(record);
+    // The delivery finds its turn gone and writes nothing.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(sends.get(), 0, "the ended turn's prompt is not written");
+
+    remove_pause(&manager);
+    manager.shutdown().await;
+}
