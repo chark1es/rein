@@ -2684,6 +2684,7 @@ async fn terminals_nobody_views_are_closed_after_their_grace() {
 }
 
 /// Waits for `terminal`'s exit, for at most `limit`.
+#[cfg(unix)]
 async fn exit_within(
     manager: &TerminalManager,
     terminal: &TerminalInfo,

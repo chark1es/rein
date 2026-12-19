@@ -5740,7 +5740,6 @@ mod tests {
         )
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shutdown_ends_every_terminal_at_once() {
         let manager = test_manager();
@@ -5760,7 +5759,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shutdown_waits_for_a_close_already_running() {
         let manager = Arc::new(test_manager());
