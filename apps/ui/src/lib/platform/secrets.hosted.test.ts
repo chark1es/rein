@@ -246,12 +246,13 @@ describe("hosted web app: direct pairings it can never open (ADR-098)", () => {
     expect(takeBootPairing()).toBeNull();
   });
 
-  it("changes nothing outside the hosted build", async () => {
+  it("keeps the token bootstrap outside the hosted build, and hands `?pair=` over unstored there too", async () => {
     vi.stubEnv("VITE_REIN_WEB_HOSTED", "");
     const uri = directPairing("ws://192.168.1.20:47801");
     await reload(`http://127.0.0.1:47800/?pair=${encodeURIComponent(uri)}&token=boot-token`);
-    expect(peekSecret(URI)).toBe(uri);
     expect(peekSecret(TOKEN)).toBe("boot-token");
-    expect(takeBootPairing()).toBeNull();
+    // Any page can link here too: the pairing is only offered (ADR-230).
+    expect(peekSecret(URI)).toBeNull();
+    expect(takeBootPairing()).toBe(uri);
   });
 });

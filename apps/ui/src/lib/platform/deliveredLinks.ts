@@ -19,6 +19,11 @@
  * with {@link markDelivered} so the launch state that now names it is not
  * news on the next start.
  *
+ * A pairing link is the exception both ways: it only puts an offer on screen
+ * (ADR-230), and it is recorded when the person answers that offer, not when
+ * it is read. An app killed before the answer offers it again on its next
+ * start; once answered, it stays answered.
+ *
  * Two records keep this:
  *
  * - links that change stored state (pairings, sign-in callbacks) are kept in
@@ -108,10 +113,23 @@ export function markDelivered(links: readonly string[], durable: Durable): void 
  * The launch links not delivered yet, recorded as delivered now. Whatever
  * happens to them next, a reload or a restored process does not bring them
  * back.
+ *
+ * A link `answered` says yes to is handed out but not recorded: it waits for
+ * the person's answer, and its caller records it with {@link markDelivered}
+ * once they give one (a pairing offer, ADR-230). Until then every start hands
+ * it out again, so an app killed before the answer offers the link again
+ * when it is reopened, cold, with the same link.
  */
-export function takeUndelivered(links: readonly string[], durable: Durable): string[] {
+export function takeUndelivered(
+  links: readonly string[],
+  durable: Durable,
+  answered: (link: string) => boolean = () => false,
+): string[] {
   const seen = new Set([...readLedger("local"), ...readLedger("session")]);
   const fresh = links.filter((link) => !seen.has(fingerprint(link)));
-  markDelivered(fresh, durable);
+  markDelivered(
+    fresh.filter((link) => !answered(link)),
+    durable,
+  );
   return fresh;
 }

@@ -123,8 +123,9 @@ let webDb: Promise<IDBDatabase | null> | null = null;
  */
 let webKey: Promise<CryptoKey | null | undefined> | null = null;
 /**
- * The `?pair=` the hosted web app was opened with, stripped from the address
- * bar and not yet stored: `preparePlatform` decodes it in full first.
+ * The `?pair=` this page was opened with, stripped from the address bar and
+ * never stored here: `preparePlatform` decodes it in full and only offers it
+ * (ADR-230).
  */
 let bootPairing: string | null = null;
 
@@ -332,11 +333,11 @@ export function resetSecretStoreForTests(): void {
 }
 
 /**
- * The `?pair=` the hosted web app was opened with (ADR-098), once, or null.
- * Boot stripped it from the address bar and stored nothing: the caller
- * decodes it with the same check as Add a computer (`readDirectLink`) and
- * stores it only if that passes. Null in every other build, which stores the
- * link at boot.
+ * The `?pair=` this page was opened with, once, or null. Boot stripped it
+ * from the address bar and stored nothing, in every build: any page can link
+ * here with a pairing for its own computer. The caller decodes it with the
+ * same check as Add a computer (`readDirectLink`) and offers it there; only
+ * the person's yes stores it (ADR-230).
  */
 export function takeBootPairing(): string | null {
   const raw = bootPairing;
@@ -403,14 +404,22 @@ async function loadAll(): Promise<void> {
 }
 
 /**
+ * The field names of a direct (`e`, `a`, `d`, `p`, `l`) and a rein-connect
+ * (`c`, `m`, `k`, `e`, `p`) pairing link: what an unencoded `?pair=` leaves
+ * behind as page parameters. No page parameter of the app uses these names.
+ */
+const SPLIT_PAIRING_FIELDS = ["e", "a", "d", "p", "l", "c", "m", "k"] as const;
+
+/**
  * Moves secrets that arrived in the address bar into the store and strips them.
  *
  * `?token=` is the local-daemon bootstrap and `?pair=` carries a one-time
- * pairing URI (PSK included). Both are read once, persisted, and removed from
- * the visible URL so they cannot leak through history, screenshots or a copied
- * link (ADR-038). The hosted web app (ADR-098) drops `?token=` and `?daemon=`
- * unread, and stores a `?pair=` only once `preparePlatform` has decoded it
- * the way Add a computer does (`takeBootPairing`).
+ * pairing URI (PSK included). Both are read once and removed from the visible
+ * URL so they cannot leak through history, screenshots or a copied link
+ * (ADR-038). The token is persisted. A `?pair=` is not: it is held in memory
+ * for `preparePlatform`, which offers it on Add a computer and stores nothing
+ * before the person's yes (`takeBootPairing`, ADR-230). The hosted web app
+ * (ADR-098) also drops `?token=` and `?daemon=` unread.
  */
 async function ingestBootSecrets(): Promise<void> {
   if (typeof window === "undefined") return;
@@ -434,15 +443,16 @@ async function ingestBootSecrets(): Promise<void> {
       url.searchParams.delete("token");
       changed = true;
     }
-    const pairing = url.searchParams.get("pair");
-    if (pairing) {
-      if (isHostedWeb()) {
-        bootPairing = pairing;
-      } else {
-        memory.set(PAIRING_URI_KEY, pairing);
-        await persist(PAIRING_URI_KEY, pairing);
-      }
+    if (url.searchParams.has("pair")) {
+      const pairing = url.searchParams.get("pair");
+      // A link from outside only offers a computer (ADR-230): never stored
+      // here, so it cannot select a computer behind the person's back.
+      if (pairing) bootPairing = pairing;
       url.searchParams.delete("pair");
+      // A `rein://pair?e=…&d=…&p=…` pasted unencoded splits into outer
+      // parameters: the one-time secret would stay in the address bar and
+      // history. Every pairing field name goes with `pair`, even an empty one.
+      for (const name of SPLIT_PAIRING_FIELDS) url.searchParams.delete(name);
       changed = true;
     }
     if (changed) {
