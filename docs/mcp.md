@@ -101,7 +101,13 @@ The registry persists stdio, streamable-HTTP and legacy HTTP+SSE servers in `mcp
   the server keeps the stream open; `Mcp-Session-Id` and `MCP-Protocol-Version` are handled. A
   server that forgot the session (HTTP 404, often after a redeploy) gets a new session and the call
   is sent again once, as the spec asks.
-- **legacy SSE** — one `GET` stream plus the announced message endpoint.
+- **legacy SSE** — one `GET` stream plus the announced message endpoint. The endpoint must be on
+  the stream's own origin (scheme, host and port); one on another origin fails the connect, as in
+  the official MCP SDK, because every message carries the server's configured headers.
+
+Both HTTP transports follow a redirect only while it stays on the same origin. A redirect to
+another host stops with an error naming that host, so a configured header such as `X-API-Key`
+never reaches it; update the server's URL if it really moved (ADR-231).
 
 Shared behaviour:
 

@@ -353,6 +353,14 @@ fn git(program: &Path, dir: &Path) -> Command {
         // The empty graft file would otherwise print a deprecation hint
         // whenever git walks a commit.
         .args(["-c", "advice.graftFileDeprecated=false"])
+        // A repository's own filesystem monitor is a command git may run; a
+        // project probe must never run it (t3code #1873).
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+        ])
         .arg("-C")
         .arg(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -1002,6 +1010,10 @@ mod tests {
         );
         let args: Vec<_> = command.get_args().collect();
         assert_eq!(args[0], "--no-replace-objects");
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-c", "core.fsmonitor=false"])
+        );
     }
 
     #[tokio::test]

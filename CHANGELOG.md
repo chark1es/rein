@@ -86,6 +86,16 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Credentials stay on their own server, and opening a project never runs its commands.** An MCP
+  server's configured headers (an API key, a bearer token) are no longer sent to another host when
+  the server redirects, and a legacy SSE server that names a message endpoint on another host is
+  refused with a clear error instead of receiving them. Opening a folder whose `.git/config` sets
+  `core.fsmonitor` no longer runs that command from any of rein's git reads (file badges, the Git
+  panel's status, commit messages, the review pane). Preview and MCP App pages carry their sandbox
+  in the page itself, and the desktop window refuses to navigate away from the app and replaces
+  any other top-level page that loads. An operator's `REIN_PAIRING_PSK` is removed from the
+  daemon's environment at startup, so agents, terminals and dev servers no longer inherit it
+  (ADR-231).
 - **Antigravity shows why it failed instead of hiding it.** A signed-out, out-of-quota, timed-out or
   crashed `agy acp` start now shows agy's own error instead of quietly switching to the older
   stream-json mode, which failed the same way a launch later and ran approval threads in plan mode.
