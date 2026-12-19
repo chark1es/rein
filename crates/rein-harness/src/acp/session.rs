@@ -103,6 +103,16 @@ pub(crate) struct AcpSessionPolicy {
     /// Antigravity's account catalogue is the legacy one; a generic agent's v1
     /// options are its own.
     pub config_options_first: bool,
+    /// The failure a prompt that ended with `end_turn` but wrote no reply, ran
+    /// no tool and raised no hand reports, or `None` to accept such a turn as
+    /// completed.
+    ///
+    /// Antigravity settles `session/prompt` with `end_turn` even when the turn
+    /// died on a network drop, a 502 or a quota error; the error only reaches
+    /// its own conversation log. An empty turn after a prompt is that failure
+    /// far more often than a real empty answer, so it is reported as a
+    /// retryable failure instead of a silent "completed".
+    pub empty_reply_failure: Option<&'static str>,
 }
 
 impl AcpSessionPolicy {
@@ -194,10 +204,15 @@ impl AcpSession {
         policy: AcpSessionPolicy,
         workspace: &Path,
     ) -> Result<StartedAcpSession, HarnessError> {
-        let info: AcpServerInfo = client
-            .initialize()
-            .await
-            .map_err(|error| map_acp_error(error, policy.harness))?;
+        // An adapter that classified the handshake itself (see [`handshake`])
+        // already holds the reply; initializing twice is not allowed.
+        let info: AcpServerInfo = match client.server_info() {
+            Some(info) => info,
+            None => client
+                .initialize()
+                .await
+                .map_err(|error| map_acp_error(error, policy.harness))?,
+        };
         if info.protocol_version == 0 {
             return Err(HarnessError::Protocol {
                 harness: policy.harness,
@@ -854,6 +869,7 @@ impl HarnessSession for AcpSession {
             let mut shared = lock(&self.shared);
             shared.turn_text.clear();
             shared.tool_labels.clear();
+            shared.reply_expected = !input.text.trim_start().starts_with('/');
             shared.state = AgentState::Thinking;
         }
 
@@ -1323,6 +1339,9 @@ struct AcpShared {
     tool_labels: HashMap<String, ToolLabel>,
     pending: HashMap<String, PendingApproval>,
     turn_text: String,
+    /// Whether the running turn's prompt asks for a reply. A slash command
+    /// can legitimately finish without one.
+    reply_expected: bool,
     last_turn: Option<TurnReport>,
 }
 
@@ -1406,6 +1425,7 @@ impl AcpShared {
             tool_labels: HashMap::new(),
             pending: HashMap::new(),
             turn_text: String::new(),
+            reply_expected: true,
             last_turn: None,
         }
     }
@@ -1424,10 +1444,14 @@ fn spawn_event_bridge(
         // when their generation is that prompt's: an update outside that span
         // (or a finished turn's late one) has no turn to land on.
         let mut running: Option<u64> = Some(0);
+        // Whether the running turn showed anything: reply text, a tool call, a
+        // plan or a raised hand. Reset when a prompt starts.
+        let mut replied = false;
         while let Some(event) = events.recv().await {
             let mapped: Vec<HarnessEvent> = match event {
                 AcpEvent::PromptStarted { generation } => {
                     running = Some(generation);
+                    replied = false;
                     Vec::new()
                 }
                 // An option change describes the session, not a turn. The
@@ -1446,11 +1470,18 @@ fn spawn_event_bridge(
                     );
                     Vec::new()
                 }
-                AcpEvent::SessionUpdate { update, .. } => map_update(&update, &shared),
+                AcpEvent::SessionUpdate { update, .. } => {
+                    let mapped = map_update(&update, &shared);
+                    replied |= mapped.iter().any(is_reply);
+                    mapped
+                }
                 AcpEvent::PermissionRequest {
                     request_id,
                     request,
-                } => vec![register_approval(&request_id, &request, &shared, &policy)],
+                } => {
+                    replied = true;
+                    vec![register_approval(&request_id, &request, &shared, &policy)]
+                }
                 AcpEvent::Notification { params, .. } => policy
                     .limit(&params.to_string())
                     .map(|signal| {
@@ -1537,9 +1568,18 @@ fn spawn_event_bridge(
                 // they name may close the running span: a settlement that
                 // arrives after a newer prompt started belongs to the turn
                 // before it and leaves that turn alone.
-                AcpEvent::Settled { generation, events } => {
+                AcpEvent::Settled {
+                    generation,
+                    mut events,
+                } => {
                     if running == Some(generation) {
                         running = None;
+                        // Every update the turn wrote is behind us, so an empty
+                        // turn is known to be empty here and not in the prompt
+                        // task, which can run ahead of this bridge.
+                        if !replied && let Some(message) = policy.empty_reply_failure {
+                            fail_empty_reply(&mut events, message, &shared);
+                        }
                     }
                     events
                 }
@@ -1550,6 +1590,154 @@ fn spawn_event_bridge(
                 }
             }
         }
+    })
+}
+
+/// Whether a mapped update is something the person sees as the agent's reply.
+fn is_reply(event: &HarnessEvent) -> bool {
+    match event {
+        HarnessEvent::TextDelta { text } => !text.trim().is_empty(),
+        HarnessEvent::ToolCall { .. } | HarnessEvent::Plan { .. } => true,
+        _ => false,
+    }
+}
+
+/// Turns a "completed" settlement of a turn that showed nothing into a
+/// retryable failure (see [`AcpSessionPolicy::empty_reply_failure`]).
+///
+/// Only a completed turn is changed: a Stop, a limit or an agent-reported
+/// failure already says what happened. A slash command may finish silently.
+fn fail_empty_reply(events: &mut Vec<HarnessEvent>, message: &str, shared: &Arc<Mutex<AcpShared>>) {
+    let Some(index) = events.iter().position(|event| {
+        matches!(
+            event,
+            HarnessEvent::TurnCompleted {
+                status: TurnStatus::Completed,
+                ..
+            }
+        )
+    }) else {
+        return;
+    };
+    {
+        let mut shared = lock(shared);
+        if !shared.reply_expected {
+            return;
+        }
+        shared.state = AgentState::Error;
+        if let Some(report) = shared.last_turn.as_mut() {
+            report.is_error = true;
+        }
+    }
+    if let HarnessEvent::TurnCompleted { status, .. } = &mut events[index] {
+        *status = TurnStatus::Failed;
+    }
+    events.insert(
+        index,
+        HarnessEvent::Error {
+            message: message.to_owned(),
+            retryable: true,
+        },
+    );
+}
+
+/// How an adapter-run ACP handshake failed.
+#[derive(Debug)]
+pub(crate) enum HandshakeError {
+    /// The agent does not speak ACP as it was launched: it rejected the `acp`
+    /// subcommand or one of its flags with a usage error, or answered
+    /// `initialize` with "method not found". Only this may justify another
+    /// transport.
+    Unavailable(HarnessError),
+    /// ACP is there and failed for a real reason (sign-in, quota, a timeout, a
+    /// crash). The error carries the agent's own words.
+    Failed(HarnessError),
+}
+
+/// JSON-RPC's "method not found".
+const METHOD_NOT_FOUND: i64 = -32_601;
+
+/// How long a handshake that lost its transport waits for the exit report.
+///
+/// Longer than a turn's [`DEATH_DETAIL_WAIT`]: nothing is running yet, and
+/// the stderr decides whether another transport is tried at all.
+const HANDSHAKE_DETAIL_WAIT: Duration = Duration::from_secs(2);
+
+/// Runs `initialize` and says whether a failure means ACP is unavailable.
+///
+/// [`AcpSession::start`] reuses the reply, so an adapter calls this first and
+/// then starts the session as usual.
+pub(crate) async fn handshake(
+    client: &AcpClient,
+    policy: &AcpSessionPolicy,
+) -> Result<(), HandshakeError> {
+    let error = match client.initialize().await {
+        Ok(_) => return Ok(()),
+        Err(error) => error,
+    };
+    // An agent that exits before it answers says why on stderr, and the
+    // supervisor's exit report holds it once the pipe drained.
+    let exit = if client.is_supervised() && matches!(error, AcpError::Closed { .. }) {
+        client.wait_for_exit(HANDSHAKE_DETAIL_WAIT).await
+    } else {
+        None
+    };
+    let stderr = exit
+        .as_ref()
+        .map_or_else(|| client.stderr_tail(), |report| report.stderr.clone());
+    let unavailable = match &error {
+        AcpError::Rpc { code, .. } => *code == METHOD_NOT_FOUND,
+        AcpError::Closed { .. } => is_usage_error(&stderr),
+        _ => false,
+    };
+    let detail = match &exit {
+        Some(report) => merged_detail(
+            error.to_string(),
+            &exit_detail(&policy.label, &report.status, &report.stderr),
+        ),
+        None => merged_detail(error.to_string(), &stderr),
+    };
+    let mapped = match map_acp_error(error, policy.harness) {
+        HarnessError::Transport { harness, .. } => HarnessError::Transport {
+            harness,
+            message: detail,
+        },
+        HarnessError::Protocol { harness, .. } => HarnessError::Protocol {
+            harness,
+            message: detail,
+        },
+        other => other,
+    };
+    Err(if unavailable {
+        HandshakeError::Unavailable(mapped)
+    } else {
+        HandshakeError::Failed(mapped)
+    })
+}
+
+/// Whether an agent's stderr is a command-line usage error: the words the
+/// common argument parsers print for an unknown subcommand or flag.
+fn is_usage_error(stderr: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "unrecognized subcommand",
+        "unrecognized command",
+        "unknown subcommand",
+        "unknown command",
+        "no such command",
+        "no such subcommand",
+        "invalid choice",
+        "unexpected argument",
+        "unrecognized arguments",
+        "unrecognized argument",
+        "unrecognized option",
+        "unknown argument",
+        "unknown option",
+        "unknown flag",
+        "flag provided but not defined",
+    ];
+    stderr.lines().any(|line| {
+        let line = line.trim().to_ascii_lowercase();
+        line.starts_with("usage:") || MARKERS.iter().any(|marker| line.contains(marker))
     })
 }
 
@@ -2078,6 +2266,7 @@ mod tests {
             case_sensitive_default_models: false,
             fresh_without_load: true,
             config_options_first: false,
+            empty_reply_failure: None,
         }
     }
 
@@ -2160,6 +2349,109 @@ mod tests {
             }
         }
         panic!("the event stream ended before the turn completed");
+    }
+
+    #[test]
+    fn usage_errors_are_told_from_other_stderr() {
+        for usage in [
+            "error: unrecognized subcommand 'acp'",
+            "Error: unknown command \"acp\" for \"agy\"",
+            "agy: error: argument command: invalid choice: 'acp'",
+            "Error: No such command 'acp'.",
+            "error: unexpected argument '--process-per-session' found",
+            "flag provided but not defined: -sandbox",
+            "Usage: agy [OPTIONS] [PROMPT]",
+        ] {
+            assert!(is_usage_error(usage), "{usage}");
+        }
+        for other in [
+            "",
+            "Traceback (most recent call last):\nRuntimeError: network unreachable",
+            "API usage: 100% of the daily quota",
+            "usage limit reached; resets at 3:00 PM",
+            "Authentication required: run agy login",
+        ] {
+            assert!(!is_usage_error(other), "{other}");
+        }
+    }
+
+    /// `initialize` answered with "method not found" means the agent has no
+    /// ACP; any other error is a real failure that keeps its words.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_handshake_tells_a_missing_acp_from_a_real_failure() {
+        for (code, message, unavailable) in [
+            (-32_601, "Method not found", true),
+            (-32_000, "Authentication required: run agy login", false),
+        ] {
+            let workspace = tempfile::tempdir().expect("tempdir");
+            let (client, mut reader, mut writer) = acp_pair(workspace.path());
+            let agent = tokio::spawn(async move {
+                let initialize = next_frame(&mut reader).await;
+                send_frame(
+                    &mut writer,
+                    json!({"jsonrpc": "2.0", "id": initialize["id"],
+                        "error": {"code": code, "message": message}}),
+                )
+                .await;
+                (reader, writer)
+            });
+            let result = super::handshake(&client, &policy()).await;
+            let _keep = agent.await.expect("agent");
+            match (result, unavailable) {
+                (Err(HandshakeError::Unavailable(_)), true) => {}
+                (Err(HandshakeError::Failed(error)), false) => {
+                    assert!(error.to_string().contains(message), "{error}");
+                }
+                (other, _) => panic!("{code}: unexpected {other:?}"),
+            }
+        }
+    }
+
+    /// An agent that leaves before it answers is "no ACP" only when its
+    /// stderr is a usage error; a crash keeps its traceback in the error.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_exit_before_initialize_is_classified_by_its_stderr() {
+        for (lines, unavailable) in [
+            (
+                vec![
+                    "error: unrecognized subcommand 'acp'",
+                    "Usage: agy [OPTIONS]",
+                ],
+                true,
+            ),
+            (
+                vec![
+                    "Traceback (most recent call last):",
+                    "OSError: cannot reach the network",
+                ],
+                false,
+            ),
+        ] {
+            let workspace = tempfile::tempdir().expect("tempdir");
+            let (client_write, agent_read) = tokio::io::duplex(64 * 1024);
+            let (agent_write, client_read) = tokio::io::duplex(64 * 1024);
+            let stderr = crate::acp::StderrRing::new();
+            for line in &lines {
+                stderr.push(line);
+            }
+            let client = AcpClient::start_for_test_with_stderr(
+                AcpClientConfig::new("/usr/local/bin/fake-acp", workspace.path()),
+                client_read,
+                client_write,
+                stderr,
+            );
+            // The agent is gone: its stdout closes without a reply.
+            drop(agent_write);
+            let result = super::handshake(&client, &policy()).await;
+            drop(agent_read);
+            match (result, unavailable) {
+                (Err(HandshakeError::Unavailable(_)), true) => {}
+                (Err(HandshakeError::Failed(error)), false) => {
+                    assert!(error.to_string().contains("OSError"), "{error}");
+                }
+                (other, _) => panic!("{lines:?}: unexpected {other:?}"),
+            }
+        }
     }
 
     #[test]

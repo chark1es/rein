@@ -24171,6 +24171,18 @@ impl Inner {
                         }
                     }
                 }
+                HarnessEvent::Notice { message } => {
+                    // A notice describes the session, not a failure: it is its
+                    // own row, and the turn keeps its outcome.
+                    if record.session.is_live(&session) {
+                        wire.push(Event::Error {
+                            thread_id: Some(thread_id.clone()),
+                            message,
+                            hint: None,
+                            retryable: false,
+                        });
+                    }
+                }
                 HarnessEvent::Error { message, retryable } => {
                     if record.session.is_live(&session)
                         && let Some(active) = record.active.as_ref()

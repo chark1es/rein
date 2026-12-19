@@ -26,10 +26,15 @@
 //!
 //! # Fallback
 //!
-//! When the ACP child cannot be spawned or its handshake fails, the adapter
-//! drops to the CLI's turn-shaped `stream-json` mode (see [`stream`]). That
-//! transport cannot raise approvals, so it runs an explicit conservative mode
-//! and reports [`HarnessError::Unsupported`] if a decision is requested.
+//! Only when this `agy` does not speak ACP at all (it rejects the `acp`
+//! subcommand or its flags with a usage error, or answers `initialize` with
+//! "method not found") does the adapter drop to the CLI's turn-shaped
+//! `stream-json` mode (see [`stream`]). Every other ACP failure (a spawn
+//! error, sign-in, quota, a timeout, a session the agent cannot load) is
+//! returned with the agent's own words. The fallback cannot raise approvals,
+//! so it runs an explicit conservative mode, reports
+//! [`HarnessError::Unsupported`] if a decision is requested, and shows a
+//! notice naming what is missing.
 //!
 //! # Detection
 //!
@@ -48,7 +53,9 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use rein_protocol::{HarnessKind, RuntimeMode};
 
-use crate::acp::{AcpClient, AcpClientConfig, AcpSessionPolicy, StartedAcpSession, map_acp_error};
+use crate::acp::{
+    AcpClient, AcpClientConfig, AcpSessionPolicy, HandshakeError, StartedAcpSession, map_acp_error,
+};
 use crate::{Harness, HarnessError, HarnessInstall, HarnessSession, SessionSpec, detect_limit};
 
 mod stream;
@@ -107,19 +114,44 @@ impl AntigravityHarness {
     }
 }
 
+/// What starting the ACP transport came to.
+enum AcpStart {
+    /// The session is open.
+    Started(StartedAcpSession),
+    /// This `agy` does not speak ACP as rein launches it (see
+    /// [`HandshakeError::Unavailable`]); the error says what it printed.
+    Unavailable(HarnessError),
+}
+
 impl AntigravityHarness {
+    /// Starts the ACP transport over `client`.
+    ///
+    /// Every failure except "ACP is not there" is returned as is, with the
+    /// agent's own words: a spawn failure, a sign-in or quota error, a timeout
+    /// or a stored session the agent cannot load would fail the stream-json
+    /// fallback the same way, only later and with less detail.
     async fn acp_session(
         &self,
+        client: AcpClient,
         install: &HarnessInstall,
         spec: &SessionSpec,
-    ) -> Result<StartedAcpSession, HarnessError> {
-        let client = AcpClient::spawn(acp_config(install, &spec.workspace, &spec.env_overrides))
-            .map_err(|error| map_acp_error(error, HarnessKind::Antigravity))?;
-        match crate::acp::session_start(&client, spec, antigravity_policy(), &spec.workspace).await
-        {
+    ) -> Result<AcpStart, HarnessError> {
+        let policy = antigravity_policy();
+        match crate::acp::handshake(&client, &policy).await {
+            Ok(()) => {}
+            Err(HandshakeError::Unavailable(error)) => {
+                client.kill();
+                return Ok(AcpStart::Unavailable(error));
+            }
+            Err(HandshakeError::Failed(error)) => {
+                client.kill();
+                return Err(error);
+            }
+        }
+        match crate::acp::session_start(&client, spec, policy, &spec.workspace).await {
             Ok(mut session) => {
                 session.enable_prompt_steering(&install.version);
-                Ok(session)
+                Ok(AcpStart::Started(session))
             }
             Err(error) => {
                 client.kill();
@@ -127,6 +159,23 @@ impl AntigravityHarness {
             }
         }
     }
+}
+
+/// The notice a stream-json fallback session shows first, naming what the
+/// person loses.
+fn fallback_notice(install: &HarnessInstall, spec: &SessionSpec) -> String {
+    let mode = stream_mode(spec);
+    let edits = if mode == "plan" {
+        " This thread asks for approvals, so it runs in plan mode and Antigravity cannot change files."
+    } else {
+        ""
+    };
+    format!(
+        "This agy ({}) cannot run Antigravity's ACP mode, so rein uses its limited stream mode: \
+         no approval requests, and model or mode changes wait for the next session.{edits} \
+         Update agy to get them back.",
+        install.version
+    )
 }
 
 /// Kills the probe's agent when the probe ends for any reason (finished,
@@ -249,25 +298,33 @@ impl Harness for AntigravityHarness {
         }
 
         let transport = transport_preference(&spec);
+        let mut notice = None;
         if transport != TransportPreference::StreamJson {
-            match self.acp_session(&install, &spec).await {
-                Ok(session) => return Ok(session.into_session()),
-                // An explicit mode/model failure is a caller error, not a
-                // transport failure: the fallback would fail the same way.
-                Err(error @ HarnessError::Unsupported { .. }) => return Err(error),
-                Err(error) if transport == TransportPreference::Acp => return Err(error),
-                Err(error) => {
+            // A spawn failure is returned: stream-json runs the same binary.
+            let client =
+                AcpClient::spawn(acp_config(&install, &spec.workspace, &spec.env_overrides))
+                    .map_err(|error| map_acp_error(error, HarnessKind::Antigravity))?;
+            match self.acp_session(client, &install, &spec).await? {
+                AcpStart::Started(session) => return Ok(session.into_session()),
+                AcpStart::Unavailable(error) if transport == TransportPreference::Acp => {
+                    return Err(error);
+                }
+                AcpStart::Unavailable(error) => {
                     tracing::warn!(
                         target: "rein_harness::antigravity",
                         %error,
-                        "agy ACP transport failed; falling back to stream-json"
+                        "this agy has no ACP mode; falling back to stream-json"
                     );
+                    notice = Some(fallback_notice(&install, &spec));
                 }
             }
         }
 
         let mode = stream_mode(&spec);
-        let session = stream::spawn(&install, &spec, &mode)?;
+        let mut session = stream::spawn(&install, &spec, &mode)?;
+        if let Some(notice) = notice {
+            session.announce_fallback(notice);
+        }
         Ok(Box::new(session))
     }
 }
@@ -294,6 +351,9 @@ fn antigravity_policy() -> AcpSessionPolicy {
         // Its `models`/`modes` objects are the complete account catalogue;
         // Antigravity advertises `configOptions` alongside them.
         config_options_first: false,
+        // agy 1.5 ends a turn that died mid-way (a network drop, a 502, a
+        // quota error) with a plain `end_turn` and no reply.
+        empty_reply_failure: Some("Antigravity ended the turn without a reply"),
     }
 }
 
@@ -838,6 +898,319 @@ mod tests {
 
         agent.await.expect("agent");
         session.shutdown().await.expect("shutdown");
+    }
+
+    /// Runs one prompt against an agent that answers it with `frames` (raw
+    /// stdout lines, written after the prompt arrives) and then `stopReason`,
+    /// and returns every event up to the turn's completion.
+    async fn run_turn(text: &str, frames: Vec<String>, stop_reason: &str) -> Vec<HarnessEvent> {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let (client, mut reader, mut writer) = acp_pair(workspace.path());
+        let stop_reason = stop_reason.to_owned();
+        let agent = tokio::spawn(async move {
+            handshake(&mut reader, &mut writer).await;
+            let prompt = next_frame(&mut reader).await;
+            assert_eq!(prompt["method"], "session/prompt");
+            for frame in frames {
+                writer.write_all(frame.as_bytes()).await.expect("write");
+                writer.write_all(b"\n").await.expect("write");
+            }
+            send_frame(
+                &mut writer,
+                json!({"jsonrpc": "2.0", "id": prompt["id"], "result": {"stopReason": stop_reason}}),
+            )
+            .await;
+            // Keep stdout open until the test is done reading.
+            let mut rest = String::new();
+            let _ = reader.read_line(&mut rest).await;
+        });
+        let mut session = crate::acp::session_start(
+            &client,
+            &acp_spec(workspace.path()),
+            antigravity_policy(),
+            workspace.path(),
+        )
+        .await
+        .expect("start session")
+        .into_session();
+        let mut events = session.events();
+        session
+            .send(UserInput {
+                text: text.into(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("send");
+        let mut seen = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = events.next().await {
+                let done = matches!(event, HarnessEvent::TurnCompleted { .. });
+                seen.push(event);
+                if done {
+                    return;
+                }
+            }
+            panic!("the event stream ended before the turn completed: {seen:?}");
+        })
+        .await
+        .expect("the turn completes");
+        if seen.iter().any(|event| {
+            matches!(
+                event,
+                HarnessEvent::TurnCompleted {
+                    status: TurnStatus::Failed,
+                    ..
+                }
+            )
+        }) {
+            assert!(session.last_turn().is_some_and(|turn| turn.is_error));
+            assert_eq!(session.agent_state(), AgentState::Error);
+        }
+        let _ = session.shutdown().await;
+        agent.abort();
+        seen
+    }
+
+    fn chunk(text: &str) -> String {
+        json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "s-1",
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}
+        }})
+        .to_string()
+    }
+
+    fn status_of(events: &[HarnessEvent]) -> TurnStatus {
+        events
+            .iter()
+            .find_map(|event| match event {
+                HarnessEvent::TurnCompleted { status, .. } => Some(*status),
+                _ => None,
+            })
+            .expect("a completion")
+    }
+
+    fn errors_of(events: &[HarnessEvent]) -> Vec<(String, bool)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                HarnessEvent::Error { message, retryable } => Some((message.clone(), *retryable)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// agy 1.5 ends a turn that died on a network drop or a 502 with a plain
+    /// `end_turn` and nothing else. That is a retryable failure with a clear
+    /// message, not a "completed" turn with an empty reply.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_end_turn_without_a_reply_fails_retryably() {
+        let events = run_turn("fix the bug", Vec::new(), "end_turn").await;
+        assert_eq!(status_of(&events), TurnStatus::Failed, "{events:?}");
+        assert_eq!(
+            errors_of(&events),
+            vec![(
+                "Antigravity ended the turn without a reply".to_owned(),
+                true
+            )]
+        );
+        let error = events
+            .iter()
+            .position(|event| matches!(event, HarnessEvent::Error { .. }))
+            .expect("an error");
+        let completed = events
+            .iter()
+            .position(|event| matches!(event, HarnessEvent::TurnCompleted { .. }))
+            .expect("a completion");
+        assert!(
+            error < completed,
+            "the error row lands before the turn ends"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_end_turn_with_a_reply_still_completes() {
+        let events = run_turn("hello", vec![chunk("Hi there.")], "end_turn").await;
+        assert_eq!(status_of(&events), TurnStatus::Completed, "{events:?}");
+        assert!(errors_of(&events).is_empty(), "{events:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_whitespace_only_reply_is_no_reply() {
+        let events = run_turn("hello", vec![chunk("\n  ")], "end_turn").await;
+        assert_eq!(status_of(&events), TurnStatus::Failed, "{events:?}");
+    }
+
+    /// A slash command can finish without a word; it is not a failure.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_silent_slash_command_completes() {
+        let events = run_turn("/compact", Vec::new(), "end_turn").await;
+        assert_eq!(status_of(&events), TurnStatus::Completed, "{events:?}");
+        assert!(errors_of(&events).is_empty(), "{events:?}");
+    }
+
+    /// A stray log line on agy's stdout is skipped: the turn that follows it
+    /// completes with no failure row.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stray_stdout_line_is_not_a_failure() {
+        let events = run_turn(
+            "hello",
+            vec![
+                "agy: warming up the model cache".into(),
+                "{\"note\": \"not a frame\"}".into(),
+                chunk("Done."),
+            ],
+            "end_turn",
+        )
+        .await;
+        assert_eq!(status_of(&events), TurnStatus::Completed, "{events:?}");
+        assert!(errors_of(&events).is_empty(), "{events:?}");
+    }
+
+    /// Only a long unbroken run of lines that are not ACP is a failure, and it
+    /// is one row that never repeats the agent's output.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_long_run_of_broken_output_raises_one_failure() {
+        let mut frames: Vec<String> = (0..200).map(|n| format!("garbage line {n}")).collect();
+        frames.push(chunk("Done."));
+        let events = run_turn("hello", frames, "end_turn").await;
+        let errors = errors_of(&events);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].0.starts_with("unparseable ACP output"),
+            "{errors:?}"
+        );
+        assert!(
+            !errors[0].0.contains("garbage"),
+            "the line itself is never repeated"
+        );
+    }
+
+    /// A fake `agy` that logs each launch's first argument beside itself.
+    #[cfg(unix)]
+    fn fake_agy(dir: &Path, acp_branch: &str) -> HarnessInstall {
+        let path = dir.join("agy");
+        let calls = dir.join("calls");
+        crate::test_scripts::write_script(
+            &path,
+            &format!(
+                "#!/bin/sh\necho \"$1\" >> '{calls}'\nif [ \"$1\" = acp ]; then\n{acp_branch}\nfi\n\
+                 # stream-json: wait for the prompt that never comes\ncat > /dev/null\n",
+                calls = calls.display()
+            ),
+        );
+        HarnessInstall {
+            path,
+            version: "1.5.20".into(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn launches(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// A signed-out agy answers `initialize` with an error. Auto must show
+    /// that error, not hide it behind a weaker stream-json session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_returns_a_real_acp_failure_instead_of_falling_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let install = fake_agy(
+            dir.path(),
+            r#"read line
+printf '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Authentication required: run agy login"}}\n'
+sleep 30
+exit 0"#,
+        );
+        let harness = AntigravityHarness::with_install(install);
+        let error = match harness.start_session(acp_spec(workspace.path())).await {
+            Ok(_) => panic!("a failed ACP start must not open a fallback session"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("Authentication required"),
+            "the agent's own words: {error}"
+        );
+        assert_eq!(
+            launches(dir.path()),
+            vec!["acp"],
+            "stream-json never launched"
+        );
+    }
+
+    /// An agy without ACP still runs, on the reduced transport, and says so
+    /// first: a notice, then the controls it has.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_falls_back_with_a_notice_only_when_agy_has_no_acp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let install = fake_agy(
+            dir.path(),
+            "echo \"error: unrecognized subcommand 'acp'\" >&2\necho 'Usage: agy [OPTIONS] [PROMPT]' >&2\nexit 2",
+        );
+        let harness = AntigravityHarness::with_install(install);
+        let mut session = harness
+            .start_session(acp_spec(workspace.path()))
+            .await
+            .expect("the fallback session starts");
+        let mut events = session.events();
+        let first = tokio::time::timeout(Duration::from_secs(5), events.next())
+            .await
+            .expect("the notice is first")
+            .expect("an event");
+        match first {
+            HarnessEvent::Notice { message } => {
+                assert!(message.contains("limited stream mode"), "{message}");
+                assert!(
+                    message.contains("plan mode"),
+                    "an approval thread is told: {message}"
+                );
+            }
+            other => panic!("expected the fallback notice, got {other:?}"),
+        }
+        let second = tokio::time::timeout(Duration::from_secs(5), events.next())
+            .await
+            .expect("then the controls")
+            .expect("an event");
+        assert!(
+            matches!(second, HarnessEvent::ControlsChanged),
+            "{second:?}"
+        );
+        assert_eq!(launches(dir.path()).len(), 2, "ACP, then stream-json");
+        session.shutdown().await.expect("shutdown");
+    }
+
+    /// With the transport forced to ACP, even a missing ACP is an error.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_forced_acp_transport_never_falls_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let install = fake_agy(
+            dir.path(),
+            "echo \"error: unrecognized subcommand 'acp'\" >&2\nexit 2",
+        );
+        let mut spec = acp_spec(workspace.path());
+        spec.env_overrides
+            .insert(ENV_AGY_TRANSPORT.to_owned(), "acp".into());
+        let error = match AntigravityHarness::with_install(install)
+            .start_session(spec)
+            .await
+        {
+            Ok(_) => panic!("a forced ACP transport must not fall back"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("unrecognized subcommand"),
+            "{error}"
+        );
+        assert_eq!(launches(dir.path()), vec!["acp"]);
     }
 
     #[test]
