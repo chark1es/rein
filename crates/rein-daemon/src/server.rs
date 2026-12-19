@@ -1423,6 +1423,47 @@ pub enum Outbound {
     Text(String),
     /// A framed binary message (PTY output, snapshot, blob chunk or ack).
     Binary(Vec<u8>),
+    /// A preview tunnel's ack, built when the writer sends it (ADR-205).
+    TunnelAck(Arc<TunnelAck>),
+}
+
+/// A preview tunnel's ack of client bytes its server took (ADR-205).
+///
+/// The writer reads the running total when it builds the frame, so however
+/// many bursts end while the writer is busy, a tunnel has at most one ack
+/// waiting on the main queue, and it carries the latest total.
+#[derive(Debug)]
+pub struct TunnelAck {
+    stream_id: u32,
+    total: AtomicU64,
+    /// An ack for this tunnel waits in the main queue.
+    queued: AtomicBool,
+}
+
+impl TunnelAck {
+    pub(crate) fn new(stream_id: u32) -> Arc<Self> {
+        Arc::new(Self {
+            stream_id,
+            total: AtomicU64::new(0),
+            queued: AtomicBool::new(false),
+        })
+    }
+
+    /// Records `total`. True when no ack is waiting, so the caller queues one.
+    pub(crate) fn offer(&self, total: u64) -> bool {
+        self.total.fetch_max(total, Ordering::SeqCst);
+        !self.queued.swap(true, Ordering::SeqCst)
+    }
+
+    /// The frame, with the latest total. An offer after this queues another.
+    pub(crate) fn frame(&self) -> Vec<u8> {
+        // Cleared before the total is read: an offer in between either sees
+        // the flag clear and queues a frame (at worst a duplicate total, which
+        // the client ignores), or its total is the one read here.
+        self.queued.store(false, Ordering::SeqCst);
+        let total = self.total.load(Ordering::SeqCst);
+        BinaryFrame::new(BinaryKind::TunnelAck, self.stream_id, total).encode()
+    }
 }
 
 struct Connection {
@@ -1906,6 +1947,7 @@ where
 {
     let (sink, mut stream) = socket.split();
     let (tx, rx) = mpsc::channel::<Outbound>(OUTBOUND_CAPACITY);
+    let (tunnel_tx, tunnel_rx) = mpsc::channel::<Outbound>(TUNNEL_QUEUE_CAPACITY);
     let overflowed = Arc::new(AtomicBool::new(false));
     let notify = Arc::new(Notify::new());
     let last_seq = Arc::new(AtomicU64::new(0));
@@ -1915,6 +1957,7 @@ where
     let writer = tokio::spawn(writer_loop(
         sink,
         rx,
+        tunnel_rx,
         Arc::clone(&overflowed),
         Arc::clone(&notify),
         Arc::clone(&last_seq),
@@ -1943,7 +1986,10 @@ where
         replay_gate: Arc::new(tokio::sync::RwLock::new(())),
         thread_watch: Arc::default(),
         setup_client,
-        local_servers: Arc::new(crate::local_servers::ConnectionServers::new(tx.clone())),
+        local_servers: Arc::new(crate::local_servers::ConnectionServers::with_tunnel_queue(
+            tx.clone(),
+            tunnel_tx,
+        )),
         browser_connection: state_browser_connection,
         devices: Arc::new(crate::devices::ConnectionDevices::new(tx.clone())),
     };
@@ -3773,9 +3819,73 @@ impl ReplayLimits {
     };
 }
 
+/// Main-queue frames the writer sends for each preview tunnel frame while
+/// both have frames waiting (ADR-205): thread events, terminal output and
+/// replies go first, and page bytes still move during a busy turn.
+const MAIN_FRAMES_PER_TUNNEL_FRAME: u32 = 4;
+
+/// Preview tunnel frames one connection may have waiting for its writer
+/// (ADR-205). Tunnel pumps wait on this budget, never on the main queue, so
+/// page bytes can neither delay a thread's events by more than a few frames
+/// nor fill the queue the journal forwarder overflows on.
+pub const TUNNEL_QUEUE_CAPACITY: usize = 32;
+
+/// Sends one queued message. `Err` means the client stopped reading.
+async fn write_outbound<S>(
+    sink: &mut futures::stream::SplitSink<S, Message>,
+    message: Outbound,
+    chunked: bool,
+) -> Result<(), ()>
+where
+    S: Sink<Message> + Unpin + Send + 'static,
+{
+    match message {
+        Outbound::Text(text) => {
+            // A paired transport closes on a frame over its limit. Split only
+            // there; the plain loopback path keeps delivering its listings and
+            // reads whole.
+            let frames = if chunked {
+                chunked_frames(&text, WIRE_CHUNK_BYTES)
+            } else {
+                vec![text]
+            };
+            for frame in frames {
+                let sent =
+                    tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Text(frame.into())))
+                        .await;
+                if sent.is_err() {
+                    return Err(());
+                }
+            }
+            Ok(())
+        }
+        Outbound::Binary(bytes) => {
+            tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Binary(bytes.into())))
+                .await
+                .map(|_| ())
+                .map_err(|_| ())
+        }
+        Outbound::TunnelAck(ack) => tokio::time::timeout(
+            WRITE_TIMEOUT,
+            sink.send(Message::Binary(ack.frame().into())),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|_| ()),
+    }
+}
+
+/// Which queue a message came from.
+enum Source {
+    Main(Option<Outbound>),
+    Tunnel(Option<Outbound>),
+    Overflowed,
+}
+
 async fn writer_loop<S>(
     mut sink: futures::stream::SplitSink<S, Message>,
     mut rx: mpsc::Receiver<Outbound>,
+    mut tunnel: mpsc::Receiver<Outbound>,
     overflowed: Arc<AtomicBool>,
     notify: Arc<Notify>,
     last_seq: Arc<AtomicU64>,
@@ -3783,53 +3893,70 @@ async fn writer_loop<S>(
 ) where
     S: Sink<Message> + Unpin + Send + 'static,
 {
-    'writer: loop {
-        tokio::select! {
-            biased;
-            _ = notify.notified(), if overflowed.load(Ordering::Relaxed) => {
+    let mut tunnel_open = true;
+    // Main frames sent since the last tunnel frame, while tunnel frames wait.
+    let mut main_streak: u32 = 0;
+    loop {
+        // A tunnel frame that has waited behind enough main frames goes now.
+        let turn = if tunnel_open && main_streak >= MAIN_FRAMES_PER_TUNNEL_FRAME {
+            match tunnel.try_recv() {
+                Ok(message) => Some(Source::Tunnel(Some(message))),
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    main_streak = 0;
+                    None
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => Some(Source::Tunnel(None)),
+            }
+        } else {
+            None
+        };
+        let source = match turn {
+            Some(source) => source,
+            None => tokio::select! {
+                biased;
+                _ = notify.notified(), if overflowed.load(Ordering::Relaxed) => Source::Overflowed,
+                message = rx.recv() => Source::Main(message),
+                message = tunnel.recv(), if tunnel_open => Source::Tunnel(message),
+            },
+        };
+        let message = match source {
+            Source::Overflowed => {
                 let hint = resume_hint(last_seq.load(Ordering::Relaxed));
                 for frame in chunked_frames(&hint, WIRE_CHUNK_BYTES) {
-                    let _ = tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Text(frame.into()))).await;
+                    let _ =
+                        tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Text(frame.into())))
+                            .await;
                 }
                 break;
             }
-            message = rx.recv() => {
-                let Some(message) = message else { break; };
-                match message {
-                    Outbound::Text(text) => {
-                        // A paired transport closes on a frame over its limit.
-                        // Split only there; the plain loopback path keeps
-                        // delivering its listings and reads whole.
-                        let frames = if chunked {
-                            chunked_frames(&text, WIRE_CHUNK_BYTES)
-                        } else {
-                            vec![text]
-                        };
-                        for frame in frames {
-                            let sent = tokio::time::timeout(
-                                WRITE_TIMEOUT,
-                                sink.send(Message::Text(frame.into())),
-                            )
-                            .await;
-                            if sent.is_err() {
-                                tracing::warn!("client write timed out; closing the connection");
-                                break 'writer;
-                            }
-                        }
-                    }
-                    Outbound::Binary(bytes) => {
-                        let sent = tokio::time::timeout(
-                            WRITE_TIMEOUT,
-                            sink.send(Message::Binary(bytes.into())),
-                        )
-                        .await;
-                        if sent.is_err() {
-                            tracing::warn!("client write timed out; closing the connection");
-                            break;
-                        }
+            Source::Main(None) => {
+                // The connection is ending: what the tunnel queue already holds still
+                // goes, then nothing more.
+                while let Ok(message) = tunnel.try_recv() {
+                    if write_outbound(&mut sink, message, chunked).await.is_err() {
+                        break;
                     }
                 }
+                break;
             }
+            Source::Main(Some(message)) => {
+                if !tunnel.is_empty() {
+                    main_streak = main_streak.saturating_add(1);
+                }
+                message
+            }
+            Source::Tunnel(None) => {
+                tunnel_open = false;
+                continue;
+            }
+            Source::Tunnel(Some(message)) => {
+                main_streak = 0;
+                message
+            }
+        };
+        if write_outbound(&mut sink, message, chunked).await.is_err() {
+            tracing::warn!("client write timed out; closing the connection");
+            break;
         }
     }
     let _ = sink.send(Message::Close(None)).await;
@@ -4560,6 +4687,100 @@ mod tests {
         }
     }
 
+    /// A sink that records what the writer sends, in order.
+    #[derive(Clone, Default)]
+    struct RecordingSink {
+        sent: Arc<std::sync::Mutex<Vec<Message>>>,
+    }
+
+    impl Sink<Message> for RecordingSink {
+        type Error = std::io::Error;
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: std::pin::Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            self.sent.lock().expect("sent").push(item);
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl futures::Stream for RecordingSink {
+        type Item = Result<Message, std::io::Error>;
+
+        fn poll_next(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            std::task::Poll::Ready(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_writer_sends_main_frames_first_and_lets_one_tunnel_frame_by_per_four() {
+        let recording = RecordingSink::default();
+        let (sink, _stream) = futures::StreamExt::split(recording.clone());
+        let (tx, rx) = mpsc::channel(64);
+        let (tunnel_tx, tunnel_rx) = mpsc::channel(TUNNEL_QUEUE_CAPACITY);
+        for index in 0..10 {
+            tx.send(Outbound::Text(format!("m{index}")))
+                .await
+                .expect("main");
+        }
+        for index in 0..4u8 {
+            tunnel_tx
+                .send(Outbound::Binary(vec![index]))
+                .await
+                .expect("tunnel queue");
+        }
+        drop((tx, tunnel_tx));
+        writer_loop(
+            sink,
+            rx,
+            tunnel_rx,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Notify::new()),
+            Arc::new(AtomicU64::new(0)),
+            false,
+        )
+        .await;
+        let order: Vec<String> = recording
+            .sent
+            .lock()
+            .expect("sent")
+            .iter()
+            .filter_map(|message| match message {
+                Message::Text(text) => Some(text.as_str().to_owned()),
+                Message::Binary(bytes) => Some(format!("t{}", bytes[0])),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "m0", "m1", "m2", "m3", "t0", "m4", "m5", "m6", "m7", "t1", "m8", "m9", "t2", "t3"
+            ]
+        );
+    }
+
     /// One machine's snapshot at connect's caps: a 160-credential proxy pool
     /// with four windows each (the round-six review's reproduction).
     fn pool_report(pool: u32) -> rein_protocol::AccountLimitsReport {
@@ -4688,6 +4909,7 @@ mod tests {
         let writer = tokio::spawn(writer_loop(
             sink,
             rx,
+            mpsc::channel(1).1,
             Arc::new(AtomicBool::new(false)),
             Arc::new(Notify::new()),
             Arc::new(AtomicU64::new(0)),
@@ -4948,7 +5170,7 @@ mod tests {
                             return id;
                         }
                     }
-                    Some(Outbound::Binary(_)) => {}
+                    Some(Outbound::Binary(_) | Outbound::TunnelAck(_)) => {}
                     None => panic!("the connection closed"),
                 }
             }
@@ -5785,7 +6007,7 @@ mod tests {
                         seqs.push(seq);
                     }
                 }
-                Outbound::Binary(_) => {}
+                Outbound::Binary(_) | Outbound::TunnelAck(_) => {}
             }
         }
         assert_eq!(seqs, ((base + 1)..=base + 30).collect::<Vec<_>>());

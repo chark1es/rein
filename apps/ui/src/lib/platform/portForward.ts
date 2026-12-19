@@ -8,8 +8,11 @@
  * app have no shell, so they have no bridge.
  *
  * Events arrive through `forward_next`, a long poll answered with raw bytes:
- * per event a kind byte (1 opened, 2 data, 3 eof, 4 closed), the connection
- * id and the payload length as little-endian u32s, then the payload.
+ * per event a kind byte (1 opened, 2 data, 3 eof, 4 closed, 5 the listener
+ * was lost), the connection id and the payload length as little-endian u32s,
+ * then the payload. A shell whose IPC carries only JSON (Android) says `text`
+ * when it listens; then bodies go both ways as base64 text rather than arrays
+ * of numbers (ADR-205).
  */
 
 import { tauriInternals } from "./tauri";
@@ -18,11 +21,27 @@ export type ForwardEvent =
   | { kind: "opened"; conn: number }
   | { kind: "data"; conn: number; bytes: Uint8Array }
   | { kind: "eof"; conn: number }
-  | { kind: "closed"; conn: number; message: string | null };
+  | { kind: "closed"; conn: number; message: string | null }
+  /** The shell's listener is gone (the OS reclaimed it): nothing more is accepted. */
+  | { kind: "lost"; message: string | null };
+
+/** A forward the shell started. */
+export type Listening = {
+  forward: number;
+  port: number;
+  /**
+   * Nothing on this device serves `port` on IPv6 either, so `localhost`
+   * reaches only the forward there. Older shells leave it out.
+   */
+  localhost?: boolean;
+  /** The shell's IPC carries only JSON; bodies go as base64. */
+  text?: boolean;
+};
 
 /** What the view needs from a shell to forward a port. */
 export interface ForwardBridge {
-  listen(): Promise<{ forward: number; port: number }>;
+  /** Listens on `prefer` when nothing here serves it, else on a free port. */
+  listen(prefer?: number): Promise<Listening>;
   /** The next events; empty after a quiet wait. Rejects once the forward stopped. */
   next(forward: number): Promise<ForwardEvent[]>;
   write(forward: number, conn: number, bytes: Uint8Array): Promise<void>;
@@ -32,16 +51,37 @@ export interface ForwardBridge {
   stop(forward: number): Promise<void>;
 }
 
-const KINDS = { 1: "opened", 2: "data", 3: "eof", 4: "closed" } as const;
+const KINDS = { 1: "opened", 2: "data", 3: "eof", 4: "closed", 5: "lost" } as const;
+
+/** Standard base64 of `bytes`, in pieces small enough for `fromCharCode`. */
+export function toBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  }
+  return btoa(binary);
+}
+
+/** The bytes of standard base64 text. */
+export function fromBase64(text: string): Uint8Array {
+  const binary = atob(text);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  return bytes;
+}
 
 /** Reads a `forward_next` answer; a malformed tail is dropped. */
-export function decodeForwardEvents(input: ArrayBuffer | Uint8Array | number[]): ForwardEvent[] {
+export function decodeForwardEvents(
+  input: ArrayBuffer | Uint8Array | number[] | string,
+): ForwardEvent[] {
   const bytes =
-    input instanceof Uint8Array
-      ? input
-      : Array.isArray(input)
-        ? Uint8Array.from(input)
-        : new Uint8Array(input);
+    typeof input === "string"
+      ? fromBase64(input)
+      : input instanceof Uint8Array
+        ? input
+        : Array.isArray(input)
+          ? Uint8Array.from(input)
+          : new Uint8Array(input);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const events: ForwardEvent[] = [];
   let offset = 0;
@@ -70,6 +110,12 @@ export function decodeForwardEvents(input: ArrayBuffer | Uint8Array | number[]):
           message: payload.length > 0 ? new TextDecoder().decode(payload) : null,
         });
         break;
+      case "lost":
+        events.push({
+          kind,
+          message: payload.length > 0 ? new TextDecoder().decode(payload) : null,
+        });
+        break;
     }
   }
   return events;
@@ -77,7 +123,7 @@ export function decodeForwardEvents(input: ArrayBuffer | Uint8Array | number[]):
 
 type RawInvoke = <T>(
   command: string,
-  args?: Record<string, unknown> | Uint8Array,
+  args?: Record<string, unknown> | Uint8Array | string,
   options?: { headers?: Record<string, string> },
 ) => Promise<T>;
 
@@ -112,22 +158,33 @@ export function shellForwardBridge(): ForwardBridge | null {
   const shell = tauriInternals();
   if (!shell) return null;
   const invoke = shell.invoke.bind(shell) as unknown as RawInvoke;
+  /** Forwards whose shell carries only JSON. */
+  const text = new Set<number>();
   return {
-    listen: async () => {
+    listen: async (prefer) => {
       await resetShellForwards();
-      return invoke<{ forward: number; port: number }>("forward_listen");
+      // An older shell ignores `prefer` and listens on a free port.
+      const listening = await invoke<Listening>("forward_listen", { prefer: prefer ?? null });
+      if (listening.text) text.add(listening.forward);
+      return listening;
     },
     next: async (forward) =>
       decodeForwardEvents(
-        await invoke<ArrayBuffer | Uint8Array | number[]>("forward_next", { forward }),
+        await invoke<ArrayBuffer | Uint8Array | number[] | string>(
+          "forward_next",
+          text.has(forward) ? { forward, text: true } : { forward },
+        ),
       ),
     write: (forward, conn, bytes) =>
-      invoke<void>("forward_write", bytes, {
+      invoke<void>("forward_write", text.has(forward) ? toBase64(bytes) : bytes, {
         headers: { "x-forward": String(forward), "x-conn": String(conn) },
       }),
     credit: (forward, conn, total) => invoke<void>("forward_credit", { forward, conn, total }),
     eof: (forward, conn) => invoke<void>("forward_eof", { forward, conn }),
     close: (forward, conn) => invoke<void>("forward_close", { forward, conn }),
-    stop: (forward) => invoke<void>("forward_stop", { forward }),
+    stop: (forward) => {
+      text.delete(forward);
+      return invoke<void>("forward_stop", { forward });
+    },
   };
 }

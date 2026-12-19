@@ -140,8 +140,39 @@ fn carry_over_login_item(app: &tauri::AppHandle) {
     }
 }
 
+/// Raises this process's soft limit on open files to its hard limit (capped)
+/// at startup (ADR-205). A macOS app starts with 256, and each forwarded
+/// connection holds a descriptor; a page with many sockets would otherwise
+/// run the forward out of them.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn raise_open_file_limit() {
+    /// Enough for every forward's connections with room to spare, and under
+    /// macOS's `OPEN_MAX` for `setrlimit`.
+    const WANT: libc::rlim_t = 10_240;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid, writable `rlimit` for the call.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return;
+    }
+    let target = WANT.min(limit.rlim_max);
+    if limit.rlim_cur >= target {
+        return;
+    }
+    limit.rlim_cur = target;
+    // SAFETY: `limit` is a valid `rlimit` whose soft limit is within its hard one.
+    let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+}
+
+/// Elsewhere the limit is already high (Windows) or the OS's to set (phones).
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn raise_open_file_limit() {}
+
 /// Build and run the desktop shell.
 pub fn run() {
+    raise_open_file_limit();
     let mut context = tauri::generate_context!();
     // The updater plugin reads its Windows install mode once, when it is
     // built: an NSIS install updates silently, an MSI one passively (ADR-095).

@@ -15,6 +15,12 @@
  * A thread is unwatched shortly after its last user lets go, so the computer
  * stops scanning once nothing needs the list. A reconnect watches every held
  * thread again, and a stopped client forgets its watches.
+ *
+ * While the app's window is hidden, every watch is sent again as a
+ * `background` one: the computer keeps those lists at a slow pace instead of
+ * every couple of seconds. Showing the window watches them again in the
+ * foreground, which also scans at once, so the list shown is current
+ * (ADR-205).
  */
 
 import { useEffect, useSyncExternalStore } from "react";
@@ -96,13 +102,20 @@ function applyView(client: ReinClient, view: LocalServersView): void {
   for (const holder of [...entry.holders]) holder(view);
 }
 
+/** Whether nobody can see the app (its window is hidden or minimized). */
+function hidden(): boolean {
+  return typeof document !== "undefined" && document.visibilityState === "hidden";
+}
+
 async function watch(client: ReinClient, threadId: string, entry: ThreadWatch): Promise<void> {
   const mine = ++entry.generation;
   if (stateOf(client, threadId).status !== "ready") set(client, threadId, LOADING);
   try {
     const answer = (await client.request({
       type: "local_servers",
-      request: { type: "watch", thread_id: threadId },
+      request: hidden()
+        ? { type: "watch", thread_id: threadId, background: true }
+        : { type: "watch", thread_id: threadId },
     })) as ResponseBody;
     if (watching.get(client)?.threads.get(threadId) !== entry || mine !== entry.generation) return;
     if (answer.type !== "local_servers") return;
@@ -126,6 +139,14 @@ function hook(): void {
   hooked = true;
   // Every frame names the client it arrived on (`lib/client/frames.ts`).
   onLocalServersFrame((view, source) => applyView(source as ReinClient, view));
+  // Hidden or shown again: every held watch changes pace.
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      for (const [client, entry] of watching) {
+        for (const [threadId, thread] of entry.threads) void watch(client, threadId, thread);
+      }
+    });
+  }
 }
 
 function forget(client: ReinClient): void {

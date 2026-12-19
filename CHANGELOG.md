@@ -90,6 +90,18 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Previews no longer drop the connection, keep their localhost address, and WSL pages reach the
+  right server.** A page loading through the preview tunnel now waits behind thread events instead
+  of in front of them, and several pages loading at once no longer drop the connection (which
+  reloaded every preview). A forwarded page opens at `localhost` on the server's own port when
+  nothing on this device uses it, and keeps the same port while the app stays open, so its
+  cookies, storage and OAuth callbacks keep working. A WSL distro's dev servers go through the
+  tunnel, so a Windows server on the same port no longer answers in their place. A forward recovers
+  when the phone or the OS takes its listener away, the phone moves page bytes as base64 instead of
+  long number lists, and the scanner slows to every 30 s while the app's window is hidden. On Linux,
+  another user's process can no longer reach a forwarded server, and an agent browser tab that
+  finished opening after its call timed out now closes (ADR-205).
+
 - **Saving a memory no longer fails with "database is locked" right after another save was
   refused.** A memory write that was turned down after it had started writing (for example
   because its reason contained a credential) let go of the database a moment late, and a write
