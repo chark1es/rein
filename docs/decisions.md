@@ -15056,6 +15056,68 @@ non-dumpable process can outlive the third start after a crash; it is never sign
 readable marker. A pid can be reused between reading its start time and signalling it; the
 window is a few microseconds and the start time is read again just before the signal.
 
+## ADR-204: Liveness never waits behind slow work; list reloads never roll back live state; a woken laptop redials fast
+
+**Status:** Accepted (2026-12-19). Extends ADR-092 (probe evidence), ADR-094 (cursor and reload),
+ADR-114 (ordering on one connection) and ADR-090/127 (relay connector). Ports t3code #44784,
+#24309, #5561, #4163, #49808, #20730, #51628 and #55415.
+
+**Problem.** Three gaps one layer above the transport.
+
+1. A connection ran its requests strictly one at a time. The app's liveness probe was an
+   ordinary `list_hosts`, so it queued behind a forge call, a search or a usage query. On an
+   idle daemon a 20 s request produced no frame: the probe timed out, the client re-dialed and
+   then dropped a healthy session, losing the slow request's answer.
+2. `list_threads` carried no journal position. A `thread_upserted` written after the daemon read
+   the list could be folded before the (often multi-fragment) reply landed, and the reply then
+   put the older summary back: a finished thread showed Working until its next event. Every
+   reload also rebuilt all ≤1,000 summary objects, so every row and identity-keyed memo redrew
+   on each reconnect of each computer.
+3. The daemon's relay link used only monotonic timers, which stop while Linux and macOS sleep.
+   After a wake the link looked connected for up to 30 s (a socket the relay had already
+   dropped, or packets from the old address on new Wi-Fi), and phones saw the computer offline.
+
+### Decision
+
+1. **`ClientRequest::Ping`, answered from the reader.** A connection's socket loop now only
+   reads. Requests go to an ordered lane (one task, a bounded queue of 64 frames) that runs them
+   one at a time in arrival order, exactly as before, so ADR-114's ordering (`watch_threads`
+   before `get_thread`) and every handler that must not be abandoned half-way are unchanged. A
+   frame of at most 128 bytes that parses as `ping`, after the lane completed the hello and when
+   the device holds `view`, is answered with `Ack` by the reader itself. Anything else, a ping
+   before the hello included, goes to the lane, which answers a ping in order. `hello.ping`
+   advertises it; the client's probe and latency check send `ping` to such a daemon and
+   `list_hosts` otherwise. Running read-only requests concurrently (the research's option (b))
+   is not done here: replies could then overtake a write that changed what they read.
+2. **`Threads { threads, head_seq }`.** The daemon reads the journal head, then the summaries.
+   Each summary is read under its record's lock, which every append holds from the change to the
+   write, so every event at or below the head is in the list. The client first folds events
+   already queued (one at or below the head folded later would put an older row back), then
+   keeps the row it holds for any thread whose `threadSeqs` entry is above the head, keeps rows
+   the list leaves out when they are that new, and drops the rest. A listed row equal by value
+   (nested `limit`, `usage`, waits and so on included) keeps the existing object, and a reload
+   that changed nothing keeps the map's identity. Background computers' lists do the same with
+   their own `threadSeqs`. `head_seq` is optional: an older daemon's list is taken as it is.
+3. **Host sleep detection in the relay link.** Every 2 s the link compares wall-clock elapsed
+   with monotonic elapsed. More than 5 s apart means the computer was suspended: it pings at once
+   and arms a 3 s deadline; any inbound frame clears it, otherwise the link ends as `Woke` and is
+   redialed with no backoff (`last_error` reads `silent`). A backoff wait that spans a suspend is
+   cut short the same way. A link that answers is never torn down, so an NTP step costs one
+   ping. The client side of waking (timer-gap probes, and the phone shell's `pausedMs` and
+   put-away mode from ADR-221) is unchanged; this is the host's half.
+
+### Consequences
+
+A slow request no longer makes a live link look dead, and the probe measures the round trip
+rather than the queue. The reader holds up to 64 frames ahead of a slow request; past that it
+stops reading and pings wait too, as all frames did before. A list reload costs one value
+comparison per row and redraws only rows that changed. An event at or below the head that is
+still in the daemon's forward queue when the reply is written can, rarely, arrive after it and
+put back a row one event older until the next upsert; closing that needs a per-row revision or a
+seq check in the fold and is left as a follow-up. Sleep detection costs one timer tick every
+2 s; on Windows, where the monotonic clock keeps counting during sleep, it stays quiet and the
+existing timers fire on wake as before.
+
 ## ADR-220: The desktop supervises its local daemon, gives it the login shell's environment, and recovers a crashed page
 
 **Status:** Accepted (2026-12-17). Extends ADR-001/ADR-019 (the bundled sidecar), ADR-099
