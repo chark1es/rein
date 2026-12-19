@@ -195,6 +195,8 @@ impl Harness for GenericAcpHarness {
             // A configured agent's empty turn is its own business: rein knows
             // nothing about how it reports failures.
             empty_reply_failure: None,
+            // A configured agent's `refusal` is a failed turn.
+            refusal_limit: None,
         };
         match crate::acp::session_start(&client, &spec, policy, &workspace).await {
             Ok(session) => Ok(session.into_session()),

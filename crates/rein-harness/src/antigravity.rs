@@ -58,6 +58,7 @@ use crate::acp::{
 };
 use crate::{Harness, HarnessError, HarnessInstall, HarnessSession, SessionSpec, detect_limit};
 
+mod outcome;
 mod stream;
 
 pub use stream::AgyStreamParser;
@@ -152,6 +153,15 @@ impl AntigravityHarness {
         match crate::acp::session_start(&client, spec, policy, &spec.workspace).await {
             Ok(mut session) => {
                 session.enable_prompt_steering(&install.version);
+                // agy ends a turn that died upstream with a plain `end_turn`;
+                // its own conversation log says what happened (ADR-213).
+                if let Some(log) = outcome::ConversationLog::locate(
+                    &spec.env_overrides,
+                    crate::account_limits::process_home(),
+                    session.session_id(),
+                ) {
+                    session.watch_turn_outcome(std::sync::Arc::new(log));
+                }
                 Ok(AcpStart::Started(Box::new(session)))
             }
             Err(error) => {
@@ -379,6 +389,8 @@ fn antigravity_policy() -> AcpSessionPolicy {
         // agy 1.5 ends a turn that died mid-way (a network drop, a 502, a
         // quota error) with a plain `end_turn` and no reply.
         empty_reply_failure: Some("Antigravity ended the turn without a reply"),
+        // agy maps only its SDK's quota-exhausted stop reason to `refusal`.
+        refusal_limit: Some(outcome::QUOTA_MESSAGE),
     }
 }
 
@@ -549,7 +561,7 @@ mod tests {
         }
     }
 
-    fn acp_pair(
+    pub(super) fn acp_pair(
         workspace: &Path,
     ) -> (
         AcpClient,
@@ -566,7 +578,7 @@ mod tests {
         (client, BufReader::new(agent_read), agent_write)
     }
 
-    fn acp_spec(workspace: &Path) -> SessionSpec {
+    pub(super) fn acp_spec(workspace: &Path) -> SessionSpec {
         SessionSpec {
             session_instructions: None,
             prompt_suggestions: None,
@@ -587,20 +599,20 @@ mod tests {
         }
     }
 
-    async fn next_frame(reader: &mut BufReader<tokio::io::DuplexStream>) -> Value {
+    pub(super) async fn next_frame(reader: &mut BufReader<tokio::io::DuplexStream>) -> Value {
         let mut line = String::new();
         reader.read_line(&mut line).await.expect("read a frame");
         serde_json::from_str(line.trim()).expect("valid json")
     }
 
-    async fn send_frame(writer: &mut tokio::io::DuplexStream, frame: Value) {
+    pub(super) async fn send_frame(writer: &mut tokio::io::DuplexStream, frame: Value) {
         let mut bytes = serde_json::to_vec(&frame).expect("encode");
         bytes.push(b'\n');
         writer.write_all(&bytes).await.expect("write");
         writer.flush().await.expect("flush");
     }
 
-    async fn handshake(
+    pub(super) async fn handshake(
         reader: &mut BufReader<tokio::io::DuplexStream>,
         writer: &mut tokio::io::DuplexStream,
     ) {
@@ -996,7 +1008,7 @@ mod tests {
         seen
     }
 
-    fn chunk(text: &str) -> String {
+    pub(super) fn chunk(text: &str) -> String {
         json!({"jsonrpc": "2.0", "method": "session/update", "params": {
             "sessionId": "s-1",
             "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}
@@ -1004,7 +1016,7 @@ mod tests {
         .to_string()
     }
 
-    fn status_of(events: &[HarnessEvent]) -> TurnStatus {
+    pub(super) fn status_of(events: &[HarnessEvent]) -> TurnStatus {
         events
             .iter()
             .find_map(|event| match event {
@@ -1014,7 +1026,7 @@ mod tests {
             .expect("a completion")
     }
 
-    fn errors_of(events: &[HarnessEvent]) -> Vec<(String, bool)> {
+    pub(super) fn errors_of(events: &[HarnessEvent]) -> Vec<(String, bool)> {
         events
             .iter()
             .filter_map(|event| match event {

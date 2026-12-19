@@ -101,6 +101,12 @@ All notable changes to rein are recorded here. The format follows
 - **A laptop is reachable again within seconds of waking.** After sleep, the computer's link to
   rein-connect could look connected for up to 30 seconds while phones saw it offline. It now checks
   the link as soon as it wakes and reconnects at once if the link does not answer.
+- **Saving a memory no longer fails with "database is locked" right after another save was
+  refused.** A memory write that was turned down after it had started writing (for example
+  because its reason contained a credential) let go of the database a moment late, and a write
+  that came straight after could fail instead of waiting. Memory writes now take the database's
+  write lock when they start, so they wait their turn, also when another program such as a backup
+  has `memory.db` open.
 - **A thread whose saved agent conversation is gone keeps working.** When Claude Code, Codex,
   Antigravity or OpenCode no longer has the conversation a thread was resuming (cleaned-up
   transcripts, a changed config folder, an agy update, a deleted session), rein continues the same
@@ -418,6 +424,13 @@ All notable changes to rein are recorded here. The format follows
   ends the real server instead of leaving it running. Long results from rein's own tools are cut
   with a note instead of being refused by Claude Code, and an agent that works for more than a day
   keeps its rein tools. See [docs/mcp.md](docs/mcp.md) (ADR-224).
+- **An Antigravity turn that failed inside agy shows as failed, with the real reason.** agy says a
+  turn finished even when it died on a network drop, a 502, a quota error or an account that needs
+  verifying, so a half-written reply looked complete. rein now reads agy's own record of the turn
+  when it ends: a quota error becomes a usage limit with its reset time (and resumes on its own), a
+  network drop or server error is a failure you can retry, and a conversation the model no longer
+  accepts continues on a fresh session with the thread's history. If agy's record can't be read,
+  rein behaves as before. See [docs/acp.md](docs/acp.md#antigravity-failures) (ADR-213).
 
 ## 2.7.0 — 2026-12-15
 
