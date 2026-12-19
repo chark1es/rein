@@ -100,7 +100,13 @@ All notable changes to rein are recorded here. The format follows
 - **On iOS, a few seconds in another app no longer drops the connection** (pending a device check):
   leaving the app starts a short background task, and a short trip only checks the connection
   instead of replacing it.
-
+- **Antigravity shows why it failed instead of hiding it.** A signed-out, out-of-quota, timed-out or
+  crashed `agy acp` start now shows agy's own error instead of quietly switching to the older
+  stream-json mode, which failed the same way a launch later and ran approval threads in plan mode.
+  That mode is now used only for an agy without ACP, and the thread says so and what is missing. A
+  stray log line on agy's output no longer marks a good turn failed, and a turn that ends with no
+  reply at all (how agy reports a mid-turn network drop) is a retryable failure, not an empty
+  "completed" turn. See [docs/acp.md](docs/acp.md#antigravity-failures).
 - **Phone alerts open the right computer's thread, and coming back to the app is cheaper.** With
   more than one computer, tapping an alert from a computer that wasn't in front asked the wrong
   one and showed an error or an empty thread. Alerts now name their computer and open the thread

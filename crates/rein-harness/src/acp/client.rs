@@ -1821,6 +1821,7 @@ where
         // The close this reader observed: a failed read is not the same as the
         // stdout ending, and the pending calls it wakes must say which.
         let mut close_kind = TransportCloseKind::Eof;
+        let mut bad_frames = BadFrames::default();
         loop {
             let line = match lines.next_line().await {
                 Ok(Some(line)) => line,
@@ -1842,22 +1843,25 @@ where
             if line.is_empty() {
                 continue;
             }
+            // A stray log line or a frame rein cannot decode has no request to
+            // fail: it is logged and skipped, never a failure on the turn. Only
+            // a long run of them means the agent's output is broken.
             let frame: Value = match serde_json::from_str(line) {
                 Ok(frame) => frame,
-                Err(error) => {
-                    publish(
-                        &shared,
-                        AcpEvent::Error {
-                            message: format!(
-                                "unparseable ACP frame ({error}): {}",
-                                truncate(line, 320)
-                            ),
-                            retryable: false,
-                        },
-                    );
+                Err(_) => {
+                    if let Some(event) = bad_frames.bad(BadFrame::NotJson, line.len()) {
+                        publish(&shared, event);
+                    }
                     continue;
                 }
             };
+            if frame.get("method").is_none() && frame.get("id").is_none() {
+                if let Some(event) = bad_frames.bad(BadFrame::NoMethodOrId, line.len()) {
+                    publish(&shared, event);
+                }
+                continue;
+            }
+            bad_frames.good();
 
             // One order for replies and notifications alike: the order the
             // agent wrote them.
@@ -1871,14 +1875,6 @@ where
                 }
             } else if let Some(id) = frame.get("id") {
                 resolve_response(&shared, seq, id.clone(), &frame);
-            } else {
-                publish(
-                    &shared,
-                    AcpEvent::Error {
-                        message: "ACP frame had neither method nor id".into(),
-                        retryable: false,
-                    },
-                );
             }
         }
 
@@ -1906,6 +1902,89 @@ where
             );
         }
     })
+}
+
+/// How many lines in a row that are not ACP frames mean the agent's output is
+/// broken rather than chatty.
+const BAD_FRAME_STREAK: usize = 64;
+
+/// A shape of agent output the reader skips.
+#[derive(Clone, Copy, Debug)]
+enum BadFrame {
+    /// The line is not JSON.
+    NotJson,
+    /// JSON with neither a method nor an id.
+    NoMethodOrId,
+}
+
+impl BadFrame {
+    fn bit(self) -> u8 {
+        match self {
+            Self::NotJson => 1,
+            Self::NoMethodOrId => 2,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::NotJson => "not JSON",
+            Self::NoMethodOrId => "neither method nor id",
+        }
+    }
+}
+
+/// The reader's account of skipped lines: one warning per shape, then debug,
+/// and one failure row per unbroken run of [`BAD_FRAME_STREAK`] lines.
+///
+/// The line itself is never logged: it can hold anything the agent printed.
+#[derive(Debug, Default)]
+struct BadFrames {
+    streak: usize,
+    warned: u8,
+    reported: bool,
+}
+
+impl BadFrames {
+    /// A real frame ends the run.
+    fn good(&mut self) {
+        self.streak = 0;
+        self.reported = false;
+    }
+
+    /// Records a skipped line; returns the failure to publish when it makes
+    /// the run long enough to mean the output is broken.
+    fn bad(&mut self, shape: BadFrame, bytes: usize) -> Option<AcpEvent> {
+        self.streak += 1;
+        if self.warned & shape.bit() == 0 {
+            self.warned |= shape.bit();
+            tracing::warn!(
+                target: "rein_harness::acp",
+                shape = shape.label(),
+                bytes,
+                "skipped a line from the ACP agent that is not a protocol frame; \
+                 later lines of this shape are logged at debug"
+            );
+        } else {
+            tracing::debug!(
+                target: "rein_harness::acp",
+                shape = shape.label(),
+                bytes,
+                streak = self.streak,
+                "skipped a line from the ACP agent that is not a protocol frame"
+            );
+        }
+        if self.streak < BAD_FRAME_STREAK || self.reported {
+            return None;
+        }
+        self.reported = true;
+        Some(AcpEvent::Error {
+            message: format!(
+                "unparseable ACP output: the agent wrote {BAD_FRAME_STREAK} lines in a row \
+                 that are not protocol frames"
+            ),
+            retryable: false,
+        })
+    }
 }
 
 async fn handle_notification(shared: &Arc<Shared>, seq: u64, method: &str, params: Value) {
@@ -2330,15 +2409,6 @@ fn normalize_path(path: &Path) -> PathBuf {
         }
     }
     output
-}
-
-fn truncate(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let mut truncated: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-    truncated.push('…');
-    truncated
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -3888,11 +3958,12 @@ mod tests {
         assert!(dropped > 0, "a 5,000-notification flood dropped nothing");
     }
 
-    /// A flood of unparseable stdout lines is bounded too.
+    /// A flood of unparseable stdout lines costs nothing to hold.
     ///
-    /// Each garbage line becomes an `Error` event. Those are counted against the
-    /// same reader bound as updates and notifications, so an agent that writes
-    /// noise faster than the bridge drains cannot grow memory without limit.
+    /// The reader skips each line instead of queueing an event for it, and
+    /// raises one failure for the whole unbroken run, so an agent that writes
+    /// noise faster than the bridge drains cannot grow memory or flood the
+    /// thread with rows.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_garbage_flood_is_bounded() {
@@ -3903,19 +3974,31 @@ mod tests {
         let mut config = peer_after_initialize(workspace.path(), &body);
         config.event_capacity = 16;
         let client = AcpClient::spawn(config.clone()).expect("spawn the agent");
-        let _events = client.take_events().expect("events");
+        let mut events = client.take_events().expect("events");
         let info = client.initialize().await.expect("initialize");
         assert_eq!(info.agent_name, "Flood Peer");
         wait_for_exit_published(&client).await;
 
         let cap = reader_queue_capacity(&config);
         let queued = client.shared.queued_updates.load(Ordering::SeqCst);
-        let dropped = client.shared.dropped_updates.load(Ordering::SeqCst);
         assert!(
             queued <= cap,
             "the error queue grew past its bound: {queued} > {cap}"
         );
-        assert!(dropped > 0, "a 5,000-line garbage flood dropped nothing");
+        let mut errors = Vec::new();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_millis(500), events.recv()).await
+        {
+            if let AcpEvent::Error { message, .. } = event {
+                errors.push(message);
+            }
+        }
+        assert_eq!(errors.len(), 1, "one failure for one run: {errors:?}");
+        assert!(
+            !errors[0].contains("not a frame"),
+            "the agent's output is never repeated: {errors:?}"
+        );
+        assert_eq!(client.shared.dropped_updates.load(Ordering::SeqCst), 0);
     }
 
     /// Below the pressure threshold, a handshake keeps its arrival order.
