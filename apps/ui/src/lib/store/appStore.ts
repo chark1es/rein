@@ -1833,6 +1833,45 @@ function documentHidden(): boolean {
 }
 
 /**
+ * The phone app is put away (ADR-221): Android keeps the page running in the
+ * background, and nobody sees what it folds or saves. Set by the phone shell
+ * once the page has been hidden a while (`lib/platform/appAway.ts`).
+ */
+let appAway = false;
+
+/**
+ * Puts the store in, or out of, its put-away mode (ADR-221).
+ *
+ * Away, the computer in front probes at the background rate like every other
+ * computer, events wait in the queue (still folded at once past
+ * {@link EVENT_QUEUE_FLUSH_AT}, so it stays bounded) and the periodic cache
+ * save stops: the save on hide already ran. Pushes reach the phone through
+ * FCM whatever the page does. Back, everything resumes at once: the queue
+ * folds, a save is scheduled and the front client returns to the
+ * foreground rate, probing a link that went quiet.
+ */
+export function setAppAway(on: boolean): void {
+  if (appAway === on) return;
+  appAway = on;
+  client?.setBackground(on);
+  if (on) {
+    cancelPendingFlush();
+    if (saveTimer !== null) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    return;
+  }
+  if (eventQueue.length > 0) flushEvents();
+  scheduleCacheSave();
+}
+
+/** Whether the store is in its put-away mode, for tests. */
+export function appAwayForTests(): boolean {
+  return appAway;
+}
+
+/**
  * Subscribes to raw protocol events before projection.
  *
  * Feature stores use this for data that the thread projection summarises away,
@@ -1853,6 +1892,8 @@ export function onAppEvent(listener: (event: EventEnvelope) => void): () => void
 function scheduleFlush(): void {
   const hidden = documentHidden();
   const full = eventQueue.length >= EVENT_QUEUE_FLUSH_AT;
+  // Put away: nothing is folded until the app is back, or the queue is full.
+  if (appAway && !full) return;
   if (hidden && full) {
     // A background window's timers can be held back for a minute; nothing is
     // drawn while it is hidden, so the fold runs now and the queue stays short.
@@ -3240,7 +3281,8 @@ export function focusMachine(
   });
   // Waking a parked client publishes the in-flight retry synchronously.
   // Apply that status to the new front after installing its saved slice.
-  entry.client.setBackground(false);
+  // A phone put away keeps even the front at the background rate (ADR-221).
+  entry.client.setBackground(appAway);
   frontSettled ||= incoming.connection.status === "online";
   adoptKeptSession(key, entry);
   writeFrontRecord(key);
@@ -3961,7 +4003,7 @@ async function saveToCache(): Promise<void> {
 }
 
 function scheduleCacheSave(): void {
-  if (saveTimer !== null || liveHostKey === null) return;
+  if (saveTimer !== null || liveHostKey === null || appAway) return;
   saveTimer = setTimeout(() => {
     saveTimer = null;
     void saveToCache();

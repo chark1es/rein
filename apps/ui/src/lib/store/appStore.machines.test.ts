@@ -1298,6 +1298,40 @@ describe("every computer at once (ADR-115)", () => {
     expect(store.machineInUse(state)).toBe(LAPTOP);
   });
 
+  it("slows the front's probes and holds folding while the phone is put away (ADR-221)", async () => {
+    const local = clientNamed("local");
+    const laptop = clientNamed("laptop");
+    expect(local.background).toBe(false);
+    store.setAppAway(true);
+    // Every computer probes at the background rate while nobody looks.
+    expect(local.background).toBe(true);
+    expect(laptop.background).toBe(true);
+    const renamed = thread("t_1", "host_desk", "Renamed while away");
+    for (const send of local.handlers.event) {
+      send({ seq: 9, event: { type: "thread_upserted", ...renamed } } as EventEnvelope);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    // Nothing folded for nobody: it waits for the app to come back.
+    expect(store.queuedEventCountForTests()).toBe(1);
+    expect(store.getState().threads.t_1?.title).toBe("On the desktop");
+
+    store.setAppAway(false);
+    expect(store.queuedEventCountForTests()).toBe(0);
+    expect(store.getState().threads.t_1?.title).toBe("Renamed while away");
+    expect(local.background).toBe(false);
+    // The computer not in front stays in the background.
+    expect(laptop.background).toBe(true);
+  });
+
+  it("keeps a computer brought to the front at the background rate while put away", () => {
+    store.setAppAway(true);
+    store.focusMachine(LAPTOP);
+    expect(clientNamed("laptop").background).toBe(true);
+    store.setAppAway(false);
+    expect(clientNamed("laptop").background).toBe(false);
+    expect(clientNamed("local").background).toBe(true);
+  });
+
   describe("a tapped phone alert opens its thread on its own computer (ADR-221)", () => {
     it("brings the alert's computer to the front instead of asking the one in front", async () => {
       const local = clientNamed("local");

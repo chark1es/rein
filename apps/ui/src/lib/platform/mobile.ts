@@ -34,7 +34,13 @@ import {
 } from "@/lib/client/secure";
 import { i18n } from "@/lib/i18n";
 import { isAppProtocol } from "@/lib/legacy";
-import { openLinkedThread, pushToast, type ThreadLinkTarget } from "@/lib/store/appStore";
+import {
+  openLinkedThread,
+  pushToast,
+  setAppAway,
+  type ThreadLinkTarget,
+} from "@/lib/store/appStore";
+import { watchAppAway } from "./appAway";
 import { markDelivered, takeUndelivered } from "./deliveredLinks";
 import { hostedPageCannotOpen, isHostedWeb } from "./hosted";
 import { directLinkOffer, offerPairingLink } from "./linkOffer";
@@ -543,6 +549,10 @@ export async function preparePlatform(): Promise<void> {
   await adoptBootPairing();
   if (!isMobileShell) return;
   watchDeepLinks();
+  // Android keeps the page running once the app is put away; iOS suspends it.
+  if (/Android/i.test(window.navigator.userAgent)) {
+    watchAppAway({ document, window, setAway: setAppAway });
+  }
   await boot();
 }
 
