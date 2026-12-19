@@ -162,7 +162,12 @@ mod tests {
     #[test]
     fn a_transcript_with_only_metadata_is_empty() {
         let config = tempfile::tempdir().expect("tempdir");
-        write(config.path(), "-w", "sess-1", &[METADATA, r#"{"type":"system"}"#]);
+        write(
+            config.path(),
+            "-w",
+            "sess-1",
+            &[METADATA, r#"{"type":"system"}"#],
+        );
         assert!(is_empty_in(config.path(), "sess-1"));
     }
 

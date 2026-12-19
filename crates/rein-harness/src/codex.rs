@@ -2806,11 +2806,17 @@ done
         assert!(rollout_is_gone(
             "codex thread/resume failed: no rollout found for thread id 019a"
         ));
-        assert!(!rollout_is_gone("codex thread/resume failed: model not found"));
+        assert!(!rollout_is_gone(
+            "codex thread/resume failed: model not found"
+        ));
         assert!(thread_is_archived("session 019a is archived."));
-        assert!(thread_is_archived("run `codex unarchive 019a` to restore it"));
+        assert!(thread_is_archived(
+            "run `codex unarchive 019a` to restore it"
+        ));
         assert!(!thread_is_archived("the session archive is busy"));
-        assert!(!thread_is_archived("session 019a is not archived yet? no: is active"));
+        assert!(!thread_is_archived(
+            "session 019a is not archived yet? no: is active"
+        ));
     }
 
     /// Runs one turn against a fake app-server of `version` that samples

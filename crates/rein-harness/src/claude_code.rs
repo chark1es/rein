@@ -95,12 +95,12 @@ mod env_tests;
 mod goal;
 mod limit;
 mod private_files;
-mod transcript;
 pub(crate) mod process;
 mod protocol;
 #[cfg(test)]
 mod session_reliability_tests;
 mod subagents;
+mod transcript;
 
 pub use limit::{LimitSignal, detect_limit, parse_reset_time};
 pub use process::StderrRing;

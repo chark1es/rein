@@ -81,9 +81,19 @@ fn rejects_saved_history(error: &Value, message: &str) -> bool {
     const CODE: &str = "invalid_encrypted_content";
     message.contains(CODE)
         || [error, &error["data"], &error["error"]].iter().any(|part| {
-            ["code", "type", "codexErrorInfo", "additionalDetails", "message"]
-                .iter()
-                .any(|key| part[*key].as_str().is_some_and(|value| value.contains(CODE)))
+            [
+                "code",
+                "type",
+                "codexErrorInfo",
+                "additionalDetails",
+                "message",
+            ]
+            .iter()
+            .any(|key| {
+                part[*key]
+                    .as_str()
+                    .is_some_and(|value| value.contains(CODE))
+            })
         })
 }
 
@@ -1729,7 +1739,10 @@ mod session_tests {
                 .count();
             assert_eq!(rejected, 1, "{events:?}");
             assert!(
-                matches!(events.first(), Some(HarnessEvent::NativeHistoryRejected { .. })),
+                matches!(
+                    events.first(),
+                    Some(HarnessEvent::NativeHistoryRejected { .. })
+                ),
                 "{events:?}"
             );
             assert!(

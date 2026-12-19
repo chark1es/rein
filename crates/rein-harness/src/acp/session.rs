@@ -4307,7 +4307,8 @@ mod tests {
             matches!(auth, HarnessError::Protocol { .. }),
             "sign-in refusal: {auth:?}"
         );
-        let closed = start_resume_answered(json!({"loadSession": true}), "session/load", None).await;
+        let closed =
+            start_resume_answered(json!({"loadSession": true}), "session/load", None).await;
         assert!(
             matches!(closed, HarnessError::Transport { .. }),
             "dead transport: {closed:?}"

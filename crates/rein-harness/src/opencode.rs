@@ -2300,7 +2300,15 @@ mod tests {
         let mut spec = spec();
         spec.resume_id = Some("ses_gone".into());
         let http = reqwest::Client::new();
-        let result = handshake(&http, &base_url, "test-password", &spec, &parser, &events_tx).await;
+        let result = handshake(
+            &http,
+            &base_url,
+            "test-password",
+            &spec,
+            &parser,
+            &events_tx,
+        )
+        .await;
         let request = server.await.expect("the fake server");
         (result, request.path)
     }
