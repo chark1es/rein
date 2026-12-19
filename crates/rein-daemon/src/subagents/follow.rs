@@ -538,6 +538,10 @@ impl Inner {
                     run_grant: None,
                     sent_family: admission.grant.as_ref().map(|grant| grant.family.clone()),
                     run_from: None,
+                    wake_owed: false,
+                    continuing_until: None,
+                    wake_grant: admission.grant.clone(),
+                    grant_recorded: true,
                 },
             );
         }
@@ -763,12 +767,15 @@ impl Inner {
             record.view.state = SubagentState::Starting;
             record.view.agent_state = AgentState::Queued;
             record.view.finished_at = None;
+            record.wake_owed = false;
             // A stop asked for the earlier run (perhaps while that computer
             // was offline) belongs to that run: the new one starts unstopped,
             // or its computer's confirmation of the grant would be refused.
             // A rollback below puts the earlier record back, flag and all.
             record.cancel_requested = false;
             record.sent_family = authority.grant.as_ref().map(|grant| grant.family.clone());
+            record.wake_grant = authority.grant.clone();
+            record.grant_recorded = true;
             (record.view.host.clone(), name, previous)
         };
         // As for a spawn: a revoke now is seen here, or when that computer
@@ -974,6 +981,8 @@ impl Inner {
                 record.view.result = Some(result);
                 record.cancel_requested = state == SubagentState::Cancelled;
                 record.stop_owed = owed;
+                // Owed with the terminal state, as in `apply_remote_view`.
+                record.wake_owed = record.origin.is_none() && super::owes_wake(state);
                 true
             }
         };
@@ -1045,7 +1054,17 @@ impl Inner {
                 view.started_at = reported.started_at;
                 view.finished_at = reported.finished_at;
                 view.result = reported.result;
-                (view.clone(), view.is_terminal(), false)
+                let finished = view.is_terminal();
+                if finished {
+                    // Stamped by this computer's clock: the wake's settle
+                    // must not wait out the other computer's skew.
+                    view.finished_at = Some(Utc::now());
+                    // Owed under the same lock that makes it terminal, so a
+                    // result read and the wake never both deliver (ADR-225).
+                    record.wake_owed =
+                        record.origin.is_none() && super::owes_wake(record.view.state);
+                }
+                (record.view.clone(), finished, false)
             }
         };
         self.persist_id(id.as_str()).await;
@@ -1734,6 +1753,10 @@ mod tests {
                 run_grant: None,
                 sent_family: Some(family.to_owned()),
                 run_from: None,
+                wake_owed: false,
+                continuing_until: None,
+                wake_grant: None,
+                grant_recorded: true,
             },
         );
         id

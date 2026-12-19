@@ -536,16 +536,24 @@ fn a_rejected_window_without_overage_is_a_limit() {
 }
 
 // ---------------------------------------------------------------------------
-// `system/api_retry` is data (the watchdog that uses it comes later)
+// `system/api_retry` is a provider retry, never a failure row (ADR-201)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn an_api_retry_is_recorded_and_raises_nothing() {
+fn an_api_retry_is_recorded_and_reported_as_a_provider_retry() {
     let mut parser = turn_parser();
     let events = parser.push_line(
         r#"{"type":"system","subtype":"api_retry","attempt":3,"max_retries":10,"retry_delay_ms":2400,"error_status":529,"error":"server_error","session_id":"s","uuid":"u"}"#,
     );
-    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(
+        events,
+        vec![HarnessEvent::ProviderRetry {
+            message: "Claude is retrying a failed request: HTTP 529, server_error".into(),
+            attempt: Some(3),
+            max_attempts: Some(10),
+            delay_ms: Some(2400),
+        }]
+    );
     assert_eq!(
         parser.last_api_retry(),
         Some(&ApiRetry {
@@ -557,8 +565,16 @@ fn an_api_retry_is_recorded_and_raises_nothing() {
         })
     );
     // A connection error has no HTTP status.
-    parser.push_line(
+    let events = parser.push_line(
         r#"{"type":"system","subtype":"api_retry","attempt":4,"max_retries":10,"retry_delay_ms":4800.0,"error_status":null,"error":"unknown"}"#,
+    );
+    assert!(
+        matches!(
+            events.as_slice(),
+            [HarnessEvent::ProviderRetry { message, attempt: Some(4), .. }]
+                if message.ends_with("connection error, unknown")
+        ),
+        "{events:?}"
     );
     let retry = parser.last_api_retry().expect("retry");
     assert_eq!((retry.attempt, retry.error_status), (4, None));
@@ -746,4 +762,189 @@ fn cancellation_words_do_not_hide_typed_api_failures() {
         let events = turn_parser().push_line(&format!(r#"{{"type":"result","is_error":true,{marker},"errors":["Upstream cancelled the request"]}}"#));
         assert_eq!(errors(&events), [("Upstream cancelled the request", true)]);
     }
+}
+
+/// Thinking is not shown, but it is the model working: it keeps the turn's
+/// request window open with a throttled proof of life (ADR-201).
+#[test]
+fn thinking_is_reported_as_progress_at_most_once_per_interval() {
+    let mut parser = turn_parser();
+    let thinking = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}}"#;
+    let first = parser.push_line(thinking);
+    assert_eq!(first, vec![HarnessEvent::Progress]);
+    let second = parser.push_line(thinking);
+    assert!(second.is_empty(), "throttled: {second:?}");
+}
+
+/// Frames of a request at work that rein shows nothing for still keep the
+/// turn's request window open, and a subagent's report does not (ADR-201).
+#[test]
+fn status_and_thinking_token_reports_are_progress_but_task_reports_are_not() {
+    let mut parser = turn_parser();
+    let task = parser.push_line(
+        r#"{"type":"system","subtype":"task_progress","task_id":"a5cf","tool_use_id":"toolu_A","description":"Working","session_id":"s","uuid":"u"}"#,
+    );
+    assert!(!task.contains(&HarnessEvent::Progress), "{task:?}");
+    let tokens = parser.push_line(
+        r#"{"type":"system","subtype":"thinking_tokens","tokens":5120,"session_id":"s","uuid":"u1"}"#,
+    );
+    assert_eq!(tokens, vec![HarnessEvent::Progress]);
+    let mut parser = turn_parser();
+    let status = parser.push_line(
+        r#"{"type":"system","subtype":"status","status":"requesting","session_id":"s","uuid":"u2"}"#,
+    );
+    assert_eq!(status, vec![HarnessEvent::Progress]);
+}
+
+/// Omitted and redacted thinking stream nothing but a signature at the end,
+/// so the block holds the turn's request window from its start to its stop
+/// (ADR-201); the frames in between are throttled proof of life.
+#[test]
+fn a_hidden_thinking_block_holds_the_window_from_start_to_stop() {
+    for block in [
+        r#"{"type":"redacted_thinking","data":"EmwKAhgBEgy3va3pzix/LafPsn4aDFIT"}"#,
+        r#"{"type":"thinking","thinking":"","signature":""}"#,
+    ] {
+        let mut parser = turn_parser();
+        let frame = |event: &str| {
+            format!(
+                r#"{{"type":"stream_event","event":{event},"session_id":"s","parent_tool_use_id":null}}"#
+            )
+        };
+        parser.push_line(&frame(
+            r#"{"type":"message_start","message":{"id":"msg_1","model":"claude"}}"#,
+        ));
+        let start = parser.push_line(&frame(&format!(
+            r#"{{"type":"content_block_start","index":0,"content_block":{block}}}"#
+        )));
+        assert_eq!(
+            start,
+            vec![HarnessEvent::Reasoning { open: true }],
+            "{block}"
+        );
+        // A block that is not the thinking one ending closes nothing.
+        let other = parser.push_line(&frame(r#"{"type":"content_block_stop","index":3}"#));
+        assert!(!other.contains(&HarnessEvent::Reasoning { open: false }));
+        parser.push_line(&frame(
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"EqQBCgIYAhIM"}}"#,
+        ));
+        let stop = parser.push_line(&frame(r#"{"type":"content_block_stop","index":0}"#));
+        assert_eq!(
+            stop,
+            vec![HarnessEvent::Reasoning { open: false }],
+            "{block}"
+        );
+    }
+}
+
+/// The signature of a thinking block, with nothing else in the line, is
+/// proof of life by itself.
+#[test]
+fn a_signature_delta_is_progress() {
+    let mut parser = turn_parser();
+    let events = parser.push_line(
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"EqQBCgIYAhIM"}},"session_id":"s","parent_tool_use_id":null}"#,
+    );
+    assert_eq!(events, vec![HarnessEvent::Progress]);
+}
+
+/// A thinking block the stream never stopped is closed by the next request.
+#[test]
+fn a_new_request_closes_an_unstopped_thinking_block() {
+    let mut parser = turn_parser();
+    let frame = |event: &str| {
+        format!(
+            r#"{{"type":"stream_event","event":{event},"session_id":"s","parent_tool_use_id":null}}"#
+        )
+    };
+    parser.push_line(&frame(
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+    ));
+    let next = parser.push_line(&frame(
+        r#"{"type":"message_start","message":{"id":"msg_2","model":"claude"}}"#,
+    ));
+    assert!(
+        next.contains(&HarnessEvent::Reasoning { open: false }),
+        "{next:?}"
+    );
+}
+
+/// A compaction is a request whose stream the CLI keeps to itself: it holds
+/// the window until the status moves on.
+#[test]
+fn a_compaction_holds_the_window_until_the_status_moves_on() {
+    let mut parser = turn_parser();
+    let compacting = parser.push_line(
+        r#"{"type":"system","subtype":"status","status":"compacting","session_id":"s","uuid":"u1"}"#,
+    );
+    assert_eq!(compacting, vec![HarnessEvent::Reasoning { open: true }]);
+    let done = parser.push_line(
+        r#"{"type":"system","subtype":"status","status":null,"session_id":"s","uuid":"u2"}"#,
+    );
+    assert_eq!(done, vec![HarnessEvent::Reasoning { open: false }]);
+}
+
+/// A retry notice means the request in flight died: a thinking block or a
+/// compaction it had open ends with it, ahead of the retry, so a retried
+/// request that hangs before its stream starts is not held (ADR-201).
+#[test]
+fn an_api_retry_ends_the_reasoning_hold() {
+    let retry_line = r#"{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":500,"error_status":529,"error":"overloaded","session_id":"s","uuid":"u"}"#;
+    let mut parser = turn_parser();
+    parser.push_line(
+        r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1","model":"claude"}},"session_id":"s","parent_tool_use_id":null}"#,
+    );
+    let start = parser.push_line(
+        r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}},"session_id":"s","parent_tool_use_id":null}"#,
+    );
+    assert_eq!(start, vec![HarnessEvent::Reasoning { open: true }]);
+    let retry = parser.push_line(retry_line);
+    assert!(
+        matches!(
+            &retry[..],
+            [
+                HarnessEvent::Reasoning { open: false },
+                HarnessEvent::ProviderRetry { .. }
+            ]
+        ),
+        "{retry:?}"
+    );
+
+    let mut parser = turn_parser();
+    parser.push_line(
+        r#"{"type":"system","subtype":"status","status":"compacting","session_id":"s","uuid":"u1"}"#,
+    );
+    let retry = parser.push_line(retry_line);
+    assert!(
+        matches!(
+            &retry[..],
+            [
+                HarnessEvent::Reasoning { open: false },
+                HarnessEvent::ProviderRetry { .. }
+            ]
+        ),
+        "{retry:?}"
+    );
+}
+
+/// The turn's end sends the edge of a hold it clears: a provider-started turn
+/// can end inside rein's turn (ADR-078).
+#[test]
+fn a_result_ends_an_open_reasoning_hold_and_says_so() {
+    let mut parser = turn_parser();
+    parser.push_line(
+        r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}},"session_id":"s","parent_tool_use_id":null}"#,
+    );
+    let done = parser.push_line(
+        r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":10,"num_turns":1,"result":"ok","session_id":"s"}"#,
+    );
+    assert_eq!(
+        done.first(),
+        Some(&HarnessEvent::Reasoning { open: false }),
+        "{done:?}"
+    );
+    assert!(
+        matches!(done.last(), Some(HarnessEvent::TurnCompleted { .. })),
+        "{done:?}"
+    );
 }

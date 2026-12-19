@@ -356,6 +356,75 @@ describe("TurnBlock", () => {
     expect(markup).not.toContain("live<");
     expect(markup).not.toContain(`on ${summary.host}`);
   });
+
+  it("says the provider is retrying, with its count, instead of what the agent does", () => {
+    const retrying = (provider_retry: ThreadSummary["provider_retry"], agent_state = "idle") =>
+      renderToStaticMarkup(
+        <TurnBlock
+          turn={userOnlyTurn("running")}
+          turns={[]}
+          threadId="thread_1"
+          summary={{
+            ...summary,
+            tab: "working",
+            agent_state: agent_state as ThreadSummary["agent_state"],
+            ...(provider_retry ? { provider_retry } : {}),
+          }}
+          onReply={() => {}}
+        />,
+      );
+    const message = "Codex is retrying a failed request: Reconnecting... 2/5";
+    const counted = retrying({ message, attempt: 2, max_attempts: 5 });
+    expect(counted).toContain("q-live-state");
+    expect(counted).toContain("Retrying (2/5)");
+    expect(counted).toContain(`title="${message}"`);
+    expect(retrying({ message, attempt: 3 }, "thinking")).toContain("Retrying (attempt 3)");
+    expect(retrying({ message })).toContain("Retrying<");
+    // No retry: nothing new on a turn with no reply yet, as before.
+    expect(retrying(undefined, "thinking")).not.toContain("q-live-state");
+    // After some output the retry takes the live line's place.
+    const replied = renderToStaticMarkup(
+      <TurnBlock
+        turn={{
+          ...userOnlyTurn("running"),
+          items: [
+            ...userOnlyTurn("running").items,
+            {
+              kind: "message",
+              itemId: "item_2",
+              role: "assistant",
+              text: "working on it",
+              attachments: [],
+              streaming: true,
+            },
+          ],
+        }}
+        turns={[]}
+        threadId="thread_1"
+        summary={{
+          ...summary,
+          tab: "working",
+          agent_state: "thinking",
+          provider_retry: { message, attempt: 4, max_attempts: 10 },
+        }}
+        onReply={() => {}}
+      />,
+    );
+    expect(replied).toContain("Retrying (4/10)");
+    expect(replied).not.toContain("Thinking");
+    // A finished turn never shows a retry.
+    expect(
+      renderToStaticMarkup(
+        <TurnBlock
+          turn={userOnlyTurn("completed")}
+          turns={[]}
+          threadId="thread_1"
+          summary={{ ...summary, provider_retry: { message, attempt: 1, max_attempts: 5 } }}
+          onReply={() => {}}
+        />,
+      ),
+    ).not.toContain("Retrying");
+  });
 });
 
 describe("Goal prompts (ADR-144)", () => {

@@ -47,6 +47,8 @@ pub mod native_transcript;
 mod opencode;
 pub use rein_resources as resources;
 pub use rein_resources::process_job;
+mod progress;
+pub use progress::PROGRESS_INTERVAL;
 pub mod prompt_suggestions;
 pub mod registry;
 pub mod setup;
@@ -468,6 +470,46 @@ pub enum HarnessEvent {
     Notice {
         /// What to tell the person.
         message: String,
+    },
+    /// The provider is retrying a failed request by itself (ADR-201).
+    ///
+    /// Not a failure: a retry that succeeds is invisible, so it raises no
+    /// row. The daemon shows it on the running turn ("Retrying (2/10)") and
+    /// restarts the turn's request window with `delay_ms` added. When the
+    /// provider then stays silent for the whole window, the turn fails with
+    /// `message`, so a retry that never comes back cannot hold the thread
+    /// Working forever.
+    ProviderRetry {
+        /// What the provider said about the failed attempt.
+        message: String,
+        /// Which attempt this is, from 1, when the provider counts them.
+        #[serde(default)]
+        attempt: Option<u32>,
+        /// How many attempts the provider makes, when it says.
+        #[serde(default)]
+        max_attempts: Option<u32>,
+        /// How long the provider waits before this attempt, when it says.
+        #[serde(default)]
+        delay_ms: Option<u64>,
+    },
+    /// The provider is producing output rein does not show, such as reasoning
+    /// (ADR-201).
+    ///
+    /// Only proof of life for the turn's request window: the daemon records
+    /// nothing for it. An adapter sends it at most every
+    /// [`PROGRESS_INTERVAL`], for frames that otherwise raise no event.
+    Progress,
+    /// The provider started (`open`) or finished work it reports no progress
+    /// on while it lasts: a reasoning block or item whose text is hidden,
+    /// omitted or redacted, or a context compaction (ADR-201).
+    ///
+    /// Proof of life, like [`HarnessEvent::Progress`]; while it is open the
+    /// daemon also holds the turn's request window, as it does while a tool
+    /// runs, because the model can think for a long time with nothing on the
+    /// wire. A turn's end closes it.
+    Reasoning {
+        /// Whether such work is now in progress.
+        open: bool,
     },
     /// The native conversation this session was started to continue is gone
     /// (ADR-200), and nothing of the current prompt reached a conversation.

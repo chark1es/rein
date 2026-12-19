@@ -1900,10 +1900,14 @@ impl WorkflowService {
                                 .await;
                         }
                     }
+                    // The limit counts from the step's durable start, so a
+                    // restart (an update, say) never gives a resumed step its
+                    // full time again; the time the daemon was down counts.
+                    let remaining = remaining_time(agent.timeout, row.started_at, self.now());
                     let end = self
                         .inner
                         .agents
-                        .wait(&thread_id, cancel.clone(), agent.timeout)
+                        .wait(&thread_id, cancel.clone(), remaining)
                         .await;
                     if matches!(end, AgentEnd::TimedOut | AgentEnd::Cancelled)
                         && !self
@@ -2290,6 +2294,16 @@ fn min_time(left: Option<DateTime<Utc>>, right: Option<DateTime<Utc>>) -> Option
     }
 }
 
+/// What is left of an agent step's `limit` at `now`, counted from the step's
+/// stored start; the whole limit for a step with no start on record.
+fn remaining_time(limit: Duration, started: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Duration {
+    let Some(started) = started else {
+        return limit;
+    };
+    let spent = (now - started).to_std().unwrap_or(Duration::ZERO);
+    limit.saturating_sub(spent)
+}
+
 fn describe_duration(duration: Duration) -> String {
     let seconds = duration.as_secs();
     if seconds % 3600 == 0 {
@@ -2418,6 +2432,24 @@ impl WorkflowService {
             self.inner.store.clone(),
             agents,
             Arc::clone(&self.inner.clock),
+        )
+        .await
+        .expect("reopen")
+    }
+
+    /// [`Self::restarted_for_tests`] reading another clock, as a daemon that
+    /// opens later would (tests).
+    pub async fn restarted_with_clock_for_tests(
+        &self,
+        data_dir: &Path,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        self.drop_drivers_for_tests();
+        Self::with_store(
+            data_dir,
+            self.inner.store.clone(),
+            Arc::clone(&self.inner.agents),
+            clock,
         )
         .await
         .expect("reopen")

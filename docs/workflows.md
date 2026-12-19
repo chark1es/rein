@@ -170,7 +170,9 @@ A run carries out the definition it started with, even if you edit or delete the
 
 - A run between steps continues with the next step.
 - A question keeps waiting.
-- An agent step waits for its thread again. A turn the restart cut short continues by itself.
+- An agent step waits for its thread again. A turn the restart cut short continues by itself. Its
+  `timeout` still counts from when the step started, including the time the daemon was down, so
+  restarts never give a step more time.
 
 ### Messages you send to a step's thread
 

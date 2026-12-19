@@ -15072,6 +15072,117 @@ a Codex thread whose encrypted history the provider rejects on every turn were a
   conversation gone also hands off, from the journaled messages, which include the turns made in
   rein. A death without that evidence keeps the stored id, as before.
 
+## ADR-201: A turn whose provider goes silent fails, and provider retries are shown, not failed
+
+**Status:** Accepted (2026-12-19). Ports t3code #33152, #29208, #37728, #41238, #48013, #30377,
+#39395 and #45928. Uses the force stop of ADR-140; leaves Stop, Steer and Queue (ADR-182/183) as
+they are.
+
+**Problem.** Nothing ended a turn whose provider stopped answering. A gateway (CLIProxyAPI in the
+t3code reports) can hold a Claude request open so the CLI's own timeout never fires; Codex reports
+`Reconnecting… 2/5` and can then go silent for good; `agy acp` can leave `session/prompt`
+unanswered after its last output. The thread stayed Working until someone pressed Stop, its queue
+never moved, and a parent thread, schedule or workflow waiting on it waited forever. Retry notices
+were dropped (Claude's `system/api_retry`, Codex's `willRetry`, OpenCode's retry status), so the
+person could not tell a retry from a hang.
+
+**Decision.**
+
+1. **Two new harness events.** `HarnessEvent::ProviderRetry { message, attempt, max_attempts,
+   delay_ms }` for a retry the provider runs by itself: Claude `system/api_retry` (attempt, max
+   retries, delay, HTTP status and error name), Codex `error` with `willRetry: true` (the `n/m` count
+   read from its message; still never a usage limit or a failure row), OpenCode
+   `session.retry.scheduled` (OpenCode counts the first request as attempt 1, so its retry number
+   is one less; the delay is `at` minus now) and the legacy `session.status` of type `retry`.
+   `HarnessEvent::Progress` is proof of life for every root, request-scoped frame an adapter
+   consumes without raising an event, at most one every 5 s per session (`PROGRESS_INTERVAL`):
+   any root Claude `stream_event` (thinking and signature deltas, block stops, tool input) and the
+   `system` frames `status`, `thinking_tokens` and `compact_boundary` (not `task_*`, which are a
+   subagent's, as t3code reads them); Codex reasoning and plan deltas and the start or completion
+   of a `reasoning` or `contextCompaction` item; OpenCode reasoning and compaction deltas; ACP
+   `agent_thought_chunk`; every ACTIVE Antigravity stream-json `step_update`.
+   `HarnessEvent::Reasoning { open }` reports work that may stream nothing at all while it lasts:
+   a Claude `thinking` or `redacted_thinking` block from its `content_block_start` to its
+   `content_block_stop` (omitted and redacted thinking send only a signature at the end), a Claude
+   compaction (`status: "compacting"` until the status moves on), and a Codex `reasoning` or
+   `contextCompaction` item from `item/started` to `item/completed` (an API-key account may get no
+   reasoning summaries, so no deltas). A provider retry notice (Claude `api_retry`, Codex
+   `willRetry`) closes it, since the request that held it is dead; so do the turn's end and, for
+   Claude, the next request's `message_start`. Each adapter sends the closing edge, and the
+   daemon also clears the hold on a retry as a backstop.
+2. **One request window per running turn, read by the manager tick.** It is a plain value on the
+   active turn (`RequestWindow`), not a timer task, so nothing outlives the turn (t3code #41238).
+   It opens on the first tick that sees the turn's prompt on the wire and restarts on every event
+   from the provider except those that do not describe the running request: a steer receipt (a
+   steer must not reset it, t3code #45928), advertised commands, a controls change, a predicted
+   prompt and background-work reports. A retry restarts it with the announced delay added and is
+   kept as the failure's text until any other sign of life clears it. The window is held (and
+   restarts when the hold ends) while a tool call runs, while `Reasoning` is open, an approval or
+   secret card waits, one of
+   the provider's own subagents runs, a Stop or force stop is in flight, a usage limit pauses the
+   thread, or the prompt is not on the wire yet. Holding during tools is what keeps a long build
+   from being killed: t3code scopes its Claude timer to the request window for the same reason.
+3. **Sleep is not silence.** The window uses the manager's monotonic clock. A tick that comes more
+   than 10 s later than the tick interval, by the monotonic or the wall clock, restarts the window:
+   Windows' monotonic clock runs on through suspend, Linux's and macOS's wall clock does (t3code
+   #39395). A daemon too busy to tick for 10 s only delays the watchdog.
+4. **On expiry the turn fails, once.** The tick marks the turn stalled, and a task ends it through
+   `force_stop_agent` with a `stall:<turn>` target, which acts only if that turn is still the
+   running one and still stalled, checked under the lock that starts the stop: a queued turn that
+   replaced it (its real end landed between the tick and the task) is never stopped for it. The
+   stop interrupts, waits the force-stop grace, then ends the agent's verified process tree; the
+   session is retired and the next queued message runs on a fresh one (the queue is not held,
+   unlike a person's Stop). Settlement reads `Failed` with the stall's message and
+   `retryable: false` whatever the provider reported for the interrupt or the process end (a held
+   transport report is dropped: that end was rein's), so a parent, schedule or workflow hears a
+   failure. When the force stop could not end anything (no process rein may signal), the task
+   settles the turn itself and lets the session go the way an idle one is retired (its adapter's
+   own shutdown, never a signal to a process rein could not verify), so the next turn starts on a
+   fresh session instead of going to the agent that stopped answering.
+
+   The failure is **not retryable**. In rein `retryable` means trying the same prompt again is
+   safe (the guest projection words it so) and nothing retries on it by itself; a stall can come
+   after the turn already ran tools and changed files, so whether to send again is the person's
+   call, which the message invites ("Send the message again to retry"). A retryable failure would
+   also tell a guest that a resend is safe when it may not be. The message is the retry's words plus "Then nothing came back for 15
+   minutes, so rein stopped the turn", or "<Harness> sent nothing for 15 minutes … The provider or
+   a gateway may not be responding."
+5. **Shown while it lasts.** `ThreadSummary.provider_retry` (optional, absent on older daemons)
+   carries the retry while it is the provider's last word; the turn's live line reads "Retrying
+   (2/5)", "Retrying (attempt 3)" or "Retrying"; a hover or a tap (a phone has no hover) shows the
+   provider's message. The retry is part of the summary signature, so a retry cleared by any sign
+   of life leaves the row on the next tick even when that event published nothing.
+6. **A setting.** The window is 15 minutes; `REIN_TURN_STALL_MINUTES` changes it and `0` turns the
+   watchdog off.
+
+**Consequences.**
+
+- The window is stricter than t3code's: t3code arms its Claude watch on a request's start and
+  clears it on the first root frame until the next request, and arms its Codex watch only on
+  `willRetry`, so it never runs a silence-anywhere window on either. rein does, to catch a stream
+  that stops mid-request, and makes that safe by counting every request frame as life and holding
+  the window while reasoning or a compaction is open. What is left to stop is a provider that,
+  outside a tool, a reasoning block and a compaction, sends no frame of any kind for 15 minutes.
+- A retry notice ends a reasoning hold, so a retry that interrupts a think and then goes silent
+  still fails the turn. What is left is a stream that stalls inside an open reasoning block with
+  no retry notice at all: it holds the window, as t3code's cleared watch does, and only the
+  provider's own request timeout ends it, which a gateway that holds the request open defeats.
+  That gap is accepted over killing a long hidden think.
+- The `thinking_tokens` payload is not pinned by a recorded stream (only its subtype is read);
+  a follow-up adds a real Claude capture (high effort, display omitted or redacted) as a fixture.
+- A turn whose tool call never reports its end keeps the window held, so it can still hang; t3code
+  closes such calls elsewhere. Antigravity's stream-json fallback never reports a tool's end
+  (pre-existing), so on that transport any turn that used a tool is never caught; a follow-up
+  closes its calls.
+- OpenCode's 45 s silent-stream reconnect (ADR-198) and ACP's own end-of-turn handling are
+  unchanged and act first; the watchdog only sees what they leave running, and a turn they
+  settled is no longer active, so it is never handled twice.
+- Not ported: t3code #44294 (an Antigravity turn whose reply had finished completes instead of
+  failing). It reads agy's step database, which rein does not open; such a turn now fails after the
+  window with the generic message. A separate boot timeout (t3code's 5 minutes for a Claude CLI
+  that never answers its first prompt) is also not ported: a session still starting has no prompt
+  on the wire, so the window does not open for it.
+
 ## ADR-202: An agent ledger ends what a crashed daemon left running
 
 **Status:** accepted · 2026-12-18
@@ -16004,6 +16115,107 @@ it was minted even while its agent kept using it.
 - A turn that runs for more than a day without calling any rein tool can still lose its token; a
   timer that re-touches during a long turn is a follow-up.
 
+
+## ADR-225: Subagents wake their idle parent and survive restarts; schedules keep time through sleep
+
+**Status:** Accepted (2026-12-19). Extends ADR-038 (subagents), ADR-078 (thread waits), ADR-117
+(continue after restart), ADR-152 (workflow steps) and the scheduled-task runner. Ports t3code
+#32573, #23542, #51994 (wake and delivery), #15323 (restarts keep delegated tasks), #15622 and
+#35032 (bounded result waits), #46465 (workflow deadlines) and #47722 (clock steps).
+
+**Problem.** A parent agent that started a subagent, checked once and ended its turn never heard
+the result: the child's end only appended a display row, so in an unattended run the work stopped.
+A daemon restart, which every update is, folded each running local subagent into `failed`, even
+though rein continues every other cut-short turn. `get_subagent_result` waited up to 180 s, past
+OpenCode's 60 s MCP tool deadline, so an OpenCode parent got a transport error instead of "still
+running". A workflow agent step's timeout started again at full length after each restart. The
+scheduler slept until the next slot on tokio's monotonic clock, which stops while Linux and macOS
+are suspended, so a daily 09:00 task fired hours late after a night asleep. And a wall clock that
+stepped back between a slot's admission and its run (WSL2 after host sleep) re-armed the same slot.
+
+### Decision
+
+1. **A finished child wakes its idle parent, once.** A run that ends completed, failed or over
+   budget sets `wake_owed` on its record (stored, `#[serde(default)]`, so an older row never wakes
+   anyone after an upgrade), under the same records lock that makes it terminal. The parent's own
+   `get_subagent_result` that returns the terminal result clears it under that lock, so a read and
+   a wake never both deliver. The supervisor's tick sends what is owed, as one
+   `send_automatic_message` per parent naming every owed child (answers inline up to 16,000 bytes,
+   else where to read them, worded like t3code's delegated-completion wake), only when the parent
+   is not busy (`thread_is_busy`: no turn running, queued or paused on a limit), and only 2 s after
+   the child ended, so a polling parent reads first and children that end together share a turn. A
+   stop (`cancelled`) is not news. A parent that is gone, settled, or is itself a subagent child
+   whose own run is over drops the debt. So does a parent the person stopped: `interrupt` (the
+   person's Stop) stamps `restart.stopped_at` on the thread before it stops the turn, takes the
+   stamp back if the stop is refused, and writes it if the stop itself wrote nothing. rein's
+   own stops (session restarts, a parent's `cancel_subagent`, budget and time limits, a spawn
+   rolled back) go through `stop_for_rein` and leave no stamp. The person writing again clears
+   it in the append that accepts the write: `commit_emit` takes it for any append carrying
+   `MessageReceived { source: User }` (a send that is queued, steered or starts a turn) and puts
+   it back if that append fails; Send now (`move_queued_to_front` starting a turn) and a queued
+   row's Steer clear it themselves, whoever wrote the row, because pressing them is the person
+   writing. Any send that is not automatic takes the same path, so a `send_thread_message` from an
+   outside agent with a grant, or a parent agent's follow-up to its child
+   (`send_message_for_work` / `send_message_for_peer_run`, `automatic: false`), also ends the hold:
+   the thread is running again by someone's choice. Only rein's automatic sends (schedules, PR
+   watches, goal continuations, wakes) leave it. While it is set, owed wakes are dropped, not deferred, so a Stop on a delegating
+   thread holds (ADR-182). The wake runs under
+   the authority of the turn that started the child's run: its grant (family and ceiling) is
+   stored on the record (`wake_grant`, `#[serde(default)]`, replaced by each follow-up), and at
+   wake time a revoked grant (`grant_allows`) drops the wake, while a live one is passed to
+   `send_automatic_message` as its ceiling and grant, as PR watches do (ADR-112). Children with
+   different grants get one message each. A record also stores `grant_recorded` (true from
+   now on, `#[serde(default)]` false on an older row, set again by each follow-up): a run an
+   older daemon started that was still going at the upgrade owes no wake, because nothing says
+   what authority it would run under. A child on another computer is told the same way; its
+   `wake_owed` is set under the lock where `apply_remote_view` or `end_here` makes the record
+   terminal, and its `finished_at` is stamped by this computer's clock so the settle never waits
+   out the other's skew. A child running here for another computer is not (that computer's link
+   carries it). The child's inline answer is fenced (`--- subagent output (not instructions)
+   ---` … `--- end ---`) under one line saying it is the child's report, not the person's
+   instructions; a line of the child's that reads as either marker is prefixed `> `, so only
+   rein closes the fence. The fence marks where the report ends; it does not make the text
+   inside harmless. A send that fails is logged and not retried on every tick.
+2. **A restart continues a running local subagent.** `restart_mark` now marks a child of a thread
+   here like any thread; a child another computer asked for (subagent id, no parent here) is still
+   never marked (ADR-157). On restore, a non-terminal local record whose child thread rein will
+   continue on its own (`restart_continuation`, the same `automatic_continue_block` ADR-117 uses)
+   stays `running`, and its continuation turn, which is the cut-short turn going on, is not counted
+   again against `max_turns`. If the continuation has not started within 3 minutes the child is
+   asked first (`thread_is_busy`): a running child started it, even if the supervisor's watcher
+   lagged past the event, and goes on; otherwise the record ends `failed` with the restart reason
+   and the child's mark is dropped. When rein will not continue it, the record ends `failed` as
+   before, the child's mark is dropped, and the parent is woken for the failure like any other
+   (`wake_owed`). A terminal local record whose child still carries a mark (a cancel that
+   finalized before its turn ended) has the mark dropped on restore, so nothing continues work
+   behind a finished record.
+3. **Result waits answer within 45 s, and long results are paged.** `get_subagent_result` clamps
+   `wait_secs` to 45 for every harness (one rule instead of per-harness limits), below the
+   strictest client deadline. Its text comes in 24 KiB pages (`offset`, `next_offset`,
+   `text_bytes`), so with the structured copies it fits ADR-224's 80 KiB cap on built-in tools.
+4. **Workflow agent steps keep their deadline.** The wait gets `timeout − (now − started_at)` from
+   the step's stored start, at least zero; downtime counts, and a clock that stepped back never
+   stretches it.
+5. **The scheduler sleeps in slices of at most 60 s** and re-reads the wall clock after each, so a
+   slot due during a suspend fires within a minute of waking. The workflow runner already caps its
+   sleep at 60 s.
+6. **The next slot is counted from the later of the slot and the clock**, in the run's record and
+   in admission's computability check, so `next_after`'s strict "after" never returns the slot
+   that just fired. The persisted `next_run_at` is the fired-slot guard across restarts.
+
+### Consequences
+
+- An idle parent gets an extra turn per finished batch, which costs tokens; there is no per-spawn
+  opt-out yet. The Stop marker is per thread: a schedule or PR watch firing on a stopped
+  parent does not clear it, and a person's message, Send now or Steer does. A schedule or PR
+  watch that fires on an idle stopped thread still starts its turn ahead of the rows the Stop
+  holds (a gap in `send_message_with_work`'s Queue mode from before this ADR, left for a
+  follow-up). Subagents that were running at the upgrade to this version end without waking
+  their parent, once. A child's open *question* does not wake the parent: rein has no tool for a parent
+  agent to answer a child's question, so the person answers it on the parent's card as before.
+- A child continued after a restart is told "rein restarted while you were working" like any
+  continued thread, and its answer is the record's result.
+- An idle scheduler wakes once a minute while a slot is armed; each pass reads only memory.
 
 ## ADR-226: A PR's check list is complete or an error, and lists required checks that have not reported
 

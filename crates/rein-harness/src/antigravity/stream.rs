@@ -68,6 +68,8 @@ pub struct AgyStreamParser {
     error_seen: bool,
     last_turn: Option<TurnReport>,
     touched: Vec<String>,
+    /// Paces the proof of life sent for steps rein does not show (ADR-201).
+    progress: crate::progress::ProgressThrottle,
 }
 
 impl Default for AgyStreamParser {
@@ -88,6 +90,7 @@ impl AgyStreamParser {
             error_seen: false,
             last_turn: None,
             touched: Vec::new(),
+            progress: crate::progress::ProgressThrottle::default(),
         }
     }
 
@@ -262,6 +265,12 @@ impl AgyStreamParser {
             });
         }
 
+        // An active step that raised nothing (a thinking or planning step,
+        // an empty delta) is still the agent at work: proof of life for the
+        // turn's request window, throttled (ADR-201).
+        if events.is_empty() && state.eq_ignore_ascii_case("ACTIVE") {
+            events.extend(self.progress.tick());
+        }
         events
     }
 
@@ -986,6 +995,21 @@ mod tests {
             events.extend(parser.push_line(line));
         }
         (parser, events)
+    }
+
+    /// An active step that shows nothing (a planner or thinking step) is
+    /// throttled proof of life for the turn's request window (ADR-201).
+    #[test]
+    fn an_active_step_with_nothing_to_show_is_progress() {
+        let mut parser = AgyStreamParser::new();
+        let step = r#"{"event":"step_update","step_update":{"conversation_id":"c1","state":"ACTIVE","step_type":"planner_response"}}"#;
+        assert_eq!(parser.push_line(step), vec![HarnessEvent::Progress]);
+        assert!(parser.push_line(step).is_empty(), "throttled");
+        let done = r#"{"event":"step_update","step_update":{"conversation_id":"c1","state":"DONE","step_type":"planner_response"}}"#;
+        assert!(
+            parser.push_line(done).is_empty(),
+            "a finished step is not the agent at work"
+        );
     }
 
     #[test]

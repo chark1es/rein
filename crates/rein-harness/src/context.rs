@@ -65,18 +65,21 @@ mod tests {
     #[test]
     fn provider_frames_keep_the_context_signal_and_ignore_reasoning() {
         let mut codex = crate::CodexParser::new();
-        assert!(
-            codex
-                .push_value(
-                    &json!({"method":"item/reasoning/textDelta","params":{"delta":"private"}})
-                )
-                .is_empty()
+        // Reasoning text never leaves the adapter: at most a content-free
+        // proof of life (ADR-201).
+        assert_eq!(
+            codex.push_value(
+                &json!({"method":"item/reasoning/textDelta","params":{"delta":"private"}})
+            ),
+            vec![crate::HarnessEvent::Progress]
         );
         let error = json!({"codexErrorInfo":"contextWindowExceeded","message":"bad input"});
+        // A retry Codex runs by itself is a retry notice, not a failure.
+        let retry =
+            codex.push_value(&json!({"method":"error","params":{"error":error,"willRetry":true}}));
         assert!(
-            codex
-                .push_value(&json!({"method":"error","params":{"error":error,"willRetry":true}}))
-                .is_empty()
+            matches!(&retry[..], [crate::HarnessEvent::ProviderRetry { .. }]),
+            "{retry:?}"
         );
         for events in [
             codex.push_value(&json!({"method":"turn/completed","params":{"turn":{"status":"failed","error":error}}})),

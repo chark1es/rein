@@ -3181,6 +3181,25 @@ dl.q-tool-io-in {
   flex: none;
   margin-inline: 1px 3px;
 }
+/* A provider retry (ADR-201): the label opens the provider's own words,
+   which a phone cannot hover for. */
+.q-retry-line {
+  flex-wrap: wrap;
+}
+.q-retry-toggle {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+.q-retry-words {
+  flex-basis: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  margin-inline-start: 1px;
+}
 .q-sub-row {
   display: flex;
   align-items: center;

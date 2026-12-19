@@ -90,6 +90,38 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **A turn that finishes while its window is hidden stays unread.** The open thread (or side chat)
+  was marked read on every device even when its window was minimised, behind another app, in a
+  background browser tab or on a phone that was put away, so the Unread dot never showed. It is now
+  marked read only while the window is shown and focused, and the moment you come back to it.
+- **A failed load of the connection module no longer blocks every later connect.** If the web app
+  or a phone lost the network while loading it, every connect after that failed until the page was
+  reloaded; the next connect now loads it again.
+- **A subagent's result reaches its parent agent even after the parent stopped waiting.** When a
+  child finishes while its parent thread is idle, rein sends the parent one message with the
+  result, which starts its next turn, as T3 Code does; a result the parent already read is not
+  sent again. After you press Stop on the parent, children that finish don't wake it until you
+  write to it again (a new message, or Send now or Steer on a queued one); those results are not
+  sent later. The parent's turn keeps the permission
+  limit of the agent that started the child (ADR-225).
+- **Updating rein no longer fails running subagents.** A daemon restart continues a running
+  subagent's child like any other thread, and the subagent finishes normally (ADR-225).
+- **OpenCode parents no longer time out waiting for a subagent.** `get_subagent_result` answers
+  within 45 seconds ("still running" when the child is slow), and a long result comes in pages.
+- **A scheduled task fires on time after the computer sleeps.** A slot that came due during sleep
+  runs within a minute of waking instead of hours later, and a clock that steps back (WSL after the
+  host sleeps) never runs a slot twice.
+- **A workflow agent step's time limit holds across restarts** instead of starting over each time.
+- **A turn whose agent goes silent ends instead of running forever.** When Claude Code, Codex,
+  OpenCode or an ACP agent stops answering in the middle of a turn (a gateway that holds the
+  request open, a retry that never comes back, an Antigravity prompt left unanswered), rein stops
+  the turn after 15 minutes of silence and marks it failed with a plain reason, so the next queued
+  message runs and a parent thread, scheduled task or workflow waiting on it hears that it failed.
+  Time a tool runs, an approval waits, a subagent works or the model thinks (even when its thinking
+  is hidden) never counts, and neither does a computer that was asleep. While a provider retries a
+  failed request by itself the turn says **Retrying (2/10)** instead of failing; tap it to read the
+  provider's words. Set `REIN_TURN_STALL_MINUTES` to change the wait, or `0` to turn it off
+  (ADR-201).
 - **A thread whose agent hits its usage limit as it starts no longer stays Working forever.** An
   agent that is already out of quota can report the limit and end its turn before rein has written
   the first prompt to it. The limit was applied but the turn's end was dropped, so the thread kept
