@@ -46,11 +46,26 @@ pub struct Attempt {
     pub sent: bool,
 }
 
-/// Verified marker matches and whether every possible match was checked.
+/// Verified marker matches, and what kept the scan from checking every
+/// possible match.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Scan {
     pub attempts: Vec<Attempt>,
-    pub complete: bool,
+    /// Every process was listed, this one included. When false nothing can
+    /// be concluded about processes the scan never saw.
+    pub enumerated: bool,
+    /// Live processes whose start time, owner or environment could not be
+    /// read, so they might carry the marker. They are never signalled. On
+    /// Linux a non-dumpable process (a sandboxed browser renderer,
+    /// `ssh-agent`) hides its environment for as long as it runs.
+    pub unreadable: Vec<u32>,
+}
+
+impl Scan {
+    /// Whether every possible match was checked.
+    pub fn complete(&self) -> bool {
+        self.enumerated && self.unreadable.is_empty()
+    }
 }
 
 /// End matching jobs. A sweep handles the group leader separately, under
@@ -71,7 +86,8 @@ fn end_marked_with(
 ) -> Scan {
     let mut scan = Scan {
         attempts: Vec::new(),
-        complete: true,
+        enumerated: true,
+        unreadable: Vec::new(),
     };
     if marker.is_empty() {
         return scan;
@@ -95,13 +111,17 @@ fn end_marked_with(
             return;
         }
         let (Some(start), Some(_)) = (start, owner) else {
-            scan.complete &= confirmed_exit(pid);
+            if !confirmed_exit(pid) {
+                scan.unreadable.push(pid);
+            }
             return;
         };
         match carries(pid, marker) {
             Some(false) => return,
             None => {
-                scan.complete &= confirmed_exit(pid);
+                if !confirmed_exit(pid) {
+                    scan.unreadable.push(pid);
+                }
                 return;
             }
             Some(true) => {}
@@ -112,7 +132,7 @@ fn end_marked_with(
         let sent = start_time(pid) == Some(start) && signal(pid);
         scan.attempts.push(Attempt { pid, start, sent });
     });
-    scan.complete &= enumerated && saw_self;
+    scan.enumerated = enumerated && saw_self;
     scan
 }
 
@@ -545,7 +565,96 @@ mod tests {
         let scan = end_marked_with(&ours, since, Listeners::End, None, |_| false);
         child.wait().expect("wait");
         assert!(scan.attempts.is_empty(), "{scan:?}");
-        assert!(scan.complete, "{scan:?}");
+        // Other live non-dumpable processes on the machine may be listed.
+        assert!(scan.enumerated, "{scan:?}");
+        assert!(!scan.unreadable.contains(&child.id()), "{scan:?}");
+    }
+
+    /// A live process of this user that hides its environment for as long
+    /// as it runs, like a sandboxed browser renderer: a fork that turns off
+    /// dumpability and waits. `None` when the environment stays readable
+    /// (running as root).
+    #[cfg(target_os = "linux")]
+    struct Hidden(libc::pid_t);
+
+    #[cfg(target_os = "linux")]
+    impl Hidden {
+        fn spawn() -> Option<Self> {
+            // SAFETY: a plain call with no arguments.
+            if unsafe { libc::geteuid() } == 0 {
+                return None;
+            }
+            // SAFETY: the child makes only async-signal-safe system calls.
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0, "fork");
+            if pid == 0 {
+                // SAFETY: plain system calls in the forked child.
+                unsafe {
+                    libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+                    loop {
+                        libc::pause();
+                    }
+                }
+            }
+            let hidden = Self(pid);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match std::fs::read(format!("/proc/{pid}/environ")) {
+                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                        return Some(hidden);
+                    }
+                    _ if std::time::Instant::now() >= deadline => return None,
+                    _ => std::thread::sleep(std::time::Duration::from_millis(10)),
+                }
+            }
+        }
+
+        /// Not signalled: still running, not a zombie waiting to be reaped.
+        fn alive(&self) -> bool {
+            let mut status = 0;
+            // SAFETY: our own child; WNOHANG never blocks.
+            unsafe { libc::waitpid(self.0, &mut status, libc::WNOHANG) == 0 }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Hidden {
+        fn drop(&mut self) {
+            let mut status = 0;
+            // SAFETY: our own unreaped child.
+            unsafe {
+                libc::kill(self.0, libc::SIGKILL);
+                libc::waitpid(self.0, &mut status, 0);
+            }
+        }
+    }
+
+    /// A live non-dumpable process might carry the marker, so it is listed
+    /// as unreadable and never signalled, while the listing stays complete.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_live_process_that_hides_its_environment_is_listed_and_never_signalled() {
+        let since = start_time(std::process::id()).expect("own start");
+        let Some(hidden) = Hidden::spawn() else {
+            eprintln!("the environment stays readable (root); skipped");
+            return;
+        };
+        let pid = hidden.0 as u32;
+        assert!(serves(pid), "unreadable sockets count as serving");
+        let signalled = std::sync::Mutex::new(Vec::new());
+        let ours = marker();
+        let scan = end_marked_with(&ours, since, Listeners::End, None, |pid| {
+            signalled.lock().unwrap().push(pid);
+            true
+        });
+        assert!(scan.enumerated, "{scan:?}");
+        assert!(scan.unreadable.contains(&pid), "{scan:?}");
+        assert!(!scan.complete());
+        assert!(scan.attempts.is_empty(), "{scan:?}");
+        assert!(signalled.lock().unwrap().is_empty());
+        let real = end_marked(&ours, since, Listeners::End, None);
+        assert!(real.unreadable.contains(&pid), "{real:?}");
+        assert!(hidden.alive(), "an unreadable process was signalled");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

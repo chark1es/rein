@@ -1467,7 +1467,7 @@ fn spawn_sse(
                                     > crate::worker_lines::FRAME_BYTES
                                 {
                                     if let Some(tree) = workload.upgrade() {
-                                        tree.end();
+                                        tree.end_in_background();
                                     }
                                     let _ = events_tx
                                         .send(HarnessEvent::Error {

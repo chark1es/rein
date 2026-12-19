@@ -14746,6 +14746,16 @@ swept before recovery (#22834) and a launch marker for jobs that detach (#49350)
   candidate counts as gone only on ESRCH or when the kernel shows it can no longer run (a
   zombie, or on Linux an exiting task with no memory map), because Linux hides a zombie's
   environment while signal zero still reaches it.
+- **Unreadable live candidates (retry count).** A failed listing (a `/proc` or pid-buffer
+  error, or a list without the daemon's own pid) keeps the record and counts nothing. A live
+  candidate whose start time, owner or environment cannot be read is never signalled, but Linux
+  hides a non-dumpable process's environment for as long as it runs (Chromium and Electron
+  renderers, `ssh-agent`), so it cannot be waited out. When a complete listing leaves only such
+  candidates, the record's `unreadable_sweeps` count goes up; at 3 the record is dropped once
+  the leader and every signalled job are confirmed gone, and the pids left are logged. A failed
+  listing or an unidentifiable leader never adds to the count.
+- **Own group.** `end_leader` also refuses when the sweeping daemon's own process group is the
+  recorded group, as when an agent's shell started `reind serve` after its daemon died.
 - **Marker.** Every Unix agent launch gets `REIN_AGENT_LAUNCH=<128 random bits>`. When a sampled
   (non-cgroup) launch ends, same-user processes started after its leader that carry the marker are
   ended too (`/proc/<pid>/environ`, macOS `KERN_PROCARGS2`), except one serving on a port (a
@@ -14763,7 +14773,12 @@ swept before recovery (#22834) and a launch marker for jobs that detach (#49350)
 The watcher normally ends agents within about 5 s on Unix. Before resuming sessions, the next
 start retries cleanup where the ledger can establish ownership. The extra environment variable is
 visible to tools. Each agent launch costs one small `/bin/sh` and one small file write; each
-sampled launch end adds a marker scan on a blocking thread. A pid can be reused between reading its start
+sampled launch end adds a marker scan on a blocking thread (a thread of its own after a
+frame-limit error). Two paths still scan where they run: the memory-limit stop on the
+resource monitor's own OS thread, which only delays its next sample, and `shutdown()`, whose
+scans must finish before an exec restart replaces the process. A job hidden behind a
+non-dumpable process can outlive the third start after a crash; it is never signalled
+without a readable marker. A pid can be reused between reading its start
 time and signalling it; the window is a few microseconds and the start time is read again just
 before the signal.
 

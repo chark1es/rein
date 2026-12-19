@@ -367,10 +367,11 @@ impl Child {
             #[cfg(not(unix))]
             tree.end();
             #[cfg(unix)]
-            if let Some(scan) = tree.end_and_take_scan() {
-                tokio::task::spawn_blocking(scan)
-                    .await
-                    .map_err(std::io::Error::other)?;
+            if let Some(scan) = tree.end_and_take_scan()
+                && let Err(error) = tokio::task::spawn_blocking(scan).await
+            {
+                // The agent's exit was already collected; report it anyway.
+                tracing::warn!(%error, "the search for an agent's detached jobs did not finish");
             }
         }
         result

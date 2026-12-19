@@ -18,8 +18,11 @@
 //!   start time has its group ended, and so does every process of this user
 //!   that started after it and carries its marker (a job that left its
 //!   group). An agent whose pid now names another process is not touched.
-//! - A record is kept when one of its processes could not be ended, so the
-//!   next start tries again; otherwise the file goes.
+//! - A record is kept when one of its processes could not be ended or the
+//!   process list could not be read, so the next start tries again;
+//!   otherwise the file goes. Live processes whose environment cannot be
+//!   read are never signalled; once the agent is gone, they keep its record
+//!   for at most [`UNREADABLE_SWEEPS`] starts.
 //!
 //! Ownership is never inferred from names or command lines: only the
 //! recorded identities and the random marker count.
@@ -43,6 +46,13 @@ pub(crate) const DIRECTORY: &str = "agent-processes";
 /// How long a startup sweep waits for the processes it ended to go.
 const SWEEP_WAIT: Duration = Duration::from_secs(3);
 
+/// How many startup sweeps keep a record whose leader is gone while live
+/// processes that cannot be read remain. A non-dumpable process (a
+/// sandboxed browser renderer, `ssh-agent`) hides its environment for as
+/// long as it runs, so waiting longer would keep the record for good. Such
+/// processes are never signalled, only no longer waited for.
+const UNREADABLE_SWEEPS: u32 = 3;
+
 /// A process named by its pid and the OS's own start time for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Process {
@@ -60,6 +70,14 @@ pub(crate) struct Agent {
     /// The launch's `REIN_AGENT_LAUNCH` value.
     #[serde(default)]
     pub(crate) marker: Option<String>,
+    /// Startup sweeps that found nothing left to end but live processes
+    /// whose environment could not be read (see [`UNREADABLE_SWEEPS`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) unreadable_sweeps: u32,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 /// One daemon run's ledger file.
@@ -149,6 +167,7 @@ impl rein_harness::agent_process::Ledger for AgentLedger {
                 start,
                 pgid: pid,
                 marker: Some(marker.to_owned()),
+                unreadable_sweeps: 0,
             },
         );
         self.save(&state);
@@ -317,7 +336,13 @@ fn end_leader(
         Status::Unknown => return Err(KillRefusal::NoIdentity(agent.pid)),
         Status::Running => {}
     }
+    // A daemon started from inside the dead daemon's agent group (an
+    // agent's shell ran `reind serve`) must not end its own group.
+    // SAFETY: a plain call about this process.
+    let own_group = unsafe { libc::getpgid(0) };
     if agent.pid == std::process::id() || agent.pgid != agent.pid
+        || own_group == -1
+        || own_group == agent.pgid as libc::pid_t
         || !launch::owned_by_me(agent.pid)
         // SAFETY: status checked that pid is a positive pid_t.
         || unsafe { libc::getpgid(agent.pid as libc::pid_t) } != agent.pgid as libc::pid_t
@@ -341,12 +366,14 @@ fn end_survivors(
 ) -> (usize, Vec<Agent>) {
     let mut ended = 0;
     // Each agent and the processes signalled for it, to check they went.
-    let mut signalled: Vec<(&Agent, Vec<Process>)> = Vec::new();
+    let mut signalled: Vec<(Agent, Vec<Process>)> = Vec::new();
     let mut kept = Vec::new();
     for agent in agents {
+        let mut agent = agent.clone();
         let mut processes = Vec::new();
         let mut retry = false;
-        match end_leader(agent, killer) {
+        let mut unreadable = Vec::new();
+        match end_leader(&agent, killer) {
             Ok(KillOutcome::Ended) => {
                 ended += 1;
                 processes.push(Process {
@@ -362,7 +389,8 @@ fn end_survivors(
         }
         if let Some(marker) = agent.marker.as_deref().filter(|_| agent.start > 0) {
             let scan = end_jobs(marker, agent.start, agent.pid);
-            retry |= !scan.complete;
+            retry |= !scan.enumerated;
+            unreadable = scan.unreadable;
             for attempt in scan.attempts {
                 ended += usize::from(attempt.sent);
                 processes.push(Process {
@@ -372,7 +400,24 @@ fn end_survivors(
             }
         }
         if retry {
-            kept.push(agent.clone());
+            // The leader or the process list is uncertain: try again with
+            // no sweep counted.
+            kept.push(agent);
+        } else if !unreadable.is_empty() {
+            agent.unreadable_sweeps += 1;
+            if agent.unreadable_sweeps < UNREADABLE_SWEEPS {
+                kept.push(agent);
+            } else {
+                // Dropped once the leader and every signalled job are
+                // confirmed gone below; the unreadable ones are left alone.
+                tracing::warn!(
+                    pid = agent.pid,
+                    unreadable = ?unreadable,
+                    sweeps = agent.unreadable_sweeps,
+                    "no longer waiting for processes whose environment cannot be read"
+                );
+                signalled.push((agent, processes));
+            }
         } else {
             signalled.push((agent, processes));
         }
@@ -391,7 +436,7 @@ fn end_survivors(
             }
         });
         if !gone {
-            kept.push(agent.clone());
+            kept.push(agent);
         }
     }
     (ended, kept)
@@ -513,6 +558,17 @@ pub(crate) mod tests {
         SystemKiller.identify(pid).expect("identity").0
     }
 
+    /// Real marker scans see every process of this user. Tests that expect
+    /// a complete scan share this; the one that starts a process hiding its
+    /// environment takes it alone.
+    static SCANS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    fn scans() -> std::sync::RwLockReadGuard<'static, ()> {
+        SCANS
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// A process that ran and is gone: a daemon that crashed.
     fn dead_owner() -> Process {
         let mut child = Command::new("sh")
@@ -584,6 +640,7 @@ pub(crate) mod tests {
     /// its agent and a job that left the agent's group, and drops the file.
     #[test]
     fn a_crashed_daemons_agent_and_its_detached_job_are_ended_at_startup() {
+        let _scans = scans();
         let data = tempfile::tempdir().expect("tempdir");
         let ledger = AgentLedger::new(data.path(), dead_owner());
         let marker = marker();
@@ -631,6 +688,7 @@ pub(crate) mod tests {
                 start: real.wrapping_add(1),
                 pgid: stranger.id(),
                 marker: None,
+                unreadable_sweeps: 0,
             },
         );
         ledger.save(&ledger.lock());
@@ -747,6 +805,7 @@ pub(crate) mod tests {
                         start: identity(leader.id()),
                         pgid,
                         marker: None,
+                        unreadable_sweeps: 0,
                     }],
                 },
             )
@@ -800,6 +859,7 @@ pub(crate) mod tests {
                     start: identity(leader.id()),
                     pgid: leader.id(),
                     marker: None,
+                    unreadable_sweeps: 0,
                 }],
             },
         )
@@ -849,6 +909,7 @@ pub(crate) mod tests {
                     start: identity(leader.id()),
                     pgid: leader.id(),
                     marker: None,
+                    unreadable_sweeps: 0,
                 }],
             },
         )
@@ -872,6 +933,7 @@ pub(crate) mod tests {
         // Isolate the process-wide descriptor limit from other tests.
         const CHILD: &str = "REIN_LEDGER_EMFILE_TEST";
         if std::env::var_os(CHILD).is_none() {
+            let _scans = scans();
             let status = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -926,6 +988,233 @@ pub(crate) mod tests {
         assert!(!ledger.path.exists());
     }
 
+    /// A live process of this user that hides its environment for as long
+    /// as it runs, like a sandboxed browser renderer: a fork that turns off
+    /// dumpability and waits. `None` when the environment stays readable
+    /// (running as root).
+    #[cfg(target_os = "linux")]
+    struct Hidden(libc::pid_t);
+
+    #[cfg(target_os = "linux")]
+    impl Hidden {
+        fn spawn() -> Option<Self> {
+            // SAFETY: a plain call with no arguments.
+            if unsafe { libc::geteuid() } == 0 {
+                return None;
+            }
+            // SAFETY: the child makes only async-signal-safe system calls.
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0, "fork");
+            if pid == 0 {
+                // SAFETY: plain system calls in the forked child.
+                unsafe {
+                    libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
+                    loop {
+                        libc::pause();
+                    }
+                }
+            }
+            let hidden = Self(pid);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match std::fs::read(format!("/proc/{pid}/environ")) {
+                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                        return Some(hidden);
+                    }
+                    _ if Instant::now() >= deadline => return None,
+                    _ => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        }
+
+        /// Not signalled: still running, not a zombie waiting to be reaped.
+        fn alive(&self) -> bool {
+            let mut status = 0;
+            // SAFETY: our own child; WNOHANG never blocks.
+            unsafe { libc::waitpid(self.0, &mut status, libc::WNOHANG) == 0 }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Hidden {
+        fn drop(&mut self) {
+            let mut status = 0;
+            // SAFETY: our own unreaped child.
+            unsafe {
+                libc::kill(self.0, libc::SIGKILL);
+                libc::waitpid(self.0, &mut status, 0);
+            }
+        }
+    }
+
+    /// A non-dumpable process that started after a crashed daemon's agent
+    /// might carry its marker but can never be read. It is never signalled,
+    /// and once the agent is gone it keeps the record for a bounded number
+    /// of starts only.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_live_unreadable_process_is_never_signalled_and_stops_keeping_the_record() {
+        let _alone = SCANS
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let data = tempfile::tempdir().unwrap();
+        let ledger = AgentLedger::new(data.path(), dead_owner());
+        let marker = marker();
+        let mut leader = agent(&marker);
+        ledger.record(leader.id(), &marker).unwrap();
+        let Some(hidden) = Hidden::spawn() else {
+            eprintln!("the environment stays readable (root); skipped");
+            leader.kill().unwrap();
+            leader.wait().unwrap();
+            return;
+        };
+        // The first start ends the agent; the hidden process stays.
+        let first = sweep(data.path(), &SystemKiller, SWEEP_WAIT);
+        assert_eq!(first, SweepReport { ended: 1, kept: 1 });
+        assert!(gone(&mut leader), "the agent outlived its crashed daemon");
+        let read = || -> Ledger {
+            serde_json::from_slice(&std::fs::read(&ledger.path).expect("kept")).expect("json")
+        };
+        assert_eq!(read().agents[0].unreadable_sweeps, 1);
+        for count in 2..UNREADABLE_SWEEPS {
+            let report = sweep(data.path(), &SystemKiller, SWEEP_WAIT);
+            assert_eq!(report, SweepReport { ended: 0, kept: 1 });
+            assert_eq!(read().agents[0].unreadable_sweeps, count);
+            assert!(hidden.alive(), "an unreadable process was signalled");
+        }
+        let last = sweep(data.path(), &SystemKiller, SWEEP_WAIT);
+        assert_eq!(last, SweepReport::default());
+        assert!(!ledger.path.exists(), "the record is kept for good");
+        assert!(hidden.alive(), "an unreadable process was signalled");
+    }
+
+    /// A listing that failed, or a leader that cannot be identified, keeps
+    /// the record without counting towards the unreadable limit.
+    #[test]
+    fn an_incomplete_listing_keeps_the_record_without_counting_a_sweep() {
+        let gone = dead_owner();
+        let record = Agent {
+            pid: gone.pid,
+            start: gone.start,
+            pgid: gone.pid,
+            marker: Some(marker()),
+            unreadable_sweeps: UNREADABLE_SWEEPS - 1,
+        };
+        let failed = |_: &str, _: u64, _: u32| launch::Scan {
+            attempts: Vec::new(),
+            enumerated: false,
+            unreadable: vec![u32::MAX],
+        };
+        let mut agents = vec![record.clone()];
+        for _ in 0..UNREADABLE_SWEEPS + 2 {
+            let (ended, kept) = end_survivors(&agents, &SystemKiller, Duration::ZERO, failed);
+            assert_eq!(ended, 0);
+            assert_eq!(kept, [record.clone()]);
+            agents = kept;
+        }
+
+        let mut leader = agent("");
+        let unknown = Agent {
+            pid: leader.id(),
+            start: identity(leader.id()),
+            pgid: leader.id(),
+            marker: Some(marker()),
+            unreadable_sweeps: UNREADABLE_SWEEPS - 1,
+        };
+        let killer = RecordingKiller {
+            unreadable: Some(leader.id()),
+            calls: Mutex::default(),
+        };
+        let (_, kept) = end_survivors(
+            std::slice::from_ref(&unknown),
+            &killer,
+            Duration::ZERO,
+            |_, _, _| launch::Scan {
+                attempts: Vec::new(),
+                enumerated: true,
+                unreadable: vec![u32::MAX],
+            },
+        );
+        leader.kill().unwrap();
+        leader.wait().unwrap();
+        assert!(killer.calls.lock().unwrap().is_empty());
+        assert_eq!(kept, [unknown]);
+
+        // Listed in full with only unreadable processes left: counted, then
+        // dropped at the limit.
+        let mut agents = vec![Agent {
+            unreadable_sweeps: 0,
+            ..record
+        }];
+        for count in 1..UNREADABLE_SWEEPS {
+            let (_, kept) = end_survivors(&agents, &SystemKiller, Duration::ZERO, |_, _, _| {
+                launch::Scan {
+                    attempts: Vec::new(),
+                    enumerated: true,
+                    unreadable: vec![u32::MAX],
+                }
+            });
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].unreadable_sweeps, count);
+            agents = kept;
+        }
+        let (_, kept) = end_survivors(&agents, &SystemKiller, Duration::ZERO, |_, _, _| {
+            launch::Scan {
+                attempts: Vec::new(),
+                enumerated: true,
+                unreadable: vec![u32::MAX],
+            }
+        });
+        assert!(kept.is_empty(), "{kept:?}");
+    }
+
+    /// A daemon started from inside a dead daemon's agent group never ends
+    /// that group, which would end the daemon itself.
+    #[test]
+    fn a_daemon_inside_the_agents_group_never_ends_it() {
+        // Joining another process group affects the whole test process.
+        const CHILD: &str = "REIN_LEDGER_OWN_GROUP_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "agent_ledger::tests::a_daemon_inside_the_agents_group_never_ends_it",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let mut leader = agent("");
+        // SAFETY: joins a group of this session, in this child process only.
+        assert_eq!(unsafe { libc::setpgid(0, leader.id() as libc::pid_t) }, 0);
+        let record = Agent {
+            pid: leader.id(),
+            start: identity(leader.id()),
+            pgid: leader.id(),
+            marker: None,
+            unreadable_sweeps: 0,
+        };
+        let killer = RecordingKiller {
+            unreadable: None,
+            calls: Mutex::default(),
+        };
+        let refused = end_leader(&record, &killer);
+        let (ended, kept) = end_survivors(
+            std::slice::from_ref(&record),
+            &killer,
+            Duration::ZERO,
+            |_, _, _| unreachable!("no marker"),
+        );
+        leader.kill().unwrap();
+        leader.wait().unwrap();
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(killer.calls.lock().unwrap().is_empty());
+        assert_eq!(ended, 0);
+        assert_eq!(kept, [record]);
+    }
+
     #[test]
     fn a_failed_marker_signal_keeps_the_launch_even_when_the_leader_is_gone() {
         let gone = dead_owner();
@@ -934,6 +1223,7 @@ pub(crate) mod tests {
             start: gone.start,
             pgid: gone.pid,
             marker: Some(marker()),
+            unreadable_sweeps: 0,
         };
         let mut job = self::agent(agent.marker.as_deref().unwrap());
         let (ended, kept) = end_survivors(
@@ -941,7 +1231,8 @@ pub(crate) mod tests {
             &SystemKiller,
             Duration::ZERO,
             |_, _, _| launch::Scan {
-                complete: true,
+                enumerated: true,
+                unreadable: Vec::new(),
                 attempts: vec![launch::Attempt {
                     pid: job.id(),
                     start: identity(job.id()),
@@ -969,6 +1260,7 @@ pub(crate) mod tests {
             start: identity(leader.id()),
             pgid: leader.id(),
             marker: Some(marker),
+            unreadable_sweeps: 0,
         };
         let exited = dead_owner();
         write_ledger(
@@ -983,6 +1275,7 @@ pub(crate) mod tests {
                         start: exited.start,
                         pgid: exited.pid,
                         marker: None,
+                        unreadable_sweeps: 0,
                     },
                 ],
             },

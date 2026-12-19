@@ -369,6 +369,31 @@ impl Tree {
         }
     }
 
+    /// End the leaf promptly and search for its detached jobs on a thread of
+    /// its own, for async callers that cannot wait for the search.
+    pub fn end_in_background(&self) {
+        #[cfg(windows)]
+        self.end();
+        #[cfg(unix)]
+        if let Some(scan) = self.end_and_take_scan() {
+            // Run it here if no thread can be started, rather than skip it.
+            let slot = Arc::new(Mutex::new(Some(scan)));
+            let theirs = Arc::clone(&slot);
+            let started = std::thread::Builder::new()
+                .name("rein-marker-scan".into())
+                .spawn(move || {
+                    if let Some(scan) = lock(&theirs).take() {
+                        scan();
+                    }
+                });
+            if started.is_err()
+                && let Some(scan) = lock(&slot).take()
+            {
+                scan();
+            }
+        }
+    }
+
     /// End the tree immediately and return any remaining search for detached
     /// jobs. Async callers must run this search on a blocking thread.
     #[cfg(unix)]
