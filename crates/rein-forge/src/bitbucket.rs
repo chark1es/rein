@@ -195,8 +195,7 @@ impl BitbucketClient {
     /// the body, not a `Link` header). A `next` link on another origin is not
     /// followed: the request would carry this account's Authorization header.
     ///
-    /// The flag is true only when more data remains: the page cap was reached
-    /// while a same-origin `next` link still existed.
+    /// The flag is true when the collection could not be read in full.
     async fn get_pages(&self, url: &str, max_pages: usize) -> Result<(Vec<Value>, bool)> {
         let mut values = Vec::new();
         let mut next = Some(url.to_owned());
@@ -208,12 +207,28 @@ impl BitbucketClient {
                 break;
             }
             pages += 1;
-            let value = self.http.get_json(&current).await?;
-            if let Some(array) = value["values"].as_array() {
-                values.extend(array.iter().cloned());
+            let value = match self.http.get_json(&current).await {
+                Err(ForgeError::NotFound(_)) if pages > 1 => {
+                    return Err(ForgeError::Parse("missing later Bitbucket page".into()));
+                }
+                result => result?,
+            };
+            let array = value["values"]
+                .as_array()
+                .ok_or_else(|| ForgeError::Parse("invalid Bitbucket list".into()))?;
+            values.extend(array.iter().cloned());
+            next = optional_text(&value, "next");
+            if next
+                .as_ref()
+                .is_some_and(|url| !crate::http::same_origin(url, &self.api))
+                || (next.is_none()
+                    && value["size"]
+                        .as_u64()
+                        .is_some_and(|size| size > values.len() as u64))
+            {
+                has_more = true;
+                break;
             }
-            next = optional_text(&value, "next")
-                .filter(|next| crate::http::same_origin(next, &self.api));
         }
         Ok((values, has_more))
     }
@@ -532,9 +547,6 @@ impl Forge for BitbucketClient {
         Ok(ForgeCommentPage {
             repo: repo.clone(),
             number,
-            // Only true when the tenth page still linked a next page this
-            // client did not read; a short page is the end even if it had
-            // exactly as many rows as some earlier fetch.
             has_more,
             comments,
             threads,
@@ -554,10 +566,17 @@ impl Forge for BitbucketClient {
             self.repo_url(repo),
             urlencode(&sha)
         );
-        let (values, _) = self
-            .get_pages(&url, 5)
-            .await
-            .unwrap_or_else(|_| (Vec::new(), false));
+        // A commit nothing reported on is a 200 with no rows. A failed or
+        // rate-limited read is an error, never an empty, "unknown" list a
+        // watch would take as the new state.
+        let values = match self.get_pages(&url, 5).await {
+            Ok((values, false)) => values,
+            Ok((_, true)) => {
+                return Err(ForgeError::Parse("incomplete Bitbucket status list".into()));
+            }
+            Err(ForgeError::NotFound(_)) => Vec::new(),
+            Err(error) => return Err(error),
+        };
         let checks = values.iter().map(map_status).collect::<Vec<_>>();
         Ok(finish_checks(repo, number, sha, checks))
     }
@@ -1040,6 +1059,7 @@ fn map_status(value: &Value) -> ForgeCheck {
         status: bitbucket_check_status(value["state"].as_str().unwrap_or_default()),
         details_url: optional_text(value, "url"),
         required: None,
+        expected: None,
         description: optional_text(value, "description"),
         duration_ms: duration_ms(created_at.as_ref(), updated_at.as_ref()),
         started_at: created_at,

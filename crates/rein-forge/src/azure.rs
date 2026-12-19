@@ -790,6 +790,7 @@ impl Forge for AzureDevOpsClient {
                 completed_at: None,
                 duration_ms: None,
                 required,
+                expected: None,
             });
         }
         Ok(finish_checks(repo, number, sha, checks))
@@ -1408,6 +1409,7 @@ fn map_status(value: &Value) -> ForgeCheck {
         status: azure_check_status(value["state"].as_str().unwrap_or_default()),
         details_url: optional_text(value, "targetUrl"),
         required: None,
+        expected: None,
         description: optional_text(value, "description"),
         duration_ms: duration_ms(created_at.as_ref(), updated_at.as_ref()),
         started_at: created_at,

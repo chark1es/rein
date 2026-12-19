@@ -107,3 +107,39 @@ fn linear_capabilities_round_trip_in_their_own_field() {
         other => panic!("unexpected response: {other:?}"),
     }
 }
+
+/// A check row from a daemon that predates `expected` still parses, and a
+/// reported check (`expected: None`) sends the same JSON as before, so an
+/// older client never sees an unfamiliar key on an ordinary check.
+#[test]
+fn a_check_without_expected_reads_and_writes_as_before() {
+    let old = serde_json::json!({
+        "name": "build",
+        "status": "success",
+        "details_url": null,
+        "description": null,
+        "started_at": null,
+        "completed_at": null,
+        "duration_ms": null,
+        "required": true
+    });
+    let check: rein_protocol::ForgeCheck = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(check.expected, None);
+    assert_eq!(serde_json::to_value(&check).unwrap(), old);
+
+    let mut placeholder = check;
+    placeholder.status = rein_protocol::ForgeCheckStatus::Queued;
+    placeholder.expected = Some(true);
+    let sent = serde_json::to_value(&placeholder).unwrap();
+    assert_eq!(sent["expected"], serde_json::json!(true));
+    // An older client's ForgeCheck ignores the extra key.
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    struct OldCheck {
+        name: String,
+        status: rein_protocol::ForgeCheckStatus,
+        required: Option<bool>,
+    }
+    let read: OldCheck = serde_json::from_value(sent).unwrap();
+    assert_eq!(read.status, rein_protocol::ForgeCheckStatus::Queued);
+}

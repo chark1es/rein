@@ -10,12 +10,12 @@
 
 use async_trait::async_trait;
 use rein_protocol::{
-    ForgeCapabilities, ForgeCheck, ForgeChecks, ForgeChecksState, ForgeComment, ForgeCommentPage,
-    ForgeCommit, ForgeCommits, ForgeDiffPage, ForgeDiffSide, ForgeFileDiff, ForgeFileStatus,
-    ForgeIssue, ForgeIssueComment, ForgeIssueCommentPage, ForgeIssueFilter, ForgeIssuePage,
-    ForgeIssueUpdate, ForgeKind, ForgeLabel, ForgeMergeable, ForgeNewPr, ForgePrFilter,
-    ForgePrState, ForgePrSummary, ForgePullRequest, ForgeRepoRef, ForgeReview, ForgeReviewComment,
-    ForgeReviewState, ForgeReviewThread,
+    ForgeCapabilities, ForgeCheck, ForgeCheckStatus, ForgeChecks, ForgeChecksState, ForgeComment,
+    ForgeCommentPage, ForgeCommit, ForgeCommits, ForgeDiffPage, ForgeDiffSide, ForgeFileDiff,
+    ForgeFileStatus, ForgeIssue, ForgeIssueComment, ForgeIssueCommentPage, ForgeIssueFilter,
+    ForgeIssuePage, ForgeIssueUpdate, ForgeKind, ForgeLabel, ForgeMergeable, ForgeNewPr,
+    ForgePrFilter, ForgePrState, ForgePrSummary, ForgePullRequest, ForgeRepoRef, ForgeReview,
+    ForgeReviewComment, ForgeReviewState, ForgeReviewThread,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -27,9 +27,22 @@ use crate::common::{
     validate_repo,
 };
 use crate::error::{ForgeError, Result};
-use crate::http::{ForgeHttp, next_link};
+use crate::http::{ForgeHttp, header_u64, next_link};
 use crate::remote::{api_base_url, validate_base_url};
 use crate::{Forge, ForgeViewer, PrPage};
+
+/// Job pages read when GitLab states no total (100 jobs each). Without a
+/// total, more pages than this is an error.
+const JOB_PAGES_UNCOUNTED: usize = 5;
+
+/// The most jobs read when GitLab states the pipeline's total (`x-total`).
+/// Large monorepo pipelines run several hundred jobs; a longer list is an
+/// error rather than a guess.
+const JOB_ROWS_MAX: u64 = 5_000;
+
+/// The most job pages read for a stated total (100 jobs each, the most
+/// GitLab serves per page).
+const JOB_PAGES_MAX: u64 = JOB_ROWS_MAX / 100;
 
 /// GitLab REST v4 client.
 pub struct GitLabClient {
@@ -70,26 +83,106 @@ impl GitLabClient {
         format!("{}/merge_requests/{number}", self.project_url(repo))
     }
 
-    async fn get_all(&self, url: &str, max_pages: usize) -> Result<Vec<Value>> {
+    async fn get_pages(&self, url: &str, max_pages: usize) -> Result<(Vec<Value>, bool)> {
         let mut values = Vec::new();
         let mut next = Some(url.to_owned());
         let mut page = 0;
         while let Some(current) = next {
             page += 1;
             if page > max_pages {
-                break;
+                return Ok((values, true));
             }
             let response = self
                 .http
                 .request(Method::GET, &current, None, false)
                 .await?;
             let headers = response.headers.clone();
-            let value = self.http.json(response)?;
-            let Some(array) = value.as_array() else {
-                break;
+            let value = match self.http.json(response) {
+                Err(ForgeError::NotFound(_) | ForgeError::Forbidden { .. }) if page > 1 => {
+                    return Err(ForgeError::Parse("missing later GitLab page".into()));
+                }
+                result => result?,
             };
+            let array = value
+                .as_array()
+                .ok_or_else(|| ForgeError::Parse("invalid GitLab list".into()))?;
             values.extend(array.iter().cloned());
             next = next_link(&headers);
+            if next.is_none()
+                && (header_u64(&headers, "x-total")
+                    .is_some_and(|total| total > values.len() as u64)
+                    || header_u64(&headers, "x-next-page").is_some_and(|page| page > 0))
+            {
+                return Ok((values, true));
+            }
+        }
+        Ok((values, false))
+    }
+
+    /// Every job of a pipeline, or an error when the list is incomplete.
+    ///
+    /// Page one's `x-total` (and `x-total-pages`) sizes the read, up to
+    /// [`JOB_ROWS_MAX`] jobs; a larger total is an error before page two.
+    /// A total that changes between pages, more rows than the total, a list
+    /// that ends before it, or, without a total, more than
+    /// [`JOB_PAGES_UNCOUNTED`] pages is an error too. A 403 or 404 on page
+    /// one is returned as is (the caller falls back to the pipeline row); on
+    /// a later page it is an incomplete list.
+    async fn job_pages(&self, url: &str) -> Result<Vec<Value>> {
+        let incomplete = || ForgeError::Parse("incomplete GitLab job list".into());
+        let mut values = Vec::new();
+        let mut total = None;
+        let mut max_pages = JOB_PAGES_UNCOUNTED;
+        let mut next = Some(url.to_owned());
+        let mut page = 0;
+        while let Some(current) = next.take() {
+            page += 1;
+            if page > max_pages {
+                return Err(incomplete());
+            }
+            let response = self
+                .http
+                .request(Method::GET, &current, None, false)
+                .await?;
+            let headers = response.headers.clone();
+            let value = match self.http.json(response) {
+                Err(ForgeError::NotFound(_) | ForgeError::Forbidden { .. }) if page > 1 => {
+                    return Err(ForgeError::Parse("missing later GitLab page".into()));
+                }
+                result => result?,
+            };
+            let rows = value
+                .as_array()
+                .ok_or_else(|| ForgeError::Parse("invalid GitLab list".into()))?;
+            values.extend(rows.iter().cloned());
+            if let Some(count) = header_u64(&headers, "x-total") {
+                // A total that changes between pages is a moving list.
+                if *total.get_or_insert(count) != count || values.len() as u64 > count {
+                    return Err(incomplete());
+                }
+                if page == 1 {
+                    if count > JOB_ROWS_MAX {
+                        return Err(ForgeError::Parse(format!(
+                            "the GitLab pipeline has {count} jobs, more than rein reads"
+                        )));
+                    }
+                    let per_page = (rows.len() as u64).max(1);
+                    let pages = header_u64(&headers, "x-total-pages")
+                        .unwrap_or_else(|| count.div_ceil(per_page))
+                        .max(1);
+                    if pages > JOB_PAGES_MAX {
+                        return Err(incomplete());
+                    }
+                    max_pages = usize::try_from(pages).map_err(|_| incomplete())?;
+                }
+            }
+            next = next_link(&headers);
+            if next.is_none()
+                && (total.is_some_and(|count| count != values.len() as u64)
+                    || header_u64(&headers, "x-next-page").is_some_and(|page| page > 0))
+            {
+                return Err(incomplete());
+            }
         }
         Ok(values)
     }
@@ -265,7 +358,7 @@ impl Forge for GitLabClient {
     async fn list_comments(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgeCommentPage> {
         validate_repo(repo)?;
         let url = format!("{}/discussions?per_page=100", self.mr_url(repo, number));
-        let discussions = self.get_all(&url, 5).await?;
+        let (discussions, _) = self.get_pages(&url, 5).await?;
         let mut comments = Vec::new();
         let mut threads = Vec::new();
         for discussion in &discussions {
@@ -300,9 +393,11 @@ impl Forge for GitLabClient {
         } else {
             let url = format!("{}/pipelines?sha={sha}&per_page=1", self.project_url(repo));
             let value = self.http.get_json(&url).await?;
+            // No pipeline is an empty list; anything else is not an answer.
             value
                 .as_array()
-                .and_then(|pipelines| pipelines.first())
+                .ok_or_else(|| ForgeError::Parse("invalid GitLab pipeline list".into()))?
+                .first()
                 .cloned()
                 .unwrap_or(Value::Null)
         };
@@ -312,10 +407,17 @@ impl Forge for GitLabClient {
                 "{}/pipelines/{id}/jobs?per_page=100",
                 self.project_url(repo)
             );
-            if let Ok(jobs) = self.get_all(&jobs_url, 5).await {
-                for job in &jobs {
-                    checks.push(map_job(job));
-                }
+            // Jobs this token may not list (hidden pipelines answer 403 or
+            // 404) leave the pipeline's own status, which already sums every
+            // job. Any other failure fails the read: a rate limit or a 5xx is
+            // not an empty job list.
+            let jobs = match self.job_pages(&jobs_url).await {
+                Ok(jobs) => jobs,
+                Err(ForgeError::NotFound(_) | ForgeError::Forbidden { .. }) => Vec::new(),
+                Err(error) => return Err(error),
+            };
+            for job in &jobs {
+                checks.push(map_job(job));
             }
         }
         if checks.is_empty() && pipeline["status"].as_str().is_some() {
@@ -327,7 +429,7 @@ impl Forge for GitLabClient {
     async fn list_commits(&self, repo: &ForgeRepoRef, number: u32) -> Result<ForgeCommits> {
         validate_repo(repo)?;
         let url = format!("{}/commits?per_page=100", self.mr_url(repo, number));
-        let values = self.get_all(&url, 5).await?;
+        let (values, _) = self.get_pages(&url, 5).await?;
         // GitLab lists the newest commit first; the tab reads oldest first.
         let commits = values
             .iter()
@@ -872,12 +974,17 @@ fn map_job(value: &Value) -> ForgeCheck {
     let completed_at = parse_optional_datetime(value.get("finished_at"), "finished_at")
         .ok()
         .flatten();
+    let allow_failure = value["allow_failure"].as_bool();
     ForgeCheck {
         name: text(value, "name"),
-        status: gitlab_check_status(value["status"].as_str().unwrap_or_default()),
+        status: job_status(
+            gitlab_check_status(value["status"].as_str().unwrap_or_default()),
+            allow_failure == Some(true),
+        ),
         details_url: optional_text(value, "web_url"),
         // A job that may not fail is what GitLab gates the merge on.
-        required: value["allow_failure"].as_bool().map(|allowed| !allowed),
+        required: allow_failure.map(|allowed| !allowed),
+        expected: None,
         description: optional_text(value, "failure_reason"),
         duration_ms: value["duration"]
             .as_f64()
@@ -888,12 +995,35 @@ fn map_job(value: &Value) -> ForgeCheck {
     }
 }
 
+/// A job's status as the pipeline counts it.
+///
+/// GitLab passes a pipeline "with warnings" when a job that is allowed to fail
+/// fails or is cancelled, and a manual job that is allowed to fail (the usual
+/// manual deploy) never holds the pipeline up. Both read as neutral, so such a
+/// job neither fails the PR nor keeps it pending forever. A blocking manual
+/// job (`allow_failure: false`) really does wait for someone, and stays
+/// "action required".
+fn job_status(status: ForgeCheckStatus, allow_failure: bool) -> ForgeCheckStatus {
+    match status {
+        ForgeCheckStatus::Failure
+        | ForgeCheckStatus::Cancelled
+        | ForgeCheckStatus::TimedOut
+        | ForgeCheckStatus::ActionRequired
+            if allow_failure =>
+        {
+            ForgeCheckStatus::Neutral
+        }
+        status => status,
+    }
+}
+
 fn map_pipeline(value: &Value) -> ForgeCheck {
     ForgeCheck {
         name: "pipeline".into(),
         status: gitlab_check_status(value["status"].as_str().unwrap_or_default()),
         details_url: optional_text(value, "web_url"),
         required: None,
+        expected: None,
         description: optional_text(value, "ref"),
         started_at: None,
         completed_at: None,

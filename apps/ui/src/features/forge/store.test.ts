@@ -20,6 +20,7 @@ import {
   checksLabel,
   ForgeApi,
   forgeLabel,
+  keyedChecks,
   linkedPullLabel,
   logCheck,
   mergeableLabel,
@@ -360,6 +361,15 @@ const gitHubChecks: ForgeChecks = {
 };
 
 describe("check actions", () => {
+  test("keeps separate rows when a run and a commit status share a name", () => {
+    const [build] = gitHubChecks.checks as [ForgeChecks["checks"][number]];
+    const status = { ...build, status: "failure" as const, details_url: null };
+    const rows = keyedChecks([build, status, status]);
+    expect(new Set(rows.map(({ key }) => key)).size).toBe(3);
+    expect(rows.map(({ check }) => check)).toEqual([build, status, status]);
+    expect(keyedChecks([status, build])[1]?.key).toBe(rows[0]?.key);
+  });
+
   test("marks only the checks the forge says are required", () => {
     const [build, test_, lint] = gitHubChecks.checks as [
       ForgeChecks["checks"][number],
@@ -371,6 +381,15 @@ describe("check actions", () => {
     // Unknown (`null`) is not shown as optional.
     expect(requiredMark(lint)).toBeNull();
     expect(requiredMark({ ...build, required: false })).toBeNull();
+  });
+
+  test("says when a required check has not reported yet", () => {
+    const [build] = gitHubChecks.checks as [ForgeChecks["checks"][number]];
+    const expected = { ...build, status: "queued" as const, required: true, expected: true };
+    expect(requiredMark(expected)).toBe("required, not reported yet");
+    // A daemon that predates the field sends none: a plain required mark.
+    const { expected: _absent, ...older } = expected;
+    expect(requiredMark(older)).toBe("required");
   });
 
   test("View log picks a failing check that has a link", () => {

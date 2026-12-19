@@ -1,0 +1,11 @@
+{
+  "state": "success",
+  "sha": "9f2c1d0e8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d",
+  "total_count": 1,
+  "statuses": [
+    {"id": 31001, "state": "success", "context": "Vercel",
+     "description": "Deployment has completed",
+     "target_url": "https://vercel.com/acme/widget/abc",
+     "created_at": "2026-11-12T10:00:00Z", "updated_at": "2026-11-12T10:02:00Z"}
+  ]
+}

@@ -2049,9 +2049,24 @@ impl WatchedPr {
             } else {
                 previous_failure_seen
             };
-            let events = events_between(&previous, &snapshot, viewer, prior_failure);
+            // A read that lists no checks for a commit that had some is not
+            // news: checks do not vanish from a commit. Taking it as the new
+            // baseline would wake "checks finished" now and replay every
+            // failure as new on the next full read, so the checks this
+            // watcher already knows stay its baseline.
+            let mut seen = snapshot.clone();
+            let mut failure_now = failure_now;
+            if !new_head
+                && !has_reported_checks(&seen.checks)
+                && has_reported_checks(&previous.checks)
+            {
+                seen.checks = previous.checks.clone();
+                failure_now = previous_failure_seen;
+            }
+            let events = events_between(&previous, &seen, viewer, prior_failure);
+            let message = (!events.is_empty()).then(|| wake_message(&events, &seen));
             watch.failure_seen = failure_now;
-            watch.baseline = Some(snapshot.clone());
+            watch.baseline = Some(seen);
             if events.is_empty() {
                 if terminal {
                     // Already merged or closed when this watcher last looked:
@@ -2073,7 +2088,7 @@ impl WatchedPr {
             // terminal one. `poll_once` removes it after a delivered wake.
             wakes.push(Wake {
                 thread_id: ThreadId::new(thread.clone()),
-                message: wake_message(&events, &snapshot),
+                message: message.unwrap_or_default(),
                 ends_watch: terminal || last_comment,
                 generation: watch.generation,
                 previous,
@@ -2145,6 +2160,14 @@ impl WatchEvent {
     }
 }
 
+/// Expected rows belong in the UI count but are not reports from CI.
+fn has_reported_checks(checks: &ForgeChecks) -> bool {
+    checks
+        .checks
+        .iter()
+        .any(|check| check.expected != Some(true))
+}
+
 fn events_between(
     previous: &PrSnapshot,
     next: &PrSnapshot,
@@ -2203,7 +2226,11 @@ fn events_between(
         events.push(WatchEvent::RequiredChecksPassed { url: url.clone() });
     }
 
-    if prior_failure && previous.checks.pending > 0 && next.checks.pending == 0 {
+    if prior_failure
+        && previous.checks.pending > 0
+        && next.checks.pending == 0
+        && has_reported_checks(&next.checks)
+    {
         events.push(WatchEvent::ChecksFinishedAfterFailure {
             passed: next.checks.passed,
             failed: next.checks.failed,
@@ -2626,6 +2653,7 @@ mod tests {
             completed_at: completed.map(at),
             duration_ms: None,
             required,
+            expected: None,
         }
     }
 
@@ -2699,6 +2727,7 @@ mod tests {
         checks: ForgeChecks,
         comments: ForgeCommentPage,
         error: Option<PrSourceError>,
+        checks_error: Option<PrSourceError>,
         get_pr_calls: usize,
         /// The account and number of every `get_pr` call, in order.
         get_pr_reads: Vec<(String, u32)>,
@@ -2735,6 +2764,7 @@ mod tests {
                     ),
                     comments: comments(Vec::new(), Vec::new()),
                     error: None,
+                    checks_error: None,
                     get_pr_calls: 0,
                     get_pr_reads: Vec::new(),
                     check_calls: 0,
@@ -2871,7 +2901,7 @@ mod tests {
             }
             let mut state = self.state();
             state.check_calls += 1;
-            if let Some(error) = &state.error {
+            if let Some(error) = state.checks_error.as_ref().or(state.error.as_ref()) {
                 return Err(error.clone());
             }
             Ok(state.checks.clone())
@@ -3365,6 +3395,48 @@ mod tests {
         // The same state is not news twice.
         service.poll_once().await;
         assert_eq!(sink.wakes().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_gitlab_cancellation_wakes_once_after_cleanup_finishes() {
+        use rein_forge::{Forge, GitLabClient};
+        use serde_json::json;
+        use wiremock::matchers::path_regex;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let client = GitLabClient::new(&server.uri(), "", 120).unwrap();
+        let gitlab = ForgeRepoRef {
+            forge: rein_protocol::ForgeKind::GitLab,
+            base_url: server.uri(),
+            ..repo()
+        };
+        Mock::given(path_regex(r"/merge_requests/7$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sha": "sha-1", "head_pipeline": {"id": 77}
+            })))
+            .mount(&server)
+            .await;
+        let (service, source, sink) = service().await;
+        watched(&service, &sink, &thread("th_cancel")).await;
+        for (status, finished, wakes) in [
+            ("canceling", None, 0),
+            ("canceled", Some("2026-01-01T00:00:03Z"), 1),
+            ("canceled", Some("2026-01-01T00:00:03Z"), 1),
+        ] {
+            let _jobs = Mock::given(path_regex(r"/pipelines/77/jobs$"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+                    "name": "build", "status": status, "allow_failure": false,
+                    "finished_at": finished
+                }])))
+                .mount_as_scoped(&server)
+                .await;
+            let checks = client.list_checks(&gitlab, 7).await.unwrap();
+            source.set(|state| state.checks = checks);
+            service.poll_once().await;
+            assert_eq!(sink.wakes().len(), wakes);
+        }
+        assert!(sink.wakes()[0].1.contains("Checks failed"));
     }
 
     #[tokio::test]
@@ -3966,6 +4038,212 @@ mod tests {
             );
         });
         service.poll_once().await;
+        assert!(sink.wakes().is_empty(), "{:?}", sink.wakes());
+    }
+
+    #[tokio::test]
+    async fn a_read_with_no_checks_does_not_replay_a_known_failure() {
+        let (service, source, sink) = service().await;
+        let thread_id = thread("th_empty_read");
+        watched(&service, &sink, &thread_id).await;
+
+        let failed = || {
+            checks(
+                "sha-1",
+                vec![check(
+                    "build",
+                    ForgeCheckStatus::Failure,
+                    Some(true),
+                    Some(3),
+                )],
+            )
+        };
+        source.set(|state| state.checks = failed());
+        service.poll_once().await;
+        assert_eq!(sink.wakes().len(), 1);
+
+        // Branch protection can pad an empty read with an expected build.
+        // Neither that nor a completely empty read can erase the failure.
+        let mut expected = check("build", ForgeCheckStatus::Queued, Some(true), None);
+        expected.expected = Some(true);
+        source.set(|state| state.checks = checks("sha-1", vec![expected]));
+        service.poll_once().await;
+        source.set(|state| state.checks = failed());
+        service.poll_once().await;
+        assert_eq!(sink.wakes().len(), 1);
+
+        source.set(|state| state.checks = checks("sha-1", Vec::new()));
+        service.poll_once().await;
+        source.set(|state| state.checks = failed());
+        service.poll_once().await;
+        let wakes = sink.wakes();
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+    }
+
+    #[tokio::test]
+    async fn a_read_with_no_checks_does_not_say_the_checks_finished() {
+        let (service, source, sink) = service().await;
+        let thread_id = thread("th_empty_finish");
+        source.set(|state| {
+            state.checks = checks(
+                "sha-1",
+                vec![
+                    check("build", ForgeCheckStatus::Failure, Some(true), Some(3)),
+                    check("test", ForgeCheckStatus::InProgress, Some(true), None),
+                ],
+            );
+        });
+        watched(&service, &sink, &thread_id).await;
+
+        // `test` is still running; a read that lists nothing must not read as
+        // "the other checks finished".
+        source.set(|state| state.checks = checks("sha-1", Vec::new()));
+        service.poll_once().await;
+        assert!(sink.wakes().is_empty(), "{:?}", sink.wakes());
+
+        // An expected row must preserve the failure flag too.
+        let mut expected = check("build", ForgeCheckStatus::Queued, Some(true), None);
+        expected.expected = Some(true);
+        source.set(|state| state.checks = checks("sha-1", vec![expected]));
+        service.poll_once().await;
+        assert!(sink.wakes().is_empty());
+
+        // When `test` really finishes, that is the one wake.
+        source.set(|state| {
+            state.checks = checks(
+                "sha-1",
+                vec![
+                    check("build", ForgeCheckStatus::Failure, Some(true), Some(3)),
+                    check("test", ForgeCheckStatus::Success, Some(true), Some(5)),
+                ],
+            );
+        });
+        service.poll_once().await;
+        let wakes = sink.wakes();
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        assert!(wakes[0].1.contains("other checks"), "{wakes:?}");
+    }
+
+    #[tokio::test]
+    async fn losing_a_rule_source_cannot_announce_that_required_checks_passed() {
+        let (service, source, sink) = service().await;
+        let build = check("build", ForgeCheckStatus::Success, Some(true), Some(3));
+        let mut expected = check("test", ForgeCheckStatus::Queued, Some(true), None);
+        expected.expected = Some(true);
+        source.set(|state| state.checks = checks("sha-1", vec![build.clone(), expected]));
+        watched(&service, &sink, &thread("th_rule_outage")).await;
+
+        source.set(|state| {
+            state.checks = checks("sha-1", vec![build]);
+            state.checks_error = Some(PrSourceError::Other("rules returned HTTP 502".into()));
+        });
+        service.poll_once().await;
+        assert!(sink.wakes().is_empty());
+        source.set(|state| {
+            state.checks_error = None;
+            let test = check("test", ForgeCheckStatus::Success, Some(true), Some(4));
+            state.checks = checks("sha-1", vec![state.checks.checks[0].clone(), test]);
+        });
+        service.poll_once().await;
+        assert_eq!(sink.wakes().len(), 1);
+        assert!(sink.wakes()[0].1.contains("required checks passed"));
+    }
+
+    #[tokio::test]
+    async fn a_rule_blip_cannot_say_the_other_checks_finished_early_or_twice() {
+        // Gitea: `build` failed and the required `deploy-?` has not
+        // reported. One poll loses the rule read (a 502 on the branch, a 403
+        // on the admin-only fallback); the forge fails that read instead of
+        // dropping the placeholder.
+        let (service, source, sink) = service().await;
+        let build = check("build", ForgeCheckStatus::Failure, Some(true), Some(3));
+        let mut expected = check("deploy-?", ForgeCheckStatus::Queued, Some(true), None);
+        expected.expected = Some(true);
+        let waiting = checks("sha-1", vec![build.clone(), expected]);
+        source.set(|state| state.checks = waiting.clone());
+        watched(&service, &sink, &thread("th_gitea_rule_blip")).await;
+
+        source.set(|state| {
+            state.checks = checks("sha-1", vec![build.clone()]);
+            state.checks_error = Some(PrSourceError::Other("Gitea returned HTTP 502".into()));
+        });
+        service.poll_once().await;
+        source.set(|state| {
+            state.checks_error = None;
+            state.checks = waiting.clone();
+        });
+        service.poll_once().await;
+        assert!(sink.wakes().is_empty(), "{:?}", sink.wakes());
+
+        // `deploy-1` really finishes: that is the one wake.
+        source.set(|state| {
+            let deploy = check("deploy-1", ForgeCheckStatus::Success, Some(true), Some(5));
+            state.checks = checks("sha-1", vec![build.clone(), deploy]);
+        });
+        service.poll_once().await;
+        service.poll_once().await;
+        let wakes = sink.wakes();
+        assert_eq!(wakes.len(), 1, "{wakes:?}");
+        assert!(wakes[0].1.contains("other checks"), "{wakes:?}");
+    }
+
+    #[tokio::test]
+    async fn a_flapping_workflow_runs_read_never_revives_a_replaced_cancellation() {
+        // GitHub drops a cancelled run a newer run replaced. When the runs
+        // read fails, the check read fails too, so the cancellation never
+        // comes back as a failure the watch has not seen.
+        let (service, source, sink) = service().await;
+        let newer = checks(
+            "sha-1",
+            vec![check(
+                "build",
+                ForgeCheckStatus::InProgress,
+                Some(false),
+                None,
+            )],
+        );
+        source.set(|state| state.checks = newer.clone());
+        watched(&service, &sink, &thread("th_runs_flap")).await;
+        for _ in 0..3 {
+            source.set(|state| {
+                state.checks_error = Some(PrSourceError::Other(
+                    "GitHub returned HTTP 502 for workflow runs".into(),
+                ));
+            });
+            service.poll_once().await;
+            source.set(|state| {
+                state.checks_error = None;
+                state.checks = newer.clone();
+            });
+            service.poll_once().await;
+        }
+        assert!(sink.wakes().is_empty(), "{:?}", sink.wakes());
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_read_keeps_the_baseline_and_wakes_nothing() {
+        let (service, source, sink) = service().await;
+        let thread_id = thread("th_failed_read");
+        source.set(|state| {
+            state.checks = checks(
+                "sha-1",
+                vec![
+                    check("build", ForgeCheckStatus::Failure, Some(true), Some(3)),
+                    check("test", ForgeCheckStatus::InProgress, Some(true), None),
+                ],
+            );
+        });
+        watched(&service, &sink, &thread_id).await;
+
+        source.reset_calls();
+        source.set(|state| {
+            state.checks_error = Some(PrSourceError::Other("the forge returned HTTP 502".into()));
+        });
+        service.poll_once().await;
+        assert_eq!(source.check_calls(), 1);
+        source.set(|state| state.checks_error = None);
+        service.poll_once().await;
+        assert_eq!(source.check_calls(), 2);
         assert!(sink.wakes().is_empty(), "{:?}", sink.wakes());
     }
 
@@ -5612,16 +5890,16 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/api/v3/repos/acme/widget/commits/sha-1/check-runs"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({"check_runs": []})),
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"total_count": 0, "check_runs": []})),
             )
             .mount(&server)
             .await;
         Mock::given(method("GET"))
             .and(path("/api/v3/repos/acme/widget/commits/sha-1/status"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"state": "success", "statuses": []})),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"state": "success", "total_count": 0, "statuses": []}),
+            ))
             .mount(&server)
             .await;
 

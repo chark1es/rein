@@ -65,6 +65,7 @@
     "nothing": "失敗したチェックはありません"
   },
   "required": "必須",
+  "requiredExpected": "必須・未報告",
   "open": {
     "button": "PR を作成",
     "needsThread": "先にこのリポジトリでスレッドを開いてください。スレッドのブランチが PR の head になります",

@@ -62,7 +62,10 @@ async fn github_server(protection: ResponseTemplate, rules: ResponseTemplate) ->
         .and(path(format!(
             "{base}/commits/9f2c1d0e8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d/status"
         )))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"statuses": []})))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"total_count": 0, "statuses": []})),
+        )
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -254,9 +257,9 @@ async fn gitlab_rerun_retries_the_head_pipeline() {
         .rerun_failed_checks(&repo(ForgeKind::GitLab, &server.uri()), 7)
         .await
         .unwrap();
-    // Two jobs failed (`test` and the allow-failure `lint`); the pipeline retry
-    // re-queues both.
-    assert_eq!(requested, 2);
+    // Only `test` failed the pipeline: the allow-failure `lint` passed it
+    // "with warnings", so it is not counted (the retry re-queues it anyway).
+    assert_eq!(requested, 1);
 }
 
 #[tokio::test]
@@ -293,7 +296,7 @@ async fn gitea_server(protection: ResponseTemplate) -> MockServer {
         .await;
     Mock::given(method("GET"))
         .and(path(format!("{base}/commits/abc123/statuses")))
-        .respond_with(ok(GT_STATUSES))
+        .respond_with(ok(GT_STATUSES).insert_header("x-total-count", "2"))
         .mount(&server)
         .await;
     Mock::given(method("GET"))

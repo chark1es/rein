@@ -42,6 +42,7 @@ import {
   checksLabel,
   ForgeApi,
   forgeLabel,
+  keyedChecks,
   logCheck,
   mergeableLabel,
   mergeDiffPages,
@@ -1857,8 +1858,8 @@ function PrDetail({
                       {checksLabel(checks.state, checks.passed, checks.total)} ·{" "}
                       <span className="q-mono">{checks.head_sha.slice(0, 8)}</span>
                     </div>
-                    {checks.checks.map((check) => (
-                      <div className="q-chk" key={check.name}>
+                    {keyedChecks(checks.checks).map(({ check, key }) => (
+                      <div className="q-chk" key={key}>
                         <CheckIcon status={check.status} />
                         <span className="grow">
                           {check.name}
@@ -2052,8 +2053,8 @@ function PrDetail({
                   ))}
                 </LoadingState>
               ) : checks && checks.checks.length > 0 ? (
-                checks.checks.slice(0, 8).map((check) => (
-                  <div className="q-chk" key={check.name}>
+                keyedChecks(checks.checks.slice(0, 8)).map(({ check, key }) => (
+                  <div className="q-chk" key={key}>
                     <CheckIcon status={check.status} />
                     <span className="grow">
                       {check.name}

@@ -14992,6 +14992,64 @@ made the shell's logging panic.
   rewrites its plist. launchd's `KeepAlive` still restarts a service that exits 78; only the
   desktop stops. The systemd unit does not read the login shell yet.
 
+## ADR-226: A PR's check list is complete or an error, and lists required checks that have not reported
+
+**Status:** Accepted (2026-12-18). Extends ADR-112 (PR rows and the watch). Ports t3code #32620,
+#18775, #58854, #30434 and #51043.
+
+**Problem.** A check list was assembled from several reads (GitHub check runs plus the combined
+status, Gitea status pages, GitLab jobs, Bitbucket statuses), and a failed or rate-limited sub-read
+was skipped. The rest, often one green deploy status, came back as a complete answer, so a PR watch
+woke the agent with "the required checks passed" while CI still ran, and the next full read made an
+old failure look new. Required checks that had not started yet were invisible. Gitea's status
+history counted every post, cancelled superseded GitHub runs and GitLab's allowed failures failed a
+PR, and a manual GitLab deploy kept it pending forever. A rate-limited review-thread read showed
+every resolved thread as open.
+
+### Decision
+
+1. **Complete or an error.** Every `list_checks` source is read in full (all pages); a failed page
+   fails the request. That covers the sources that only shape the list too: GitHub's branch rules
+   (classic protection and every rulesets page) and workflow runs, and Gitea's branch rule. Only
+   answers that mean "nothing here" or "no access", and so are the same on every poll, are kept: a
+   404 combined status or Bitbucket status list, GitLab jobs the token may not list (the pipeline
+   row stands in), and a 403 or 404 on a rule source or on the workflow runs. A 5xx, a rate limit
+   or a malformed answer from any of them fails the read. A page cap is sized from the stated
+   total where the forge gives one (Gitea's status history and GitLab's jobs: up to 5,000 rows
+   each), and reaching any cap while rows remain is an error. Lists paged by `Link: next`
+   (GitHub's rulesets and workflow runs) are read without ETag revalidation, because a 304 has
+   no `Link` header and a cached first page would read as the last. The
+   watch treats the error as a failed read and keeps its baseline. No `partial` flag is added: no
+   consumer can use a partial list safely, and the UI checks poller already keeps the last good
+   answer on a failed poll.
+2. **Expected placeholders.** `ForgeCheck.expected: Option<bool>` (additive, `serde(default)`,
+   optional in TS, omitted when `None`). For each required rule nothing reported matches, the forge
+   layer appends a `queued`, `required: true`, `expected: true` check named after the rule. An older
+   client shows it as a queued check; a newer one marks it "required, not reported yet".
+3. **Gitea rules as Gitea compiles them.** The newest status per context wins (`updated_at`, then
+   id). Rules come from `/branches/{b}` (read access), falling back to `/branch_protections/{b}`.
+   Globs follow gobwas with no separator; a rule Gitea would not compile gates nothing, and one the
+   matcher cannot evaluate faithfully makes every reported check required and keeps its own
+   pending placeholder.
+4. **Superseded and allowed.** A cancelled GitHub check run whose `pull_request` workflow run has a
+   newer run of the same workflow and event is dropped (read only when a cancelled run is present;
+   kept if the token cannot read the runs, and a failed runs read fails the list; required checks
+   are never dropped). A GitLab job that is allowed
+   to fail and fails, is cancelled or is manual reads `neutral`. A `canceling` job stays in progress
+   until cleanup finishes.
+5. **An empty read is not news.** When a read has no real reports for a commit that had some, the
+   watch retains its checks and failure state. Expected rows alone never count as reports.
+6. **Review threads.** GraphQL falls back to REST threads only on 401, 403 or 404 or when every
+   error is `FORBIDDEN`, `NOT_FOUND` or `INSUFFICIENT_SCOPES`. Other errors and malformed thread
+   connections fail `list_comments`. A thread cut at 100 comments sets `has_more`.
+
+### Consequences
+
+- More watch reads count as failed during a forge outage (eight in a row end a watch), and the PR
+  page's Checks tab shows the error with Retry instead of a misleading partial list.
+- A required check that is configured but never runs keeps the PR pending, as it does on the forge.
+- One extra GitHub request per checks read, only when a cancelled check run is present.
+
 ## ADR-230: A pairing link opened from outside the app only offers a computer
 
 **Status:** Accepted. Amends ADR-083 (links landed on Add a computer but a direct link was taken

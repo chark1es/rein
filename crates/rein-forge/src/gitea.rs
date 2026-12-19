@@ -26,14 +26,24 @@ use rein_protocol::{
 use serde_json::{Value, json};
 
 use crate::common::{
-    context_matches, duration_ms, end_times, finish_checks, gitea_check_status, lenient_datetime,
-    map_commit_gh_like, optional_text, parse_datetime, parse_optional_datetime, text,
-    validate_repo,
+    RequiredSyntax, duration_ms, end_times, finish_checks, gitea_check_status, lenient_datetime,
+    map_commit_gh_like, mark_required, optional_text, parse_datetime, parse_optional_datetime,
+    text, validate_repo,
 };
 use crate::error::{ForgeError, Result};
-use crate::http::ForgeHttp;
+use crate::http::{ForgeHttp, header_u64, next_link};
 use crate::remote::{api_base_url, validate_base_url};
 use crate::{Forge, ForgeViewer, PrPage};
+
+/// Status pages read per commit when the server states no total (50 rows
+/// each). Without a total, more pages than this is an error.
+const STATUS_PAGES_UNCOUNTED: u32 = 6;
+
+/// The longest status history read when the server states its total
+/// (`x-total-count`). The list is every post (pending, then the result, per
+/// job and per attempt), so a large matrix with re-runs passes a few hundred
+/// rows; a longer history is an error rather than a guess.
+const STATUS_ROWS_MAX: u64 = 5_000;
 
 /// Gitea/Forgejo REST v1 client.
 pub struct GiteaClient {
@@ -119,26 +129,121 @@ impl GiteaClient {
         self.http.get_json(&self.pr_url(repo, number)).await
     }
 
-    /// The status-check patterns the base branch requires, or `None` when the
-    /// protection rule cannot be read (it needs repository admin) or none is
-    /// enabled. Unknown is better than a guess in either direction.
-    async fn required_contexts(&self, repo: &ForgeRepoRef, base_ref: &str) -> Option<Vec<String>> {
-        let url = format!(
-            "{}/branch_protections/{}",
-            self.repo_url(repo),
-            urlencode(base_ref)
-        );
-        let value = self.http.get_json(&url).await.ok()?;
-        if value["enable_status_check"].as_bool() != Some(true) {
-            return None;
+    /// Every status posted on a commit, newest pages included, or an error
+    /// when any page fails.
+    async fn status_history(&self, repo: &ForgeRepoRef, sha: &str) -> Result<Vec<Value>> {
+        let incomplete = || ForgeError::Parse("incomplete Gitea status history".into());
+        let mut values = Vec::new();
+        let mut total = None;
+        let mut max_pages = STATUS_PAGES_UNCOUNTED;
+        let mut page = 1;
+        while page <= max_pages {
+            let url = format!(
+                "{}/commits/{sha}/statuses?limit=50&page={page}",
+                self.repo_url(repo)
+            );
+            let response = self
+                .http
+                .request(reqwest::Method::GET, &url, None, false)
+                .await?;
+            let headers = response.headers.clone();
+            let value = self.http.json(response)?;
+            let rows = value
+                .as_array()
+                .ok_or_else(|| ForgeError::Parse("the status list is not an array".into()))?;
+            values.extend(rows.iter().cloned());
+            if let Some(count) = header_u64(&headers, "x-total-count") {
+                // A total that changes between pages is a moving list.
+                if *total.get_or_insert(count) != count || values.len() as u64 > count {
+                    return Err(incomplete());
+                }
+                if page == 1 {
+                    if count > STATUS_ROWS_MAX {
+                        return Err(ForgeError::Parse(format!(
+                            "the Gitea status history has {count} rows, more than rein reads"
+                        )));
+                    }
+                    // Gitea may clamp the requested limit, so the page size
+                    // is what page one held.
+                    let per_page = (rows.len() as u64).max(1);
+                    max_pages =
+                        u32::try_from(count.div_ceil(per_page).max(1)).map_err(|_| incomplete())?;
+                }
+            }
+            // Count actual rows, and without a total keep going until the
+            // first empty page.
+            if next_link(&headers).is_none()
+                && total.map_or(rows.is_empty(), |count| values.len() as u64 == count)
+            {
+                return Ok(values);
+            }
+            if rows.is_empty() {
+                break;
+            }
+            page += 1;
         }
-        Some(
-            value["status_check_contexts"]
-                .as_array()?
-                .iter()
-                .filter_map(|context| context.as_str().map(str::to_owned))
-                .collect(),
-        )
+        Err(incomplete())
+    }
+
+    /// One rule source. Only a missing branch or rule (404) or a token
+    /// without access to it (403) means "no rule"; any other failure aborts
+    /// the check read so a required check cannot disappear for one poll.
+    async fn rule_read(&self, url: &str) -> Result<Option<Value>> {
+        match self.http.get_json(url).await {
+            Ok(value) => Ok(Some(value)),
+            Err(ForgeError::Forbidden { .. } | ForgeError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The status-check patterns the base branch requires, `None` when no
+    /// rule enables status checks or the token cannot see the rule, or an
+    /// error when a rule source failed or answered something malformed.
+    /// Unknown is better than a guess in either direction, and a temporary
+    /// failure is never "no rule".
+    ///
+    /// The branch itself carries the rule's contexts and is readable with
+    /// read access; the protection rule needs repository admin, so it is only
+    /// asked when the branch answer predates those fields.
+    async fn required_contexts(
+        &self,
+        repo: &ForgeRepoRef,
+        base_ref: &str,
+    ) -> Result<Option<Vec<String>>> {
+        let base = self.repo_url(repo);
+        let branch = urlencode(base_ref);
+        let from_branch = self
+            .rule_read(&format!("{base}/branches/{branch}"))
+            .await?
+            .filter(|value| value.get("enable_status_check").is_some());
+        let value = match from_branch {
+            Some(value) => value,
+            None => match self
+                .rule_read(&format!("{base}/branch_protections/{branch}"))
+                .await?
+            {
+                Some(value) => value,
+                None => return Ok(None),
+            },
+        };
+        let malformed = || ForgeError::Parse("invalid Gitea required status checks".into());
+        if !value["enable_status_check"]
+            .as_bool()
+            .ok_or_else(malformed)?
+        {
+            return Ok(None);
+        }
+        let contexts = match &value["status_check_contexts"] {
+            // A rule with no patterns; see docs/forges.md.
+            Value::Null => return Ok(None),
+            Value::Array(contexts) => contexts,
+            _ => return Err(malformed()),
+        };
+        contexts
+            .iter()
+            .map(|context| context.as_str().map(str::to_owned).ok_or_else(malformed))
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
     }
 }
 
@@ -367,28 +472,49 @@ impl Forge for GiteaClient {
             .as_str()
             .map(ToOwned::to_owned)
             .ok_or_else(|| ForgeError::Parse("the PR has no head SHA".into()))?;
-        let url = format!("{}/commits/{sha}/statuses?limit=100", self.repo_url(repo));
-        let values = self.get_all(&url, 2).await.unwrap_or_default();
-        let mut checks = values.iter().map(map_status).collect::<Vec<_>>();
-        if checks.is_empty()
-            && let Ok(value) = self
+        // The status list is the history of every post, so it is read in
+        // full and folded to the newest row per context. A failed page fails
+        // the read rather than passing on what the first page held.
+        let history = self.status_history(repo, &sha).await?;
+        let mut checks = latest_per_context(history)
+            .iter()
+            .map(map_status)
+            .collect::<Vec<_>>();
+        if checks.is_empty() {
+            // An old server that lists nothing here still answers the
+            // combined status, which is already one row per context.
+            let combined = match self
                 .http
                 .get_json(&format!("{}/commits/{sha}/status", self.repo_url(repo)))
                 .await
-            && let Some(statuses) = value["statuses"].as_array()
-        {
-            checks = statuses.iter().map(map_status).collect();
-        }
-        if let Some(base_ref) = pr["base"]["ref"].as_str()
-            && let Some(required) = self.required_contexts(repo, base_ref).await
-        {
-            for check in &mut checks {
-                check.required = Some(
-                    required
+            {
+                Ok(value) => value,
+                Err(ForgeError::NotFound(_)) => Value::Null,
+                Err(error) => return Err(error),
+            };
+            // Gitea sends `"statuses": null` for a commit with none; any
+            // other non-list is half an answer, not an empty one.
+            match &combined["statuses"] {
+                Value::Array(statuses) => {
+                    checks = latest_per_context(statuses.clone())
                         .iter()
-                        .any(|pattern| context_matches(pattern, &check.name)),
-                );
+                        .map(map_status)
+                        .collect();
+                }
+                Value::Null => {}
+                _ => {
+                    return Err(ForgeError::Parse(
+                        "the combined status has no status list".into(),
+                    ));
+                }
             }
+        }
+        let required = match pr["base"]["ref"].as_str() {
+            Some(base_ref) => self.required_contexts(repo, base_ref).await?,
+            None => None,
+        };
+        if let Some(required) = required {
+            mark_required(&mut checks, &required, RequiredSyntax::Glob);
         }
         Ok(finish_checks(repo, number, sha, checks))
     }
@@ -810,6 +936,37 @@ fn group_comments_into_threads(values: &[Value]) -> Vec<ForgeReviewThread> {
     threads
 }
 
+/// Keeps the newest row of each status context.
+///
+/// Gitea's status list is a history: Actions posts `pending` and then
+/// `success` for one context, and a re-run posts again. Counting every row
+/// would leave a passed context pending (or a re-run that passed failing)
+/// forever. The newest is the latest `updated_at`, then the highest id.
+fn latest_per_context(rows: Vec<Value>) -> Vec<Value> {
+    let rank = |row: &Value| {
+        (
+            lenient_datetime(row, "updated_at").or_else(|| lenient_datetime(row, "created_at")),
+            row["id"].as_u64().unwrap_or(0),
+        )
+    };
+    let mut latest: Vec<Value> = Vec::new();
+    for row in rows {
+        let context = text(&row, "context");
+        match latest
+            .iter_mut()
+            .find(|kept| text(kept, "context") == context)
+        {
+            Some(kept) => {
+                if rank(&row) > rank(kept) {
+                    *kept = row;
+                }
+            }
+            None => latest.push(row),
+        }
+    }
+    latest
+}
+
 fn map_status(value: &Value) -> ForgeCheck {
     let created_at = parse_optional_datetime(value.get("created_at"), "created_at")
         .ok()
@@ -822,6 +979,7 @@ fn map_status(value: &Value) -> ForgeCheck {
         status: gitea_check_status(value["status"].as_str().unwrap_or_default()),
         details_url: optional_text(value, "target_url"),
         required: None,
+        expected: None,
         description: optional_text(value, "description"),
         duration_ms: duration_ms(created_at.as_ref(), updated_at.as_ref()),
         started_at: created_at,
