@@ -93,6 +93,16 @@ All notable changes to rein are recorded here. The format follows
   stray log line on agy's output no longer marks a good turn failed, and a turn that ends with no
   reply at all (how agy reports a mid-turn network drop) is a retryable failure, not an empty
   "completed" turn. See [docs/acp.md](docs/acp.md#antigravity-failures).
+- **OpenCode turns survive a dropped event stream and no longer end early.** When OpenCode's event
+  stream drops, rein reconnects quietly instead of marking the turn failed. It then catches up with
+  what it missed: a turn that finished during the gap ends completed, failed or stopped, as OpenCode
+  recorded it, with its reply. Permission questions asked during the gap appear, and ones OpenCode
+  dropped are removed. Subagents catch up the same way. A stuck stream (no answer in 10 s, or no
+  heartbeat for 45 s) is reopened. A failed step or compaction that OpenCode retries no longer ends
+  the turn, and a Stop no longer shows as a failure. A prompt that never reached OpenCode is reported
+  as not sent, so it goes back in the queue. Threads that start together no longer fail on OpenCode's
+  "database is locked". Long model lists are no longer cut off at 64 KB, so no models go missing and
+  the default is marked again. See [docs/opencode.md](docs/opencode.md) (ADR-198).
 - **Revert in Changes checks the selected turn and computer, and only offers what it can undo.**
   Even in the HEAD view, Revert puts back the state from before the selected turn.
   - Modified files: it restores a file the turn changed when rein holds a copy from before the
