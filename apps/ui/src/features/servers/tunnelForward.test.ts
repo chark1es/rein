@@ -9,6 +9,8 @@ import {
   decodeForwardEvents,
   type ForwardBridge,
   type ForwardEvent,
+  fromBase64,
+  toBase64,
 } from "@/lib/platform/portForward";
 import {
   GONE_GRACE_MS,
@@ -25,13 +27,25 @@ import { linkFor, startForward, type TunnelLink } from "./tunnelForward";
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 /** A shell forward the test drives: events are pushed, calls are recorded. */
-function fakeBridge() {
+function fakeBridge(listening: { port?: number; localhost?: boolean } = {}) {
   let deliver: ((events: ForwardEvent[]) => void) | null = null;
   const queued: ForwardEvent[][] = [];
   const calls: string[] = [];
   const writes: Array<{ conn: number; bytes: Uint8Array }> = [];
+  /** The port each listen asked for. */
+  const prefers: Array<number | undefined> = [];
+  /** Credit calls held until the test lets them go. */
+  const heldCredits: Array<() => void> = [];
+  let holdCredits = false;
   const bridge: ForwardBridge = {
-    listen: async () => ({ forward: 7, port: 54321 }),
+    listen: async (prefer) => {
+      prefers.push(prefer);
+      return {
+        forward: 7,
+        port: listening.port ?? 54321,
+        ...(listening.localhost ? { localhost: true } : {}),
+      };
+    },
     next: () =>
       new Promise((resolve) => {
         const ready = queued.shift();
@@ -43,6 +57,7 @@ function fakeBridge() {
     },
     credit: async (_forward, conn, total) => {
       calls.push(`credit ${conn} ${total}`);
+      if (holdCredits) await new Promise<void>((resolve) => heldCredits.push(resolve));
     },
     eof: async (_forward, conn) => {
       calls.push(`eof ${conn}`);
@@ -58,6 +73,14 @@ function fakeBridge() {
     bridge,
     calls,
     writes,
+    prefers,
+    holdCredits: () => {
+      holdCredits = true;
+    },
+    releaseCredits: () => {
+      holdCredits = false;
+      for (const done of heldCredits.splice(0)) done();
+    },
     push(events: ForwardEvent[]) {
       if (deliver) {
         const resolve = deliver;
@@ -136,6 +159,19 @@ describe("decodeForwardEvents", () => {
       { kind: "closed", conn: 2, message: "reset" },
     ]);
   });
+
+  it("reads a lost listener, and the same answer as base64 text", () => {
+    const raw = Uint8Array.from([
+      1, 3, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 4, 0, 0, 0, 103, 111, 110, 101,
+    ]);
+    const expected = [
+      { kind: "opened", conn: 3 },
+      { kind: "lost", message: "gone" },
+    ];
+    expect(decodeForwardEvents(raw)).toEqual(expected);
+    expect(decodeForwardEvents(toBase64(raw))).toEqual(expected);
+    expect(fromBase64(toBase64(raw))).toEqual(raw);
+  });
 });
 
 describe("openPlan", () => {
@@ -165,6 +201,14 @@ describe("openPlan", () => {
     expect(
       reason(openPlan({ ...base, view: view({ tunnel: "turned_off" }), sameComputer: true })),
     ).toBe("local");
+  });
+
+  it("forwards a WSL distro's servers, whose localhost is not this device's", () => {
+    const wsl = { ...base, sameComputer: true, sharesLoopback: false };
+    expect(openPlan({ ...wsl, view: view() }).kind).toBe("tunnel");
+    // Without the tunnel, this device's localhost relay, as before.
+    expect(openPlan({ ...wsl, view: view({ tunnel: "turned_off" }) }).kind).toBe("local");
+    expect(openPlan({ ...wsl, view: view(), bridge: null }).kind).toBe("local");
   });
 });
 
@@ -241,6 +285,95 @@ describe("startForward", () => {
     daemon.goDown();
     expect(shell.calls).toContain("close 2");
     expect(forward.connections()).toBe(0);
+    forward.stop();
+  });
+
+  it("asks for the server's port and loads at localhost when the shell checked IPv6", async () => {
+    const shell = fakeBridge({ port: 5173, localhost: true });
+    const daemon = fakeLink();
+    const forward = await startForward({
+      link: daemon.link,
+      bridge: shell.bridge,
+      threadId: "t1",
+      port: 5173,
+    });
+    expect(shell.prefers).toEqual([5173]);
+    expect(forward.origin).toBe("http://localhost:5173");
+    forward.stop();
+    // An older shell says nothing: the explicit IPv4 address, as before.
+    const old = fakeBridge();
+    const before = await startForward({
+      link: daemon.link,
+      bridge: old.bridge,
+      threadId: "t1",
+      port: 5173,
+      prefer: 6000,
+    });
+    expect(old.prefers).toEqual([6000]);
+    expect(before.origin).toBe("http://127.0.0.1:54321");
+    before.stop();
+  });
+
+  it("stops itself and says so when the shell's listener is lost", async () => {
+    const shell = fakeBridge();
+    const daemon = fakeLink();
+    const onLost = vi.fn();
+    const forward = await startForward({
+      link: daemon.link,
+      bridge: shell.bridge,
+      threadId: "t1",
+      port: 5173,
+      onLost,
+    });
+    shell.push([{ kind: "opened", conn: 1 }]);
+    await flush();
+    await flush();
+    shell.push([{ kind: "lost", message: "gone" }]);
+    await flush();
+    expect(onLost).toHaveBeenCalledOnce();
+    expect(shell.calls).toContain("stop 7");
+    expect(forward.connections()).toBe(0);
+  });
+
+  it("acknowledges a burst of writes once, and keeps one credit call in flight", async () => {
+    const shell = fakeBridge();
+    const daemon = fakeLink();
+    const forward = await startForward({
+      link: daemon.link,
+      bridge: shell.bridge,
+      threadId: "t1",
+      port: 5173,
+    });
+    shell.push([{ kind: "opened", conn: 1 }]);
+    await flush();
+    await flush();
+    const acks = () =>
+      daemon.sent
+        .filter((frame) => frame?.kind === BinaryKind.TunnelAck)
+        .map((frame) => frame?.seq);
+    expect(acks()).toEqual([0]);
+    // Three chunks arrive together: one ack covers them.
+    daemon.fromDaemon(BinaryKind.TunnelData, 41, 0, bytes("aaaa"));
+    daemon.fromDaemon(BinaryKind.TunnelData, 41, 4, bytes("bbbb"));
+    daemon.fromDaemon(BinaryKind.TunnelData, 41, 8, bytes("cc"));
+    await flush();
+    await flush();
+    expect(shell.writes).toHaveLength(3);
+    expect(acks()).toEqual([0, 10]);
+    // The daemon's acks while a credit call is out: only the newest follows.
+    shell.holdCredits();
+    daemon.fromDaemon(BinaryKind.TunnelAck, 41, 5);
+    daemon.fromDaemon(BinaryKind.TunnelAck, 41, 9);
+    daemon.fromDaemon(BinaryKind.TunnelAck, 41, 12);
+    await flush();
+    expect(shell.calls.filter((call) => call.startsWith("credit"))).toEqual(["credit 1 5"]);
+    shell.releaseCredits();
+    await flush();
+    await flush();
+    expect(shell.calls.filter((call) => call.startsWith("credit"))).toEqual([
+      "credit 1 5",
+      "credit 1 12",
+    ]);
     forward.stop();
   });
 
@@ -545,6 +678,23 @@ describe("forward lifetime", () => {
     daemon.stop();
     await settle();
     expect(shell.calls).toContain("stop 7");
+  });
+
+  it("asks for the port a forward had when it is made again", async () => {
+    vi.useFakeTimers();
+    const daemon = fakeClient();
+    const first = await opened(daemon);
+    expect(first.prefers).toEqual([5173]);
+    daemon.listing.ports = [];
+    daemon.push();
+    await vi.advanceTimersByTimeAsync(GONE_GRACE_MS + 100);
+    expect(first.calls).toContain("stop 7");
+    daemon.listing.ports = [5173];
+    // The server's port was taken here, so the first forward got 54321;
+    // the next one asks for 54321 again, keeping the page's origin.
+    const again = await opened(daemon);
+    expect(again.prefers).toEqual([54321]);
+    daemon.stop();
   });
 
   it("starts a stopped forward again on the next open, as Reload does", async () => {

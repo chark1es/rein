@@ -609,9 +609,23 @@ impl MemoryStore {
     }
 
     /// Takes the writer lock and opens the write transaction.
+    ///
+    /// The transaction is `BEGIN IMMEDIATE`: it takes SQLite's write lock up
+    /// front, while `busy_timeout` still applies. A deferred `BEGIN` reads
+    /// first and asks for the write lock later, and SQLite answers that
+    /// upgrade with `SQLITE_BUSY` at once, without waiting, whenever another
+    /// connection holds the lock. The writer mutex does not rule that out: a
+    /// write that fails after writing drops its transaction, and sqlx only
+    /// queues the rollback, so the next writer can start while the previous
+    /// connection still holds the lock for a moment. Another process with
+    /// `memory.db` open (a backup, the sqlite3 shell) does the same.
     pub(crate) async fn begin_write(&self) -> Result<WriteTx<'_>, MemoryError> {
         let writer = self.writer.lock().await;
-        let tx = self.pool.begin().await.map_err(store_error)?;
+        let tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(store_error)?;
         Ok(WriteTx {
             tx,
             generation: &self.generation,

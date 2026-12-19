@@ -41,7 +41,8 @@ and what you can switch off. The decision records are ADR-158 and ADR-203 in
 - **No polling from the app.** The panel asks the computer to watch the thread; the daemon pushes
   a new list only when it changes. A forwarded page that is still in use (in the app or in your
   browser) keeps its own thread watched too. While nothing watches, the daemon scans nothing;
-  while something does, it scans every two seconds. `REIN_PORT_DISCOVERY=0` in the daemon's environment turns
+  while something does, it scans every two seconds, and every 30 seconds while the app's window
+  is hidden or minimized (showing it scans at once). A new watch costs one scan. `REIN_PORT_DISCOVERY=0` in the daemon's environment turns
   discovery off, and the list says so.
 
 ## How long a server keeps running, and Stop
@@ -72,10 +73,16 @@ and what you can switch off. The decision records are ADR-158 and ADR-203 in
 | Where you are | What **Open** does |
 |---|---|
 | The same computer (the desktop app with its own daemon, or a browser on `127.0.0.1`) | Loads `http://localhost:<port>/` in the Preview tab. |
-| The desktop app, server on another computer | Starts a **local forward**: the app listens on `127.0.0.1:<free port>` and carries each connection through the **preview tunnel** to the server. The page loads from the forward in the Preview tab; the arrow button opens the same address in your browser. |
+| The desktop app, server on another computer or in a WSL distro | Starts a **local forward**: the app listens on `127.0.0.1` and carries each connection through the **preview tunnel** to the server. The forward takes the server's own port when nothing on this device uses it (on IPv4 or IPv6), so the page opens at `http://localhost:<port>/`, the same address as on the server's computer; otherwise it takes a free port. Made again while the app stays open (after a reload of the page or a restart of the server), it asks for the same port, so the page keeps its cookies and storage. The page loads from the forward in the Preview tab; the arrow button opens the same address in your browser. |
 | The phone app | The same forward, inside the app. The button reads **Open on this device** and the page opens in the panel sheet's Preview segment. |
 | The hosted web app (`/app/`) or a plain browser | Can't open it: a browser cannot listen on a port. The list says to open the thread in the desktop or phone app. |
 
+- A WSL distro counts as this computer for paths, but its `localhost` is its own under WSL's
+  default networking: a Windows server on the same port would answer `localhost` in its place. Its
+  servers go through a forward and the tunnel, which the daemon dials inside the distro. With the
+  tunnel turned off in the distro, they open at this computer's `localhost` as before (ADR-205). In
+  the Browser tab, a `localhost` port the thread does not list (a server you started in your own
+  terminal) still opens at this computer's `localhost`; an agent's tab is refused it.
 - The page runs on its own origin (`localhost:<port>` or `127.0.0.1:<forward>`), never the app's:
   it cannot read rein, its storage or its cookies, and it cannot navigate the app's window. It
   keeps its own storage and scripts, as a dev server needs.
@@ -99,8 +106,14 @@ and what you can switch off. The decision records are ADR-158 and ADR-203 in
   (the tunnel is off, or the computer hasn't listed the thread's servers). A forward
   outlives a dropped connection: the page's next request opens a new tunnel on the new
   connection, and a connection that is only degraded (same encrypted session, path coming back)
-  keeps its open sockets. Any program on your device can connect to a forward's port while it is
-  open, the same as with `ssh -L`.
+  keeps its open sockets. Any program of yours on your device can connect to a forward's port while
+  it is open, the same as with `ssh -L`. On Linux a connection from another user's process is
+  refused; on macOS and Windows it is not checked yet. The same-port check runs only when the
+  forward starts: on macOS a server on this device that starts later on that port (one that sets
+  `SO_REUSEADDR`, or listens only on `::1`) can still take `localhost:<port>` from the forward.
+- If the operating system takes a forward's listener away (a phone app in the background) or the
+  app runs out of file descriptors, the forward waits and retries instead of spinning, and a lost
+  listener stops the forward; the next Open makes a new one on the same port.
 
 ## The preview tunnel
 
@@ -115,7 +128,13 @@ and what you can switch off. The decision records are ADR-158 and ADR-203 in
   refuses the tunnel, so a port another process took since the list was read is never reached.
 - A connection holds at most 64 tunnels, counting the ones still opening; an open waiting for a
   scan or a dial ends as soon as the setting is turned off or the connection closes, and never
-  dials after it.
+  dials after it. At the cap, a tunnel that carried nothing for 5 minutes (a browser's idle
+  keep-alive socket) gives its place to the new one. Idle tunnels are never closed otherwise, so a
+  dev server's quiet hot-reload socket stays open.
+- **Page bytes wait behind the thread.** Tunnel bytes have their own small queue on the
+  connection: thread events, terminal output and approvals go first, and one tunnel frame goes
+  for every four of theirs while both wait. A page loading never delays a turn by more than a few
+  frames, and several pages loading at once can no longer drop the connection (ADR-205).
 - Bytes travel as `tunnel_data` binary frames inside the same end-to-end encrypted connection as
   everything else (direct or through the relay; see [transport.md](transport.md)). Each direction
   has a 256 KiB credit window acknowledged with `tunnel_ack` frames, so a slow phone slows the
@@ -148,7 +167,9 @@ computer that needs a newer rein, and says a preview comes from an HTML file in 
 server in the list (the phone has no Files tab). An open file or server page has a button back to
 the list. Closing the sheet stops the page's forward a few seconds later; open the sheet again and
 the page opens a live forward before it loads.
-Android's app bridge carries bytes as JSON; the phone's forward accepts that as well as raw bytes.
+Android's app bridge carries only JSON, so there the phone's forward moves page bytes as base64
+text both ways (a third the size of a list of numbers), and it acknowledges a burst of page bytes
+once rather than chunk by chunk.
 
 ## Older computers
 

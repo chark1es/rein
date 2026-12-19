@@ -27,6 +27,7 @@
 
 import type { BrowserCallResult, BrowserOp } from "@/gen";
 import type { BrowserCall, ReinClient } from "@/lib/client/client";
+import { toProtoError } from "@/lib/client/errors";
 import {
   frontMachine,
   getClient,
@@ -170,7 +171,13 @@ function hostFor(client: ReinClient, machine: MachineKey | null): () => void {
           type: "browser",
           request: { type: "reply", call_id: call.callId, result: done },
         })
-        .catch(() => undefined),
+        .catch((error: unknown) => {
+          // Nobody waits for it any more (the call timed out while the page
+          // opened): the agent never got this tab, so it closes with its
+          // forward instead of staying open and unowned (ADR-205).
+          const tab = call.op.op === "open" && done.result === "ok" ? done.tab : null;
+          if (tab && toProtoError(error).code === "not_found" && held.delete(tab)) closeTab(tab);
+        }),
     );
   });
   // A tab the agent no longer has (the person closed it) frees its room.

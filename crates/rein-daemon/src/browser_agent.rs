@@ -850,6 +850,33 @@ mod tests {
         assert_eq!(waiting.await.unwrap().unwrap(), opened("real"));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_after_the_call_timed_out_is_refused_and_records_no_tab() {
+        let (_dir, service) = service(true);
+        let host = service.connection_id();
+        let (tx, mut rx) = mpsc::channel(8);
+        service.host(host, tx);
+        let waiting = {
+            let service = Arc::clone(&service);
+            tokio::spawn(async move {
+                service
+                    .call(&thread("t1"), BrowserOp::Open { url: "x".into() })
+                    .await
+            })
+        };
+        let Some(Outbound::Text(text)) = rx.recv().await else {
+            panic!("a call frame");
+        };
+        let ServerFrame::BrowserCall { call_id, .. } = serde_json::from_str(&text).unwrap() else {
+            panic!("a browser call");
+        };
+        assert_eq!(waiting.await.unwrap().unwrap_err(), CallError::TimedOut);
+        // The app's tab opened too late: the daemon says so, and never
+        // records it as the agent's.
+        assert!(!service.reply(host, call_id, opened("late")));
+        assert!(!service.owns(&thread("t1"), "late"));
+    }
+
     #[tokio::test]
     async fn a_host_that_leaves_fails_its_calls_and_turning_off_drops_hosts() {
         let (_dir, service) = service(true);

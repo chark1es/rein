@@ -15237,6 +15237,96 @@ the environment of those that listen. An MCP server that serves a UI on purpose 
 the harness itself is no longer listed. A Linux server bound only inside another network namespace
 is still not seen.
 
+## ADR-205: Preview tunnels have their own queue, forwards keep their port, and WSL pages go through the tunnel
+
+**Status:** accepted · 2026-12-19
+
+### Context
+
+Preview tunnels (ADR-158) shared one outbound queue per connection with thread events. A page load
+over a relay or a phone link put up to 256 KiB per tunnel in front of chat deltas, terminal output
+and approvals, and with a few pages loading at once the 128-frame queue filled. The journal
+forwarder's `try_send` then failed and dropped the connection, which killed every tunnel (HMR
+sockets died, pages reloaded) and forced a replay. On the shell's side, the forward's accept loop
+retried a failing `accept` at once, so running out of descriptors (a macOS app starts with 256) or a
+listener a phone OS reclaimed spun a core with the forward still registered, and every write
+duplicated the socket's descriptor. A forward always took a new ephemeral port, so a page lost its
+origin (its storage and cookies) whenever its forward was made again, and `localhost:<port>` in the
+system browser meant this device's server, not the remote one. A WSL client counted as the same
+computer, so its servers loaded at Windows' own `localhost`, where a Windows server on the same
+port, a server bound to `::1` only, or a lost WSL relay showed the wrong page or none. The scanner
+ran every 2 s while any watch was held, whether or not anyone could see the app, and a new watch
+started two or three scans back to back. An agent's `browser_open` that answered after the 45 s
+call timeout left an unowned tab and its forward open. Linux forwards accepted any local user's
+connection, and idle browser keep-alive sockets held tunnel places for good. t3code fixed these
+in #37947, #37948, #38045, #39393, #40423, #45225, #41353, #22962, #29782, #54326, #56509, #29885
+and #41988.
+
+### Decision
+
+- **A tunnel queue.** Each connection gets a second bounded queue (`TUNNEL_QUEUE_CAPACITY`, 32
+  frames) for tunnel bytes and the close that follows them (so a close never overtakes its bytes).
+  `writer_loop` drains the main queue first and lets one tunnel frame through per four main frames
+  while both wait, so page bytes keep moving during a busy turn. Tunnel pumps wait on that queue's
+  budget, never the main queue's, so they can no longer fill the queue the journal forwarder
+  overflows on. Acks and the closes the daemon decides on its own stay on the main queue. Acks
+  coalesce: a tunnel queues an ack (`Outbound::TunnelAck`) only when none of its own waits there,
+  and the writer reads the latest total when it builds the frame, so each tunnel has at most one
+  ack waiting. The daemon acks at the end of each burst of client chunks, and inside a long burst
+  once half a window is unacknowledged, so an upload's window slides instead of stopping once per
+  window.
+- **Idle tunnels give their place up.** A tunnel that carried no byte for 5 minutes is closed when a
+  new tunnel needs its place at the connection's cap (64), the one idle longest first. Idle tunnels
+  are never closed while there is room: a dev server's quiet HMR socket ends in a page reload when
+  it closes.
+- **The forward's accept loop backs off** (10 ms doubling to 1 s) on errors, and on errors that mean
+  the listener is gone (`EBADF`, `EINVAL`, `ENOTSOCK`, `ENOTCONN`, or the Windows equivalents) it reports a new
+  forward event, `ListenerLost` (kind 5), and stops. The view stops that forward; the next Open makes
+  a new one on the same port. Older views stop reading at kind 5, which loses nothing. Each
+  connection keeps one shared handle, so writes no longer duplicate descriptors, and the desktop
+  raises its soft `RLIMIT_NOFILE` to its hard limit (capped at 10,240) at start on macOS and Linux.
+- **Forwards keep their port.** `forward_listen` takes `prefer` (the server's own port, or the port
+  this `thread|port` forward had earlier in the app session). The shell binds `127.0.0.1:<prefer>`
+  when nothing here holds that port on `0.0.0.0`, `::` or `::1` (asked before the bind, since a
+  wildcard probe collides with it), and otherwise a free port that `::1` does not serve, keeping
+  rejected binds open until one is kept. It answers `localhost: true`, and the view then loads the
+  page at `http://localhost:<port>/`, so the origin matches the dev server's own. Older shells
+  ignore `prefer` and the page loads at `127.0.0.1` as before.
+- **`sharesLoopback` is separate from `sameComputer`.** A client's `sharesLoopback` says whether
+  `localhost` here is the daemon's `localhost`. WSL clients set it to false, so their servers go
+  through a forward and the tunnel, which the daemon dials inside the distro. With the tunnel off
+  or no shell bridge, they use this device's localhost relay, as before. The browser's tabs follow
+  the same rule for loopback addresses; other addresses of a WSL thread still count as this
+  computer's. A person's tab on a WSL thread still opens any other `localhost` port (one the thread
+  does not list, such as a server started in the person's own terminal) through the relay, with
+  the open policy it had before; an agent's tab reaches only listed ports.
+- **Android IPC carries base64.** A shell whose IPC is JSON-only says `text: true` when it listens;
+  the view then sends `forward_write` bodies as base64 and asks `forward_next` for base64 (`text`),
+  a third of the bytes of a JSON number array and one string to parse. The view acknowledges
+  page writes once its write queue drains or every 128 KiB, and keeps one credit call per
+  connection in flight, the newest total going next.
+- **Scans follow whether anyone looks.** `LocalServersRequest::Watch` gains `background`
+  (`serde(default)`); the view watches every thread again with it while the window is hidden and
+  without it when shown. While only background watches are held the scanner runs every 30 s
+  instead of 2 s; a tunnel that opens still checks its port on its own. A scan answers every request
+  made before it starts, so a new watch costs one scan.
+- **A late `browser_open` reply is refused.** A `browser` `reply` nobody waits for any more is
+  answered `not_found` instead of `ack`; the app then closes the tab it opened for that call, with
+  its forward. Older apps ignore the error.
+- **Linux forwards accept only this user's connections.** The shell reads the peer's row in
+  `/proc/net/tcp` and refuses a connection that another uid owns. A table it cannot read refuses
+  nothing.
+
+### Consequences
+
+The journal forwarder can no longer overflow because of tunnel bytes, and page bytes reach the
+client at about a fifth of the writer's rate while a turn streams. A forward recreated in the same
+app session keeps its origin; after a reload it asks for the server's port again, which is usually
+what it had. A WSL page takes one extra local hop. The macOS scanner still spawns `ps` and `lsof`
+per scan (libproc is a follow-up), and the macOS and Windows forwards still accept any local
+user's connection. A background list can be up to 30 s stale until the window is shown, which
+rescans at once.
+
 ## ADR-206: Terminal input is queued per terminal; terminals start clean and report their exit promptly
 
 **Status:** accepted · 2026-12-19

@@ -5,7 +5,16 @@ import type { LocalServersView } from "@/gen";
 
 /** The connected computers, the one in front, and the forwards a server gets. */
 const world = vi.hoisted(() => {
-  const remote = { isMock: false, sameComputer: false, name: "remote" };
+  const remote = {
+    isMock: false,
+    sameComputer: false,
+    name: "remote",
+    /** Unset: the same as `sameComputer`, a real client's default (ADR-205). */
+    loopback: undefined as boolean | undefined,
+    get sharesLoopback(): boolean {
+      return this.loopback ?? this.sameComputer;
+    },
+  };
   return {
     remote,
     clients: new Map<string, unknown>([["box", remote]]),
@@ -27,11 +36,13 @@ const servers = vi.hoisted(() => ({
   hold: null as Promise<void> | null,
   /** Each server port's forward (its local port); a later start gets a new one. */
   forwards: new Map<number, number>([[5173, 54001]]),
+  /** The host a forward's page loads on: `localhost` when the shell checked IPv6 (ADR-205). */
+  host: "127.0.0.1",
   preview: vi.fn(async (_client: unknown, _thread: string, server: { port: number }) => {
     if (servers.hold) await servers.hold;
     return {
       port: server.port,
-      url: `http://127.0.0.1:${servers.forwards.get(server.port) ?? 59999}/`,
+      url: `http://${servers.host}:${servers.forwards.get(server.port) ?? 59999}/`,
       via: "tunnel",
     };
   }),
@@ -239,6 +250,8 @@ function view(ports: number[]): LocalServersView {
   };
 }
 
+const OPEN_POLICY: NavPolicy = { any_loopback: true, loopback_ports: [], private: true };
+
 const REMOTE_ONLY = (forward: number | null): NavPolicy => ({
   any_loopback: false,
   loopback_ports: forward === null ? [] : [forward],
@@ -254,7 +267,9 @@ beforeEach(() => {
   servers.leases = 0;
   servers.hold = null;
   servers.forwards = new Map([[5173, 54001]]);
+  servers.host = "127.0.0.1";
   world.remote.sameComputer = false;
+  world.remote.loopback = undefined;
   world.clients = new Map([["box", world.remote]]);
   world.front = "box";
   drafts.added = [];
@@ -433,6 +448,170 @@ describe("opening pages", () => {
     setBrowserBridgeForTests(bridge);
     expect(openTab("t1", "file:///etc/hosts")).toEqual({ ok: false, reason: "address" });
     expect(calls.open).toEqual([]);
+  });
+});
+
+describe("a forward on the server's own port", () => {
+  it("loads at the server's own address, which the address bar shows unchanged", async () => {
+    servers.host = "localhost";
+    servers.forwards = new Map([[5173, 5173]]);
+    const { bridge, calls } = fakeBridge();
+    setBrowserBridgeForTests(bridge);
+    openTab("t1", "localhost:5173/settings");
+    await settle();
+    expect(calls.open).toEqual([
+      expect.objectContaining({
+        url: "http://localhost:5173/settings",
+        policy: REMOTE_ONLY(5173),
+      }),
+    ]);
+    const tab = getTabs().tabs[0];
+    expect(tab?.forwarded).toEqual({ port: 5173, origin: "http://localhost:5173" });
+    expect(tab?.url).toBe("http://localhost:5173/settings");
+  });
+});
+
+describe("a thread in a WSL distro", () => {
+  beforeEach(() => {
+    world.remote.sameComputer = true;
+    world.remote.loopback = false;
+  });
+
+  it("reaches the distro's localhost through a forward, not this computer's", async () => {
+    const { bridge, calls } = fakeBridge();
+    setBrowserBridgeForTests(bridge);
+    openTab("t1", "localhost:5173");
+    await settle();
+    expect(servers.preview).toHaveBeenCalledOnce();
+    expect(calls.open[0]?.url).toBe("http://127.0.0.1:54001/");
+  });
+
+  it("uses this computer's localhost relay while the distro's tunnel is off", async () => {
+    servers.plan = { kind: "local" };
+    const { bridge, calls } = fakeBridge();
+    setBrowserBridgeForTests(bridge);
+    openTab("t1", "localhost:5173");
+    await settle();
+    expect(servers.preview).not.toHaveBeenCalled();
+    expect(calls.open[0]?.url).toBe("http://localhost:5173/");
+  });
+
+  it("a person's tab opens an unlisted port through this computer's localhost relay", async () => {
+    const { bridge, calls } = fakeBridge();
+    setBrowserBridgeForTests(bridge);
+    openTab("t1", "localhost:8080");
+    await settle();
+    expect(servers.preview).not.toHaveBeenCalled();
+    expect(calls.open).toEqual([
+      expect.objectContaining({
+        url: "http://localhost:8080/",
+        policy: { any_loopback: true, loopback_ports: [], private: true },
+      }),
+    ]);
+  });
+
+  it("an agent's tab is refused an unlisted port", async () => {
+    const { bridge, calls } = fakeBridge();
+    setBrowserBridgeForTests(bridge);
+    openTab("t1", "localhost:8080", { owner: "agent" });
+    await settle();
+    expect(servers.preview).not.toHaveBeenCalled();
+    expect(calls.open).toEqual([]);
+    expect(getTabs().tabs[0]?.problem).toMatchObject({ reason: "notListed", port: 8080 });
+  });
+
+  it("an agent's tab reaches a listed port through the forward", async () => {
+    const { bridge, calls } = fakeBridge();
+    setBrowserBridgeForTests(bridge);
+    openTab("t1", "localhost:5173", { owner: "agent" });
+    await settle();
+    expect(servers.preview).toHaveBeenCalledOnce();
+    expect(calls.open[0]).toMatchObject({
+      url: "http://127.0.0.1:54001/",
+      policy: REMOTE_ONLY(54001),
+    });
+  });
+
+  it("a person's tab uses the relay while the distro's discovery is off", async () => {
+    servers.view = { ...view([5173]), discovery: "off_by_environment" };
+    servers.plan = { kind: "blocked", reason: "discoveryOff" };
+    const { bridge, calls } = fakeBridge();
+    setBrowserBridgeForTests(bridge);
+    openTab("t1", "localhost:5173");
+    await settle();
+    expect(servers.preview).not.toHaveBeenCalled();
+    expect(calls.open).toEqual([
+      expect.objectContaining({ url: "http://localhost:5173/", policy: OPEN_POLICY }),
+    ]);
+  });
+
+  it("an agent's tab is refused while the distro's discovery is off", async () => {
+    servers.view = { ...view([5173]), discovery: "off_by_environment" };
+    servers.plan = { kind: "blocked", reason: "discoveryOff" };
+    const { bridge, calls } = fakeBridge();
+    setBrowserBridgeForTests(bridge);
+    openTab("t1", "localhost:5173", { owner: "agent" });
+    await settle();
+    expect(servers.preview).not.toHaveBeenCalled();
+    expect(calls.open).toEqual([]);
+    expect(getTabs().tabs[0]?.problem).toMatchObject({ reason: "discoveryOff", port: 5173 });
+  });
+
+  it("a person's tab uses the relay when the server list never arrives", async () => {
+    vi.useFakeTimers();
+    try {
+      servers.view = null;
+      const { bridge, calls } = fakeBridge();
+      setBrowserBridgeForTests(bridge);
+      openTab("t1", "localhost:5173");
+      await vi.advanceTimersByTimeAsync(6_000);
+      await vi.runAllTimersAsync();
+      expect(servers.preview).not.toHaveBeenCalled();
+      expect(calls.open).toEqual([
+        expect.objectContaining({ url: "http://localhost:5173/", policy: OPEN_POLICY }),
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("an agent's tab is refused when the server list never arrives", async () => {
+    vi.useFakeTimers();
+    try {
+      servers.view = null;
+      const { bridge, calls } = fakeBridge();
+      setBrowserBridgeForTests(bridge);
+      openTab("t1", "localhost:5173", { owner: "agent" });
+      await vi.advanceTimersByTimeAsync(6_000);
+      await vi.runAllTimersAsync();
+      expect(servers.preview).not.toHaveBeenCalled();
+      expect(calls.open).toEqual([]);
+      expect(getTabs().tabs[0]?.problem).toMatchObject({ reason: "noList", port: 5173 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("sends a listed page's link to an unlisted port through the relay", async () => {
+    const { bridge, calls, emit } = fakeBridge();
+    setBrowserBridgeForTests(bridge);
+    const opened = openTab("t1", "localhost:5173/");
+    if (!opened.ok) throw new Error("open");
+    await settle();
+    emit({
+      kind: "blocked",
+      tab: opened.tabId,
+      url: "http://localhost:8000/docs",
+      reason: "not_forwarded",
+      top: true,
+    });
+    await settle();
+    expect(servers.preview).toHaveBeenCalledOnce();
+    expect(calls.policy.at(-1)).toEqual({
+      tab: opened.tabId,
+      policy: { any_loopback: true, loopback_ports: [], private: true },
+    });
+    expect(calls.navigate.at(-1)).toEqual({ tab: opened.tabId, url: "http://localhost:8000/docs" });
   });
 });
 
@@ -901,7 +1080,12 @@ describe("capturing for the draft", () => {
     await settle();
     const pending = annotatePage(opened.tabId);
     // The person switches computers while the shell captures.
-    world.clients.set("other", { isMock: false, sameComputer: true, name: "other" });
+    world.clients.set("other", {
+      isMock: false,
+      sameComputer: true,
+      sharesLoopback: true,
+      name: "other",
+    });
     world.front = "other";
     finish(new Blob([]));
     await expect(pending).rejects.toBeInstanceOf(ComputerChanged);
@@ -922,7 +1106,12 @@ describe("capturing for the draft", () => {
     await settle();
     const pending = annotatePage(opened.tabId);
     // The same computer reconnected with a new client.
-    world.clients.set("box", { isMock: false, sameComputer: false, name: "box again" });
+    world.clients.set("box", {
+      isMock: false,
+      sameComputer: false,
+      sharesLoopback: false,
+      name: "box again",
+    });
     finish(new Blob([]));
     await expect(pending).rejects.toBeInstanceOf(ComputerChanged);
     expect(drafts.added).toEqual([]);
