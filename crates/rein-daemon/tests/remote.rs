@@ -1408,7 +1408,7 @@ async fn relay_pairing_failover_and_revocation() {
         .await
         .expect("threads after the failover")
     {
-        ResponseBody::Threads { threads } => assert!(
+        ResponseBody::Threads { threads, .. } => assert!(
             threads.iter().any(|thread| thread.thread_id == thread_id),
             "the thread created over the relay must survive the switch"
         ),
