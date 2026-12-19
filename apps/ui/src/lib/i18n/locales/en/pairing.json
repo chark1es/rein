@@ -154,6 +154,27 @@
       "heading": "Over SSH",
       "action": "Add over SSH",
       "hint": "A computer you reach with ssh. rein installs itself there and connects through a tunnel."
+    },
+    "offer": {
+      "directTitle": "Connect to {{host}}?",
+      "connectTitle": "Pair with {{name}}?",
+      "address": "Address",
+      "label": "Name in the link",
+      "server": "rein-connect server",
+      "newDirect": "This computer is new to this device. Your rein-connect computers stay connected.",
+      "knownDirect": "You already paired with this computer. Connecting pairs it again.",
+      "replacesDirect": "It takes the place of {{host}}, the computer you paired by link. Your rein-connect computers stay connected.",
+      "signInFirst": "You'll sign in to {{server}} first, then compare a code on both screens.",
+      "otherServer": "This is not the rein-connect server you use ({{current}}).",
+      "knownMachine": "This computer is already on your account. You'll compare a code on both screens.",
+      "newMachine": "You'll compare a code on both screens before this computer is added.",
+      "caution": "Only continue if you opened this link from your own computer. A computer you connect to sees what you send it.",
+      "connect": "Connect",
+      "pairAction": "Pair",
+      "connectTitleServer": "Pair with a computer on {{server}}?",
+      "machine": "Machine in the link",
+      "changed": "The computer you use changed after this link opened. Read it again before you connect.",
+      "dismiss": "Don't connect"
     }
   },
   "approve": {

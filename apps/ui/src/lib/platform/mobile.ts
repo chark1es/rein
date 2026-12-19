@@ -8,11 +8,13 @@
  *
  * Responsibilities, all Android/iOS-only and inert in a browser or on desktop:
  *
- * - read a pairing from a cold-start deep link (`rein://connect?daemon=&token=`,
- *   a direct `rein://pair?e=&d=&p=` or a rein-connect `rein://pair?c=&m=`), a
- *   warm deep link, or the Android Keystore, acting on each launch link once
- *   however often the page reloads or the process restarts
- *   (`deliveredLinks.ts`); a warm link is always acted on;
+ * - read a pairing from a cold-start deep link, a warm deep link, or the
+ *   Android Keystore, acting on each launch link once however often the page
+ *   reloads or the process restarts (`deliveredLinks.ts`); a warm link is
+ *   always acted on. A direct `rein://pair?e=&d=&p=` or rein-connect
+ *   `rein://pair?c=&m=` link is only offered on Add a computer, where the
+ *   person must say yes before anything changes (`linkOffer.ts`, ADR-230); a
+ *   `rein://connect?daemon=&token=` link works in debug builds only;
  * - persist it through the platform secret store (Android Keystore / iOS
  *   Keychain behind `secret_*`), never `localStorage` (ADR-016, ADR-038);
  * - put only the non-secret `?daemon=` on the URL; the token stays in the
@@ -26,27 +28,27 @@ import { clearActiveRemote, readActiveRemote } from "@/features/remote/active";
 import {
   type DirectPairing,
   decodeDirectPairing,
+  directComputerInUse,
   forgetDirectPairing,
   hasStoredSecurity,
 } from "@/lib/client/secure";
 import { i18n } from "@/lib/i18n";
 import { isAppProtocol } from "@/lib/legacy";
-import { ADD_COMPUTER_ROUTE } from "@/lib/router";
-import { navigate, openThread, pushToast } from "@/lib/store/appStore";
+import { openThread, pushToast } from "@/lib/store/appStore";
 import { markDelivered, takeUndelivered } from "./deliveredLinks";
 import { hostedPageCannotOpen, isHostedWeb } from "./hosted";
-import { parsePairingUrl as classifyPairingUrl, LinkError, linkErrorText } from "./pairingUrl";
-import { rememberConnectPair, rememberOidcCallback } from "./pending";
+import { directLinkOffer, offerPairingLink } from "./linkOffer";
+import {
+  parsePairingUrl as classifyPairingUrl,
+  connectPairingExpired,
+  LinkError,
+  linkErrorText,
+  parseConnectPairing,
+} from "./pairingUrl";
+import { rememberOidcCallback } from "./pending";
 import { DEV_CONNECT } from "./phoneStart";
 import { nativeTakePendingPushLink } from "./push";
-import {
-  getSecret,
-  peekSecret,
-  prepareSecrets,
-  rememberSecret,
-  setSecret,
-  takeBootPairing,
-} from "./secrets";
+import { getSecret, peekSecret, prepareSecrets, setSecret, takeBootPairing } from "./secrets";
 
 const PAIRING_KEY = "rein.pairing";
 const TOKEN_KEY = "rein.token";
@@ -109,13 +111,20 @@ function openThreadLink(threadId: string): void {
 }
 
 /**
- * What a pairing link asks of this adapter: commit a daemon URL and token, or
- * take on a direct pairing. Sign-in callbacks and rein-connect pairings are
- * handed to the remote store here, and come back as null.
+ * What a pairing link asks of this adapter: commit a daemon URL and token (a
+ * debug build's emulator launch), or offer a direct or rein-connect pairing
+ * to the person. Sign-in callbacks are handed to the remote store here, and
+ * come back as null.
  */
-type LinkAction = { kind: "daemon"; pairing: Pairing } | { kind: "direct"; raw: string };
+type LinkAction =
+  | { kind: "daemon"; pairing: Pairing }
+  | { kind: "direct"; raw: string }
+  | { kind: "connect"; raw: string };
 
-/** Parses `rein://connect|pair?...`, returning null for links the app consumes. */
+/**
+ * Parses `rein://connect|pair?...`, returning null for links the app consumes.
+ * Throws a worded error for a link that cannot be used.
+ */
 function readPairingLink(raw: string): LinkAction | null {
   const parsed = classifyPairingUrl(raw);
   if (!parsed) return null;
@@ -128,21 +137,19 @@ function readPairingLink(raw: string): LinkAction | null {
     return null;
   }
 
-  // A connect pairing QR names the relay, machine and daemon Noise key; the
-  // remote feature claims it. It carries no daemon token. The Add a computer
-  // screen is where its outcome shows: a sign-in it needs, or an error; a
-  // claim that works moves on to the code check.
-  if (parsed.kind === "connect") {
-    rememberConnectPair(parsed.raw);
-    navigate(ADD_COMPUTER_ROUTE);
-    window.dispatchEvent(new CustomEvent("rein-connect-pair", { detail: parsed.raw }));
-    return null;
+  // A connect pairing QR names the relay, machine and daemon Noise key, and a
+  // direct QR a one-time PSK and a LAN/tailnet endpoint. Either is offered on
+  // Add a computer (`offerLink`); nothing is claimed or stored before a yes.
+  if (parsed.kind === "connect" || parsed.kind === "direct") {
+    return { kind: parsed.kind, raw: parsed.raw };
   }
 
-  // A direct QR carries a one-time PSK and a LAN/tailnet endpoint instead of
-  // a token; it is decoded before anything is stored.
-  if (parsed.kind === "direct") return { kind: "direct", raw: parsed.raw };
-
+  // A daemon URL and bearer token is the emulator script's launch, and only
+  // debug builds take it, as only they offer the URL form. In a release build
+  // any page or app could open one and point the phone at its own daemon.
+  if (!DEV_CONNECT) {
+    throw new LinkError(() => i18n.t("shell:pairingLinkErrors.daemonLinkDevOnly"));
+  }
   return {
     kind: "daemon",
     pairing: { daemon: normaliseDaemon(parsed.daemon), token: parsed.token },
@@ -180,7 +187,8 @@ async function readStoredPairing(): Promise<Pairing | null> {
 /**
  * Persists a pairing everywhere the app needs it, reloading only when the URL
  * or the token actually changed, or when `reload` says another computer gave
- * way to it.
+ * way to it. With `beforeMount` (boot, before anything read the address) the
+ * URL changes in place, with no reload.
  *
  * The daemon URL is a non-secret address and stays in the query string so a
  * reload boots against the right host. The token is written to the platform
@@ -188,7 +196,7 @@ async function readStoredPairing(): Promise<Pairing | null> {
  */
 export async function commitPairing(
   pairing: Pairing,
-  { reload = false }: { reload?: boolean } = {},
+  { reload = false, beforeMount = false }: { reload?: boolean; beforeMount?: boolean } = {},
 ): Promise<void> {
   const tokenChanged = peekSecret(TOKEN_KEY) !== pairing.token;
   const url = new URL(window.location.href);
@@ -210,6 +218,13 @@ export async function commitPairing(
 
   url.searchParams.set("daemon", pairing.daemon);
   url.searchParams.delete("token");
+  // Before React mounts nothing has read the address yet: the URL is put
+  // right in place. A reload would lose this page's memory, such as a
+  // launch link offered on Add a computer that is already marked delivered.
+  if (beforeMount) {
+    window.history.replaceState(window.history.state, "", url.toString());
+    return;
+  }
   window.location.replace(url.toString());
 }
 
@@ -223,21 +238,15 @@ function isDurableLink(raw: string): boolean {
 }
 
 /**
- * Stores the daemon a `rein://connect?daemon=&token=` link names.
- *
- * In a debug build (the emulator script's launch, `DEV_CONNECT`) it is the
+ * Stores the daemon a `rein://connect?daemon=&token=` link names. Only a debug
+ * build gets here (the emulator script's launch, `DEV_CONNECT`;
+ * `readPairingLink` refuses the link in a release build, ADR-230). It is the
  * computer in use from now on, like the debug URL form: every other computer
  * gives way, a stored direct pairing (which boot would otherwise still prefer,
  * a pinned daemon selecting the encrypted transport) and a rein-connect
- * machine. A release build keeps ADR-083's rule: a computer in use keeps
- * precedence, so a link another app opens cannot quietly move a connected
- * phone; the daemon is stored and takes over once that computer is gone.
+ * machine.
  */
 async function adoptDaemonLink(pairing: Pairing): Promise<void> {
-  if (!DEV_CONNECT) {
-    await commitPairing(pairing);
-    return;
-  }
   const gaveWay =
     readActiveRemote() !== null || hasStoredSecurity() || peekSecret(DIRECT_PAIRING_KEY) !== null;
   await forgetDirectPairing();
@@ -342,24 +351,35 @@ export async function readDirectLink(raw: string): Promise<DirectLink> {
 }
 
 /**
- * Takes on a direct LAN/Tailscale pairing from a link that opened the app.
+ * Offers a direct or rein-connect pairing link on Add a computer (ADR-230).
  *
- * It goes through {@link readDirectLink} first, so a broken link replaces
- * nothing. Then it is the computer the person chose: a rein-connect machine
- * in use gives way, and the client bootstrap reads the stored URI and
- * selects Noise, exactly as `?pair=` does in a browser.
+ * A direct link goes through {@link readDirectLink} first, so a broken one is
+ * refused with its reason and never offered. Nothing is stored, claimed or
+ * replaced here: the offer names the computer and its address, and only the
+ * person's yes on Add a computer acts on it, through the same hand-off as a
+ * scanned QR. Throws a worded error for a link that cannot be used.
  */
-async function coldStartDirect(raw: string): Promise<boolean> {
-  let link: DirectLink;
-  try {
-    link = await readDirectLink(raw);
-  } catch (error) {
-    launchFailures.push(error);
-    return false;
+async function offerLink(action: { kind: "direct" | "connect"; raw: string }): Promise<void> {
+  if (action.kind === "connect") {
+    // The claim's own decoder and expiry check: a link `pairMachine` would
+    // refuse after the tap is refused now, with no offer.
+    const payload = parseConnectPairing(action.raw);
+    if (!payload) throw new LinkError(() => i18n.t("shell:pairingLinkErrors.notPairingLink"));
+    if (connectPairingExpired(payload)) {
+      throw new LinkError(() => i18n.t("shell:pairingErrors.expired"));
+    }
+    offerPairingLink({
+      kind: "connect",
+      raw: action.raw,
+      relay: payload.connectUrl,
+      machineId: payload.machineId,
+    });
+    return;
   }
-  clearActiveRemote();
-  rememberSecret(DIRECT_PAIRING_KEY, link.raw);
-  return true;
+  const link = await readDirectLink(action.raw);
+  offerPairingLink(
+    directLinkOffer({ raw: link.raw, ...link.pairing }, await directComputerInUse()),
+  );
 }
 
 /**
@@ -384,19 +404,23 @@ async function adoptBootPairing(): Promise<void> {
   await setSecret(DIRECT_PAIRING_KEY, link.raw);
 }
 
-/** The first pairing among the launch links; a broken one is reported, not hidden. */
+/**
+ * The debug daemon pairing among the launch links, or null once a direct or
+ * rein-connect link was offered. A broken one is reported, not hidden.
+ */
 async function coldStartPairing(links: readonly string[]): Promise<Pairing | null> {
   for (const raw of links) {
-    let action: LinkAction | null;
     try {
-      action = readPairingLink(raw);
+      const action = readPairingLink(raw);
+      if (action?.kind === "daemon") return action.pairing;
+      if (action) {
+        await offerLink(action);
+        return null;
+      }
     } catch (error) {
       // Keep looking: one malformed URL should not hide a good one.
       launchFailures.push(error);
-      continue;
     }
-    if (action?.kind === "daemon") return action.pairing;
-    if (action?.kind === "direct" && (await coldStartDirect(action.raw))) return null;
   }
   return null;
 }
@@ -475,21 +499,21 @@ async function boot(): Promise<void> {
   // nothing from it can reach the real session.
   if (isDemoMode()) return;
 
-  // 1. A warm link or a cold-start intent wins over stored state: the person
-  //    just chose to pair with a specific daemon.
+  // 1. A debug build's daemon link wins over stored state: the emulator
+  //    script launched it. A direct or rein-connect link was only offered.
   const linked = (await coldStartPairing(links)) ?? currentQueryPairing();
   if (linked) {
     await adoptDaemonLink(linked);
     return;
   }
 
-  // 2. A direct QR has no daemon token: `coldStartDirect` stored the pairing
-  //    URI, and the client bootstrap consumes it.
+  // 2. A direct pairing stored earlier has no daemon token: the client
+  //    bootstrap consumes its URI.
   if (peekSecret(DIRECT_PAIRING_KEY)) return;
 
-  // 3. Nothing in the URL: reuse the Keystore pairing.
+  // 3. Nothing in the URL: reuse the Keystore pairing, in place.
   const stored = await readStoredPairing();
-  if (stored) await commitPairing(stored);
+  if (stored) await commitPairing(stored, { beforeMount: true });
 
   // Otherwise the app opens on home. A rein-connect machine reconnects there
   // on its own; with nothing at all, home says "No computer connected" and
@@ -541,17 +565,17 @@ function watchDeepLinks(): void {
         }
         // The demo stores no pairing; leaving it is the way to pair for real.
         if (isDemoMode()) continue;
-        // Sign-in callbacks and rein-connect links are handed to the remote
-        // store inside `readPairingLink`. A direct pairing goes to Add a
-        // computer's hand-off, which decodes it before anything changes; a
-        // daemon URL and token are committed here.
+        // Sign-in callbacks are handed to the remote store inside
+        // `readPairingLink`. A direct or rein-connect pairing is offered on
+        // Add a computer and changes nothing until the person says yes
+        // (ADR-230); a debug build's daemon URL and token are committed here.
         const action = readPairingLink(raw);
-        if (action?.kind === "direct") {
-          window.dispatchEvent(new CustomEvent("rein-direct-pair", { detail: action.raw }));
-          return;
-        }
         if (action?.kind === "daemon") {
           void adoptDaemonLink(action.pairing).catch(linkFailed);
+          return;
+        }
+        if (action) {
+          void offerLink(action).catch(linkFailed);
           return;
         }
       } catch (error) {

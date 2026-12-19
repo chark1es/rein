@@ -17,6 +17,7 @@ import type { ThreadPullRequestBrief } from "./ThreadPullRequestBrief";
 import type { ThreadSection } from "./ThreadSection";
 import type { ThreadTab } from "./ThreadTab";
 import type { ThreadWait } from "./ThreadWait";
+import type { TurnControls } from "./TurnControls";
 import type { TurnId } from "./TurnId";
 import type { Usage } from "./Usage";
 
@@ -302,12 +303,14 @@ queue_revision: number,
  */
 active_turn_id?: TurnId, 
 /**
- * Whether the running harness can accept a message mid-turn.
- *
- * Capabilities are advertised per harness; a client offers Steer only when
- * this is true and a turn is running.
+ * Legacy steering capability. New clients also check the active turn
+ * and its readiness in turn_controls before offering Steer.
  */
 steer: boolean, 
+/**
+ * Absent on older daemons.
+ */
+turn_controls?: TurnControls, 
 /**
  * What the thread waits on now that its turn ended (ADR-078).
  *
