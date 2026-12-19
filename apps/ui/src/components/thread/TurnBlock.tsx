@@ -23,7 +23,7 @@ import { McpAppSlot } from "@/features/mcpApps/McpAppSlot";
 import { SecretCard } from "@/features/secrets/SecretCard";
 import { placeSubagentLines } from "@/features/subagents/subagentRows";
 import { useRevealedTool } from "@/features/threadFind/store";
-import type { PlanStep, ProviderRetry, ThreadSummary } from "@/gen";
+import type { AgentState, PlanStep, ProviderRetry, ThreadSummary } from "@/gen";
 import { useSmoothText } from "@/hooks/use-smooth-text";
 import { agentStateIsActive, glyphForAgentState } from "@/lib/agent";
 import { harnessLabel } from "@/lib/entities";
@@ -155,7 +155,8 @@ function GoalPromptRow({ item, at }: { item: MessageItem; at: string }) {
   );
 }
 
-function UserMessage({
+/** Memoised: a running turn redraws on every flush, its sent prompts never change. */
+const UserMessage = memo(function UserMessage({
   item,
   at,
   onEdit,
@@ -199,7 +200,7 @@ function UserMessage({
       </div>
     </div>
   );
-}
+});
 
 /** How long until a usage limit resets, or null when the time is unknown or past. */
 function untilReset(resetAt: string | null, now = Date.now()): string | null {
@@ -343,7 +344,12 @@ function ThreadMovedLine({ item }: { item: ThreadMovedItem }) {
 /** Where a turn's rows remember being opened: harnesses reuse call ids across threads. */
 const toolScope = (threadId: string, turnId: string) => `${threadId}/${turnId}`;
 
-function Item({
+/**
+ * One item of a turn. Memoised: the fold keeps an item's identity until an
+ * event touches it, so a flush into a long running turn redraws only the item
+ * it changed, not each earlier reply and tool call (T3 Code #27419).
+ */
+const Item = memo(function Item({
   item,
   threadId,
   workspace,
@@ -394,13 +400,17 @@ function Item({
     case "secret_request":
       return <SecretCard item={item} threadId={threadId} />;
   }
-}
+});
 
 function TurnBlockView({
   turn,
   turns,
   threadId,
-  summary,
+  host,
+  workspace,
+  title,
+  agentState,
+  providerRetry,
   onReply,
   onEditFromHere,
   editDisabledReason = null,
@@ -410,7 +420,17 @@ function TurnBlockView({
   /** Every row in the stream, so a cue can look up the turn it belongs to. */
   turns: StreamTurn[];
   threadId: string;
-  summary: ThreadSummary;
+  /** The thread's computer and workspace there, for its paths and diffs. */
+  host: string;
+  workspace: string;
+  /** The thread's title, which a shared final reply carries. */
+  title: string;
+  /**
+   * What the agent is doing, and the provider's retry, for the live line.
+   * Given only to a running turn, so a state change redraws no finished one.
+   */
+  agentState?: AgentState | undefined;
+  providerRetry?: ProviderRetry | undefined;
   /** Focus the composer so the person can reply to a stopped or failed turn. */
   onReply: () => void;
   /** Rewind to before one of this turn's sent prompts. */
@@ -432,34 +452,35 @@ function TurnBlockView({
   // before it, so the action is offered on the cue alone.
   const cueItemId = userItems[0]?.itemId;
   const isUserTurn = turn.items.length > 0 && userItems.length === turn.items.length;
-  const runningTool = [...turn.items]
-    .reverse()
-    .find((item) => item.kind === "tool" && item.toolCall.status === "running");
-  const toolName = runningTool?.kind === "tool" ? runningTool.toolCall.name : undefined;
-  const glyph = glyphForAgentState(summary.agent_state, toolName);
+  const toolName = runningToolName(turn.items);
+  const glyph = glyphForAgentState(agentState ?? "idle", toolName);
   // The provider is retrying a failed request by itself (ADR-201): said on
   // the live line instead of what the agent was doing.
-  const retry = turn.status === "running" && !turn.imported ? summary.provider_retry : undefined;
+  const retry = turn.status === "running" && !turn.imported ? providerRetry : undefined;
   const live =
     turn.status === "running" &&
     !turn.imported &&
-    (agentStateIsActive(summary.agent_state) || retry !== undefined);
+    ((agentState !== undefined && agentStateIsActive(agentState)) || retry !== undefined);
   const stopped = stoppedNotice(turn.status);
   const failed = turn.status === "failed" || turn.status === "interrupted";
   const forkTurnId = forkableTurn(turn, turns);
   // A finished turn's last words are its answer, the one reply worth sharing.
-  const finalReplyId =
-    turn.status === "running"
-      ? null
-      : ([...turn.items]
-          .reverse()
-          .find(
-            (item) =>
-              item.kind === "message" && item.role === "assistant" && item.text.trim() !== "",
-          )?.itemId ?? null);
-  const fork: TurnFork | undefined = forkTurnId
-    ? { threadId, turnId: forkTurnId, label: t("turn.actions") }
-    : undefined;
+  const finalReplyId = turn.status === "running" ? null : finalReplyOf(turn.items);
+  // Kept while nothing in them changes, so the memoised rows below keep too.
+  const actionsLabel = t("turn.actions");
+  const forkLabel = t("turn.forkFromTurn");
+  const fork = useMemo<TurnFork | undefined>(
+    () => (forkTurnId ? { threadId, turnId: forkTurnId, label: actionsLabel } : undefined),
+    [threadId, forkTurnId, actionsLabel],
+  );
+  const cueFork = useMemo<TurnFork | undefined>(
+    () => (forkTurnId ? { threadId, turnId: forkTurnId, label: forkLabel } : undefined),
+    [threadId, forkTurnId, forkLabel],
+  );
+  const diffTarget = useMemo(
+    () => ({ thread_id: threadId, host, workspace_path: workspace }),
+    [threadId, host, workspace],
+  );
 
   if (turn.divider) {
     return (
@@ -469,7 +490,7 @@ function TurnBlockView({
             key={`${turn.id}:${item.itemId}`}
             item={item}
             threadId={threadId}
-            workspace={summary.workspace_path}
+            workspace={workspace}
             turnId={turn.id}
           />
         ))}
@@ -487,15 +508,7 @@ function TurnBlockView({
             at={turn.startedAt}
             onEdit={item.itemId === cueItemId ? onEditFromHere : undefined}
             editDisabledReason={editDisabledReason}
-            fork={
-              forkTurnId
-                ? {
-                    threadId,
-                    turnId: forkTurnId,
-                    label: t("turn.forkFromTurn"),
-                  }
-                : undefined
-            }
+            fork={cueFork}
           />
         ))}
         {retry ? (
@@ -580,9 +593,9 @@ function TurnBlockView({
           key={`${turn.id}:${item.itemId}`}
           item={item}
           threadId={threadId}
-          workspace={summary.workspace_path}
+          workspace={workspace}
           turnId={turn.id}
-          shareTitle={item.itemId === finalReplyId ? summary.title : undefined}
+          shareTitle={item.itemId === finalReplyId ? title : undefined}
           fork={item.itemId === finalReplyId ? fork : undefined}
         />
       ),
@@ -605,7 +618,7 @@ function TurnBlockView({
       ) : null}
 
       {turn.changes && turn.changes.files.length > 0 ? (
-        <ChangeSetCard turn={turn} summary={summary} />
+        <ChangeSetCard turn={turn} summary={diffTarget} />
       ) : null}
 
       {staleAt !== null && turn.status === "running" && !turn.imported ? (
@@ -648,6 +661,26 @@ function TurnBlockView({
   );
 }
 
+/** The newest running tool's name, read from the end where it is. */
+function runningToolName(items: readonly TurnItem[]): string | undefined {
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index];
+    if (item?.kind === "tool" && item.toolCall.status === "running") return item.toolCall.name;
+  }
+  return undefined;
+}
+
+/** A finished turn's last words, the one reply worth sharing. */
+function finalReplyOf(items: readonly TurnItem[]): string | null {
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index];
+    if (item?.kind === "message" && item.role === "assistant" && item.text.trim() !== "") {
+      return item.itemId;
+    }
+  }
+  return null;
+}
+
 /**
  * The live line while the provider retries (ADR-201). Its words are behind a
  * tap as well as a hover, since a phone has no hover.
@@ -680,6 +713,24 @@ function retryLabel(retry: ProviderRetry, t: TFunction<"thread">): string {
 }
 
 type TurnBlockProps = Parameters<typeof TurnBlockView>[0];
+
+/**
+ * What a turn draws from its thread's summary, as `TurnBlock` props. The
+ * live state goes only to a running turn (or to any, with no `turn`), so an
+ * agent state change redraws no finished one.
+ */
+export function turnSummaryProps(
+  summary: ThreadSummary,
+  turn?: StreamTurn,
+): Pick<TurnBlockProps, "host" | "workspace" | "title" | "agentState" | "providerRetry"> {
+  const live = turn === undefined || (turn.status === "running" && !turn.imported);
+  return {
+    host: summary.host,
+    workspace: summary.workspace_path,
+    title: summary.title,
+    ...(live ? { agentState: summary.agent_state, providerRetry: summary.provider_retry } : {}),
+  };
+}
 
 /**
  * Props are equal for a row when nothing it draws can differ. `turns` is read

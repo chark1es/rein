@@ -7,7 +7,7 @@ import type { ThreadSummary } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 import type { StreamTurn } from "@/lib/store/projection";
 import { setThreadToolCallMode } from "@/lib/toolCallMode";
-import { TurnBlock } from "./TurnBlock";
+import { TurnBlock, turnSummaryProps } from "./TurnBlock";
 
 await ensureNamespaces(["composer", "ide"]);
 
@@ -62,7 +62,7 @@ function show() {
       turn={turn}
       turns={[turn]}
       threadId="thread_find"
-      summary={summary}
+      {...turnSummaryProps(summary)}
       onReply={() => {}}
     />,
   );

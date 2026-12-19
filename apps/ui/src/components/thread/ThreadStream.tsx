@@ -22,7 +22,7 @@ import {
 import { cn } from "@/lib/utils";
 import { QueuedTurn } from "./QueuedTurn";
 import { measuredOrViewport } from "./streamRect";
-import { TurnBlock } from "./TurnBlock";
+import { TurnBlock, turnSummaryProps } from "./TurnBlock";
 
 /** The height a row is laid out at before it is measured, in px. */
 const ROW_ESTIMATE = 160;
@@ -388,7 +388,7 @@ export function ThreadStream({
                   turn={row.turn}
                   turns={turns}
                   threadId={threadId}
-                  summary={summary}
+                  {...turnSummaryProps(summary, row.turn)}
                   onReply={onReply}
                   onEditFromHere={onEditFromHere}
                   editDisabledReason={editDisabledReason}

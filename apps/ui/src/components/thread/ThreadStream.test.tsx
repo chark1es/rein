@@ -4,7 +4,7 @@ import type { ThreadSummary, Usage } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 import type { StreamTurn } from "@/lib/store/projection";
 import { nextTurnIndex, PendingTurn, ThreadReceipt } from "./ThreadStream";
-import { TurnBlock } from "./TurnBlock";
+import { TurnBlock, turnSummaryProps } from "./TurnBlock";
 
 await ensureNamespaces(["composer", "ide"]);
 
@@ -237,7 +237,7 @@ it("shows the context recovery as a quiet note inside the same turn", () => {
       turn={recovered}
       turns={[recovered]}
       threadId="thread_1"
-      summary={summary}
+      {...turnSummaryProps(summary)}
       onReply={() => undefined}
     />,
   );
@@ -270,7 +270,7 @@ describe("Harness switch divider", () => {
         turn={divider}
         turns={[divider]}
         threadId="thread_1"
-        summary={summary}
+        {...turnSummaryProps(summary)}
         onReply={() => undefined}
       />,
     );

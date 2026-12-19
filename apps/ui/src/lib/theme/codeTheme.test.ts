@@ -46,7 +46,7 @@ async function weakestCodeColor(id: PaletteId, mode: Mode, custom: CustomTheme |
   if (!tokens) throw new Error("no tokens");
   const sunk = parseColor(tokens["bg-sunk"]);
   if (!sunk) throw new Error("no sunk surface");
-  const html = await highlightCode(CODE, "ts", paletteCodeTheme(id, mode));
+  const html = (await highlightCode(CODE, "ts", paletteCodeTheme(id, mode))) ?? "";
   const colors = renderedColors(html, tokens);
   expect(colors.length).toBeGreaterThan(3);
   let worst = { color: "", ratio: 21 };

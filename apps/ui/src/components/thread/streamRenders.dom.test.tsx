@@ -16,6 +16,30 @@ import { ThreadStream } from "./ThreadStream";
 
 await ensureNamespaces(["composer", "ide"]);
 
+/** Calls that each mark one render of a tool row and of a turn. */
+const counts = vi.hoisted(() => ({ toolLabels: 0, turnRenders: 0 }));
+vi.mock("./toolPresentation", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./toolPresentation")>();
+  return {
+    ...actual,
+    toolLabel: (name: string) => {
+      counts.toolLabels += 1;
+      return actual.toolLabel(name);
+    },
+  };
+});
+vi.mock("@/features/threadFind/store", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/features/threadFind/store")>();
+  return {
+    ...actual,
+    // Read once by each turn as it renders.
+    useRevealedTool: (threadId: string) => {
+      counts.turnRenders += 1;
+      return actual.useRevealedTool(threadId);
+    },
+  };
+});
+
 /** Every message body the stream draws, by its text at the time. */
 const drawn: string[] = [];
 vi.mock("./Markdown", () => ({
@@ -212,5 +236,99 @@ describe("streaming render budget", () => {
     deliver({ type: "agent_state_changed", thread_id: "a", state: "awaiting_approval" } as Event);
     expect(getState().threads).not.toBe(before);
     expect(getState().threads.a?.agent_state).toBe("awaiting_approval");
+  });
+
+  it("redraws only the changed item of a long running turn, not its earlier replies and tools", () => {
+    store.setState({
+      ...getState(),
+      threads: { a: summary("a", "Long turn") },
+      logs: { a: { ...createThreadLog(), loaded: true } },
+      ui: { ...getState().ui, route: { kind: "thread", threadId: "a" } },
+    });
+    deliver({
+      type: "turn_started",
+      thread_id: "a",
+      turn_id: "turn_live",
+      started_at: "2026-11-20T10:00:00Z",
+    });
+    // A long agentic turn: 100 interim replies, each followed by a tool call.
+    for (let index = 0; index < 100; index += 1) {
+      deliver({
+        type: "item_completed",
+        thread_id: "a",
+        turn_id: "turn_live",
+        item: {
+          kind: "message",
+          item_id: `step_${index}`,
+          role: "assistant",
+          text: `Step ${index} done.`,
+          attachments: [],
+        },
+      });
+      deliver({
+        type: "tool_call",
+        thread_id: "a",
+        turn_id: "turn_live",
+        tool_call: {
+          tool_call_id: `call_${index}`,
+          name: "Bash",
+          status: "completed",
+          summary: `cargo test ${index}`,
+          input: { command: `cargo test ${index}` },
+          output: "ok",
+          started_at: "2026-11-20T10:00:00Z",
+          completed_at: "2026-11-20T10:00:01Z",
+        },
+      } as Event);
+    }
+    deliver(delta("a", "turn_live", "Hello"));
+    render(<Stream threadId="a" />);
+
+    drawn.length = 0;
+    counts.toolLabels = 0;
+    for (let index = 0; index < 20; index += 1) {
+      act(() => deliver(delta("a", "turn_live", ` ${index}`)));
+    }
+    // One body per token, the live reply's; no tool row drew again.
+    expect(drawn).toHaveLength(20);
+    expect(drawn.filter((text) => text.startsWith("Step "))).toEqual([]);
+    expect(counts.toolLabels).toBe(0);
+  });
+
+  it("redraws only the running turn when the agent's state changes", () => {
+    const history = foldEvents(
+      createThreadLog(),
+      longThreadEvents("a", { turns: 3, deltasPerTurn: 4, toolsPerTurn: 2 }),
+    );
+    store.setState({
+      ...getState(),
+      threads: { a: summary("a", "State flips") },
+      logs: { a: { ...history, loaded: true } },
+      ui: { ...getState().ui, route: { kind: "thread", threadId: "a" } },
+    });
+    deliver({
+      type: "turn_started",
+      thread_id: "a",
+      turn_id: "turn_live",
+      started_at: "2026-11-20T10:00:00Z",
+    });
+    deliver(delta("a", "turn_live", "Working on it"));
+    render(<Stream threadId="a" />);
+    const shown = getState().logs.a?.turns.length ?? 0;
+    expect(shown).toBeGreaterThan(3);
+
+    counts.turnRenders = 0;
+    const states = ["reading", "editing", "running_tool", "thinking", "searching"] as const;
+    for (let index = 0; index < 10; index += 1) {
+      act(() =>
+        deliver({
+          type: "agent_state_changed",
+          thread_id: "a",
+          state: states[index % states.length],
+        } as Event),
+      );
+    }
+    // Ten state changes, each redrawing the one turn with a live line.
+    expect(counts.turnRenders).toBe(10);
   });
 });
