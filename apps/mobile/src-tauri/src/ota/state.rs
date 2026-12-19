@@ -110,7 +110,9 @@ pub struct OtaState {
     pub served_foreground_ms: u64,
     /// Whether the served, unconfirmed start was last seen in the
     /// foreground. A start that dies with this set died in front of the
-    /// person: a crash or a hang they killed.
+    /// person: a real crash or a watchdog kill. Killing a hung app goes
+    /// through the app switcher, which leaves the foreground first, so a
+    /// killed hang strikes only through the 10 s foreground rule.
     #[serde(default)]
     pub served_in_front: bool,
 }

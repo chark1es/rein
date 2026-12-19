@@ -954,6 +954,28 @@ pub fn run() {
             // At most once an hour (ADR-120).
             spawn_automatic_ota_check(window.app_handle());
         }
+        // On iOS, tao sends `Suspended` on willResignActive but `Resumed`
+        // only on willEnterForeground, so pulling down Control Center or
+        // Notification Center, peeking at the app switcher or answering a
+        // system prompt ends with only `Focused(true)` (didBecomeActive).
+        // Count the app as back in front then too; on a real return both
+        // arrive and `note_resumed` is idempotent.
+        if matches!(event, tauri::WindowEvent::Focused(true)) {
+            if let Some(ota) = window.app_handle().try_state::<Arc<ota::Ota>>() {
+                ota.note_resumed();
+            }
+            // The app never left the foreground, so the next real return
+            // must not measure its time away from that earlier `Suspended`.
+            // A real return sends `Resumed` before `Focused(true)` and has
+            // already taken the mark. Android always pairs onPause with
+            // onResume, and its focus can come first, so it keeps the mark.
+            #[cfg(target_os = "ios")]
+            {
+                *PAUSED_AT
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner()) = None;
+            }
+        }
     });
 
     builder

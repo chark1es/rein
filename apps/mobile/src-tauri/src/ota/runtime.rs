@@ -715,6 +715,45 @@ mod tests {
         fs::remove_dir_all(dir).ok();
     }
 
+    /// iOS sends `Suspended` for Control Center or a system prompt but only
+    /// `Focused(true)` after it, no `Resumed`; the shell calls `note_resumed`
+    /// for both, so time in front keeps adding up after such an interruption.
+    #[test]
+    fn focus_after_an_interruption_keeps_counting_time_in_front() {
+        let key = TestKey::generate();
+        let (ota, dir) = ota_for(&key);
+        let files = published(&key, "1800000000-bbbbbbbbbbbb", PAGE);
+        assert_eq!(ota.check(&files, false), Outcome::Staged);
+        let served = Ota::new(ota.config.clone());
+        served.launch(&dir);
+        served.note_page_served();
+        let pause = std::time::Duration::from_millis(30);
+
+        std::thread::sleep(pause);
+        served.note_suspended();
+        let before = served.lock_state().served_foreground_ms;
+        assert!(before >= 30, "first visit counted: {before}");
+        assert!(!served.lock_state().served_in_front);
+
+        // Focused(true) alone: back in front.
+        served.note_resumed();
+        assert!(served.lock_state().served_in_front);
+        std::thread::sleep(pause);
+        // A later real `Resumed` (or a second focus) does not restart the visit.
+        served.note_resumed();
+        std::thread::sleep(pause);
+        served.note_suspended();
+        let after = served.lock_state().served_foreground_ms;
+        assert!(after >= before + 60, "second visit counted whole: {after}");
+        assert!(!served.lock_state().served_in_front);
+
+        // Saved, so the next start sees it.
+        let next = Ota::new(ota.config.clone());
+        next.launch(&dir);
+        assert_eq!(next.status().rolled_back, None, "no strike after Suspended");
+        fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn check_stage_restart_confirm_then_crash_rolls_back() {
         let key = TestKey::generate();
