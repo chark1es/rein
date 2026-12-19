@@ -841,7 +841,7 @@ export const NETWORK_CHANGED_EVENT = "rein-network-changed";
 
 /**
  * How long the app was away, as the shell's resume event says
- * (`detail.pausedMs`), or null when it does not say: an older shell, iOS, or
+ * (`detail.pausedMs`), or null when it does not say: an older shell, or
  * the launch's own resume (ADR-221).
  */
 export function appPausedMs(event: globalThis.Event): number | null {

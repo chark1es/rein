@@ -72,7 +72,7 @@ import { i18n } from "@/lib/i18n";
 import { joinSentences } from "@/lib/i18n/sentences";
 import { isLegacySummary, isSettled, partitionThreads, withDrop } from "@/lib/inbox";
 import { orderKeyBetween, topOfRunOrderKey } from "@/lib/orderKey";
-import { needsComputer } from "@/lib/platform/phoneStart";
+import { isPhoneApp, needsComputer } from "@/lib/platform/phoneStart";
 import { pushRoute, type Route, readRoute, replaceRoute, routePath } from "@/lib/router";
 import { tellComputerNamed } from "@/lib/store/computerNamed";
 import { applyTerminalTheme } from "@/lib/terminalTheme";
@@ -139,6 +139,7 @@ import {
   foldEvents,
   isRealTurn,
   type PendingMessage,
+  type StreamTurn,
   type ThreadLog,
 } from "./projection";
 import { forgetStreamPlaces } from "./streamPlaces";
@@ -1039,6 +1040,7 @@ function trimOpened(): void {
     count -= 1;
   }
   if (count < kept.length) setState({ ...state, logs });
+  trimBytes();
 }
 
 /** The opened set, least recent first; for tests. */
@@ -1077,6 +1079,203 @@ function trimWarm(): void {
 /** The read-ahead set, oldest first; for tests. */
 export function warmThreadsForTests(): readonly ThreadId[] {
   return warmOnly;
+}
+
+/**
+ * How much the logs kept in memory may hold together, as estimated by
+ * {@link logBytes}. The counts above bound how many logs there are; this
+ * bounds how big they get, since a few long agent threads can hold far more
+ * than many short ones. The phone's WebView has the least room: when Android
+ * kills its renderer for memory, the whole app goes with it.
+ */
+export const KEPT_LOGS_BYTES = 96 * 1024 * 1024;
+export const KEPT_LOGS_BYTES_PHONE = 24 * 1024 * 1024;
+
+let keptLogsBudgetOverride: number | null = null;
+
+function keptLogsBudget(): number {
+  if (keptLogsBudgetOverride !== null) return keptLogsBudgetOverride;
+  return isPhoneApp() ? KEPT_LOGS_BYTES_PHONE : KEPT_LOGS_BYTES;
+}
+
+/** Sets the kept-logs budget for a test; `null` goes back to the platform's. */
+export function setKeptLogsBudgetForTests(bytes: number | null): void {
+  keptLogsBudgetOverride = bytes;
+}
+
+/**
+ * Each turn's estimated size, by identity. The projection is copy-on-write
+ * (ADR-114), so only a turn an event changed is measured again.
+ */
+const turnBytes = new WeakMap<StreamTurn, number>();
+
+/**
+ * Roughly what a log holds in memory: its turns as JSON, at two bytes a
+ * character (a JavaScript string's worst case). An estimate for a budget,
+ * not a measurement.
+ */
+export function logBytes(log: ThreadLog): number {
+  let total = 0;
+  for (const turn of log.turns) {
+    let bytes = turnBytes.get(turn);
+    if (bytes === undefined) {
+      try {
+        bytes = JSON.stringify(turn).length * 2;
+      } catch {
+        bytes = 0;
+      }
+      turnBytes.set(turn, bytes);
+    }
+    total += bytes;
+  }
+  return total;
+}
+
+/**
+ * Drops kept logs, read-ahead ones first and then the least recently opened,
+ * until together they fit {@link keptLogsBudget}. One {@link logPinned}
+ * keeps is never dropped, so the thread on screen stays however big it is.
+ */
+function trimBytes(): void {
+  const state = getState();
+  const budget = keptLogsBudget();
+  const sizes = new Map<ThreadId, number>();
+  let total = 0;
+  for (const [threadId, log] of Object.entries(state.logs)) {
+    const bytes = logBytes(log);
+    sizes.set(threadId, bytes);
+    total += bytes;
+  }
+  if (total <= budget) return;
+  const order = [
+    ...warmOnly,
+    ...Object.keys(state.logs).filter(
+      (threadId) => !warmOnly.includes(threadId) && !openedOrder.includes(threadId),
+    ),
+    ...openedOrder,
+  ];
+  const logs = { ...state.logs };
+  let dropped = false;
+  for (const threadId of order) {
+    if (total <= budget) break;
+    const log = logs[threadId];
+    if (!log || logPinned(state, threadId, log)) continue;
+    delete logs[threadId];
+    savedLogRefs.delete(threadId);
+    forgetWarm(threadId);
+    const index = openedOrder.indexOf(threadId);
+    if (index >= 0) openedOrder.splice(index, 1);
+    total -= sizes.get(threadId) ?? 0;
+    dropped = true;
+  }
+  if (dropped) setState({ ...state, logs });
+}
+
+/**
+ * Whether a computer in the back keeps `threadId`'s log through memory
+ * pressure: the parts of {@link logPinned} that hold for a thread not on
+ * screen.
+ */
+function slicePinned(slice: MachineSlice, threadId: ThreadId, log: ThreadLog): boolean {
+  if (log.loading || log.pending.length > 0 || log.guestRequests.length > 0) return true;
+  if (Object.values(log.approvals).some((approval) => approval.status !== "resolved")) return true;
+  if (slice.pendingActions[threadId] !== undefined) return true;
+  const summary = slice.threads[threadId];
+  return (
+    summary !== undefined &&
+    (summary.needs_attention ||
+      summary.agent_state === "awaiting_approval" ||
+      summary.pending_guest_requests > 0)
+  );
+}
+
+/**
+ * The app went on the system's kill list without the system saying it is
+ * short of memory (Android's `TRIM_MEMORY_BACKGROUND`, which Android 14+
+ * sends after an ordinary trip away): let go of the logs that were only read
+ * ahead, on every computer, and of whatever is past the byte budget. Logs the
+ * person opened stay, so coming back and switching threads is still instant
+ * (ADR-114).
+ */
+export function trimKeptLogs(): void {
+  const state = getState();
+  const logs = { ...state.logs };
+  let changed = false;
+  for (const threadId of [...warmOnly]) {
+    const log = logs[threadId];
+    if (log && logPinned(state, threadId, log)) continue;
+    if (log) {
+      delete logs[threadId];
+      savedLogRefs.delete(threadId);
+      changed = true;
+    }
+    forgetWarm(threadId);
+  }
+  const elsewhere = { ...state.elsewhere };
+  for (const [key, slice] of Object.entries(state.elsewhere)) {
+    const entry = background.get(key);
+    if (!entry || entry.warm.length === 0) continue;
+    const kept = { ...slice.logs };
+    let sliceChanged = false;
+    for (const threadId of [...entry.warm]) {
+      const log = kept[threadId];
+      if (log && slicePinned(slice, threadId, log)) continue;
+      if (log) {
+        delete kept[threadId];
+        sliceChanged = true;
+      }
+      entry.warm.splice(entry.warm.indexOf(threadId), 1);
+    }
+    if (!sliceChanged) continue;
+    elsewhere[key] = { ...slice, logs: kept };
+    changed = true;
+  }
+  if (changed) setState({ ...state, logs, elsewhere });
+  trimBytes();
+}
+
+/**
+ * The system says the app is short of memory (Android's `onTrimMemory` while
+ * it runs low, or before Android 14 a moderate or complete trim; an iOS
+ * memory warning): let go of every kept log that can be read again, on
+ * every computer, keeping only the thread on screen and the ones
+ * {@link logPinned} keeps. Reopening a dropped thread draws the device's
+ * saved copy at once and reads the live log beside it (ADR-101).
+ */
+export function releaseKeptLogs(): void {
+  const state = getState();
+  const logs = { ...state.logs };
+  let changed = false;
+  for (const [threadId, log] of Object.entries(state.logs)) {
+    if (logPinned(state, threadId, log)) continue;
+    delete logs[threadId];
+    savedLogRefs.delete(threadId);
+    changed = true;
+  }
+  for (let index = openedOrder.length - 1; index >= 0; index -= 1) {
+    if (!logs[openedOrder[index] as ThreadId]) openedOrder.splice(index, 1);
+  }
+  for (let index = warmOnly.length - 1; index >= 0; index -= 1) {
+    if (!logs[warmOnly[index] as ThreadId]) warmOnly.splice(index, 1);
+  }
+  const elsewhere = { ...state.elsewhere };
+  for (const [key, slice] of Object.entries(state.elsewhere)) {
+    const kept: Record<ThreadId, ThreadLog> = {};
+    let sliceChanged = false;
+    for (const [threadId, log] of Object.entries(slice.logs)) {
+      if (slicePinned(slice, threadId, log)) kept[threadId] = log;
+      else sliceChanged = true;
+    }
+    if (!sliceChanged) continue;
+    elsewhere[key] = { ...slice, logs: kept };
+    const entry = background.get(key);
+    if (entry) {
+      entry.opened = entry.opened.filter((threadId) => kept[threadId] !== undefined);
+      entry.warm = entry.warm.filter((threadId) => kept[threadId] !== undefined);
+    }
+    changed = true;
+  }
+  if (changed) setState({ ...state, logs, elsewhere });
 }
 
 export function setQuery(query: string): void {
@@ -4244,6 +4443,8 @@ export async function loadThread(
           logs: { ...current.logs, [threadId]: log },
           threadErrors: omitKey(current.threadErrors, threadId),
         });
+        // A long log read in full may take the kept logs past their budget.
+        trimBytes();
         if (overflowed) void loadThread(threadId, log.nextSeq);
         // The summary only counts the queue; a thread opened while messages
         // wait needs its rows even before another event arrives.

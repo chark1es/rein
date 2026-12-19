@@ -5,7 +5,11 @@ import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Bundle
+import android.os.Process
+import android.os.SystemClock
+import android.view.ViewGroup
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 
@@ -73,6 +77,7 @@ class MainActivity : TauriActivity() {
 
   override fun onWebViewCreate(webView: WebView) {
     reinWebView = webView
+    guardRenderer(webView, attempts = 3)
     onBackPressedDispatcher.addCallback(
       this,
       object : OnBackPressedCallback(true) {
@@ -88,6 +93,76 @@ class MainActivity : TauriActivity() {
         }
       },
     )
+  }
+
+  /**
+   * Wraps wry's WebView client so a renderer killed for memory, or crashed,
+   * restarts the app instead of crashing it. wry sets its client right after
+   * this activity's `onWebViewCreate`, in the same main-thread step, so the
+   * wrap is posted to run after it.
+   */
+  private fun guardRenderer(webView: WebView, attempts: Int) {
+    webView.post {
+      val current = webView.webViewClient
+      if (current is RendererGuardClient) return@post
+      // Still the WebView's own default: wry has not set its client yet.
+      if (current.javaClass == WebViewClient::class.java) {
+        if (attempts > 0) guardRenderer(webView, attempts - 1)
+        return@post
+      }
+      webView.webViewClient = RendererGuardClient(current) { view, _ -> rendererGone(view) }
+    }
+  }
+
+  /**
+   * The WebView's renderer is gone and the view can never draw again. In
+   * front, the app starts afresh in a new process, as a cold start would;
+   * in the background it just ends, and the next open is a cold start.
+   * Drafts are already saved: the page writes them when it is hidden.
+   */
+  private fun rendererGone(view: WebView) {
+    if (reinWebView === view) reinWebView = null
+    (view.parent as? ViewGroup)?.removeView(view)
+    view.destroy()
+    val uptime = SystemClock.elapsedRealtime() - Process.getStartElapsedRealtime()
+    when (ActivityRules.afterRendererGone(ReinPushState.foreground, uptime)) {
+      ActivityRules.RendererGone.RELAUNCH -> {
+        val launch = packageManager.getLaunchIntentForPackage(packageName)
+        val component = launch?.component
+        if (component != null) startActivity(Intent.makeRestartActivityTask(component))
+      }
+      ActivityRules.RendererGone.EXIT -> Unit
+    }
+    finishAffinity()
+    Runtime.getRuntime().exit(0)
+  }
+
+  /**
+   * The system is short of memory: the interface lets go of what it can read
+   * again (`lib/platform/memoryPressure.ts`) before the renderer is killed.
+   * A trip to the background only trims read-ahead logs (`ActivityRules`).
+   */
+  override fun onTrimMemory(level: Int) {
+    super.onTrimMemory(level)
+    when (ActivityRules.memoryAction(level)) {
+      ActivityRules.MemoryAction.RELEASE -> dispatchMemoryPressure()
+      ActivityRules.MemoryAction.TRIM -> dispatchMemoryScript(MEMORY_TRIM_SCRIPT)
+      ActivityRules.MemoryAction.NONE -> Unit
+    }
+  }
+
+  @Suppress("OVERRIDE_DEPRECATION")
+  override fun onLowMemory() {
+    @Suppress("DEPRECATION")
+    super.onLowMemory()
+    dispatchMemoryPressure()
+  }
+
+  private fun dispatchMemoryPressure() = dispatchMemoryScript(MEMORY_PRESSURE_SCRIPT)
+
+  private fun dispatchMemoryScript(script: String) {
+    val view = reinWebView ?: return
+    view.post { view.evaluateJavascript(script, null) }
   }
 
   override fun onStart() {
@@ -133,6 +208,12 @@ class MainActivity : TauriActivity() {
     super.onDestroy()
   }
 }
+
+/** `MEMORY_PRESSURE_EVENT` in `apps/ui/src/lib/platform/memoryPressure.ts`. */
+private const val MEMORY_PRESSURE_SCRIPT = "window.dispatchEvent(new Event('rein-memory-pressure'));"
+
+/** `MEMORY_TRIM_EVENT` in `apps/ui/src/lib/platform/memoryPressure.ts`. */
+private const val MEMORY_TRIM_SCRIPT = "window.dispatchEvent(new Event('rein-memory-trim'));"
 
 /** `NETWORK_CHANGED_EVENT` in `apps/ui/src/lib/client/client.ts`. */
 private const val NETWORK_CHANGED_SCRIPT = "window.dispatchEvent(new Event('rein-network-changed'));"
