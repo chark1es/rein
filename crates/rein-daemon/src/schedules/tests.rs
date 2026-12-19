@@ -3480,3 +3480,100 @@ async fn deleting_a_task_forgets_its_rate_window_and_lock() {
     assert!(fixture.service.inner.deliveries.lock().await.is_empty());
     assert!(lock(&fixture.service.inner.task_locks).is_empty());
 }
+
+#[test]
+fn the_runner_never_sleeps_past_a_bounded_slice_while_a_slot_is_armed() {
+    // A daily slot 15 hours out: a single 15-hour sleep would still have 15
+    // awake hours to run after a suspend, so the slot fires hours late.
+    let now = Utc::now();
+    let wait = runner_wait(now, Some(now + chrono::Duration::hours(15)));
+    assert!(wait <= Duration::from_secs(60), "slept {wait:?}");
+    // A slot sooner than the slice is waited for exactly.
+    assert_eq!(
+        runner_wait(now, Some(now + chrono::Duration::seconds(5))),
+        Duration::from_secs(5)
+    );
+    // A past slot runs at once, and nothing armed keeps the long idle wake.
+    assert_eq!(
+        runner_wait(now, Some(now - chrono::Duration::seconds(5))),
+        Duration::from_millis(1)
+    );
+    assert_eq!(runner_wait(now, None), IDLE_WAKE);
+}
+
+#[tokio::test]
+async fn a_slot_that_came_due_during_a_suspend_fires_on_the_next_slice() {
+    // The wall clock jumps 10 hours while tokio's monotonic timer barely
+    // moves, as across a laptop suspend on Linux or macOS.
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let fixture = fixture(FakeHarness::new(), clock).await;
+    let mut daily = draft(
+        &fixture.workspace_path,
+        ScheduleSpec::Every {
+            count: 10,
+            unit: IntervalUnit::Hours,
+        },
+        ScheduleDestination::NewThread,
+    );
+    daily.name = "Every ten hours".into();
+    let task = fixture.service.create(daily).await.expect("create");
+    tokio::time::pause();
+    fixture.service.start();
+    // Let the runner take its first pass and arm its sleep.
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    fixture.clock.advance(chrono::Duration::hours(10) + chrono::Duration::seconds(1));
+    // One slice of awake time later, the slot has fired.
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
+    let runs = wait_runs(&fixture.service, &task.task_id, 1).await;
+    assert_eq!(runs[0].outcome, ScheduleRunOutcome::Started);
+    fixture.service.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_clock_stepped_back_after_admission_never_rearms_the_slot_that_fired() {
+    let clock = Arc::new(ManualClock::at(Utc::now()));
+    let fixture = fixture(FakeHarness::new(), clock).await;
+    let task = fixture
+        .service
+        .create(draft(
+            &fixture.workspace_path,
+            every_minute(),
+            ScheduleDestination::NewThread,
+        ))
+        .await
+        .expect("create");
+    fixture.clock.advance(chrono::Duration::seconds(61));
+    let slot = fixture
+        .service
+        .task(&task.task_id)
+        .await
+        .and_then(|task| task.next_run_at)
+        .expect("armed slot");
+    let (admitted, reservation) = fixture
+        .service
+        .admit(&task.task_id, Trigger::Scheduled, Some(slot))
+        .await
+        .map_err(|_| "admission refused")
+        .expect("admit");
+    // The wall clock steps back behind the slot before the run reads it.
+    fixture.clock.advance(chrono::Duration::seconds(-30));
+    let prompt = admitted.prompt.clone();
+    fixture
+        .service
+        .execute(reservation, admitted, Trigger::Scheduled, prompt)
+        .await
+        .expect("run");
+    let next = fixture
+        .service
+        .task(&task.task_id)
+        .await
+        .and_then(|task| task.next_run_at)
+        .expect("next slot");
+    assert!(next > slot, "the slot that fired was armed again: {next} <= {slot}");
+    // And the runner, on the stepped-back clock, has nothing due.
+    fixture.service.run_due().await;
+    assert_eq!(fixture.service.runs(&task.task_id).await.unwrap().len(), 1);
+}
