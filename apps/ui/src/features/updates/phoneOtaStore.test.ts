@@ -16,7 +16,11 @@ vi.mock("@/lib/toast", () => ({ pushToast: vi.fn() }));
 vi.mock("@/lib/drafts", () => ({ flushDrafts: vi.fn() }));
 
 import { flushDrafts } from "@/lib/drafts";
-import { OTA_APPLY_AWAY_MS } from "@/lib/platform/otaSafeApply";
+import {
+  noteLinkArrived,
+  OTA_APPLY_AWAY_MS,
+  OTA_APPLY_DELAY_MS,
+} from "@/lib/platform/otaSafeApply";
 
 import {
   applyPhoneOta,
@@ -220,11 +224,16 @@ describe("switching to a staged interface at a safe return (WP39)", () => {
     });
     vi.spyOn(Date, "now").mockImplementation(() => clock);
     vi.mocked(flushDrafts).mockClear();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
+
+  /** Lets the return's short wait run out, and what follows settle. */
+  const settle = () => vi.advanceTimersByTimeAsync(OTA_APPLY_DELAY_MS);
 
   function away(ms: number): void {
     visibility = "hidden";
@@ -246,11 +255,11 @@ describe("switching to a staged interface at a safe return (WP39)", () => {
     await startPhoneOta(bridge);
 
     away(OTA_APPLY_AWAY_MS - 1);
-    await flush();
+    await settle();
     expect(bridge.applyNow).not.toHaveBeenCalled();
 
     away(OTA_APPLY_AWAY_MS);
-    await flush();
+    await settle();
     expect(order).toEqual(["flush", "apply"]);
     expect(bridge.applyNow).toHaveBeenCalledWith({ automatic: true });
     // Nothing to tell the person when it could not switch.
@@ -261,7 +270,7 @@ describe("switching to a staged interface at a safe return (WP39)", () => {
     const bridge = fakeBridge(() => otaStatus());
     await startPhoneOta(bridge);
     away(OTA_APPLY_AWAY_MS);
-    await flush();
+    await settle();
     expect(bridge.applyNow).not.toHaveBeenCalled();
     expect(flushDrafts).not.toHaveBeenCalled();
   });
@@ -272,8 +281,31 @@ describe("switching to a staged interface at a safe return (WP39)", () => {
     await startPhoneOta(bridge);
     vi.mocked(pushToast).mockClear();
     away(OTA_APPLY_AWAY_MS);
-    await flush();
+    await settle();
     expect(bridge.applyNow).toHaveBeenCalledTimes(1);
     expect(pushToast).not.toHaveBeenCalled();
+  });
+
+  it("leaves the page alone when a link or notification tap comes with the return", async () => {
+    const bridge = fakeBridge(() => otaStatus({ pending: staged("1800000000-abcdef0123") }));
+    await startPhoneOta(bridge);
+    // The link lands a moment after the page shows again.
+    away(OTA_APPLY_AWAY_MS);
+    noteLinkArrived();
+    await settle();
+    expect(bridge.applyNow).not.toHaveBeenCalled();
+    // ... or just before it does.
+    visibility = "hidden";
+    document.dispatchEvent(new Event("visibilitychange"));
+    clock += OTA_APPLY_AWAY_MS;
+    noteLinkArrived();
+    visibility = "visible";
+    document.dispatchEvent(new Event("visibilitychange"));
+    await settle();
+    expect(bridge.applyNow).not.toHaveBeenCalled();
+    // A plain return later applies.
+    away(OTA_APPLY_AWAY_MS);
+    await settle();
+    expect(bridge.applyNow).toHaveBeenCalledTimes(1);
   });
 });

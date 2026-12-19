@@ -1189,8 +1189,54 @@ function slicePinned(slice: MachineSlice, threadId: ThreadId, log: ThreadLog): b
 }
 
 /**
- * The system says the app is short of memory (Android's `onTrimMemory`, an
- * iOS memory warning): let go of every kept log that can be read again, on
+ * The app went on the system's kill list without the system saying it is
+ * short of memory (Android's `TRIM_MEMORY_BACKGROUND`, which Android 14+
+ * sends after an ordinary trip away): let go of the logs that were only read
+ * ahead, on every computer, and of whatever is past the byte budget. Logs the
+ * person opened stay, so coming back and switching threads is still instant
+ * (ADR-114).
+ */
+export function trimKeptLogs(): void {
+  const state = getState();
+  const logs = { ...state.logs };
+  let changed = false;
+  for (const threadId of [...warmOnly]) {
+    const log = logs[threadId];
+    if (log && logPinned(state, threadId, log)) continue;
+    if (log) {
+      delete logs[threadId];
+      savedLogRefs.delete(threadId);
+      changed = true;
+    }
+    forgetWarm(threadId);
+  }
+  const elsewhere = { ...state.elsewhere };
+  for (const [key, slice] of Object.entries(state.elsewhere)) {
+    const entry = background.get(key);
+    if (!entry || entry.warm.length === 0) continue;
+    const kept = { ...slice.logs };
+    let sliceChanged = false;
+    for (const threadId of [...entry.warm]) {
+      const log = kept[threadId];
+      if (log && slicePinned(slice, threadId, log)) continue;
+      if (log) {
+        delete kept[threadId];
+        sliceChanged = true;
+      }
+      entry.warm.splice(entry.warm.indexOf(threadId), 1);
+    }
+    if (!sliceChanged) continue;
+    elsewhere[key] = { ...slice, logs: kept };
+    changed = true;
+  }
+  if (changed) setState({ ...state, logs, elsewhere });
+  trimBytes();
+}
+
+/**
+ * The system says the app is short of memory (Android's `onTrimMemory` while
+ * it runs low, or before Android 14 a moderate or complete trim; an iOS
+ * memory warning): let go of every kept log that can be read again, on
  * every computer, keeping only the thread on screen and the ones
  * {@link logPinned} keeps. Reopening a dropped thread draws the device's
  * saved copy at once and reads the live log beside it (ADR-101).

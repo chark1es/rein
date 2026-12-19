@@ -11,7 +11,13 @@
  * - no text field with something typed in it has the focus;
  * - the app was not left for a hand-off that comes back to this page: the
  *   sign-in browser ({@link noteHandOff}, called by `openExternalUrl`) or a
- *   file picker.
+ *   file picker;
+ * - the return did not bring something with it: a link or a notification tap
+ *   (`rein-deep-link`, which calls {@link noteLinkArrived}). Reloading then
+ *   would lose a pairing offer the link just put up. Such a link can arrive a
+ *   moment after the page is visible again, so the apply waits
+ *   {@link OTA_APPLY_DELAY_MS} and is cancelled by a link, a touch, a key or
+ *   the page hiding again.
  *
  * Drafts are written before the reload (`phoneOtaStore.ts`), and the saved
  * threads draw at once afterwards (ADR-094), so the person sees the app as it
@@ -20,9 +26,18 @@
 
 /** How long the app must have been away for its return to apply an update. */
 export const OTA_APPLY_AWAY_MS = 5 * 60_000;
+/**
+ * How long a safe return waits before it applies, so a link or notification
+ * tap delivered just after the page shows again can cancel it.
+ */
+export const OTA_APPLY_DELAY_MS = 1_000;
 
 let busyHolds = 0;
 let handOff = false;
+/** Cancels an apply waiting out {@link OTA_APPLY_DELAY_MS}, if any. */
+let cancelWaiting: (() => void) | null = null;
+/** Whether the watcher last saw the page hidden. */
+let pageHidden = false;
 
 /**
  * Marks work that a reload would lose (an upload). Returns the release;
@@ -49,6 +64,23 @@ export function isBusy(): boolean {
  */
 export function noteHandOff(): void {
   handOff = true;
+}
+
+/**
+ * A link or notification tap reached the page (`rein-deep-link`). It came
+ * with a return to the app, so that return applies nothing: one that lands
+ * while the return's apply waits cancels it, and one that lands before the
+ * page is visible again marks the coming return. One that lands while the
+ * person is already using the app marks nothing.
+ */
+export function noteLinkArrived(): void {
+  if (cancelWaiting) {
+    const cancel = cancelWaiting;
+    cancelWaiting = null;
+    cancel();
+    return;
+  }
+  if (pageHidden) handOff = true;
 }
 
 type Focused = {
@@ -82,7 +114,17 @@ export type SafeApplyEnvironment = {
   /** Switches to the staged interface, if there is one. */
   apply: () => void;
   now?: () => number;
+  /** Runs `run` after `ms`; returns a cancel function. */
+  schedule?: (run: () => void, ms: number) => () => void;
 };
+
+function scheduleTimeout(run: () => void, ms: number): () => void {
+  const timer = setTimeout(run, ms);
+  return () => clearTimeout(timer);
+}
+
+/** What the person does that means they are using the page again. */
+const INPUT_EVENTS = ["pointerdown", "keydown", "touchstart"] as const;
 
 /**
  * Calls `apply` at each safe return to the app (see the module comment).
@@ -92,22 +134,44 @@ export function watchSafeApply({
   document,
   apply,
   now = Date.now,
+  schedule = scheduleTimeout,
 }: SafeApplyEnvironment): () => void {
   let hiddenAt: number | null = document.visibilityState === "hidden" ? now() : null;
+  pageHidden = hiddenAt !== null;
+  const safe = () => !isBusy() && !composing(document.activeElement);
+  const cancel = () => {
+    const stop = cancelWaiting;
+    cancelWaiting = null;
+    stop?.();
+  };
   const onVisibility = () => {
     if (document.visibilityState === "hidden") {
+      cancel();
+      pageHidden = true;
       if (hiddenAt === null) hiddenAt = now();
       return;
     }
+    pageHidden = false;
     if (hiddenAt === null) return;
     const away = now() - hiddenAt;
     hiddenAt = null;
     const handedOff = handOff;
     handOff = false;
-    if (away < OTA_APPLY_AWAY_MS || handedOff || isBusy()) return;
-    if (composing(document.activeElement)) return;
-    apply();
+    if (away < OTA_APPLY_AWAY_MS || handedOff || !safe()) return;
+    cancel();
+    let stopTimer = () => {};
+    const waiting = () => stopTimer();
+    cancelWaiting = waiting;
+    stopTimer = schedule(() => {
+      if (cancelWaiting !== waiting) return;
+      cancelWaiting = null;
+      // Checked again: an upload or typing may have started in the wait.
+      if (document.visibilityState === "hidden" || !safe()) return;
+      apply();
+    }, OTA_APPLY_DELAY_MS);
   };
+  // A touch or a key during the wait: the person is using the app again.
+  const onInput = () => cancel();
   // A file picker hides the page and comes back to it with the files.
   const onClick = (event: Event) => {
     const target = event.target as { tagName?: string; type?: string } | null;
@@ -117,13 +181,18 @@ export function watchSafeApply({
   };
   document.addEventListener("visibilitychange", onVisibility);
   document.addEventListener("click", onClick, true);
+  for (const name of INPUT_EVENTS) document.addEventListener(name, onInput, true);
   return () => {
+    cancel();
     document.removeEventListener("visibilitychange", onVisibility);
     document.removeEventListener("click", onClick, true);
+    for (const name of INPUT_EVENTS) document.removeEventListener(name, onInput, true);
   };
 }
 
 export function resetSafeApplyForTests(): void {
   busyHolds = 0;
   handOff = false;
+  cancelWaiting = null;
+  pageHidden = false;
 }

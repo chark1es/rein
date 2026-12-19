@@ -140,10 +140,15 @@ class MainActivity : TauriActivity() {
   /**
    * The system is short of memory: the interface lets go of what it can read
    * again (`lib/platform/memoryPressure.ts`) before the renderer is killed.
+   * A trip to the background only trims read-ahead logs (`ActivityRules`).
    */
   override fun onTrimMemory(level: Int) {
     super.onTrimMemory(level)
-    if (ActivityRules.releasesMemory(level)) dispatchMemoryPressure()
+    when (ActivityRules.memoryAction(level)) {
+      ActivityRules.MemoryAction.RELEASE -> dispatchMemoryPressure()
+      ActivityRules.MemoryAction.TRIM -> dispatchMemoryScript(MEMORY_TRIM_SCRIPT)
+      ActivityRules.MemoryAction.NONE -> Unit
+    }
   }
 
   @Suppress("OVERRIDE_DEPRECATION")
@@ -153,9 +158,11 @@ class MainActivity : TauriActivity() {
     dispatchMemoryPressure()
   }
 
-  private fun dispatchMemoryPressure() {
+  private fun dispatchMemoryPressure() = dispatchMemoryScript(MEMORY_PRESSURE_SCRIPT)
+
+  private fun dispatchMemoryScript(script: String) {
     val view = reinWebView ?: return
-    view.post { view.evaluateJavascript(MEMORY_PRESSURE_SCRIPT, null) }
+    view.post { view.evaluateJavascript(script, null) }
   }
 
   override fun onStart() {
@@ -204,6 +211,9 @@ class MainActivity : TauriActivity() {
 
 /** `MEMORY_PRESSURE_EVENT` in `apps/ui/src/lib/platform/memoryPressure.ts`. */
 private const val MEMORY_PRESSURE_SCRIPT = "window.dispatchEvent(new Event('rein-memory-pressure'));"
+
+/** `MEMORY_TRIM_EVENT` in `apps/ui/src/lib/platform/memoryPressure.ts`. */
+private const val MEMORY_TRIM_SCRIPT = "window.dispatchEvent(new Event('rein-memory-trim'));"
 
 /** `NETWORK_CHANGED_EVENT` in `apps/ui/src/lib/client/client.ts`. */
 private const val NETWORK_CHANGED_SCRIPT = "window.dispatchEvent(new Event('rein-network-changed'));"

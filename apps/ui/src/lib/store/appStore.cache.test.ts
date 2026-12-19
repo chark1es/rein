@@ -1559,4 +1559,31 @@ describe("kept logs by size, and memory pressure (WP39)", () => {
     await flush();
     expect(sent("get_thread")).toHaveLength(1);
   });
+  it("only drops read-ahead logs and what is over the budget on a trip to the background", async () => {
+    const ids = listMany(5);
+    const app = await boot(new ThreadCache(memoryBackend()));
+    connect(ready());
+    await flush();
+    for (const id of ids.slice(0, 3)) {
+      app.openThread(id);
+      await flush();
+    }
+    app.prefetchThread("w3");
+    await flush();
+    app.prefetchThread("w4");
+    await flush();
+    expect(Object.keys(app.getState().logs).sort()).toEqual(["w0", "w1", "w2", "w3", "w4"]);
+
+    app.trimKeptLogs();
+    // Opened threads stay, so switching after coming back is instant.
+    expect(Object.keys(app.getState().logs).sort()).toEqual(["w0", "w1", "w2"]);
+    expect([...app.warmThreadsForTests()]).toEqual([]);
+    expect([...app.openedThreadsForTests()]).toEqual(["w0", "w1", "w2"]);
+
+    // Over the budget, the least recently opened go too; the screen stays.
+    const one = app.logBytes(app.getState().logs.w0 as ThreadLog);
+    app.setKeptLogsBudgetForTests(one * 2);
+    app.trimKeptLogs();
+    expect(Object.keys(app.getState().logs).sort()).toEqual(["w1", "w2"]);
+  });
 });

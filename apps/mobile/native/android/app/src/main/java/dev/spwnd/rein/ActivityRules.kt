@@ -18,21 +18,48 @@ object ActivityRules {
   fun replaysOldIntent(flags: Int): Boolean = flags and FLAG_LAUNCHED_FROM_HISTORY != 0
 
   /** `ComponentCallbacks2.TRIM_MEMORY_*` levels. */
+  const val TRIM_MEMORY_RUNNING_MODERATE = 5
   const val TRIM_MEMORY_RUNNING_LOW = 10
   const val TRIM_MEMORY_RUNNING_CRITICAL = 15
   const val TRIM_MEMORY_UI_HIDDEN = 20
   const val TRIM_MEMORY_BACKGROUND = 40
+  const val TRIM_MEMORY_MODERATE = 60
+  const val TRIM_MEMORY_COMPLETE = 80
+
+  /** What an `onTrimMemory` level asks of the interface. */
+  enum class MemoryAction {
+    /** Nothing: a plain trip to the background, or a mild warning. */
+    NONE,
+    /**
+     * Drop logs that were only read ahead, and whatever is over the byte
+     * budget; keep the logs the person opened.
+     */
+    TRIM,
+    /** Drop every kept log that can be read again. */
+    RELEASE,
+  }
 
   /**
-   * Whether an `onTrimMemory` level should make the interface let go of what
-   * it can read again. The system is running low while the app is in front,
-   * or the app is now on the list of processes it kills first. A plain trip
-   * to the background (`UI_HIDDEN`) and a moderate warning are not enough.
+   * The interface's answer to an `onTrimMemory` level.
+   *
+   * `RUNNING_LOW` and `RUNNING_CRITICAL` (sent before Android 14 and again
+   * from API 38) mean the system is short of memory while the app is in front;
+   * `MODERATE` and `COMPLETE` (sent only before Android 14) mean the app is
+   * well down the kill list. Those release everything that can be read again.
+   *
+   * `BACKGROUND` only means the process joined the list of cached processes.
+   * On Android 14 to 17 it is the one level the system still sends, and it
+   * comes after an ordinary trip away from the app, so it only trims: logs the
+   * person opened stay, and switching threads after coming back is still
+   * instant. `UI_HIDDEN` and `RUNNING_MODERATE` change nothing.
    */
-  fun releasesMemory(level: Int): Boolean =
-    level == TRIM_MEMORY_RUNNING_LOW ||
-      level == TRIM_MEMORY_RUNNING_CRITICAL ||
-      level >= TRIM_MEMORY_BACKGROUND
+  fun memoryAction(level: Int): MemoryAction =
+    when {
+      level == TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_RUNNING_CRITICAL -> MemoryAction.RELEASE
+      level >= TRIM_MEMORY_MODERATE -> MemoryAction.RELEASE
+      level >= TRIM_MEMORY_BACKGROUND -> MemoryAction.TRIM
+      else -> MemoryAction.NONE
+    }
 
   /**
    * How long the process must have run before a gone renderer relaunches the

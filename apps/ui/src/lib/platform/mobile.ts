@@ -41,6 +41,7 @@ import {
   releaseKeptLogs,
   setAppAway,
   type ThreadLinkTarget,
+  trimKeptLogs,
 } from "@/lib/store/appStore";
 import { SCOPE_SEPARATOR } from "@/lib/store/machines";
 import { watchAppAway } from "./appAway";
@@ -48,6 +49,7 @@ import { markDelivered, takeUndelivered } from "./deliveredLinks";
 import { hostedPageCannotOpen, isHostedWeb } from "./hosted";
 import { directLinkOffer, offerPairingLink } from "./linkOffer";
 import { watchMemoryPressure } from "./memoryPressure";
+import { noteLinkArrived } from "./otaSafeApply";
 import {
   parsePairingUrl as classifyPairingUrl,
   connectPairingExpired,
@@ -563,13 +565,15 @@ export async function preparePlatform(): Promise<void> {
     watchAppAway({ document, window, setAway: setAppAway });
   }
   // Short of memory: drop what can be read again before the system kills
-  // the WebView's renderer for it.
+  // the WebView's renderer for it. A trip to the background (Android 14+)
+  // only drops what was read ahead.
   watchMemoryPressure({
     window,
     release: () => {
       releaseKeptLogs();
       clearHighlightCache();
     },
+    trim: trimKeptLogs,
   });
   await boot();
 }
@@ -587,6 +591,9 @@ function watchDeepLinks(): void {
   window.addEventListener("rein-deep-link", (event) => {
     const detail = (event as CustomEvent<unknown>).detail;
     if (!Array.isArray(detail)) return;
+    // A link or notification tap came with this return: switching to a
+    // staged interface now would reload over what it opens (a pairing offer).
+    noteLinkArrived();
     // A warm link is a delivery the person just made, so it is always acted
     // on, even one seen before. The plugin now answers `getCurrent` with it
     // too; recorded here, the next start does not act on it again.

@@ -4,7 +4,9 @@ import {
   composing,
   holdBusy,
   noteHandOff,
+  noteLinkArrived,
   OTA_APPLY_AWAY_MS,
+  OTA_APPLY_DELAY_MS,
   resetSafeApplyForTests,
   watchSafeApply,
 } from "./otaSafeApply";
@@ -26,19 +28,42 @@ function setup() {
   const { doc, show } = page();
   let clock = 1_000_000;
   let applied = 0;
+  let timers: Array<{ run: () => void; ms: number; live: boolean }> = [];
   const stop = watchSafeApply({
     document: doc as unknown as Document,
     apply: () => {
       applied += 1;
     },
     now: () => clock,
+    schedule: (run, ms) => {
+      const timer = { run, ms, live: true };
+      timers.push(timer);
+      return () => {
+        timer.live = false;
+      };
+    },
   });
-  const away = (ms: number) => {
+  /** Runs out the waits scheduled so far. */
+  const tick = () => {
+    const due = timers;
+    timers = [];
+    for (const timer of due) if (timer.live) timer.run();
+  };
+  /** Leaves for `ms` and comes back, without letting the short wait run out. */
+  const comeBack = (ms: number) => {
     show("hidden");
     clock += ms;
     show("visible");
   };
-  return { doc, away, applied: () => applied, stop };
+  const away = (ms: number) => {
+    comeBack(ms);
+    tick();
+  };
+  const waits = () => timers.filter((timer) => timer.live).map((timer) => timer.ms);
+  const advance = (ms: number) => {
+    clock += ms;
+  };
+  return { doc, show, advance, away, comeBack, tick, waits, applied: () => applied, stop };
 }
 
 afterEach(() => resetSafeApplyForTests());
@@ -106,5 +131,52 @@ describe("applying a downloaded interface at a safe return", () => {
       true,
     );
     expect(composing({ tagName: "BUTTON" } as unknown as Element)).toBe(false);
+  });
+
+  it("waits a moment after the return, and a link, a touch or hiding again cancels it", () => {
+    const { doc, show, comeBack, tick, waits, applied } = setup();
+    comeBack(OTA_APPLY_AWAY_MS);
+    expect(waits()).toEqual([OTA_APPLY_DELAY_MS]);
+    expect(applied()).toBe(0);
+    // A pairing link or notification tap delivered just after the page showed.
+    noteLinkArrived();
+    tick();
+    expect(applied()).toBe(0);
+
+    comeBack(OTA_APPLY_AWAY_MS);
+    doc.dispatchEvent(new Event("pointerdown"));
+    tick();
+    expect(applied()).toBe(0);
+
+    comeBack(OTA_APPLY_AWAY_MS);
+    show("hidden");
+    tick();
+    show("visible");
+    expect(applied()).toBe(0);
+
+    // Typing that started in the wait holds it too.
+    comeBack(OTA_APPLY_AWAY_MS);
+    doc.activeElement = { tagName: "TEXTAREA", value: "on my way" } as unknown as Element;
+    tick();
+    expect(applied()).toBe(0);
+    doc.activeElement = null;
+
+    comeBack(OTA_APPLY_AWAY_MS);
+    tick();
+    expect(applied()).toBe(1);
+  });
+
+  it("marks the coming return when a link lands before the page shows, and nothing when in use", () => {
+    const { show, advance, tick, away, applied } = setup();
+    show("hidden");
+    advance(OTA_APPLY_AWAY_MS);
+    noteLinkArrived();
+    show("visible");
+    tick();
+    expect(applied()).toBe(0);
+    // A link while the person is already in the app marks no later return.
+    noteLinkArrived();
+    away(OTA_APPLY_AWAY_MS);
+    expect(applied()).toBe(1);
   });
 });

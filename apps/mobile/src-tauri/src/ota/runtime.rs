@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
@@ -219,6 +219,11 @@ pub struct Ota {
     /// Whether the served bundle's page was already looked at by
     /// [`Ota::note_page_served`], so every later page load skips the lock.
     page_noted: AtomicBool,
+    /// Since when the app is in the foreground, while a served start is
+    /// unconfirmed; its foreground time decides whether an end counts as a
+    /// strike (`state::STRIKE_AFTER_FOREGROUND_MS`). Lock order: `state`,
+    /// then this.
+    front_since: Mutex<Option<Instant>>,
 }
 
 impl Ota {
@@ -233,6 +238,7 @@ impl Ota {
             checking: AtomicBool::new(false),
             rolled_back: OnceLock::new(),
             page_noted: AtomicBool::new(false),
+            front_since: Mutex::new(None),
         }
     }
 
@@ -362,7 +368,50 @@ impl Ota {
             .serving
             .read()
             .map_or(Source::Embedded, |serving| serving.0.clone());
-        if state.note_served(&serving)
+        if state.note_served(&serving) {
+            *self.lock_front_since() = Some(Instant::now());
+            if let Err(error) = persist(dirs, &state) {
+                state.last_error = Some(error);
+            }
+        }
+    }
+
+    fn lock_front_since(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.front_since
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// The app left the foreground. While a served start is unconfirmed, its
+    /// time in front is added up and saved, so a later end in the background
+    /// counts as a strike only after a real look (`state::plan_launch`).
+    pub fn note_suspended(&self) {
+        let Some(dirs) = self.dirs.get() else {
+            return;
+        };
+        let mut state = self.lock_state();
+        let since = self.lock_front_since().take();
+        let foreground_ms = since.map_or(0, |since| {
+            u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+        });
+        if state.note_left_foreground(foreground_ms)
+            && let Err(error) = persist(dirs, &state)
+        {
+            state.last_error = Some(error);
+        }
+    }
+
+    /// The app came back to the foreground.
+    pub fn note_resumed(&self) {
+        let Some(dirs) = self.dirs.get() else {
+            return;
+        };
+        let mut state = self.lock_state();
+        if !state.watching_served() {
+            return;
+        }
+        self.lock_front_since().get_or_insert_with(Instant::now);
+        if state.note_back_in_front()
             && let Err(error) = persist(dirs, &state)
         {
             state.last_error = Some(error);
@@ -716,9 +765,22 @@ mod tests {
             Some("1900000000-cccccccccccc")
         );
         assert_eq!(unserved.status().rolled_back, None);
-        // ... its page is served and the app dies before drawing; the next
-        // start rolls back, but only for now.
+        // ... its page is served, glanced at and left; the process ends in
+        // the background later: no strike either.
         unserved.note_page_served();
+        unserved.note_suspended();
+        let glanced = restart(&dir);
+        assert_eq!(
+            glanced.status().active_id.as_deref(),
+            Some("1900000000-cccccccccccc")
+        );
+        assert_eq!(glanced.status().rolled_back, None);
+        // ... its page is served and the app dies in front before drawing
+        // (it left and came back first); the next start rolls back, but only
+        // for now.
+        glanced.note_page_served();
+        glanced.note_suspended();
+        glanced.note_resumed();
         let fifth = restart(&dir);
         assert_eq!(
             fifth.status().active_id.as_deref(),

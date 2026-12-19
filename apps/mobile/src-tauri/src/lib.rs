@@ -930,8 +930,16 @@ pub fn run() {
             *PAUSED_AT
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner()) = boot_time_ms();
+            // An unconfirmed interface update counts its time in front, so a
+            // glance ended later in the background is no strike (ADR-120).
+            if let Some(ota) = window.app_handle().try_state::<Arc<ota::Ota>>() {
+                ota.note_suspended();
+            }
         }
         if matches!(event, tauri::WindowEvent::Resumed) {
+            if let Some(ota) = window.app_handle().try_state::<Arc<ota::Ota>>() {
+                ota.note_resumed();
+            }
             // How long the app was away; see `app_resumed_script`.
             let paused = paused_ms_between(
                 PAUSED_AT

@@ -42,16 +42,19 @@ class ActivityRulesTest {
   }
 
   @Test
-  fun memoryIsReleasedWhenTheSystemRunsLowNotOnEveryTripAway() {
-    assertTrue(ActivityRules.releasesMemory(ActivityRules.TRIM_MEMORY_RUNNING_LOW))
-    assertTrue(ActivityRules.releasesMemory(ActivityRules.TRIM_MEMORY_RUNNING_CRITICAL))
-    assertTrue(ActivityRules.releasesMemory(ActivityRules.TRIM_MEMORY_BACKGROUND))
-    // MODERATE and COMPLETE.
-    assertTrue(ActivityRules.releasesMemory(60))
-    assertTrue(ActivityRules.releasesMemory(80))
-    assertFalse(ActivityRules.releasesMemory(ActivityRules.TRIM_MEMORY_UI_HIDDEN))
-    // RUNNING_MODERATE.
-    assertFalse(ActivityRules.releasesMemory(5))
+  fun memoryIsReleasedWhenTheSystemRunsLowAndOnlyTrimmedOnATripAway() {
+    val release = ActivityRules.MemoryAction.RELEASE
+    val trim = ActivityRules.MemoryAction.TRIM
+    val none = ActivityRules.MemoryAction.NONE
+    assertEquals(release, ActivityRules.memoryAction(ActivityRules.TRIM_MEMORY_RUNNING_LOW))
+    assertEquals(release, ActivityRules.memoryAction(ActivityRules.TRIM_MEMORY_RUNNING_CRITICAL))
+    // Before Android 14 only: well down the kill list.
+    assertEquals(release, ActivityRules.memoryAction(ActivityRules.TRIM_MEMORY_MODERATE))
+    assertEquals(release, ActivityRules.memoryAction(ActivityRules.TRIM_MEMORY_COMPLETE))
+    // Android 14+ sends this after an ordinary trip away: keep opened logs.
+    assertEquals(trim, ActivityRules.memoryAction(ActivityRules.TRIM_MEMORY_BACKGROUND))
+    assertEquals(none, ActivityRules.memoryAction(ActivityRules.TRIM_MEMORY_UI_HIDDEN))
+    assertEquals(none, ActivityRules.memoryAction(ActivityRules.TRIM_MEMORY_RUNNING_MODERATE))
   }
 
   @Test

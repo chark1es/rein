@@ -9,7 +9,12 @@
 //! - a promoted bundle starts unconfirmed and is confirmed once the interface
 //!   has drawn its first screen (`ota_mark_healthy`);
 //! - a launch that finds the active bundle still unconfirmed after its page
-//!   was served means the last launch died before that point. The first time
+//!   was served means the last launch died before that point. It counts
+//!   against the bundle only when that start died in the foreground (a crash
+//!   or hang there) or had spent at least [`STRIKE_AFTER_FOREGROUND_MS`] in
+//!   the foreground first: long enough for a good bundle to confirm. A glance
+//!   of a few seconds that the system later ends in the background (iOS
+//!   jetsam, often hours later) says nothing about the bundle. The first time
 //!   is one strike: the phone goes back to the previous confirmed bundle (or
 //!   the built-in one) for that launch and stages the bundle again, to be
 //!   tried once more after [`RETRY_COOLDOWN_MS`]. Plenty that is not the
@@ -36,6 +41,11 @@ const MAX_BLOCKED: usize = 32;
 /// launch (or an automatic apply). Long enough that a phone short of memory
 /// has settled, short enough that a good update still arrives the same day.
 pub const RETRY_COOLDOWN_MS: u64 = 10 * 60 * 1000;
+/// How long a served, unconfirmed start must have been in the foreground
+/// before its end in the background counts as a strike. The interface
+/// confirms once the thread view has loaded and then 5 s passed with no
+/// render error (`phoneOtaReady` in `App.tsx`); this leaves room for the load.
+pub const STRIKE_AFTER_FOREGROUND_MS: u64 = 10_000;
 
 /// A bundle whose page was served once without the start being confirmed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +104,15 @@ pub struct OtaState {
     /// confirms blocks it.
     #[serde(default)]
     pub strike: Option<Strike>,
+    /// Foreground time of the served, unconfirmed start, in milliseconds,
+    /// added up each time the app left the foreground.
+    #[serde(default)]
+    pub served_foreground_ms: u64,
+    /// Whether the served, unconfirmed start was last seen in the
+    /// foreground. A start that dies with this set died in front of the
+    /// person: a crash or a hang they killed.
+    #[serde(default)]
+    pub served_in_front: bool,
 }
 
 impl OtaState {
@@ -110,7 +129,50 @@ impl OtaState {
             last_error: None,
             active_served: false,
             strike: None,
+            served_foreground_ms: 0,
+            served_in_front: false,
         }
+    }
+
+    /// Forgets how the last served start went.
+    fn reset_served(&mut self) {
+        self.active_served = false;
+        self.served_foreground_ms = 0;
+        self.served_in_front = false;
+    }
+
+    /// Whether a served start that never confirmed was the bundle's doing:
+    /// it died in the foreground, or was in the foreground long enough to
+    /// confirm.
+    fn served_start_counts(&self) -> bool {
+        self.active_served
+            && (self.served_in_front || self.served_foreground_ms >= STRIKE_AFTER_FOREGROUND_MS)
+    }
+
+    /// Whether the served start's foreground time is still being watched.
+    pub fn watching_served(&self) -> bool {
+        self.active_served && !self.active_confirmed
+    }
+
+    /// The app left the foreground after `foreground_ms` there. Returns true
+    /// when that changed the state, which the caller then saves.
+    pub fn note_left_foreground(&mut self, foreground_ms: u64) -> bool {
+        if !self.watching_served() {
+            return false;
+        }
+        self.served_foreground_ms = self.served_foreground_ms.saturating_add(foreground_ms);
+        self.served_in_front = false;
+        true
+    }
+
+    /// The app came back to the foreground. Returns true when that changed
+    /// the state.
+    pub fn note_back_in_front(&mut self) -> bool {
+        if !self.watching_served() || self.served_in_front {
+            return false;
+        }
+        self.served_in_front = true;
+        true
     }
 
     /// Whether `id` already has a strike.
@@ -201,7 +263,7 @@ impl OtaState {
         }
         self.active = Some(pending);
         self.active_confirmed = false;
-        self.active_served = false;
+        self.reset_served();
         true
     }
 
@@ -213,6 +275,9 @@ impl OtaState {
                 if serving.id == active.id && !self.active_confirmed && !self.active_served =>
             {
                 self.active_served = true;
+                // The page is served to a WebView on screen.
+                self.served_in_front = true;
+                self.served_foreground_ms = 0;
                 true
             }
             _ => false,
@@ -258,11 +323,12 @@ pub fn plan_launch(
     //    crashed, hung, or was ended before it could. Only a bundle still on
     //    disk is evidence of that; a lost folder is handled in step 3, which
     //    rolls back without blocking, so the same id can be downloaded again.
-    //    A launch that ended before the page was served never ran it, so the
-    //    bundle simply stays on probation.
+    //    A launch that ended before the page was served never ran it, and one
+    //    that was only glanced at and then ended in the background says
+    //    nothing either, so the bundle simply stays on probation.
     if let Some(active) = state.active.clone()
         && !state.active_confirmed
-        && state.active_served
+        && state.served_start_counts()
         && exists(&active.id)
     {
         rolled_back = Some(active.id.clone());
@@ -297,7 +363,7 @@ pub fn plan_launch(
         state.active_confirmed = state.active.is_some();
     }
     // Whatever this launch serves, it has not served it yet.
-    state.active_served = false;
+    state.reset_served();
 
     // 2. Take a staged bundle, unless it is one with a strike still cooling
     //    down.
@@ -427,14 +493,101 @@ mod tests {
     }
 
     /// 200-a was confirmed; 300-b was promoted, its page was served, and
-    /// the app died before the start was confirmed.
+    /// the app died in the foreground before the start was confirmed.
     fn served_but_unconfirmed() -> OtaState {
         let mut state = OtaState::new(FP);
         state.previous = Some(bundle("200-a"));
         state.active = Some(bundle("300-b"));
         state.active_confirmed = false;
         state.active_served = true;
+        state.served_in_front = true;
         state
+    }
+
+    /// 300-b was promoted and its page served, unconfirmed.
+    fn served_now() -> OtaState {
+        let mut state = OtaState::new(FP);
+        state.previous = Some(bundle("200-a"));
+        state.pending = Some(bundle("300-b"));
+        let mut launch = plan_launch(Some(state), FP, &embedded(), &all_exist, NOW);
+        assert!(launch.state.note_served(&launch.source));
+        launch.state
+    }
+
+    #[test]
+    fn a_short_glance_then_an_end_in_the_background_is_no_strike() {
+        let mut state = served_now();
+        assert!(state.served_in_front);
+        // Read for 2 s, then left; iOS ends the suspended process later.
+        assert!(state.note_left_foreground(2_000));
+        let launch = plan_launch(Some(state), FP, &embedded(), &all_exist, NOW + 1);
+        assert_eq!(
+            launch.source,
+            Source::Ota(bundle("300-b")),
+            "still on probation"
+        );
+        assert!(!launch.state.active_confirmed);
+        assert_eq!(launch.state.strike, None);
+        assert_eq!(launch.rolled_back, None);
+        assert_eq!(launch.state.served_foreground_ms, 0);
+        assert!(!launch.state.served_in_front);
+    }
+
+    #[test]
+    fn a_start_long_enough_in_front_to_confirm_strikes_when_it_ends_in_the_background() {
+        let mut state = served_now();
+        // Two looks that together reach the window: a white screen the
+        // person looked at, left and came back to.
+        assert!(state.note_left_foreground(STRIKE_AFTER_FOREGROUND_MS - 1_000));
+        assert!(state.note_back_in_front());
+        assert!(!state.note_back_in_front(), "once");
+        assert!(state.note_left_foreground(1_000));
+        assert_eq!(state.served_foreground_ms, STRIKE_AFTER_FOREGROUND_MS);
+        let launch = plan_launch(Some(state), FP, &embedded(), &all_exist, NOW + 1);
+        assert_eq!(launch.source, Source::Ota(bundle("200-a")));
+        assert_eq!(launch.rolled_back.as_deref(), Some("300-b"));
+        assert_eq!(
+            launch.state.strike.map(|strike| strike.id).as_deref(),
+            Some("300-b")
+        );
+    }
+
+    #[test]
+    fn a_start_that_dies_in_front_strikes_however_short() {
+        let mut state = served_now();
+        // A crash a second in: the app never left the foreground.
+        assert!(state.note_left_foreground(5_000));
+        assert!(state.note_back_in_front());
+        let launch = plan_launch(Some(state), FP, &embedded(), &all_exist, NOW + 1);
+        assert_eq!(launch.source, Source::Ota(bundle("200-a")));
+        assert_eq!(
+            launch.state.strike.map(|strike| strike.id).as_deref(),
+            Some("300-b")
+        );
+    }
+
+    #[test]
+    fn foreground_time_is_only_watched_for_a_served_unconfirmed_start() {
+        // Nothing served yet.
+        let mut state = OtaState::new(FP);
+        state.active = Some(bundle("300-b"));
+        assert!(!state.note_left_foreground(60_000));
+        assert!(!state.note_back_in_front());
+        assert_eq!(state.served_foreground_ms, 0);
+        // Served and confirmed.
+        let mut state = served_now();
+        let source = Source::Ota(bundle("300-b"));
+        assert!(mark_healthy(&mut state, &source));
+        assert!(!state.note_left_foreground(60_000));
+        assert!(!state.note_back_in_front());
+        // A promotion starts the count over.
+        let mut state = served_now();
+        state.note_left_foreground(60_000);
+        state.pending = Some(bundle("400-c"));
+        assert!(state.promote_pending(&embedded(), &all_exist));
+        assert_eq!(state.served_foreground_ms, 0);
+        assert!(!state.served_in_front);
+        assert!(!state.active_served);
     }
 
     #[test]
@@ -608,6 +761,7 @@ mod tests {
         let mut state = OtaState::new(FP);
         state.active = Some(bundle("200-a"));
         state.active_served = true;
+        state.served_in_front = true;
         let first = plan_launch(Some(state), FP, &embedded(), &all_exist, NOW);
         assert_eq!(first.source, Source::Embedded);
         assert_eq!(first.state.active, None);
@@ -640,6 +794,8 @@ mod tests {
         let object = old.as_object_mut().expect("object");
         object.remove("activeServed");
         object.remove("strike");
+        object.remove("servedForegroundMs");
+        object.remove("servedInFront");
         let bytes = serde_json::to_vec(&old).expect("bytes");
         assert_eq!(OtaState::from_json(&bytes, FP), OtaState::new(FP));
     }
