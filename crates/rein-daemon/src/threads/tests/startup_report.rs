@@ -100,7 +100,10 @@ async fn a_limit_reported_between_the_claim_and_the_first_write_ends_the_turn() 
     let record = handle.lock().await;
     assert!(record.active.is_none(), "no turn is left running");
     assert_eq!(
-        (record.meta.usage.input_tokens, record.meta.usage.output_tokens),
+        (
+            record.meta.usage.input_tokens,
+            record.meta.usage.output_tokens
+        ),
         (10, 5),
         "the usage the session reported first is the turn's"
     );

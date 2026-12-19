@@ -183,7 +183,7 @@ impl Client {
             ),
         }
         .expect("socket closed")
-            .expect("websocket error");
+        .expect("websocket error");
         match message {
             Message::Text(text) => {
                 let frame: ServerFrame = serde_json::from_str(&text).expect("parse ServerFrame");

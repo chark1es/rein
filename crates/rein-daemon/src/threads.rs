@@ -23429,8 +23429,8 @@ impl Inner {
             if let Some((dispatch, attempt)) = held_owner.as_ref()
                 && !held.is_empty()
             {
-                let holding = dispatch.state() == DispatchState::Claimed
-                    && dispatch.holds_attempt(*attempt);
+                let holding =
+                    dispatch.state() == DispatchState::Claimed && dispatch.holds_attempt(*attempt);
                 let active = {
                     let record = handle.lock().await;
                     record
@@ -28618,10 +28618,10 @@ mod tests {
     mod secrets;
     mod session_cleanup;
     mod session_lifetime;
+    mod startup_report;
     mod suggestions;
     mod watchdog;
     mod write_path;
-    mod startup_report;
 
     use rein_harness::FakeHarness;
 
