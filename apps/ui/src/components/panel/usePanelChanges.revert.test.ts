@@ -279,8 +279,7 @@ it("plans only the files Revert can act on, and nothing when none qualifies", as
   const modified = { ...legacy, path: "c", before_etag: "e-before", baseline: "present" as const };
   const created = { ...legacy, path: "d", baseline: "absent" as const };
   const gone = { ...created, path: "e", after_etag: null };
-  mock.lists.turn_b = async () =>
-    list("turn_b", [legacy, unavailable, modified, created, gone]);
+  mock.lists.turn_b = async () => list("turn_b", [legacy, unavailable, modified, created, gone]);
   const { result } = renderHook(() => usePanelChanges(thread, "none"));
   await waitFor(() => expect(result.current.actionable).toBe(true));
   // The count the person confirms is the count that will change.

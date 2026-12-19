@@ -473,9 +473,9 @@ describe("revertBlock", () => {
     // Modified, but first seen after the turn changed it.
     expect(revertBlock({ ...file, baseline: "unavailable" })).toBe("noCopy");
     expect(revertBlock({ ...file, before_etag: null, baseline: "present" })).toBe("noCopy");
-    expect(
-      revertBlock({ ...file, before_etag: null, after_etag: null, baseline: "absent" }),
-    ).toBe("gone");
+    expect(revertBlock({ ...file, before_etag: null, after_etag: null, baseline: "absent" })).toBe(
+      "gone",
+    );
     const { baseline: _, ...legacy } = file;
     expect(revertBlock(legacy)).toBe("update");
   });

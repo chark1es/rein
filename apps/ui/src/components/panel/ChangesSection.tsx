@@ -187,9 +187,7 @@ export function ChangesSection({
                     </button>
                     <Tip
                       label={
-                        block
-                          ? blockLabel(block, t)
-                          : t("changes.revertFile", { name: file.path })
+                        block ? blockLabel(block, t) : t("changes.revertFile", { name: file.path })
                       }
                     >
                       <button
