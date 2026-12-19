@@ -100,6 +100,7 @@ mod protocol;
 #[cfg(test)]
 mod session_reliability_tests;
 mod subagents;
+mod transcript;
 
 pub use limit::{LimitSignal, detect_limit, parse_reset_time};
 pub use process::StderrRing;
@@ -396,6 +397,18 @@ impl Harness for ClaudeCodeHarness {
             });
         }
 
+        // A CLI stopped between its `init` and saving the first prompt leaves
+        // a transcript with no message. Claude can neither resume that id nor
+        // make it again, so the spawn would only fail (ADR-200).
+        if let Some(resume_id) = spec.resume_id.as_deref()
+            && transcript::is_empty(&spec, resume_id).await
+        {
+            return Err(HarnessError::ResumeGone {
+                harness: self.kind(),
+                message: format!("Claude session {resume_id} has no conversation to resume"),
+            });
+        }
+
         let mcp_token = spec
             .env_overrides
             .get(ENV_MCP_AUTH_TOKEN)
@@ -504,6 +517,7 @@ impl Harness for ClaudeCodeHarness {
             pid,
             shutting_down: shutting_down.clone(),
         };
+        let stdout_seen = Arc::new(AtomicBool::new(false));
         spawn_stdout_reader(
             crate::worker_lines::Lines::protocol(stdout, child.workload()),
             self.cost_parser(&spec),
@@ -513,8 +527,9 @@ impl Harness for ClaudeCodeHarness {
             events_tx.clone(),
             stdin_tx.downgrade(),
             close.clone(),
+            stdout_seen.clone(),
         );
-        spawn_stderr_reader(stderr, stderr_ring.clone());
+        let stderr_drained = spawn_stderr_reader(stderr, stderr_ring.clone());
         let completion = Some(events_tx.downgrade());
         // The writer only reports through the stream; it does not keep it
         // open. The stream then ends once stdout closes and the process is
@@ -522,7 +537,11 @@ impl Harness for ClaudeCodeHarness {
         let writer = spawn_stdin_writer(stdin, stdin_rx, events_tx.downgrade(), close);
         let supervisor = spawn_supervisor(
             child,
-            stderr_ring.clone(),
+            Exited {
+                stderr: stderr_ring.clone(),
+                stderr_drained,
+                stdout_seen,
+            },
             deliberate_shutdown.clone(),
             events_tx,
         );
@@ -1330,6 +1349,7 @@ fn spawn_stdout_reader(
     events_tx: mpsc::Sender<HarnessEvent>,
     stdin: mpsc::WeakSender<Vec<u8>>,
     close: SessionClose,
+    stdout_seen: Arc<AtomicBool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut cost_anchor = parser.cost_anchor();
@@ -1338,7 +1358,12 @@ fn spawn_stdout_reader(
         let mut reinterrupts = 0u64;
         'read: loop {
             let line = match lines.next_line().await {
-                Ok(Some(line)) => line,
+                Ok(Some(line)) => {
+                    if !line.trim().is_empty() {
+                        stdout_seen.store(true, Ordering::SeqCst);
+                    }
+                    line
+                }
                 Ok(None) => break 'read,
                 Err(error) => {
                     close
@@ -1660,18 +1685,58 @@ fn spawn_stdin_writer(
     })
 }
 
+/// What the supervisor reads once the CLI has exited.
+struct Exited {
+    /// The CLI's stderr tail.
+    stderr: StderrRing,
+    /// The stderr reader, which ends once the pipe is drained.
+    stderr_drained: tokio::task::JoinHandle<()>,
+    /// Whether the CLI wrote anything on stdout.
+    stdout_seen: Arc<AtomicBool>,
+}
+
+/// How long an exit report waits for the CLI's stderr to drain. A process the
+/// CLI left behind can hold the pipe open, so the wait is bounded.
+const STDERR_DRAIN_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Claude Code's answer to a `--resume` whose conversation is gone, on stderr
+/// and as the first entry of a result's `errors[]` (t3code #37610).
+pub(crate) const CONVERSATION_NOT_FOUND: &str = "No conversation found with session ID";
+
 fn spawn_supervisor(
     mut child: crate::agent_process::Child,
-    stderr: StderrRing,
+    exited: Exited,
     deliberate_shutdown: Arc<AtomicBool>,
     events_tx: mpsc::Sender<HarnessEvent>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let status = child.wait().await;
+        let Exited {
+            stderr,
+            stderr_drained,
+            stdout_seen,
+        } = exited;
         if !deliberate_shutdown.load(Ordering::SeqCst) {
+            if matches!(&status, Ok(status) if !status.success()) {
+                // The reason is on stderr, which can still be in the pipe.
+                let _ = tokio::time::timeout(STDERR_DRAIN_WAIT, stderr_drained).await;
+            }
             let event = match &status {
                 Ok(status) if !status.success() => {
                     let tail = stderr.snapshot();
+                    // A dead `--resume` exits before the CLI says anything on
+                    // stdout, naming the session on stderr. Only that exact
+                    // answer, before any output, means the conversation is
+                    // gone (ADR-200); the daemon then continues the turn on a
+                    // fresh session with the thread's history.
+                    if !stdout_seen.load(Ordering::SeqCst) && tail.contains(CONVERSATION_NOT_FOUND)
+                    {
+                        let _ = events_tx
+                            .send(HarnessEvent::ResumeGone {
+                                message: tail.clone(),
+                            })
+                            .await;
+                    }
                     let message = if tail.is_empty() {
                         format!("claude exited with {status}")
                     } else {

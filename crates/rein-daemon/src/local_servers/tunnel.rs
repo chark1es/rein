@@ -871,7 +871,7 @@ mod tests {
             .unwrap();
         loop {
             match next_frame(&mut rx).await {
-                Outbound::Binary(_) => continue,
+                Outbound::Binary(_) | Outbound::TunnelAck(_) => continue,
                 text => {
                     assert_eq!(closed(text), TunnelCloseReason::ProtocolError);
                     break;

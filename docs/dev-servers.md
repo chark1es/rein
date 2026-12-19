@@ -3,8 +3,9 @@
 When an agent or a terminal in a thread starts a dev server (`npm run dev`, `python -m
 http.server`, `cargo run` with a web UI), the thread's **Preview** tab lists it under
 **Servers**, and **Open** shows the page right there, whichever device you are on. This page
-describes what is listed, how a page reaches another device, and what you can switch off. The
-decision record is ADR-158 in [decisions.md](decisions.md).
+describes what is listed, how a page reaches another device, how long a server keeps running,
+and what you can switch off. The decision records are ADR-158 and ADR-203 in
+[decisions.md](decisions.md).
 
 ## What is listed
 
@@ -13,21 +14,59 @@ decision record is ADR-158 in [decisions.md](decisions.md).
   `::`). A server bound to another `127.x.x.x` address is left out, because the tunnel dials only
   `127.0.0.1` and `::1`. Each row reads `localhost:<port>`, the process name (`node`, `python3`) and whether the
   agent or a terminal started it.
-- The harness process's own ports are left out (OpenCode's server, for example): they belong to
-  the harness, not to the work. A server bound to one LAN address only is left out too, because it
-  is not reachable as `localhost`.
-- A server whose parent exited and that re-parented itself away from the thread (a daemonised
-  `setsid` server) is no longer a descendant and is not listed. Run servers in the foreground of a
-  terminal or as a background job of the agent's shell.
+- **A server that left the agent's process tree still counts.** Agents usually start servers as
+  `npm run dev &` or with `nohup`/`setsid`; the shell that started it exits at once and the server
+  is re-parented to the system. rein still lists it when it is in the agent's workload: its cgroup
+  on Linux with delegated cgroups, its job object on Windows, the processes rein saw in the agent's
+  tree, the agent's process group, or (on macOS and Linux without cgroups) the launch marker
+  `REIN_AGENT_LAUNCH` every agent process inherits. A terminal's server is found the same way
+  through the terminal's workload.
+- **Not listed:** the harness's own ports (OpenCode's server, for example), which belong to the
+  harness, not to the work. That holds when the harness runs behind a launcher too: a port the
+  session reports as its own is left out whichever process holds it, and so is any port of the
+  launchers below the session's process down to the first real program (`opencode.cmd` on Windows
+  runs `cmd.exe`, then a `node` shim, then `opencode`). Also not listed: a browser's DevTools
+  endpoint (a command line with `--remote-debugging-port=`, such as the headless Chrome a browser
+  MCP drives); and an MCP server the agent CLI started itself (in the CLI's own process group, its
+  direct child, or on Windows under only `cmd`/`npx`/`node` launchers, with an MCP server's
+  command line such as `mcp-remote`, `@playwright/mcp` or `mcp-server-…`). Agents run
+  each command in a process group of its own, so an MCP server the agent's shell started on
+  purpose is still listed. A server bound to one LAN address only is left out too, because it is
+  not reachable as `localhost`.
 - How ports are read: `/proc/net/tcp{,6}` and `/proc/<pid>/fd` on Linux; `ps` and `lsof` on macOS;
   `GetExtendedTcpTable` and a Toolhelp process snapshot on Windows. Only the processes a thread
-  owns have their sockets read.
+  owns have their sockets read, plus, where launches are sampled (macOS, Linux without cgroups),
+  processes started after the oldest live agent, whose environment marker is then read only if
+  they listen. Command lines are read only for processes that listen.
 - **No polling from the app.** The panel asks the computer to watch the thread; the daemon pushes
   a new list only when it changes. A forwarded page that is still in use (in the app or in your
   browser) keeps its own thread watched too. While nothing watches, the daemon scans nothing;
   while something does, it scans every two seconds, and every 30 seconds while the app's window
   is hidden or minimized (showing it scans at once). A new watch costs one scan. `REIN_PORT_DISCOVERY=0` in the daemon's environment turns
   discovery off, and the list says so.
+
+## How long a server keeps running, and Stop
+
+- **An idle agent session stays while its server listens.** rein ends a harness session that sat
+  idle for the idle timeout (10 minutes by default, ADR-123), and ending a session ends everything
+  its agent started. So when the timeout passes, rein first checks whether a server the agent
+  started is listening (one scan, no request is sent to the server). If one is, the session is
+  kept for another stretch; the check repeats each time the timeout passes again, and once no
+  agent server listens the session ends as before. A session is kept this way for at most a day
+  since its last activity. If the check itself fails, the session is kept for at most two more
+  stretches. A terminal's server keeps nothing: terminals live on their own.
+- **Settling or archiving a thread still ends everything**, servers included, at once, as does
+  stopping the agent with a force stop. With `REIN_PORT_DISCOVERY=0` nothing is listed, so idle
+  sessions end on the timeout as before.
+- **Stop.** Each row has a quiet Stop button on a device paired with terminal access (the same
+  permission a tunnel needs: a terminal could `kill` it too). The computer scans again to check
+  that the thread really owns the port, never signals the agent's harness or the daemon itself, and
+  ends the server's process group (a `npm run dev` is npm, a shell and node): SIGTERM, then
+  SIGKILL after 3 seconds if anything is left. When the server shares a group rein keeps (the
+  harness's, a terminal shell's), only the server process is signalled. On Windows it runs
+  `taskkill /T`, then `taskkill /T /F`. The row leaves the list when the server is gone. When the
+  computer cannot tell which process holds the port (it will not report its start time), nothing
+  is signalled and the row says so. An older computer does not offer Stop.
 
 ## Opening a page
 

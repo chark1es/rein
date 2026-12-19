@@ -42,6 +42,10 @@ All notable changes to rein are recorded here. The format follows
   local commits and uncommitted changes. Turn on [thread moves](docs/thread-move.md) in Labs
   on both computers first. rein checks that the other computer can run the harness
   before moving the thread.
+- **Stop a dev server from the Servers list.** Each server in a thread's Preview tab has a quiet
+  Stop button on devices paired with terminal access. The computer checks again that the thread
+  started it, never touches the agent itself, and ends the server's process group, forcefully after
+  3 seconds if it does not stop (ADR-203).
 
 ### Changed
 
@@ -90,14 +94,21 @@ All notable changes to rein are recorded here. The format follows
   right server.** A page loading through the preview tunnel now waits behind thread events instead
   of in front of them, and several pages loading at once no longer drop the connection (which
   reloaded every preview). A forwarded page opens at `localhost` on the server's own port when
-  nothing on this device uses it, and keeps the same port for the rest of the session, so its
+  nothing on this device uses it, and keeps the same port while the app stays open, so its
   cookies, storage and OAuth callbacks keep working. A WSL distro's dev servers go through the
   tunnel, so a Windows server on the same port no longer answers in their place. A forward recovers
   when the phone or the OS takes its listener away, the phone moves page bytes as base64 instead of
   long number lists, and the scanner slows to every 30 s while the app's window is hidden. On Linux,
   another user's process can no longer reach a forwarded server, and an agent browser tab that
   finished opening after its call timed out now closes (ADR-205).
-
+- **A thread whose saved agent conversation is gone keeps working.** When Claude Code, Codex,
+  Antigravity or OpenCode no longer has the conversation a thread was resuming (cleaned-up
+  transcripts, a changed config folder, an agy update, a deleted session), rein continues the same
+  message in a fresh session with the thread's history and says so in a quiet line, instead of
+  failing that message and every later one. A Claude transcript that was cut off before it saved a
+  message, and a Codex thread archived outside rein, are recovered too, and a Codex thread whose
+  saved history Codex rejects (`invalid_encrypted_content`) starts fresh on the next message. See
+  [docs/provider-switch.md](docs/provider-switch.md#when-the-saved-conversation-is-gone) (ADR-200).
 - **A big paste into a busy terminal no longer freezes the connection.** Terminal input now waits
   in a queue per terminal, so a program that is not reading (a running install, a hung command) can
   no longer stall every thread and terminal on that connection. Past 1 MiB of waiting input, more
@@ -152,6 +163,17 @@ All notable changes to rein are recorded here. The format follows
   phone re-registers for alerts only when its token, app version or account changed, and removes
   itself from Connect when notifications are turned off in the OS settings. See
   [docs/mobile.md](docs/mobile.md) and [docs/mobile-notifications.md](docs/mobile-notifications.md).
+- **A dev server you are previewing no longer dies ten minutes into a review.** Ending an idle
+  agent session ended everything its agent started, so `npm run dev &` went down while the page was
+  open. The idle session now stays while a server its agent started is listening (up to a day), and
+  ends once the server stops. Settling or archiving the thread still ends everything (ADR-203).
+- **`npm run dev &`, `nohup` and `setsid` servers show up in Servers and open on other devices.**
+  A server whose starting shell exited was reparented away from the agent, so it was not listed and
+  the preview tunnel refused it. rein now also counts what is still in the agent's workload (its
+  cgroup or Windows job, the processes seen in its tree, its process group, or its launch marker on
+  macOS and Linux without cgroups) (ADR-203).
+- **Servers no longer lists the agent's own MCP servers or automation browsers.** A headless
+  browser's DevTools port and an MCP server the agent CLI started itself are left out (ADR-203).
 - **OpenCode turns survive a dropped event stream and no longer end early.** When OpenCode's event
   stream drops, rein reconnects quietly instead of marking the turn failed. It then catches up with
   what it missed: a turn that finished during the gap ends completed, failed or stopped, as OpenCode

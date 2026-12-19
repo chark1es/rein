@@ -32,8 +32,14 @@ pub(in crate::server) fn defers_reply(request: &ClientRequest) -> bool {
                 thread_id: Some(_),
                 ..
             } | LocalServersRequest::OpenTunnel { .. }
+                | LocalServersRequest::Stop { .. }
         }
     )
+}
+
+/// Whether this connection may stop a thread's servers (ADR-203).
+pub(crate) fn stoppable(devices: &DeviceRegistry, origin: &SessionOrigin) -> bool {
+    crate::remote::authorize_scope(devices, origin, PairScope::Terminal).is_ok()
 }
 
 /// Whether this connection may tunnel: the setting, then its own scope.
@@ -63,6 +69,8 @@ fn view(
         servers,
         discovery: service.discovery(),
         tunnel: availability(service, devices, origin),
+        stoppable: service.discovery() == rein_protocol::LocalServerDiscovery::On
+            && stoppable(devices, origin),
     }
 }
 
@@ -119,9 +127,11 @@ pub(super) async fn handle(
             })
         }
         // Deferred: the loop never routes these here.
-        LocalServersRequest::Watch { .. } | LocalServersRequest::OpenTunnel { .. } => Err(
-            crate::server::not_implemented(&ClientRequest::LocalServers { request }),
-        ),
+        LocalServersRequest::Watch { .. }
+        | LocalServersRequest::OpenTunnel { .. }
+        | LocalServersRequest::Stop { .. } => Err(crate::server::not_implemented(
+            &ClientRequest::LocalServers { request },
+        )),
     }
 }
 
@@ -133,9 +143,14 @@ pub(in crate::server) struct Deferred {
     pub(in crate::server) servers: Arc<ConnectionServers>,
     pub(in crate::server) tx: mpsc::Sender<Outbound>,
     pub(in crate::server) frame_limit: Option<usize>,
+    /// Records what a stop did, for the audit trail.
+    pub(in crate::server) audit: Audit,
 }
 
-/// Answers `watch` and `open_tunnel` from their own task.
+/// Records one action of this connection's device in the audit trail.
+pub(in crate::server) type Audit = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
+
+/// Answers `watch`, `open_tunnel` and `stop` from their own task.
 pub(in crate::server) fn spawn_deferred(id: u64, request: ClientRequest, deferred: Deferred) {
     let ClientRequest::LocalServers { request } = request else {
         return;
@@ -173,6 +188,24 @@ pub(in crate::server) fn spawn_deferred(id: u64, request: ClientRequest, deferre
                 let _ = deferred.tx.send(Outbound::Text(frame)).await;
             });
         }
+        LocalServersRequest::Stop { thread_id, port } => {
+            tokio::spawn(async move {
+                let result = deferred.service.stop_listed(&thread_id, port).await;
+                (deferred.audit)(
+                    "local_server.stop",
+                    serde_json::json!({
+                        "thread_id": thread_id.as_str(),
+                        "port": port,
+                        "ok": result.is_ok(),
+                    }),
+                );
+                let frame = match result {
+                    Ok(()) => response_frame(id, ResponseBody::Ack, None),
+                    Err(error) => error_frame(id, error),
+                };
+                let _ = deferred.tx.send(Outbound::Text(frame)).await;
+            });
+        }
         _ => {}
     }
 }
@@ -195,6 +228,7 @@ async fn follow(
         servers,
         tx,
         frame_limit,
+        audit: _,
     } = deferred;
     // The follower must not keep the connection's state alive: its stop
     // sender drops with it, which is what ends this task.
@@ -297,6 +331,7 @@ mod tests {
             servers: Arc::clone(&servers),
             tx: tx.clone(),
             frame_limit: None,
+            audit: Arc::new(|_: &str, _: serde_json::Value| {}),
         };
         let watch = |thread: &str| ClientRequest::LocalServers {
             request: LocalServersRequest::Watch {
@@ -390,6 +425,29 @@ mod tests {
             availability(&service, &devices, &SessionOrigin::local()),
             TunnelAvailability::TurnedOff
         );
+        // Stopping needs the terminal scope, whatever the tunnel setting.
+        let t1 = ThreadId::new("t1");
+        assert!(
+            !view(
+                &service,
+                &devices,
+                &SessionOrigin::secure(viewer),
+                &t1,
+                Vec::new()
+            )
+            .stoppable
+        );
+        assert!(
+            view(
+                &service,
+                &devices,
+                &SessionOrigin::secure(operator),
+                &t1,
+                Vec::new()
+            )
+            .stoppable
+        );
+        assert!(view(&service, &devices, &SessionOrigin::local(), &t1, Vec::new()).stoppable);
     }
 
     #[test]
@@ -401,6 +459,11 @@ mod tests {
             background: true,
         })));
         assert!(defers_reply(&request(LocalServersRequest::OpenTunnel {
+            thread_id: thread(),
+            port: 5173
+        })));
+        // A stop waits up to the grace for the server to go.
+        assert!(defers_reply(&request(LocalServersRequest::Stop {
             thread_id: thread(),
             port: 5173
         })));

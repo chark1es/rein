@@ -35,4 +35,12 @@ stream_id: number, } | { "type": "get_settings" } | { "type": "set_tunnel_enable
 /**
  * The new setting.
  */
-enabled: boolean, };
+enabled: boolean, } | { "type": "stop", 
+/**
+ * The thread whose list names the port.
+ */
+thread_id: ThreadId, 
+/**
+ * The port.
+ */
+port: number, };
