@@ -536,6 +536,13 @@ All notable changes to rein are recorded here. The format follows
   changed, and a thread whose turn is running is saved when the turn ends or the app is put away
   instead of every 5 seconds. The browser tab's unread count is no longer recounted on every
   update.
+- **A streamed reply no longer restyles much of the window on each new block.** Two chrome
+  rules asked the window's root whether the sidebar or right panel was open (`.q-app:has(…)`), so
+  every paragraph, list item or code block an agent added made the browser restyle each sidebar
+  row's title and time, every button and every tooltip trigger in the thread, more as the reply
+  grew. The app now marks those states itself, and a new block restyles only itself (about 3
+  elements instead of 25 on desktop and 28 to 66 on a phone, measured in Chromium). The window
+  looks the same.
 
 ## 2.7.0 — 2026-12-15
 
