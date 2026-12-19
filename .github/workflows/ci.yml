@@ -105,6 +105,8 @@ jobs:
               - 'package.json'
               - 'bun.lock'
               - 'apps/*/package.json'
+              # Patched packages (`patchedDependencies` in package.json).
+              - 'patches/**'
             ui:
               - *ci
               - *js
