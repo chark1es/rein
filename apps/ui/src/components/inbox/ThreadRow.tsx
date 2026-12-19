@@ -12,7 +12,13 @@ import {
   RotateCcwIcon,
   UngroupIcon,
 } from "lucide-react";
-import { type PointerEvent as ReactPointerEvent, useCallback, useEffect, useRef } from "react";
+import {
+  memo,
+  type PointerEvent as ReactPointerEvent,
+  useCallback,
+  useEffect,
+  useRef,
+} from "react";
 import { useTranslation } from "react-i18next";
 
 import { EntityAvatar } from "@/components/agent/EntityAvatar";
@@ -45,23 +51,47 @@ import { formatAge, formatNumber } from "@/lib/i18n";
 import type enSidebar from "@/lib/i18n/locales/en/sidebar.json";
 import { isSettled, isSnoozed, isUnread, isWorking, routeThreadId } from "@/lib/inbox";
 import { type CommandId, isApplePlatform } from "@/lib/keybindings";
-import { threadLifecycleFor, unsettleThread, useApp, wakeThread } from "@/lib/store/appStore";
+import {
+  openThread,
+  prefetchThread,
+  threadLifecycleFor,
+  unsettleThread,
+  useApp,
+  wakeThread,
+} from "@/lib/store/appStore";
 import type { DropVerb } from "@/lib/threadDrop";
 import { threadMenuModel } from "@/lib/threadMenu";
 import { useThreadRowLayout } from "@/lib/threadRowLayout";
 import { cn } from "@/lib/utils";
 import { isWaiting, threadWaits, waitsDetail, waitsPhrase } from "@/lib/waits";
 
+/**
+ * What a press on a row starts, shared by every row of a list. The handlers
+ * take the row's thread and section, so one object serves every row and
+ * keeps its identity across renders: a memoised row is not redrawn because
+ * its list was (ADR-114).
+ */
+export type RowDragActions = {
+  /** Starts a drag; absent where rows cannot be dragged. */
+  onPointerDown?: (
+    event: ReactPointerEvent<HTMLDivElement>,
+    thread: ThreadSummary,
+    section: ThreadSection,
+  ) => void;
+  /** Starts a range action from a row's Settle, Un-settle or Wake button. */
+  onSweepPointerDown?: (
+    event: ReactPointerEvent<HTMLButtonElement>,
+    thread: ThreadSummary,
+    section: ThreadSection,
+    action: "settle" | "unsettle" | "wake",
+  ) => void;
+};
+
 /** A row's part in a drag or a range action (`useThreadDrag`). */
 export type RowDrag = {
   section: ThreadSection;
-  /** Starts a drag; absent where this row cannot be dragged. */
-  onPointerDown?: (event: ReactPointerEvent<HTMLDivElement>) => void;
-  /** Starts a range action from the row's Settle, Un-settle or Wake button. */
-  onSweepPointerDown?: (
-    event: ReactPointerEvent<HTMLButtonElement>,
-    action: "settle" | "unsettle" | "wake",
-  ) => void;
+  /** The list's handlers, one stable object for all its rows. */
+  actions: RowDragActions;
   /** This row is the one being dragged. */
   lifted: boolean;
   /** What dropping it here would do; shown on the lifted row. */
@@ -107,11 +137,13 @@ type ThreadRowProps = {
    * (ADR-115): it leads line two with its face and name.
    */
   machine?: RowMachine | null;
-  onOpen: () => void;
+  /** Opens the row; unset, the row opens its own thread (`openThread`). */
+  onOpen?: () => void;
   onFocus?: () => void;
   /**
    * The person is about to open the row: a press, a hover that lingers, or
    * keyboard focus. Used to start reading the thread before the open lands.
+   * Unset, the row starts reading its own thread (`prefetchThread`).
    */
   onIntent?: () => void;
   /** Dragging and the range action, in the desktop sidebar. */
@@ -249,7 +281,38 @@ function useOpenIntent(onIntent: (() => void) | undefined) {
   };
 }
 
-export function ThreadRow({
+/**
+ * Whether a row would draw the same: every prop by identity, and its part in
+ * a drag by field, since the list builds that object afresh each render.
+ */
+export function sameRowProps(prev: ThreadRowProps, next: ThreadRowProps): boolean {
+  const keys = new Set([...Object.keys(prev), ...Object.keys(next)]) as Set<keyof ThreadRowProps>;
+  for (const key of keys) {
+    if (key === "drag") continue;
+    if (!Object.is(prev[key], next[key])) return false;
+  }
+  const a = prev.drag;
+  const b = next.drag;
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.section === b.section &&
+    a.actions === b.actions &&
+    a.lifted === b.lifted &&
+    a.verb === b.verb &&
+    (a.alsoVerb ?? null) === (b.alsoVerb ?? null) &&
+    a.swept === b.swept
+  );
+}
+
+/**
+ * One thread in a list. Memoised (ADR-114): a row redraws when its own
+ * thread, host, selection or drag part changes, or the list's clock ticks;
+ * never because another thread, a token or a terminal chunk arrived.
+ */
+export const ThreadRow = memo(ThreadRowView, sameRowProps);
+
+function ThreadRowView({
   thread,
   host,
   selected,
@@ -266,7 +329,10 @@ export function ThreadRow({
   drag,
 }: ThreadRowProps) {
   const { t } = useTranslation("sidebar");
-  const intent = useOpenIntent(onIntent);
+  const threadId = thread.thread_id;
+  const open = onOpen ?? (() => openThread(threadId));
+  const prefetch = onIntent ?? (() => prefetchThread(threadId));
+  const intent = useOpenIntent(prefetch);
   // The row's own computer decides what it offers (ADR-115): another
   // computer's daemon may be older or newer than the one in front.
   const lifecycle = useApp((state) => threadLifecycleFor(thread.thread_id, state));
@@ -375,7 +441,12 @@ export function ThreadRow({
               "data-drag-item": thread.thread_id,
               "data-drag-section": drag.section,
               "data-drag-slide": "",
-              ...(drag.onPointerDown ? { onPointerDown: drag.onPointerDown } : {}),
+              ...(drag.actions.onPointerDown
+                ? {
+                    onPointerDown: (event: ReactPointerEvent<HTMLDivElement>) =>
+                      drag.actions.onPointerDown?.(event, thread, drag.section),
+                  }
+                : {}),
             }
           : {})}
       >
@@ -397,7 +468,7 @@ export function ThreadRow({
             const intent = rowClickIntent(event, selectMode);
             if (intent === "open") {
               clearThreadSelection();
-              onOpen();
+              open();
               return;
             }
             event.preventDefault();
@@ -406,7 +477,7 @@ export function ThreadRow({
           }}
           onFocus={() => {
             onFocus?.();
-            onIntent?.();
+            prefetch();
           }}
           {...intent}
           onKeyDown={(event) => {
@@ -421,7 +492,7 @@ export function ThreadRow({
                 return;
               }
               clearThreadSelection();
-              onOpen();
+              open();
               return;
             }
             // Up and Down move between rows without opening them (ADR-110).
@@ -536,7 +607,8 @@ export function ThreadRow({
                 tabIndex={tabStop ? 0 : -1}
                 onClick={rowAction.run}
                 onPointerDown={(event) => {
-                  if (model.rowAction) drag?.onSweepPointerDown?.(event, model.rowAction);
+                  if (model.rowAction && drag)
+                    drag.actions.onSweepPointerDown?.(event, thread, drag.section, model.rowAction);
                 }}
               >
                 <RowActionIcon className="q-icon s14" strokeWidth={1.5} aria-hidden />
