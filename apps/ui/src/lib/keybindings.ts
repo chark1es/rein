@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { isHostedWeb } from "@/lib/platform/hosted";
+import { storedSetting } from "@/lib/storedSetting";
 
 /**
  * Every app shortcut is a modifier chord: Cmd on Apple platforms, Ctrl
@@ -695,20 +696,34 @@ function loadOverrides(): Partial<Record<CommandId, string>> {
   }
 }
 
-let overrides: Partial<Record<CommandId, string>> =
-  typeof window === "undefined" ? {} : loadOverrides();
 let version = 0;
 const listeners = new Set<() => void>();
 
-function commit(next: Partial<Record<CommandId, string>>): void {
-  overrides = next;
-  version += 1;
-  try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    // Non-fatal: the binding still applies for this session.
-  }
-  for (const listener of listeners) listener();
+// Saved bindings are kept current across tabs (`storedSetting`): a rebind
+// starts from what is stored now, so another tab's rebinds stay.
+const storedOverrides = storedSetting<Partial<Record<CommandId, string>>>({
+  key: STORAGE_KEY,
+  read: () => (typeof window === "undefined" ? {} : loadOverrides()),
+  write: (value) => window.localStorage.setItem(STORAGE_KEY, JSON.stringify(value)),
+  onChange: () => {
+    overrides = storedOverrides.get();
+    version += 1;
+    for (const listener of listeners) listener();
+  },
+});
+
+let overrides: Partial<Record<CommandId, string>> = storedOverrides.get();
+
+/** Changes the saved bindings from the stored ones; a refused write still applies. */
+function commit(
+  change: (latest: Partial<Record<CommandId, string>>) => Partial<Record<CommandId, string>>,
+): void {
+  storedOverrides.update(change);
+}
+
+/** Reads the saved bindings again (tests). */
+export function reloadKeybindings(): void {
+  storedOverrides.reload();
 }
 
 /**
@@ -823,6 +838,8 @@ export type ApplyRebindResult =
   | { ok: false; code: "alreadyUsed"; taken: CommandId };
 
 export function applyRebind(id: CommandId, binding: string): ApplyRebindResult {
+  // Another tab may have saved a binding since: check against it.
+  storedOverrides.sync();
   const chord = parseChord(binding);
   if (!chord) return { ok: false, code: "needsModifier" };
   if (!chord.mod && !commandSpec(id).allowBareAlt) {
@@ -840,21 +857,25 @@ export function applyRebind(id: CommandId, binding: string): ApplyRebindResult {
   if (taken) {
     return { ok: false, code: "alreadyUsed", taken };
   }
-  const next = { ...overrides };
-  if (normalized === defaultBinding(commandSpec(id))) delete next[id];
-  else next[id] = normalized;
-  commit(next);
+  commit((latest) => {
+    const next = { ...latest };
+    if (normalized === defaultBinding(commandSpec(id))) delete next[id];
+    else next[id] = normalized;
+    return next;
+  });
   return { ok: true };
 }
 
 export function resetBinding(id: CommandId): void {
-  const next = { ...overrides };
-  delete next[id];
-  commit(next);
+  commit((latest) => {
+    const next = { ...latest };
+    delete next[id];
+    return next;
+  });
 }
 
 export function resetAllBindings(): void {
-  commit({});
+  commit(() => ({}));
 }
 
 export function matchCommand(chord: Chord): CommandId | null {
