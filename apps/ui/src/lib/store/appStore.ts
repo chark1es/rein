@@ -1895,8 +1895,12 @@ export function flushEvents(): void {
   // full queue can be larger than a paired transport's frame.
   for (const { envelope, app } of batch) {
     if (failed.has(envelope)) continue;
-    if ((app === null || app === client) && envelope.event.type === "thread_upserted") {
-      syncQueueWithSummary(envelope.event);
+    if (envelope.event.type !== "thread_upserted") continue;
+    if (app === null || app === client) syncQueueWithSummary(envelope.event);
+    else {
+      const key = clientKeys.get(app);
+      if (key !== undefined && background.get(key)?.client === app)
+        syncQueueWithSummary(envelope.event, key);
     }
   }
 }
@@ -4436,6 +4440,7 @@ async function runThreadAction(
         | "set_thread_fast"
         | "snooze"
         | "interrupt"
+        | "force_stop_agent"
         | "rename_thread"
         | "settle_thread"
         | "unsettle_thread"
@@ -4480,6 +4485,11 @@ async function runThreadAction(
     return true;
   } catch (error) {
     const proto = toProtoError(error);
+    if (
+      body.type === "interrupt" &&
+      (sliceFor(key)?.threads[own]?.turn_controls?.stopping || proto.code === "conflict")
+    )
+      return true;
     if (report) {
       report(proto.hint ?? proto.message);
       return false;
@@ -5314,7 +5324,19 @@ export async function moveThread(
 }
 
 export async function interruptThread(threadId: ThreadId): Promise<void> {
+  const { key, threadId: own } = threadTarget(threadId);
+  const slice = sliceFor(key);
+  if (slice?.pendingActions[own] === "interrupt" || slice?.threads[own]?.turn_controls?.stopping)
+    return;
   await runThreadAction(threadId, "interrupt", { type: "interrupt", thread_id: threadId });
+}
+
+export async function forceStopTurn(threadId: ThreadId, target: string): Promise<void> {
+  await runThreadAction(threadId, "interrupt", {
+    type: "force_stop_agent",
+    thread_id: threadId,
+    agent_id: target,
+  });
 }
 
 /** Changes a thread's permission mode; the daemon applies it in place or next turn. */
@@ -5796,7 +5818,7 @@ type OutboxEntry = {
 
 /** What one attempt learned. */
 type SendAttempt =
-  | { kind: "accepted"; queuedId: string | null; unrecorded: boolean }
+  | { kind: "accepted"; queuedId: string | null; unrecorded: boolean; steerPending?: boolean }
   | { kind: "unclear"; proto: ProtoError }
   | { kind: "refused"; proto: ProtoError }
   | { kind: "unknown"; proto: ProtoError; neverSent: boolean };
@@ -5979,6 +6001,8 @@ async function attemptSend(entry: OutboxEntry): Promise<SendAttempt> {
       kind: "accepted",
       queuedId: response.queued_message_id ?? null,
       unrecorded: response.unrecorded,
+      // The row is the steer waiting for the agent to read it, not a fallback.
+      steerPending: response.steer_pending === true,
     };
   } catch (error) {
     const proto = toProtoError(error);
@@ -6068,15 +6092,21 @@ function refusalToast(
  * [`OUTBOX_GIVE_UP_MS`], ends a message as a Not sent row that keeps the
  * text.
  */
-async function pumpOutbox(machine: MachineKey | null, threadId: ThreadId): Promise<void> {
-  const pump = pumpKey(machine, threadId);
+async function pumpOutbox(
+  machine: MachineKey | null,
+  threadId: ThreadId,
+  steer = false,
+): Promise<void> {
+  const pump = (steer ? "steer:" : "queue:") + pumpKey(machine, threadId);
   if (pumping.has(pump)) return;
   pumping.add(pump);
   const generation = outboxGeneration;
   try {
     for (;;) {
       if (generation !== outboxGeneration) return;
-      const entry = outbox.find((candidate) => sameThread(candidate, machine, threadId));
+      const entry = outbox.find(
+        (candidate) => candidate.steer === steer && sameThread(candidate, machine, threadId),
+      );
       if (!entry) return;
       const left = entry.since + OUTBOX_GIVE_UP_MS - Date.now();
       if (left <= 0) {
@@ -6127,6 +6157,15 @@ async function pumpOutbox(machine: MachineKey | null, threadId: ThreadId): Promi
       switch (attempt.kind) {
         case "accepted": {
           dequeue(entry);
+          if (
+            entry.steer &&
+            attempt.queuedId &&
+            !attempt.steerPending &&
+            entry.observedTurn &&
+            sliceFor(machine)?.threads[threadId]?.turn_controls?.steer_mode !== "restart"
+          ) {
+            pushToast({ variant: "info", title: i18n.t("shell:composerToasts.steerFallback") });
+          }
           if (attempt.unrecorded) {
             // The agent has the words but the transcript row was not saved.
             // The send succeeded, so the row stays sent and nothing invites a
@@ -6146,7 +6185,16 @@ async function pumpOutbox(machine: MachineKey | null, threadId: ThreadId): Promi
             machine,
             threadId,
             entry.localId,
-            attempt.queuedId ? null : { sending: false, waiting: false },
+            attempt.queuedId &&
+              sliceFor(machine)?.queues[threadId]?.queued.some(
+                (row) => row.message_id === attempt.queuedId,
+              )
+              ? null
+              : {
+                  sending: false,
+                  waiting: false,
+                  ...(attempt.queuedId ? { queuedId: attempt.queuedId } : {}),
+                },
           );
           release(entry);
           report(entry, "sent");
@@ -6208,7 +6256,7 @@ async function pumpOutbox(machine: MachineKey | null, threadId: ThreadId): Promi
 function enqueueSend(entry: OutboxEntry): void {
   persistHeld(entry, "waiting");
   outbox.push(entry);
-  void pumpOutbox(entry.machine, entry.threadId);
+  void pumpOutbox(entry.machine, entry.threadId, entry.steer);
 }
 
 /** Says the outbox is full; the message itself stays where it is. */
@@ -6306,7 +6354,12 @@ export async function sendMessage(
     at,
     held: false,
   };
-  if (!online || waitingAhead > 0) {
+  if (
+    !online ||
+    outbox.some(
+      (previous) => sameThread(previous, machine, threadId) && previous.steer === entry.steer,
+    )
+  ) {
     hold(entry);
     enqueueSend(entry);
     return "queued";
@@ -6541,6 +6594,10 @@ async function runQueueAction(
       action,
     });
     if (response.type === "queue_updated") {
+      // The agent turned the steer away and the message is first in the queue
+      // (ADR-183): a quiet note, not a failure.
+      if (response.steer_declined)
+        pushToast({ variant: "info", title: i18n.t("shell:composerToasts.steerFallback") });
       // A no-op (a move at the end of the queue) changed nothing and carries no
       // event; replacing newer rows with it would only lose state.
       if (response.seq === 0) return true;
@@ -6596,7 +6653,15 @@ function applyQueue(
     const held = slice.queues[threadId];
     if (held && revision < held.revision) return null;
     if (revision < (slice.threads[threadId]?.queue_revision ?? 0)) return null;
-    return { queues: { ...slice.queues, [threadId]: { queued, total, revision } } };
+    const log = slice.logs[threadId];
+    const ids = new Set(queued.map((row) => row.message_id));
+    const pending = log?.pending.filter((row) => !row.queuedId || !ids.has(row.queuedId));
+    return {
+      queues: { ...slice.queues, [threadId]: { queued, total, revision } },
+      ...(log && pending && pending.length !== log.pending.length
+        ? { logs: { ...slice.logs, [threadId]: { ...log, pending } } }
+        : {}),
+    };
   });
 }
 
@@ -6671,32 +6736,33 @@ export async function loadThreadQueue(threadId: ThreadId): Promise<void> {
  *
  * Exposed for tests; the live path calls it for each `thread_upserted`.
  */
-export function syncQueueWithSummary(summary: ThreadSummary): void {
-  const state = getState();
-  const held = state.queues[summary.thread_id];
-  // A summary the daemon wrote before the rows this client already holds is
-  // delayed, not news: applying its count would hide (or clear) a queue that
-  // has moved on, and end an edit of a row that still exists.
+export function syncQueueWithSummary(
+  summary: ThreadSummary,
+  key: MachineKey | null = getState().focus,
+): void {
+  const id = summary.thread_id;
+  const held = sliceFor(key)?.queues[id];
   if (held && summary.queue_revision < held.revision) return;
+  if (held && held.revision === summary.queue_revision && held.total === summary.queued_count)
+    return;
   if (summary.queued_count === 0) {
-    if (held && held.total === 0 && held.revision === summary.queue_revision) return;
-    setState({
-      ...state,
+    applyQueue(key, id, [], 0, summary.queue_revision);
+    return;
+  }
+  const promoted = summary.turn_controls?.promoted;
+  if (promoted && held?.queued.some((row) => row.message_id === promoted)) {
+    patchMachine(key, (slice) => ({
       queues: {
-        ...state.queues,
-        [summary.thread_id]: {
-          queued: [],
-          total: 0,
-          revision: summary.queue_revision,
+        ...slice.queues,
+        [id]: {
+          ...held,
+          queued: held.queued.filter((row) => row.message_id !== promoted),
+          total: held.total - 1,
         },
       },
-    });
-    return;
+    }));
   }
-  if (held && held.revision === summary.queue_revision && held.total === summary.queued_count) {
-    return;
-  }
-  void loadThreadQueue(summary.thread_id);
+  void loadThreadQueue(idOn(key, id));
 }
 
 export function editQueuedMessage(
@@ -6753,7 +6819,7 @@ export function steerQueuedMessage(threadId: ThreadId, messageId: string): Promi
  * catching whatever runs next.
  */
 function observedTurn(threadId: ThreadId): TurnId | null {
-  return getState().threads[threadId]?.active_turn_id ?? null;
+  return summaryOf(threadId)?.active_turn_id ?? null;
 }
 
 /**
@@ -6764,10 +6830,17 @@ function observedTurn(threadId: ThreadId): TurnId | null {
  * refuse or mean something else, so the key does nothing instead of guessing.
  */
 export function steerOldestQueued(threadId: ThreadId): boolean {
-  const state = getState();
-  const summary = state.threads[threadId];
-  if (!summary?.steer || !isTurnRunning(summary)) return false;
-  const oldest = state.queues[threadId]?.queued[0];
+  const { key, threadId: own } = threadTarget(threadId);
+  const slice = sliceFor(key);
+  const summary = slice?.threads[own];
+  if (
+    !summary?.steer ||
+    !isTurnRunning(summary) ||
+    summary.turn_controls?.steer_ready === false ||
+    slice?.pendingActions[own] === "interrupt"
+  )
+    return false;
+  const oldest = slice?.queues[own]?.queued[0];
   if (!oldest?.steerable) return false;
   void steerQueuedMessage(threadId, oldest.message_id);
   return true;

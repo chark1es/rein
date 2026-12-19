@@ -5160,7 +5160,12 @@ async fn a_wait_only_change_publishes_and_stop_ends_the_wait() {
     wait_for_turn_end(&daemon, &thread_id).await;
     let (provider, context) = wait_tools(&daemon, &thread_id).await;
 
-    // Nothing to stop yet.
+    // A finished turn can still show Stop during the exit grace. Once the
+    // grace ends, there is nothing to stop yet.
+    summary_until(&daemon, &thread_id, "the exit grace", |summary| {
+        !summary.lifecycle.working
+    })
+    .await;
     assert!(daemon.manager.interrupt(&thread_id).await.is_err());
 
     provider

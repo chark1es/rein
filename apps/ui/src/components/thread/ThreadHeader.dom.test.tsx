@@ -3,7 +3,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { PANE_NAMESPACES } from "@/components/shell/lazyPanes";
-import type { ThreadSummary } from "@/gen";
+import type { HostSummary, ThreadSummary } from "@/gen";
 import { ensureNamespaces } from "@/lib/i18n";
 import type { StreamTurn } from "@/lib/store/projection";
 import { createThreadLog } from "@/lib/store/projection";
@@ -11,11 +11,15 @@ import { installPopupStubs, stubPhoneLayout } from "@/test/popups";
 
 vi.mock("@/lib/store/appStore", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/store/appStore")>();
-  return { ...actual, forkThread: vi.fn(async () => true) };
+  return {
+    ...actual,
+    forkThread: vi.fn(async () => true),
+    interruptThread: vi.fn(async () => {}),
+  };
 });
 
 import { rememberProject } from "@/features/projects/store";
-import { forkThread, getState, store } from "@/lib/store/appStore";
+import { forkThread, getState, interruptThread, store } from "@/lib/store/appStore";
 import { LOCAL_MACHINE } from "@/lib/store/machines";
 import { setTitlebarTint } from "@/lib/theme/appearance";
 import { ThreadContextBar } from "./ThreadContextBar";
@@ -337,5 +341,48 @@ describe("the title bar tint (ADR-150)", () => {
     });
     renderHeader([turn()]);
     expect(document.querySelector(".q-th-head")?.classList.contains("q-tinted")).toBe(false);
+  });
+});
+
+describe("ThreadHeader Stop", () => {
+  afterEach(() => {
+    cleanup();
+    vi.mocked(interruptThread).mockClear();
+  });
+
+  const running: ThreadSummary = {
+    ...summary,
+    agent_state: "thinking",
+    active_turn_id: "turn_1",
+  } as ThreadSummary;
+  const online = { online: true } as HostSummary;
+
+  function renderRunning(thread: ThreadSummary) {
+    store.setState({
+      ...getState(),
+      threads: { thread_1: thread },
+      logs: {
+        thread_1: { ...createThreadLog(), loaded: true, turns: [turn({ status: "running" })] },
+      },
+    });
+    render(<ThreadHeader summary={thread} host={online} onBack={() => {}} />);
+  }
+
+  it("stops a running turn", () => {
+    renderRunning(running);
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    expect(interruptThread).toHaveBeenCalledWith("thread_1");
+  });
+
+  it("ignores a second press while the stop is in flight, but stays focusable", () => {
+    renderRunning({
+      ...running,
+      turn_controls: { stopping: true, queue_held: true, steer_ready: false },
+    } as ThreadSummary);
+    const button = screen.getByRole("button", { name: "Stopping…" });
+    expect(button.getAttribute("aria-disabled")).toBe("true");
+    expect(button.hasAttribute("disabled")).toBe(false);
+    fireEvent.click(button);
+    expect(interruptThread).not.toHaveBeenCalled();
   });
 });
