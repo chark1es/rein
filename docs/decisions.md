@@ -15408,6 +15408,70 @@ against the desktop's 3.5 s quit budget. T3 Code fixed the same classes in #3710
 - Login shells read `.bash_profile`/`.zprofile` on every open, which is slower but matches
   Terminal.app.
 
+## ADR-213: Antigravity turns are checked against agy's own conversation log
+
+**Status:** Accepted (2026-12-19). Completes ADR-199 point 3. Ports t3code #53141 (with #33596,
+#39869, #28889 and the classifier in `AntigravityTurnOutcome.ts`).
+
+**Problem.** agy settles `session/prompt` with `end_turn` even when the turn died upstream: a
+network EOF, a 502 or 404, a quota error, an account that needs verifying, or a saved thinking
+block the model now rejects. The error is written only as an error step in agy's per-session
+conversation log. ADR-199 made an *empty* `end_turn` a retryable failure, but a turn that streamed
+part of a reply before dying still showed as Completed, a quota error never armed the resume, and
+every failure read as the same "ended the turn without a reply".
+
+**Decision.**
+
+1. **A read-only outcome hook in the shared ACP session.** `TurnOutcomeLog` has `mark()` (where
+   the log stands before a prompt) and `outcome(mark)` (what the steps after it say:
+   `Unknown`, `Answered`, `Limited { reset_at }` or `Failed { retryable, history_rejected }`). The
+   session takes the mark before `session/prompt` (250 ms budget) and, only for an uninterrupted
+   `end_turn` or `refusal`, reads the outcome before it settles the turn (1 s budget). A timeout is
+   `Unknown`. Only the Antigravity adapter installs one; other ACP agents are unchanged.
+   agy maps only its SDK's quota-exhausted stop reason to `refusal`, so Antigravity's policy
+   (`refusal_limit`) makes a `refusal` a quota limit: a logged limit or failure for the turn wins,
+   otherwise it is a limit with no reset time, settled like an `end_turn` that hit a limit
+   (`Completed` plus `LimitHit`, `RateLimited`), not `Failed`.
+2. **agy's log.** `<app-data-dir>/conversations/<sessionId>.db`, with `--gemini-dir` defaulting to
+   `~/.gemini` and `--app-data-dir` to `antigravity-cli` under it, as rein launches agy (a session
+   `HOME`/`USERPROFILE` override counts). The session id must be a plain file name, and the file is
+   read only if it sits at its literal path below the canonical profile with no link on the way.
+   It is opened read-only with sqlx (no new dependency) and a 100 ms busy timeout, never
+   `immutable`, since agy is writing it.
+3. **The last reply or error step decides.** Of the steps after the mark, the last one of type 15
+   (planner response) or 17 (error message) is read; bookkeeping and tool steps agy 1.6 writes after
+   a reply are skipped. A finished (status 3) reply in the protobuf format (`step_format` 0) whose
+   `planner_response` asks for no tool call is `Answered` (t3code's `plannerFinal`); a reply that
+   still asks for a tool, or that cannot be decoded, is `Unknown`. An error step is classified from
+   its payload and `error_details`, the first 16 KiB each:
+   quota (`reason: QUOTA_EXHAUSTED`, ended by any non-word character) → limit with the quota's reset timestamp, else its reset delay,
+   a retry delay or "Resets in"; a rejected thinking signature → retryable failure plus
+   `NativeHistoryRejected`; Google's 403 `VALIDATION_REQUIRED` body → non-retryable "verify your
+   Google account"; `Error NNN, Message: …, Status: …` or agy 1.5's `STATUS (code NNN): …` → 429 or
+   `RESOURCE_EXHAUSTED` is a limit, 5xx is retryable, 404 is retryable only once the model answered
+   this turn, anything else is not retryable; a transport drop (EOF, connection reset, stream idle
+   timeout, agy's "network issue" banner) → retryable; anything else → a retryable generic failure.
+4. **How it reaches the daemon.** A limit becomes `LimitHit` and `RateLimited` exactly like a limit
+   read from the turn's text. A failure turns the `Completed` settlement into `Failed` with one
+   `Error` row (and `NativeHistoryRejected` first when the history was refused). `Answered` sets a
+   flag that stops the empty-reply rule from failing the turn. `Unknown` leaves everything as
+   before, including ADR-199's empty-reply failure.
+
+**Consequences.**
+
+- A cut-off reply, a quota hit and a refused history are now reported as what they are, and a quota
+  hit resumes on its own.
+- Each Antigravity prompt opens agy's log twice (two short read-only connections).
+- The format is agy-internal. It is checked against agy 1.6.1's own schema and a turn recorded
+  from agy 1.6.1 against an endpoint that refused connections (eight retries, one error step each,
+  then a bare `end_turn`; 1.6.1 words it `error sending request: Post "…": dial tcp …: connection
+  refused`), plus t3code's fixtures from 1.4 and 1.5. A future agy that renames the table or
+  columns reads as `Unknown`.
+- agy 1.6.1 refuses an absolute `--app-data-dir` ("must not be absolute"); it is a folder name
+  under `--gemini-dir`. The reader treats a relative value that way.
+- Not ported: t3code's auto-resume of a transport drop with "continue", the verification link in
+  the row, the file-identity check across the turn, and reading a steered prompt's own span.
+
 ## ADR-220: The desktop supervises its local daemon, gives it the login shell's environment, and recovers a crashed page
 
 **Status:** Accepted (2026-12-17). Extends ADR-001/ADR-019 (the bundled sidecar), ADR-099
