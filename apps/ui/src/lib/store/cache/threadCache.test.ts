@@ -828,8 +828,8 @@ describe("saving a list", () => {
       stringify.mockRestore();
     }
     // The size kept for the budget is still the list's exact size.
-    const row = await backend.get<{ listBytes: number }>("hosts", "journal:jrn_a");
-    const list = await backend.get<unknown>("lists", "journal:jrn_a");
+    const row = await backend.get<{ key: string; listBytes: number }>("hosts", "journal:jrn_a");
+    const list = await backend.get<{ key: string }>("lists", "journal:jrn_a");
     expect(row?.listBytes).toBe(jsonBytes(list));
   });
 
@@ -846,8 +846,8 @@ describe("saving a list", () => {
       "local",
       snapshot("journal:jrn_a", { threads, threadSeqs: { t3: 9, t70: 4 } }),
     );
-    const row = await backend.get<{ listBytes: number }>("hosts", "journal:jrn_a");
-    const list = await backend.get<{ threads: unknown[] }>("lists", "journal:jrn_a");
+    const row = await backend.get<{ key: string; listBytes: number }>("hosts", "journal:jrn_a");
+    const list = await backend.get<{ key: string; threads: unknown[] }>("lists", "journal:jrn_a");
     expect(list?.threads.length).toBeGreaterThan(0);
     expect(list?.threads.length).toBeLessThan(20);
     expect(row?.listBytes).toBe(jsonBytes(list));
