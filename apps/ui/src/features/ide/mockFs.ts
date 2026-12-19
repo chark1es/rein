@@ -448,6 +448,18 @@ export class MockFs {
       case "fs_delete": {
         const request = body as Extract<import("@/gen").ClientRequest, { type: "fs_delete" }>;
         const content = this.files.get(request.path) ?? null;
+        // Like the daemon (ADR-222): a guarded delete takes only the bytes it was shown.
+        if (
+          request.base_etag != null &&
+          (content === null || etag(content) !== request.base_etag)
+        ) {
+          hooks.err(
+            "conflict",
+            `${request.path} changed after it was shown, so it was not deleted.`,
+            "Reload and try again.",
+          );
+          return true;
+        }
         this.files.delete(request.path);
         const trashId = `trash_${etag(request.path + Date.now())}`;
         this.trash.set(trashId, { path: request.path, content });
@@ -823,6 +835,7 @@ export class MockFs {
           removed,
           before_etag: etag(AGENT_FILES[path] ?? ""),
           after_etag: etag(this.current(path) ?? ""),
+          baseline: "present" as const,
         };
       }),
     };

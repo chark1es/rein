@@ -1,7 +1,8 @@
-import { useEffect } from "react";
+import { type ReactNode, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { NoComputer } from "@/components/inbox/NoComputer";
 import { PhoneInbox } from "@/components/inbox/PhoneInbox";
+import { RegionBoundary } from "@/components/shell/ErrorBoundaries";
 import {
   AddProjectDialog,
   AppUpdateRestartDialog,
@@ -48,12 +49,16 @@ import { ThreadErrorBoundary } from "@/components/thread/ThreadErrorBoundary";
 import { Toaster } from "@/components/ui/sonner";
 import { useWindowCapture } from "@/features/capture/listener";
 import { DemoBanner } from "@/features/demo/DemoBanner";
+import { closeGuestShare, useGuest } from "@/features/guest/guestStore";
 import { ensureMcpEvents } from "@/features/mcp/store";
 import { ensureMemoryEvents } from "@/features/memory/store";
 import { InboxStart } from "@/features/newThread/InboxStart";
 import { useUnreadTabTitle } from "@/features/notifications/tabTitle";
 import { ensureProjectSync } from "@/features/projects/store";
 import { NewDeviceNotice, useOwnWait, WaitingForApproval } from "@/features/remote/DeviceApprovals";
+import { closeArrange, useArrangeOpen } from "@/features/threads/arrange";
+import { closeCustomSnooze, useCustomSnooze } from "@/features/threads/customSnooze";
+import { setRestartConfirming, useAppUpdate } from "@/features/updates/appUpdateStore";
 import { useFirstRunWelcome } from "@/features/welcome/useFirstRunWelcome";
 import { ensureWorkflowEvents } from "@/features/workflows/store";
 import { WslFallbackNotice } from "@/features/wsl/WslFallbackNotice";
@@ -61,11 +66,17 @@ import { useIsPhone } from "@/hooks/use-media-query";
 import { useViewportWidth } from "@/hooks/use-viewport-width";
 import { useDesktopQuitShortcut } from "@/lib/platform/desktopShell";
 import {
+  closeAddProject,
   closeLinkPullRequest,
+  closeNewThreadChooser,
+  closePalette,
+  closeShortcuts,
+  getState,
   navigate,
   panelPlacement,
   setPanelWidth,
   setSidebarWidth,
+  setUi,
   useApp,
 } from "@/lib/store/appStore";
 import { activeThread } from "@/lib/thread-selection";
@@ -125,6 +136,54 @@ function PhoneIdeNotice() {
 }
 
 /**
+ * An overlay, banner or dialog in its own error boundary: if it fails to
+ * draw, it closes (with a toast) and the rest of the window keeps working.
+ * Moving to another screen gives it another try.
+ */
+function guard(
+  region: string,
+  resetKey: string | boolean,
+  node: ReactNode,
+  close?: () => void,
+): ReactNode {
+  return (
+    <RegionBoundary
+      key={region}
+      region={region}
+      resetKey={resetKey}
+      fallback="hidden"
+      onFail={() => {
+        if (resetKey === true) close?.();
+      }}
+    >
+      {node}
+    </RegionBoundary>
+  );
+}
+
+/**
+ * Add project inside its own boundary. A failure runs the normal close, so a
+ * chooser waiting on the add is released and what the dialog closed opens
+ * again; the boundary resets whenever the dialog opens or closes, so the next
+ * opening draws it afresh instead of staying invisible.
+ */
+export function AddProjectRegion() {
+  const open = useApp((state) => state.ui.addProjectOpen);
+  return (
+    <RegionBoundary
+      region="add-project"
+      resetKey={open}
+      fallback="hidden"
+      onFail={() => {
+        if (getState().ui.addProjectOpen) closeAddProject();
+      }}
+    >
+      <AddProjectDialog />
+    </RegionBoundary>
+  );
+}
+
+/**
  * One toaster outside the layout switch, so toasts on screen stay put when
  * the window crosses the phone breakpoint; it moves itself between corners.
  * Add project is one dialog there too (ADR-134 rule 4): its own work (a
@@ -143,7 +202,7 @@ export function AppShell() {
   return (
     <>
       <ShellLayout />
-      <AddProjectDialog />
+      <AddProjectRegion />
       <Toaster />
     </>
   );
@@ -155,6 +214,14 @@ function ShellLayout() {
   const layout = useApp((state) => state.ui.layout);
   const threads = useApp((state) => state.threads);
   const selectedThreadId = useApp((state) => state.ui.selectedThreadId);
+  const paletteOpen = useApp((state) => state.ui.paletteOpen);
+  const chooserOpen = useApp((state) => state.ui.newThreadChooserOpen);
+  const shortcutsOpen = useApp((state) => state.ui.shortcutsOpen);
+  const unpinOpen = useApp((state) => state.ui.unpinConfirm !== null);
+  const sharing = useGuest().dialogThreadId !== null;
+  const snoozing = useCustomSnooze() !== null;
+  const arranging = useArrangeOpen();
+  const updating = useAppUpdate((view) => view.confirming);
   const linkPrOpen = useApp((state) => state.ui.linkPrOpen);
   /** The new-thread draft takes the main view, like T3 Code's draft chat. */
   const drafting = useApp((state) => state.ui.newThreadOpen);
@@ -162,6 +229,8 @@ function ShellLayout() {
   const noComputer = useApp((state) => state.noComputer);
   // A device waiting for approval sees only its code (ADR-121).
   const ownWait = useOwnWait();
+  // A region that failed to draw tries again on another screen.
+  const routeKey = JSON.stringify(route);
   // The relay can hand this daemon a shared call at any time, so the approval
   // stream must run before the owner visits the MCP screen.
   useEffect(() => {
@@ -226,49 +295,72 @@ function ShellLayout() {
     viewportWidth,
   });
   const showPanel = panelAt === "beside";
-
-  if (isPhone) {
-    return (
-      <div className="q-app q-ph" style={{ flexDirection: "column", height: "100%", minHeight: 0 }}>
-        <DemoBanner />
-        <NewDeviceNotice />
-        <WslFallbackNotice />
-        {surface ? <OfflineBanner needsPersonOnly /> : null}
-        {noComputer ? null : <PhoneReconnectToast />}
-        <AppUpdateRestartDialog />
-        <McpApprovalCard />
-        <div className="q-ph-content flex min-h-0 flex-1 flex-col">
-          {ownWait ? (
-            <WaitingForApproval wait={ownWait} />
-          ) : drafting ? (
-            <NewThreadView />
-          ) : ide ? (
-            <PhoneIdeNotice />
-          ) : isThread ? (
-            <ThreadErrorBoundary threadId={route.threadId}>
-              <ThreadPane threadId={route.threadId} />
-            </ThreadErrorBoundary>
-          ) : (
-            (surface ?? <PhoneInbox />)
-          )}
-        </div>
-        {isThread || ide || pairing || drafting ? null : <PhoneNav />}
-
-        <NewThreadDialog />
-        <GuestShareDialog />
-        <CommandPalette />
-        <HarnessSwitchCommand />
+  // Each dialog and sheet in its own boundary, shared by both layouts.
+  const dialogs = (
+    <>
+      {guard("new-thread-dialog", chooserOpen, <NewThreadDialog />, closeNewThreadChooser)}
+      {guard("guest-share", sharing, <GuestShareDialog />, closeGuestShare)}
+      {guard("command-palette", paletteOpen, <CommandPalette />, closePalette)}
+      {guard("harness-switch", routeKey, <HarnessSwitchCommand />)}
+      {guard(
+        "link-pull-request",
+        linkPrOpen,
         <LinkPullRequestDialog
           open={linkPrOpen}
           thread={thread ?? null}
           onClose={closeLinkPullRequest}
-        />
-        <ShortcutsDialog />
-        <UnpinConfirmDialog />
-        <CustomSnoozeDialog />
-        <ThreadArrangementSheet />
-        <ThreadExtrasDialogs />
-        <ProjectConfigReviewDialog />
+        />,
+        closeLinkPullRequest,
+      )}
+      {guard("shortcuts", shortcutsOpen, <ShortcutsDialog />, closeShortcuts)}
+      {guard("unpin-confirm", unpinOpen, <UnpinConfirmDialog />, () =>
+        setUi({ unpinConfirm: null }),
+      )}
+      {guard("custom-snooze", snoozing, <CustomSnoozeDialog />, closeCustomSnooze)}
+      {guard("thread-arrangement", arranging, <ThreadArrangementSheet />, closeArrange)}
+      {guard("thread-extras", routeKey, <ThreadExtrasDialogs />)}
+      {guard("project-config-review", routeKey, <ProjectConfigReviewDialog />)}
+    </>
+  );
+
+  if (isPhone) {
+    return (
+      <div className="q-app q-ph" style={{ flexDirection: "column", height: "100%", minHeight: 0 }}>
+        {guard(
+          "banners",
+          routeKey,
+          <>
+            <DemoBanner />
+            <NewDeviceNotice />
+            <WslFallbackNotice />
+            {surface ? <OfflineBanner needsPersonOnly /> : null}
+            {noComputer ? null : <PhoneReconnectToast />}
+          </>,
+        )}
+        {guard("app-update", updating, <AppUpdateRestartDialog />, () =>
+          setRestartConfirming(false),
+        )}
+        {guard("mcp-approval", routeKey, <McpApprovalCard />)}
+        <div className="q-ph-content flex min-h-0 flex-1 flex-col">
+          <RegionBoundary region="main" resetKey={routeKey} className="q-main">
+            {ownWait ? (
+              <WaitingForApproval wait={ownWait} />
+            ) : drafting ? (
+              <NewThreadView />
+            ) : ide ? (
+              <PhoneIdeNotice />
+            ) : isThread ? (
+              <ThreadErrorBoundary threadId={route.threadId}>
+                <ThreadPane threadId={route.threadId} />
+              </ThreadErrorBoundary>
+            ) : (
+              (surface ?? <PhoneInbox />)
+            )}
+          </RegionBoundary>
+        </div>
+        {isThread || ide || pairing || drafting ? null : guard("phone-nav", routeKey, <PhoneNav />)}
+
+        {dialogs}
       </div>
     );
   }
@@ -322,23 +414,41 @@ function ShellLayout() {
     <div className="q-app">
       <ShellSplit
         side="start"
-        pane={layout.sidebarOpen ? <Sidebar /> : null}
+        pane={
+          layout.sidebarOpen ? (
+            <RegionBoundary region="sidebar">
+              <Sidebar />
+            </RegionBoundary>
+          ) : null
+        }
         width={layout.sidebarWidth}
         min={240}
         max={420}
         label={t("sidebar:resize")}
         onWidth={setSidebarWidth}
       >
-        <DemoBanner />
-        <NewDeviceNotice />
-        <WslFallbackNotice />
-        <OfflineBanner beside={surface ? "surface" : "threads"} />
-        <AppUpdateRestartDialog />
-        <McpApprovalCard />
+        {guard(
+          "banners",
+          routeKey,
+          <>
+            <DemoBanner />
+            <NewDeviceNotice />
+            <WslFallbackNotice />
+            <OfflineBanner beside={surface ? "surface" : "threads"} />
+          </>,
+        )}
+        {guard("app-update", updating, <AppUpdateRestartDialog />, () =>
+          setRestartConfirming(false),
+        )}
+        {guard("mcp-approval", routeKey, <McpApprovalCard />)}
         <ShellSplit
           side="end"
           pane={
-            showPanel && thread && !maximizedPanel ? <RightPanel thread={thread} ide={ide} /> : null
+            showPanel && thread && !maximizedPanel ? (
+              <RegionBoundary region="panel" resetKey={thread.thread_id}>
+                <RightPanel thread={thread} ide={ide} />
+              </RegionBoundary>
+            ) : null
           }
           width={layout.panelWidth}
           min={320}
@@ -347,9 +457,11 @@ function ShellLayout() {
           onWidth={setPanelWidth}
         >
           <div className="flex min-h-0 min-w-0 flex-1">
-            <SidebarRail />
+            {guard("sidebar-rail", "", <SidebarRail />)}
             <div className="q-pane-host">
-              {main}
+              <RegionBoundary region="main" resetKey={routeKey} className="q-main">
+                {main}
+              </RegionBoundary>
               {/* Windows and Linux: the drag strip over a headerless pane's top (ADR-131). */}
               <div className="q-pane-strip" aria-hidden="true" />
             </div>
@@ -357,23 +469,9 @@ function ShellLayout() {
         </ShellSplit>
       </ShellSplit>
 
-      <NewThreadDialog />
-      <GuestShareDialog />
-      <CommandPalette />
-      <HarnessSwitchCommand />
-      <LinkPullRequestDialog
-        open={linkPrOpen}
-        thread={thread ?? null}
-        onClose={closeLinkPullRequest}
-      />
-      <ShortcutsDialog />
-      <UnpinConfirmDialog />
-      <CustomSnoozeDialog />
-      <ThreadArrangementSheet />
-      <ThreadExtrasDialogs />
-      <ProjectConfigReviewDialog />
+      {dialogs}
       {/* Windows only: the window's own minimize, maximize and close (ADR-131). */}
-      <WindowControls />
+      {guard("window-controls", "", <WindowControls />)}
     </div>
   );
 }

@@ -206,7 +206,8 @@
       "folder": "Folder",
       "asked": "Asked",
       "alwaysAllow": "Always allow in this thread"
-    }
+    },
+    "plainForm": "The full form didn’t load. You can still answer here."
   },
   "guest": {
     "requests": "Guest requests",
@@ -323,7 +324,13 @@
       "fileBody": "The file goes back to the state it had before this turn. This cannot be undone from here.",
       "allBody_one": "The file in this scope goes back to its pre-turn state. This cannot be undone from here.",
       "allBody_other": "All {{count, number}} files in this scope go back to their pre-turn state. This cannot be undone from here.",
-      "confirm": "Revert"
+      "confirm": "Revert",
+      "fileDeletes": "This turn created the file, so reverting deletes it.",
+      "allDeletes_one": "{{count, number}} of them was created in this turn and is deleted.",
+      "allDeletes_other": "{{count, number}} of them were created in this turn and are deleted.",
+      "headNote": "Comparing with HEAD changes only the view: Revert still restores each file to how it was before this turn.",
+      "keepsLater": "A file that changed after this list loaded is left alone.",
+      "discardsLater": "That also discards every edit made to these files since then and already in this list, including later turns’ and your own."
     },
     "reverted_one": "Reverted {{count, number}} file.",
     "reverted_other": "Reverted {{count, number}} files.",
@@ -335,7 +342,11 @@
       "binary": "Binary files cannot be reverted from here.",
       "notDeleted": "The daemon did not delete the file.",
       "notWritten": "The daemon did not write the file.",
-      "conflict": "The file changed after the diff loaded. Reload and try again."
+      "conflict": "The file changed after the diff loaded. Reload and try again.",
+      "alreadyGone": "The file is already gone.",
+      "noSnapshot": "rein did not keep this file's state from before the turn, so it was left alone.",
+      "stalePlan": "The computer disconnected or this turn was removed. Reopen Changes and select a turn.",
+      "unknownBase": "rein on that computer is too old to tell whether this turn created the file, so it was left alone. Update rein there to revert it."
     },
     "card": {
       "changed_one": "{{count, number}} file changed",
@@ -358,6 +369,16 @@
       "desktopOnly": "Files and the IDE are on desktop.",
       "tabs": "Changes, preview and subagents",
       "close": "Close changes and subagents"
+    },
+    "cannotRevert": {
+      "update": "Update rein on this computer to revert files from here.",
+      "noCopy": "rein has no copy of this file from before the turn, so Revert can’t undo it. Files a turn created can be reverted only with Labs › Rewind files with Edit from here, in a rein worktree.",
+      "none": "Revert can’t undo these files: rein has no copy of them from before the turn. Modified files rein saw before the turn changed them can be reverted. Files a turn created need Labs › Rewind files with Edit from here, in a rein worktree.",
+      "some_one": "{{count, number}} file can’t be reverted here: rein has no copy of it from before the turn. Its Revert button is off.",
+      "some_other": "{{count, number}} files can’t be reverted here: rein has no copy of them from before the turn. Their Revert buttons are off.",
+      "updateAll": "This computer runs an older rein, so Revert is off. Update rein on this computer to revert files from here.",
+      "updateSome_one": "{{count, number}} more file can’t be reverted until you update rein on this computer.",
+      "updateSome_other": "{{count, number}} more files can’t be reverted until you update rein on this computer."
     }
   },
   "subagents": {

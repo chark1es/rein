@@ -1,0 +1,31 @@
+import { useTranslation } from "react-i18next";
+
+/** What the person wants changed before the plan is approved; optional. */
+export function PlanFeedback({
+  value,
+  onChange,
+  disabled,
+  onKeepPlanning,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  disabled: boolean;
+  onKeepPlanning: () => void;
+}) {
+  const { t } = useTranslation("thread");
+  return (
+    <input
+      className="q-input q-ask-q-in"
+      value={value}
+      disabled={disabled}
+      placeholder={t("approval.planFeedback")}
+      aria-label={t("approval.planFeedback")}
+      onChange={(event) => onChange(event.target.value)}
+      onKeyDown={(event) => {
+        if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+        event.preventDefault();
+        if (!disabled && value.trim()) onKeepPlanning();
+      }}
+    />
+  );
+}

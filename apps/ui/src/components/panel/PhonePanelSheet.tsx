@@ -321,9 +321,10 @@ export function PhonePanelSheet({
   const { t } = useTranslation(["thread", "common"]);
   const threadHostName = useApp((state) => state.hosts[thread.host]?.name ?? thread.host);
   const [tab, setTab] = useState(initialTab);
-  const changes = usePanelChanges(thread);
-  const files = changes.changes?.files ?? [];
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  // The sheet draws one file's diff: only that one is requested.
+  const changes = usePanelChanges(thread, tab === "changes" ? { path: selectedPath } : "none");
+  const files = changes.changes?.files ?? [];
   const activeFile = files.find((file) => file.path === selectedPath) ?? files[0] ?? null;
   const subagents = useSubagentCount(thread.thread_id);
   const { active, finished, total, rows } = useSubagentRows(thread.thread_id);

@@ -210,7 +210,8 @@
       "folder": "Carpeta",
       "asked": "Solicitado",
       "alwaysAllow": "Permitir siempre en este hilo"
-    }
+    },
+    "plainForm": "El formulario completo no se cargó. Aún puedes responder aquí."
   },
   "guest": {
     "requests": "Solicitudes de invitados",
@@ -330,7 +331,14 @@
       "allBody_one": "El archivo de este ámbito vuelve a su estado anterior al turno. No se puede deshacer desde aquí.",
       "allBody_many": "Los {{count, number}} archivos de este ámbito vuelven a su estado anterior al turno. No se puede deshacer desde aquí.",
       "allBody_other": "Los {{count, number}} archivos de este ámbito vuelven a su estado anterior al turno. No se puede deshacer desde aquí.",
-      "confirm": "Revertir"
+      "confirm": "Revertir",
+      "fileDeletes": "Este turno creó el archivo, así que revertirlo lo elimina.",
+      "allDeletes_one": "{{count, number}} de ellos se creó en este turno y se elimina.",
+      "allDeletes_many": "{{count, number}} de ellos se crearon en este turno y se eliminan.",
+      "allDeletes_other": "{{count, number}} de ellos se crearon en este turno y se eliminan.",
+      "headNote": "Comparar con HEAD solo cambia la vista: Revertir sigue devolviendo cada archivo a como estaba antes de este turno.",
+      "keepsLater": "Un archivo que cambió después de cargar esta lista no se toca.",
+      "discardsLater": "Eso también descarta todas las ediciones hechas desde entonces en estos archivos que ya están en esta lista, incluidas las de turnos posteriores y las tuyas."
     },
     "reverted_one": "Se revirtió {{count, number}} archivo.",
     "reverted_many": "Se revirtieron {{count, number}} archivos.",
@@ -343,7 +351,11 @@
       "binary": "Los archivos binarios no se pueden revertir desde aquí.",
       "notDeleted": "El daemon no eliminó el archivo.",
       "notWritten": "El daemon no escribió el archivo.",
-      "conflict": "El archivo cambió después de cargar el diff. Recarga y vuelve a intentarlo."
+      "conflict": "El archivo cambió después de cargar el diff. Recarga y vuelve a intentarlo.",
+      "alreadyGone": "El archivo ya no existe.",
+      "noSnapshot": "rein no guardó el estado de este archivo antes del turno, así que no se tocó.",
+      "stalePlan": "El ordenador se desconectó o se eliminó el turno. Vuelve a abrir Cambios y selecciona un turno.",
+      "unknownBase": "rein en ese ordenador es demasiado antiguo para saber si este turno creó el archivo, así que no se tocó. Actualiza rein allí para revertirlo."
     },
     "card": {
       "changed_one": "{{count, number}} archivo cambiado",
@@ -369,6 +381,18 @@
       "desktopOnly": "Los archivos y el IDE están en el escritorio.",
       "tabs": "Cambios, vista previa y subagentes",
       "close": "Cerrar cambios y subagentes"
+    },
+    "cannotRevert": {
+      "update": "Actualiza rein en este ordenador para revertir archivos desde aquí.",
+      "noCopy": "rein no tiene una copia de este archivo de antes del turno, así que Revertir no puede deshacerlo. Los archivos que creó un turno solo se pueden revertir con Labs › Rebobinar archivos con Editar desde aquí, en un worktree de rein.",
+      "none": "Revertir no puede deshacer estos archivos: rein no tiene una copia de antes del turno. Se pueden revertir los archivos modificados que rein vio antes de que el turno los cambiara. Los archivos que creó un turno necesitan Labs › Rebobinar archivos con Editar desde aquí, en un worktree de rein.",
+      "some_one": "{{count, number}} archivo no se puede revertir aquí: rein no tiene una copia de antes del turno. Su botón Revertir está desactivado.",
+      "some_many": "{{count, number}} archivos no se pueden revertir aquí: rein no tiene una copia de antes del turno. Sus botones Revertir están desactivados.",
+      "some_other": "{{count, number}} archivos no se pueden revertir aquí: rein no tiene una copia de antes del turno. Sus botones Revertir están desactivados.",
+      "updateAll": "Este ordenador usa una versión antigua de rein, así que Revertir está desactivado. Actualiza rein en este ordenador para revertir archivos desde aquí.",
+      "updateSome_one": "{{count, number}} archivo más no se puede revertir hasta que actualices rein en este ordenador.",
+      "updateSome_many": "{{count, number}} archivos más no se pueden revertir hasta que actualices rein en este ordenador.",
+      "updateSome_other": "{{count, number}} archivos más no se pueden revertir hasta que actualices rein en este ordenador."
     }
   },
   "subagents": {

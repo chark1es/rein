@@ -3,6 +3,7 @@ import { Component, type ErrorInfo, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { useIsPhone } from "@/hooks/use-media-query";
+import { noteRenderCrash } from "@/lib/renderHealth";
 import { navigate, retryThread, useApp } from "@/lib/store/appStore";
 
 /**
@@ -125,6 +126,9 @@ export class ThreadErrorBoundary extends Component<Props, State> {
   }
 
   override componentDidCatch(error: Error, info: ErrorInfo): void {
+    // A thread that fails to draw is a broken interface too: the phone must
+    // not confirm a downloaded bundle that shows this screen (ADR-120/222).
+    noteRenderCrash();
     // i18n-ignore-next-line: a developer log, not shown to the person
     console.error("The thread screen failed to draw", error, info.componentStack);
   }
