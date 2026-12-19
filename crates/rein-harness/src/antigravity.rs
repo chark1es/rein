@@ -389,6 +389,8 @@ fn antigravity_policy() -> AcpSessionPolicy {
         // agy 1.5 ends a turn that died mid-way (a network drop, a 502, a
         // quota error) with a plain `end_turn` and no reply.
         empty_reply_failure: Some("Antigravity ended the turn without a reply"),
+        // agy maps only its SDK's quota-exhausted stop reason to `refusal`.
+        refusal_limit: Some(outcome::QUOTA_MESSAGE),
     }
 }
 

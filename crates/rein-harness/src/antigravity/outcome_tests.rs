@@ -92,6 +92,29 @@ fn a_quota_error_is_a_limit_with_the_quota_reset() {
     );
 }
 
+/// A protobuf field tag or control byte can follow the reason directly.
+#[test]
+fn a_quota_reason_followed_by_a_control_byte_is_still_a_quota() {
+    for text in [
+        "reason:QUOTA_EXHAUSTED\u{12}\u{6}domain",
+        "{\"reason\": \"QUOTA_EXHAUSTED\u{1}",
+        "reason:QUOTA_EXHAUSTED",
+    ] {
+        assert!(quota_exhausted(text), "{text:?}");
+        assert_eq!(
+            classify_text(text, false),
+            LoggedOutcome::Limited {
+                message: QUOTA_MESSAGE.into(),
+                reset_at: None,
+            },
+            "{text:?}"
+        );
+    }
+    // A longer word is another reason.
+    assert!(!quota_exhausted("reason:QUOTA_EXHAUSTED_SOON"));
+    assert!(!quota_exhausted("reason:QUOTA_EXHAUSTEDX"));
+}
+
 #[test]
 fn a_quota_error_in_agy_15_wording_reads_resets_in() {
     let mut bytes = vec![0x12, 0x6e];
@@ -438,10 +461,126 @@ impl Profile {
         }
         connection.close().await.expect("close");
     }
+
+    /// Sets the last step's `step_format`.
+    async fn set_last_format(&self, session_id: &str, format: i64) {
+        let options = SqliteConnectOptions::from_str("sqlite:")
+            .expect("options")
+            .filename(self.file(session_id));
+        let mut connection = options.connect().await.expect("open");
+        sqlx::query("UPDATE steps SET step_format = ? WHERE idx = (SELECT max(idx) FROM steps)")
+            .bind(format)
+            .execute(&mut connection)
+            .await
+            .expect("update");
+        connection.close().await.expect("close");
+    }
 }
 
 fn step(kind: i64, payload: &[u8]) -> (i64, i64, Vec<u8>) {
     (kind, DONE_STATUS, payload.to_vec())
+}
+
+/// One length-delimited protobuf field.
+fn proto(field: u64, value: &[u8]) -> Vec<u8> {
+    fn varint(mut value: u64, out: &mut Vec<u8>) {
+        while value >= 0x80 {
+            out.push((value as u8) | 0x80);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+    let mut out = Vec::new();
+    varint((field << 3) | 2, &mut out);
+    varint(value.len() as u64, &mut out);
+    out.extend_from_slice(value);
+    out
+}
+
+/// A done reply step as agy writes it: `CortexStep.planner_response` holding
+/// the reply text and, when given, tool calls still to run.
+fn planner_payload(text: &[u8], tool_calls: &[&[u8]]) -> Vec<u8> {
+    let mut planner = proto(1, text);
+    for call in tool_calls {
+        planner.extend(proto(PLANNER_TOOL_CALLS_FIELD, call));
+    }
+    // A varint field before it, as agy writes the step type.
+    let mut payload = vec![0x08, 0x0f];
+    payload.extend(proto(STEP_PLANNER_RESPONSE_FIELD, &planner));
+    payload
+}
+
+fn reply(text: &[u8]) -> (i64, i64, Vec<u8>) {
+    step(PLANNER_RESPONSE_STEP, &planner_payload(text, &[]))
+}
+
+#[test]
+fn planner_payloads_decode_and_report_tool_calls() {
+    assert_eq!(
+        planner_has_tool_calls(&planner_payload(b"Done.", &[])),
+        Some(false)
+    );
+    assert_eq!(
+        planner_has_tool_calls(&planner_payload(
+            b"Let me look.",
+            &[&proto(2, b"read_file")]
+        )),
+        Some(true)
+    );
+    // Not a protobuf, a truncated field, or a step without a reply.
+    assert_eq!(planner_has_tool_calls(b"FIXTURE_OK"), None);
+    let mut truncated = planner_payload(b"Done.", &[]);
+    truncated.pop();
+    assert_eq!(planner_has_tool_calls(&truncated), None);
+    assert_eq!(planner_has_tool_calls(&proto(1, b"x")), None);
+}
+
+/// t3code's `plannerFinal`: a done reply ends the turn only when it is in the
+/// protobuf format and asks for no tool; anything else vouches for nothing.
+#[tokio::test]
+async fn only_a_final_reply_vouches_for_the_turn() {
+    let profile = Profile::new();
+    let id = "s-final";
+    let log = profile.log(id);
+    let cases: [(&str, (i64, i64, Vec<u8>), Option<i64>, LoggedOutcome); 4] = [
+        (
+            "a final reply",
+            reply(b"Done."),
+            None,
+            LoggedOutcome::Answered,
+        ),
+        (
+            "a reply with tool calls",
+            step(
+                PLANNER_RESPONSE_STEP,
+                &planner_payload(b"Let me look.", &[&proto(2, b"read_file")]),
+            ),
+            None,
+            LoggedOutcome::Unknown,
+        ),
+        (
+            "an undecodable reply",
+            step(PLANNER_RESPONSE_STEP, b"FIXTURE_OK"),
+            None,
+            LoggedOutcome::Unknown,
+        ),
+        (
+            "another step format",
+            reply(b"Done."),
+            Some(1),
+            LoggedOutcome::Unknown,
+        ),
+    ];
+    for (name, reply_step, format, expected) in cases {
+        let mark = log.mark().await.expect("a mark");
+        profile
+            .append(id, &[step(USER_INPUT, b"x"), reply_step])
+            .await;
+        if let Some(format) = format {
+            profile.set_last_format(id, format).await;
+        }
+        assert_eq!(log.outcome(mark).await, expected, "{name}");
+    }
 }
 
 #[tokio::test]
@@ -456,10 +595,7 @@ async fn a_turn_ending_in_an_error_step_reports_it_and_older_errors_do_not() {
     profile
         .append(
             id,
-            &[
-                step(USER_INPUT, b"Run the fixture."),
-                step(15, b"FIXTURE_OK"),
-            ],
+            &[step(USER_INPUT, b"Run the fixture."), reply(b"FIXTURE_OK")],
         )
         .await;
     assert_eq!(log.outcome(mark).await, LoggedOutcome::Answered);
@@ -476,7 +612,7 @@ async fn a_turn_ending_in_an_error_step_reports_it_and_older_errors_do_not() {
             id,
             &[
                 step(USER_INPUT, b"Again."),
-                step(15, b"Partial"),
+                reply(b"Partial"),
                 step(TOOL, b"tool"),
                 step(ERROR_STEP, &bad_gateway),
             ],
@@ -498,7 +634,7 @@ async fn a_turn_ending_in_an_error_step_reports_it_and_older_errors_do_not() {
             id,
             &[
                 step(USER_INPUT, b"Once more."),
-                step(15, b"Done."),
+                reply(b"Done."),
                 (TOOL, 6, b"tool".to_vec()),
             ],
         )
@@ -526,7 +662,7 @@ async fn a_404_counts_as_transient_only_once_the_model_answered_this_turn() {
     );
     // An earlier turn's reply does not count for this one.
     profile
-        .append(id, &[step(USER_INPUT, b"hi"), step(15, b"hello")])
+        .append(id, &[step(USER_INPUT, b"hi"), reply(b"hello")])
         .await;
     let mark = log.mark().await.expect("a mark");
     profile
@@ -545,7 +681,7 @@ async fn a_404_counts_as_transient_only_once_the_model_answered_this_turn() {
             id,
             &[
                 step(USER_INPUT, b"x"),
-                step(15, b"working"),
+                reply(b"working"),
                 step(ERROR_STEP, &not_found),
             ],
         )
@@ -625,6 +761,7 @@ mod live {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use async_trait::async_trait;
     use futures::stream::StreamExt;
     use rein_protocol::{AgentState, TurnStatus};
     use serde_json::json;
@@ -645,6 +782,20 @@ mod live {
         frames: Vec<String>,
         steps: Vec<(i64, i64, Vec<u8>)>,
     ) -> (Vec<HarnessEvent>, AgentState) {
+        let (events, state, _) = run_turn(profile, None, frames, steps, "end_turn").await;
+        (events, state)
+    }
+
+    /// A turn the fake agy ends with `stop_reason`, after writing `steps` to
+    /// `profile`'s log. `log` replaces the profile's log reader. Also returns
+    /// how long the turn took from the send to its completion.
+    async fn run_turn(
+        profile: Option<Arc<Profile>>,
+        log: Option<Arc<dyn TurnOutcomeLog>>,
+        frames: Vec<String>,
+        steps: Vec<(i64, i64, Vec<u8>)>,
+        stop_reason: &'static str,
+    ) -> (Vec<HarnessEvent>, AgentState, Duration) {
         let workspace = tempfile::tempdir().expect("tempdir");
         let (client, mut reader, mut writer) = acp_pair(workspace.path());
         let agent_profile = profile.clone();
@@ -661,7 +812,7 @@ mod live {
             }
             send_frame(
                 &mut writer,
-                json!({"jsonrpc": "2.0", "id": prompt["id"], "result": {"stopReason": "end_turn"}}),
+                json!({"jsonrpc": "2.0", "id": prompt["id"], "result": {"stopReason": stop_reason}}),
             )
             .await;
             let mut rest = String::new();
@@ -676,21 +827,23 @@ mod live {
         .await
         .expect("start session");
         assert_eq!(started.session_id(), SESSION);
-        let log = match &profile {
-            Some(profile) => profile.log(SESSION),
+        let log: Arc<dyn TurnOutcomeLog> = match (log, &profile) {
+            (Some(log), _) => log,
+            (None, Some(profile)) => Arc::new(profile.log(SESSION)),
             // A profile with no conversations folder: the log cannot be read.
-            None => {
+            (None, None) => {
                 let mut env = BTreeMap::new();
                 env.insert(
                     ENV_APP_DATA_DIR.to_owned(),
                     workspace.path().join("missing").display().to_string(),
                 );
-                ConversationLog::locate(&env, None, SESSION).expect("a log")
+                Arc::new(ConversationLog::locate(&env, None, SESSION).expect("a log"))
             }
         };
-        started.watch_turn_outcome(Arc::new(log));
+        started.watch_turn_outcome(log);
         let mut session = started.into_session();
         let mut events = session.events();
+        let sent = std::time::Instant::now();
         session
             .send(UserInput {
                 text: "fix the bug".into(),
@@ -711,13 +864,220 @@ mod live {
         })
         .await
         .expect("the turn completes");
+        let took = sent.elapsed();
         let state = session.agent_state();
         if status_of(&seen) == TurnStatus::Failed {
             assert!(session.last_turn().is_some_and(|turn| turn.is_error));
         }
         let _ = session.shutdown().await;
         agent.abort();
-        (seen, state)
+        (seen, state, took)
+    }
+
+    fn limit_of(events: &[HarnessEvent]) -> Option<(Option<DateTime<Utc>>, bool)> {
+        events.iter().find_map(|event| match event {
+            HarnessEvent::LimitHit {
+                reset_at,
+                auto_resume,
+            } => Some((*reset_at, *auto_resume)),
+            _ => None,
+        })
+    }
+
+    /// A turn log that counts its reads and can hang either one.
+    #[derive(Default)]
+    struct FakeLog {
+        marks: std::sync::atomic::AtomicUsize,
+        outcomes: std::sync::atomic::AtomicUsize,
+        hang_mark: bool,
+        hang_outcome: bool,
+    }
+
+    #[async_trait]
+    impl TurnOutcomeLog for FakeLog {
+        async fn mark(&self) -> Option<i64> {
+            self.marks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.hang_mark {
+                std::future::pending::<()>().await;
+            }
+            Some(-1)
+        }
+
+        async fn outcome(&self, _mark: i64) -> LoggedOutcome {
+            self.outcomes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.hang_outcome {
+                std::future::pending::<()>().await;
+            }
+            // Loud enough that a read the turn should have skipped shows.
+            LoggedOutcome::Failed {
+                message: "the log was read".into(),
+                retryable: false,
+                history_rejected: false,
+            }
+        }
+    }
+
+    impl FakeLog {
+        fn reads(&self) -> (usize, usize) {
+            (
+                self.marks.load(std::sync::atomic::Ordering::SeqCst),
+                self.outcomes.load(std::sync::atomic::Ordering::SeqCst),
+            )
+        }
+    }
+
+    /// agy reports a quota hit it classified itself as `refusal`. The logged
+    /// quota error gives the reset, so the turn pauses and resumes on its own.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_quota_refusal_with_a_logged_quota_error_is_a_limit_with_its_reset() {
+        let profile = Arc::new(Profile::new());
+        let before = Utc::now();
+        let error = error_payload(
+            "Error 429, Message: Quota exhausted., Status: RESOURCE_EXHAUSTED, Details: \
+             [map[@type:type.googleapis.com/google.rpc.ErrorInfo domain:googleapis.com \
+             metadata:map[quotaResetDelay:3600s] reason:QUOTA_EXHAUSTED]]",
+        );
+        let (events, state, _) = run_turn(
+            Some(profile),
+            None,
+            Vec::new(),
+            vec![step(USER_INPUT, b"fix the bug"), step(ERROR_STEP, &error)],
+            "refusal",
+        )
+        .await;
+        let (reset_at, auto_resume) =
+            limit_of(&events).unwrap_or_else(|| panic!("no limit in {events:?}"));
+        let reset_at = reset_at.expect("a reset time");
+        assert!(auto_resume);
+        assert!(
+            reset_at >= before + chrono::Duration::minutes(59)
+                && reset_at <= Utc::now() + chrono::Duration::minutes(61),
+            "{reset_at}"
+        );
+        assert!(errors_of(&events).is_empty(), "{events:?}");
+        assert_eq!(status_of(&events), TurnStatus::Completed, "{events:?}");
+        assert_eq!(state, AgentState::RateLimited);
+    }
+
+    /// A bare `refusal` is still agy's quota stop: a limit without a reset,
+    /// whether the log has nothing for the turn or cannot be read.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_bare_quota_refusal_is_a_limit_without_a_reset() {
+        for profile in [Some(Arc::new(Profile::new())), None] {
+            let readable = profile.is_some();
+            let (events, state, _) = run_turn(
+                profile,
+                None,
+                Vec::new(),
+                vec![step(USER_INPUT, b"fix the bug")],
+                "refusal",
+            )
+            .await;
+            assert_eq!(limit_of(&events), Some((None, false)), "{events:?}");
+            assert!(
+                errors_of(&events).is_empty(),
+                "readable {readable}: {events:?}"
+            );
+            assert_eq!(status_of(&events), TurnStatus::Completed, "{events:?}");
+            assert_eq!(state, AgentState::RateLimited);
+        }
+    }
+
+    /// A logged failure says more than the bare `refusal`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refusal_with_a_logged_failure_reports_the_failure() {
+        let profile = Arc::new(Profile::new());
+        let (events, _, _) = run_turn(
+            Some(profile),
+            None,
+            Vec::new(),
+            vec![
+                step(USER_INPUT, b"fix the bug"),
+                step(ERROR_STEP, &bad_gateway()),
+            ],
+            "refusal",
+        )
+        .await;
+        assert_eq!(limit_of(&events), None, "{events:?}");
+        assert_eq!(status_of(&events), TurnStatus::Failed, "{events:?}");
+        assert_eq!(
+            errors_of(&events),
+            vec![(
+                "Antigravity stopped the turn: Bad Gateway: Failed to connect to backend API"
+                    .to_owned(),
+                true
+            )]
+        );
+    }
+
+    /// The log is read only for an uninterrupted `end_turn` or `refusal`: a
+    /// cancelled turn and any other stop keep the agent's own report.
+    #[tokio::test(flavor = "current_thread")]
+    async fn interrupted_and_other_stops_skip_the_log() {
+        for (stop, expected) in [
+            ("cancelled", TurnStatus::Interrupted),
+            ("max_tokens", TurnStatus::TokenLimit),
+            ("max_turn_requests", TurnStatus::TurnLimit),
+        ] {
+            let log = Arc::new(FakeLog::default());
+            let (events, _, _) = run_turn(
+                None,
+                Some(log.clone()),
+                vec![chunk("Partial")],
+                Vec::new(),
+                stop,
+            )
+            .await;
+            assert_eq!(status_of(&events), expected, "{stop}: {events:?}");
+            assert_eq!(log.reads(), (1, 0), "{stop}: the outcome was read");
+            assert!(
+                !errors_of(&events)
+                    .iter()
+                    .any(|(message, _)| message == "the log was read"),
+                "{stop}: {events:?}"
+            );
+        }
+    }
+
+    /// A log read that never finishes settles as Unknown within about a
+    /// second, so ADR-199's empty-reply fallback still names the turn.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_log_that_never_answers_settles_as_unknown_within_its_budget() {
+        let log = Arc::new(FakeLog {
+            hang_outcome: true,
+            ..FakeLog::default()
+        });
+        let (events, _, took) =
+            run_turn(None, Some(log.clone()), Vec::new(), Vec::new(), "end_turn").await;
+        assert_eq!(log.reads(), (1, 1));
+        assert!(took >= Duration::from_millis(900), "{took:?}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        assert_eq!(status_of(&events), TurnStatus::Failed, "{events:?}");
+        assert_eq!(
+            errors_of(&events),
+            vec![(
+                "Antigravity ended the turn without a reply".to_owned(),
+                true
+            )]
+        );
+
+        // A mark that never finishes skips the check after its 250 ms budget.
+        let log = Arc::new(FakeLog {
+            hang_mark: true,
+            ..FakeLog::default()
+        });
+        let (events, _, took) = run_turn(
+            None,
+            Some(log.clone()),
+            vec![chunk("Fixed.")],
+            Vec::new(),
+            "end_turn",
+        )
+        .await;
+        assert_eq!(log.reads(), (1, 0));
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        assert_eq!(status_of(&events), TurnStatus::Completed, "{events:?}");
     }
 
     fn bad_gateway() -> Vec<u8> {
@@ -738,7 +1098,7 @@ mod live {
             vec![chunk("Let me look at")],
             vec![
                 step(USER_INPUT, b"fix the bug"),
-                step(15, b"Let me look at"),
+                reply(b"Let me look at"),
                 step(ERROR_STEP, &bad_gateway()),
             ],
         )
@@ -864,10 +1224,7 @@ mod live {
         let (events, state) = run_logged_turn(
             Some(profile),
             Vec::new(),
-            vec![
-                step(USER_INPUT, b"fix the bug"),
-                step(15, b"(thinking only)"),
-            ],
+            vec![step(USER_INPUT, b"fix the bug"), reply(b"(thinking only)")],
         )
         .await;
         assert_eq!(status_of(&events), TurnStatus::Completed, "{events:?}");
@@ -882,7 +1239,7 @@ mod live {
         let (events, _) = run_logged_turn(
             Some(profile),
             vec![chunk("Fixed.")],
-            vec![step(USER_INPUT, b"fix the bug"), step(15, b"Fixed.")],
+            vec![step(USER_INPUT, b"fix the bug"), reply(b"Fixed.")],
         )
         .await;
         assert_eq!(status_of(&events), TurnStatus::Completed, "{events:?}");

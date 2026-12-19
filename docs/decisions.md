@@ -15322,8 +15322,12 @@ every failure read as the same "ended the turn without a reply".
    the log stands before a prompt) and `outcome(mark)` (what the steps after it say:
    `Unknown`, `Answered`, `Limited { reset_at }` or `Failed { retryable, history_rejected }`). The
    session takes the mark before `session/prompt` (250 ms budget) and, only for an uninterrupted
-   `end_turn`, reads the outcome before it settles the turn (1 s budget). A timeout is `Unknown`.
-   Only the Antigravity adapter installs one; other ACP agents are unchanged.
+   `end_turn` or `refusal`, reads the outcome before it settles the turn (1 s budget). A timeout is
+   `Unknown`. Only the Antigravity adapter installs one; other ACP agents are unchanged.
+   agy maps only its SDK's quota-exhausted stop reason to `refusal`, so Antigravity's policy
+   (`refusal_limit`) makes a `refusal` a quota limit: a logged limit or failure for the turn wins,
+   otherwise it is a limit with no reset time, settled like an `end_turn` that hit a limit
+   (`Completed` plus `LimitHit`, `RateLimited`), not `Failed`.
 2. **agy's log.** `<app-data-dir>/conversations/<sessionId>.db`, with `--gemini-dir` defaulting to
    `~/.gemini` and `--app-data-dir` to `antigravity-cli` under it, as rein launches agy (a session
    `HOME`/`USERPROFILE` override counts). The session id must be a plain file name, and the file is
@@ -15332,9 +15336,11 @@ every failure read as the same "ended the turn without a reply".
    `immutable`, since agy is writing it.
 3. **The last reply or error step decides.** Of the steps after the mark, the last one of type 15
    (planner response) or 17 (error message) is read; bookkeeping and tool steps agy 1.6 writes after
-   a reply are skipped. A finished (status 3) reply is `Answered`; an error step is classified from
+   a reply are skipped. A finished (status 3) reply in the protobuf format (`step_format` 0) whose
+   `planner_response` asks for no tool call is `Answered` (t3code's `plannerFinal`); a reply that
+   still asks for a tool, or that cannot be decoded, is `Unknown`. An error step is classified from
    its payload and `error_details`, the first 16 KiB each:
-   quota (`reason: QUOTA_EXHAUSTED`) → limit with the quota's reset timestamp, else its reset delay,
+   quota (`reason: QUOTA_EXHAUSTED`, ended by any non-word character) → limit with the quota's reset timestamp, else its reset delay,
    a retry delay or "Resets in"; a rejected thinking signature → retryable failure plus
    `NativeHistoryRejected`; Google's 403 `VALIDATION_REQUIRED` body → non-retryable "verify your
    Google account"; `Error NNN, Message: …, Status: …` or agy 1.5's `STATUS (code NNN): …` → 429 or

@@ -197,8 +197,12 @@ transport, login behaviour and usage-limit parsing; a generic agent gets none of
   - a Google account that needs verifying asks you to run agy on that computer to verify it;
   - any other error step fails the turn with a retryable "Antigravity stopped this turn because of
     an error";
-  - a finished reply step means the model answered, so a turn whose reply never reached the stream
-    completes instead of failing as empty.
+  - a finished reply step that asks for no more tools means the model answered, so a turn whose
+    reply never reached the stream completes instead of failing as empty.
+
+  agy reports a quota hit it recognised itself as the stop reason `refusal`. rein treats that as a
+  usage limit too: with the reset time when the log has the quota error, otherwise as a limit with
+  no reset time (a logged failure wins).
 
   If the log is missing, locked, a link, or not in a shape rein knows, the turn is reported exactly
   as agy said, and the empty-reply rule above still applies.

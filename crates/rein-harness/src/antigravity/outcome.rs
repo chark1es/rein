@@ -7,9 +7,10 @@
 //! `<app-data-dir>/conversations/<sessionId>.db`.
 //!
 //! The adapter notes the log's last step index before each prompt and, after
-//! a completed `end_turn`, reads the steps that prompt added. The last reply
-//! or error step decides: an error step is classified into a usage limit or a
-//! failure, a finished reply means the model answered. Everything here is
+//! a completed `end_turn` or a quota `refusal`, reads the steps that prompt
+//! added. The last reply or error step decides: an error step is classified
+//! into a usage limit or a failure, a finished reply that asks for no tool
+//! means the model answered. Everything here is
 //! read-only and fails open: a missing, locked, linked or unfamiliar log leaves
 //! the turn as agy reported it, and the empty-reply fallback (ADR-199) still
 //! applies.
@@ -41,12 +42,19 @@ const ERROR_STEP: i64 = 17;
 const DONE_STATUS: i64 = 3;
 /// The harness error leads the payload; a Go stack trace follows it.
 const MAX_ERROR_BYTES: i64 = 16 * 1024;
+/// The largest reply step checked for tool calls (t3code's per-step cap).
+const MAX_PLANNER_BYTES: i64 = 1024 * 1024;
+/// `CortexStep.planner_response` in agy's trajectory protos.
+const STEP_PLANNER_RESPONSE_FIELD: u64 = 20;
+/// `PlannerResponse.tool_calls`.
+const PLANNER_TOOL_CALLS_FIELD: u64 = 7;
 /// How long a read waits for agy's own write lock.
 const BUSY_TIMEOUT: Duration = Duration::from_millis(100);
 /// The longest provider message a failure row repeats.
 const MAX_MESSAGE_CHARS: usize = 300;
 
-const QUOTA_MESSAGE: &str = "You have reached your Antigravity quota for this period.";
+/// A quota limit, also what agy's bare `refusal` stop reason means.
+pub(crate) const QUOTA_MESSAGE: &str = "You have reached your Antigravity quota for this period.";
 const HISTORY_REJECTED_MESSAGE: &str = "Antigravity's saved conversation can no longer be sent to \
      the model. The next message starts a fresh Antigravity session with this thread's context.";
 const VERIFICATION_MESSAGE: &str = "Antigravity needs you to verify your Google account. Run agy \
@@ -244,7 +252,9 @@ async fn read_steps<T>(
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LastStep {
     kind: i64,
-    status: Option<i64>,
+    /// A reply step that finished the turn: done, in the protobuf format and
+    /// with no tool call still to run (t3code's `plannerFinal`).
+    final_reply: bool,
     /// The error payload and details, lossily decoded.
     text: String,
     /// A reply step was written this turn.
@@ -279,7 +289,7 @@ async fn last_step_after(
         "NULL"
     };
     let sql = format!(
-        "SELECT step_type, {status}, {payload}, {details} FROM steps \
+        "SELECT idx, step_type, {status}, {payload}, {details} FROM steps \
          WHERE idx > ?2 AND step_type IN (?3, ?4) ORDER BY idx DESC LIMIT 1"
     );
     let Some(row) = sqlx::query(&sql)
@@ -292,11 +302,12 @@ async fn last_step_after(
     else {
         return Ok(None);
     };
-    let kind: i64 = row.try_get(0)?;
-    let status: Option<i64> = row.try_get(1)?;
+    let idx: i64 = row.try_get(0)?;
+    let kind: i64 = row.try_get(1)?;
+    let status: Option<i64> = row.try_get(2)?;
     let blob = |index: usize| -> Option<Vec<u8>> { row.try_get::<Option<Vec<u8>>, _>(index).ok()? };
     let mut text = String::new();
-    for part in [blob(2), blob(3)].into_iter().flatten() {
+    for part in [blob(3), blob(4)].into_iter().flatten() {
         if !text.is_empty() {
             text.push('\n');
         }
@@ -309,19 +320,97 @@ async fn last_step_after(
             .fetch_optional(&mut *connection)
             .await?
             .is_some();
+    // A reply still being written (or cancelled) vouches for nothing.
+    let mut final_reply =
+        kind == PLANNER_RESPONSE_STEP && status.is_none_or(|status| status == DONE_STATUS);
+    // A done reply that still asks for a tool expects the tool to run, not the
+    // turn to end; one this reader cannot decode is no proof either.
+    if final_reply && has("step_format") {
+        let full = if has("step_payload") {
+            "CASE WHEN length(step_payload) <= ?2 THEN step_payload END"
+        } else {
+            "NULL"
+        };
+        let row = sqlx::query(&format!(
+            "SELECT step_format, {full} FROM steps WHERE idx = ?1"
+        ))
+        .bind(idx)
+        .bind(MAX_PLANNER_BYTES)
+        .fetch_optional(&mut *connection)
+        .await?;
+        final_reply = row.is_some_and(|row| {
+            let format: Option<i64> = row.try_get(0).ok().flatten();
+            let payload: Option<Vec<u8>> = row.try_get(1).ok().flatten();
+            format == Some(0)
+                && payload.is_some_and(|payload| planner_has_tool_calls(&payload) == Some(false))
+        });
+    }
     Ok(Some(LastStep {
         kind,
-        status,
+        final_reply,
         text,
         reached_model,
     }))
 }
 
+/// The length-delimited fields of a protobuf message, or `None` when it is
+/// not one (t3code `protoFields`).
+fn proto_fields(bytes: &[u8]) -> Option<Vec<(u64, &[u8])>> {
+    fn varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
+        let mut value = 0u64;
+        for shift in (0..64).step_by(7) {
+            let byte = *bytes.get(*at)?;
+            *at += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte < 0x80 {
+                return Some(value);
+            }
+        }
+        None
+    }
+    let mut fields = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let key = varint(bytes, &mut at)?;
+        let skip = match key & 7 {
+            0 => {
+                varint(bytes, &mut at)?;
+                0
+            }
+            1 => 8,
+            5 => 4,
+            2 => {
+                let length = usize::try_from(varint(bytes, &mut at)?).ok()?;
+                let end = at.checked_add(length).filter(|end| *end <= bytes.len())?;
+                fields.push((key >> 3, &bytes[at..end]));
+                at = end;
+                0
+            }
+            _ => return None,
+        };
+        at = at.checked_add(skip).filter(|end| *end <= bytes.len())?;
+    }
+    Some(fields)
+}
+
+/// Whether a reply step's payload asks for tool calls, or `None` when it
+/// cannot be read (t3code `antigravityPlannerStepHasToolCalls`).
+fn planner_has_tool_calls(payload: &[u8]) -> Option<bool> {
+    let planner = proto_fields(payload)?
+        .into_iter()
+        .find(|(field, _)| *field == STEP_PLANNER_RESPONSE_FIELD)?
+        .1;
+    Some(
+        proto_fields(planner)?
+            .iter()
+            .any(|(field, _)| *field == PLANNER_TOOL_CALLS_FIELD),
+    )
+}
+
 /// What a turn's last reply or error step means.
 fn classify(step: &LastStep, now: DateTime<Utc>) -> LoggedOutcome {
     if step.kind == PLANNER_RESPONSE_STEP {
-        // A reply still being written (or cancelled) vouches for nothing.
-        return if step.status.is_none_or(|status| status == DONE_STATUS) {
+        return if step.final_reply {
             LoggedOutcome::Answered
         } else {
             LoggedOutcome::Unknown
@@ -525,11 +614,16 @@ fn keyed_value<'t>(text: &'t str, key: &str) -> Option<&'t str> {
     None
 }
 
-/// `reason:QUOTA_EXHAUSTED` or `"reason": "QUOTA_EXHAUSTED"`.
+/// `reason:QUOTA_EXHAUSTED` or `"reason": "QUOTA_EXHAUSTED"`. A protobuf
+/// field tag or control byte can follow the value directly, so any non-word
+/// character ends it.
 fn quota_exhausted(text: &str) -> bool {
     let mut rest = text;
     while let Some(value) = keyed_value(rest, "reason") {
-        if value == "QUOTA_EXHAUSTED" {
+        if value
+            .strip_prefix("QUOTA_EXHAUSTED")
+            .is_some_and(|tail| !tail.starts_with(is_word))
+        {
             return true;
         }
         let consumed = value.as_ptr() as usize - rest.as_ptr() as usize + value.len();

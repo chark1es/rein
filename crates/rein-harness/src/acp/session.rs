@@ -77,7 +77,8 @@ pub(crate) trait TurnOutcomeLog: Send + Sync {
     async fn outcome(&self, mark: i64) -> LoggedOutcome;
 }
 
-/// What an agent's own turn log says about a turn it ended with `end_turn`.
+/// What an agent's own turn log says about a turn it ended with `end_turn`
+/// (or a `refusal` the adapter reads as a usage limit).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LoggedOutcome {
     /// The log could not be read, or says nothing about this turn.
@@ -159,6 +160,13 @@ pub(crate) struct AcpSessionPolicy {
     /// far more often than a real empty answer, so it is reported as a
     /// retryable failure instead of a silent "completed".
     pub empty_reply_failure: Option<&'static str>,
+    /// The usage limit a `refusal` stop reason means, or `None` to report it
+    /// as a failed turn.
+    ///
+    /// Antigravity maps only its SDK's quota-exhausted stop reason to
+    /// `refusal`, so the turn is a quota limit. A logged limit or failure for
+    /// the turn says more and wins (ADR-213).
+    pub refusal_limit: Option<&'static str>,
 }
 
 impl AcpSessionPolicy {
@@ -1093,10 +1101,17 @@ impl HarnessSession for AcpSession {
                     usage.merge(&previous);
                     let turn_text = lock(&shared).turn_text.clone();
                     let mut limit = policy.limit(&turn_text);
-                    // A completed `end_turn` can hide a turn that died upstream;
-                    // the agent's own log says (ADR-213).
+                    // A `refusal` the adapter reads as a usage limit (ADR-213).
+                    let refusal_limit = policy
+                        .refusal_limit
+                        .filter(|_| !interrupted && prompt.stop_reason == "refusal");
+                    // A completed `end_turn` can hide a turn that died upstream,
+                    // and a quota `refusal` carries no reset time; the agent's
+                    // own log says (ADR-213).
                     let logged = match outcome_log {
-                        Some((log, mark)) if !interrupted && prompt.completed() => {
+                        Some((log, mark))
+                            if !interrupted && (prompt.completed() || refusal_limit.is_some()) =>
+                        {
                             tokio::time::timeout(OUTCOME_READ_TIMEOUT, log.outcome(mark))
                                 .await
                                 .unwrap_or(LoggedOutcome::Unknown)
@@ -1106,7 +1121,10 @@ impl HarnessSession for AcpSession {
                     let mut logged_failure = None;
                     match logged {
                         LoggedOutcome::Unknown => {}
-                        LoggedOutcome::Answered => lock(&shared).log_answered = true,
+                        LoggedOutcome::Answered if prompt.completed() => {
+                            lock(&shared).log_answered = true;
+                        }
+                        LoggedOutcome::Answered => {}
                         LoggedOutcome::Limited { message, reset_at } => {
                             if limit.is_none() {
                                 limit = Some(LimitSignal { reset_at, message });
@@ -1118,12 +1136,25 @@ impl HarnessSession for AcpSession {
                             history_rejected,
                         } => logged_failure = Some((message, retryable, history_rejected)),
                     }
+                    // A bare quota `refusal` is the limit even when the log has
+                    // nothing to add.
+                    if let Some(message) = refusal_limit
+                        && limit.is_none()
+                        && logged_failure.is_none()
+                    {
+                        limit = Some(LimitSignal {
+                            reset_at: None,
+                            message: message.to_owned(),
+                        });
+                    }
                     let status = if interrupted {
                         TurnStatus::Interrupted
-                    } else if prompt.completed() && logged_failure.is_none() {
-                        TurnStatus::Completed
-                    } else if prompt.completed() {
+                    } else if logged_failure.is_some() {
                         TurnStatus::Failed
+                    } else if prompt.completed() || (refusal_limit.is_some() && limit.is_some()) {
+                        // A quota `refusal` settles like an `end_turn` that hit
+                        // a limit: the limit, not a failure, explains it.
+                        TurnStatus::Completed
                     } else if prompt.token_limited() {
                         TurnStatus::TokenLimit
                     } else if prompt.turn_limited() {
@@ -2487,6 +2518,7 @@ mod tests {
             fresh_without_load: true,
             config_options_first: false,
             empty_reply_failure: None,
+            refusal_limit: None,
         }
     }
 
