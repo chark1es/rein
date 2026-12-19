@@ -240,6 +240,82 @@ describe("formatBytes", () => {
   });
 });
 
+describe("an upload holds off an automatic interface switch (WP39)", () => {
+  /** A daemon that acks every chunk at once, then answers commit with `commit`. */
+  function fakeDaemon(commit: () => Promise<unknown>) {
+    const listeners = new Set<(data: ArrayBuffer) => void>();
+    let releaseBegin!: () => void;
+    const begun = new Promise<void>((resolve) => {
+      releaseBegin = resolve;
+    });
+    const client = {
+      onBinary: (listener: (data: ArrayBuffer) => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      sendBinary: (frame: Uint8Array) => {
+        // An ack is the chunk's header with the Ack kind (5) and no payload.
+        const ack = new Uint8Array(16);
+        ack.set(frame.subarray(0, 16));
+        ack[3] = 5;
+        queueMicrotask(() => {
+          for (const listener of listeners) listener(ack.buffer);
+        });
+      },
+      request: vi.fn(async (request: { type: string }) => {
+        if (request.type === "begin_upload") {
+          await begun;
+          return {
+            type: "upload_started",
+            upload: { upload_id: "up_1", stream_id: 7, chunk_size: 65_536 },
+          };
+        }
+        if (request.type === "commit_upload") return commit();
+        throw new Error(`unexpected ${request.type}`);
+      }),
+    } as unknown as ConstructorParameters<typeof AttachmentUploader>[0];
+    return { client, releaseBegin };
+  }
+
+  async function freshModules() {
+    vi.resetModules();
+    const { AttachmentUploader: Uploader } = await import("./upload");
+    const safeApply = await import("@/lib/platform/otaSafeApply");
+    return { Uploader, isBusy: safeApply.isBusy };
+  }
+
+  it("is busy while it runs and lets go once it commits", async () => {
+    const { Uploader, isBusy } = await freshModules();
+    const { client, releaseBegin } = fakeDaemon(async () => ({
+      type: "upload_committed",
+      blob: blob({ name: "note.txt", size: 5 }),
+    }));
+    const uploader = new Uploader(client, new File(["hello"], "note.txt"));
+    expect(isBusy()).toBe(false);
+    const run = uploader.start();
+    await vi.waitFor(() => expect(client.request).toHaveBeenCalled());
+    expect(isBusy()).toBe(true);
+    releaseBegin();
+    expect((await run)?.name).toBe("note.txt");
+    expect(isBusy()).toBe(false);
+  });
+
+  it("lets go when it fails too", async () => {
+    const { Uploader, isBusy } = await freshModules();
+    const { client, releaseBegin } = fakeDaemon(async () => {
+      throw new Error("disk full");
+    });
+    const uploader = new Uploader(client, new File(["hello"], "note.txt"));
+    const run = uploader.start();
+    await vi.waitFor(() => expect(client.request).toHaveBeenCalled());
+    expect(isBusy()).toBe(true);
+    releaseBegin();
+    expect(await run).toBeNull();
+    expect(uploader.getSnapshot().phase).toBe("failed");
+    expect(isBusy()).toBe(false);
+  });
+});
+
 afterEach(async () => {
   await setLocalePreference("en");
 });

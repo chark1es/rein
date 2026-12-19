@@ -7934,6 +7934,19 @@ the four gestures are a few hundred lines of tested geometry.
 
 **Status:** Accepted (2026-12-08). Details and the runbook: [`docs/mobile-ota.md`](mobile-ota.md).
 
+**Amended 2026-12-19 (WP39, PR #315).** A start that finds the active bundle unconfirmed no longer
+blocks it at once, which differs from the rollback rule below. The asset provider records when it
+served the unconfirmed bundle's `index.html` (`activeServed`), and the shell adds up that start's
+foreground time from `Suspended`/`Resumed` (`servedForegroundMs`, `servedInFront`). A start that
+never served the page, or one that ended in the background after less than 10 s in front (a
+glance, then iOS jetsam), is no strike: the bundle stays on probation. A start that died in front,
+or after at least 10 s there, is a strike: the phone falls back to the previous confirmed bundle
+(or the built-in one) and stages the bundle again, to be tried after a 10-minute cooldown
+(**Restart** tries it at once). A second strike blocks it. Besides a cold start and **Restart**, a
+staged bundle is now also applied on its own at a safe return to the app (`otaSafeApply.ts`: away
+at least 5 min, no upload, no typed text in focus, no sign-in browser, picker, link or
+notification tap with the return); that apply passes `automatic`, which respects the cooldown.
+
 **Problem.** An interface fix for the phone waited for App Store and Play review, even though the
 interface is the same web bundle the desktop and hosted web app run. The phone app is Tauri v2,
 so expo-updates and EAS Update do not apply, and Tauri's updater plugin is desktop only.
@@ -15134,6 +15147,73 @@ non-dumpable process can outlive the third start after a crash; it is never sign
 readable marker. A pid can be reused between reading its start time and signalling it; the
 window is a few microseconds and the start time is read again just before the signal.
 
+## ADR-206: Terminal input is queued per terminal; terminals start clean and report their exit promptly
+
+**Status:** accepted · 2026-12-19
+
+### Context
+
+Terminal input was written to the PTY on the connection's task with a blocking `write_all`, under
+the session's writer lock. A paste larger than the PTY's input buffer (about 64 KiB on Linux, less
+on macOS) into a program that was not reading (a busy `npm install`) blocked that write until the
+program read, which froze the whole connection: every thread, ack and terminal on it, and every
+other viewer's input. Terminals also inherited the daemon's whole environment, including the tmux
+or screen session of the pane `reind` was started from and an operator's `REIN_PAIRING_PSK`; a
+query a program sent before its viewer attached was never answered (fish waits about 10 s); on Unix
+a shell's exit was only noticed at PTY end of file, which a job the shell left running never let
+happen; macOS service terminals had no login shell and no locale; Windows PowerShell and cmd ran
+in the OEM code page; and daemon shutdown ended terminals one after another, at least 150 ms each,
+against the desktop's 3.5 s quit budget. T3 Code fixed the same classes in #37103, #13359, #30688,
+#19685, #54308, #22295, #52317, #37376 and #37113.
+
+### Decision
+
+- **One input queue and writer thread per terminal.** `TerminalManager::input_by_stream` checks
+  that the connection is attached and queues the bytes; it never waits for the PTY. A writer
+  thread owns the PTY writer and writes the queue in order. Marked replies are still accepted,
+  written and recorded in one step (ADR-192's rules), now on that thread, which is the only
+  writer, so acceptance order is write order and a failed write records nothing. The queue holds
+  1 MiB, counting the write in progress; more is refused with `RateLimited` ("the program is not
+  reading its input") instead of blocking. A single larger write is taken while nothing else
+  waits. Input from a viewer that detached while it waited is dropped. Closing the terminal closes
+  the queue; a write blocked on a program that stopped reading returns once the PTY is gone.
+- **A clean environment.** Inherited `TMUX`, `TMUX_PANE`, `STY`, `WINDOW`, every `ZELLIJ*`,
+  `REIN_PAIRING_PSK`, `H4RN_PAIRING_PSK`, the MCP bearer tokens, `REIN_CONNECT_KEK` and
+  `REIN_DESKTOP_CONTROL` are removed; an explicit value in the open request still wins. Terminals
+  get `TERM_PROGRAM=rein`, `fish_features` with `no-query-term` appended unless the user chose
+  `query-term` either way, and `LC_CTYPE` (`en_US.UTF-8` on macOS, `C.UTF-8` on Linux) when none of
+  `LC_ALL`, `LC_CTYPE` or `LANG` is set. Agents never inherit the pairing secret either
+  (`agent_process::as_agent`).
+- **AppImage.** `reind` started from the Linux AppImage removes `APPIMAGE`, `APPDIR`, `ARGV0` and
+  `OWD` and every `$APPDIR` entry from its path-like variables once, in `main` before any thread,
+  so agents, terminals, git and dev servers load the system's libraries. `reind`'s own libraries
+  were resolved at exec, so it is unaffected.
+- **Startup queries.** Until a viewer takes its attach snapshot, the daemon answers primary device
+  attributes (`ESC [ c` → `ESC [ ? 1 ; 2 c`, as xterm.js) and cursor position queries itself,
+  through the input queue. The decision is made under the screen lock, like the snapshot, so a
+  chunk is either inside the first viewer's snapshot (answered here) or sent to it raw (answered by
+  it), never both. This generalises the Windows console's startup cursor answer.
+- **Unix exit watcher.** A thread waits for the shell with `waitid(WNOWAIT)` (keeping the pid
+  reapable under the reap lock rules), waits for the PTY to stay quiet for 100 ms (at most 500 ms),
+  then publishes the exit. Publishing ends the terminal's workload, which ends the jobs the shell
+  left, as closing it does.
+- **Interactive shells.** A request with no arguments starts macOS bash and zsh with `-l`,
+  PowerShell with `-NoLogo -NoExit -Command` setting UTF-8 console and pipeline encodings, and cmd
+  with `/K chcp 65001>nul`. Project actions and picker entries with arguments are unchanged.
+- **Closing.** Shutdown and the reaper end every terminal at the same time. Each close runs in its
+  own task, so it finishes when its caller goes away, and shutdown waits for closes already
+  running. The TERM grace ends as soon as the shell's process group is empty.
+
+### Consequences
+
+- A paste into a stuck program is refused after 1 MiB instead of freezing the connection. Clients
+  still send a paste as one frame, and the secure transport refuses a frame over 512 KiB; chunking
+  pastes on the client and showing the refusal is the client half of the same finding.
+- The daemon's startup answers use fixed capabilities, which match the client's xterm.js.
+- Trailing output a job writes after the shell exited can follow the exit notice.
+- Login shells read `.bash_profile`/`.zprofile` on every open, which is slower but matches
+  Terminal.app.
+
 ## ADR-220: The desktop supervises its local daemon, gives it the login shell's environment, and recovers a crashed page
 
 **Status:** Accepted (2026-12-17). Extends ADR-001/ADR-019 (the bundled sidecar), ADR-099
@@ -15377,6 +15457,84 @@ t3code fixed the same classes of problem (#19775, #49179, #20522, #25345, #46084
   Revert protections.
 - The in-app "use the built-in interface" action on the phone needs a shell command and is left
   as a follow-up (a restart already rolls back a bundle on probation).
+
+## ADR-224: The MCP hub recovers crashed and forgetful servers, stops tools for real, and keeps a working agent's token
+
+**Status:** Accepted (2026-12-18). Extends ADR-006 (the hub), ADR-046 (session tokens), ADR-125
+(restart give-up) and ADR-202 (the agent ledger). Ports t3code #19322, #33767, #37872, #38025,
+#38249, #33455, #19491 and #18552, and the MCP spec's session rule for HTTP 404.
+
+**Problem.** A stdio MCP server that crashed stayed "Ready": its health ping failed at once with a
+broken pipe, which counted as an answer, and nothing else took a failed connection out of service,
+so every call failed until the person changed its settings or restarted the daemon. A hosted
+streamable-HTTP server that forgot its session after a redeploy answered 404 forever the same way.
+A Stop dropped the hub's wait but never told the server, so a long tool kept running, and its
+waiter stayed in the pending map. An event-stream answer was read to the end of the stream, so a
+server that answered and kept the stream open (allowed) held each call for the 300 s deadline.
+Stopping an `npx`, `uvx` or `docker run` server killed only the wrapper; the real server kept
+running after every stop, restart and settings change, and after a daemon crash. A built-in tool
+result had no size cap, so a long subagent report became an error Claude Code refused. The legacy
+SSE decoder rescanned its whole buffer on each chunk. And a session's token expired 24 hours after
+it was minted even while its agent kept using it.
+
+### Decision
+
+1. **A dead connection is replaced.** A transport reports `is_closed` once it can never answer (a
+   stdio child's output ended, a legacy event stream ended). `ensure` drops a closed connection and
+   starts a new one at once if that connection had proved itself: it answered a health ping or a
+   call, or stayed up 60 s. Only then is the failed-start count reset; a handshake alone does not
+   reset it. A connection that closes before it proves itself counts as a failed start, on the
+   health tick and in `ensure` alike, so a server that exits right after `initialize` backs off
+   and is given up on after five starts like one that never starts (ADR-125). A tool call that fails because its connection closed (the child exited mid-call, a
+   write to it failed) marks the server failed (normal backoff), but only if that connection is
+   still the current one; a server that answered with an error, or an HTTP error status, stays up. The health tick counts a closed
+   connection, a transport error and a timed-out ping as unhealthy; a JSON-RPC error is still an
+   answer, since some servers do not implement `ping`.
+2. **A forgotten HTTP session is started again.** A 404 to a request that carried an
+   `Mcp-Session-Id` sends `initialize` without the id and `notifications/initialized` again (the
+   stale id stays stored until the new one arrives, so a restart dropped half way is answered 404
+   and started again by the next call),
+   invalidates the cached tools, resources and prompts, and sends the request again once (the
+   server never ran it, so this is safe for a tool call). Calls that hit the same stale session
+   start one new session between them, and a call that starts meanwhile waits for it.
+3. **A dropped call is cancelled.** Every transport holds a guard while it waits: dropped before
+   the answer (a Stop, the hub's deadline, a timeout), it removes the waiter and sends
+   `notifications/cancelled` (never for `initialize`). An event-stream answer is read event by
+   event and returns at the response for its id; named events other than `message` are skipped,
+   and the content type is matched in any case.
+4. **A stdio server's tree is stopped as one.** Only processes in the tree are stopped: a
+   `docker run` CLI gets the SIGTERM and stops its container only if the container exits within
+   the grace; otherwise the CLI is killed and the container keeps running under `dockerd`. On Unix the child leads a new process group, gets
+   a random `REIN_AGENT_LAUNCH` marker and is recorded in the agent ledger (the daemon installs it
+   with `set_process_ledger`). A stop sends the group SIGTERM and SIGCONT, waits up to 2 s for the
+   child without reaping it, then sends the group SIGKILL; a connection dropped without a stop
+   kills the group. A daemon that starts after a crash ends recorded servers and their marked
+   processes as it does agents. On Windows the child starts suspended inside a kill-on-close job
+   object (without a console window), so a stop and the daemon's exit both end the whole tree. The
+   group stop happens outside the entry's state lock, so status reads never wait for it, and a
+   reload or shutdown stops its servers together, not one grace after another.
+5. **Built-in results fit a client.** Only text counts: a `rein__` tool result whose text and
+   structured copy pass 80 KiB loses its structured copy first, then its text is cut on a UTF-8
+   boundary with one note that says to ask for less at a time. Image, audio and blob blocks (a
+   device or browser screenshot) are never counted or cut: they have their own limits where they
+   are made, and a base64 image cut short is a corrupt file the model API refuses.
+6. **A working agent's token stays valid.** The 24-hour window slides: each authorized use and
+   each turn delivered to the thread's session start it again. An unused token still lapses, an
+   expired one is never revived, and revocation when the session ends is unchanged.
+7. **Linear SSE decoding.** The decoder remembers how far it searched and resumes 3 bytes before
+   that, so a large event that arrives in small chunks is scanned once.
+
+### Consequences
+
+- A server that crashes on every call restarts once per call; a server that never starts, or
+  exits before it proves itself, stops being retried in the background after five failed starts
+  (ADR-125).
+- A token leaked while its agent is busy lives as long as it is used; it stays loopback-only and
+  thread-bound.
+- A server that ignores SIGTERM takes up to 2 s longer to stop.
+- A turn that runs for more than a day without calling any rein tool can still lose its token; a
+  timer that re-touches during a long turn is a follow-up.
+
 
 ## ADR-226: A PR's check list is complete or an error, and lists required checks that have not reported
 

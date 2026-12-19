@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
@@ -216,6 +216,14 @@ pub struct Ota {
     checking: AtomicBool,
     /// Set by `launch` when it rolled a bundle back.
     rolled_back: OnceLock<String>,
+    /// Whether the served bundle's page was already looked at by
+    /// [`Ota::note_page_served`], so every later page load skips the lock.
+    page_noted: AtomicBool,
+    /// Since when the app is in the foreground, while a served start is
+    /// unconfirmed; its foreground time decides whether an end counts as a
+    /// strike (`state::STRIKE_AFTER_FOREGROUND_MS`). Lock order: `state`,
+    /// then this.
+    front_since: Mutex<Option<Instant>>,
 }
 
 impl Ota {
@@ -229,6 +237,8 @@ impl Ota {
             check_lock: Mutex::new(()),
             checking: AtomicBool::new(false),
             rolled_back: OnceLock::new(),
+            page_noted: AtomicBool::new(false),
+            front_since: Mutex::new(None),
         }
     }
 
@@ -272,9 +282,13 @@ impl Ota {
         let stored = fs::read(dirs.state_file())
             .ok()
             .map(|bytes| OtaState::from_json(&bytes, &fingerprint));
-        let launch = state::plan_launch(stored, &fingerprint, &self.config.embedded, &|id| {
-            dirs.has_bundle(id)
-        });
+        let launch = state::plan_launch(
+            stored,
+            &fingerprint,
+            &self.config.embedded,
+            &|id| dirs.has_bundle(id),
+            now_ms(),
+        );
         if let Some(id) = launch.rolled_back {
             let _ = self.rolled_back.set(id);
         }
@@ -339,14 +353,90 @@ impl Ota {
         }
     }
 
+    /// The page (`index.html`) of the served bundle was handed to the
+    /// WebView. For a bundle on probation that is the evidence a start that
+    /// never confirms was the bundle's doing (see `state::plan_launch`).
+    pub fn note_page_served(&self) {
+        if self.page_noted.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(dirs) = self.dirs.get() else {
+            return;
+        };
+        let mut state = self.lock_state();
+        let serving = self
+            .serving
+            .read()
+            .map_or(Source::Embedded, |serving| serving.0.clone());
+        if state.note_served(&serving) {
+            *self.lock_front_since() = Some(Instant::now());
+            if let Err(error) = persist(dirs, &state) {
+                state.last_error = Some(error);
+            }
+        }
+    }
+
+    fn lock_front_since(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.front_since
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// The app left the foreground. While a served start is unconfirmed, its
+    /// time in front is added up and saved, so a later end in the background
+    /// counts as a strike only after a real look (`state::plan_launch`).
+    // Called from the phone shell's window events, which only exist on Android and iOS.
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+    pub fn note_suspended(&self) {
+        let Some(dirs) = self.dirs.get() else {
+            return;
+        };
+        let mut state = self.lock_state();
+        let since = self.lock_front_since().take();
+        let foreground_ms = since.map_or(0, |since| {
+            u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+        });
+        if state.note_left_foreground(foreground_ms)
+            && let Err(error) = persist(dirs, &state)
+        {
+            state.last_error = Some(error);
+        }
+    }
+
+    /// The app came back to the foreground.
+    // Called from the phone shell's window events, which only exist on Android and iOS.
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+    pub fn note_resumed(&self) {
+        let Some(dirs) = self.dirs.get() else {
+            return;
+        };
+        let mut state = self.lock_state();
+        if !state.watching_served() {
+            return;
+        }
+        self.lock_front_since().get_or_insert_with(Instant::now);
+        if state.note_back_in_front()
+            && let Err(error) = persist(dirs, &state)
+        {
+            state.last_error = Some(error);
+        }
+    }
+
     /// Promotes the staged bundle now. The caller reloads the page; until it
     /// does, the running page may ask for a chunk the new bundle lacks.
-    pub fn apply_now(&self) -> Result<(), String> {
+    ///
+    /// An `automatic` apply (the interface's own, at a safe return to the
+    /// app) leaves a bundle with a strike staged until its cooldown is over;
+    /// the person tapping Restart tries it at once.
+    pub fn apply_now(&self, automatic: bool) -> Result<(), String> {
         let dirs = self
             .dirs
             .get()
             .ok_or_else(|| "interface updates are off in this build".to_string())?;
         let mut state = self.lock_state();
+        if automatic && state.retry_waits(now_ms()) {
+            return Err("the interface update will be tried again later".into());
+        }
         let embedded = self.config.embedded.clone();
         if !state.promote_pending(&embedded, &|id| dirs.has_bundle(id)) {
             persist(dirs, &state)?;
@@ -354,6 +444,8 @@ impl Ota {
         }
         let source = state.active.clone().map_or(Source::Embedded, Source::Ota);
         self.set_serving(dirs, source);
+        // The reload that follows serves the new bundle's page.
+        self.page_noted.store(false, Ordering::SeqCst);
         persist(dirs, &state)
     }
 
@@ -623,6 +715,45 @@ mod tests {
         fs::remove_dir_all(dir).ok();
     }
 
+    /// iOS sends `Suspended` for Control Center or a system prompt but only
+    /// `Focused(true)` after it, no `Resumed`; the shell calls `note_resumed`
+    /// for both, so time in front keeps adding up after such an interruption.
+    #[test]
+    fn focus_after_an_interruption_keeps_counting_time_in_front() {
+        let key = TestKey::generate();
+        let (ota, dir) = ota_for(&key);
+        let files = published(&key, "1800000000-bbbbbbbbbbbb", PAGE);
+        assert_eq!(ota.check(&files, false), Outcome::Staged);
+        let served = Ota::new(ota.config.clone());
+        served.launch(&dir);
+        served.note_page_served();
+        let pause = std::time::Duration::from_millis(30);
+
+        std::thread::sleep(pause);
+        served.note_suspended();
+        let before = served.lock_state().served_foreground_ms;
+        assert!(before >= 30, "first visit counted: {before}");
+        assert!(!served.lock_state().served_in_front);
+
+        // Focused(true) alone: back in front.
+        served.note_resumed();
+        assert!(served.lock_state().served_in_front);
+        std::thread::sleep(pause);
+        // A later real `Resumed` (or a second focus) does not restart the visit.
+        served.note_resumed();
+        std::thread::sleep(pause);
+        served.note_suspended();
+        let after = served.lock_state().served_foreground_ms;
+        assert!(after >= before + 60, "second visit counted whole: {after}");
+        assert!(!served.lock_state().served_in_front);
+
+        // Saved, so the next start sees it.
+        let next = Ota::new(ota.config.clone());
+        next.launch(&dir);
+        assert_eq!(next.status().rolled_back, None, "no strike after Suspended");
+        fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn check_stage_restart_confirm_then_crash_rolls_back() {
         let key = TestKey::generate();
@@ -670,7 +801,29 @@ mod tests {
             fourth.status().active_id.as_deref(),
             Some("1900000000-cccccccccccc")
         );
-        // ... the app dies before drawing; the next start rolls back.
+        // ... the app is ended before its page is served: no strike.
+        let unserved = restart(&dir);
+        assert_eq!(
+            unserved.status().active_id.as_deref(),
+            Some("1900000000-cccccccccccc")
+        );
+        assert_eq!(unserved.status().rolled_back, None);
+        // ... its page is served, glanced at and left; the process ends in
+        // the background later: no strike either.
+        unserved.note_page_served();
+        unserved.note_suspended();
+        let glanced = restart(&dir);
+        assert_eq!(
+            glanced.status().active_id.as_deref(),
+            Some("1900000000-cccccccccccc")
+        );
+        assert_eq!(glanced.status().rolled_back, None);
+        // ... its page is served and the app dies in front before drawing
+        // (it left and came back first); the next start rolls back, but only
+        // for now.
+        glanced.note_page_served();
+        glanced.note_suspended();
+        glanced.note_resumed();
         let fifth = restart(&dir);
         assert_eq!(
             fifth.status().active_id.as_deref(),
@@ -681,8 +834,28 @@ mod tests {
             fifth.status().rolled_back.as_deref(),
             Some("1900000000-cccccccccccc")
         );
+        assert_eq!(
+            fifth.status().pending.map(|bundle| bundle.id),
+            Some("1900000000-cccccccccccc".to_string()),
+            "staged again for one more try"
+        );
+        // An automatic apply waits out the cooldown; Restart tries it now.
+        assert!(fifth.apply_now(true).is_err());
+        fifth.apply_now(false).expect("Restart applies");
+        assert_eq!(
+            fifth.status().active_id.as_deref(),
+            Some("1900000000-cccccccccccc")
+        );
+        // ... and it fails again after serving its page: blocked for good.
+        fifth.note_page_served();
+        let sixth = restart(&dir);
+        assert_eq!(
+            sixth.status().active_id.as_deref(),
+            Some("1800000000-bbbbbbbbbbbb")
+        );
+        assert_eq!(sixth.status().pending, None);
         // The blocked bundle is never downloaded again.
-        assert_eq!(fifth.check(&newer, false), Outcome::UpToDate);
+        assert_eq!(sixth.check(&newer, false), Outcome::UpToDate);
         assert!(
             !dir.join("ota/bundles/1900000000-cccccccccccc").exists(),
             "collected"
@@ -694,10 +867,10 @@ mod tests {
     fn apply_now_switches_the_served_folder() {
         let key = TestKey::generate();
         let (ota, dir) = ota_for(&key);
-        assert!(ota.apply_now().is_err(), "nothing staged");
+        assert!(ota.apply_now(false).is_err(), "nothing staged");
         let files = published(&key, "1800000000-bbbbbbbbbbbb", PAGE);
         assert_eq!(ota.check(&files, false), Outcome::Staged);
-        ota.apply_now().expect("applies");
+        ota.apply_now(true).expect("applies");
         assert!(ota.serving_dir().is_some());
         assert_eq!(ota.status().pending, None);
         fs::remove_dir_all(dir).ok();

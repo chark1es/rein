@@ -18,7 +18,7 @@ use tauri::utils::assets::{AssetKey, AssetsIter, CspHash};
 use tauri::{App, Assets, Manager, Runtime};
 
 use super::Ota;
-use super::files::{bundle_files, pick, read_bundle_file};
+use super::files::{bundle_files, is_page, pick, read_bundle_file};
 
 /// Assets served from the active downloaded bundle, or the built-in ones.
 pub struct OtaAssets<R: Runtime> {
@@ -48,9 +48,14 @@ impl<R: Runtime> Assets<R> for OtaAssets<R> {
     }
 
     fn get(&self, key: &AssetKey) -> Option<Cow<'_, [u8]>> {
-        pick(self.ota.serving_dir().as_deref(), key.as_ref(), || {
-            self.embedded.get(key)
-        })
+        let serving = self.ota.serving_dir();
+        let file = pick(serving.as_deref(), key.as_ref(), || self.embedded.get(key));
+        // A downloaded bundle's page reached the WebView: from here a start
+        // that never confirms counts against the bundle (ADR-120).
+        if serving.is_some() && file.is_some() && is_page(key.as_ref()) {
+            self.ota.note_page_served();
+        }
+        file
     }
 
     fn iter(&self) -> Box<AssetsIter<'_>> {
