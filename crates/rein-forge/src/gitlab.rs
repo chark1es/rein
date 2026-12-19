@@ -28,6 +28,8 @@ use crate::common::{
 };
 use crate::error::{ForgeError, Result};
 use crate::http::{ForgeHttp, header_u64, next_link};
+use crate::remote::{api_base_url, validate_base_url};
+use crate::{Forge, ForgeViewer, PrPage};
 
 /// Job pages read when GitLab states no total (100 jobs each). Without a
 /// total, more pages than this is an error.
@@ -41,8 +43,6 @@ const JOB_ROWS_MAX: u64 = 5_000;
 /// The most job pages read for a stated total (100 jobs each, the most
 /// GitLab serves per page).
 const JOB_PAGES_MAX: u64 = JOB_ROWS_MAX / 100;
-use crate::remote::{api_base_url, validate_base_url};
-use crate::{Forge, ForgeViewer, PrPage};
 
 /// GitLab REST v4 client.
 pub struct GitLabClient {
