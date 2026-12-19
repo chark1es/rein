@@ -116,8 +116,8 @@ impl AntigravityHarness {
 
 /// What starting the ACP transport came to.
 enum AcpStart {
-    /// The session is open.
-    Started(StartedAcpSession),
+    /// The session is open (boxed: it is far larger than an error).
+    Started(Box<StartedAcpSession>),
     /// This `agy` does not speak ACP as rein launches it (see
     /// [`HandshakeError::Unavailable`]); the error says what it printed.
     Unavailable(HarnessError),
@@ -151,7 +151,7 @@ impl AntigravityHarness {
         match crate::acp::session_start(&client, spec, policy, &spec.workspace).await {
             Ok(mut session) => {
                 session.enable_prompt_steering(&install.version);
-                Ok(AcpStart::Started(session))
+                Ok(AcpStart::Started(Box::new(session)))
             }
             Err(error) => {
                 client.kill();

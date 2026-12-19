@@ -86,6 +86,13 @@ All notable changes to rein are recorded here. The format follows
 
 ### Fixed
 
+- **Antigravity shows why it failed instead of hiding it.** A signed-out, out-of-quota, timed-out or
+  crashed `agy acp` start now shows agy's own error instead of quietly switching to the older
+  stream-json mode, which failed the same way a launch later and ran approval threads in plan mode.
+  That mode is now used only for an agy without ACP, and the thread says so and what is missing. A
+  stray log line on agy's output no longer marks a good turn failed, and a turn that ends with no
+  reply at all (how agy reports a mid-turn network drop) is a retryable failure, not an empty
+  "completed" turn. See [docs/acp.md](docs/acp.md#antigravity-failures).
 - **A PR's checks never read as passed while CI is still running.** A check read that fails or
   is rate limited part-way now fails as a whole instead of showing what was left (often one green
   deploy status), so a PR watch no longer tells the agent "the required checks passed" early or
