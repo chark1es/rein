@@ -410,8 +410,17 @@ function ShellLayout() {
     <InboxDetailEmpty />
   );
 
+  const panelBeside = Boolean(showPanel && thread && !maximizedPanel);
+
   return (
-    <div className="q-app">
+    // The sidebar and the right panel, as attributes the chrome rules in
+    // quiet.css read. A `.q-app:has(…)` there instead would make every
+    // insertion in the thread restyle much of the app (WP32).
+    <div
+      className="q-app"
+      data-sidebar={layout.sidebarOpen ? "open" : undefined}
+      data-panel={panelBeside ? "beside" : undefined}
+    >
       <ShellSplit
         side="start"
         pane={
@@ -444,7 +453,7 @@ function ShellLayout() {
         <ShellSplit
           side="end"
           pane={
-            showPanel && thread && !maximizedPanel ? (
+            panelBeside && thread ? (
               <RegionBoundary region="panel" resetKey={thread.thread_id}>
                 <RightPanel thread={thread} ide={ide} />
               </RegionBoundary>
