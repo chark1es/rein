@@ -58,6 +58,8 @@
     "openLabel": "Abrir {{server}} en la vista previa",
     "openInBrowser": "Abrir en el navegador",
     "openInBrowserLabel": "Abrir {{server}} en tu navegador",
+    "stop": "Detener servidor",
+    "stopLabel": "Detener {{server}}",
     "browserFailed": "No se pudo abrir {{server}} en tu navegador",
     "viaTunnel": "por el túnel de vista previa",
     "frameTitle": "Página servida en {{server}}",

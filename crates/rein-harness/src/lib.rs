@@ -464,6 +464,28 @@ pub enum HarnessEvent {
         /// What to tell the person.
         message: String,
     },
+    /// The native conversation this session was started to continue is gone
+    /// (ADR-200), and nothing of the current prompt reached a conversation.
+    ///
+    /// The runtime form of [`HarnessError::ResumeGone`], for an adapter whose
+    /// start returns before the harness looks the conversation up: Claude Code
+    /// answers a dead `--resume` only after the spawn. Sent before the failure
+    /// it explains, so the daemon can retry the turn on a fresh session with
+    /// the thread's history instead of settling it failed.
+    ResumeGone {
+        /// What the harness said.
+        message: String,
+    },
+    /// The provider rejected this conversation's saved history (ADR-200).
+    ///
+    /// Codex answers `invalid_encrypted_content` for every turn of a thread
+    /// whose stored encrypted reasoning it can no longer verify, so resuming
+    /// it again cannot work. The turn fails as reported; the daemon drops the
+    /// native id and the next turn starts a fresh session with the history.
+    NativeHistoryRejected {
+        /// What the provider said.
+        message: String,
+    },
     /// A transport, protocol or harness failure.
     ///
     /// This is the ordinary diagnostic row: it is always published as its own
@@ -696,6 +718,23 @@ pub enum HarnessError {
         harness: HarnessKind,
         /// The value that is deferred.
         feature: String,
+    },
+    /// The harness no longer has the native conversation the session was
+    /// asked to continue (ADR-200).
+    ///
+    /// Raised only on the provider's exact evidence, before any prompt reached
+    /// a conversation: Codex's "no rollout found", an ACP agent's RPC refusal
+    /// of `session/load` or `session/resume`, OpenCode's 404 for the session,
+    /// or a Claude transcript that holds no message. A timeout or a dead
+    /// transport is never this: the conversation may still be there. The
+    /// daemon drops the stored id and retries the same turn once on a fresh
+    /// session that carries the thread's history.
+    #[error("{harness:?} no longer has this conversation: {message}")]
+    ResumeGone {
+        /// Harness involved.
+        harness: HarnessKind,
+        /// What the harness said.
+        message: String,
     },
 }
 
@@ -994,6 +1033,16 @@ pub trait HarnessSession: Send {
     /// keep the default.
     fn process_id(&self) -> Option<u32> {
         None
+    }
+
+    /// The loopback TCP ports the harness itself serves on, where it knows
+    /// them: OpenCode's `opencode serve` port. The daemon never lists them as
+    /// a server the agent started, whichever process holds them, so a harness
+    /// started through a launcher (`opencode.cmd` → `cmd.exe` → `opencode`)
+    /// keeps its own server out of the thread's list, out of the idle
+    /// reaper's keep-alive and out of Stop's reach (ADR-203).
+    fn own_ports(&self) -> Vec<u16> {
+        Vec::new()
     }
 
     /// The harness-native session id, once the harness reported it.

@@ -42,6 +42,10 @@ All notable changes to rein are recorded here. The format follows
   local commits and uncommitted changes. Turn on [thread moves](docs/thread-move.md) in Labs
   on both computers first. rein checks that the other computer can run the harness
   before moving the thread.
+- **Stop a dev server from the Servers list.** Each server in a thread's Preview tab has a quiet
+  Stop button on devices paired with terminal access. The computer checks again that the thread
+  started it, never touches the agent itself, and ends the server's process group, forcefully after
+  3 seconds if it does not stop (ADR-203).
 
 ### Changed
 
@@ -97,6 +101,14 @@ All notable changes to rein are recorded here. The format follows
 - **A laptop is reachable again within seconds of waking.** After sleep, the computer's link to
   rein-connect could look connected for up to 30 seconds while phones saw it offline. It now checks
   the link as soon as it wakes and reconnects at once if the link does not answer.
+- **A thread whose saved agent conversation is gone keeps working.** When Claude Code, Codex,
+  Antigravity or OpenCode no longer has the conversation a thread was resuming (cleaned-up
+  transcripts, a changed config folder, an agy update, a deleted session), rein continues the same
+  message in a fresh session with the thread's history and says so in a quiet line, instead of
+  failing that message and every later one. A Claude transcript that was cut off before it saved a
+  message, and a Codex thread archived outside rein, are recovered too, and a Codex thread whose
+  saved history Codex rejects (`invalid_encrypted_content`) starts fresh on the next message. See
+  [docs/provider-switch.md](docs/provider-switch.md#when-the-saved-conversation-is-gone) (ADR-200).
 - **A big paste into a busy terminal no longer freezes the connection.** Terminal input now waits
   in a queue per terminal, so a program that is not reading (a running install, a hung command) can
   no longer stall every thread and terminal on that connection. Past 1 MiB of waiting input, more
@@ -151,6 +163,17 @@ All notable changes to rein are recorded here. The format follows
   phone re-registers for alerts only when its token, app version or account changed, and removes
   itself from Connect when notifications are turned off in the OS settings. See
   [docs/mobile.md](docs/mobile.md) and [docs/mobile-notifications.md](docs/mobile-notifications.md).
+- **A dev server you are previewing no longer dies ten minutes into a review.** Ending an idle
+  agent session ended everything its agent started, so `npm run dev &` went down while the page was
+  open. The idle session now stays while a server its agent started is listening (up to a day), and
+  ends once the server stops. Settling or archiving the thread still ends everything (ADR-203).
+- **`npm run dev &`, `nohup` and `setsid` servers show up in Servers and open on other devices.**
+  A server whose starting shell exited was reparented away from the agent, so it was not listed and
+  the preview tunnel refused it. rein now also counts what is still in the agent's workload (its
+  cgroup or Windows job, the processes seen in its tree, its process group, or its launch marker on
+  macOS and Linux without cgroups) (ADR-203).
+- **Servers no longer lists the agent's own MCP servers or automation browsers.** A headless
+  browser's DevTools port and an MCP server the agent CLI started itself are left out (ADR-203).
 - **OpenCode turns survive a dropped event stream and no longer end early.** When OpenCode's event
   stream drops, rein reconnects quietly instead of marking the turn failed. It then catches up with
   what it missed: a turn that finished during the gap ends completed, failed or stopped, as OpenCode
@@ -373,6 +396,19 @@ All notable changes to rein are recorded here. The format follows
   exited, and never ends a process it cannot read. When a session ends normally, the search spares jobs whose sockets it cannot check. See
   [docs/load-warnings.md](docs/load-warnings.md#agents-stop-when-the-daemon-dies) (ADR-021,
   ADR-202).
+- **File checkpoints never hold up a message for long, and old ones survive `git gc`.** With Labs →
+  Rewind files on, the checkpoint taken before each message now gives up after 5 seconds: the
+  message is sent without one, and **Revert files too** for that message says it took too long.
+  Each checkpoint only reads the files that changed since the last one, so a large checkout is
+  fast from the second message on; one that ran out of time keeps reading in the background so
+  the next message gets its checkpoint. A slow or failing git no longer starts one git process per
+  file. Each checkpoint is kept in its repository under `refs/rein/checkpoints/` until rein's
+  30-day retention removes it, so `git gc` can no longer delete a checkpoint you can still
+  rewind to. These refs are not fetched or pushed by default, but a `git push --mirror` or a
+  `refs/*` refspec sends them, untracked files included. A turn's snapshot record is written
+  whole, so a crash cannot leave half of one, and two captures for one turn no longer drop each
+  other's files. See
+  [docs/rewind.md](docs/rewind.md#checkpoints-stay-quick) (ADR-223).
 - **MCP servers come back after they crash, and Stop stops their tools.** A stdio MCP server
   that crashed or was killed, or a hosted server that forgot its session after a redeploy, used to
   fail every call (while Settings still showed it as running) until you changed it or restarted

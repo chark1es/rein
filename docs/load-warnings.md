@@ -80,7 +80,9 @@ a failed command. An interrupted program can leave partial output or lose unsave
   memory overrun. Linux also restricts inherited CPU affinity to overlapping subsets
   of a shared pool. macOS has no hard CPU cap here. Sampling can miss bursts. A process
   that detaches before the first sample is still found when the launch ends, by a
-  marker in its environment (`REIN_AGENT_LAUNCH`), unless it serves on a port or rein cannot check its sockets.
+  marker in its environment (`REIN_AGENT_LAUNCH`), including one that serves on a port
+  (ADR-203: what keeps a dev server you are previewing is the idle reaper keeping its
+  session, not the launch's end sparing it).
   Shared pages can count more than once. The fallback cannot provide the same
   guarantees as a kernel group. See [Agents stop when the daemon dies](#agents-stop-when-the-daemon-dies)
   for crashes.
@@ -266,6 +268,7 @@ resuming their conversations.
   only such processes are left, the record is dropped after three starts.
 - **Windows** needs neither: an agent's Job Object is closed with the daemon, which ends every
   process in it.
-- When a session ends normally, the marker search leaves a process that serves on a port alone
-  (a dev server you may still be previewing). It also leaves the process alone when it
-  cannot check all its sockets. After a crash rein also ends verified jobs serving on a port.
+- When a session ends, normally or after a crash, the marker search ends verified jobs that
+  serve on a port too, as a cgroup or a Windows job would (ADR-203). A dev server you may
+  still be previewing stays up because the idle reaper keeps a session whose agent has one
+  listening (for up to a day), not because the launch's end spares it.
