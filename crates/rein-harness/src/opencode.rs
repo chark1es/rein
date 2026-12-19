@@ -577,7 +577,6 @@ impl HarnessSession for OpenCodeSession {
 
         let mut attachments = input.attachments;
         if self.first_send {
-            self.first_send = false;
             attachments.extend(self.first_attachments.iter().cloned());
         }
         let (text, files) = build_prompt(&input.text, &attachments);
@@ -590,6 +589,12 @@ impl HarnessSession for OpenCodeSession {
         // reply does, and a reconcile must know since when it runs.
         let generation = lock(&self.parser).begin_send(chrono::Utc::now().timestamp_millis());
         let result = self.post_prompt(&session_id, &body).await;
+        // A prompt that surely never arrived is put back by the daemon and
+        // sent again: it still carries the session's start attachments.
+        // Anything else may have delivered them.
+        if !matches!(result, Err(HarnessError::NotSent { .. })) {
+            self.first_send = false;
+        }
         if result.is_err() {
             lock(&self.parser).abandon_send(generation);
         }
@@ -2139,6 +2144,8 @@ mod tests {
         let error = session.send(prompt()).await.unwrap_err();
         assert!(matches!(error, HarnessError::NotSent { .. }), "{error:?}");
         assert!(lock(&session.parser).turn_probe().is_none());
+        // Sent again, it still carries the session's start attachments.
+        assert!(session.first_send);
     }
 
     #[tokio::test]
@@ -2154,10 +2161,16 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(server.await.unwrap().path, "/api/session/ses_test/prompt");
+        assert!(
+            session.first_send,
+            "a put-back prompt keeps the start attachments"
+        );
     }
 
     /// A connection lost after the prompt was written leaves the delivery
-    /// unclear, and the turn open for the stream to report.
+    /// unclear. The daemon fails the turn on any write error, so the turn
+    /// rein opened is closed again (unless OpenCode already reported the
+    /// execution starting), and the start attachments count as delivered.
     #[tokio::test]
     async fn a_prompt_lost_after_writing_is_unclear() {
         let (url, server) = one_reply_server(b"").await;
@@ -2165,6 +2178,8 @@ mod tests {
         let error = session.send(prompt()).await.unwrap_err();
         assert!(matches!(error, HarnessError::Transport { .. }), "{error:?}");
         server.await.unwrap();
+        assert!(lock(&session.parser).turn_probe().is_none());
+        assert!(!session.first_send);
     }
 
     #[tokio::test]
@@ -2173,6 +2188,7 @@ mod tests {
         let mut session = test_session(url);
         session.send(prompt()).await.unwrap();
         assert!(lock(&session.parser).turn_probe().is_some());
+        assert!(!session.first_send);
     }
 
     #[test]

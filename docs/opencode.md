@@ -27,7 +27,7 @@ a turn's end, a permission question or reply text. rein handles that like this:
 - **Stuck streams are noticed.** The stream must answer within 10 seconds. An open stream with no
   event or heartbeat for 45 seconds counts as stuck (OpenCode sends a heartbeat every 10–15 s),
   and is reopened.
-- **rein catches up after each reconnect.** It asks OpenCode which sessions are running
+- **rein catches up each time the stream opens**, the first time too. It asks OpenCode which sessions are running
   (`/api/session/active`). If the thread's turn is no longer running, it reads the end from the
   session's history (`/api/session/{id}/message`) and finishes the turn the way the live event would
   have: completed, failed with OpenCode's error, or stopped. If the stream carried no reply text for

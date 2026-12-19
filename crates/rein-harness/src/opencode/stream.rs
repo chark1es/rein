@@ -139,7 +139,6 @@ impl EventStream {
         let mut failures = 0u32;
         let mut reported = false;
         let mut delay = timing.retry;
-        let mut connected = false;
         loop {
             if self.stopped() {
                 return;
@@ -149,10 +148,12 @@ impl EventStream {
                     failures = 0;
                     reported = false;
                     delay = timing.retry;
-                    // The first subscription has nothing to catch up on; every
-                    // later one may have missed events.
-                    let catch_up = std::mem::replace(&mut connected, true);
-                    match self.follow(response, catch_up).await {
+                    // Every subscription catches up, the first one too: the
+                    // session may have been handed over without a stream
+                    // (after `SUBSCRIBE_WAIT`), and a turn sent meanwhile can
+                    // have started and ended unseen. With no open turn and no
+                    // approvals the reconcile is a couple of cheap reads.
+                    match self.follow(response).await {
                         Followed::Ended(reason) => {
                             tracing::info!(
                                 target: "rein_harness::opencode",
@@ -255,7 +256,7 @@ impl EventStream {
         true
     }
 
-    async fn follow(&mut self, response: reqwest::Response, catch_up: bool) -> Followed {
+    async fn follow(&mut self, response: reqwest::Response) -> Followed {
         let silence = self.ctx.timing.silence;
         let mut stream = response.bytes_stream();
         let mut lines = SseLines::default();
@@ -264,7 +265,7 @@ impl EventStream {
         // Subscribed first, then read: anything newer than the reads arrives
         // on this stream.
         let mut pending: Option<Reconcile> =
-            catch_up.then(|| Box::pin(reconcile(self.ctx.clone(), Duration::ZERO)) as Reconcile);
+            Some(Box::pin(reconcile(self.ctx.clone(), Duration::ZERO)));
         loop {
             let step = tokio::select! {
                 biased;
@@ -278,6 +279,14 @@ impl EventStream {
                     pending = None;
                     if !self.send_all(events).await {
                         return Followed::Stop;
+                    }
+                    // An idle that asked for a reconcile while this one ran
+                    // gets its own: this one may have read too early.
+                    if lock(&self.ctx.parser).take_reconcile_request() {
+                        pending = Some(Box::pin(reconcile(
+                            self.ctx.clone(),
+                            self.ctx.timing.settle,
+                        )));
                     }
                     continue;
                 }
@@ -726,6 +735,11 @@ mod tests {
 
     /// A stream for session `OWN` with a turn rein sent at `since`.
     fn follow(url: &str, since: Option<i64>) -> Running {
+        follow_with(url, since, timing())
+    }
+
+    /// [`follow`] with its own timing.
+    fn follow_with(url: &str, since: Option<i64>, timing: StreamTiming) -> Running {
         let parser = Arc::new(Mutex::new(OpenCodeParser::new()));
         lock(&parser).adopt_session(OWN);
         if let Some(since) = since {
@@ -740,7 +754,7 @@ mod tests {
                 password: "pw".into(),
                 parser: parser.clone(),
                 subagents: Arc::default(),
-                timing: timing(),
+                timing,
             },
             workload: Weak::new(),
             events_tx,
@@ -860,6 +874,41 @@ mod tests {
         assert!(lock(&running.parser).turn_probe().is_none());
     }
 
+    /// The session was handed over before its stream attached, and a turn
+    /// started and ended before it did: the first subscription catches up
+    /// and settles it from history.
+    #[tokio::test]
+    async fn a_turn_that_ended_before_the_first_subscription_settles() {
+        let since = now() - 1_000;
+        let fake = fake(Arc::new(move |path, _| match path {
+            "/api/event" => Reply::Events {
+                events: vec![connected()],
+                hold: true,
+            },
+            "/api/session/active" => Reply::Json(200, json!({ "data": {} })),
+            "/api/session/ses_own/message" => page(vec![
+                idle("succeeded", since + 500),
+                json!({ "id": "msg_a", "type": "assistant", "time": { "created": since + 200 },
+                        "content": [{ "type": "text", "text": "Done early." }] }),
+            ]),
+            "/api/session/ses_own/permission" => Reply::Json(200, json!({ "data": [] })),
+            _ => Reply::Json(404, json!({})),
+        }))
+        .await;
+        let mut running = follow(&fake.url, Some(since));
+        let events = collect(&mut running.rx, Duration::from_secs(5), is_end).await;
+        assert_eq!(ended(&events), [TurnStatus::Completed], "{events:?}");
+        assert_eq!(
+            fake.count("/api/event"),
+            1,
+            "settled on the first subscription"
+        );
+        assert!(events.iter().any(
+            |event| matches!(event, HarnessEvent::TextDelta { text } if text == "Done early.")
+        ));
+        assert!(lock(&running.parser).turn_probe().is_none());
+    }
+
     /// A permission OpenCode asked during the gap is raised; one shown that
     /// OpenCode no longer has is withdrawn. A running session's turn stays
     /// open.
@@ -889,14 +938,17 @@ mod tests {
             matches!(event, HarnessEvent::ApprovalWithdrawn { .. })
         })
         .await;
-        let asked: Vec<&str> = events
+        // The first subscription's own catch-up may list `per_new` before
+        // the stream's `per_old` arrives: the order is not the point.
+        let mut asked: Vec<&str> = events
             .iter()
             .filter_map(|event| match event {
                 HarnessEvent::ApprovalRequested { approval_id, .. } => Some(approval_id.as_str()),
                 _ => None,
             })
             .collect();
-        assert_eq!(asked, ["per_old", "per_new"], "{events:?}");
+        asked.sort_unstable();
+        assert_eq!(asked, ["per_new", "per_old"], "{events:?}");
         assert!(events.iter().any(|event| matches!(
             event,
             HarnessEvent::ApprovalWithdrawn { approval_id } if approval_id == "per_old"
@@ -917,7 +969,13 @@ mod tests {
             _ => Reply::Json(404, json!({})),
         }))
         .await;
-        let mut running = follow(&fake.url, None);
+        // A long silence limit: the held stream is not dropped and counted
+        // again while the test looks, however loaded the machine is.
+        let quiet = StreamTiming {
+            silence: Duration::from_secs(30),
+            ..timing()
+        };
+        let mut running = follow_with(&fake.url, None, quiet);
         tokio::time::timeout(Duration::from_secs(5), &mut running.subscribed)
             .await
             .expect("the stream starts")
@@ -947,7 +1005,14 @@ mod tests {
     #[tokio::test]
     async fn a_refused_subscription_is_reported_at_once() {
         let fake = fake(Arc::new(|_, _| Reply::Json(401, json!({})))).await;
-        let mut running = follow(&fake.url, None);
+        // A long first retry: the count is read before any retry, however
+        // loaded the machine is.
+        let slow_retry = StreamTiming {
+            retry: Duration::from_secs(30),
+            retry_max: Duration::from_secs(30),
+            ..timing()
+        };
+        let mut running = follow_with(&fake.url, None, slow_retry);
         let events = collect(&mut running.rx, Duration::from_secs(5), |event| {
             matches!(event, HarnessEvent::Error { .. })
         })
@@ -1057,14 +1122,17 @@ mod tests {
         }))
         .await;
         let mut running = follow(&fake.url, Some(since));
+        // Two reconciles read history: the subscription's catch-up and the
+        // idle's. Each gives up after `HISTORY_READS`.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while fake.count("/api/session/ses_own/permission") < 1
+        while fake.count("/api/session/ses_own/permission") < 2
             && tokio::time::Instant::now() < deadline
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let events = collect(&mut running.rx, Duration::from_millis(100), |_| false).await;
-        assert_eq!(reads.load(Ordering::SeqCst), HISTORY_READS);
+        let reads = reads.load(Ordering::SeqCst);
+        assert!(reads >= 2 * HISTORY_READS, "{reads} history reads");
         assert!(ended(&events).is_empty(), "{events:?}");
         assert!(lock(&running.parser).turn_probe().is_some());
     }

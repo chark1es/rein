@@ -438,7 +438,16 @@ impl OpenCodeParser {
             }
             "session.execution.started" => {
                 self.reset_turn();
-                self.open_turn(event_ms(created));
+                // Every execution is a new generation, even inside a turn
+                // already open (a prompt rein sent, or a subagent wake): a
+                // reconcile that read history before this start then finds
+                // its probe stale and cannot settle this execution with an
+                // older end. The turn keeps its start time.
+                if self.turn_open {
+                    self.turn_generation = self.turn_generation.wrapping_add(1);
+                } else {
+                    self.open_turn(event_ms(created));
+                }
                 self.execution_seen = true;
                 self.turn_started_ms = created;
                 self.state = AgentState::Thinking;
@@ -701,6 +710,11 @@ impl OpenCodeParser {
         let Some(id) = data["id"].as_str() else {
             return Vec::new();
         };
+        // The live stream and a reconcile can both report one ask: raise it
+        // once, or the person gets a second card that answers nothing.
+        if self.seen_approvals.contains(id) {
+            return Vec::new();
+        }
         let action = data["action"].as_str().unwrap_or("permission");
         let resources = data["resources"]
             .as_array()
@@ -1531,5 +1545,78 @@ mod tests {
                 .iter()
                 .all(|event| matches!(event, HarnessEvent::SessionStarted { .. }))
         );
+    }
+
+    fn push_at(parser: &mut OpenCodeParser, event_type: &str, created: f64) -> Vec<HarnessEvent> {
+        parser.push_value(&serde_json::json!({
+            "type": event_type,
+            "created": created,
+            "data": { "sessionID": "ses_own" },
+        }))
+    }
+
+    fn completed(events: &[HarnessEvent]) -> bool {
+        events
+            .iter()
+            .any(|event| matches!(event, HarnessEvent::TurnCompleted { .. }))
+    }
+
+    /// An end is lost in a gap and a reconcile reads the old end from
+    /// history; before it applies, OpenCode starts another execution. The
+    /// old end must not settle the new execution, and the new execution's
+    /// own live end still settles it.
+    #[test]
+    fn an_old_end_read_before_a_new_execution_does_not_settle_it() {
+        let old_end = HistoryEnd {
+            outcome: "succeeded".into(),
+            error: Value::Null,
+            created_ms: 1_500.0,
+            text: String::new(),
+        };
+
+        let mut parser = OpenCodeParser::new();
+        parser.begin_send(1_000);
+        push_at(&mut parser, "session.execution.started", 1_000.0);
+        let probe = parser.turn_probe().expect("a turn is open");
+        // The first execution's end is lost; a second one starts live.
+        push_at(&mut parser, "session.execution.started", 2_000.0);
+        assert_eq!(
+            parser.turn_probe().map(|probe| probe.since_ms),
+            Some(probe.since_ms),
+            "the turn keeps its start time"
+        );
+        assert!(parser.settle_from_history(&probe, &old_end).is_empty());
+        assert!(completed(&push_at(
+            &mut parser,
+            "session.execution.succeeded",
+            3_000.0
+        )));
+
+        // Control: with no new start, the same probe does settle the turn.
+        let mut parser = OpenCodeParser::new();
+        parser.begin_send(1_000);
+        push_at(&mut parser, "session.execution.started", 1_000.0);
+        let probe = parser.turn_probe().expect("a turn is open");
+        assert!(completed(&parser.settle_from_history(&probe, &old_end)));
+    }
+
+    /// The live stream and a reconcile can both report one ask: it raises
+    /// one card.
+    #[test]
+    fn the_same_permission_ask_twice_raises_one_approval() {
+        let mut parser = OpenCodeParser::new();
+        let ask = serde_json::json!({
+            "type": "permission.asked",
+            "data": { "sessionID": "ses_own", "id": "per_1", "action": "shell",
+                      "resources": ["ls"] },
+        });
+        let approvals = |events: Vec<HarnessEvent>| {
+            events
+                .into_iter()
+                .filter(|event| matches!(event, HarnessEvent::ApprovalRequested { .. }))
+                .count()
+        };
+        assert_eq!(approvals(parser.push_value(&ask)), 1);
+        assert_eq!(approvals(parser.push_value(&ask)), 0);
     }
 }

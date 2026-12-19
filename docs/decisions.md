@@ -14866,7 +14866,9 @@ down was gone, and nothing read them back:
 2. **Quiet reconnects.** A failed subscription is logged. An `Error` is sent only for a 4xx other
    than 408/429 (not retryable) or the fifth failure in a row (retryable), and then once per
    outage. A server that exits is still reported by the supervisor.
-3. **Catch up after every resubscribe.** The stream subscribes first, then reads beside it:
+3. **Catch up after every subscription.** The first one too: a session is handed over after
+   10 s even without a stream, and a turn sent meanwhile can start and end unseen. The stream
+   subscribes first, then reads beside it:
    `GET /api/session/active`; for an open turn whose session is not running, the newest `idle`
    message in `GET /api/session/{id}/message?order=desc&limit=50` (`outcome` succeeded, failed or
    interrupted, with `error`); and `GET /api/session/{id}/permission` for the session and each
@@ -14880,8 +14882,10 @@ down was gone, and nothing read them back:
    prompt's send time, or the `session.execution.started` time. An idle session with no such end is
    read up to three times, a second apart, then left open. The reads happen outside the locks. What
    they find is applied under the parser and tracker locks against the turn generation it was read
-   for, so a live end that wins the race makes the catch-up a no-op. An approval is raised only if
-   its id was never raised before. One is withdrawn only if it was open before the list was read,
+   for, so a live end that wins the race makes the catch-up a no-op. Every
+   `session.execution.started` is a new generation, even inside an open turn, so an end read
+   before a new execution started cannot settle it. An approval is raised only if its id was never
+   raised before, on the live stream as in the catch-up. One is withdrawn only if it was open before the list was read,
    is still open, and is not listed. A failed read changes nothing.
 5. **Idle is a reason to look, not an end.** `session.idle` or `session.status idle` after a
    started execution whose end never arrived triggers the same catch-up after a short wait. Idle
