@@ -35,7 +35,8 @@ pub use protocol::{
     ToolCallContent, parse_session_update,
 };
 pub(crate) use session::{
-    AcpSessionPolicy, HandshakeError, StartedAcpSession, default_mode, handshake, map_acp_error,
+    AcpSessionPolicy, HandshakeError, LoggedOutcome, StartedAcpSession, TurnOutcomeLog,
+    default_mode, handshake, map_acp_error,
 };
 
 /// Opens the shared ACP session runtime over a spawned client.
