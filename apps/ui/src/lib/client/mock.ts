@@ -40,7 +40,9 @@ import type {
   LimitStatus,
   LimitsReport,
   LimitWindow,
+  LocalServer,
   LocalServersRequest,
+  LocalServersView,
   MachineAppearance,
   MachineColor,
   McpImportPreview,
@@ -3158,6 +3160,43 @@ class MockDaemon {
 
   /** Demo mode's preview tunnel switch (ADR-158). */
   private previewTunnelEnabled = true;
+  /** Demo servers stopped from the Servers list, by thread. */
+  private stoppedDemoServers = new Map<string, Set<number>>();
+
+  /** A thread's demo servers, without the ones stopped. */
+  private demoServers(threadId: string): LocalServer[] {
+    // Only the demo's web work runs dev servers; the other threads show
+    // the empty list, as most threads would.
+    if (!DEMO_SERVER_THREADS.has(threadId)) return [];
+    const stopped = this.stoppedDemoServers.get(threadId);
+    const servers: LocalServer[] = [
+      {
+        port: 5173,
+        all_interfaces: false,
+        process_name: "node",
+        pid: 48213,
+        source: { kind: "agent" },
+      },
+      {
+        port: 8787,
+        all_interfaces: true,
+        process_name: "python3",
+        pid: 48377,
+        source: { kind: "terminal", terminal_id: "term_demo" },
+      },
+    ];
+    return servers.filter((server) => !stopped?.has(server.port));
+  }
+
+  private demoServersView(threadId: string): LocalServersView {
+    return {
+      thread_id: threadId,
+      servers: this.demoServers(threadId),
+      discovery: "on",
+      tunnel: this.previewTunnelEnabled ? "available" : "turned_off",
+      stoppable: true,
+    };
+  }
 
   /**
    * A thread's dev servers in demo mode (ADR-158): a Vite app the agent
@@ -3171,35 +3210,16 @@ class MockDaemon {
           this.ok(id, { type: "ack" });
           return;
         }
-        // Only the demo's web work runs dev servers; the other threads show
-        // the empty list, as most threads would.
-        const running = DEMO_SERVER_THREADS.has(request.thread_id);
-        this.ok(id, {
-          type: "local_servers",
-          view: {
-            thread_id: request.thread_id,
-            servers: running
-              ? [
-                  {
-                    port: 5173,
-                    all_interfaces: false,
-                    process_name: "node",
-                    pid: 48213,
-                    source: { kind: "agent" },
-                  },
-                  {
-                    port: 8787,
-                    all_interfaces: true,
-                    process_name: "python3",
-                    pid: 48377,
-                    source: { kind: "terminal", terminal_id: "term_demo" },
-                  },
-                ]
-              : [],
-            discovery: "on",
-            tunnel: this.previewTunnelEnabled ? "available" : "turned_off",
-          },
-        });
+        this.ok(id, { type: "local_servers", view: this.demoServersView(request.thread_id) });
+        return;
+      }
+      case "stop": {
+        const stopped = this.stoppedDemoServers.get(request.thread_id) ?? new Set<number>();
+        stopped.add(request.port);
+        this.stoppedDemoServers.set(request.thread_id, stopped);
+        this.ok(id, { type: "ack" });
+        const view = this.demoServersView(request.thread_id);
+        this.handlers.onMessage(wire({ kind: "local_servers_changed", view }));
         return;
       }
       case "open_tunnel":
