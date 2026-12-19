@@ -33636,8 +33636,9 @@ mod tests {
     /// A Stop that wins the race with the retry for a gone conversation
     /// (ADR-200) still drops the dead id durably: the turn ends interrupted,
     /// no fresh session runs the stopped prompt, and the next send does not
-    /// resume the same id again. Covers the refusal at start and the one in
-    /// the prompt's result.
+    /// resume the same id again. Covers the refusal at start (the person
+    /// stops the turn while the agent starts) and the one in the prompt's
+    /// result (the Stop lands inside the retry's recovery window).
     #[tokio::test]
     async fn a_stop_inside_the_gone_conversation_retry_still_forgets_the_id() {
         for at_start in [true, false] {
@@ -33686,28 +33687,59 @@ mod tests {
                     .dispatch_for(&request.turn_id)
                     .expect("the turn's dispatch")
             };
-            let pause = Arc::new(RecoverPause::default());
-            dispatch.pause_recovery_at(Arc::clone(&pause));
-            gate.release();
-            pause.inspected.notified().await;
-            let _ = dispatch.stop();
-            pause.resume.notify_one();
-
-            let (turn, status) =
+            let (turn, status) = if at_start {
+                // The Stop lands while the agent is still starting; its
+                // refusal arrives after the turn already ended.
+                assert!(
+                    wait_until(|| sessions.get() == 1).await,
+                    "the startup is in flight, holding the start gate"
+                );
+                manager
+                    .interrupt(&created.thread_id)
+                    .await
+                    .expect("a stop during startup is accepted");
+                let settled = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    next_turn_completion(&mut events),
+                )
+                .await
+                .expect("the stopped turn settled");
+                gate.release();
+                settled
+            } else {
+                let pause = Arc::new(RecoverPause::default());
+                dispatch.pause_recovery_at(Arc::clone(&pause));
+                gate.release();
+                pause.inspected.notified().await;
+                assert!(
+                    matches!(dispatch.stop(), StopOutcome::AlreadySent),
+                    "the Stop lands on the claimed turn"
+                );
+                pause.resume.notify_one();
                 tokio::time::timeout(Duration::from_secs(10), next_turn_completion(&mut events))
                     .await
-                    .expect("the stopped turn settled");
+                    .expect("the stopped turn settled")
+            };
             assert_eq!(turn, request.turn_id);
             assert_eq!(status, TurnStatus::Interrupted, "at start: {at_start}");
+            let stored = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let stored = journal
+                        .list_threads()
+                        .await
+                        .expect("threads")
+                        .into_iter()
+                        .find(|meta| meta.thread_id == created.thread_id)
+                        .expect("stored thread");
+                    if stored.resume_id.is_none() {
+                        break stored;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the gone id is dropped durably (at start: {at_start})"));
             assert_eq!(sessions.get(), 1, "no fresh session ran the stopped prompt");
-            let stored = journal
-                .list_threads()
-                .await
-                .expect("threads")
-                .into_iter()
-                .find(|meta| meta.thread_id == created.thread_id)
-                .expect("stored thread");
-            assert_eq!(stored.resume_id, None, "the gone id is dropped durably");
             assert!(stored.handoff_pending, "the next turn owes the history");
             assert!(
                 handle.lock().await.active.is_none(),
