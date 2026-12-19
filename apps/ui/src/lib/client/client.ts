@@ -822,13 +822,19 @@ const GENERIC_CLOSE_KINDS = new Set([
 const CREDENTIAL_STOP_KINDS = new Set(["relaySignedOut"]);
 /** A DOM event the mobile shell dispatches when the app comes to the foreground. */
 export const APP_RESUMED_EVENT = "rein-app-resumed";
+/**
+ * A DOM event the Android shell dispatches when the default network changes
+ * or a background block on it (Doze, app standby, Data Saver) lifts, which
+ * the WebView's own `online` event misses (ADR-221). Handled like `online`.
+ */
+export const NETWORK_CHANGED_EVENT = "rein-network-changed";
 
 /**
  * How long the app was away, as the shell's resume event says
  * (`detail.pausedMs`), or null when it does not say: an older shell, iOS, or
  * the launch's own resume (ADR-221).
  */
-export function appPausedMs(event: Event): number | null {
+export function appPausedMs(event: globalThis.Event): number | null {
   const detail: unknown = (event as CustomEvent<unknown>).detail;
   if (typeof detail !== "object" || detail === null) return null;
   const paused = (detail as { pausedMs?: unknown }).pausedMs;
@@ -1076,7 +1082,7 @@ export class ReinClient {
    * a short page switch does; a long or unknown absence races a replacement
    * socket beside each path (ADR-221).
    */
-  private readonly onAppResumed = (event: Event): void => {
+  private readonly onAppResumed = (event: globalThis.Event): void => {
     const away = appPausedMs(event);
     if (away !== null && away < LONG_BACKGROUND_MS) this.wake();
     else this.wake({ redial: true, resume: true });
@@ -2968,6 +2974,7 @@ export class ReinClient {
     this.wakeListenersInstalled = true;
     if (hasWindow) {
       window.addEventListener("online", this.onNetworkWake);
+      window.addEventListener(NETWORK_CHANGED_EVENT, this.onNetworkWake);
       window.addEventListener("focus", this.onWake);
       window.addEventListener(APP_RESUMED_EVENT, this.onAppResumed);
       window.addEventListener(CREDENTIALS_CHANGED_EVENT, this.onCredentialsChanged);
@@ -2987,6 +2994,7 @@ export class ReinClient {
     this.wakeListenersInstalled = false;
     if (typeof window !== "undefined") {
       window.removeEventListener("online", this.onNetworkWake);
+      window.removeEventListener(NETWORK_CHANGED_EVENT, this.onNetworkWake);
       window.removeEventListener("focus", this.onWake);
       window.removeEventListener(APP_RESUMED_EVENT, this.onAppResumed);
       window.removeEventListener(CREDENTIALS_CHANGED_EVENT, this.onCredentialsChanged);
