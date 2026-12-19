@@ -45,6 +45,50 @@ const MAX_LINE_CHARS: usize = 120;
 /// write a title's byte as up to six (`PushMessage::apns_payload`).
 const MAX_GROUP_TITLES_BYTES: usize = 1024;
 
+/// One transition and the computer whose daemon sent it.
+///
+/// Thread ids are unique per daemon, not across an account's computers, so a
+/// tapped alert must name the computer too or the phone asks whichever one is
+/// in front for a thread it does not have (ADR-221). Connect fills
+/// `machine_id` from the sending daemon's authenticated link, never from the
+/// frame, so a daemon cannot point an alert at another computer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MachineActivity {
+    /// The transition as the daemon published it.
+    pub activity: AgentActivity,
+    /// The Connect machine the daemon belongs to, when its device has one.
+    pub machine_id: Option<Uuid>,
+}
+
+impl MachineActivity {
+    /// A transition from the daemon of `machine_id`.
+    pub fn new(activity: AgentActivity, machine_id: Option<Uuid>) -> Self {
+        Self {
+            activity,
+            machine_id,
+        }
+    }
+
+    /// Whether `other` is a transition of the same thread on the same computer.
+    fn same_thread(&self, other: &Self) -> bool {
+        self.activity.thread_id == other.activity.thread_id && self.machine_id == other.machine_id
+    }
+}
+
+impl std::ops::Deref for MachineActivity {
+    type Target = AgentActivity;
+
+    fn deref(&self) -> &AgentActivity {
+        &self.activity
+    }
+}
+
+impl std::ops::DerefMut for MachineActivity {
+    fn deref_mut(&mut self) -> &mut AgentActivity {
+        &mut self.activity
+    }
+}
+
 /// One notification Connect decided to send.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PushAlert {
@@ -60,6 +104,9 @@ pub struct PushAlert {
     /// instead of one thread, and the phone never treats the group as an alert
     /// for whichever thread happens to be on screen.
     pub thread_id: String,
+    /// The Connect machine whose thread the tap opens; empty for a grouped
+    /// alert or a daemon with no machine (ADR-221).
+    pub machine_id: String,
     /// Project name from the record, or empty for a grouped alert.
     ///
     /// Android composes a Live Update's text itself, so it needs the project
@@ -105,6 +152,12 @@ impl PushAlert {
             ("count".to_string(), self.count.to_string()),
             ("thread_title".to_string(), self.thread_title.clone()),
         ]);
+        // The computer the thread lives on, so the tap opens it there and not
+        // on whichever computer is in front (ADR-221). An older phone ignores
+        // the key; a grouped alert names no thread, so no computer either.
+        if !self.machine_id.is_empty() {
+            data.insert("machine_id".to_string(), self.machine_id.clone());
+        }
         if self.count > 1 {
             // A cleaned title has no line breaks, so one per line is
             // unambiguous, and an empty line is an untitled thread.
@@ -194,7 +247,7 @@ fn clean(value: &str, fallback: &str) -> String {
     trimmed.chars().take(MAX_LINE_CHARS).collect()
 }
 
-fn single(activity: &AgentActivity, project: &str) -> PushAlert {
+fn single(activity: &MachineActivity, project: &str) -> PushAlert {
     let title = clean(&activity.thread_title, "A thread");
     let body = match activity.state {
         // Only Android shows this state, as the ongoing Live Update's first
@@ -229,6 +282,10 @@ fn single(activity: &AgentActivity, project: &str) -> PushAlert {
         body,
         state: activity.state,
         thread_id: activity.thread_id.to_string(),
+        machine_id: activity
+            .machine_id
+            .map(|machine| machine.to_string())
+            .unwrap_or_default(),
         project: project.to_string(),
         count: 1,
         thread_title: clean(&activity.thread_title, ""),
@@ -236,7 +293,7 @@ fn single(activity: &AgentActivity, project: &str) -> PushAlert {
     }
 }
 
-fn grouped(activities: &[AgentActivity]) -> PushAlert {
+fn grouped(activities: &[MachineActivity]) -> PushAlert {
     let needs_attention = activities
         .iter()
         .all(|activity| activity.state.needs_attention());
@@ -296,6 +353,7 @@ fn grouped(activities: &[AgentActivity]) -> PushAlert {
         // Naming the first thread would let a phone that has that thread open
         // drop the whole group, losing the other threads' alerts.
         thread_id: String::new(),
+        machine_id: String::new(),
         project: String::new(),
         count,
         thread_title: String::new(),
@@ -307,12 +365,12 @@ fn grouped(activities: &[AgentActivity]) -> PushAlert {
 ///
 /// A thread that asks twice inside one group window is still one agent the
 /// person has to answer, so the later transition replaces the earlier one.
-fn latest_per_thread(activities: &[AgentActivity]) -> Vec<AgentActivity> {
-    let mut ordered: Vec<AgentActivity> = Vec::new();
+fn latest_per_thread(activities: &[MachineActivity]) -> Vec<MachineActivity> {
+    let mut ordered: Vec<MachineActivity> = Vec::new();
     for activity in activities {
         match ordered
             .iter_mut()
-            .find(|existing| existing.thread_id == activity.thread_id)
+            .find(|existing| existing.same_thread(activity))
         {
             Some(existing) => *existing = activity.clone(),
             None => ordered.push(activity.clone()),
@@ -327,15 +385,15 @@ fn latest_per_thread(activities: &[AgentActivity]) -> Vec<AgentActivity> {
 /// person produce one attention alert even if a third finished in the same
 /// window. A group of one keeps that thread's own title and link, and a thread
 /// that raised several transitions contributes only its latest one.
-pub fn group_activities(activities: &[AgentActivity]) -> Vec<PushAlert> {
+pub fn group_activities(activities: &[MachineActivity]) -> Vec<PushAlert> {
     // `working` is an ongoing update per thread, never part of an alert group:
     // counting a turn that just started as "finished" would be wrong.
-    let activities: Vec<AgentActivity> = latest_per_thread(activities)
+    let activities: Vec<MachineActivity> = latest_per_thread(activities)
         .into_iter()
         .filter(|activity| activity.state != AgentAlertState::Working)
         .collect();
-    let mut attention: Vec<AgentActivity> = Vec::new();
-    let mut finished: Vec<AgentActivity> = Vec::new();
+    let mut attention: Vec<MachineActivity> = Vec::new();
+    let mut finished: Vec<MachineActivity> = Vec::new();
     for activity in &activities {
         if activity.state.needs_attention() {
             attention.push(activity.clone());
@@ -369,7 +427,7 @@ const MAX_QUEUED_JOBS: usize = 64;
 
 #[derive(Default)]
 struct PendingGroup {
-    activities: Vec<AgentActivity>,
+    activities: Vec<MachineActivity>,
     /// The window this group's timer was started for, once it has one.
     ///
     /// A turn start can take the group away before its timer fires, and the
@@ -389,7 +447,7 @@ impl PendingGroup {
     /// timer is started.
     fn push(
         &mut self,
-        activity: AgentActivity,
+        activity: MachineActivity,
         auto_flush: bool,
         next_window: impl FnOnce() -> u64,
     ) -> Option<u64> {
@@ -400,7 +458,7 @@ impl PendingGroup {
         if let Some(existing) = self
             .activities
             .iter_mut()
-            .find(|queued| queued.thread_id == activity.thread_id)
+            .find(|queued| queued.same_thread(&activity))
         {
             *existing = activity;
         } else {
@@ -426,7 +484,7 @@ fn take_window(
     pending: &mut HashMap<Uuid, PendingGroup>,
     user_id: Uuid,
     window: u64,
-) -> Option<Vec<AgentActivity>> {
+) -> Option<Vec<MachineActivity>> {
     if pending.get(&user_id)?.window != Some(window) {
         return None;
     }
@@ -441,13 +499,13 @@ fn take_window(
 fn take_group_with(
     pending: &mut HashMap<Uuid, PendingGroup>,
     user_id: Uuid,
-    activity: &AgentActivity,
-) -> Option<Vec<AgentActivity>> {
+    activity: &MachineActivity,
+) -> Option<Vec<MachineActivity>> {
     let holds_thread = pending.get(&user_id).is_some_and(|group| {
         group
             .activities
             .iter()
-            .any(|queued| queued.thread_id == activity.thread_id)
+            .any(|queued| queued.same_thread(activity))
     });
     if !holds_thread {
         return None;
@@ -594,14 +652,14 @@ enum DeliveryJob {
     /// `done` is signalled once the group (and every job queued before it) has
     /// been delivered, so a caller can wait for the queue to drain.
     Flush {
-        activities: Vec<AgentActivity>,
+        activities: Vec<MachineActivity>,
         done: Vec<oneshot::Sender<()>>,
     },
     /// Send one turn-start update, after the collecting group that held the
     /// same thread when the update arrived.
     Working {
-        activity: AgentActivity,
-        before: Option<Vec<AgentActivity>>,
+        activity: MachineActivity,
+        before: Option<Vec<MachineActivity>>,
     },
     /// A job that panics, so a test can prove the worker outlives it.
     #[cfg(test)]
@@ -684,6 +742,20 @@ impl AlertService {
     /// The baseline is written first, so a duplicate published while the group
     /// is still collecting is dropped.
     pub async fn ingest(self: &Arc<Self>, user_id: Uuid, activity: AgentActivity) {
+        self.ingest_from(user_id, None, activity).await;
+    }
+
+    /// [`Self::ingest`] for a transition from the daemon of `machine_id`.
+    ///
+    /// The relay passes the machine its authenticated daemon link belongs to,
+    /// so a single alert's tap opens the thread on that computer (ADR-221).
+    pub async fn ingest_from(
+        self: &Arc<Self>,
+        user_id: Uuid,
+        machine_id: Option<Uuid>,
+        activity: AgentActivity,
+    ) {
+        let activity = MachineActivity::new(activity, machine_id);
         #[cfg(test)]
         self.ingested
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -907,7 +979,7 @@ impl AlertService {
     }
 
     /// Sends the alerts a batch of transitions deserves to every phone.
-    async fn deliver_group(&self, user_id: Uuid, activities: &[AgentActivity]) {
+    async fn deliver_group(&self, user_id: Uuid, activities: &[MachineActivity]) {
         let alerts = group_activities(activities);
         if alerts.is_empty() {
             return;
@@ -938,7 +1010,7 @@ impl AlertService {
     /// alert for a turn that has not finished. An Android build older than
     /// [`LIVE_UPDATES_MIN_APP_VERSION`] is skipped for the same reason
     /// (ADR-053).
-    async fn deliver_working(&self, user_id: Uuid, activity: &AgentActivity) {
+    async fn deliver_working(&self, user_id: Uuid, activity: &MachineActivity) {
         if !self.fcm.configured() {
             return;
         }
@@ -1077,15 +1149,23 @@ mod new_sign_in_tests {
 mod tests {
     use super::*;
 
-    fn activity(state: AgentAlertState, title: &str) -> AgentActivity {
-        AgentActivity {
-            thread_id: rein_protocol::ThreadId::new_uuid_v7(),
-            thread_title: title.to_string(),
-            project_name: "proj".to_string(),
-            state,
-            at: Utc::now(),
-            transition: Uuid::now_v7().to_string(),
-        }
+    fn activity(state: AgentAlertState, title: &str) -> MachineActivity {
+        MachineActivity::new(
+            AgentActivity {
+                thread_id: rein_protocol::ThreadId::new_uuid_v7(),
+                thread_title: title.to_string(),
+                project_name: "proj".to_string(),
+                state,
+                at: Utc::now(),
+                transition: Uuid::now_v7().to_string(),
+            },
+            None,
+        )
+    }
+
+    fn on_machine(mut activity: MachineActivity, machine: Uuid) -> MachineActivity {
+        activity.machine_id = Some(machine);
+        activity
     }
 
     #[test]
@@ -1369,6 +1449,42 @@ mod tests {
     }
 
     #[test]
+    fn a_single_alert_names_the_computer_its_thread_is_on() {
+        let machine = Uuid::now_v7();
+        let one = on_machine(activity(AgentAlertState::Completed, "one"), machine);
+        let alerts = group_activities(&[one]);
+        assert_eq!(alerts.len(), 1);
+        let data = alerts[0].data();
+        assert_eq!(data["machine_id"], machine.to_string());
+        let keys: Vec<&str> = data.keys().map(String::as_str).collect();
+        assert!(keys.contains(&"machine_id"));
+    }
+
+    #[test]
+    fn a_grouped_alert_names_no_computer() {
+        let laptop = Uuid::now_v7();
+        let studio = Uuid::now_v7();
+        let alerts = group_activities(&[
+            on_machine(activity(AgentAlertState::Completed, "one"), laptop),
+            on_machine(activity(AgentAlertState::Completed, "two"), studio),
+        ]);
+        assert_eq!(alerts.len(), 1);
+        assert!(!alerts[0].data().contains_key("machine_id"));
+    }
+
+    #[test]
+    fn the_same_thread_id_on_two_computers_is_two_threads() {
+        // Thread ids are per daemon: one computer's thread must not replace
+        // another's in a group because their ids happen to match.
+        let first = on_machine(activity(AgentAlertState::Completed, "one"), Uuid::now_v7());
+        let mut second = on_machine(activity(AgentAlertState::Completed, "two"), Uuid::now_v7());
+        second.thread_id = first.thread_id.clone();
+        let alerts = group_activities(&[first, second]);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].count, 2);
+    }
+
+    #[test]
     fn a_phone_gets_the_raw_title_and_older_apps_keep_the_english_words() {
         // An untitled thread sends an empty title, so the phone says "A
         // thread" in its own language; the English fallback stays in `title`
@@ -1437,7 +1553,7 @@ mod tests {
     #[test]
     fn a_group_too_large_for_fcm_keeps_only_the_english_body() {
         let long = "x".repeat(MAX_LINE_CHARS);
-        let activities: Vec<AgentActivity> = (0..10)
+        let activities: Vec<MachineActivity> = (0..10)
             .map(|index| activity(AgentAlertState::Completed, &format!("{index}{long}")))
             .collect();
         let alerts = group_activities(&activities);

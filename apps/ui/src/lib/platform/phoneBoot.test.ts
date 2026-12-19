@@ -405,14 +405,16 @@ describe("a launch link is acted on once, across reloads and restarts", () => {
     const tap = "rein://thread/t-42";
     window.dispatchEvent(new CustomEvent("rein-deep-link", { detail: [tap] }));
     const store = await import("@/lib/store/appStore");
-    const opened = vi.spyOn(store, "openThread");
-    await vi.waitFor(() => expect(opened).toHaveBeenCalledWith("t-42"));
+    const opened = vi.spyOn(store, "openLinkedThread");
+    await vi.waitFor(() =>
+      expect(opened).toHaveBeenCalledWith({ threadId: "t-42", machineId: null }),
+    );
 
     // The plugin now answers `getCurrent` with the tap's link.
     reload();
     await bootPhone([tap]);
     const again = await import("@/lib/store/appStore");
-    const reopened = vi.spyOn(again, "openThread");
+    const reopened = vi.spyOn(again, "openLinkedThread");
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(reopened).not.toHaveBeenCalled();
   });
@@ -448,9 +450,9 @@ describe("a launch link is acted on once, across reloads and restarts", () => {
     try {
       await bootPhone(["rein://thread/t-42"]);
       const store = await import("@/lib/store/appStore");
-      const opened = vi.spyOn(store, "openThread");
+      const opened = vi.spyOn(store, "openLinkedThread");
       vi.runAllTimers();
-      expect(opened).toHaveBeenCalledWith("t-42");
+      expect(opened).toHaveBeenCalledWith({ threadId: "t-42", machineId: null });
     } finally {
       vi.useRealTimers();
     }

@@ -222,6 +222,8 @@ pub const IOS_CUSTOM_FIELDS: &[&str] = &[
     "state",
     "thread_id",
     "count",
+    // The computer the thread is on, so the tap opens it there (ADR-221).
+    "machine_id",
 ];
 
 /// The keys the iOS extension words an alert from (ADR-054, ADR-055).
@@ -586,6 +588,10 @@ mod tests {
                 ("h4rn_alert".to_string(), "agent".to_string()),
                 ("state".to_string(), "approval".to_string()),
                 ("thread_id".to_string(), "th_one".to_string()),
+                (
+                    "machine_id".to_string(),
+                    "0192f0aa-0000-7000-8000-000000000001".to_string(),
+                ),
                 ("title".to_string(), "Fix the thing".to_string()),
                 ("body".to_string(), "rein · Needs approval".to_string()),
                 ("count".to_string(), "1".to_string()),
@@ -666,6 +672,10 @@ mod tests {
             "an undocumented field reached the payload"
         );
         assert_eq!(payload["thread_id"], "th_one");
+        assert_eq!(
+            payload["machine_id"], "0192f0aa-0000-7000-8000-000000000001",
+            "the tap must know which computer the thread is on"
+        );
         assert_eq!(payload["count"], "1");
         assert_eq!(payload["state"], "approval");
         assert_eq!(payload["rein_alert"], "agent");
@@ -681,7 +691,12 @@ mod tests {
     fn an_ios_group_carries_its_raw_titles_for_the_extension() {
         let titles = vec!["one".to_string(), String::new(), "two".to_string()];
         let payload = group(&titles, "one · A thread · two".to_string()).apns_payload();
-        let mut expected = [IOS_CUSTOM_FIELDS, IOS_WORDING_FIELDS].concat();
+        // A group names no thread, so no computer either (ADR-221).
+        let mut expected: Vec<&str> = [IOS_CUSTOM_FIELDS, IOS_WORDING_FIELDS]
+            .concat()
+            .into_iter()
+            .filter(|key| *key != "machine_id")
+            .collect();
         expected.sort_unstable();
         assert_eq!(custom_keys(&payload), expected);
         assert_eq!(payload["thread_titles"], "one\n\ntwo");
