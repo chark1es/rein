@@ -15333,9 +15333,11 @@ hold there. t3code fixed the same classes (#37060, #24267, #47311, #52888, #1368
    sending `fs_changed`; the UI reads both (`workspaceChanges`). A watch without `batch` (an older
    client) gets `fs_changed` as before.
 2. **Watch setup outside the lock.** The first lease for a root inserts a placeholder, adds the
-   watches without the map lock, then attaches the watcher. Leases count on an entry's generation,
-   so a lease taken on a placeholder whose setup failed never releases a later watcher of the same
-   root.
+   watches without the map lock, then attaches the watcher. Another watch of the same root counts a
+   lease on the placeholder and waits, outside the lock, for the setup's outcome; if the setup
+   fails, that watch fails too rather than being acknowledged with no watcher behind it. Leases
+   count on an entry's generation, so a lease taken on a placeholder whose setup failed never
+   releases a later watcher of the same root.
 3. **Ignored folders on Linux.** Directories to watch are chosen with the same ignore rules as the
    file tree and search (`.gitignore`, `.git/info/exclude`, global excludes) besides the fixed
    `.git`, `node_modules` and Cargo `target`. A directory that appears later is watched only if its
@@ -15343,15 +15345,18 @@ hold there. t3code fixed the same classes (#37060, #24267, #47311, #52888, #1368
 4. **Searches stop.** The search worker checks for a closed receiver before each walk entry. Each
    connection keeps its searches' forwarding tasks: `FsSearchCancel { search_id }` (sent only when
    hello reports `fs_search_cancel`) and the connection's close abort them, which drops the
-   receiver. The IDE cancels its search on a new search, a workspace change and unmount. Files over
+   receiver. The IDE cancels its search on a new search, a workspace change, closing the search
+   panel and unmount, including a search whose start is still in flight. Files over
    8 MiB are skipped, the searcher's line buffer is capped at 2 MiB, and a file stops being read one
    match past the remaining cap.
 5. **One set of store settings.** Every file-backed SQLite store builds its options with
    `rein_core::wal_store_options`: WAL, `synchronous=NORMAL`, `checkpoint_fullfsync=ON` (macOS
    syncs checkpoints with `F_FULLFSYNC`; others ignore it; ordinary commits stay cheap, `fullfsync`
    stays off) and `journal_size_limit` 128 MiB. Each store runs `PRAGMA optimize=0x10002` after
-   opening, and the journal runs `PRAGMA optimize` every six hours. File writes outside SQLite keep
-   ADR-223's flush-and-rename without `F_FULLFSYNC`.
+   opening (`rein_core::optimize_sqlite_on_open`, after its migrations), and the journal runs
+   `PRAGMA optimize` every six hours. File writes outside SQLite keep ADR-223's flush-and-rename
+   without `F_FULLFSYNC`: an attachment's staged copy is flushed before it moves into place and its
+   folder after, and a blob file whose length is wrong counts as missing and is replaced.
 
 ### Consequences
 

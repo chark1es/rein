@@ -268,6 +268,9 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
   stateRef.current = state;
 
   const searchIdRef = useRef<string | null>(null);
+  /** Bumped by every new or stopped search: a start answered for an older
+   * one is cancelled on arrival (ADR-209). */
+  const searchGenerationRef = useRef(0);
   const savingPathRef = useRef<string | null>(null);
   const autoOpenedRef = useRef<string | null>(null);
   const loadedKeyRef = useRef<string | null>(null);
@@ -1172,8 +1175,10 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
   // Search
   // -------------------------------------------------------------------
 
-  /** Stops the running search on the daemon, if any (ADR-209). */
+  /** Stops the running search on the daemon, if any, and any search whose
+   * start is still in flight (ADR-209). */
   const cancelSearch = useCallback(() => {
+    searchGenerationRef.current += 1;
     const running = searchIdRef.current;
     if (!running) return;
     searchIdRef.current = null;
@@ -1181,6 +1186,17 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
       .request({ type: "fs_search_cancel", search_id: running })
       .catch(() => undefined);
   }, []);
+
+  /** Stops the search because nobody looks at it any more (its panel closed);
+   * the results found so far stay. */
+  const stopSearch = useCallback(() => {
+    cancelSearch();
+    setState((current) =>
+      current.search.running
+        ? { ...current, search: { ...current.search, running: false } }
+        : current,
+    );
+  }, [cancelSearch, setState]);
 
   const runSearch = useCallback(
     async (input: {
@@ -1193,6 +1209,7 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
       if (!target) return;
       // A new search replaces the running one: stop its walk (ADR-209).
       cancelSearch();
+      const generation = searchGenerationRef.current;
       if (input.query.trim().length === 0) {
         setState((current) => ({
           ...current,
@@ -1225,12 +1242,21 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
           max_results: 500,
         });
         if (response.type !== "fs_search_started") return;
+        if (generation !== searchGenerationRef.current) {
+          // Replaced or stopped while its start was in flight: stop its walk
+          // now that its id is known.
+          void getClient()
+            .request({ type: "fs_search_cancel", search_id: response.search_id })
+            .catch(() => undefined);
+          return;
+        }
         searchIdRef.current = response.search_id;
         setState((current) => ({
           ...current,
           search: { ...current.search, searchId: response.search_id },
         }));
       } catch (error) {
+        if (generation !== searchGenerationRef.current) return;
         searchIdRef.current = null;
         setState((current) => ({
           ...current,
@@ -1546,6 +1572,7 @@ export function useIdeSession(workspace: WorkspaceOption | null) {
     refreshDiffLists,
     fetchBranches,
     runSearch,
+    stopSearch,
     setSearchQuery,
     setSearchOption,
     patch,

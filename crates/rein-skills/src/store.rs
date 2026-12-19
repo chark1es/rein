@@ -180,7 +180,10 @@ impl Registry {
             .max_connections(4)
             .connect_with(options)
             .await?;
-        Self::from_pool(pool, bundle_root(data_dir)).await
+        let registry = Self::from_pool(pool, bundle_root(data_dir)).await?;
+        // Refresh the planner's statistics once per open (ADR-209).
+        rein_core::optimize_sqlite_on_open(&registry.pool).await;
+        Ok(registry)
     }
 
     /// Opens an in-memory registry for tests.

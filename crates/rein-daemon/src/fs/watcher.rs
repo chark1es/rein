@@ -22,8 +22,10 @@
 //! dropped before they are sent on.
 //!
 //! Adding the inotify watches walks the whole tree, so it happens outside the
-//! map lock: a root being set up holds a placeholder, and other watchers and
-//! dropped leases never wait for the walk (ADR-209).
+//! map lock: a root being set up holds a placeholder. Other roots and dropped
+//! leases never wait for the walk; another watch of the same root waits for
+//! its outcome outside the lock, so a failed setup fails it too instead of
+//! leaving a watch that never hears anything (ADR-209).
 //!
 //! A connection gathers what it receives into batches ([`next_batch`]): one
 //! event per ~100 ms with each path once, and a `rescan` flag when the
@@ -32,7 +34,7 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use rein_protocol::FsChangeKind;
@@ -75,6 +77,40 @@ pub struct FsChange {
     pub change: FsChangeKind,
 }
 
+/// The outcome of one root's setup, which leases taken on its placeholder
+/// wait for.
+#[derive(Default)]
+struct Setup {
+    outcome: Mutex<Option<Result<(), String>>>,
+    finished: Condvar,
+}
+
+impl Setup {
+    fn finish(&self, outcome: Result<(), String>) {
+        *self
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome);
+        self.finished.notify_all();
+    }
+
+    fn wait(&self) -> Result<(), String> {
+        let mut outcome = self
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if let Some(outcome) = outcome.as_ref() {
+                return outcome.clone();
+            }
+            outcome = self
+                .finished
+                .wait(outcome)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
 /// A running watcher for one root and how many leases hold it.
 struct Root {
     /// Held so it keeps running; the forwarding thread has a weak handle.
@@ -85,6 +121,8 @@ struct Root {
     /// only on the entry it was taken from, so a lease left over from a
     /// setup that failed never releases a newer watcher.
     generation: u64,
+    /// Finished once the first lease's setup succeeds or fails.
+    setup: Arc<Setup>,
 }
 
 type Roots = Arc<Mutex<HashMap<PathBuf, Root>>>;
@@ -159,8 +197,10 @@ impl WatcherHub {
     /// and returns a lease that keeps it running.
     ///
     /// The first lease sets the watcher up without holding the map lock (on
-    /// Linux that walks the tree): another `ensure` for the same root takes a
-    /// lease on the placeholder at once, and a dropped lease never waits.
+    /// Linux that walks the tree). Another `ensure` for the same root counts
+    /// a lease on the placeholder, then waits for the setup's outcome without
+    /// the lock: it fails if the setup failed. A dropped lease never waits.
+    /// Callers run this on the blocking pool.
     pub fn ensure(&self, root: &Path) -> Result<WatchLease, FsError> {
         let lease = |generation| WatchLease {
             roots: Arc::downgrade(&self.roots),
@@ -171,7 +211,18 @@ impl WatcherHub {
             let mut roots = self.lock_roots();
             if let Some(entry) = roots.get_mut(root) {
                 entry.leases += 1;
-                return Ok(lease(entry.generation));
+                let joined = lease(entry.generation);
+                let setup = Arc::clone(&entry.setup);
+                drop(roots);
+                return match setup.wait() {
+                    Ok(()) => Ok(joined),
+                    Err(error) => {
+                        // The failed entry is gone, so this lease's drop
+                        // releases nothing.
+                        drop(joined);
+                        Err(FsError::Io(error))
+                    }
+                };
             }
             let generation = self
                 .generations
@@ -182,6 +233,7 @@ impl WatcherHub {
                     _watcher: None,
                     leases: 1,
                     generation,
+                    setup: Arc::default(),
                 },
             );
             generation
@@ -196,6 +248,7 @@ impl WatcherHub {
         match (started, current) {
             (Ok(watcher), Some(entry)) => {
                 entry._watcher = Some(watcher);
+                entry.setup.finish(Ok(()));
                 Ok(lease(generation))
             }
             (Ok(watcher), None) => {
@@ -204,10 +257,12 @@ impl WatcherHub {
                 Ok(lease(generation))
             }
             (Err(error), current) => {
-                // Leases taken on the placeholder meanwhile count on nothing
-                // now; the next `ensure` sets the root up again.
-                if current.is_some() {
-                    roots.remove(root);
+                // Leases waiting on the placeholder fail with this setup; the
+                // next `ensure` sets the root up again.
+                if current.is_some()
+                    && let Some(entry) = roots.remove(root)
+                {
+                    entry.setup.finish(Err(error.to_string()));
                 }
                 Err(error)
             }
@@ -643,23 +698,64 @@ mod tests {
         assert_eq!(hub.watched_roots(), 0);
     }
 
-    #[test]
-    fn a_lease_on_a_root_being_set_up_does_not_wait_for_it() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let hub = WatcherHub::new().expect("hub");
-        // What `ensure` leaves while the first lease adds the watches.
+    /// What `ensure` leaves while the first lease adds the watches.
+    fn placeholder(hub: &WatcherHub, root: &Path) -> Arc<Setup> {
+        let setup = Arc::new(Setup::default());
         hub.lock_roots().insert(
-            dir.path().to_path_buf(),
+            root.to_path_buf(),
             Root {
                 _watcher: None,
                 leases: 1,
                 generation: 7,
+                setup: Arc::clone(&setup),
             },
         );
-        let joined = hub.ensure(dir.path()).expect("join the placeholder");
-        assert_eq!(hub.lock_roots()[dir.path()].leases, 2);
-        drop(joined);
+        setup
+    }
+
+    #[test]
+    fn a_lease_on_a_root_being_set_up_waits_for_it_without_the_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hub = WatcherHub::new().expect("hub");
+        let setup = placeholder(&hub, dir.path());
+        std::thread::scope(|scope| {
+            let joiner = scope.spawn(|| hub.ensure(dir.path()));
+            while hub.lock_roots()[dir.path()].leases < 2 {
+                std::thread::yield_now();
+            }
+            // The map is free while the joiner waits.
+            assert_eq!(hub.watched_roots(), 1);
+            assert!(!joiner.is_finished(), "it waits for the setup");
+            setup.finish(Ok(()));
+            let joined = joiner.join().unwrap().expect("join the finished setup");
+            drop(joined);
+        });
         assert_eq!(hub.lock_roots()[dir.path()].leases, 1);
+    }
+
+    #[test]
+    fn a_lease_on_a_root_whose_setup_fails_fails_too() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hub = WatcherHub::new().expect("hub");
+        let setup = placeholder(&hub, dir.path());
+        std::thread::scope(|scope| {
+            let joiner = scope.spawn(|| hub.ensure(dir.path()));
+            while hub.lock_roots()[dir.path()].leases < 2 {
+                std::thread::yield_now();
+            }
+            // What the first lease does when adding the watches fails.
+            hub.lock_roots().remove(dir.path());
+            setup.finish(Err("watch: gone".to_owned()));
+            assert!(
+                joiner.join().unwrap().is_err(),
+                "no watch is acknowledged that would never hear anything"
+            );
+        });
+        assert_eq!(hub.watched_roots(), 0);
+        // The next watch sets the root up again.
+        let lease = hub.ensure(dir.path()).expect("watch again");
+        assert_eq!(hub.watched_roots(), 1);
+        drop(lease);
     }
 
     #[test]

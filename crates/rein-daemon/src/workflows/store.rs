@@ -337,7 +337,10 @@ impl Store {
             .max_connections(1)
             .connect_with(options)
             .await?;
-        Self::migrate(pool, writer).await
+        let store = Self::migrate(pool, writer).await?;
+        // Refresh the planner's statistics once per open (ADR-209).
+        rein_core::optimize_sqlite_on_open(&store.writer).await;
+        Ok(store)
     }
 
     /// An in-memory store for tests.

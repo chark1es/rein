@@ -1399,14 +1399,19 @@ fn hash_with_head<R: Read>(reader: R, head: u64) -> std::io::Result<(String, Vec
 ///
 /// Runs on the blocking pool. The pending file stays until the commit is
 /// recorded, so a commit that fails after this can be retried; the copy is
-/// written in `pending/` and moved into place, so a blob file is never half
-/// written.
+/// written in `pending/`, flushed to disk and moved into place, and the move
+/// is flushed too (ADR-223), so a blob file is never half written. A blob
+/// file of the wrong length (left by a crash before that rule) counts as
+/// missing and is replaced, so later uploads of the same bytes repair it
+/// instead of reusing it.
 fn place_upload(
     root: &Path,
     snapshot: &Snapshot,
     declared_blake3: &str,
 ) -> Result<(AttachmentId, String, bool), BlobError> {
-    let (digest, head) = hash_with_head(std::fs::File::open(&snapshot.path)?, SNIFF_BYTES)?;
+    let source = std::fs::File::open(&snapshot.path)?;
+    let length = source.metadata()?.len();
+    let (digest, head) = hash_with_head(source, SNIFF_BYTES)?;
     if digest != declared_blake3 {
         return Err(BlobError::HashMismatch);
     }
@@ -1414,21 +1419,25 @@ fn place_upload(
     let mime = sniff_mime(&head, snapshot.mime_hint.as_deref(), &snapshot.name)?;
 
     let blob_path = blob_path_in(root, &id);
-    if !blob_path.exists() {
-        if let Some(parent) = blob_path.parent() {
-            create_private_dir(parent)?;
-        }
+    let intact = std::fs::metadata(&blob_path).is_ok_and(|meta| meta.len() == length);
+    if !intact {
+        let parent = blob_path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("a blob path has no folder"))?;
+        create_private_dir(parent)?;
         // Staged in `pending/` (same disk), whose sweep removes what a crash
         // leaves behind.
         let staged = root
             .join("pending")
             .join(format!("{}.place.part", new_upload_id()));
-        if let Err(error) = std::fs::copy(&snapshot.path, &staged)
-            .and_then(|_| std::fs::rename(&staged, &blob_path))
-        {
+        let placed = std::fs::copy(&snapshot.path, &staged)
+            .and_then(|_| std::fs::File::open(&staged)?.sync_all())
+            .and_then(|()| std::fs::rename(&staged, &blob_path));
+        if let Err(error) = placed {
             let _ = std::fs::remove_file(&staged);
             return Err(error.into());
         }
+        sync_dir(parent)?;
     }
 
     // An image is decoded whole for its thumbnail anyway.
@@ -1437,6 +1446,18 @@ fn place_upload(
             .map(|bytes| write_thumbnail(&blob_path, &bytes))
             .unwrap_or(false);
     Ok((id, mime, has_thumbnail))
+}
+
+/// Makes a folder's own entries durable (a rename into it).
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// Makes a folder's own entries durable where the platform supports it.
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn sniff_mime(bytes: &[u8], hint: Option<&str>, name: &str) -> Result<String, BlobError> {
@@ -1709,6 +1730,53 @@ mod tests {
                 .await,
             Err(BlobError::HashMismatch)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_blob_file_of_the_wrong_length_is_replaced_on_the_next_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlobStore::open(
+            dir.path().join("blobs"),
+            dir.path().join("attachments"),
+            8 << 20,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 241) as u8).collect();
+        let digest = blake3::hash(&bytes).to_hex().to_string();
+        let upload_once = |name: &'static str| {
+            let upload = store
+                .begin_upload(UploadOwner::Local, name, bytes.len() as u64, None)
+                .unwrap();
+            for (seq, chunk) in bytes.chunks(UPLOAD_CHUNK_SIZE as usize).enumerate() {
+                store
+                    .append_chunk(UploadOwner::Local, upload.stream_id, seq as u64, chunk)
+                    .unwrap();
+            }
+            upload.upload_id
+        };
+
+        let first = upload_once("a.bin");
+        let info = store
+            .commit_upload(UploadOwner::Local, &first, &digest)
+            .await
+            .unwrap();
+        // What a power cut before the flush rule could leave: a short file at
+        // the content's own path.
+        std::fs::write(store.blob_path(&info.id), &bytes[..1000]).unwrap();
+
+        let second = upload_once("b.bin");
+        let again = store
+            .commit_upload(UploadOwner::Local, &second, &digest)
+            .await
+            .unwrap();
+        assert_eq!(again.id, info.id);
+        assert_eq!(
+            std::fs::read(store.blob_path(&info.id)).unwrap(),
+            bytes,
+            "the damaged copy was replaced, not reused"
+        );
     }
 
     #[test]

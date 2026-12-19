@@ -71,6 +71,8 @@ vi.mock("@/lib/store/appStore", () => ({
   getClient: () => ({
     request: async (request: Request) => {
       state.requests.push(request);
+      // Numbered when sent, so a held start still answers with its own id.
+      const sent = state.requests.filter((entry) => entry.type === request.type).length;
       const held = state.holds.findIndex((hold) => hold.type === request.type);
       if (held >= 0) {
         const heldRequest = state.holds[held];
@@ -100,7 +102,7 @@ vi.mock("@/lib/store/appStore", () => ({
         case "fs_search":
           return {
             type: "fs_search_started",
-            search_id: `search-${state.requests.filter((entry) => entry.type === "fs_search").length}`,
+            search_id: `search-${sent}`,
           };
         case "fs_search_cancel":
           return { type: "ack" };
@@ -1603,5 +1605,72 @@ describe("watcher batches and searches (ADR-209)", () => {
 
     await switchWorkspace("/elsewhere");
     expect(cancels()).toEqual(["search-1", "search-2"]);
+  });
+
+  it("cancels a replaced search when its late start arrives, and keeps the newer one", async () => {
+    await mount();
+    let release!: () => void;
+    state.holds.push({
+      type: "fs_search",
+      promise: new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+    });
+    const run = (query: string) =>
+      latest?.runSearch({ query, regex: false, caseSensitive: false, glob: null });
+    let first: Promise<void> | undefined;
+    await act(async () => {
+      first = run("first");
+    });
+    await act(async () => {
+      await run("second");
+    });
+    expect(latest?.state.search.searchId).toBe("search-2");
+    await act(async () => {
+      release();
+      await first;
+    });
+    const cancels = state.requests
+      .filter((request) => request.type === "fs_search_cancel")
+      .map((request) => request.search_id);
+    expect(cancels).toEqual(["search-1"]);
+    expect(latest?.state.search.searchId).toBe("search-2");
+    expect(latest?.state.search.running).toBe(true);
+  });
+
+  it("stopping a search cancels it, or its start when that arrives, and stops running", async () => {
+    await mount();
+    const run = (query: string) =>
+      latest?.runSearch({ query, regex: false, caseSensitive: false, glob: null });
+    const cancels = () =>
+      state.requests
+        .filter((request) => request.type === "fs_search_cancel")
+        .map((request) => request.search_id);
+    await act(async () => {
+      await run("first");
+    });
+    await act(async () => latest?.stopSearch());
+    expect(cancels()).toEqual(["search-1"]);
+    expect(latest?.state.search.running).toBe(false);
+
+    let release!: () => void;
+    state.holds.push({
+      type: "fs_search",
+      promise: new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+    });
+    let second: Promise<void> | undefined;
+    await act(async () => {
+      second = run("second");
+    });
+    await act(async () => latest?.stopSearch());
+    expect(latest?.state.search.running).toBe(false);
+    await act(async () => {
+      release();
+      await second;
+    });
+    expect(cancels()).toEqual(["search-1", "search-2"]);
+    expect(latest?.state.search.running).toBe(false);
   });
 });

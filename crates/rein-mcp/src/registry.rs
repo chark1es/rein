@@ -493,6 +493,8 @@ impl SqliteRegistry {
             .await?;
         let registry = Self { pool };
         registry.migrate().await?;
+        // Refresh the planner's statistics once per open (ADR-209).
+        rein_core::optimize_sqlite_on_open(&registry.pool).await;
         Ok(registry)
     }
 

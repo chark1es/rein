@@ -572,6 +572,8 @@ impl MemoryStore {
             .run(&pool)
             .await
             .map_err(|error| MemoryError::Store(format!("could not migrate memory.db: {error}")))?;
+        // Refresh the planner's statistics once per open (ADR-209).
+        rein_core::optimize_sqlite_on_open(&pool).await;
         Ok(Self {
             pool,
             path: Some(path.to_path_buf()),

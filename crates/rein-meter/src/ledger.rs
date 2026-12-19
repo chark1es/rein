@@ -214,7 +214,10 @@ impl MeterStore {
             .max_connections(5)
             .connect_with(options)
             .await?;
-        Self::from_pool(pool).await
+        let store = Self::from_pool(pool).await?;
+        // Refresh the planner's statistics once per open (ADR-209).
+        rein_core::optimize_sqlite_on_open(&store.pool).await;
+        Ok(store)
     }
 
     /// An in-memory ledger for tests.
