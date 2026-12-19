@@ -1,5 +1,6 @@
 package dev.spwnd.rein
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -38,5 +39,27 @@ class ActivityRulesTest {
     assertFalse(wake.blockedChanged(true))
     assertTrue(wake.blockedChanged(false))
     assertFalse(wake.blockedChanged(false))
+  }
+
+  @Test
+  fun memoryIsReleasedWhenTheSystemRunsLowNotOnEveryTripAway() {
+    assertTrue(ActivityRules.releasesMemory(ActivityRules.TRIM_MEMORY_RUNNING_LOW))
+    assertTrue(ActivityRules.releasesMemory(ActivityRules.TRIM_MEMORY_RUNNING_CRITICAL))
+    assertTrue(ActivityRules.releasesMemory(ActivityRules.TRIM_MEMORY_BACKGROUND))
+    // MODERATE and COMPLETE.
+    assertTrue(ActivityRules.releasesMemory(60))
+    assertTrue(ActivityRules.releasesMemory(80))
+    assertFalse(ActivityRules.releasesMemory(ActivityRules.TRIM_MEMORY_UI_HIDDEN))
+    // RUNNING_MODERATE.
+    assertFalse(ActivityRules.releasesMemory(5))
+  }
+
+  @Test
+  fun aGoneRendererRelaunchesOnlyAnAppInFrontThatRanAWhile() {
+    val up = ActivityRules.RELAUNCH_AFTER_UPTIME_MS
+    assertEquals(ActivityRules.RendererGone.RELAUNCH, ActivityRules.afterRendererGone(true, up))
+    assertEquals(ActivityRules.RendererGone.EXIT, ActivityRules.afterRendererGone(false, up * 10))
+    // Gone right after start: a relaunch would only loop.
+    assertEquals(ActivityRules.RendererGone.EXIT, ActivityRules.afterRendererGone(true, up - 1))
   }
 }

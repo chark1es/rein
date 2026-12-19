@@ -32,11 +32,13 @@ import {
   forgetDirectPairing,
   hasStoredSecurity,
 } from "@/lib/client/secure";
+import { clearHighlightCache } from "@/lib/highlightCache";
 import { i18n } from "@/lib/i18n";
 import { isAppProtocol } from "@/lib/legacy";
 import {
   openLinkedThread,
   pushToast,
+  releaseKeptLogs,
   setAppAway,
   type ThreadLinkTarget,
 } from "@/lib/store/appStore";
@@ -45,6 +47,7 @@ import { watchAppAway } from "./appAway";
 import { markDelivered, takeUndelivered } from "./deliveredLinks";
 import { hostedPageCannotOpen, isHostedWeb } from "./hosted";
 import { directLinkOffer, offerPairingLink } from "./linkOffer";
+import { watchMemoryPressure } from "./memoryPressure";
 import {
   parsePairingUrl as classifyPairingUrl,
   connectPairingExpired,
@@ -559,6 +562,15 @@ export async function preparePlatform(): Promise<void> {
   if (/Android/i.test(window.navigator.userAgent)) {
     watchAppAway({ document, window, setAway: setAppAway });
   }
+  // Short of memory: drop what can be read again before the system kills
+  // the WebView's renderer for it.
+  watchMemoryPressure({
+    window,
+    release: () => {
+      releaseKeptLogs();
+      clearHighlightCache();
+    },
+  });
   await boot();
 }
 
