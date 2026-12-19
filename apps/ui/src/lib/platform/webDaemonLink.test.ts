@@ -261,6 +261,21 @@ describe("a browser tab opened with `?daemon=` / `?token=`", () => {
     expect(page.secrets.peekSecret("rein.token")).toBeNull();
   });
 
+  it("asks nothing after a daemon chosen inside the app (Connect by URL) restarts the page", async () => {
+    await boot("/");
+    const mobile = await import("./mobile");
+    // What `adoptDaemon` commits: saved first, then the address put on the URL.
+    await mobile.commitPairing(
+      { daemon: "ws://192.168.1.5:47800/ws", token: FROM_LINK },
+      { beforeMount: true },
+    );
+    const page = await boot(`${window.location.pathname}${window.location.search}`);
+    expect(page.offers.currentLinkOffer()).toBeNull();
+    expect(page.toasts).toEqual([]);
+    expect(window.location.search).toBe("");
+    expect(page.config).toMatchObject({ daemonUrl: "ws://192.168.1.5:47800/ws", token: FROM_LINK });
+  });
+
   it("ignores a saved record whose address cannot be dialed", async () => {
     const first = await boot("/");
     await first.secrets.setSecret(
